@@ -896,12 +896,23 @@ function FilesWorkbenchOnCopy({
   }, [dirtyTabIds.size, machinePin, projectCacheKey]);
 
   /* ---- Workspace resolution ---- */
-  useGatedReadEffect(() => {
+  const stopWorkspaceRetryRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!active) stopWorkspaceRetryRef.current?.();
+  }, [active]);
+  useGatedReadEffect((read) => {
     // An offline pinned machine cannot answer, and retrying only replaces the
     // honest "it's offline" chip with a generic timeout error. Stop there.
     if (machinePin && !pinnedMachineOnline) return undefined;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopRetry = () => {
+      if (!retryTimer) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      read.stillShown();
+    };
+    stopWorkspaceRetryRef.current = stopRetry;
     let retryIndex = 0;
     const projectChanged = workspacesProjectRootRef.current !== projectRootPath;
     const cacheKeyChanged = workspacesCacheKeyRef.current !== projectCacheKey;
@@ -917,6 +928,7 @@ function FilesWorkbenchOnCopy({
     }
 
     const listWorkspaces = async (): Promise<void> => {
+      if (cancelled || !read.stillShown()) return;
       try {
         const ws = await files.listWorkspaces();
         if (cancelled) return;
@@ -928,19 +940,23 @@ function FilesWorkbenchOnCopy({
         setWorkspacesLoaded(true);
         setWorkspacesListedCacheKey(projectCacheKey);
       } catch {
-        if (cancelled) return;
+        if (cancelled || !read.stillShown()) return;
         setWorkspacesLoaded(true);
         const delay = WORKSPACE_LIST_RETRY_DELAYS_MS[
           Math.min(retryIndex, WORKSPACE_LIST_RETRY_DELAYS_MS.length - 1)
         ];
         retryIndex += 1;
-        retryTimer = setTimeout(() => void listWorkspaces(), delay);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void listWorkspaces();
+        }, delay);
       }
     };
 
     void listWorkspaces();
     return () => {
       cancelled = true;
+      if (stopWorkspaceRetryRef.current === stopRetry) stopWorkspaceRetryRef.current = null;
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [files, machinePin, pinnedMachineOnline, projectCacheKey, projectRootPath, workspacesRefreshToken], active, !(machinePin && !pinnedMachineOnline));

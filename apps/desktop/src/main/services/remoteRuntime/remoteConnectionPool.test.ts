@@ -1210,7 +1210,7 @@ describe("RemoteConnectionPool", () => {
         domain: "lane",
         action: "list",
       },
-    }), { timeoutMs: 8_000 });
+    }), { timeoutMs: 25_000 });
     expect(secondClient.call).toHaveBeenCalledTimes(1);
     expect(secondClient.call).toHaveBeenCalledWith("ade/actions/call", expect.objectContaining({
       projectId: "project-1",
@@ -1219,7 +1219,7 @@ describe("RemoteConnectionPool", () => {
         domain: "lane",
         action: "list",
       },
-    }), { timeoutMs: 8_000 });
+    }), { timeoutMs: 25_000 });
   });
 
   it("retries file git decoration refresh once after ECONNRESET", async () => {
@@ -1369,7 +1369,7 @@ describe("RemoteConnectionPool", () => {
         domain: "lane",
         action: "list",
       },
-    }), { timeoutMs: 8_000 });
+    }), { timeoutMs: 25_000 });
   });
 
   it("retries project-scoped sync reads once when the connection closes during the request", async () => {

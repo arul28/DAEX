@@ -8,6 +8,7 @@ import {
   isAccountOwnedCopyKey,
   isReadStillOwned,
   registerAccountOwnedCache,
+  useAccountOwnedReadEpoch,
 } from "../state/accountOwnedCaches";
 
 /**
@@ -275,6 +276,7 @@ export function useLaneDevServers(
 ): DevServerRecord[] {
   const [servers, setServers] = useState<DevServerRecord[]>(EMPTY);
   const machine = pinKey(runtimePin);
+  const readEpoch = useAccountOwnedReadEpoch(machine);
   useEffect(() => {
     if (!enabled || !laneId) {
       setServers(EMPTY);
@@ -283,7 +285,7 @@ export function useLaneDevServers(
     return retainEntry(runtimePin, laneId, setServers);
     // `machine` stands for `runtimePin`: a new object for the same machine must not resubscribe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, laneId, machine]);
+  }, [enabled, laneId, machine, readEpoch]);
   return servers;
 }
 
@@ -302,6 +304,7 @@ export function useSessionDevServers(
 ): DevServerRecord[] {
   const [servers, setServers] = useState<DevServerRecord[]>(EMPTY);
   const machine = pinKey(runtimePin);
+  const readEpoch = useAccountOwnedReadEpoch(machine);
   useEffect(() => {
     if (!enabled || !sessionId) {
       setServers(EMPTY);
@@ -318,7 +321,7 @@ export function useSessionDevServers(
     });
     // `machine` stands for `runtimePin`: a new object for the same machine must not resubscribe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, sessionId, machine]);
+  }, [enabled, sessionId, machine, readEpoch]);
   return servers;
 }
 

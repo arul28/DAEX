@@ -447,7 +447,7 @@ export class AdeSyncClient {
       this.hostIdentity = { deviceId: payload.brain?.deviceId, deviceName: payload.brain?.deviceName };
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
-      this.setHostGoingAway(hostGoingAwayFromHealth(payload.hostHealth, Date.now()));
+      this.applyHostGoingAway(hostGoingAwayFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
       const hostIdentity = {
         machineKey: payload.brain?.deviceId,
@@ -491,17 +491,7 @@ export class AdeSyncClient {
         this.setHostUpdating(hostUpdatingFromHealth(payload, Date.now()));
       }
       if (payload && typeof payload === "object" && "goingAway" in payload) {
-        const goingAway = hostGoingAwayFromHealth(payload, Date.now());
-        this.setHostGoingAway(goingAway);
-        if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
-          // The host announced it is going to sleep / resting before its NIC
-          // stops answering. Tear down immediately instead of waiting for the
-          // silence timeout to expire pending reads.
-          const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
-          this.connection.disconnect({ reconnect: false, code: 1000, reason: summary });
-          this.invalidateGeneration(new AdeSyncError(summary, "disconnected", { goingAway }));
-          this.emitStatus();
-        }
+        this.applyHostGoingAway(hostGoingAwayFromHealth(payload, Date.now()));
       }
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload, Date.now()),
@@ -1329,6 +1319,17 @@ export class AdeSyncClient {
     if (hostGoingAwayChangeKey(next) === hostGoingAwayChangeKey(this.hostGoingAway)) return;
     this.hostGoingAway = next;
     this.emitStatus();
+  }
+
+  /** Applies a `goingAway` notice from `hello_ok` or `host_health`, tearing down immediately on sleep/rest. */
+  private applyHostGoingAway(goingAway: RemoteRuntimeHostGoingAway | null): void {
+    this.setHostGoingAway(goingAway);
+    if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
+      const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
+      this.connection.dropForHostGoingAway(summary);
+      this.invalidateGeneration(new AdeSyncError(summary, "disconnected", { goingAway }));
+      this.emitStatus();
+    }
   }
 
   /** The ADE version the connected machine's brain reported in its hello; null before one. */

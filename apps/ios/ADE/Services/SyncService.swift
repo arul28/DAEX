@@ -25743,7 +25743,11 @@ final class SyncService: ObservableObject {
       // A brain that answers a hello is back: only an install it still
       // reports keeps the announcement.
       setHostLiveUpdating(parseSyncHostLiveUpdating(payload["hostHealth"]), machineKey: machineKey)
-      setHostLiveGoingAway(parseSyncHostLiveGoingAway(payload["hostHealth"]), machineKey: machineKey)
+      let helloGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
+      setHostLiveGoingAway(helloGoingAway, machineKey: machineKey)
+      if let helloGoingAway, helloGoingAway.reason == .sleep || helloGoingAway.reason == .cloudRest {
+        socket?.cancel(with: .goingAway, reason: nil)
+      }
     }
     // A user-initiated transition records the machine it LEFT before
     // `saveProfile` retargets everything below, so prefer it. Without that

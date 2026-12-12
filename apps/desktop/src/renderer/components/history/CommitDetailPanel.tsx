@@ -175,22 +175,28 @@ export function CommitDetailPanel({
     if (loadedDetailKeyRef.current === detailKey) return;
     if (!pageShown) return;
     let cancelled = false;
+    let msgOk = true;
+    let filesOk = true;
+    loadedDetailKeyRef.current = null;
     setFullMessage(null);
     setFiles(null);
     const msgPromise = window.ade.git.getCommitMessage({ laneId, commitSha: sha }, activePin)
       .then((msg) => {
         if (!cancelled) setFullMessage(msg.trim());
       })
-      .catch(() => {});
+      .catch(() => {
+        msgOk = false;
+      });
     const filesPromise = window.ade.git.listCommitFiles({ laneId, commitSha: sha }, activePin)
       .then((rows) => {
         if (!cancelled) setFiles(rows);
       })
       .catch(() => {
+        filesOk = false;
         if (!cancelled) setFiles([]);
       });
     void Promise.all([msgPromise, filesPromise]).then(() => {
-      if (!cancelled) loadedDetailKeyRef.current = detailKey;
+      if (!cancelled && msgOk && filesOk) loadedDetailKeyRef.current = detailKey;
     });
     return () => {
       cancelled = true;

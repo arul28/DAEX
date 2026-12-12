@@ -392,8 +392,13 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
   // Ensure the persistent session. Re-runs when the primary lane hydrates (D6
   // race) so a slow lanes store shows the waking state, never an error card.
-  // Gated so a quick project switch back within PARKED_FRESH_MS makes no IPC call.
-  useGatedReadEffect(() => {
+  // Gated so a quick project switch back within PARKED_FRESH_MS makes no IPC call,
+  // and any pending retry timer is cancelled the moment the page is parked.
+  const stopEnsureRetryRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!active) stopEnsureRetryRef.current?.();
+  }, [active]);
+  useGatedReadEffect((read) => {
     const pin = ctoPinRef.current;
     const ctoApi = window.ade?.cto;
     if (!ctoApi || !pin) return undefined;
@@ -401,6 +406,14 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopRetry = () => {
+      if (!retryTimer) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      // Mark stood-down so returning to this kept page resumes the ensure.
+      read.stillShown();
+    };
+    stopEnsureRetryRef.current = stopRetry;
 
     const cached = ctoPrimarySessions.get(sessionCacheKey);
     if (cached) {
@@ -409,6 +422,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     setError(null);
 
     const attempt = () => {
+      if (cancelled || !read.stillShown()) return;
       // A write from this page while the ensure ran answered a newer session.
       const writeVersion = sessionWriteVersionRef.current;
       void ctoApi.ensureSession({}, pin)
@@ -419,10 +433,13 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           setSession((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         })
         .catch((err) => {
-          if (cancelled) return;
+          if (cancelled || !read.stillShown()) return;
           if (wakingRetriesRef.current < MAX_WAKING_RETRIES) {
             wakingRetriesRef.current += 1;
-            retryTimer = setTimeout(attempt, 800);
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              attempt();
+            }, 800);
           } else {
             setError(err instanceof Error ? err.message : String(err));
           }
@@ -432,6 +449,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
     return () => {
       cancelled = true;
+      if (stopEnsureRetryRef.current === stopRetry) stopEnsureRetryRef.current = null;
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [ctoPinKey, identityLoaded, needsModelPick, primaryLaneId, sessionCacheKey, wakeAttempt], active, Boolean(ctoPinKey && identityLoaded && !needsModelPick && primaryLaneId));

@@ -78,7 +78,7 @@ import {
   resolveMachineUpdatingState,
 } from "../../../shared/machineUpdating";
 import { describeHostGoingAway } from "../../../shared/hostGoingAway";
-import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
+import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import type {
   ProjectRemovalOutcome,
   ProjectRemovalReport,
@@ -721,6 +721,10 @@ export class RemoteConnectionService {
     string,
     Promise<RemoteRuntimeStreamEventsResult>
   >();
+  private readonly handleHostGoingAwayFn: (
+    targetId: string,
+    goingAway: RemoteRuntimeHostGoingAway | null,
+  ) => void;
 
   constructor(
     private readonly registry: RemoteTargetRegistry,
@@ -746,6 +750,59 @@ export class RemoteConnectionService {
     // it was just sent), so what it reports now replaces what it reported at
     // the last explicit Connect. Without this the list kept the old version
     // and called a finished update "didn't apply".
+    // The machine announced it is going away (OS sleep, quit, drain, or DAEX
+    // Cloud rest) before its socket dropped or went silent — either over a live
+    // `host_health` push or already carried on `hello_ok.hostHealth`. Close the
+    // stale link immediately so no pending or new read hangs for 22-30 s, and
+    // skip slow-link drop penalties and error-banner noise.
+    const handleHostGoingAway = (targetId: string, goingAway: RemoteRuntimeHostGoingAway | null) => {
+      const target = this.registry.get(targetId);
+      if (!target || this.manuallyDisconnectedTargetIds.has(targetId)) return;
+      if (!goingAway) {
+        this.mergeStatus(targetId, { hostGoingAway: null });
+        return;
+      }
+      this.options.logger?.info("remote.host_going_away", { targetId, reason: goingAway.reason });
+      this.mergeStatus(targetId, { hostGoingAway: goingAway });
+      if (goingAway.reason === "cloud_rest") {
+        this.restAsleep(target);
+        return;
+      }
+      if (goingAway.reason === "sleep") {
+        void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+          this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+        });
+        this.endDropRecovery(targetId);
+        this.automaticReconnectFailuresByTargetId.delete(targetId);
+        this.mergeStatus(targetId, {
+          state: "idle",
+          lastError: null,
+          recovery: null,
+          hostGoingAway: goingAway,
+        });
+        // Leave wake detection to account presence / explicit Connect rather
+        // than starting a 1 s return-watch loop while the host still advertises
+        // `goingAway` on `hello_ok`.
+        return;
+      }
+      // `quit` / `drain`: close the dying link now so pending reads fail fast
+      // and normal recovery watches for the brain's return without counting as
+      // a slow-link network drop.
+      void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+        this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+      });
+      const { recovery } = this.beginRecoveryAfterDrop(target);
+      this.mergeStatus(targetId, {
+        state: "error",
+        ...errorStatusPatch(
+          new Error(describeHostGoingAway(target.name, goingAway.reason)),
+          describeHostGoingAway(target.name, goingAway.reason),
+        ),
+        lastAttemptedAt: Date.now(),
+        recovery,
+        hostGoingAway: goingAway,
+      });
+    };
     this.pool.onEntryConnected((targetId, result) => {
       this.dialTelemetry.noteConnected(targetId, result.route);
       // The machine is back, whoever dialed it.
@@ -807,56 +864,8 @@ export class RemoteConnectionService {
       this.mergeStatus(targetId, { hostUpdating: updating });
       this.scheduleHostUpdatingExpiry(targetId);
     });
-    // The machine announced it is going away (OS sleep, quit, drain, or DAEX
-    // Cloud rest) before its socket dropped or went silent. Close the stale
-    // link immediately so no pending or new read hangs for 22-30 s, and skip
-    // slow-link drop penalties and error-banner noise.
-    this.pool.onHostGoingAwayChange?.((targetId, goingAway) => {
-      const target = this.registry.get(targetId);
-      if (!target || this.manuallyDisconnectedTargetIds.has(targetId)) return;
-      if (!goingAway) {
-        this.mergeStatus(targetId, { hostGoingAway: null });
-        return;
-      }
-      this.options.logger?.info("remote.host_going_away", { targetId, reason: goingAway.reason });
-      this.mergeStatus(targetId, { hostGoingAway: goingAway });
-      if (goingAway.reason === "cloud_rest") {
-        this.restAsleep(target);
-        return;
-      }
-      if (goingAway.reason === "sleep") {
-        void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
-          this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
-        });
-        this.endDropRecovery(targetId);
-        this.automaticReconnectFailuresByTargetId.delete(targetId);
-        this.mergeStatus(targetId, {
-          state: "idle",
-          lastError: null,
-          recovery: null,
-          hostGoingAway: goingAway,
-        });
-        this.hostReturnWatches.start(target.id);
-        return;
-      }
-      // `quit` / `drain`: close the dying link now so pending reads fail fast
-      // and normal recovery watches for the brain's return without counting as
-      // a slow-link network drop.
-      void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
-        this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
-      });
-      const { recovery } = this.beginRecoveryAfterDrop(target);
-      this.mergeStatus(targetId, {
-        state: "error",
-        ...errorStatusPatch(
-          new Error(describeHostGoingAway(target.name, goingAway.reason)),
-          describeHostGoingAway(target.name, goingAway.reason),
-        ),
-        lastAttemptedAt: Date.now(),
-        recovery,
-        hostGoingAway: goingAway,
-      });
-    });
+    this.pool.onHostGoingAwayChange?.(handleHostGoingAway);
+    this.handleHostGoingAwayFn = handleHostGoingAway;
     this.pool.onEntryEvicted((targetId, error) => {
       const current = this.statusById.get(targetId);
       if (current?.state !== "connected" && current?.state !== "connecting") {
@@ -1824,9 +1833,10 @@ export class RemoteConnectionService {
       connectingDeadline = armConnectingDeadline(ms);
     };
     registerDeadlineReset?.(() => {
+      if (!connectingDeadline) return;
       if (!this.isDisconnectGenerationCurrent(target.id, disconnectGeneration)) return;
       if (this.latestConnectAttemptById.get(target.id) !== attempt) return;
-      if (connectingDeadline) clearTimeout(connectingDeadline);
+      clearTimeout(connectingDeadline);
       this.mergeStatus(target.id, { state: "connecting", lastAttemptedAt: Date.now(), lastError: null });
       const remainingMs = Math.max(0, connectingDeadlineEndsAt - Date.now());
       const nextMs = Math.max(CONNECTING_STATUS_DEADLINE_MS, remainingMs);
@@ -1880,6 +1890,14 @@ export class RemoteConnectionService {
               }),
             }
           : result;
+      if (!reusesOpenLink && connectedResult.hostGoingAway) {
+        // The host's `hello_ok` already announced it is going away (sleep,
+        // quit, drain, or cloud rest). Apply the departure transition instead
+        // of writing `state: "connected"` over a dying link.
+        if (connectingDeadline) clearTimeout(connectingDeadline);
+        this.handleHostGoingAwayFn?.(connectedResult.target.id, connectedResult.hostGoingAway);
+        return connectedResult;
+      }
       this.mergeStatus(connectedResult.target.id, {
         state: "connected",
         arch: connectedResult.arch,

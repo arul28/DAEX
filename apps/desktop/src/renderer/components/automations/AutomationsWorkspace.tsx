@@ -740,7 +740,7 @@ export function AutomationsWorkspace({
     if (!active || !draftForeignTarget || !targetPin || !draftForeignTarget.online) return;
     let cancelled = false;
     const target = draftForeignTarget;
-    void onMachine(window.ade.tests.listSuites(targetPin), target)
+    void onMachine(window.ade.tests.listSuites(targetPin), target, "heavy")
       .then((next) => { if (!cancelled) setDraftMachineSuites(next); })
       .catch(() => { if (!cancelled) setDraftMachineSuites([]); });
     void onMachine(window.ade.automations.getIngressStatus(targetPin), target)

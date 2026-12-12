@@ -416,6 +416,14 @@ final class MachineConnection {
     hostUpdateFacts = HostUpdateFacts.fromHello(payload["brain"] as? [String: Any], now: Date())
     hostLiveUpdating = parseSyncHostLiveUpdating(payload["hostHealth"])
     hostLiveGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
+    if let goingAway = hostLiveGoingAway,
+       goingAway.reason == .sleep || goingAway.reason == .cloudRest {
+      // Host already announced sleep/cloud rest on handshake: drop the socket
+      // immediately so the run loop backs off cleanly instead of holding a dying link.
+      result.task.cancel(with: .goingAway, reason: nil)
+      onChange?()
+      return
+    }
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
@@ -663,15 +671,10 @@ final class MachineConnection {
           hostLiveGoingAway = goingAway
           changed = true
         }
-        if let goingAway {
-          if goingAway.reason == .sleep || goingAway.reason == .cloudRest {
-            stop(reason: "host_going_away_\(goingAway.reason.rawValue)")
-            onChange?()
-            return
-          }
-          // Host is restarting/stopping (`quit` / `drain`): drop the dying
-          // socket immediately so pending reads fail fast while the run loop
-          // handles clean reconnection.
+        if goingAway != nil {
+          // Host announced sleep, cloud rest, quit, or drain: drop the dying
+          // socket immediately so pending reads fail fast while the run loop's
+          // backoff + wake triggers handle clean recovery.
           socket?.cancel(with: .goingAway, reason: nil)
         }
       }

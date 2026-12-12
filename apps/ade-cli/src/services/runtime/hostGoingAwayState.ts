@@ -19,7 +19,14 @@ import type { SyncHostGoingAway } from "../../../../desktop/src/shared/types/syn
 type HostGoingAwayRecord = { reason: SyncHostGoingAwayReason; startedAtMs: number };
 
 let current: HostGoingAwayRecord | null = null;
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 const listeners = new Set<() => void>();
+
+function clearExpiryTimer(): void {
+  if (!expiryTimer) return;
+  clearTimeout(expiryTimer);
+  expiryTimer = null;
+}
 
 function notify(): void {
   for (const listener of [...listeners]) {
@@ -37,13 +44,23 @@ export function setHostGoingAwayState(
   nowMs: number = Date.now(),
 ): void {
   if (reason == null) {
+    clearExpiryTimer();
     if (current == null) return;
     current = null;
     notify();
     return;
   }
   if (current?.reason === reason && nowMs - current.startedAtMs < 1_000) return;
-  current = { reason, startedAtMs: nowMs };
+  clearExpiryTimer();
+  const record: HostGoingAwayRecord = { reason, startedAtMs: nowMs };
+  current = record;
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    if (current !== record) return;
+    current = null;
+    notify();
+  }, HOST_GOING_AWAY_EXPIRY_MS);
+  expiryTimer.unref?.();
   notify();
 }
 
@@ -52,6 +69,7 @@ export function readHostGoingAwayState(nowMs: number = Date.now()): SyncHostGoin
   if (!current) return null;
   const startedAgoMs = Math.max(0, nowMs - current.startedAtMs);
   if (startedAgoMs >= HOST_GOING_AWAY_EXPIRY_MS) {
+    clearExpiryTimer();
     current = null;
     return null;
   }

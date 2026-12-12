@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../../shared/types";
 import { ctoStepWords } from "../chat/cto/ctoToolWords";
 import { useCtoHomeBridge, type CtoHomeBridge } from "./ctoHomeBridge";
@@ -134,11 +134,26 @@ export function useCtoLiveState(
 
   const homeRef = useRef(home);
   homeRef.current = home;
+  const needsCatchupRef = useRef(state.turnActive || state.awaitingInput);
+  needsCatchupRef.current = state.turnActive || state.awaitingInput;
+  const [activeCatchupTick, setActiveCatchupTick] = useState(0);
+  const wasActiveRef = useRef(active);
 
   // Reset only when the CTO target or session itself changes, not on a mere park.
   useEffect(() => {
     dispatch({ type: "reset" });
   }, [homeKey, sessionId]);
+
+  // If the CTO was mid-turn or awaiting input while parked, its event listener
+  // was detached and may have missed `done` / `pending_input_resolved` inside
+  // the 5 s fresh window. Re-read the summary on return so status never sticks.
+  useEffect(() => {
+    const returned = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (returned && needsCatchupRef.current) {
+      setActiveCatchupTick((tick) => tick + 1);
+    }
+  }, [active]);
 
   useGatedReadEffect(() => {
     const currentHome = homeRef.current;
@@ -158,7 +173,7 @@ export function useCtoLiveState(
     return () => {
       cancelled = true;
     };
-  }, [homeKey, sessionId], active, Boolean(sessionId && homeKey));
+  }, [activeCatchupTick, homeKey, sessionId], active, Boolean(sessionId && homeKey));
 
   useEffect(() => {
     const currentHome = homeRef.current;

@@ -339,7 +339,6 @@ enum SyncHostGoingAwayReason: String, Equatable {
 struct SyncHostLiveGoingAway: Equatable {
   let reason: SyncHostGoingAwayReason
   let announcedAt: Date
-  let detail: String?
 }
 
 /// Expiry window matching `HOST_GOING_AWAY_EXPIRY_MS` (60 s).
@@ -357,8 +356,7 @@ func parseSyncHostLiveGoingAway(_ hostHealth: Any?, now: Date = Date()) -> SyncH
         startedAgoMs < syncHostGoingAwayExpirySeconds * 1000 else { return nil }
   return SyncHostLiveGoingAway(
     reason: reason,
-    announcedAt: now.addingTimeInterval(-startedAgoMs / 1000),
-    detail: syncMachineUpdateCleanText(raw["detail"] as? String, maxChars: 120)
+    announcedAt: now.addingTimeInterval(-startedAgoMs / 1000)
   )
 }
 

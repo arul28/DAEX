@@ -124,16 +124,16 @@ export function useSyncConnections() {
   }, [pageShown, refresh]);
 
   const documentVisible = useDocumentVisible();
-  const hasVisibleHydratedRef = useRef(false);
+  const prevVisibleRef = useRef(documentVisible);
   useEffect(() => {
-    if (!pageShown || !documentVisible) {
-      hasVisibleHydratedRef.current = true;
-      return;
-    }
-    if (hasVisibleHydratedRef.current) {
+    const becameVisible = documentVisible && !prevVisibleRef.current;
+    prevVisibleRef.current = documentVisible;
+    if (!pageShown || !documentVisible) return undefined;
+    // Only refresh immediately when the window itself returns from hidden;
+    // the pageShown effect above already issues the forced read on page show.
+    if (becameVisible) {
       void refresh().catch(() => {});
     }
-    hasVisibleHydratedRef.current = true;
     const interval = window.setInterval(() => {
       void refresh().catch(() => {});
     }, 5_000);

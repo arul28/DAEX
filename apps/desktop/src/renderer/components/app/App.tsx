@@ -568,8 +568,7 @@ function isKeptParkedPagePath(pagePath: string | null): boolean {
   // Lanes (`/lanes/<id>`) and Automations (`/automations/templates`) share one page.
   return KEPT_PARKED_PAGE_PATHS.has(pagePath)
     || isLanesRoutePath(pagePath)
-    || isAutomationsRoutePath(pagePath)
-    || isOverlayRoutePath(pagePath);
+    || isAutomationsRoutePath(pagePath);
 }
 
 /** The front project and the three shown most recently keep their page. */

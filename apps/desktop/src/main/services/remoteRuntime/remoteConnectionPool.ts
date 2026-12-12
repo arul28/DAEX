@@ -51,7 +51,7 @@ import {
 } from "../pty/ptyDataSubscriptions";
 import { bootstrapRemoteRuntime, ensureRemoteProject } from "./remoteBootstrap";
 import type { RemoteTargetRegistry } from "./remoteTargetRegistry";
-import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
+import { actionWaitsWhileRunning, adeActionAccess, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import { checkLinkAlive, SharedLinkChecks, type LinkCheck } from "./remoteLinkLiveness";
 import { REMOTE_PENDING_SILENCE_CHECK_MS } from "../../../shared/remoteConnectionPhase";
 import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequests";
@@ -557,8 +557,13 @@ function remoteRuntimeActionCallOptions(
     `${request.domain}.${request.action}`,
   );
   if (!actionWaitsWhileRunning(request.domain, request.action)) {
+    const isRead = adeActionAccess(request.domain, request.action) === "read";
     return {
-      timeoutMs: budgetMs ?? remoteActionReadTimeoutMs(request.domain, request.action, request.args, slowLink),
+      timeoutMs: budgetMs ?? (
+        isRead
+          ? remoteActionReadTimeoutMs(request.domain, request.action, request.args, slowLink)
+          : REMOTE_ACTION_RPC_TIMEOUT_MS
+      ),
     };
   }
   return budgetMs !== undefined

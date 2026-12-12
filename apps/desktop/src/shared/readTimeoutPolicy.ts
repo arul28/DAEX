@@ -21,9 +21,6 @@ export const SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS = 15_000;
 /** Heavy read timeout (git diffs, file trees, transcripts, PRs, usage, search). */
 export const HEAVY_REMOTE_READ_TIMEOUT_MS = 25_000;
 
-/** Heavy read timeout on a slow link. */
-export const SLOW_LINK_HEAVY_REMOTE_READ_TIMEOUT_MS = 25_000;
-
 /** Domains whose reads spawn git/ripgrep/fs walks or aggregate large payloads. */
 const HEAVY_READ_DOMAINS: ReadonlySet<string> = new Set([
   "diff",
@@ -60,16 +57,16 @@ export function classifyRemoteReadTier(
   if (HEAVY_READ_DOMAINS.has(domain)) return "heavy";
   const key = `${domain}.${action}`;
   if (HEAVY_READ_ACTIONS.has(key)) return "heavy";
-  // `lane.list` with `includeStatus: true` runs git status across worktrees;
-  // without status it is a pure SQLite read.
-  if (key === "lane.list" && args?.includeStatus === true) return "heavy";
+  // `lane.list` defaults `includeStatus` to `true` on the host (runs git status
+  // across worktrees); only explicit `includeStatus: false` is a pure SQLite read.
+  if (key === "lane.list" && args?.includeStatus !== false) return "heavy";
   return "light";
 }
 
 /** Timeout in ms for a read of `tier`, accounting for slow-link mode. */
 export function remoteReadTimeoutMs(tier: RemoteReadTier, slowLink = false): number {
   if (tier === "heavy") {
-    return slowLink ? SLOW_LINK_HEAVY_REMOTE_READ_TIMEOUT_MS : HEAVY_REMOTE_READ_TIMEOUT_MS;
+    return HEAVY_REMOTE_READ_TIMEOUT_MS;
   }
   return slowLink ? SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS : LIGHT_REMOTE_READ_TIMEOUT_MS;
 }
