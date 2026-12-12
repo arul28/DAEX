@@ -317,6 +317,20 @@ export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
 }
 
 /**
+ * The soonest reset that restores headroom on `card` (`card.forecast`), falling
+ * back to the soonest positive segment reset when nothing restores.
+ */
+export function soonestRestoreMs(card: LimitCard | null): number {
+  if (!card) return Number.POSITIVE_INFINITY;
+  const forecast = card.forecast?.resetsInMs;
+  if (forecast != null && forecast > 0) return forecast;
+  return card.segments.reduce(
+    (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
+    Number.POSITIVE_INFINITY,
+  );
+}
+
+/**
  * The line an account row shows when the host knows why it has no numbers.
  *
  * The host sends the state ("Rate-limited"); the retry phrase and its countdown

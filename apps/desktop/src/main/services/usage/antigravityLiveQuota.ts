@@ -57,10 +57,9 @@ import { resolveAcpExecutable } from "../ai/acpExecutables";
 import {
   antigravityCredentialEnv,
   antigravityKeyringItemExists,
-  antigravityTokenFileExists,
   clearAntigravityTokenFileEmailCache,
   inspectAntigravityCredentials,
-  peekAntigravityKeyringModifiedAtMs,
+  peekAntigravityKeyringCreatedAtMs,
   readAntigravitySettings,
   readAntigravityTokenFileEmail,
 } from "../ai/antigravityAuth";
@@ -261,21 +260,19 @@ async function accountSignInKey(): Promise<string | null> {
 /** Where the resolver looks; injectable so a test needs no real home, keyring or vault. */
 export type AntigravityEmailSources = {
   method: () => AntigravityAuthMethod | null;
-  tokenFileExists: () => boolean;
-  tokenFileEmail: () => string | null;
+  tokenFile: () => { exists: boolean; email: string | null };
   keyringItemExists: () => Promise<boolean>;
-  /** The keyring item's last change, from the attribute-only check (macOS `mdat`), else null. */
-  keyringModifiedAtMs: () => number | null;
+  /** When the keyring item was created, from the attribute-only check (macOS `cdat`), else null. */
+  keyringCreatedAtMs: () => number | null;
   /** The address on the copy the person last allowed from the keyring, and when. */
   allowedAccount: () => { email: string; allowedAt: number } | null;
 };
 
 const defaultEmailSources: AntigravityEmailSources = {
   method: () => readAntigravitySettings(process.env).method,
-  tokenFileExists: antigravityTokenFileExists,
-  tokenFileEmail: readAntigravityTokenFileEmail,
+  tokenFile: readAntigravityTokenFileEmail,
   keyringItemExists: () => antigravityKeyringItemExists(),
-  keyringModifiedAtMs: peekAntigravityKeyringModifiedAtMs,
+  keyringCreatedAtMs: peekAntigravityKeyringCreatedAtMs,
   allowedAccount: () => providerLoginSync()?.antigravityAllowedAccount() ?? null,
 };
 
@@ -286,20 +283,23 @@ const defaultEmailSources: AntigravityEmailSources = {
  * 1. A key method (Gemini API key, Agent Platform) has no Google account.
  * 2. agy's file store: the address in its token file (only the address is kept).
  * 3. agy's keyring item: the address on the copy the person allowed into the
- *    DAEX account. On macOS the item's `mdat` (attribute-only probe) must not
- *    be newer than that Allow: a later terminal sign-in rewrote the item, and
- *    the old address would label the new account.
+ *    DAEX account. On macOS the item's `cdat` (attribute-only probe) must not
+ *    be newer than that Allow: signing out and signing into a new account
+ *    recreates the item, whereas agy's hourly token refresh updates `mdat` in
+ *    place via `-U` while preserving `cdat`. (An in-place overwrite without
+ *    sign-out keeps the previous email until the next Allow.)
  * 4. Otherwise null; the reading stays `antigravity:local`.
  */
 export async function resolveAntigravityAccountEmail(sources: AntigravityEmailSources = defaultEmailSources): Promise<string | null> {
   const method = sources.method();
   if (method === "gemini-api-key" || method === "agent-platform") return null;
-  if (sources.tokenFileExists()) return sources.tokenFileEmail();
+  const file = sources.tokenFile();
+  if (file.exists) return file.email;
   if (!(await sources.keyringItemExists())) return null;
   const allowed = sources.allowedAccount();
   if (!allowed) return null;
-  const modifiedAtMs = sources.keyringModifiedAtMs();
-  if (modifiedAtMs !== null && modifiedAtMs > allowed.allowedAt + KEYCHAIN_MDAT_SKEW_MS) return null;
+  const createdAtMs = sources.keyringCreatedAtMs();
+  if (createdAtMs !== null && createdAtMs > allowed.allowedAt + KEYCHAIN_MDAT_SKEW_MS) return null;
   return allowed.email;
 }
 
@@ -343,6 +343,12 @@ export type AntigravityQuotaReader = {
    * quota (and go back to zero I/O once idle).
    */
   noteActivity(nowMs?: number): void;
+  /**
+   * True while an `agy` read is already running, so a second peer (or an 8 s
+   * follow-up pull during a slow read) still sees `pending: ["antigravity"]`
+   * until the fresh reading is published.
+   */
+  isReading(): boolean;
   /**
    * A peer's quota pull (`usage.getLiveQuota`) asks for a read. True when one
    * will start on the next poll (agy signed in or unknown, no read running,
@@ -446,6 +452,9 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       lastActivityAtMs = Math.max(lastActivityAtMs, nowMs);
       // A completed Antigravity turn proves agy is signed in now even if an earlier check saw it signed out.
       if (signedIn === false) signedIn = null;
+    },
+    isReading() {
+      return inFlight !== null;
     },
     requestRead(nowMs = Date.now()) {
       if (signedIn === false || !wantsRead(nowMs)) return false;

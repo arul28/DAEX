@@ -927,10 +927,12 @@ describe("createUsageTrackingService", () => {
     let release: () => void = () => {};
     const contexts: UsageProviderPollContext[] = [];
     let readDue = true;
+    let reading = false;
     const antigravityQuota: AntigravityQuotaReader = {
       wantsRead: () => readDue,
       noteActivity: vi.fn(),
       invalidate: vi.fn(),
+      isReading: () => reading,
       // The reader's contract: true once per cache window (antigravityLiveQuota.test.ts).
       requestRead: vi.fn(() => {
         const started = readDue;
@@ -939,8 +941,13 @@ describe("createUsageTrackingService", () => {
       }),
       poll: vi.fn(async (context: UsageProviderPollContext) => {
         contexts.push(context);
-        // agy is slow: the pull must not wait for it.
-        await new Promise<void>((resolve) => { release = resolve; });
+        reading = true;
+        try {
+          // agy is slow: the pull must not wait for it.
+          await new Promise<void>((resolve) => { release = resolve; });
+        } finally {
+          reading = false;
+        }
         return { disposition: "preserve_previous" as const, windows: [] as [], errors: [] as [] };
       }),
     };
@@ -951,11 +958,14 @@ describe("createUsageTrackingService", () => {
     try {
       const first = service.getOwnLiveQuota({ triggerDemand: true });
       expect(first.pending).toEqual(["antigravity"]);
-      // Inside the cache window the reading on hand stands: no pending, no second read.
-      expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toBeUndefined();
       expect(service.getOwnLiveQuota().pending).toBeUndefined();
       await vi.waitFor(() => expect(antigravityQuota.poll).toHaveBeenCalledTimes(1));
+      // While the slow read is still running, a second peer or follow-up still sees pending without starting a second read.
+      expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toEqual(["antigravity"]);
+      expect(antigravityQuota.poll).toHaveBeenCalledTimes(1);
       expect(contexts[0]?.onScreen).toBe(false);
+      release();
+      await vi.waitFor(() => expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toBeUndefined());
     } finally {
       release();
       service.dispose();

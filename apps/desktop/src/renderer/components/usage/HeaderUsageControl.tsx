@@ -150,7 +150,7 @@ function formatUsageTitle(provider: UsageProvider, usage: HeaderUsageWindowSumma
   // window (idle, or a plan without one) does not get a phantom one.
   const fiveHourPending = !usage.loaded && (provider === "claude" || provider === "codex");
   const accounts = usage.accountCount > 1 ? ` · ${usage.accountCount} accounts` : "";
-  if (usage.fiveHourPercent != null || (fiveHourPending && usage.planLabel !== "5h")) {
+  if (usage.fiveHourPercent != null || fiveHourPending) {
     return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}${group(usage.fiveHourGroup)}${accounts}`;
   }
   return `${plan}${accounts}`;

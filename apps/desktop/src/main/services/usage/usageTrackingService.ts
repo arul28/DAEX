@@ -6874,8 +6874,26 @@ export function createUsageTrackingService({
    * answer's `pending`); never waits for it.
    */
   function noteRemoteQuotaDemand(): UsageProvider[] {
-    if (antigravityPollsDisabled() || !antigravityQuota.requestRead()) return [];
-    void poll({ reason: "automatic" }).catch(() => {});
+    if (antigravityPollsDisabled()) return [];
+    if (antigravityQuota.isReading?.()) return ["antigravity"];
+    const retryAt = lastSnapshot.providerStatus?.antigravity?.nextRetryAt;
+    const retryMs = retryAt ? Date.parse(retryAt) : Number.NaN;
+    if (Number.isFinite(retryMs) && retryMs > Date.now()) return [];
+    if (!antigravityQuota.requestRead()) return [];
+    const joiningExistingPoll = Boolean(inFlightPoll);
+    const task = poll({ reason: "automatic" });
+    if (joiningExistingPoll) {
+      // If an automatic poll was already running (whose strategies already
+      // ran before `requestRead()`), follow it with one automatic poll if
+      // Antigravity still wants its read.
+      void task.finally(() => {
+        if (!antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
+          void poll({ reason: "automatic" }).catch(() => {});
+        }
+      });
+    } else {
+      void task.catch(() => {});
+    }
     return ["antigravity"];
   }
 

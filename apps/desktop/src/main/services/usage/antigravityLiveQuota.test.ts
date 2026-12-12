@@ -9,7 +9,7 @@ vi.mock("../ai/acpExecutables", () => ({
   resolveAcpExecutable: () => ({ path: "/pinned/agy", args: [], source: "pinned" }),
 }));
 
-import { hasWindowsCmdkeyTarget, invalidateAntigravityAuthCache } from "../ai/antigravityAuth";
+import { hasWindowsCmdkeyTarget, invalidateAntigravityAuthCache, parseKeychainCreatedAtMs } from "../ai/antigravityAuth";
 import { createAntigravityQuotaReader, resolveAntigravityAccountEmail, type AntigravityEmailSources } from "./antigravityLiveQuota";
 
 const USAGE_STDOUT = JSON.stringify({
@@ -77,20 +77,21 @@ describe("Antigravity account email", () => {
     expect(await resolveAntigravityAccountEmail()).toBeNull();
   });
 
-  it("drops the allowed keyring email once the item changed after the Allow (a new terminal sign-in)", async () => {
+  it("keeps the allowed keyring email across hourly token refreshes (mdat changes, cdat stays) and drops it on recreate (newer cdat)", async () => {
     const allowedAt = Date.UTC(2026, 11, 1, 12, 0, 0);
-    const sources = (modifiedAtMs: number | null): AntigravityEmailSources => ({
+    const sources = (createdAtMs: number | null): AntigravityEmailSources => ({
       method: () => null,
-      tokenFileExists: () => false,
-      tokenFileEmail: () => null,
+      tokenFile: () => ({ exists: false, email: null }),
       keyringItemExists: async () => true,
-      keyringModifiedAtMs: () => modifiedAtMs,
+      keyringCreatedAtMs: () => createdAtMs,
       allowedAccount: () => ({ email: "a@example.com", allowedAt }),
     });
-    // agy wrote the item just before the person allowed it: the same sign-in.
-    expect(await resolveAntigravityAccountEmail(sources(allowedAt - 60_000))).toBe("a@example.com");
+    // Hourly `security add-generic-password -U` updates mdat while preserving cdat.
+    const refreshedStdout = `    "cdat"<timedate>=0x00 "20261201115900Z\\000"\n    "mdat"<timedate>=0x00 "20261201140000Z\\000"`;
+    expect(parseKeychainCreatedAtMs(refreshedStdout)).toBe(allowedAt - 60_000);
+    expect(await resolveAntigravityAccountEmail(sources(parseKeychainCreatedAtMs(refreshedStdout)))).toBe("a@example.com");
     expect(await resolveAntigravityAccountEmail(sources(null))).toBe("a@example.com");
-    // Rewritten after the Allow: the address is unknown, never the old one.
+    // Deleted and recreated after the Allow: cdat is newer, so the address is unknown.
     expect(await resolveAntigravityAccountEmail(sources(allowedAt + 60_000))).toBeNull();
     expect(await resolveAntigravityAccountEmail({ ...sources(null), keyringItemExists: async () => false })).toBeNull();
   });
@@ -133,5 +134,6 @@ describe("hasWindowsCmdkeyTarget", () => {
     expect(hasWindowsCmdkeyTarget("    Ziel: LegacyGeneric:target=gemini:antigravity\n", "gemini:antigravity")).toBe(true);
     expect(hasWindowsCmdkeyTarget("    Target: gemini:antigravity\n", "gemini:antigravity")).toBe(true);
     expect(hasWindowsCmdkeyTarget("    Target: LegacyGeneric:target=gemini:antigravity-other\n", "gemini:antigravity")).toBe(false);
+    expect(hasWindowsCmdkeyTarget("    Target: Domain:foo:gemini:antigravity\n", "gemini:antigravity")).toBe(false);
   });
 });

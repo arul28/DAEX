@@ -9279,6 +9279,7 @@ app.whenReady().then(async () => {
    * `pending` started a read it could not finish in the call (agy), so one
    * forced push follows {@link PENDING_FOLLOW_UP_MS} later, never chained.
    */
+  const MAX_LIVE_QUOTA_FOLLOW_UPS = 3;
   let machineAccountLiveQuotaFetcher: AccountLiveQuotaFetcher | null = null;
   let machineLiveQuotaPushInFlight: Promise<void> | null = null;
   let machineLiveQuotaPushedAtMs = 0;
@@ -9286,10 +9287,23 @@ app.whenReady().then(async () => {
 
   const pushPeerLiveQuotaToBrain = (
     rootPath: string,
-    { force = false, followUp = false }: { force?: boolean; followUp?: boolean } = {},
+    { force = false, followUpCount = 0 }: { force?: boolean; followUpCount?: number } = {},
   ): void => {
     const fetcher = machineAccountLiveQuotaFetcher;
-    if (!fetcher || machineLiveQuotaPushInFlight) return;
+    if (!fetcher) return;
+    if (machineLiveQuotaPushInFlight) {
+      // A follow-up that fires while another push is running must not be
+      // silently dropped, or the peer's pending reading is never collected.
+      if (followUpCount > 0 && followUpCount <= MAX_LIVE_QUOTA_FOLLOW_UPS) {
+        const running = machineLiveQuotaPushInFlight;
+        void running.finally(() => {
+          if (machineLiveQuotaPushInFlight === null) {
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount });
+          }
+        });
+      }
+      return;
+    }
     const startedAtMs = Date.now();
     if (!force && startedAtMs - machineLiveQuotaPushedAtMs < MACHINE_ACCOUNT_ROLLUP_MIN_INTERVAL_MS) return;
     machineLiveQuotaPushedAtMs = startedAtMs;
@@ -9305,10 +9319,11 @@ app.whenReady().then(async () => {
           action: "applyPeerLiveQuota",
           args: { quotas, startedAtMs },
         });
-        if (!followUp && !machineLiveQuotaFollowUpTimer && quotas.some((quota) => quota.pending?.length)) {
+        const nextFollowUp = followUpCount + 1;
+        if (nextFollowUp <= MAX_LIVE_QUOTA_FOLLOW_UPS && !machineLiveQuotaFollowUpTimer && quotas.some((quota) => quota.pending?.length)) {
           machineLiveQuotaFollowUpTimer = setTimeout(() => {
             machineLiveQuotaFollowUpTimer = null;
-            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUp: true });
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount: nextFollowUp });
           }, PENDING_FOLLOW_UP_MS);
           machineLiveQuotaFollowUpTimer.unref?.();
         }

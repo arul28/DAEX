@@ -23,6 +23,7 @@ import {
   buildLimitCards,
   orderLimitCards,
   selectPrimaryAndSecondaryCards,
+  soonestRestoreMs,
 } from "./usageLimitModel";
 import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
@@ -153,9 +154,9 @@ function summarizeRows(
     statusPill = { label: hotPaceLabel, tone: "hot" };
   }
 
-  // The total the partial pill already names, so the footer can skip it.
-  const partialLimitCount = atLimitCount > 0 && atLimitCount < activeCount ? activeCount : 0;
-  return { totalResets, readyResets, statusPill, partialLimitCount, remoteMachineLabel };
+  // True when the partial-limit pill already names the full row count, so the footer can skip "N accounts".
+  const pillNamesEveryRow = atLimitCount > 0 && atLimitCount < activeCount && activeCount === rows.length;
+  return { totalResets, readyResets, statusPill, pillNamesEveryRow, remoteMachineLabel };
 }
 
 function renderEmptyStat(dim: boolean, status: UsageProviderStatus | null) {
@@ -220,15 +221,7 @@ export function ProviderBentoTile({
   // The reset that gives something back first: an unused account's 100%
   // bucket reports a placeholder reset that would otherwise beat the
   // exhausted account's real one. Any reset when nothing restores.
-  const forecastResetMs = primary?.forecast?.resetsInMs;
-  const soonestResetMs = forecastResetMs != null && forecastResetMs > 0
-    ? forecastResetMs
-    : primary
-      ? primary.segments.reduce(
-          (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
-          Number.POSITIVE_INFINITY,
-        )
-      : Number.POSITIVE_INFINITY;
+  const soonestResetMs = soonestRestoreMs(primary);
 
   /**
    * The windows the hero does not show, at a glance: the 5-hour of the hero's
@@ -259,7 +252,7 @@ export function ProviderBentoTile({
     return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
   }, [cards, primary]);
 
-  const { totalResets, readyResets, statusPill, partialLimitCount, remoteMachineLabel } = useMemo(
+  const { totalResets, readyResets, statusPill, pillNamesEveryRow, remoteMachineLabel } = useMemo(
     () => summarizeRows(rows, machineName),
     [rows, machineName],
   );
@@ -267,7 +260,7 @@ export function ProviderBentoTile({
   const footerBits: string[] = [];
   if (rows.length > 1) {
     // "1 of 2 at limit" already says how many accounts there are.
-    if (partialLimitCount !== rows.length || readyResets > 0) footerBits.push(`${rows.length} accounts`);
+    if (!pillNamesEveryRow || readyResets > 0) footerBits.push(`${rows.length} accounts`);
   } else if (remoteMachineLabel) {
     footerBits.push(remoteMachineLabel);
   } else if (totalResets > 0 && readyResets === 0) {

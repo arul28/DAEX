@@ -191,6 +191,10 @@ function isUsageRollup(value: unknown): value is AdeUsageRollup {
     && typeof record.source === "object";
 }
 
+function isPacingStatus(value: unknown): value is UsagePacingStatus {
+  return typeof value === "string" && PEER_PACING_STATUSES.has(value as UsagePacingStatus);
+}
+
 /**
  * A peer window's pacing, field by field, or null. The peer computed it from
  * its own reading, so a login read only over there still says "On pace" or
@@ -199,14 +203,15 @@ function isUsageRollup(value: unknown): value is AdeUsageRollup {
 function boundPeerPacing(value: unknown): UsagePacing | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
-  const status = record.status as UsagePacingStatus;
-  if (!PEER_PACING_STATUSES.has(status) || typeof record.willLastToReset !== "boolean") return null;
+  if (!isPacingStatus(record.status) || typeof record.willLastToReset !== "boolean") return null;
+  const strictNumber = (raw: unknown): number | null =>
+    typeof raw === "number" && Number.isFinite(raw) ? raw : null;
   const percent = (raw: unknown): number | null => {
-    const n = finiteNumber(raw);
+    const n = strictNumber(raw);
     return n === null ? null : Math.max(-MAX_PEER_PACING_PERCENT, Math.min(MAX_PEER_PACING_PERCENT, n));
   };
   const hours = (raw: unknown): number | null => {
-    const n = finiteNumber(raw);
+    const n = strictNumber(raw);
     return n === null ? null : Math.max(0, Math.min(MAX_PEER_PACING_HOURS, n));
   };
   const projectedWeeklyPercent = percent(record.projectedWeeklyPercent);
@@ -217,12 +222,12 @@ function boundPeerPacing(value: unknown): UsagePacing | null {
   if (projectedWeeklyPercent === null || weekElapsedPercent === null || expectedPercent === null
     || deltaPercent === null || resetsInHours === null) return null;
   return {
-    status,
+    status: record.status,
     projectedWeeklyPercent,
     weekElapsedPercent,
     expectedPercent,
     deltaPercent,
-    etaHours: record.etaHours === null ? null : hours(record.etaHours),
+    etaHours: hours(record.etaHours),
     willLastToReset: record.willLastToReset,
     resetsInHours,
   };

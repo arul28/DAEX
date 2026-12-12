@@ -8199,7 +8199,7 @@ export function registerIpc({
       if (machine.handled) return machine.result;
     }
     if (accountRollupFetcher) ctx.usageTrackingService?.setAccountRollupFetcher(accountRollupFetcher);
-    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher(accountLiveQuotaFetcher);
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
     return ctx.usageTrackingService?.getAdeUsageStats(arg ?? {}) ?? null;
   });
 
@@ -8220,7 +8220,7 @@ export function registerIpc({
     const machine = await callMachineUsageSnapshot("forceRefresh");
     if (machine.handled) return machine.result;
     const ctx = getCtx();
-    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher(accountLiveQuotaFetcher);
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
     return (await ctx.usageTrackingService?.forceRefresh()) ?? null;
   });
 
@@ -8236,7 +8236,7 @@ export function registerIpc({
     const machine = await callMachineUsageSnapshot("noteQuotaDemand");
     if (machine.handled) return machine.result;
     const ctx = getCtx();
-    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher(accountLiveQuotaFetcher);
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
     return ctx.usageTrackingService?.noteQuotaDemand() ?? null;
   });
 

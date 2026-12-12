@@ -423,7 +423,7 @@ function askedRow(
     const isThis = computer.kind === "this";
     return row([unnamed(null, provider === "antigravity"
       ? (isThis
-          ? `Stored in this computer's keychain, so ${BRAND.NAME} can't read its email. Copy from Keychain below to sync it.`
+          ? `Stored in this computer's credential store, so ${BRAND.NAME} can't read its email. Copy it below to sync across computers.`
           : `Stored locally on ${here} without sync, so ${BRAND.NAME} can't read its email. Assign an account above to replace it, or sync it on ${here}.`)
       : `Only on ${here}.`)], null);
   }
