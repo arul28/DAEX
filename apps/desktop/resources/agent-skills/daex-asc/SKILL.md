@@ -104,16 +104,11 @@ the Account Holder in App Store Connect on the web.
 
 ## Where to compile (iOS build or archive)
 
-Pick the first that fits, in this order:
-
-1. **This computer is a Mac** (a DAEX Cloud Mac counts): build here with `xcodebuild`.
-2. **The person has a Mac on their DAEX network**: run
-   `daex machines list --projects --text`, ask the person once which Mac to use,
-   then run the build there with `--machine "<Mac>"`. Never start a new cloud Mac
-   only to compile.
-3. **No Mac**: use DAEX's cloud release build through `daex apple` (see the
-   `daex-apple` skill and `daex help apple`). It signs with the same account key.
-   Do not name the service behind it.
+Run `daex apple plan ship --ask --text` first to choose the build host (local
+Mac, online peer Mac on the person's DAEX network, or DAEX's cloud release
+builder on a paid plan when no Mac is available) and verify team binding.
+Never start a new cloud Mac only to compile, and do not name the service behind
+cloud builds. See **daex-apple** for simulator and cloud build commands.
 
 ## Expo apps
 

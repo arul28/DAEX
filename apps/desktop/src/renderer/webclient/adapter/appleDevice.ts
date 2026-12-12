@@ -286,6 +286,7 @@ export function createAppleDeviceNamespace(
     setPosture: (async (args?: unknown) => invoke("setPosture", args ?? {}, false)) as never,
     getPosture: (async (args?: unknown) => invoke("getPosture", args ?? {}, true)) as never,
     getDuoModel: (async () => invoke("getDuoModel", {}, true)) as never,
+    setPlanPreference: (async (args?: unknown) => call("apple.setPlanPreference", args ?? {}, null, false)) as never,
     duoAppStoreScreenshots: (async (args?: unknown) => invoke("duoAppStoreScreenshots", args ?? {}, false)) as never,
     addDuoSkill: (async (args?: unknown) => invoke("addDuoSkill", args ?? {}, false)) as never,
     attachRenderProof: (async (args?: unknown) => invoke("attachRenderProof", args ?? {}, false)) as never,

@@ -1,0 +1,841 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  APPLE_PLAN_OPTION_QUESTION_ID,
+  APPLE_PLAN_REMEMBER_QUESTION_ID,
+  APPLE_PLAN_SPEND_CAP_QUESTION_ID,
+  type MobilePlanFacts,
+} from "../../../shared/applePlan";
+import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
+import { openKvDb } from "../state/kvDb";
+import { detectAppleAppFact } from "./applePlanAppDetect";
+import {
+  ApplePlanPreferenceWriteDeniedError,
+  createApplePlanPrefsStore,
+} from "./applePlanPrefs";
+import {
+  classifyMacReadiness,
+  createApplePlanResolver,
+  rankPeerMacs,
+  resolveMobilePlan,
+  type RawCloudIphoneFact,
+  type RawPeerMacFact,
+} from "./applePlanResolver";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function baseFacts(overrides: Partial<MobilePlanFacts> = {}): MobilePlanFacts {
+  return {
+    host: {
+      readiness: "ready",
+      platform: "darwin",
+      isCloudHost: false,
+      asleepCloudLinux: false,
+      machineKey: "local-mac",
+      machineName: "MacBook Pro",
+      xcodeVersion: "27.1",
+      iosSdkVersion: "27.1",
+      hasLaneSimulator: true,
+      laneSimulatorUdid: "UDID-1",
+      detail: null,
+      ...overrides.host,
+    },
+    surface: {
+      kind: "desktop-host",
+      interactive: true,
+      chatSessionId: "chat-1",
+      ...overrides.surface,
+    },
+    fleet: {
+      ageMs: 0,
+      stale: false,
+      peers: [],
+      ...overrides.fleet,
+    },
+    cloudIphone: {
+      ageMs: 0,
+      stale: false,
+      available: true,
+      kindA: "ok",
+      kindB: "ok",
+      ratePerMin: 5,
+      rateLabel: "5 credits/min",
+      creditsLeft: 120,
+      planRulesId: "paid",
+      slotHolder: null,
+      humanHoldActive: false,
+      reason: null,
+      ...overrides.cloudIphone,
+    },
+    app: {
+      root: "/repo/app",
+      stack: "swiftui-xcode",
+      platformTargets: ["ios"],
+      bundleIdentifier: "com.example.app",
+      expoSdkMajor: null,
+      dynamicConfigState: "none",
+      capabilities: { push: false, iap: false, appGroups: false, widgets: false, icloud: false },
+      capabilityEvidence: [],
+      existingTooling: { easJson: false, matchfile: false },
+      candidateTargets: [],
+      minXcodeVersion: null,
+      reasons: [],
+      ...overrides.app,
+    },
+    asc: {
+      connected: true,
+      offHere: false,
+      teamCount: 1,
+      boundTeamId: "TEAM1",
+      boundTeamName: "Acme Inc",
+      defaultTeamId: "TEAM1",
+      defaultTeamName: "Acme Inc",
+      role: "admin",
+      multiTeamUnbound: false,
+      ...overrides.asc,
+    },
+    preferences: {
+      chatOverride: { ios: null },
+      laneDefaults: {},
+      projectDefaults: {},
+      resolved: {},
+      offlineFallbackNotice: null,
+      ...overrides.preferences,
+    },
+    physicalIphone: {
+      available: false,
+      devices: [],
+      savedUdid: null,
+      ...overrides.physicalIphone,
+    },
+    spendConsent: {
+      active: false,
+      scope: null,
+      resource: null,
+      capMinutesPerDay: null,
+      usedMinutesToday: null,
+      withinCap: false,
+      expiresAt: null,
+      expired: false,
+      ...overrides.spendConsent,
+    },
+  };
+}
+
+describe("applePlanResolver topologies & safety contracts", () => {
+  it("runs local ready Mac automatically at $0 with argv steps", () => {
+    const plan = resolveMobilePlan({ intent: "preview", facts: baseFacts() });
+    expect(plan.mode).toBe("auto");
+    expect(plan.chosen?.optionId).toBe("local-mac");
+    expect(plan.chosen?.source).toBe("auto");
+    expect(plan.fallbackOptionId).toBe("local-mac");
+    expect(plan.options[0]?.cost.kind).toBe("free");
+    expect(plan.options[0]?.steps[0]?.argv).toEqual(["daex", "apple", "launch", "--open-drawer", "--text"]);
+  });
+
+  it("classifies non-ready local Mac states accurately instead of treating them as ready", () => {
+    expect(
+      classifyMacReadiness({
+        developerDir: "/Library/Developer/CommandLineTools",
+        xcodeVersion: null,
+        xcodeStderr: "xcode-select: error: tool 'xcodebuild' requires Xcode",
+        firstLaunchOk: false,
+        iosRuntimeCount: 0,
+        minXcodeVersion: null,
+      }).readiness,
+    ).toBe("xcode-select->CLT");
+
+    expect(
+      classifyMacReadiness({
+        developerDir: "/Applications/Xcode.app/Contents/Developer",
+        xcodeVersion: "27.1",
+        xcodeStderr: "Agreeing to the Xcode/Apple SDKs license requires admin privileges",
+        firstLaunchOk: false,
+        iosRuntimeCount: 1,
+        minXcodeVersion: null,
+      }).readiness,
+    ).toBe("license-unaccepted");
+
+    expect(
+      classifyMacReadiness({
+        developerDir: "/Applications/Xcode.app/Contents/Developer",
+        xcodeVersion: "27.1",
+        xcodeStderr: "",
+        firstLaunchOk: false,
+        iosRuntimeCount: 1,
+        minXcodeVersion: null,
+      }).readiness,
+    ).toBe("first-launch-needed");
+
+    expect(
+      classifyMacReadiness({
+        developerDir: "/Applications/Xcode.app/Contents/Developer",
+        xcodeVersion: "27.1",
+        xcodeStderr: "",
+        firstLaunchOk: true,
+        iosRuntimeCount: 0,
+        minXcodeVersion: null,
+      }).readiness,
+    ).toBe("no-runtime");
+
+    expect(
+      classifyMacReadiness({
+        developerDir: "/Applications/Xcode.app/Contents/Developer",
+        xcodeVersion: "16.0",
+        xcodeStderr: "",
+        firstLaunchOk: true,
+        iosRuntimeCount: 1,
+        minXcodeVersion: "26.0",
+      }).readiness,
+    ).toBe("xcode-too-old");
+  });
+
+  it("auto-selects a single free online peer Mac over paid Cloud iPhone on Windows/Linux", () => {
+    const peers = rankPeerMacs(
+      [{ machineKey: "studio", name: "Mac Studio", online: true, sameLan: true, xcodeVersion: "27.1" }],
+      null,
+    );
+    const plan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "windows",
+          platform: "win32",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "win-1",
+          machineName: "WinPC",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: "Windows cannot run the iOS Simulator locally.",
+        },
+        fleet: { ageMs: 120, stale: false, peers },
+      }),
+    });
+    expect(plan.mode).toBe("auto");
+    expect(plan.chosen?.optionId).toBe("peer-mac:studio");
+    expect(plan.fallbackOptionId).toBe("peer-mac:studio");
+  });
+
+  it("ranks multiple Macs smartly, treats personal asleep Macs as offline, and asks cleanly", () => {
+    const rawPeers: RawPeerMacFact[] = [
+      { machineKey: "asleep-mbp", name: "Asleep MacBook", online: false, isCloudMac: false },
+      { machineKey: "macbook", name: "MacBook Air", online: true, sameLan: true, xcodeVersion: "27.1", daexVersion: "1.2.140" },
+      { machineKey: "studio", name: "Mac Studio", online: true, sameLan: true, xcodeVersion: "27.1", daexVersion: "1.2.144" },
+      { machineKey: "sim-holder", name: "Mac mini", online: true, holdsLaneSim: true, xcodeVersion: "27.1" },
+      { machineKey: "cloud-mac", name: "DAEX Cloud Mac", online: false, isCloudMac: true, sleeping: true, ratePerMin: 2 },
+    ];
+    const ranked = rankPeerMacs(rawPeers, "26.0");
+
+    expect(ranked[0]?.machineKey).toBe("sim-holder");
+    expect(ranked[1]?.machineKey).toBe("studio");
+    expect(ranked[2]?.machineKey).toBe("macbook");
+    const asleep = ranked.find((p) => p.machineKey === "asleep-mbp");
+    expect(asleep?.asleepPersonalMac).toBe(true);
+    expect(asleep?.wakeable).toBe(false);
+    const cloudMac = ranked.find((p) => p.machineKey === "cloud-mac");
+    expect(cloudMac?.wakeable).toBe(true);
+    expect(cloudMac?.billingNote).toContain("credits");
+
+    const plan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "linux",
+          platform: "linux",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "lin-1",
+          machineName: "Linux",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+        fleet: { ageMs: 50, stale: false, peers: ranked },
+      }),
+    });
+
+    expect(plan.mode).toBe("ask");
+    expect(plan.options[0]?.id).toBe("peer-mac:sim-holder");
+    expect(plan.options[0]?.recommended).toBe(true);
+    expect(plan.options.some((o) => o.id === "peer-mac:asleep-mbp")).toBe(false);
+  });
+
+  it("NEVER auto-spends Cloud credits when a saved free Mac goes offline, and auto-switches ONLY to an equal-or-cheaper free option", () => {
+    const savedPref = {
+      projectId: "p1",
+      laneId: "lane-1",
+      slot: "sim_target" as const,
+      value: "peer-mac:studio",
+      label: "Mac Studio",
+      updatedAt: "2026-12-11T00:00:00.000Z",
+      updatedBy: "device-picker" as const,
+    };
+
+    // Case A: Saved Mac Studio is offline, ONLY Cloud iPhone remains -> MUST ask, NEVER auto-spend!
+    const onlyCloudPlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "windows",
+          platform: "win32",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "win-1",
+          machineName: "WinPC",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+        fleet: {
+          ageMs: 100,
+          stale: false,
+          peers: rankPeerMacs([{ machineKey: "studio", name: "Mac Studio", online: false }], null),
+        },
+        preferences: {
+          chatOverride: { ios: null },
+          laneDefaults: { sim_target: savedPref },
+          projectDefaults: {},
+          resolved: { sim_target: { value: "peer-mac:studio", source: "lane-default" } },
+          offlineFallbackNotice: null,
+        },
+        spendConsent: {
+          // Even if spend consent exists, offline saved FREE Mac must NOT silently start spending!
+          active: true,
+          scope: "lane",
+          resource: "cloud_iphone",
+          capMinutesPerDay: 60,
+          usedMinutesToday: 0,
+          withinCap: true,
+          expiresAt: null,
+          expired: false,
+        },
+      }),
+    });
+
+    expect(onlyCloudPlan.mode).toBe("ask");
+    expect(onlyCloudPlan.chosen).toBeNull();
+    expect(onlyCloudPlan.facts.preferences.offlineFallbackNotice).toBe("Mac Studio is offline.");
+    expect(onlyCloudPlan.fallbackOptionId).toBe("stop");
+
+    // Case B: Saved Mac Studio is offline, another FREE Mac (MacBook Pro) is online -> auto-switch to free Mac!
+    const otherFreePlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "windows",
+          platform: "win32",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "win-1",
+          machineName: "WinPC",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+        fleet: {
+          ageMs: 100,
+          stale: false,
+          peers: rankPeerMacs([
+            { machineKey: "studio", name: "Mac Studio", online: false },
+            { machineKey: "mbp", name: "MacBook Pro", online: true },
+          ], null),
+        },
+        preferences: {
+          chatOverride: { ios: null },
+          laneDefaults: { sim_target: savedPref },
+          projectDefaults: {},
+          resolved: { sim_target: { value: "peer-mac:studio", source: "lane-default" } },
+          offlineFallbackNotice: null,
+        },
+      }),
+    });
+
+    expect(otherFreePlan.mode).toBe("auto");
+    expect(otherFreePlan.chosen?.optionId).toBe("peer-mac:mbp");
+    expect(otherFreePlan.facts.preferences.offlineFallbackNotice).toBe("Mac Studio is offline.");
+  });
+
+  it("NEVER offers Cloud iPhone takeover while a human holds the phone", () => {
+    const plan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "windows",
+          platform: "win32",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "win-1",
+          machineName: "WinPC",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+        cloudIphone: {
+          ageMs: 0,
+          stale: false,
+          available: true,
+          kindA: "ok",
+          kindB: "ok",
+          ratePerMin: 5,
+          rateLabel: "5 credits/min",
+          creditsLeft: 100,
+          planRulesId: "paid",
+          slotHolder: { chatSessionId: "other-chat", machineName: "Mac", active: true },
+          humanHoldActive: true,
+          reason: null,
+        },
+      }),
+    });
+
+    expect(plan.mode).toBe("block");
+    expect(plan.block?.code).toBe("cloud_iphone_human_hold");
+    expect(plan.options.some((o) => o.id === "cloud-iphone")).toBe(false);
+  });
+
+  it("enforces Free plan Kind A vs Kind B and iPhone/iPad platform restrictions", () => {
+    const winHost = {
+      readiness: "windows" as const,
+      platform: "win32" as const,
+      isCloudHost: false,
+      asleepCloudLinux: false,
+      machineKey: "win-1",
+      machineName: "WinPC",
+      xcodeVersion: null,
+      iosSdkVersion: null,
+      hasLaneSimulator: false,
+      laneSimulatorUdid: null,
+      detail: null,
+    };
+    const freeCloud = {
+      ageMs: 0,
+      stale: false,
+      available: true,
+      kindA: "ok" as const,
+      kindB: "plan-refused" as const,
+      ratePerMin: 5,
+      rateLabel: "5 credits/min",
+      creditsLeft: 20,
+      planRulesId: "free" as const,
+      slotHolder: null,
+      humanHoldActive: false,
+      reason: null,
+    };
+
+    // Free plan + expo-go-compatible -> Kind A allowed (with ask)
+    const expoGoPlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: winHost,
+        cloudIphone: freeCloud,
+        app: { ...baseFacts().app, stack: "expo-go-compatible", platformTargets: ["ios"] },
+      }),
+    });
+    expect(expoGoPlan.mode).toBe("ask");
+    expect(expoGoPlan.options.some((o) => o.id === "cloud-iphone")).toBe(true);
+    expect(expoGoPlan.fallbackOptionId).toBe("stop");
+
+    // Free plan + native-expo -> Kind B refused -> blocked cleanly
+    const nativePlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: winHost,
+        cloudIphone: freeCloud,
+        app: { ...baseFacts().app, stack: "native-expo", platformTargets: ["ios"] },
+      }),
+    });
+    expect(nativePlan.mode).toBe("block");
+    expect(nativePlan.block?.code).toBe("cloud_build_plan_required");
+
+    // Paid plan + watchOS-only app -> Cloud iPhone ineligible
+    const watchPlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: winHost,
+        app: { ...baseFacts().app, stack: "swiftui-xcode", platformTargets: ["watchos"] },
+      }),
+    });
+    expect(watchPlan.mode).toBe("block");
+    expect(watchPlan.block?.code).toBe("platform_requires_mac");
+  });
+
+  it("ensures headless fallbackOptionId NEVER quietly spends credits", () => {
+    const plan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "linux",
+          platform: "linux",
+          isCloudHost: false,
+          asleepCloudLinux: false,
+          machineKey: "lin-1",
+          machineName: "Linux",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+        surface: { kind: "headless", interactive: false, chatSessionId: null },
+      }),
+    });
+    expect(plan.mode).toBe("ask");
+    expect(plan.fallbackOptionId).toBe("stop");
+    expect(plan.chosen).toEqual({ optionId: "stop", source: "headless-fallback" });
+  });
+
+  it("flags plan_stale when --plan <planId> no longer matches current facts and omits relaunch links from share", () => {
+    const initial = resolveMobilePlan({ intent: "share", facts: baseFacts() });
+    expect(JSON.stringify(initial)).not.toContain("relaunch");
+
+    const updated = resolveMobilePlan({
+      intent: "share",
+      facts: baseFacts({ asc: { ...baseFacts().asc, connected: false } }),
+      requestedPlanId: initial.planId,
+    });
+    expect(updated.stale?.code).toBe("plan_stale");
+    expect(updated.stale?.requestedPlanId).toBe(initial.planId);
+    expect(updated.planId).not.toBe(initial.planId);
+  });
+
+  it("reports asleep Cloud Linux host cleanly without waking", () => {
+    const plan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: {
+          readiness: "cloud-linux",
+          platform: "linux",
+          isCloudHost: true,
+          asleepCloudLinux: true,
+          machineKey: "cloud-lin-1",
+          machineName: "Cloud Box",
+          xcodeVersion: null,
+          iosSdkVersion: null,
+          hasLaneSimulator: false,
+          laneSimulatorUdid: null,
+          detail: null,
+        },
+      }),
+    });
+    expect(plan.mode).toBe("block");
+    expect(plan.block?.code).toBe("cloud_host_asleep");
+  });
+});
+
+describe("applePlanAppDetect: IAP, Push, Widgets, dynamic app.config.ts, monorepo", () => {
+  it("detects IAP dependencies (without entitlements), Push, Widgets, App Groups, iCloud, eas.json, and Matchfile", async () => {
+    const dir = makeTempDir("apple-plan-detect-");
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({
+        name: "shop-app",
+        dependencies: {
+          expo: "~54.0.0",
+          "react-native-iap": "^12.0.0",
+          "expo-apple-targets": "^2.0.0",
+          "expo-notifications": "^0.29.0",
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(dir, "eas.json"), "{}");
+    fs.mkdirSync(path.join(dir, "fastlane"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "fastlane", "Matchfile"), "git_url('https://example.com')");
+    fs.writeFileSync(
+      path.join(dir, "App.entitlements"),
+      "<plist><dict><key>com.apple.security.application-groups</key><array><string>group.com.example</string></array><key>com.apple.developer.icloud-services</key><array/></dict></plist>",
+    );
+
+    const app = await detectAppleAppFact({ rootPath: dir });
+    expect(app.stack).toBe("native-expo");
+    expect(app.capabilities.iap).toBe(true);
+    expect(app.capabilities.push).toBe(true);
+    expect(app.capabilities.widgets).toBe(true);
+    expect(app.capabilities.appGroups).toBe(true);
+    expect(app.capabilities.icloud).toBe(true);
+    expect(app.existingTooling.easJson).toBe(true);
+    expect(app.existingTooling.matchfile).toBe(true);
+  });
+
+  it("marks dynamic app.config.ts as unknown when node_modules is absent, and introspects when present", async () => {
+    const dir = makeTempDir("apple-plan-dyn-");
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    fs.writeFileSync(path.join(dir, "app.config.ts"), "export default () => ({ name: process.env.APP_NAME });");
+
+    const introspector = vi.fn(async () => ({
+      bundleIdentifier: "com.acme.dynamic",
+      plugins: ["expo-notifications"],
+      entitlements: { "aps-environment": "production" },
+      supportsTablet: true,
+    }));
+
+    const withoutModules = await detectAppleAppFact({ rootPath: dir, introspectDynamicConfig: introspector });
+    expect(withoutModules.dynamicConfigState).toBe("unknown");
+    expect(introspector).not.toHaveBeenCalled();
+
+    fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+    const withModules = await detectAppleAppFact({ rootPath: dir, introspectDynamicConfig: introspector });
+    expect(withModules.dynamicConfigState).toBe("introspected");
+    expect(withModules.bundleIdentifier).toBe("com.acme.dynamic");
+    expect(withModules.capabilities.push).toBe(true);
+    expect(withModules.platformTargets).toContain("ipados");
+  });
+});
+
+describe("applePlanPrefs synced CRR table, precedence, agent write block, and --ask card", () => {
+  it("enforces chat > lane > project precedence, blocks agent writes, and persists human card picks", async () => {
+    const dir = makeTempDir("apple-plan-db-");
+    const db = await openKvDb(path.join(dir, "ade.db"), {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    } as Parameters<typeof openKvDb>[1]);
+    try {
+      const store = createApplePlanPrefsStore({ db });
+
+      // Agent writes MUST be refused
+      expect(() =>
+        store.setPreference(
+          { projectId: "proj-1", laneId: "lane-1", slot: "sim_target", value: "cloud-iphone" },
+          { writer: "device-picker", agentCaller: true },
+        ),
+      ).toThrow(ApplePlanPreferenceWriteDeniedError);
+
+      expect(() =>
+        store.setSpendConsent(
+          { projectId: "proj-1", laneId: "lane-1", resource: "cloud_iphone", capMinutesPerDay: 60 },
+          { writer: "plan-ask-card", agentCaller: true },
+        ),
+      ).toThrow(ApplePlanPreferenceWriteDeniedError);
+
+      // Human writes succeed and honor chat > lane > project precedence
+      store.setPreference(
+        { projectId: "proj-1", laneId: null, slot: "sim_target", value: "peer-mac:proj-mac", label: "Project Mac" },
+        { writer: "device-picker" },
+      );
+      expect(store.getPreferences({ projectId: "proj-1", laneId: "lane-1" }).resolved.sim_target).toEqual({
+        value: "peer-mac:proj-mac",
+        source: "project-default",
+        label: "Project Mac",
+      });
+
+      store.setPreference(
+        { projectId: "proj-1", laneId: "lane-1", slot: "sim_target", value: "peer-mac:lane-mac", label: "Lane Mac" },
+        { writer: "question-card" },
+      );
+      expect(store.getPreferences({ projectId: "proj-1", laneId: "lane-1" }).resolved.sim_target).toEqual({
+        value: "peer-mac:lane-mac",
+        source: "lane-default",
+        label: "Lane Mac",
+      });
+
+      expect(
+        store.getPreferences({ projectId: "proj-1", laneId: "lane-1", chatIosOverride: "ios@cloud" }).resolved.sim_target,
+      ).toEqual({
+        value: "ios@cloud",
+        source: "chat-override",
+        label: null,
+      });
+
+      // Spend consent expiry and cap enforcement
+      store.setSpendConsent(
+        {
+          projectId: "proj-1",
+          laneId: "lane-1",
+          resource: "cloud_iphone",
+          capMinutesPerDay: 30,
+          expiresAt: "2020-01-01T00:00:00.000Z",
+        },
+        { writer: "plan-ask-card" },
+      );
+      const expired = store.getSpendConsent({ projectId: "proj-1", laneId: "lane-1", resource: "cloud_iphone" });
+      expect(expired.active).toBe(false);
+      expect(expired.expired).toBe(true);
+
+      // End-to-end --ask flow: card is user-only, saves pref + spend consent on accept
+      const appDir = makeTempDir("apple-plan-ask-app-");
+      fs.writeFileSync(path.join(appDir, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+
+      let seenMetadata: Record<string, unknown> | undefined;
+      const resolver = createApplePlanResolver({
+        projectId: "proj-2",
+        projectRoot: appDir,
+        prefs: store,
+        probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
+        probeFleet: async () => [],
+        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
+          available: true,
+          kindA: "ok",
+          kindB: "ok",
+          ratePerMin: 5,
+          rateLabel: "5 credits/min",
+          creditsLeft: 80,
+          planRulesId: "paid",
+          slotHolder: null,
+          humanHoldActive: false,
+          usedMinutesToday: 0,
+          reason: null,
+        }),
+        requestChatInput: async (req) => {
+          seenMetadata = req.providerMetadata;
+          const answers = {
+            [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
+            [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["lane"],
+            [APPLE_PLAN_SPEND_CAP_QUESTION_ID]: ["45"],
+          };
+          await req.beforeAccept?.(answers);
+          return { decision: "accept", answers, responseText: null };
+        },
+      });
+
+      const asked = await resolver.plan({
+        intent: "preview",
+        ask: true,
+        laneId: "lane-2",
+        chatSessionId: "chat-2",
+      });
+
+      expect(isUserOnlyConsentCard(seenMetadata)).toBe(true);
+      // Card metadata must contain zero internal jargon
+      const cardJson = JSON.stringify(seenMetadata ?? {});
+      expect(cardJson).not.toMatch(/\bKind A\b|\bKind B\b|\bNoMac\b|\bRevyl\b/i);
+      expect(asked.chosen).toEqual({
+        optionId: "cloud-iphone",
+        source: "user-card",
+        remembered: true,
+        spendConsentGranted: true,
+      });
+
+      // Subsequent plan on same lane now auto-runs within the 45 min/day spend consent!
+      const followUp = await resolver.plan({
+        intent: "preview",
+        ask: false,
+        laneId: "lane-2",
+        chatSessionId: "chat-2",
+      });
+      expect(followUp.mode).toBe("auto");
+      expect(followUp.chosen?.optionId).toBe("cloud-iphone");
+      expect(followUp.chosen?.source).toBe("saved-pref");
+
+      // "Just this once" MUST NOT grant 30-day spend consent or auto-approve the next call!
+      const onceResolver = createApplePlanResolver({
+        projectId: "proj-once",
+        projectRoot: appDir,
+        prefs: store,
+        probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
+        probeFleet: async () => [],
+        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
+          available: true,
+          kindA: "ok",
+          kindB: "ok",
+          ratePerMin: 5,
+          rateLabel: "5 credits/min",
+          creditsLeft: 80,
+          planRulesId: "paid",
+          slotHolder: null,
+          humanHoldActive: false,
+          usedMinutesToday: 0,
+          reason: null,
+        }),
+        requestChatInput: async (req) => {
+          const answers = {
+            [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
+            [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["once"],
+            [APPLE_PLAN_SPEND_CAP_QUESTION_ID]: ["60"],
+          };
+          await req.beforeAccept?.(answers);
+          return { decision: "accept", answers, responseText: null };
+        },
+      });
+      const onceResult = await onceResolver.plan({
+        intent: "preview",
+        ask: true,
+        laneId: "lane-once",
+        chatSessionId: "chat-once",
+      });
+      expect(onceResult.chosen).toEqual({
+        optionId: "cloud-iphone",
+        source: "user-card",
+        remembered: false,
+        spendConsentGranted: false,
+      });
+      const afterOnce = await onceResolver.plan({
+        intent: "preview",
+        ask: false,
+        laneId: "lane-once",
+        chatSessionId: "chat-once",
+      });
+      expect(afterOnce.mode).toBe("ask");
+
+      // Unknown daily usage fails closed (never bypasses daily cap)
+      store.setSpendConsent(
+        { projectId: "proj-cap", laneId: "lane-cap", resource: "cloud_mac", capMinutesPerDay: 30 },
+        { writer: "plan-ask-card" },
+      );
+      expect(
+        store.getSpendConsent({ projectId: "proj-cap", laneId: "lane-cap", resource: "cloud_mac", usedMinutesToday: null }).active,
+      ).toBe(false);
+
+      // Personal Mac named "cloud" must NEVER emit `--machine cloud` or `ios@cloud`
+      const macNamedCloud = resolveMobilePlan({
+        intent: "preview",
+        facts: baseFacts({
+          host: {
+            readiness: "windows",
+            platform: "win32",
+            isCloudHost: false,
+            asleepCloudLinux: false,
+            machineKey: "win-1",
+            machineName: "WinPC",
+            xcodeVersion: null,
+            iosSdkVersion: null,
+            hasLaneSimulator: false,
+            laneSimulatorUdid: null,
+            detail: null,
+          },
+          fleet: {
+            ageMs: 0,
+            stale: false,
+            peers: rankPeerMacs([{ machineKey: "mk-personal-1", name: "cloud", online: true }], null),
+          },
+        }),
+      });
+      expect(macNamedCloud.mode).toBe("auto");
+      const allArgs = macNamedCloud.options[0]?.steps.flatMap((s) => s.argv) ?? [];
+      expect(allArgs).not.toContain("ios@cloud");
+      expect(allArgs).toContain("mk-personal-1");
+
+      // Path traversal outside workspace root is rejected
+      const escaped = await detectAppleAppFact({ rootPath: appDir, explicitSubpath: "../../etc" });
+      expect(escaped.stack).toBe("other");
+      expect(escaped.reasons[0]).toMatch(/escapes the workspace root/i);
+    } finally {
+      db.close();
+    }
+  });
+});

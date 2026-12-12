@@ -12489,6 +12489,17 @@ const adeBridge = {
       callIosSimulatorActionOr<{ ok: boolean }>(pin, "renderComplete", { args }, () => ipcRenderer.invoke(IPC.iosSimulatorRenderComplete, args)),
     getDuoModel: (pin?: OpenProjectBinding | null): Promise<AppleDuoModelResult> =>
       callIosSimulatorActionOr<AppleDuoModelResult>(pin, "getDuoModel", {}, () => ipcRenderer.invoke(IPC.iosSimulatorGetDuoModel)),
+    setPlanPreference: (
+      args: {
+        slot: string;
+        value: string;
+        laneId?: string | null;
+        label?: string | null;
+        writer?: "device-picker" | "question-card" | "plan-ask-card";
+      },
+      pin?: OpenProjectBinding | null,
+    ): Promise<unknown> =>
+      callIosSimulatorActionOr(pin, "setPlanPreference", { args }, async () => null),
     /**
      * The helper's own scroll gesture, by viewport direction.
      *

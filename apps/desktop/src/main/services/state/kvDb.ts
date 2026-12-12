@@ -5475,6 +5475,33 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   // created before either column still matches the `create table` above.
   safeAddColumn(db, "alter table usage_machine_rollup_meta add column content_digest text not null default ''");
   safeAddColumn(db, "alter table usage_machine_rollup_meta add column source_window text not null default ''");
+
+  // Synced Apple / mobile routing preferences and separate spend consents
+  // (written only by human question-card picks or the desktop Apple device
+  // picker, never directly by an agent). CRR-replicated across machines:
+  // composite PK only, payload stored in a SINGLE atomic JSON column so
+  // cr-sqlite column-level LWW can never tear a preference value from its
+  // label or recombine one replica's spend cap with another replica's expiry!
+  db.run(`
+    create table if not exists apple_plan_preferences (
+      project_id text not null,
+      lane_scope text not null,
+      slot text not null,
+      entry_json text not null default '',
+      primary key (project_id, lane_scope, slot)
+    )
+  `);
+  db.run("create index if not exists idx_apple_plan_preferences_project on apple_plan_preferences(project_id, lane_scope)");
+  db.run(`
+    create table if not exists apple_spend_consents (
+      project_id text not null,
+      lane_scope text not null,
+      resource text not null,
+      grant_json text not null default '',
+      primary key (project_id, lane_scope, resource)
+    )
+  `);
+  db.run("create index if not exists idx_apple_spend_consents_project on apple_spend_consents(project_id, lane_scope)");
 }
 
 function loadCrsqlite(db: DatabaseSyncType, extensionPath: string): void {

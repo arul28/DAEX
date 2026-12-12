@@ -671,6 +671,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
+      "plan", "getPlanPreferences",
     ],
     write: [
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
@@ -686,6 +687,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "closeDevice", "deviceDeleteInstalled", "runtimeInstall", "runtimeInstallCancel",
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
       "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter", "release",
+      "setPlanPreference", "clearPlanPreference", "setSpendConsent", "clearSpendConsent",
     ],
   },
   mac_desktop: {

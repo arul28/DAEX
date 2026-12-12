@@ -719,6 +719,14 @@ import {
   shapeAppleLeaseAnswer,
   xcodeGenNote,
 } from "./cliAppleFormat";
+import {
+  applePlanHelpText,
+  extractApplePlanSubArgs,
+  formatApplePlanText,
+  isApplePlanCommand,
+  parseApplePlanArgs,
+  stripApplePlanMachineFlags,
+} from "./cliApplePlan";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -1207,6 +1215,7 @@ export type FormatterId =
   | "apple-lease"
   | "apple-install"
   | "apple-window"
+  | "apple-plan"
   | "ios-sim-snapshot"
   | "ios-sim-selection"
   | "ios-sim-preview"
@@ -18631,6 +18640,7 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   status: "expo-status",
   stop: "expo-stop",
   skills: "expo-skills",
+  plan: "plan",
 };
 
 /** Flags of `daex expo` that take a value, so the value is never read as the verb. */
@@ -18660,6 +18670,42 @@ function buildIosSimulatorPlan(
   globalProjectRoot: string | null = null,
   targetMachine: string | null = null,
 ): CliPlan {
+  const planSubArgs = extractApplePlanSubArgs(args);
+  if (planSubArgs !== null) {
+    let parsedPlan;
+    try {
+      parsedPlan = parseApplePlanArgs(planSubArgs);
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (parsedPlan.help) return { kind: "help", text: applePlanHelpText() };
+    const claimForPlan = readToolClaimArgs([]);
+    const effectiveLaneId = parsedPlan.laneId ?? asString(claimForPlan.laneId) ?? null;
+    const chatSessionId = asString(claimForPlan.chatSessionId) ?? process.env.DAEX_CHAT_SESSION_ID?.trim() ?? process.env.ADE_CHAT_SESSION_ID?.trim() ?? null;
+    return {
+      kind: "execute",
+      label: `apple plan ${parsedPlan.intent}`,
+      formatter: "apple-plan",
+      ...(parsedPlan.ask ? { minTimeoutMs: 30 * 60_000 } : {}),
+      steps: [
+        actionStep(
+          "result",
+          "ios_simulator",
+          "plan",
+          {
+            intent: parsedPlan.intent,
+            ask: parsedPlan.ask,
+            ...(parsedPlan.path ? { path: parsedPlan.path } : {}),
+            ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
+            ...(chatSessionId ? { chatSessionId } : {}),
+            ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
+            ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
+          },
+          proofCallerRootArgs(),
+        ),
+      ],
+    };
+  }
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
     return { kind: "help", text: buildIosSimulatorHelp(args) };
@@ -46278,6 +46324,8 @@ function formatTextOutput(
       return formatAppleInstall(value);
     case "apple-window":
       return formatAppleWindow(value);
+    case "apple-plan":
+      return formatApplePlanText(value);
     case "apple-device-promote":
       return formatAppleDevicePromote(value);
     case "apple-derived-data":
@@ -49207,18 +49255,30 @@ async function runCli(
 ): Promise<{ output: string; exitCode: number }> {
   const typed = parseCliArgs(argv);
   const showHere = deviceShowCommandHere(typed.command);
+  const planHere = isApplePlanCommand(typed.command);
   // A device command with no --machine and no --lane follows the chat's
-  // device choice (`ade devices use`), exactly as --machine would; `show` stays here.
+  // device choice (`ade devices use`), exactly as --machine would; `show` and `plan` stay here.
   const { parsed: chosen, cloudIphone } = showHere
     ? { parsed: { ...typed, command: showHere, options: { ...typed.options, machine: null, allMachines: false } }, cloudIphone: false }
-    : await withChatDeviceChoice(typed);
+    : planHere
+      ? {
+          parsed: {
+            ...typed,
+            command: stripApplePlanMachineFlags(typed.command),
+            options: { ...typed.options, machine: null, allMachines: false },
+          },
+          cloudIphone: false,
+        }
+      : await withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudVerbCommand = cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
-    ? chosen.command.slice(1)
-    : cloudMachineAppleCommand(chosen.command);
+  const cloudVerbCommand = planHere
+    ? null
+    : cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
+      ? chosen.command.slice(1)
+      : cloudMachineAppleCommand(chosen.command);
   if (cloudVerbCommand) {
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);

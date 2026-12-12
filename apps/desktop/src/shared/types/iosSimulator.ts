@@ -161,6 +161,8 @@ export const APPLE_AGENT_ACTIONS = [
   /* Discovery. `getStatus` is the one-shot answer: platform, helper, lane
      device, stream, recording, and this list. */
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
   "listLaunchTargets",
   "claim",
@@ -354,6 +356,11 @@ export const APPLE_USER_ONLY_ACTIONS = [
   "xcodeRunFirstLaunch",
   /* Files a 3D render the pane drew; agents render through `requestRender`. */
   "attachRenderProof",
+  /* Synced Apple routing preferences & spend consents: human-only (card or picker). */
+  "setPlanPreference",
+  "clearPlanPreference",
+  "setSpendConsent",
+  "clearSpendConsent",
 ] as const;
 
 /** The live recording, as `getStatus` reports it. */

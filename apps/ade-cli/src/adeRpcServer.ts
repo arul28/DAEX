@@ -5501,6 +5501,8 @@ export function scopeTrustedChatlessMacDesktopAdeActionArgs(
 /** `ios_simulator` reads an agent may make without a lane: listings and status. */
 const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
   "listLaunchTargets",
   "deviceList",

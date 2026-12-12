@@ -11920,6 +11920,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
+      setPlanPreference: resolvedArg(null as any),
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
       attachRenderProof: resolvedArg({ proofArtifactId: null } as any),

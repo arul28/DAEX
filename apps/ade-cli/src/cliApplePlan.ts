@@ -1,0 +1,275 @@
+import {
+  isMobilePlanIntent,
+  MOBILE_PLAN_INTENTS,
+  type MobilePlan,
+  type MobilePlanIntent,
+} from "../../desktop/src/shared/applePlan";
+import { BRAND } from "../../desktop/src/shared/brand";
+import { quoteShellArg } from "../../desktop/src/shared/shell";
+
+/**
+ * Dedicated CLI module for `daex apple plan <preview|my-iphone|share|ship|test> [--ask]`
+ * (and alias `daex expo plan ...`). Kept separate from `cli.ts` so merge
+ * conflicts stay near zero across parallel Mobile v2 lanes.
+ */
+
+export type ApplePlanParsedArgs = {
+  intent: MobilePlanIntent;
+  ask: boolean;
+  path: string | null;
+  laneId: string | null;
+  planId: string | null;
+  timeoutMs: number | null;
+  help: boolean;
+};
+
+const PLAN_LEADING_VALUE_FLAGS = new Set([
+  "--lane",
+  "--lane-id",
+  "--path",
+  "--plan",
+  "--project-root",
+  "--machine",
+  "--timeout-ms",
+]);
+
+export function applePlanHelpText(): string {
+  return [
+    `${BRAND.NAME} — Apple & Mobile Capability Planner`,
+    "",
+    "Usage:",
+    `  $ ${BRAND.CLI} apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]`,
+    `  $ ${BRAND.CLI} expo plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]`,
+    "",
+    "Options:",
+    "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
+    "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
+    "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
+    "  --timeout-ms <ms> How long `--ask` waits for an answer",
+    "  --json / --text   Machine-readable MobilePlan JSON or compact human summary",
+  ].join("\n");
+}
+
+/**
+ * True when a top-level `daex apple plan ...` or `daex expo plan ...` command
+ * is being invoked. Used by `cli.ts` to ensure `plan` always runs on the chat's
+ * own brain instead of being hijacked by `ios@cloud` or waking a sleeping box.
+ */
+export function isApplePlanCommand(command: readonly string[]): boolean {
+  const first = command[0]?.toLowerCase() ?? "";
+  if (first !== "apple" && first !== "expo" && first !== "ios" && first !== "ios-sim" && first !== "simulator") {
+    return false;
+  }
+  const rest = command.slice(1);
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i]!;
+    if (token === "--") break;
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && PLAN_LEADING_VALUE_FLAGS.has(token)) {
+        i += 1;
+      }
+      continue;
+    }
+    return token.toLowerCase() === "plan";
+  }
+  return false;
+}
+
+/**
+ * Strips any trailing `--machine <val>` / `--machine=<val>` / `--all-machines`
+ * flags from a `daex apple plan` / `daex expo plan` command so a second
+ * targeting pass can never forward `plan` to or wake a sleeping cloud computer.
+ */
+export function stripApplePlanMachineFlags(command: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < command.length; i += 1) {
+    const token = command[i]!;
+    if (token === "--") {
+      out.push(...command.slice(i));
+      break;
+    }
+    if (token === "--machine" || token === "-m") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--machine=") || token === "--all-machines") {
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+/**
+ * Extracts the `plan` token and remaining args even when flags precede `plan`
+ * (e.g. `daex apple --lane l1 plan preview --ask`). Returns null when `plan`
+ * is not the first standalone positional verb.
+ */
+export function extractApplePlanSubArgs(args: readonly string[]): string[] | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") return null;
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && PLAN_LEADING_VALUE_FLAGS.has(token)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.toLowerCase() !== "plan") return null;
+    return [...args.slice(0, i), ...args.slice(i + 1)];
+  }
+  return null;
+}
+
+export function parseApplePlanArgs(
+  rawArgs: readonly string[],
+  defaults: { laneId?: string | null; chatSessionId?: string | null } = {},
+): ApplePlanParsedArgs {
+  let intent: MobilePlanIntent | null = null;
+  let ask = false;
+  let appPath: string | null = null;
+  let laneId: string | null = defaults.laneId ?? null;
+  let planId: string | null = null;
+  let timeoutMs: number | null = null;
+  let help = false;
+
+  const takeValue = (args: readonly string[], idx: number, flag: string): { value: string; nextIdx: number } => {
+    const eq = flag.indexOf("=");
+    if (eq >= 0) {
+      const val = flag.slice(eq + 1);
+      if (!val) throw new Error(`${flag.slice(0, eq)} requires a non-empty value.`);
+      return { value: val, nextIdx: idx };
+    }
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith("-")) {
+      throw new Error(`${flag} requires a value.`);
+    }
+    return { value: next, nextIdx: idx + 1 };
+  };
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const token = rawArgs[i]!;
+    if (token === "--help" || token === "-h") {
+      help = true;
+      continue;
+    }
+    if (token === "--ask") {
+      ask = true;
+      continue;
+    }
+    if (token === "--path" || token.startsWith("--path=")) {
+      const taken = takeValue(rawArgs, i, token);
+      appPath = taken.value.trim() || null;
+      i = taken.nextIdx;
+      continue;
+    }
+    if (token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id=")) {
+      const taken = takeValue(rawArgs, i, token);
+      laneId = taken.value.trim() || null;
+      i = taken.nextIdx;
+      continue;
+    }
+    if (token === "--plan" || token.startsWith("--plan=")) {
+      const taken = takeValue(rawArgs, i, token);
+      planId = taken.value.trim() || null;
+      i = taken.nextIdx;
+      continue;
+    }
+    if (token === "--timeout-ms" || token.startsWith("--timeout-ms=")) {
+      const taken = takeValue(rawArgs, i, token);
+      const parsed = Number(taken.value);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error("--timeout-ms must be a positive number.");
+      }
+      timeoutMs = Math.round(parsed);
+      i = taken.nextIdx;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      throw new Error(`Unknown option '${token}' for '${BRAND.CLI} apple plan'. Run '${BRAND.CLI} apple plan --help'.`);
+    }
+    const lower = token.toLowerCase();
+    if (!intent) {
+      if (!isMobilePlanIntent(lower)) {
+        throw new Error(`Unknown plan intent '${token}'. Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
+      }
+      intent = lower;
+    } else {
+      throw new Error(`Unexpected extra argument '${token}'. Usage: ${BRAND.CLI} apple plan <${MOBILE_PLAN_INTENTS.join("|")}> [--ask]`);
+    }
+  }
+
+  return {
+    intent: intent ?? "preview",
+    ask,
+    path: appPath,
+    laneId,
+    planId,
+    timeoutMs,
+    help,
+  };
+}
+
+function formatArgv(argv: readonly string[]): string {
+  return argv
+    .map((part) => (/^[\w@%+=:,./\\-]+$/.test(part) ? part : quoteShellArg(part, { platform: process.platform })))
+    .join(" ");
+}
+
+export function formatApplePlanText(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return String(raw ?? "");
+  const plan = raw as Partial<MobilePlan>;
+  const lines: string[] = [];
+
+  if (plan.stale?.code === "plan_stale") {
+    lines.push(`Plan stale (${plan.stale.requestedPlanId}): ${plan.stale.message}`);
+  }
+
+  const modeTag = plan.mode ? plan.mode.toUpperCase() : "PLAN";
+  lines.push(`[${modeTag}] ${plan.intent ?? "preview"} (${plan.planId ?? "unknown"})`);
+  if (plan.why) lines.push(plan.why);
+
+  if (plan.block) {
+    lines.push("");
+    lines.push(`Blocked (${plan.block.code}): ${plan.block.message}`);
+    for (const step of plan.block.nextSteps ?? []) {
+      lines.push(`  - ${step}`);
+    }
+    return lines.join("\n");
+  }
+
+  const chosenOption = plan.chosen?.optionId
+    ? (plan.options ?? []).find((o) => o.id === plan.chosen?.optionId) ?? null
+    : null;
+
+  if (plan.chosen?.declined) {
+    lines.push("");
+    lines.push("Choice declined — stopped without running any command.");
+    return lines.join("\n");
+  }
+
+  if (chosenOption) {
+    lines.push("");
+    lines.push(`Chosen: ${chosenOption.label}${plan.chosen?.remembered ? " (saved)" : ""}`);
+    if (chosenOption.steps.length > 0) {
+      lines.push("Next steps:");
+      for (const step of chosenOption.steps) {
+        lines.push(`  $ ${formatArgv(step.argv)}`);
+      }
+    }
+    for (const caveat of chosenOption.caveats) {
+      lines.push(`Note: ${caveat}`);
+    }
+  } else if ((plan.options ?? []).length > 0) {
+    lines.push("");
+    lines.push("Options:");
+    for (const opt of plan.options ?? []) {
+      const rec = opt.recommended ? " (Recommended)" : "";
+      lines.push(`  - [${opt.id}] ${opt.label}${rec} — ${opt.subtitle}`);
+    }
+    lines.push(`Fallback (headless): ${plan.fallbackOptionId ?? "stop"}`);
+  }
+
+  return lines.join("\n");
+}

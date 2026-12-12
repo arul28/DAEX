@@ -461,6 +461,9 @@ import type { createLaneService } from "../../../../desktop/src/main/services/la
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
+import { isApplePlanPrefSlot } from "../../../../desktop/src/shared/applePlan";
+import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
+import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
@@ -7675,6 +7678,26 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
 }
 
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  // Always registered (even on Windows/Linux where `appleDeviceService` is null)
+  // so Web/remote device-picker picks persist into the synced CRR preference table.
+  register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`apple.setPlanPreference requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error("apple.setPlanPreference requires a human writer.");
+    }
+    const value = requireString(record.value, "apple.setPlanPreference requires value.");
+    const laneId = asTrimmedString(record.laneId) ?? null;
+    const label = asTrimmedString(record.label) ?? null;
+    const projectId = args.projectRoot ? deriveProjectId(args.projectRoot) : "default";
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
+  });
+
   const service = args.appleDeviceService;
   if (!service) return;
   const entries = createAppleRemoteCommandHandlers({
