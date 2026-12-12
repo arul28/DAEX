@@ -377,7 +377,11 @@ export function buildCloudAccountStatus(input: {
   const catalog = cloudCatalogOf(account);
   const tiers = cloudTiers(catalog);
   const deletesAt = new Map((account?.dueForDeletion ?? []).map((entry) => [entry.instanceId, new Date(entry.deletesAt).toISOString()]));
-  const macOffer = cloudMacOfferOf(account);
+  const offer = cloudMacOfferOf(account);
+  const ad = offer?.adCreditMilliPerMinute;
+  // A Mac always costs credits. Match cloudMacTimeAt for malformed discounts.
+  const macOffer = offer && ad != null && !(ad > 0 && ad < offer.creditMilliPerMinute)
+    ? { ...offer, adCreditMilliPerMinute: undefined } : offer;
   const lanes: CloudStatusComputer[] = (result.machines as CloudLaneMachine[]).map((box) => {
     if (box.os === "mac") {
       const phase = cloudMacPhaseOf(box.mac, box.status);
@@ -437,7 +441,7 @@ export function buildCloudAccountStatus(input: {
   const phone = part.phone?.access === "on" ? part.phone : null;
   const words = cloudUnitWords(account);
   const ads = cloudAdsViewOf(account);
-  const macMilli = ads?.available && ads.on ? macOffer?.adCreditMilliPerMinute ?? macOffer?.creditMilliPerMinute : macOffer?.creditMilliPerMinute;
+  const macAdMilli = ads?.available && ads.on ? macOffer?.adCreditMilliPerMinute : null;
   return {
     canStartLane,
     credits: account ? { iphonePerMinute: words.phoneMilliPerMinute / 1000 } : null,
@@ -484,7 +488,7 @@ export function buildCloudAccountStatus(input: {
             label: macOffer.label,
             shape: cloudMacShapeText(macOffer),
             ratePerMinute: macOffer.creditMilliPerMinute / 1000,
-            creditsPerMinute: (macMilli ?? macOffer.creditMilliPerMinute) * words.scale / 1000,
+            creditsPerMinute: (macAdMilli ?? macOffer.creditMilliPerMinute) * words.scale / 1000,
             rate: cloudMacRateText(macOffer, words, ads),
             timeLeft: account ? cloudMacTimeAt(macOffer, cloudHoursLeftMilli(account), ads) : null,
             startsIn: CLOUD_MAC_START_WORDS,

@@ -626,6 +626,14 @@ type RootScope = {
   laneId?: string | null;
 };
 
+/** A planner can send a peer an app directory relative to its work copy.
+ * Keep ordinary --project Xcode paths on the existing container path. */
+function nativeAppFolder(root: string, projectPath?: string | null): string | null {
+  const folder = projectPath?.trim();
+  if (!folder?.endsWith("/") || /\.(?:xcodeproj|xcworkspace)\/+$/i.test(folder)) return null;
+  return appleWorkspacePath(root, folder);
+}
+
 type ResolvedLaunchTarget = {
   target: IosSimulatorLaunchTarget;
   projectPath: string | null;
@@ -5584,7 +5592,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     });
     let currentStep: IosSimulatorLaunchStepId = "resolve-device";
     try {
-      const projectRoot = await resolveScopedRoot(launchArgs);
+      const scopeRoot = await resolveScopedRoot(launchArgs);
+      const folder = nativeAppFolder(scopeRoot, launchArgs.projectPath);
+      const projectRoot = folder ?? scopeRoot;
+      if (folder) launchArgs = { ...launchArgs, projectRoot, projectPath: null };
       // Validate before evicting: a force launch that cannot find its device or
       // target must not leave the user with no simulator session at all.
       let preflightDevice: IosSimulatorDevice | null = null;
@@ -8455,7 +8466,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleRunTestsResult> => {
-    const projectRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
+    const projectRoot = folder ?? scopeRoot;
+    if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);

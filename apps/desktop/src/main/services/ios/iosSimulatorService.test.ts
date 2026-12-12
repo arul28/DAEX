@@ -708,6 +708,15 @@ describe("iosSimulatorService lane-correct build root", () => {
       const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, build: true });
       expect(rescued.buildRoot).toBe(projectRoot);
       expect(builds[0]?.cwd).toBe(projectRoot);
+
+      // A peer receives the selected folder relative to its own checkout.
+      const mobile = path.join(projectRoot, "mobile");
+      writeMinimalXcodeProject(mobile, "Nested");
+      const nested = await service.launch({ laneId: "lane-known", projectPath: "mobile/", build: true });
+      expect(nested.buildRoot).toBe(fs.realpathSync(mobile));
+      expect(builds[1]?.cwd).toBe(fs.realpathSync(mobile));
+      await expect(service.launch({ laneId: "lane-known", projectPath: "../", build: true })).rejects.toThrow();
+      expect(builds).toHaveLength(2);
     } finally {
       service.dispose();
       fs.rmSync(projectRoot, { recursive: true, force: true });

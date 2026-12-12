@@ -903,8 +903,10 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const nested = path.join(laneWorktree, "nested");
       fs.mkdirSync(nested);
       fs.writeFileSync(path.join(nested, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
-      const fromCwd = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: nested });
-      expect(fromCwd.facts.app.root).toBe(fs.realpathSync(nested));
+      const sourceFolder = path.join(nested, "src");
+      fs.mkdirSync(sourceFolder);
+      const fromCwd = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: sourceFolder });
+      expect(fromCwd.target).toMatchObject({ machine: "My Mac", projectRoot: fs.realpathSync(laneWorktree), appRoot: fs.realpathSync(nested) });
       expect(fromCwd.options[0]?.steps[0]?.argv).toContain("nested");
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
@@ -921,6 +923,22 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         "TEAM123456",
         "--text",
       ]);
+
+      // A saved app in the lane must not suppress selection in an explicit monorepo.
+      store.setPreference(
+        { projectId: "proj-lane-wt", laneId: "lane-wt", slot: "target_app", value: "nested" },
+        { writer: "device-picker" },
+      );
+      for (const name of ["one", "two"]) {
+        const app = path.join(laneWorktree, "suite", name);
+        fs.mkdirSync(app, { recursive: true });
+        fs.copyFileSync(path.join(nested, "package.json"), path.join(app, "package.json"));
+      }
+      const fromContainer = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: path.join(laneWorktree, "suite") });
+      expect(fromContainer.facts.app.stack).toBe("monorepo-multi-target");
+      const multi = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", projectRoot: "suite" });
+      expect(multi.options.map((option) => option.id)).toEqual(["target:suite/one", "target:suite/two"]);
+      expect(multi.options[0]?.steps[0]?.argv).toContain("lane-wt");
 
       // `share` on Windows with ios@cloud NEVER returns a free auto-route that spends Cloud credits
       const winShare = resolveMobilePlan({

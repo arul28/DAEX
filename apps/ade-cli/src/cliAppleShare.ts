@@ -43,7 +43,7 @@ export function tryBuildAppleSharePlan(
     const eq = token.indexOf("=");
     const value = eq < 0 ? args[index + 1] : token.slice(eq + 1);
     if (!value?.trim() || (eq < 0 && value.startsWith("-"))) {
-      throw new Error(`Invalid apple share option or missing value: ${token.split("=")[0]}.`);
+      throw new Error(`Unknown apple share flag or missing value: ${token.split("=")[0]}.`);
     }
   }
   const rejectLeftovers = () => {
@@ -95,6 +95,7 @@ export function tryBuildAppleSharePlan(
   const force = helpers.readFlag(args, ["--force", "-f"]);
   const positional = helpers.firstPositional(args);
   rejectLeftovers();
+  if (positional?.toLowerCase() === "crashes") throw new Error("Put crashes immediately after share.");
   if (positional != null && (!positional.trim() || (/\.ipa$/i.test(positional) ? explicitIpa : appPath))) {
     throw new Error("Pass one app path or .ipa.");
   }
@@ -159,7 +160,7 @@ export function formatAppleShareText(value: unknown): string {
   if (rec.dryRun === true) {
     return [
       `Dry run · AppDrop · ${rec.route} · ${rec.target}`,
-      String(rec.ipaPath ?? rec.appRoot),
+      `${rec.machine} · ${rec.ipaPath ?? rec.appRoot}`,
       ...(rec.scheme ? [`Scheme: ${rec.scheme}`] : []),
       "Nothing built or published.",
     ].join("\n");
