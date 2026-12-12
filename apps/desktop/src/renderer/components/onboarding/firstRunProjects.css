@@ -19,7 +19,7 @@
   background: transparent;
   color: var(--color-fg);
   transition: background-color 120ms ease;
-  animation: ade-fr-row-in 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ade-fr-row-in 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
   -webkit-app-region: no-drag;
 }
 
@@ -361,7 +361,7 @@
     color-mix(in srgb, var(--color-fg) 6%, transparent) 50%,
     transparent 100%
   ) 0 0 / 200% 100%;
-  animation: ade-fr-skeleton 1.4s ease-in-out infinite;
+  animation: ade-fr-skeleton 1.4s ease-in-out 3;
 }
 
 .ade-fr-picker-note,
@@ -388,7 +388,7 @@
     color-mix(in srgb, var(--color-fg) 5%, transparent) 50%,
     transparent 100%
   ) 0 0 / 200% 100%;
-  animation: ade-fr-skeleton 1.4s ease-in-out infinite;
+  animation: ade-fr-skeleton 1.4s ease-in-out 3;
 }
 
 .ade-fr-check {
@@ -534,7 +534,7 @@
 
 @media (max-height: 760px) {
   .ade-fr-rows {
-    max-height: min(240px, 34vh);
+    max-height: min(272px, 38vh);
   }
 
   .ade-fr-row {
@@ -553,12 +553,6 @@
   }
 }
 
-@media (max-width: 560px) {
-  .ade-fr-meta {
-    display: none;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ade-fr-row,
   .ade-fr-row--skeleton,
@@ -573,4 +567,37 @@ html[data-motion="reduced"] .ade-fr-row--skeleton,
 html[data-motion="reduced"] .ade-fr-picker,
 html[data-motion="reduced"] .ade-fr-picker-skeleton {
   animation: none;
+}
+
+.ade-fr-rows:has(.ade-fr-row--skeleton) { height: 290px; }
+
+.ade-fr-row[data-checked]:not([data-in-ade]) {
+  background-color: color-mix(in srgb, var(--color-accent) 7%, transparent);
+}
+.ade-fr-row[data-checked]:not([data-in-ade]):hover {
+  background-color: color-mix(in srgb, var(--color-accent) 13%, transparent);
+}
+.ade-fr-row + .ade-fr-row { margin-top: 2px; }
+.ade-fr-adds { flex-wrap: wrap; }
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) :is(.ade-fr-row[data-checked]:not([data-in-ade]) .ade-fr-check, .ade-fr-import[data-on="true"] .ade-fr-import-box, .ade-fr-chat[data-on="true"] .ade-fr-chat-box) {
+    animation: ade-fr-tick 230ms ease-out;
+  }
+  .ade-fr-icon { transition: transform 180ms cubic-bezier(.2, .9, .4, 1); }
+  html:not([data-motion="reduced"]) .ade-fr-row-main:not([aria-disabled]):hover .ade-fr-icon { transform: translateY(-1px); }
+  html:not([data-motion="reduced"]) .ade-fr-row-main:not([aria-disabled]):active .ade-fr-icon { transform: scale(.92); }
+}
+
+@keyframes ade-fr-tick {
+  from { transform: scale(.76); }
+  55% { transform: scale(1.1); }
+}
+
+@media (max-width: 660px) {
+  .ade-fr-meta { display: none; }
+  .ade-fr-row { flex-wrap: wrap; gap: 0; }
+  .ade-fr-row-main { min-width: min(100%, 176px); gap: 8px; }
+  .ade-fr-import { margin: 0 0 6px 36px; }
+  .ade-fr-add { padding-inline: 10px; }
 }

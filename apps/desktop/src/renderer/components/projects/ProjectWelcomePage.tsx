@@ -8,16 +8,22 @@ import { HomeAppButton, openMusicApp } from "../music/musicApps";
 import { musicTabAvailable } from "../music/musicTab";
 import {
   AppWindow,
+  ArrowUpRight,
+  ChatCenteredText,
   ChatCircleDots,
   Eye,
   FolderOpen,
   GitMerge,
   Globe,
+  Laptop,
   MusicNotes,
   Plus,
   SlidersHorizontal,
+  SquaresFour,
   Trash,
 } from "@phosphor-icons/react";
+import type { AccountProjectView } from "../../../shared/accountProject";
+import { adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { HelpMenu } from "../onboarding/HelpMenu";
 import { cloneTargetFor, projectMenuSections } from "./projectMenuEntries";
 import {
@@ -29,7 +35,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { useAddProjectRequest } from "../../state/addProjectRequest";
-import { useAppStore } from "../../state/appStore";
+import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { COLORS } from "../lanes/laneDesignTokens";
@@ -46,14 +52,35 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { webRecentProjects } from "../../webclient/workspace/webWorkspaceModel";
 import { ProjectsCard } from "./ProjectWelcomeProjectsCard";
-import { HomeAction, WelcomeHero, useMachineRows } from "./ProjectWelcomeHome";
+import { greetingFor, HomeAction, WelcomeHero, useMachineRows } from "./ProjectWelcomeHome";
 import { BotsCluster } from "../bots/BotsCluster";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { useHomeLayoutStore } from "../home/homeLayout";
+import { useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
+import {
+  buildHomeProjectPickerGroups,
+  defaultHomePickerSelection,
+  type HomePickerProjectItem,
+  type HomePickerSelection,
+} from "../home/homeProjectPickerModel";
+import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import type { HomeProjectAction } from "../home/HomeProjectPicker";
+import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import {
+  clearFirstRunPreferredProject,
+  FIRST_RUN_PREFERRED_PROJECT_EVENT,
+  peekFirstRunPreferredProject,
+  queueHomePromptHandoff,
+  setPendingWorktreeHomeSend,
+} from "../../lib/homePromptHandoff";
+import { openStartChatDraft } from "../../lib/workDraft";
+import { arePathsEqual } from "../../lib/pathUtils";
+import { openExternalUrl } from "../../lib/openExternal";
+import { useAccountStatus } from "../../lib/account";
+import { AdeWordmark } from "../ui/AdeWordmark";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
   WebZeroMachines,
@@ -68,7 +95,14 @@ import type {
 import "./ProjectWelcomePage.css";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { useDesktopFirstAccountTab, useHomeAccountProjects } from "./useHomeAccountProjects";
-import { DesktopDownloadCard, GetStartedCard, GithubCloudReadyCard, InstallAdeChip, useGetStartedState } from "./GetStartedCard";
+import {
+  ADE_DOWNLOAD_PAGE_URL,
+  DesktopDownloadCard,
+  GetStartedCard,
+  GithubCloudReadyCard,
+  InstallAdeChip,
+  useGetStartedState,
+} from "./GetStartedCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers";
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
@@ -80,6 +114,7 @@ import { BRAND } from "../../../shared/brand";
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
 const HomeEditTools = lazy(() => import("../home/HomeEditTools"));
+const HomeComposer = lazy(() => import("../home/HomeComposer"));
 const CommandPalette = lazy(() =>
   import("../app/CommandPalette").then((m) => ({ default: m.CommandPalette })),
 );
@@ -120,8 +155,9 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectBrowserOpen, setProjectBrowserOpen] = useState(false);
-  useAddProjectRequest(useCallback(() => setProjectBrowserOpen(true), []));
+  const [projectIntent, setProjectIntent] = useState<"project-add" | HomeProjectAction | null>(null);
+  const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
+  useAddProjectRequest(openAddProject);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -181,10 +217,39 @@ export function ProjectWelcomePage() {
   // The width the grid actually packed to (fewer, centred columns on a wide
   // window), so the hero's buttons end where the cards end.
   const packedGridWidth = useHomeGridMetrics((s) => s.packedWidth);
+  const homeMode = useHomeLayoutStore((s) => s.layout.mode);
+  const switchChatDashboard = useHomeLayoutStore((s) => s.switchChatDashboard);
   const editingHome = useHomeLayoutStore((s) => s.editing);
   const hiddenApps = useHomeLayoutStore((s) => s.layout.hiddenApps);
   const setEditingHome = useHomeLayoutStore((s) => s.setEditing);
   const homeAppearance = useHomeLayoutStore((s) => s.layout.appearance);
+  const homeContainerRef = useRef<HTMLDivElement | null>(null);
+  const typingQuietTimerRef = useRef<number | null>(null);
+  const clearTypingQuiet = useCallback(() => {
+    if (typingQuietTimerRef.current != null) {
+      window.clearTimeout(typingQuietTimerRef.current);
+      typingQuietTimerRef.current = null;
+    }
+    if (homeContainerRef.current) delete homeContainerRef.current.dataset.typingQuiet;
+  }, []);
+  useEffect(() => {
+    if (homeMode !== "hybrid" || editingHome) {
+      clearTypingQuiet();
+      return undefined;
+    }
+    const unsubscribe = subscribeComposerTypingActivity(() => {
+      if (!homeContainerRef.current) return;
+      homeContainerRef.current.dataset.typingQuiet = "true";
+      if (typingQuietTimerRef.current != null) window.clearTimeout(typingQuietTimerRef.current);
+      typingQuietTimerRef.current = window.setTimeout(clearTypingQuiet, 1_650);
+    });
+    return () => {
+      unsubscribe();
+      clearTypingQuiet();
+    };
+  }, [clearTypingQuiet, editingHome, homeMode]);
+  const { status: accountStatus } = useAccountStatus();
+  const firstName = accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
   useEffect(() => {
     if (!editingHome) return undefined;
     const onKey = (event: KeyboardEvent) => {
@@ -692,6 +757,407 @@ export function ProjectWelcomePage() {
   const showChatWithoutProject = !webMode || activeWebMachine != null;
   useDesktopFirstAccountTab({ enabled: !webMode && recentsLoaded, hasLocalProjects: recentProjects.length > 0 });
 
+  // Home Composer's Project Picker state (shared HomeProjectList source of truth).
+  const pickerGroups = useMemo(
+    () => buildHomeProjectPickerGroups({ list: homeList, webMode }),
+    [homeList, webMode],
+  );
+  const [preferredFirstRunRoot, setPreferredFirstRunRoot] = useState<string | null>(() => peekFirstRunPreferredProject());
+  useEffect(() => {
+    const syncPreferred = () => setPreferredFirstRunRoot(peekFirstRunPreferredProject());
+    window.addEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
+    return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
+  }, []);
+  const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
+  const [pendingAddedSelection, setPendingAddedSelection] = useState<HomePickerProjectItem | null>(null);
+  const composerDraft = useHomeComposerDraftStore((state) => state.draft);
+  const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
+  const composerFiles = useHomeComposerDraftStore((state) => state.files);
+  const setComposerFiles = useHomeComposerDraftStore((state) => state.setFiles);
+  const syncComposerDraftOwner = useHomeComposerDraftStore((state) => state.syncOwner);
+  const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const composerSubmittingRef = useRef(false);
+
+  // Clear optimistic just-added Cloud selection once the account list includes it
+  // (or when the signed-in account changes), so a later removal invalidates it.
+  // Also scope the persisted Home composer draft to the active account.
+  useEffect(() => {
+    setPendingAddedSelection(null);
+    syncComposerDraftOwner(accountStatus.userId ?? null);
+  }, [accountStatus.userId, syncComposerDraftOwner]);
+  useEffect(() => {
+    if (!pendingAddedSelection) return;
+    const match = pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id);
+    if (match) {
+      setPendingAddedSelection(null);
+      setManualSelection(match);
+    }
+  }, [pendingAddedSelection, pickerGroups.allProjectItems]);
+
+  const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
+    setPendingAddedSelection(null);
+    setManualSelection(next);
+  }, []);
+
+  const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
+    if (pendingAddedSelection) {
+      return pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id) ?? pendingAddedSelection;
+    }
+    if (manualSelection) {
+      if (manualSelection.kind === "personal") {
+        return showChatWithoutProject ? manualSelection : null;
+      }
+      if (manualSelection.kind === "local-folder") {
+        return manualSelection;
+      }
+      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id);
+      if (updated) return updated;
+    }
+    return defaultHomePickerSelection({
+      allProjectItems: pickerGroups.allProjectItems,
+      preferredRootPath: preferredFirstRunRoot,
+    });
+  }, [manualSelection, pendingAddedSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
+
+  useEffect(() => {
+    if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
+    if (selectedComposerTarget.isLocal && selectedComposerTarget.row.rp.rootPath === preferredFirstRunRoot) {
+      clearFirstRunPreferredProject();
+      setPreferredFirstRunRoot(null);
+      setManualSelection(selectedComposerTarget);
+    }
+  }, [preferredFirstRunRoot, selectedComposerTarget]);
+
+  const handleAddedAccountProject = useCallback((added: AccountProjectView) => {
+    const address = added.repoKey.startsWith("repo:") ? added.repoKey.slice("repo:".length) : added.repoKey;
+    const gitOriginUrl = `https://${address}`;
+    const binding = adeCloudBinding({
+      accountProjectId: added.id,
+      displayName: added.name,
+      gitOriginUrl,
+      iconDataUrl: null,
+    });
+    const addedItem: HomePickerProjectItem = {
+      kind: "project",
+      id: `account:${added.id}`,
+      group: "cloud",
+      displayName: added.name,
+      repository: `${added.owner}/${added.name}`,
+      picks: [{ kind: "cloud", binding }],
+      place: BRAND.CLOUD_NAME,
+      online: true,
+      isLocal: false,
+      row: {
+        key: added.id,
+        kind: "account",
+        repository: `${added.owner}/${added.name}`,
+        computers: null,
+        copies: [],
+        iconDataUrl: null,
+        group: {
+          id: added.id,
+          displayName: added.name,
+          locations: [],
+          primary: {
+            summary: {
+              rootPath: "",
+              displayName: added.name,
+              lastOpenedAt: new Date(added.addedAt).toISOString(),
+              exists: true,
+              kind: "remote",
+              gitOriginUrl,
+            },
+            recentKey: null,
+            machineId: "account-no-copy",
+            machineName: BRAND.CLOUD_NAME,
+            connectionState: null,
+            reachable: false,
+          },
+          recentKeys: [],
+          pinned: false,
+          lastOpenedAt: new Date(added.addedAt).toISOString(),
+        },
+        rp: {
+          rootPath: "",
+          displayName: added.name,
+          lastOpenedAt: new Date(added.addedAt).toISOString(),
+          exists: true,
+          kind: "remote",
+          gitOriginUrl,
+        },
+      },
+    };
+    setPendingAddedSelection(addedItem);
+    setManualSelection(addedItem);
+  }, []);
+
+  const handleHomeComposerSubmit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
+    if (composerSubmittingRef.current) return false;
+    composerSubmittingRef.current = true;
+    setRowError(null);
+    setComposerSubmitting(true);
+    const store = useAppStore.getState();
+    const { target, text, modelId, files } = payload;
+
+    try {
+      if (target.kind === "personal") {
+        try {
+          if (webMode) {
+            if (!workspace || !activeWebMachine) {
+              setRowError("No online computer is available for personal chats right now.");
+              return false;
+            }
+            const targetId = await workspace.connectMachineEntry(activeWebMachine);
+            await workspace.adapter.activateChats(targetId);
+          } else {
+            cancelNewTab();
+          }
+          queueHomePromptHandoff({ text, modelId, files, target: { kind: "personal" } });
+          navigate("/bots");
+          return true;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open personal chats.`));
+          return false;
+        }
+      }
+
+      const finishLocalOpen = (requestedRootPath: string): boolean => {
+        const latest = useAppStore.getState();
+        const activeRootPath = latest.project?.rootPath ?? null;
+        const activeBinding = latest.projectBinding;
+        const matchesProject = activeRootPath != null && arePathsEqual(activeRootPath, requestedRootPath);
+        const matchesBinding = activeBinding == null
+          || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
+        if (!matchesProject || !matchesBinding) return false;
+        const activeBindingKey = activeBinding?.key ?? null;
+        openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRootPath, "", null);
+        queueHomePromptHandoff({
+          text,
+          modelId,
+          files,
+          target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
+        });
+        navigate("/work");
+        return true;
+      };
+
+      if (target.kind === "local-folder") {
+        try {
+          const inspection = await window.ade.project.inspectPath(target.rootPath).catch(() => null);
+          const resolvedRootPath = inspection?.kind === "ade-managed-worktree" && inspection.parent?.rootPath
+            ? inspection.parent.rootPath
+            : inspection?.kind === "repo-root" && inspection.worktreeRoot
+              ? inspection.worktreeRoot
+              : target.rootPath;
+          if (project?.rootPath && arePathsEqual(project.rootPath, resolvedRootPath)) {
+            cancelNewTab();
+          } else {
+            await switchProjectToPath(resolvedRootPath);
+          }
+          const opened = finishLocalOpen(resolvedRootPath);
+          if (!opened) {
+            const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
+            if (wtPrompt) {
+              setPendingWorktreeHomeSend({
+                parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
+                worktreeRoot: wtPrompt.inspection.worktreeRoot ?? resolvedRootPath,
+                text,
+                modelId,
+                files,
+                onConsumed: () => {
+                  setComposerDraft("");
+                  setComposerFiles([]);
+                },
+              });
+            }
+          }
+          return opened;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
+          return false;
+        }
+      }
+
+      // Project target: DAEX Cloud vs local/remote machine.
+      const rp = target.row.rp;
+      const cloudPick = target.picks.find((pick) => pick.kind === "cloud") ?? null;
+      const openOnAdeCloud = async (explicitAccountProjectId?: string | null): Promise<"opened" | "superseded" | "unavailable"> => {
+        const originUrl = rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null;
+        const normalizedOrigin = normalizeGitRemoteIdentity(originUrl);
+        const accountProjectId = explicitAccountProjectId
+          ?? (target.row.kind === "account" ? target.row.key : (normalizedOrigin ? `repo:${normalizedOrigin}` : null));
+        if (!accountProjectId) return "unavailable";
+        const cloudGitOriginUrl = cloudPick?.binding.gitOriginUrl ?? originUrl;
+        const expectedBinding = adeCloudBinding({
+          accountProjectId,
+          displayName: target.displayName,
+          gitOriginUrl: cloudGitOriginUrl,
+          iconDataUrl: target.row.iconDataUrl,
+        });
+        await store.openAdeCloudProject({
+          accountProjectId,
+          displayName: target.displayName,
+          gitOriginUrl: cloudGitOriginUrl,
+          iconDataUrl: target.row.iconDataUrl,
+        });
+        const latest = useAppStore.getState();
+        const activeBinding = latest.projectBinding;
+        const cloudOrigin = normalizeGitRemoteIdentity(cloudGitOriginUrl);
+        const matchesCloudDestination = isAdeCloudBinding(activeBinding) && (
+          activeBinding.key === expectedBinding.key
+          || activeBinding.projectId === accountProjectId
+          || (cloudOrigin != null && normalizeGitRemoteIdentity(activeBinding.gitOriginUrl) === cloudOrigin)
+        );
+        if (!matchesCloudDestination) return "superseded";
+        openStartChatDraft(latest.setWorkViewState, activeBinding.key, "", null);
+        queueHomePromptHandoff({
+          text,
+          modelId,
+          files,
+          target: {
+            kind: "project",
+            accountProjectId: activeBinding.projectId,
+            bindingKey: activeBinding.key,
+          },
+        });
+        navigate("/work");
+        return "opened";
+      };
+
+      if (target.group === "cloud") {
+        try {
+          const result = await openOnAdeCloud(target.row.key);
+          if (result === "opened") return true;
+          if (result === "unavailable") {
+            setRowError(`${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`);
+          }
+          return false;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`));
+          return false;
+        }
+      }
+
+      // Local or remote machine copy.
+      if (rp.kind === "remote" && rp.remote) {
+        const targetId = rp.remote.targetId;
+        const projectId = rp.remote.projectId;
+        const fallbackToCloud = async (failureMessage: string): Promise<boolean> => {
+          try {
+            const result = await openOnAdeCloud();
+            if (result === "opened") return true;
+            if (result === "superseded") return false;
+          } catch (cloudError) {
+            setRowError(plainErrorText(cloudError, failureMessage));
+            return false;
+          }
+          setRowError(failureMessage);
+          return false;
+        };
+        const finishRemoteOpen = (expectedTargetId: string, openedBinding?: { key: string; targetId: string; projectId: string; rootPath?: string | null } | null): boolean => {
+          const latest = useAppStore.getState();
+          const activeBinding = latest.projectBinding;
+          const matchesStore = activeBinding?.kind === "remote"
+            && !isAdeCloudBinding(activeBinding)
+            && activeBinding.targetId === expectedTargetId
+            && activeBinding.projectId === projectId;
+          const matchesAdapter = webMode && workspace
+            && openedBinding != null
+            && openedBinding.targetId === expectedTargetId
+            && openedBinding.projectId === projectId
+            && workspace.adapter.getActiveBinding()?.key === openedBinding.key;
+          if (!matchesStore && !matchesAdapter) return false;
+          const resolvedBindingKey = matchesStore ? activeBinding.key : openedBinding!.key;
+          const resolvedRootPath = matchesStore
+            ? (latest.project?.rootPath ?? activeBinding.rootPath ?? rp.rootPath ?? null)
+            : (openedBinding?.rootPath ?? rp.rootPath ?? null);
+          openStartChatDraft(latest.setWorkViewState, resolvedBindingKey, "", null);
+          queueHomePromptHandoff({
+            text,
+            modelId,
+            files,
+            target: {
+              kind: "project",
+              rootPath: resolvedRootPath,
+              bindingKey: resolvedBindingKey,
+              accountProjectId: target.row.kind === "account" ? target.row.key : null,
+            },
+          });
+          navigate("/work");
+          return true;
+        };
+        try {
+          if (webMode && workspace) {
+            const machineKey = targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
+              ? targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length)
+              : null;
+            const machine = machineKey
+              ? webMachineByAccountKey.get(machineKey) ?? null
+              : webMachineByKey.get(targetId) ?? null;
+            if (machine) {
+              const connectedTargetId = await workspace.connectMachineEntry(machine);
+              const opened = await workspace.adapter.openProject(connectedTargetId, projectId);
+              return finishRemoteOpen(connectedTargetId, opened);
+            }
+            return await fallbackToCloud("No computer with this project is online.");
+          }
+          if (targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
+            return await fallbackToCloud("No computer with this project is online.");
+          }
+          await switchRemoteProject(targetId, projectId);
+          return finishRemoteOpen(targetId);
+        } catch (error) {
+          if (isSupersededRemoteOpenError(error)) return false;
+          return await fallbackToCloud(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
+        }
+      }
+
+      // Local project on this computer.
+      try {
+        if (project?.rootPath && arePathsEqual(project.rootPath, rp.rootPath)) {
+          cancelNewTab();
+        } else {
+          await switchProjectToPath(rp.rootPath);
+        }
+        const opened = finishLocalOpen(rp.rootPath);
+        if (!opened) {
+          const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
+          if (wtPrompt) {
+            setPendingWorktreeHomeSend({
+              parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
+              worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rp.rootPath,
+              text,
+              modelId,
+              files,
+              onConsumed: () => {
+                setComposerDraft("");
+                setComposerFiles([]);
+              },
+            });
+          }
+        }
+        return opened;
+      } catch (error) {
+        setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
+        return false;
+      }
+    } finally {
+      composerSubmittingRef.current = false;
+      setComposerSubmitting(false);
+    }
+  }, [
+    activeWebMachine,
+    cancelNewTab,
+    navigate,
+    project?.rootPath,
+    switchProjectToPath,
+    switchRemoteProject,
+    webMachineByAccountKey,
+    webMachineByKey,
+    webMode,
+    workspace,
+  ]);
+
   // The page's own card look, when the user set one in edit mode. Scoped to
   // this page: the same tokens drive every other kit card in the app.
   const appearanceStyle = useMemo((): CSSProperties | undefined => {
@@ -771,7 +1237,7 @@ export function ProjectWelcomePage() {
         key: "add-project",
         label: "Add project…",
         icon: Plus,
-        onSelect: () => setProjectBrowserOpen(true),
+        onSelect: openAddProject,
       },
     ];
     if (showChatWithoutProject) {
@@ -806,7 +1272,7 @@ export function ProjectWelcomePage() {
       });
     }
     return entries;
-  }, [browserAvailable, musicAvailable, navigate, openWebChats, setEditingHome, showChatWithoutProject, webMode]);
+  }, [browserAvailable, musicAvailable, navigate, openAddProject, openWebChats, setEditingHome, showChatWithoutProject, webMode]);
   const backgroundMenu = useBackgroundContextMenu(backgroundPageEntries);
 
   return (
@@ -855,15 +1321,6 @@ export function ProjectWelcomePage() {
       <div aria-hidden style={{ position: "absolute", inset: 0, zIndex: -1, pointerEvents: "none" }}>
         <WorkToolPickerBackdrop theme={theme} field="window" />
       </div>
-      <style>
-        {`@keyframes ade-welcome-mark {
-            from { opacity: 0; transform: translateY(8px) scale(0.985); }
-            to { opacity: 1; transform: none; }
-          }
-          @media (prefers-reduced-motion: reduce) {
-            [data-ade-welcome-motion] { animation: none !important; }
-          }`}
-      </style>
       {isDragOver ? (
         <div
           aria-hidden
@@ -889,68 +1346,29 @@ export function ProjectWelcomePage() {
 
       <HomeDataContext.Provider value={homeData}>
       <HomeRenderWidgetContext.Provider value={renderWidget}>
-      <div
-        className="ade-home"
-        data-narrow={narrow ? "true" : undefined}
-        data-editing={editingHome ? "true" : undefined}
-        style={{
-          ...(gridWidth ? { "--welcome-grid-max": `${gridWidth}px` } : {}),
-          ...(packedGridWidth ? { "--welcome-hero-max": `${packedGridWidth}px` } : {}),
-        } as CSSProperties}
-      >
-        <WelcomeHero
-          headline={headline}
-          onHeadline={openHeadlineTarget}
-          machinesOnline={machinesOnline}
-          machinesTotal={machineRows.length}
-          actions={editingHome ? (
+      {/* Fixed top-right utility cluster: identical spot across Focus, Hybrid, and Dashboard.
+          In Dashboard/Hybrid edit mode, HomeEditTools moves into normal flow above the grid
+          so it never overlaps the greeting or widgets on narrow windows. */}
+      {!editingHome || homeMode === "chat" ? (
+        <div className="ade-home-corner-tools" data-editing={editingHome ? "true" : undefined}>
+          {editingHome ? (
             <Suspense fallback={null}>
               <HomeEditTools onDone={() => setEditingHome(false)} />
             </Suspense>
           ) : (
             <>
-              <HomeAction
-                icon={Plus}
-                primary
-                label="Add project"
-                tour="project.welcomeAddButton"
-                onboardingAnchor="add-project"
-                onClick={() => setProjectBrowserOpen(true)}
-              />
-              {showChatWithoutProject ? (
-                <HomeAction
-                  icon={ChatCircleDots}
-                  label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Chat without a project"}
-                  onClick={() => (webMode ? openWebChats() : navigate("/bots"))}
-                />
-              ) : null}
-              {/* DAEX Scouts: the person's own scouts as its icon, and how many need them. */}
               <button
                 type="button"
-                className="ade-home-action"
-                title={BRAND.BOTS_NAME}
-                data-testid="home-scouts-button"
-                onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
+                className="ade-home-action ade-home-customize"
+                data-testid="home-mode-toggle"
+                aria-label={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
+                title={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
+                onClick={() => switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard")}
               >
-                <BotsCluster size={16} />
-                <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
-                <BotsTabBadge needsYouOnly />
+                <span key={homeMode} className="ade-home-toggle-icon">
+                  {homeMode === "dashboard" ? <ChatCenteredText size={16} aria-hidden /> : <SquaresFour size={16} aria-hidden />}
+                </span>
               </button>
-              {/* The desktop's own browser and Apple Music, each a tab of its
-                  own, as square app-icon buttons beside the text actions. */}
-              {browserAvailable ? (
-                <button
-                  type="button"
-                  className="ade-home-action ade-home-icon-action"
-                  aria-label="Browser"
-                  title="Browser"
-                  onClick={() => navigate(BROWSER_TAB_ROUTE)}
-                >
-                  <Globe size={17} aria-hidden />
-                </button>
-              ) : null}
-              {musicAvailable && !hiddenApps.includes("appleMusic") ? <HomeAppButton app="appleMusic" /> : null}
-              {musicAvailable && !hiddenApps.includes("spotify") ? <HomeAppButton app="spotify" /> : null}
               <button
                 type="button"
                 className="ade-home-action ade-home-customize"
@@ -964,51 +1382,230 @@ export function ProjectWelcomePage() {
               <HelpMenu className="ade-home-action ade-home-customize" iconSize={16} />
             </>
           )}
-        />
+        </div>
+      ) : null}
 
-        {!editingHome ? (
-          <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
-        ) : null}
-        {getStarted.show && !editingHome ? (
-          <GetStartedCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
-        ) : null}
-        {webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
-        {webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
-        {/* Above the recents list, not inside it: "Chat without a project"
-            reports its failures here too, and that button works with zero
-            recents — where a banner scoped to the list rendered nothing. */}
-        {rowError ? (
-          <Banner
-            layout="inline"
-            style={{ maxWidth: 520, width: "100%" }}
-            model={{
-              id: "welcome-row-error",
-              tone: "error",
-              title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-              ariaLabel: rowError,
-            }}
-          />
-        ) : null}
-        {recentListError ? (
-          <Banner
-            layout="inline"
-            style={{ maxWidth: 520, width: "100%" }}
-            model={{
-              id: "welcome-recents-load-error",
-              tone: "warning",
-              title: `${BRAND.NAME} couldn't read your recent projects`,
-              detail: recentListError,
-              actions: [{ label: "Retry", onClick: loadRecentProjects }],
-              dismiss: { onDismiss: () => setRecentListError(null) },
-            }}
-          />
-        ) : null}
-        {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+      <div
+        ref={homeContainerRef}
+        className="ade-home"
+        data-mode={homeMode}
+        data-narrow={narrow ? "true" : undefined}
+        data-editing={editingHome ? "true" : undefined}
+        style={{
+          ...(gridWidth ? { "--welcome-grid-max": `${gridWidth}px` } : {}),
+          ...(packedGridWidth ? { "--welcome-hero-max": `${packedGridWidth}px` } : {}),
+        } as CSSProperties}
+      >
+        {homeMode === "chat" ? (
+          <div className="ade-home-chat-stage">
+            <div className="ade-home-chat-column">
+              <div className="ade-home-chat-brand">
+                <div className="ade-home-chat-wordmark">
+                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
+                </div>
+                <h1 className="ade-home-chat-greeting">
+                  {greetingFor(new Date().getHours())}
+                  {firstName ? `, ${firstName}` : ""}.
+                </h1>
+              </div>
 
-        <HomeWidgetGrid
-          style={appearanceStyle}
-          renderWidget={renderWidget}
-        />
+              {!editingHome ? (
+                <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
+              ) : null}
+              {rowError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-row-error",
+                    tone: "error",
+                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
+                    ariaLabel: rowError,
+                  }}
+                />
+              ) : null}
+              {recentListError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-recents-load-error",
+                    tone: "warning",
+                    title: `${BRAND.NAME} couldn't read your recent projects`,
+                    detail: recentListError,
+                    actions: [{ label: "Retry", onClick: loadRecentProjects }],
+                    dismiss: { onDismiss: () => setRecentListError(null) },
+                  }}
+                />
+              ) : null}
+              {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+
+              <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[92px] w-full rounded-[var(--chat-radius-shell)]" />}>
+                <HomeComposer
+                  groups={pickerGroups}
+                  selected={selectedComposerTarget}
+                  onSelectTarget={handleSelectComposerTarget}
+                  webMode={webMode}
+                  hasOwnComputer={hasOwnComputer}
+                  showChatWithoutProject={showChatWithoutProject}
+                  onAddedAccountProject={handleAddedAccountProject}
+                  onProjectAction={setProjectIntent}
+                  onSubmit={handleHomeComposerSubmit}
+                  draft={composerDraft}
+                  onDraftChange={setComposerDraft}
+                  files={composerFiles}
+                  onFilesChange={setComposerFiles}
+                  submitting={composerSubmitting}
+                  autoFocus
+                />
+              </Suspense>
+
+              {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
+              {webMode && !hasOwnComputer && homeRows.length === 0 ? (
+                <button
+                  type="button"
+                  className="ade-home-install-link"
+                  data-testid="home-install-desktop-pill"
+                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                >
+                  <Laptop size={13} aria-hidden />
+                  <span>Download {BRAND.NAME} Desktop</span>
+                  <ArrowUpRight size={12} aria-hidden />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <>
+            {editingHome ? (
+              <div className="ade-home-edit-bar">
+                <Suspense fallback={null}>
+                  <HomeEditTools onDone={() => setEditingHome(false)} />
+                </Suspense>
+              </div>
+            ) : (
+              <WelcomeHero
+                headline={headline}
+                onHeadline={openHeadlineTarget}
+                machinesOnline={machinesOnline}
+                machinesTotal={machineRows.length}
+                actions={(
+                  <>
+                    <HomeAction
+                      icon={Plus}
+                      primary
+                      label="Add project"
+                      tour="project.welcomeAddButton"
+                      onboardingAnchor="add-project"
+                      onClick={openAddProject}
+                    />
+                    {showChatWithoutProject ? (
+                      <HomeAction
+                        icon={ChatCircleDots}
+                        label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Chat without a project"}
+                        onClick={() => (webMode ? openWebChats() : navigate("/bots"))}
+                      />
+                    ) : null}
+                    {/* DAEX Scouts: the person's own scouts as its icon, and how many need them. */}
+                    <button
+                      type="button"
+                      className="ade-home-action"
+                      title={BRAND.BOTS_NAME}
+                      data-testid="home-scouts-button"
+                      onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
+                    >
+                      <BotsCluster size={16} />
+                      <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
+                      <BotsTabBadge needsYouOnly />
+                    </button>
+                    {/* The desktop's own browser and Apple Music, each a tab of its
+                        own, as square app-icon buttons beside the text actions. */}
+                    {browserAvailable ? (
+                      <button
+                        type="button"
+                        className="ade-home-action ade-home-icon-action"
+                        aria-label="Browser"
+                        title="Browser"
+                        onClick={() => navigate(BROWSER_TAB_ROUTE)}
+                      >
+                        <Globe size={17} aria-hidden />
+                      </button>
+                    ) : null}
+                    {musicAvailable && !hiddenApps.includes("appleMusic") ? <HomeAppButton app="appleMusic" /> : null}
+                    {musicAvailable && !hiddenApps.includes("spotify") ? <HomeAppButton app="spotify" /> : null}
+                  </>
+                )}
+              />
+            )}
+
+            {!editingHome ? (
+              <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
+            ) : null}
+            {homeMode === "dashboard" && getStarted.show && !editingHome ? (
+              <GetStartedCard state={getStarted} onAddProject={openAddProject} />
+            ) : null}
+            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
+            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
+            {/* Above the recents list, not inside it: "Chat without a project"
+                reports its failures here too, and that button works with zero
+                recents — where a banner scoped to the list rendered nothing. */}
+            {rowError ? (
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 520, width: "100%" }}
+                model={{
+                  id: "welcome-row-error",
+                  tone: "error",
+                  title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
+                  ariaLabel: rowError,
+                }}
+              />
+            ) : null}
+            {recentListError ? (
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 520, width: "100%" }}
+                model={{
+                  id: "welcome-recents-load-error",
+                  tone: "warning",
+                  title: `${BRAND.NAME} couldn't read your recent projects`,
+                  detail: recentListError,
+                  actions: [{ label: "Retry", onClick: loadRecentProjects }],
+                  dismiss: { onDismiss: () => setRecentListError(null) },
+                }}
+              />
+            ) : null}
+            {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+
+            {homeMode === "hybrid" ? (
+              <div className="ade-home-hybrid-prompt" onBlurCapture={clearTypingQuiet}>
+                <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[92px] w-full rounded-[var(--chat-radius-shell)]" />}>
+                  <HomeComposer
+                    groups={pickerGroups}
+                    selected={selectedComposerTarget}
+                    onSelectTarget={handleSelectComposerTarget}
+                    webMode={webMode}
+                    hasOwnComputer={hasOwnComputer}
+                    showChatWithoutProject={showChatWithoutProject}
+                    onAddedAccountProject={handleAddedAccountProject}
+                    onProjectAction={setProjectIntent}
+                    onSubmit={handleHomeComposerSubmit}
+                    draft={composerDraft}
+                    onDraftChange={setComposerDraft}
+                    files={composerFiles}
+                    onFilesChange={setComposerFiles}
+                    submitting={composerSubmitting}
+                  />
+                </Suspense>
+              </div>
+            ) : null}
+
+            <HomeWidgetGrid
+              style={appearanceStyle}
+              renderWidget={renderWidget}
+            />
+          </>
+        )}
       </div>
       </HomeRenderWidgetContext.Provider>
       </HomeDataContext.Provider>
@@ -1049,12 +1646,12 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
 
-      {projectBrowserOpen ? (
+      {projectIntent ? (
         <Suspense fallback={null}>
           <CommandPalette
-            open={projectBrowserOpen}
-            onOpenChange={setProjectBrowserOpen}
-            intent="project-add"
+            open
+            onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
+            intent={projectIntent}
           />
         </Suspense>
       ) : null}

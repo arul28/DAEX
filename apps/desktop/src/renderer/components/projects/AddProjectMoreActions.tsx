@@ -9,11 +9,11 @@ const LINK_CLASS = "bg-transparent text-[var(--color-secondary-fg)] hover:bg-[va
 const linkStyle = {
   display: "inline-flex",
   alignItems: "center",
-  gap: 6,
-  height: 28,
+  gap: 8,
+  height: 34,
   padding: "0 8px",
-  borderRadius: 6,
-  border: "1px solid transparent",
+  borderRadius: 9,
+  border: `1px solid ${COLORS.border}`,
   fontFamily: SANS_FONT,
   fontSize: 12,
   cursor: "pointer",
@@ -45,8 +45,8 @@ export function AddProjectMoreActions({
         display: "flex",
         flexWrap: "wrap",
         alignItems: "center",
-        gap: 4,
-        paddingTop: 12,
+        gap: 8,
+        paddingTop: 16,
         borderTop: `1px solid ${COLORS.border}`,
         fontFamily: SANS_FONT,
         fontSize: 12,
@@ -59,8 +59,8 @@ export function AddProjectMoreActions({
         className={LINK_CLASS}
         onClick={onOpenFolder}
       >
-        <FolderOpen size={14} weight="regular" aria-hidden />
-        Open a folder…
+        <FolderOpen size={16} weight="duotone" aria-hidden />
+        Open folder
       </button>
       <button
         type="button"
@@ -68,19 +68,19 @@ export function AddProjectMoreActions({
         className={LINK_CLASS}
         onClick={onCreate}
       >
-        <FolderPlus size={14} weight="regular" aria-hidden />
-        New empty project…
+        <FolderPlus size={16} weight="duotone" aria-hidden />
+        New project
       </button>
       {places.length > 1 ? (
         // Beside the two actions it picks the computer for, not across the row.
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginLeft: 2 }}>
-          on
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+          On
           <select
             value={placeKey}
             onChange={(event) => onPlaceChange(event.target.value)}
             aria-label="Computer for the folder or new project"
             style={{
-              height: 28,
+              height: 34,
               minWidth: 140,
               maxWidth: 220,
               padding: "0 8px",

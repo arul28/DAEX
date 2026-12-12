@@ -7,9 +7,9 @@ import type { FirstRunResult } from "./FirstRunFlow";
  * (and the provider logos they show) load when setup actually runs, not with
  * every launch.
  */
-export function showFirstRunProjects(result: FirstRunResult): void {
+export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   import("./FirstRunFlow")
-    .then((module) => module.showFirstRunProjects(result))
+    .then((module) => module.showFirstRunProjects(result, options))
     .catch((error: unknown) => captureError(error, { tags: { area: "onboarding.first_run_projects" } }));
 }
 

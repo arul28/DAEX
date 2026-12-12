@@ -113,6 +113,7 @@ import { requestWorkTool } from "../terminals/workToolRequests";
 import type { WorkToolContext } from "../terminals/workTools";
 import { desktopToolContext, useMacDesktopSupport } from "../terminals/useMacDesktopSupport";
 import { androidToolContext, useAndroidEmulatorSupport } from "../android/useAndroidEmulatorSupport";
+import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import { fadeScale } from "../../lib/motion";
 import {
   captureGestureChord,
@@ -2176,6 +2177,8 @@ export function CommandPalette({
     [activeBrowseRoot, browseDirectoriesForActiveLocation, handleOpenProject],
   );
 
+  const systemReducedMotion = usePrefersReducedMotion();
+  const reducedMotion = useAppStore((s) => s.interfacePreferences.reduceMotion) || systemReducedMotion;
   const isBrowsing = mode === "project-browse";
   const isAddFlow =
     mode === "project-add" ||
@@ -2200,7 +2203,7 @@ export function CommandPalette({
   const widthClass = isBrowsing
     ? "w-[1080px]"
     : isWideAddFlow
-      ? "w-[820px]"
+      ? "w-[740px]"
       : isAddFlow
         ? "w-[640px]"
         : "w-[680px]";
@@ -2305,16 +2308,16 @@ export function CommandPalette({
       addFlowTitle = "Add a project";
       break;
     case "project-create":
-      addFlowTitle = `Create a new project${activeRemoteTargetId ? ` on ${browseMachineName}` : ""}`;
+      addFlowTitle = `New project${activeRemoteTargetId ? ` on ${browseMachineName}` : ""}`;
       break;
     case "project-clone":
-      addFlowTitle = "Add project";
+      addFlowTitle = "Clone a repository";
       break;
     case "project-remote":
       addFlowTitle = "Connect to a machine";
       break;
     default:
-      if (actionOutcome) addFlowTitle = `${actionOutcome.verb}!`;
+      if (actionOutcome) addFlowTitle = "Project ready";
   }
 
   const showAddFlowBack =
@@ -2338,7 +2341,7 @@ export function CommandPalette({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                transition={{ duration: 0.15 }}
+                transition={{ duration: reducedMotion ? 0 : 0.15 }}
               />
             </Dialog.Overlay>
             <Dialog.Content
@@ -2355,12 +2358,13 @@ export function CommandPalette({
                 className={cn(
                   positionClass,
                   widthClass,
+                  (isAddFlow || isBrowsing) && "ade-project-panel",
                   "max-w-[96%]",
                   resultHeightClass,
                   "overflow-hidden rounded-2xl",
                   "flex flex-col focus:outline-none",
                 )}
-                style={{
+                style={isAddFlow || (isBrowsing && !isDragging) ? undefined : {
                   background:
                     "radial-gradient(120% 120% at 0% 0%, rgba(167,139,250,0.10), transparent 55%), " +
                     "radial-gradient(100% 100% at 100% 100%, rgba(82,56,175,0.10), transparent 60%), " +
@@ -2372,7 +2376,7 @@ export function CommandPalette({
                     : "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), 0 18px 48px -24px rgba(167,139,250,0.28)",
                   transition: "box-shadow 160ms ease",
                 }}
-                variants={fadeScale}
+                variants={reducedMotion ? undefined : fadeScale}
                 initial="initial"
                 animate="animate"
                 exit="exit"
@@ -2428,13 +2432,7 @@ export function CommandPalette({
 
                 {isAddFlow ? (
                   <div
-                    className="relative flex items-center gap-3 border-b px-4 py-3"
-                    style={{
-                      background:
-                        "color-mix(in srgb, var(--color-surface-recessed) 92%, rgba(167,139,250,0.08))",
-                      borderColor:
-                        "color-mix(in srgb, var(--color-accent) 14%, var(--color-border))",
-                    }}
+                    className="ade-project-heading relative grid items-center gap-2 px-4 py-3"
                   >
                     {showAddFlowBack ? (
                       <button
@@ -2443,7 +2441,7 @@ export function CommandPalette({
                           setActionOutcome(null);
                           setMode("project-add");
                         }}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-xs font-medium text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
+                        className="inline-flex h-8 justify-self-start items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-xs font-medium text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
                         aria-label="Back to chooser"
                       >
                         <ArrowLeft size={14} weight="regular" />
@@ -2452,13 +2450,13 @@ export function CommandPalette({
                     ) : (
                       <span className="inline-flex h-8 w-8" aria-hidden />
                     )}
-                    <h2 className="flex-1 truncate text-center text-sm font-semibold tracking-wide text-[var(--color-fg)]">
+                    <h2 className="truncate text-center text-[15px] font-semibold tracking-tight text-fg">
                       {addFlowTitle}
                     </h2>
                     <Dialog.Close asChild>
                       <button
                         type="button"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-transparent text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
+                        className="inline-flex h-8 w-8 justify-self-end items-center justify-center rounded-md border border-transparent text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
                         aria-label="Close"
                       >
                         <X size={14} weight="bold" />
@@ -2516,7 +2514,7 @@ export function CommandPalette({
                 )}
 
                 {isAddFlow ? (
-                  <div className="flex-1 overflow-auto p-6">
+                  <div className="ade-project-view min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                     {mode === "project-add" ? (
                       // The first screen is the form: a repository and the
                       // computers to put a copy on. Opening a folder and a new
@@ -2614,7 +2612,7 @@ export function CommandPalette({
                   </div>
                 ) : isBrowsing ? (
                   <>
-                    <div className="grid min-h-0 flex-1 grid-cols-[420px_minmax(0,1fr)]">
+                    <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,40%)_minmax(0,1fr)]">
                       <div
                         className="min-h-0 overflow-auto"
                         style={{ borderRight: "1px solid var(--color-border)" }}

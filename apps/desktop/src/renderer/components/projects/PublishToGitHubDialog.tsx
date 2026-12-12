@@ -16,6 +16,7 @@ import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import { GITHUB_OWNER_NOT_FOUND_CODE } from "../../../shared/githubApiPath";
 import { Dialog, type DialogAction } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
+import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
@@ -281,6 +282,8 @@ export function PublishToGitHubDialog({
     const repoPrivate = success.isPrivate ?? publishedPrivate;
     return (
       <Dialog
+        panelClassName="ade-project-panel"
+        material="none"
         open={open}
         onOpenChange={(next) => (next ? onOpenChange(true) : handleDone())}
         title="Published to GitHub"
@@ -367,10 +370,12 @@ export function PublishToGitHubDialog({
     const detected = tokenDraft.trim() ? detectTokenType(tokenDraft.trim()) : null;
     return (
       <Dialog
+        panelClassName="ade-project-panel"
+        material="none"
         open={open}
         onOpenChange={onOpenChange}
         title="Connect GitHub"
-        description="Publishing needs a GitHub sign-in that can make repositories."
+        description="Use a GitHub account with permission to create repositories."
         icon={<GithubLogo size={16} weight="fill" />}
         size="md"
         focusKey="connect"
@@ -411,7 +416,7 @@ export function PublishToGitHubDialog({
                 data-size="sm"
                 onClick={() => void window.ade.app.openExternal(GITHUB_CLASSIC_TOKEN_NEW_URL)}
               >
-                Make a token on GitHub
+                Create a token on GitHub
                 <ArrowSquareOut size={11} />
               </button>
               {tokenError ? (
@@ -436,10 +441,12 @@ export function PublishToGitHubDialog({
   const nameInvalid = !validation.ok && name.length > 0;
   return (
     <Dialog
+      panelClassName="ade-project-panel"
+      material="none"
       open={open}
       onOpenChange={onOpenChange}
       title="Publish to GitHub"
-      description="Make a new repository and push this project to it."
+      description="Create a repository and push this project to it."
       icon={<GithubLogo size={16} weight="fill" />}
       size="md"
       focusKey="form"
@@ -505,7 +512,7 @@ export function PublishToGitHubDialog({
               {!ownerValidation.ok ? ownerValidation.reason : !validation.ok ? validation.reason : null}
             </span>
           ) : (
-            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint">Your account or an organization you belong to.</span>
+            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint">Use your account or organization.</span>
           )}
         </div>
 

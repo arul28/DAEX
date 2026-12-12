@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { CaretDown, CaretUp, CircleNotch, LockSimple } from "@phosphor-icons/react";
+import { CaretDown, CaretUp, CircleNotch, GithubLogo, LockSimple } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { extractError, relativeWhen } from "../../lib/format";
 import { COLORS, LABEL_STYLE, MONO_FONT, SANS_FONT, fgTint, outlineButton } from "../lanes/laneDesignTokens";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
 export const inputStyle: CSSProperties = {
-  height: 36,
+  height: 38,
   padding: "0 12px",
   fontSize: 12,
   fontFamily: MONO_FONT,
@@ -14,12 +14,12 @@ export const inputStyle: CSSProperties = {
   background: fgTint(4),
   border: `1px solid ${COLORS.border}`,
   borderRadius: 8,
-  outline: "none",
+  minWidth: 0,
   width: "100%",
   boxSizing: "border-box",
 };
 
-export const sectionLabelStyle: CSSProperties = { ...LABEL_STYLE, letterSpacing: "0.08em", textTransform: "uppercase" };
+export const sectionLabelStyle: CSSProperties = { ...LABEL_STYLE, fontSize: 12.5, fontWeight: 600, color: COLORS.textPrimary };
 
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
 function withRepoListDeadline(promise: Promise<ListMyGitHubReposResult>): Promise<ListMyGitHubReposResult> {
@@ -63,23 +63,27 @@ export function RepoField({
           autoFocus
           type="text"
           value={value}
-          placeholder="owner/repo or https://github.com/owner/repo"
+          placeholder="owner/repo or GitHub URL"
+          spellCheck={false}
+          aria-invalid={value.trim().length > 0 && !valid}
           onChange={(event) => onChange(event.target.value)}
           style={inputStyle}
         />
         <button
           type="button"
-          style={outlineButton({ minWidth: 44 })}
+          style={outlineButton({ height: 38, flexShrink: 0 })}
           aria-label={listOpen ? "Hide your repositories" : "Show your repositories"}
           aria-expanded={listOpen}
           onClick={() => setListOpen((open) => !open)}
         >
+          <GithubLogo size={16} weight="fill" aria-hidden />
+          <span className="hidden sm:inline">Browse GitHub</span>
           {listOpen ? <CaretUp size={12} weight="bold" /> : <CaretDown size={12} weight="bold" />}
         </button>
       </div>
       {value.trim().length > 0 && !valid ? (
         <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.danger }}>
-          Enter a GitHub repo, like owner/repo or https://github.com/owner/repo
+          Use owner/repo or a full GitHub URL.
         </span>
       ) : null}
       {listOpen ? (
@@ -115,7 +119,7 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
     const list = window.ade.github?.listMyRepos;
     const request: Promise<ListMyGitHubReposResult> = typeof list === "function"
       ? list({ search: debounced || undefined })
-      : Promise.reject(new Error("GitHub is not available here."));
+      : Promise.reject(new Error("Can’t browse GitHub here. Enter a repository above."));
     void withRepoListDeadline(request)
       .then((result) => {
         if (requestRef.current !== requestId) return;
@@ -143,6 +147,7 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
 
   return (
     <div
+      className="ade-project-repos"
       style={{
         display: "flex",
         flexDirection: "column",
@@ -186,7 +191,6 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
                 gap: 8,
                 width: "100%",
                 padding: "8px 12px",
-                background: "transparent",
                 border: "none",
                 textAlign: "left",
                 cursor: "pointer",

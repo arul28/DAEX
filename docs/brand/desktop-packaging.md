@@ -115,6 +115,23 @@ requires.
   (`macDesktopService.ts` `responsibleAppName`, from `ADE_DESKTOP_APP_NAME`)
   still says ADE while System Settings will list "DAEX". Outside this change.
 
+### macOS installer window
+
+`apps/desktop/scripts/create-mac-dmg.mjs` stages `ADE.app` with `ditto`, checks its
+signature and adds a link to `/Applications`. The adjacent `dmg-ds-store.mjs`
+writes a deterministic, single-leaf `.DS_Store` in Node without launching Finder.
+The 720 × 456 window uses 116-point icons centered at (176, 196) and (544, 196).
+
+The two exports in `apps/desktop/build/`, `dmg-background.png` and
+`dmg-background@2x.png`, pair the onboarding `dusk.svg` sky with a drag arrow.
+Keep the arrow aligned with the icon centers when refreshing both resolutions.
+`tiffutil -cathidpicheck` combines them into the hidden `.background/dusk.tiff`.
+The Finder alias targets that path on the DAEX volume.
+
+The script copies `build/icon.icns` to `.VolumeIcon.icns` and privately mounts
+the writable HFS+ image to set the volume's custom icon bit with `SetFile -a C`
+when available. It detaches before converting to the final compressed UDZO image.
+
 ### macOS 26 app icon
 
 macOS 26 draws an app whose only icon is an `.icns` as a "legacy" icon: the

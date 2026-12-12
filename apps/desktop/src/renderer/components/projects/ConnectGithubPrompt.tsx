@@ -13,6 +13,7 @@ import {
   outlineButton,
   primaryButton,
 } from "../lanes/laneDesignTokens";
+import "./projectFlow.css";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 
 const inputStyle: CSSProperties = {
@@ -24,7 +25,6 @@ const inputStyle: CSSProperties = {
   background: fgTint(4),
   border: `1px solid ${COLORS.border}`,
   borderRadius: 8,
-  outline: "none",
   width: "100%",
   boxSizing: "border-box",
 };
@@ -72,6 +72,7 @@ export function ConnectGithubPrompt({
 
   return (
     <div
+      className="ade-project-form ade-project-connect"
       style={cardStyle({
         padding: 18,
         display: "flex",
@@ -104,7 +105,7 @@ export function ConnectGithubPrompt({
               color: COLORS.textPrimary,
             }}
           >
-            Connect GitHub to browse your repos
+            Connect GitHub
           </div>
           <div
             style={{
@@ -114,17 +115,19 @@ export function ConnectGithubPrompt({
               marginTop: 2,
             }}
           >
-            Run gh auth login, then retry. You can also paste a personal access token.
+            Run <code>gh auth login</code> and retry, or enter a token below.
           </div>
         </div>
       </div>
 
       <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <span style={{ ...LABEL_STYLE, letterSpacing: "0.08em" }}>
-          PERSONAL ACCESS TOKEN
+        <span style={{ ...LABEL_STYLE, fontSize: 12, fontWeight: 600, color: COLORS.textPrimary }}>
+          Personal access token
         </span>
         <input
           type="password"
+          autoComplete="off"
+          spellCheck={false}
           value={token}
           onChange={(event) => setToken(event.target.value)}
           placeholder="ghp_... or github_pat_..."
@@ -151,7 +154,7 @@ export function ConnectGithubPrompt({
         />
       ) : null}
 
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+      <div className="ade-project-actions">
         <button
           type="button"
           style={outlineButton()}

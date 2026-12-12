@@ -85,7 +85,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, scale 150ms ease;
 }
 .ade-gh-publish-choice:hover:not(:disabled) { background: var(--kit-hover); }
 .ade-gh-publish-choice:disabled { cursor: not-allowed; opacity: 0.6; }
@@ -100,6 +100,13 @@
 .ade-gh-publish-choice b { font-size: 12.5px; font-weight: 600; color: var(--color-fg); }
 .ade-gh-publish-choice small { font-size: 11.5px; line-height: 1.4; }
 
+@media (max-width: 480px) {
+  .ade-gh-publish-choices, .ade-gh-publish-path { grid-template-columns: minmax(0, 1fr); }
+  .ade-gh-publish-slash { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-gh-publish-repo { animation: project-enter 240ms ease-out; }
+}
 .ade-gh-publish-link { align-self: flex-start; gap: 5px; }
 
 /* Success: the new repository as one row. */

@@ -23,6 +23,7 @@ import { DAEX_IPHONE_APP_URL } from "../../../shared/productLinks";
 import { extractError, relativeWhen } from "../../lib/format";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
+import { rememberFirstRunPreferredProject } from "../../lib/homePromptHandoff";
 import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImports";
 import { requestAddProject } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
@@ -82,8 +83,7 @@ export function FirstRunWelcome({
         <em>One</em> app that runs <span className="ade-fr-everywhere">everywhere</span>.
       </h1>
       <p className="ade-fr-lede">
-        Run Claude, Codex, Cursor and more side by side, from your computer or your phone. No subscription
-        yet? Start with a free model.
+        Run Claude, Codex and more side by side on your computer or phone. Start with a free model.
       </p>
       <ul className="ade-fr-providers" aria-label={`Coding agents ${BRAND.NAME} runs`}>
         {agents.map((agent, index) => (
@@ -137,16 +137,16 @@ type DiscoveryState =
   | { phase: "ready"; machineName: string; projects: OnboardingProjectCandidate[] }
   | { phase: "unavailable" };
 
-function pluralize(count: number, one: string, many: string): string {
+export function pluralize(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-function folderName(folder: string): string {
+export function folderName(folder: string): string {
   return basenameCrossPlatform(folder) || folder;
 }
 
 /** A chosen folder as-is, where the app cannot resolve it to its project (the browser preview). */
-function folderCandidate(rootPath: string): OnboardingProjectCandidate {
+export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
   return {
     rootPath,
     name: folderName(rootPath),
@@ -194,26 +194,28 @@ export async function addFirstRunProjects(
 }
 
 /**
- * Where setup lands. A first run opens the project worked on last, where the
- * guided tour starts with a first message ready to send; with none added it
- * stays on Home. A replay over an open project keeps it open and adds the new
- * ones as tabs beside it, unopened. "Open a project from GitHub" goes to Home
- * and its Add project window instead.
+ * Where setup lands. A first run stays directly on Chat-First Home with the
+ * top imported project pre-selected in the Project Picker (no abrupt project
+ * jump). A replay over an open project keeps it open and adds the new ones as
+ * tabs beside it, unopened. "Open from GitHub" goes to Home and its
+ * Add project window instead.
  */
-export function showFirstRunProjects(result: FirstRunResult): void {
+export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
   if (result.fromGithub) {
     if (store.project) store.openNewTab();
     requestAddProject();
     return;
   }
-  const first = result.rootPaths[0];
-  if (!first) return;
-  if (!store.project) {
-    // A project that can't open says so itself; Home stays, with it in the list.
-    void store.switchProjectToPath(first).catch(() => undefined);
+  const first = result.rootPaths[0] ?? null;
+  if (options?.landOnHome || !store.project || store.showWelcome) {
+    if (first) rememberFirstRunPreferredProject(first);
+    if (options?.landOnHome && store.project && !store.showWelcome) {
+      store.openNewTab();
+    }
     return;
   }
+  if (!first) return;
   store.setOpenProjectTabRoots((current) => [
     ...current,
     ...result.rootPaths.filter((rootPath) => !current.some((open) => arePathsEqual(open, rootPath))),
@@ -424,10 +426,9 @@ export function FirstRunProjects({
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
       <header className="ade-fr-head">
-        <span className="ade-fr-eyebrow">{machineName ? `Set up ${machineName}` : "Set up this computer"}</span>
-        <h1 className="ade-fr-title">Bring your projects in</h1>
+        <h1 className="ade-fr-title">Choose your projects</h1>
         <p className="ade-fr-sub">
-          {BRAND.NAME} found these on this computer. Pick the ones you want to work on. You can bring their recent chats too.
+          Add projects from {machineName || "this computer"}. Recent chats are optional.
         </p>
       </header>
 
@@ -473,7 +474,7 @@ export function FirstRunProjects({
           {discovery.phase === "ready" && !projects.length ? (
             <div className="ade-fr-empty">
               <FolderSimple size={18} />
-              <span>Choose a folder with a git repository to start.</span>
+              <span>Choose a folder with a Git repository.</span>
             </div>
           ) : null}
         </div>
@@ -481,11 +482,11 @@ export function FirstRunProjects({
         <div className="ade-fr-adds">
           <button type="button" className="ade-fr-add" onClick={() => void addFolder()} disabled={busy}>
             <Plus size={13} weight="bold" />
-            Add another folder
+            Add a folder
           </button>
           <button type="button" className="ade-fr-add" onClick={() => void finish(true)} disabled={busy}>
             <GithubLogo size={14} />
-            Open a project from GitHub
+            Open from GitHub
           </button>
         </div>
       </section>
@@ -507,11 +508,10 @@ export function FirstRunProjects({
 
       <footer className="ade-fr-foot">
         <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
-          Skip
+          Skip for now
         </button>
         <span className="ade-fr-summary" aria-live="polite">
           {[
-            chosen.length ? pluralize(chosen.length, "project", "projects") : null,
             laneTotal ? pluralize(laneTotal, "lane", "lanes") : null,
             chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
           ].filter(Boolean).join(" · ") || null}
@@ -534,7 +534,7 @@ export function FirstRunProjects({
 }
 
 /** The line over the projects list: still looking, none, all already in ADE, or how many are new. */
-function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
+export function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
   if (loading) return "Looking for your projects…";
   if (!found) return "No projects found yet";
   if (!addable) return inAde === 1 ? `Your project is already in ${BRAND.NAME}` : `All ${inAde} of your projects are already in ${BRAND.NAME}`;
@@ -548,7 +548,7 @@ function listHeadline(loading: boolean, found: number, addable: number, inAde: n
  * the list, discovery's count stands in; once read, the list is the truth
  * (it drops empty and ADE-made sessions discovery's quick count includes).
  */
-function importCounts(
+export function importCounts(
   project: OnboardingProjectCandidate,
   chatList: ChatListState | undefined,
   excluded: ReadonlySet<string> | undefined,
@@ -563,7 +563,7 @@ function importCounts(
   return { total: project.recentChatCount, included: project.recentChatCount - (excluded?.size ?? 0) };
 }
 
-function ProjectRow({
+export function ProjectRow({
   project,
   checked,
   importing,
@@ -614,7 +614,7 @@ function ProjectRow({
       className="ade-fr-row"
       data-checked={checked ? "true" : undefined}
       data-in-ade={project.inAde ? "true" : undefined}
-      style={{ animationDelay: `${Math.min(index, 8) * 35}ms` }}
+      style={{ animationDelay: `${Math.min(index, 6) * 22}ms` }}
     >
       <button
         type="button"
@@ -689,9 +689,9 @@ function ProjectRow({
             <span className="ade-fr-import-label">
               {importOn
                 ? narrowed
-                  ? `Importing ${included} of ${chatsLabel}`
-                  : `Importing ${chatsLabel}`
-                : `Import ${chatsLabel}?`}
+                  ? `${included} of ${chatsLabel}`
+                  : `${chatsLabel} selected`
+                : `Import ${chatsLabel}`}
             </span>
             <CaretDown size={10} weight="bold" className="ade-fr-import-caret" aria-hidden="true" />
           </button>
@@ -766,8 +766,8 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
           </span>
         </button>
         <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Your phone</span>
-          <span className="ade-fr-device-sub">Scan to get {BRAND.NAME} for iPhone.</span>
+          <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>
+          <span className="ade-fr-device-sub">Scan to install.</span>
         </span>
       </div>
       <div className="ade-fr-device">
@@ -776,7 +776,7 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
         </span>
         <span className="ade-fr-device-text">
           <span className="ade-fr-device-title">Another computer</span>
-          <span className="ade-fr-device-sub">Sign in to {BRAND.NAME} there. Its chats and lanes show up here.</span>
+          <span className="ade-fr-device-sub">Sign in there to see its chats and lanes here.</span>
         </span>
       </div>
     </section>

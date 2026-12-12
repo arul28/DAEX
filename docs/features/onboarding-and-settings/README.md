@@ -142,9 +142,15 @@ Renderer components are under `renderer/components/`.
   <machine> to see its size". A DAEX Cloud copy is listed and never read, so
   the page wakes no cloud computer; an offline copy says when the account
   last saw it.
-- `components/home/`: the widget home. `homeGridPack.ts` fits widgets without
-  scroll; `homeLayout.ts` keeps named layouts per computer. Main side
-  `main/services/home/` behind `ade.home.*`.
+- `components/home/`: the chat-first and widget home. `homeLayout.ts` keeps
+  named layouts and the Home view mode (`chat` Chat Focus, `hybrid` Prompt +
+  Widgets, `dashboard` Dashboard) per computer; brand-new installs default to
+  `chat` while existing stored layouts stay on `dashboard`. `HomeComposer.tsx`,
+  `HomeProjectPicker.tsx`, and `homeProjectPickerModel.ts` provide the
+  in-home prompt composer and unified Desktop/Mesh/DAEX Cloud project picker
+  (handing prompts off to Work or Personal Chats via
+  `renderer/lib/homePromptHandoff.ts`). `homeGridPack.ts` fits widgets without
+  scroll. Main side `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
   `projectCopyJobs.ts`: **Add project** puts the project on the account and
   opens its tab at once; each ticked computer clones in the background. The
@@ -169,8 +175,12 @@ Renderer components are under `renderer/components/`.
 **First run and help**
 
 - `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
-  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`: first-run setup.
-  `onboarding/OnboardingBootstrap.tsx` re-shows it over the app.
+  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
+  2-step desktop first-run setup (Sign in → `FirstRunProjects` to pick local
+  git projects and optional chat imports, landing directly on Focus Home with
+  the top imported project pre-selected while local agents auto-detect in the
+  background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
+  ("Show me around again").
 - `onboarding/useOnboardingChatImport.ts`,
   `renderer/onboarding/pendingChatImports.ts`: chat import on first open.
 - `onboarding/tour/`: the guided tour; `renderer/onboarding/onboardingProgress.ts`.

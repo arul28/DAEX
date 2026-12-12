@@ -7,6 +7,7 @@ import { copyJobKey, startCopyJob, useCopyJobs, watchCopyJobs } from "./projectC
 import { joinMachinePath, readMachineDefaultParentDir, type CopyOpenTarget } from "./projectCopies";
 import { pathFlavorOf } from "../../../shared/pathCase";
 import { normalizePathForComparison } from "../../lib/pathUtils";
+import "./projectFlow.css";
 import { BRAND } from "../../../shared/brand";
 
 /** The folder that holds `path`, in that machine's own spelling; null at a root. */
@@ -163,15 +164,18 @@ export function CloneToMachineDialog({
         if (!next && !cloning) onCancel();
       }}
       title={`Clone ${repoName} on ${machine.name}`}
-      description={sendsMessage ? `It has no copy yet. ${BRAND.NAME} clones it there, then sends your message.` : `It has no copy yet. ${BRAND.NAME} clones it there, then opens it.`}
+      description={sendsMessage ? `Choose a folder. ${BRAND.NAME} sends your message after cloning.` : `Choose a folder. ${BRAND.NAME} opens the project after cloning.`}
       size="sm"
+      panelClassName="ade-project-panel"
+      material="none"
+      icon={<FolderSimplePlus size={18} weight="duotone" />}
       actions={[
         { label: cloning ? "Cloning…" : failed ? "Retry" : confirmLabel, onClick: start, busy: cloning, disabled: cloning || !folder },
         { label: "Cancel", onClick: onCancel, disabled: cloning },
       ]}
     >
       <div className="flex flex-col gap-2">
-        <div role="radiogroup" aria-label={`Folders on ${machine.name}`} className="flex flex-col">
+        <div role="radiogroup" aria-label={`Folders on ${machine.name}`} className="ade-project-folders flex flex-col gap-1">
           {rows.map((row) => {
             const selected = !otherOpen && folder === row.folder;
             return (
@@ -188,7 +192,7 @@ export function CloneToMachineDialog({
                 }}
               >
                 {selected ? <CheckCircle size={14} weight="fill" style={{ color: "var(--color-accent)" }} aria-hidden /> : <Circle size={14} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
-                <FolderSimple size={13} aria-hidden style={{ color: "var(--kit-text-3)" }} />
+                <FolderSimple size={15} weight="duotone" aria-hidden style={{ color: "var(--kit-text-3)" }} />
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate" title={row.folder}>{row.folder}</span>
                   <span className="text-[10.5px]" style={{ color: "var(--kit-text-3)" }}>{row.why}</span>
@@ -205,7 +209,7 @@ export function CloneToMachineDialog({
             onClick={() => setOtherOpen(true)}
           >
             {otherOpen ? <CheckCircle size={14} weight="fill" style={{ color: "var(--color-accent)" }} aria-hidden /> : <Circle size={14} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
-            <FolderSimplePlus size={13} aria-hidden style={{ color: "var(--kit-text-3)" }} />
+            <FolderSimplePlus size={15} weight="duotone" aria-hidden style={{ color: "var(--kit-text-3)" }} />
             <span>Other folder…</span>
           </button>
           {otherOpen ? (

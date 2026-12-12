@@ -1,15 +1,11 @@
 /*
- * Launch gate: a frosted glass card floating over ADE's violet mesh.
- *
- * Every colour is the active theme's fg/bg mixed at fixed steps, so dark,
- * light and custom themes all get a card that reads as glass over their own
- * mesh. The mesh itself is `WorkToolPickerBackdrop` (it already follows the
- * theme and image scenes). Motion is decoration and yields to both the OS
- * reduce-motion preference and ADE's own (`html[data-motion="reduced"]`).
+ * The launch gate uses the installer sky until the user chooses a scene.
+ * Glass mixes the active theme's foreground and background. Motion respects
+ * both the OS preference and DAEX's own (`html[data-motion="reduced"]`).
  */
 
 .ade-gate {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 24%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 54%, transparent);
   --gate-glass-tint-top: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --gate-glass-tint-bottom: color-mix(in srgb, var(--color-fg) 3%, transparent);
   --gate-glass-edge: color-mix(in srgb, var(--color-fg) 12%, transparent);
@@ -17,8 +13,8 @@
   --gate-glass-rim-top: color-mix(in srgb, white 42%, transparent);
   --gate-glass-rim-bottom: color-mix(in srgb, white 4%, transparent);
   --gate-glass-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.7), 0 12px 32px -18px rgba(0, 0, 0, 0.5);
-  --gate-text-2: color-mix(in srgb, var(--color-fg) 74%, transparent);
-  --gate-text-3: color-mix(in srgb, var(--color-fg) 56%, transparent);
+  --gate-text-2: color-mix(in srgb, var(--color-fg) 83%, transparent);
+  --gate-text-3: color-mix(in srgb, var(--color-fg) 69%, transparent);
   --gate-rule: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --gate-chip-fill: color-mix(in srgb, var(--color-fg) 7%, transparent);
   --gate-chip-hover: color-mix(in srgb, var(--color-fg) 12%, transparent);
@@ -26,10 +22,10 @@
   position: fixed;
   inset: 0;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   overflow: auto;
-  padding: 24px;
+  padding: clamp(12px, 3vw, 24px);
   background: var(--color-bg);
   color: var(--color-fg);
   font-family: var(--font-sans);
@@ -37,7 +33,7 @@
 }
 
 [data-theme="light"] .ade-gate {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 34%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 58%, transparent);
   --gate-glass-tint-top: color-mix(in srgb, white 44%, transparent);
   --gate-glass-tint-bottom: color-mix(in srgb, white 14%, transparent);
   --gate-glass-edge: color-mix(in srgb, white 70%, transparent);
@@ -46,16 +42,27 @@
   --gate-glass-rim-bottom: color-mix(in srgb, white 30%, transparent);
   --gate-glass-shadow: 0 40px 90px -34px rgba(40, 24, 90, 0.35), 0 12px 32px -20px rgba(40, 24, 90, 0.25);
   --gate-text-2: color-mix(in srgb, var(--color-fg) 72%, transparent);
-  --gate-text-3: color-mix(in srgb, var(--color-fg) 52%, transparent);
+  --gate-text-3: color-mix(in srgb, var(--color-fg) 70%, transparent);
   --gate-rule: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --gate-chip-fill: color-mix(in srgb, white 40%, transparent);
   --gate-chip-hover: color-mix(in srgb, white 62%, transparent);
 }
 
-/* A soft vignette over the mesh, so the card's edges stay legible where the
-   mesh is brightest and the corners settle into the theme's background. */
+/* Fixed layers keep the sky still when a short window scrolls. */
+.ade-gate-sky {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: #1a1240 url("./dusk.svg") center / cover no-repeat;
+}
+
+[data-theme="light"] .ade-gate-sky {
+  background-color: #8581ca;
+  background-blend-mode: screen;
+}
+
 .ade-gate-vignette {
-  position: absolute;
+  position: fixed;
   inset: 0;
   pointer-events: none;
   background:
@@ -74,7 +81,7 @@
   /* The rise moves the card but does not fade it. An opacity animation on
      the stack makes Chrome stop the card's backdrop blur at the stack, so the
      picture shows through sharp and the text is hard to read. */
-  animation: ade-gate-rise 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ade-gate-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* ── The glass card ─────────────────────────────────────────── */
@@ -96,13 +103,6 @@
     var(--gate-glass-shadow);
   overflow: hidden;
   text-align: center;
-  transition: border-color 150ms ease, box-shadow 200ms ease, transform 150ms ease;
-}
-
-/* The border and the shadow lift a little while the pointer is over the card. */
-.ade-glass-card:hover {
-  border-color: rgba(var(--tab-tint-rgb, 113, 113, 122), 0.22);
-  box-shadow: var(--shadow-card-hover);
 }
 
 /* A lit rim — bright where light catches the top edge, fading down the sides —
@@ -115,7 +115,7 @@
   z-index: 2;
   border-radius: inherit;
   padding: 1px;
-  background: linear-gradient(170deg, var(--gate-glass-rim-top), var(--gate-glass-rim-bottom) 38%, transparent 62%, var(--gate-glass-rim-bottom));
+  background: linear-gradient(145deg, var(--gate-glass-rim-top), transparent 33%, var(--gate-glass-rim-bottom) 58%, var(--gate-glass-rim-top) 92%, transparent);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
@@ -127,7 +127,9 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(--color-accent) 9%, transparent), transparent 62%);
+  background:
+    radial-gradient(90% 46% at 5% -8%, rgb(227 214 255 / 16%), transparent 74%),
+    radial-gradient(70% 34% at 100% 112%, rgb(255 189 154 / 14%), transparent);
   pointer-events: none;
 }
 
@@ -144,13 +146,13 @@
 }
 
 .ade-glass-mark img {
-  height: 30px;
+  height: 39px;
   width: auto;
   user-select: none;
 }
 
 .ade-glass-title {
-  margin: 22px 0 0;
+  margin: 16px 0 0;
   font-size: 28px;
   line-height: 1.15;
   font-weight: 600;
@@ -190,7 +192,7 @@
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, white 35%, transparent),
     0 1px 0 color-mix(in srgb, var(--color-bg) 30%, transparent),
-    0 14px 30px -14px color-mix(in srgb, var(--color-accent) 70%, transparent);
+    0 10px 22px -12px var(--gate-glass-highlight);
   transition: transform 160ms ease, box-shadow 200ms ease, opacity 160ms ease;
   -webkit-app-region: no-drag;
 }
@@ -200,11 +202,12 @@
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, white 35%, transparent),
     0 1px 0 color-mix(in srgb, var(--color-bg) 30%, transparent),
-    0 18px 36px -14px color-mix(in srgb, var(--color-accent) 85%, transparent);
+    0 12px 24px -10px var(--gate-glass-highlight);
 }
 
 .ade-glass-primary:active:not(:disabled) {
-  transform: translateY(0);
+  transform: scale(.975);
+  transition-duration: 70ms;
 }
 
 .ade-glass-primary .ade-glass-primary-arrow {
@@ -371,7 +374,7 @@
 }
 
 .ade-gate-loading .ade-glass-mark {
-  animation: ade-gate-pulse 1.8s ease-in-out infinite;
+  animation: ade-gate-pulse 1.8s ease-in-out 2;
 }
 
 @keyframes ade-gate-rise {
@@ -632,7 +635,7 @@ html[data-motion="reduced"] .ade-gate *::after {
 /* The agree-to-Terms-and-Privacy line under every sign-in. */
 .ade-glass-legal {
   margin: 22px auto 0;
-  max-width: 300px;
+  max-width: 340px;
   text-wrap: balance;
   font-size: 11.5px;
   line-height: 1.5;
@@ -645,6 +648,35 @@ html[data-motion="reduced"] .ade-gate *::after {
   text-underline-offset: 2px;
   border-radius: 4px;
   -webkit-app-region: no-drag;
+}
+
+/* Catch the light once along the bevel on arrival. */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-glass-card::before {
+    animation: ade-gate-light 450ms ease-out backwards;
+  }
+
+  html:not([data-motion="reduced"]) .ade-gate :is(.ade-glass-link, .ade-glass-secondary, .ade-fr-add, .ade-fr-text-btn):enabled:active {
+    scale: .96;
+  }
+
+  .ade-gate :is(.ade-glass-link, .ade-glass-secondary, .ade-fr-add, .ade-fr-text-btn) {
+    transition: color 140ms ease, background-color 140ms ease, scale 140ms ease;
+  }
+}
+
+@keyframes ade-gate-light {
+  from { opacity: .4; }
+}
+
+.ade-gate :is(.ade-glass-awaiting button, .ade-fr-add, .ade-fr-text-btn):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+@media (max-width: 460px) {
+  .ade-gate-stack:not([data-step]) .ade-glass-card { padding: 26px 18px 20px; }
+  .ade-glass-title { font-size: 24px; }
 }
 
 /* The sign-in card's "Invited by a friend?" box (SignInInviteField). */

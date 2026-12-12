@@ -110,7 +110,7 @@ export function GlassSignInCard({
         {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
       </h1>
       <p className="ade-glass-sub">
-        {notice ?? subtitle ?? `Free account for every computer and phone you run ${BRAND.NAME} on — includes free cloud hours and free models.`}
+        {notice ?? subtitle ?? `One ${BRAND.NAME} account for all your devices. Free models and cloud hours included.`}
       </p>
 
       {!configured ? (
@@ -177,7 +177,7 @@ export function GlassSignInCard({
               disabled={!configured || otherDevice.starting}
               onClick={() => void otherDevice.begin()}
             >
-              Sign in with your phone or another device
+              Use a phone or another device
             </button>
           ) : null}
         </div>
@@ -188,10 +188,10 @@ export function GlassSignInCard({
       <LegalAgreementLine />
 
       {phase === "awaiting" ? (
-        <div className="ade-glass-awaiting">
+        <div className="ade-glass-awaiting" role="status">
           <span>
             <CircleNotch size={14} weight="bold" className="animate-spin" />
-            Finish signing in in your browser…
+            Continue in your browser…
           </span>
           <button type="button" onClick={cancel}>
             Cancel

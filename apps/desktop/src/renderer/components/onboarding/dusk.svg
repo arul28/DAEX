@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 456" fill="none">
+  <defs>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#08071f"/><stop offset=".38" stop-color="#221655"/>
+      <stop offset=".65" stop-color="#6342b4"/><stop offset=".82" stop-color="#d883c5"/>
+      <stop offset="1" stop-color="#402681"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#ffdd9b"/><stop offset=".29" stop-color="#ff9c96" stop-opacity=".82"/>
+      <stop offset="1" stop-color="#ff6296" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haze">
+      <stop stop-color="#9388ff" stop-opacity=".58"/><stop offset="1" stop-color="#6357f3" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="moon" cx=".38" cy=".28" r=".73">
+      <stop stop-color="#fff9de"/><stop offset="1" stop-color="#ffca83"/>
+    </radialGradient>
+    <linearGradient id="wisp" x2="0" y2="1">
+      <stop stop-color="#dbceff" stop-opacity=".6"/><stop offset=".55" stop-color="#a78bfa" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="far" x2="0" y2="1">
+      <stop stop-color="#ffdfc4"/><stop offset=".12" stop-color="#f2aedc"/>
+      <stop offset=".48" stop-color="#ae77d5"/><stop offset="1" stop-color="#593597"/>
+    </linearGradient>
+    <linearGradient id="mid" x2=".14" y2="1">
+      <stop stop-color="#edb8fb"/><stop offset=".085" stop-color="#b48af1"/>
+      <stop offset=".32" stop-color="#7150bc"/><stop offset=".85" stop-color="#322268"/>
+    </linearGradient>
+    <linearGradient id="near" x2="0" y2="1">
+      <stop stop-color="#9279ee"/><stop offset=".08" stop-color="#654bbb"/>
+      <stop offset=".42" stop-color="#362577"/><stop offset="1" stop-color="#16123f"/>
+    </linearGradient>
+    <linearGradient id="front" x2="0" y2="1">
+      <stop stop-color="#5340a4"/><stop offset=".15" stop-color="#342776"/>
+      <stop offset="1" stop-color="#100e30"/>
+    </linearGradient>
+    <linearGradient id="comet">
+      <stop stop-color="#fff4d9"/><stop offset="1" stop-color="#c4b5fd" stop-opacity="0"/>
+    </linearGradient>
+    <path id="cloud" d="M9 21H24A5.5 5.5 0 0 0 24.6 10.03A7.5 7.5 0 0 0 10.4 8.2A6.5 6.5 0 0 0 9 21Z" fill="url(#wisp)"/>
+    <path id="star" d="M0 -4Q.3 -.35 3 0Q.3 .35 0 4Q-.3 .35 -3 0Q-.3 -.35 0 -4" fill="#fff6df"/>
+    <pattern id="stars" width="259" height="158" patternUnits="userSpaceOnUse" fill="#efe7ff">
+      <path d="M3 12h1m23 19h1m24 60h1m7 -45h.4m52 105h1m6 -41h.8m4 -63h1m12 14h1m8 19h1m91 -42h.8m-19 105h.7m-8 -81h1m-141 56h1m84 -82h1m34 60h.7m7 24h.5m30 6h.6m-139 3h.8m12 -97h1m79 -16h.6" stroke="#e2e0ff" opacity=".44"/>
+      <circle cx="32" cy="57" r=".84"/><circle cx="104" cy="91" r=".75"/>
+      <circle cx="208" cy="20" r=".72"/><circle cx="177" cy="129" r=".8"/>
+    </pattern>
+  </defs>
+  <path fill="url(#night)" d="M0 0H720V456H0Z"/>
+  <ellipse cx="127" cy="306" rx="334" ry="282" fill="url(#haze)"/>
+  <ellipse cx="558" cy="349" rx="330" ry="201" fill="url(#light)"/>
+  <ellipse cx="168" cy="368" rx="238" ry="104" fill="url(#light)"/>
+  <path fill="url(#stars)" transform="translate(0 -7) rotate(-7 360 144)" d="M-25 -55H745V266H-25Z"/>
+  <use href="#star" x="94" y="67"/><use href="#star" x="403" y="94"/>
+  <use href="#star" x="222" y="161"/><use href="#star" x="654" y="158"/>
+  <use href="#star" x="517" y="42"/><use href="#star" x="57" y="222"/>
+  <path d="M149 87L235 51L150 88Z" fill="url(#comet)"/>
+  <circle cx="149" cy="87.5" r="1" fill="#fff2ce"/>
+  <circle cx="572" cy="89" r="87" opacity=".34" fill="url(#light)"/>
+  <circle cx="572" cy="89" r="16" fill="url(#moon)"/>
+  <use href="#cloud" transform="translate(676 76) scale(-4.3 2.7)" opacity=".7"/>
+  <use href="#cloud" transform="translate(509 104) scale(1.8 1.1)" opacity=".4"/>
+  <use href="#cloud" transform="translate(-68 97) scale(7.4 4.8)" opacity=".38"/>
+  <use href="#cloud" transform="translate(627 167) scale(6.5 4)" opacity=".35"/>
+  <use href="#cloud" transform="translate(207 224) scale(-3.4 2.2)" opacity=".3"/>
+  <!-- Successive cloud banks fall away toward the light on the right. -->
+  <path stroke="#ffe8d3" stroke-opacity=".36" stroke-width="1.25" fill="url(#far)" d="M0 290Q44 281 59 321Q86 304 104 330Q131 325 144 342Q166 319 196 342Q227 331 242 353Q274 309 319 346Q350 332 373 367Q398 353 413 364Q439 329 470 352Q477 340 495 340C495 319 521 300 546 314Q563 271 603 289Q622 255 658 272Q682 234 720 248V456H0Z"/>
+  <path stroke="#ffd9ef" stroke-opacity=".35" stroke-width="1" fill="url(#mid)" d="M-10 234C23 215 69 240 71 277Q99 274 111 302C144 284 192 305 192 343Q221 332 236 362C262 347 292 360 299 380Q325 364 355 393Q403 369 423 393Q435 370 471 375Q488 352 519 368Q532 348 553 353C558 323 592 309 618 328C627 291 670 279 689 294Q702 270 730 270V460H-10Z"/>
+  <path stroke="#dfbeff" stroke-opacity=".25" stroke-width=".85" fill="url(#near)" d="M-5 301Q29 291 48 311Q68 295 87 309C117 290 158 319 154 351C183 341 207 354 214 377Q244 365 259 392Q277 380 294 397Q331 378 348 412Q378 387 410 409Q432 386 457 400C464 370 508 366 525 397Q539 386 555 389C561 348 610 338 635 362Q654 325 688 335C690 308 706 293 725 290V460H-5Z"/>
+  <path stroke="#b2aaff" stroke-opacity=".2" stroke-width=".75" fill="url(#front)" d="M-5 322C38 314 74 348 74 384Q102 369 126 393C146 372 177 378 192 402Q222 394 238 416C271 397 310 411 323 437Q360 420 386 441Q415 415 452 432Q474 408 501 422C520 390 560 383 590 405Q604 390 628 395C634 363 666 343 695 355Q701 339 725 331V460H-5Z"/>
+  <path fill="#100d2b" opacity=".6" d="M0 393Q19 390 37 402Q72 392 92 423C117 403 160 414 170 441Q202 430 224 456H0ZM522 456Q547 437 565 441Q596 408 626 423C638 394 666 388 688 397Q698 382 720 380V456Z"/>
+</svg>

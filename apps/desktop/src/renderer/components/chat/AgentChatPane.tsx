@@ -550,6 +550,22 @@ import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } fr
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
+import { useHomePromptHandoff } from "./useHomePromptHandoff";
+import { matchesHomePromptProjectTarget, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
+
+type StashedPreHandoffDraft = {
+  text: string;
+  attachments: AgentChatFileRef[];
+  contextAttachments: AgentChatContextAttachment[];
+  iosElementContextItems: IosElementContextItem[];
+  appControlContextItems: AppControlContextItem[];
+  builtInBrowserContextItems: BuiltInBrowserContextItem[];
+};
+
+// Holds complete pre-handoff Work/Personal drafts (text, files, and all context
+// items) whenever a Home send displaces a draft that could not be durably saved
+// in full to Saved Drafts.
+const stashedPreHandoffDraftsByKey = new Map<string, StashedPreHandoffDraft>();
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -19548,7 +19564,9 @@ export function AgentChatPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usageLimitSwitch]);
 
+  const homeHandoffSubmitSeqRef = useRef(0);
   const submit = useCallback(async (activeTurnDispatchMode?: AgentChatDispatchSteerMode) => {
+    homeHandoffSubmitSeqRef.current += 1;
     // Logged only for a plain send to a chat (`chatSendTiming.ts`); other branches drop it.
     const sendTiming = beginChatSendTiming();
     if (queueSendUntilProjectOpens(activeTurnDispatchMode)) return;
@@ -24121,6 +24139,199 @@ export function AgentChatPane({
       && (selectedSession?.surface ?? "work") === "work",
   });
 
+  // Above the early return below: a hook must run on every render.
+  const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
+  const homeHandoffWork = hasComposerSurface && isWorkDraftComposer && selectedSessionId == null;
+  // When a Home handoff targets this tab's bound machine, align the Work draft's
+  // execution machine to it before claiming (so a previously chosen "Start on"
+  // remote copy cannot hijack a send targeted at this computer, or vice versa).
+  useEffect(() => {
+    if (!homeHandoffWork || !projectBinding || adeCloudMode || !draftMachineSelectionReconciled) return;
+    const pending = peekHomePromptHandoff();
+    if (!pending) return;
+    const targetsTabBinding = matchesHomePromptProjectTarget(pending.target, {
+      rootPath: projectRoot,
+      bindingKey: projectBinding.key,
+      accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+    });
+    if (targetsTabBinding && draftExecutionBinding?.key !== projectBinding.key) {
+      handleDraftShelfMachineChange(boundLaneMachineId);
+    }
+  }, [
+    adeCloudMode,
+    boundLaneMachineId,
+    draftExecutionBinding?.key,
+    draftMachineSelectionReconciled,
+    handleDraftShelfMachineChange,
+    homeHandoffWork,
+    projectBinding,
+    projectRoot,
+  ]);
+  const homeHandoffExecutionBinding = homeHandoffWork
+    ? (adeCloudMode && isAdeCloudBinding(projectBinding) ? projectBinding : draftExecutionBinding)
+    : projectBinding;
+  const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
+  const homeHandoffReady = hasComposerSurface
+    && preferencesReady
+    && !loading
+    && !projectTransitionBlocksChat
+    && !busy
+    && (!homeHandoffWork || (
+      hydratedComposerDraftStorageKey === composerDraftStorageKeyValue
+      && draftMachineSelectionReconciled
+      && (adeCloudMode || draftExecutionBinding != null)
+    ))
+    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
+  const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
+  const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
+  const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
+  homeHandoffStashKeyRef.current = homeHandoffStashKey;
+  useEffect(() => {
+    const prev = prevSelectedSessionIdForStashRef.current;
+    prevSelectedSessionIdForStashRef.current = selectedSessionId;
+    // When the person returns from a session to an empty draft composer for the
+    // same project and scope, restore any unpersisted pre-handoff draft automatically.
+    if (prev == null || selectedSessionId != null) return;
+    const stashed = stashedPreHandoffDraftsByKey.get(homeHandoffStashKey);
+    if (!stashed) return;
+    if (stripPendingAttachmentTokens(draftStore.get()).trim().length > 0 || hasComposerDraftContentBesidesText) return;
+    stashedPreHandoffDraftsByKey.delete(homeHandoffStashKey);
+    setAttachments(stashed.attachments);
+    setContextAttachments(stashed.contextAttachments);
+    setIosElementContextItems(stashed.iosElementContextItems);
+    setAppControlContextItems(stashed.appControlContextItems);
+    setBuiltInBrowserContextItems(stashed.builtInBrowserContextItems);
+    setDraft(stashed.text);
+    rememberDraftText(draftsPerSessionRef.current, companionStateKey, stashed.text);
+  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, selectedSessionId, setAttachments, setDraft]);
+
+  useHomePromptHandoff({
+    enabled: homeHandoffWork || homeHandoffPersonal,
+    ready: homeHandoffReady,
+    isPersonal: homeHandoffPersonal,
+    projectRoot: homeHandoffWork ? (homeHandoffExecutionBinding?.rootPath ?? null) : projectRoot,
+    bindingKey: homeHandoffExecutionBinding?.key ?? null,
+    accountProjectId: isAdeCloudBinding(homeHandoffExecutionBinding) ? homeHandoffExecutionBinding.projectId : null,
+    sendBlockedReason: homeHandoffSendBlockedReason,
+    isSendBlockedExempt: sendRunsWithoutSignIn,
+    busy: busy || projectTransitionBlocksChat || chatSelectionTransitioning,
+    attachmentTransferPending: draftAttachmentTransferPending,
+    getDraftText: () => draftStore.get(),
+    getSubmitVersion: () => homeHandoffSubmitSeqRef.current,
+    applyModel: (nextModelId) => {
+      if (!nextModelId || nextModelId === modelId) return true;
+      const pick = latestPickHandlersRef.current.picker;
+      if (pick) return pick(nextModelId);
+      return personModelChangeRef.current?.(nextModelId) ?? false;
+    },
+    applyDraft: (text) => {
+      // Isolate the Home payload from any previously restored Work draft so
+      // earlier unsent text, attachments, or context items never leak into the
+      // Home submission. Retain a complete recoverable snapshot in memory and
+      // persist text+attachments to Saved Drafts when supported; if saving is
+      // skipped, fails, or context items exist, keep the snapshot and offer a
+      // one-click restore toast.
+      const prevRawText = draftStore.get();
+      const prevText = stripPendingAttachmentTokens(prevRawText);
+      const prevAttachments = [...attachmentsRef.current];
+      const prevContextAttachments = [...contextAttachments];
+      const prevIos = [...iosElementContextItems];
+      const prevAppControl = [...appControlContextItems];
+      const prevBrowser = [...builtInBrowserContextItems];
+      const hasContextItems = prevContextAttachments.length > 0
+        || prevIos.length > 0
+        || prevAppControl.length > 0
+        || prevBrowser.length > 0;
+      const hasNonImageAttachments = prevAttachments.some(
+        (attachment) => attachment.type !== "image" && attachment.type !== "image-url",
+      );
+      const hasUnpersistedDraftItems = hasContextItems || hasNonImageAttachments;
+      const hasPrevDraft = prevText.trim().length > 0 || prevAttachments.length > 0 || hasContextItems;
+      if (hasPrevDraft) {
+        const snapshotKey = homeHandoffStashKey;
+        const snapshotCompanionKey = companionStateKey;
+        const snapshot: StashedPreHandoffDraft = {
+          text: prevRawText,
+          attachments: prevAttachments,
+          contextAttachments: prevContextAttachments,
+          iosElementContextItems: prevIos,
+          appControlContextItems: prevAppControl,
+          builtInBrowserContextItems: prevBrowser,
+        };
+        stashedPreHandoffDraftsByKey.set(snapshotKey, snapshot);
+        const notifyRecoverable = (detail: string) => {
+          showToast({
+            id: `home-handoff-stashed-draft:${snapshotKey}`,
+            tone: "info",
+            title: "Previous draft kept",
+            message: detail,
+            actions: [{
+              label: "Restore draft",
+              onClick: () => {
+                const kept = stashedPreHandoffDraftsByKey.get(snapshotKey);
+                if (!kept || selectedSessionIdRef.current != null || homeHandoffStashKeyRef.current !== snapshotKey) {
+                  return;
+                }
+                stashedPreHandoffDraftsByKey.delete(snapshotKey);
+                setAttachments(kept.attachments);
+                setContextAttachments(kept.contextAttachments);
+                setIosElementContextItems(kept.iosElementContextItems);
+                setAppControlContextItems(kept.appControlContextItems);
+                setBuiltInBrowserContextItems(kept.builtInBrowserContextItems);
+                setDraft(kept.text);
+                rememberDraftText(draftsPerSessionRef.current, snapshotCompanionKey, kept.text);
+                setComposerFocusRequest((current) => current + 1);
+              },
+            }],
+          });
+        };
+        const draftPin = activeComposerRuntimeBinding;
+        const persistableAttachments = prevAttachments.filter(
+          (attachment) => attachment.type === "image" || attachment.type === "image-url",
+        );
+        const canPersistToDrafts = !isAccountAnsweredPin(draftPin)
+          && !hasUnpersistedDraftItems
+          && typeof window.ade?.agentChat?.drafts?.create === "function"
+          && (prevText.trim().length > 0 || persistableAttachments.length > 0);
+        if (canPersistToDrafts) {
+          void withChatPin(draftPin, (chatPin) => window.ade.agentChat.drafts.create({
+            text: prevText,
+            ...(persistableAttachments.length > 0 ? { attachments: persistableAttachments } : {}),
+            modelId: modelId || undefined,
+          }, chatPin))
+            .then(() => {
+              if (stashedPreHandoffDraftsByKey.get(snapshotKey) === snapshot) {
+                stashedPreHandoffDraftsByKey.delete(snapshotKey);
+              }
+            })
+            .catch(() => {
+              notifyRecoverable("Couldn't save your previous draft to Drafts, so it was kept in memory.");
+            });
+        } else {
+          notifyRecoverable("Your earlier draft was kept in memory and will restore on your next new chat.");
+        }
+        setAttachments([]);
+        setContextAttachments([]);
+        setIosElementContextItems([]);
+        setAppControlContextItems([]);
+        setBuiltInBrowserContextItems([]);
+      }
+      setDraft(text);
+      rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
+    },
+    attachFiles: async (incomingFiles) => {
+      if (incomingFiles.length === 0) return true;
+      const dropTarget = chatPaneDropTargetRef.current;
+      if (!dropTarget?.attachFiles) return false;
+      return dropTarget.attachFiles(incomingFiles);
+    },
+    focusComposer: () => setComposerFocusRequest((current) => current + 1),
+    submit: () => {
+      void submit();
+    },
+  });
+
   // A personal pane has no lane by design; everything below handles that.
   // A draft on an ADE Cloud tab needs none either: it starts or picks an ADE
   // Cloud lane (`adeCloudLaneId`).
@@ -25765,6 +25976,7 @@ export function AgentChatPane({
       ? inlineApprovalError.message
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
+
   const composerElement = (
       <LiveDraftComposer
             draftStore={draftStore}

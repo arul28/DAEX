@@ -67,7 +67,7 @@
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 20px;
+  gap: 14px;
 }
 .ade-home-hero-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .ade-home-title {
@@ -112,7 +112,7 @@ html[data-scene="image"] .ade-home-eyebrow,
 html[data-scene="image"] .ade-home-line { color: color-mix(in srgb, var(--color-fg) 94%, transparent); }
 html[data-scene="image"] .ade-home-line { font-weight: 500; }
 
-.ade-home-actions { display: flex; gap: 8px; flex: none; }
+.ade-home-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex: 0 0 auto; max-width: clamp(316px, 100% - 280px, 68%); }
 .ade-home-action {
   display: inline-flex;
   align-items: center;
@@ -569,6 +569,8 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 
 /* Narrow: the hero stacks. */
 .ade-home[data-narrow="true"] .ade-home-hero { flex-direction: column; align-items: flex-start; gap: 10px; }
+.ade-home[data-narrow="true"] .ade-home-actions { max-width: 100%; justify-content: flex-start; }
+.ade-home[data-narrow="true"] .ade-home-hero-text { max-width: calc(100% - 132px); }
 
 /* Short windows: drop the eyebrow and tighten. */
 @container welcome (max-height: 640px) {
@@ -1069,3 +1071,231 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 .ade-home-shared-text { display: flex; min-width: 0; flex: 1; flex-direction: column; }
 .ade-home-shared-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--color-fg); }
 .ade-home-shared-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--kit-text-3); }
+
+/* ── Chat-First Home (Focus + Prompt & Widgets + locked top-right tools) ── */
+
+.ade-home-corner-tools {
+  position: absolute;
+  top: 14px;
+  right: 20px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ade-home-corner-tools[data-editing="true"] {
+  left: 20px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.ade-home-edit-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: var(--welcome-hero-max, var(--welcome-grid-max));
+  margin-inline: auto;
+}
+
+.ade-home:is([data-mode="dashboard"], [data-mode="hybrid"]):not([data-narrow="true"]) .ade-home-hero {
+  padding-right: 132px;
+  box-sizing: border-box;
+}
+
+.ade-home-chat-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: safe center;
+  justify-content: center;
+  padding: 24px 4px clamp(32px, 10cqh, 96px);
+  overflow-y: auto;
+}
+
+.ade-home-chat-column {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  width: 100%;
+  max-width: 680px;
+  min-width: 0;
+}
+
+.ade-home-chat-brand {
+  position: relative;
+  isolation: isolate;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.ade-home-chat-wordmark {
+  height: clamp(46px, 8.6cqh, 72px);
+  width: min(360px, 72vw);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ade-home-chat-greeting {
+  margin: 0;
+  font-size: clamp(18px, 2cqw, 22px);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--kit-text-2);
+}
+
+html[data-scene="image"] .ade-home-chat-brand::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -50% -28% -40%;
+  pointer-events: none;
+  background: radial-gradient(ellipse, color-mix(in srgb, var(--color-bg) 68%, transparent) 5%, transparent 71%);
+}
+html[data-scene="image"] .ade-home-chat-greeting {
+  color: color-mix(in srgb, var(--color-fg) 92%, transparent);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 50%), 0 0 16px rgb(0 0 0 / 35%);
+}
+html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
+  text-shadow: 0 1px 1px rgb(255 255 255 / 70%), 0 0 14px rgb(255 255 255 / 55%);
+}
+
+.ade-home-install-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--kit-text-3);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+.ade-home-install-link:hover {
+  color: var(--color-fg);
+}
+.ade-home-install-link:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* Hybrid mode (Prompt + Widgets): prompt box on top, widgets dim softly while typing. */
+.ade-home-hybrid-prompt {
+  flex: none;
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+}
+.ade-home-grid-host {
+  transition: opacity 220ms ease;
+}
+.ade-home[data-typing-quiet="true"] .ade-home-grid-host {
+  opacity: 0.55;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-home-grid-host { transition: none; }
+}
+
+/* Light on the glass, without re-blurring the window on each keystroke. */
+.ade-home .ade-home-prompt.ade-liquid-glass-strong[data-chat-composer-mode] {
+  background:
+    linear-gradient(155deg, rgb(255 255 255 / 7%), transparent 42%),
+    color-mix(in srgb, var(--color-surface) 95%, transparent);
+  border-color: color-mix(in srgb, var(--color-fg) 13%, transparent);
+  box-shadow: inset 0 1px rgb(255 255 255 / 11%), 0 18px 52px -22px rgb(5 4 28 / 48%);
+}
+.ade-home .ade-home-prompt:focus-within[data-chat-composer-mode] {
+  border-color: color-mix(in srgb, var(--color-accent) 56%, var(--color-border));
+}
+.ade-home-prompt [data-chat-composer-sheen]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(155deg, rgb(255 255 255 / 40%), transparent 38%, transparent 73%, color-mix(in srgb, var(--color-accent) 40%, transparent));
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+.ade-home-prompt:focus-within [data-chat-composer-sheen]::after {
+  content: "";
+  position: absolute;
+  inset: 0 20% auto;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--color-accent), transparent);
+  opacity: .65;
+}
+
+.ade-home-toggle-icon { display: inline-flex; }
+.ade-home-corner-tools .ade-home-customize {
+  box-shadow: inset 0 1px rgb(255 255 255 / 10%), 0 4px 12px -6px rgb(9 6 27 / 30%);
+}
+.ade-home-corner-tools .ade-home-customize:hover {
+  background: color-mix(in srgb, var(--color-fg) 9%, var(--color-surface));
+}
+
+.ade-home-picker {
+  max-height: calc(var(--radix-popover-content-available-height) / var(--ade-web-zoom-factor, 1));
+  max-width: calc((100vw - 24px) / var(--ade-web-zoom-factor, 1));
+  overflow-y: auto;
+  transform-origin: var(--radix-popover-content-transform-origin);
+  background: linear-gradient(140deg, color-mix(in srgb, var(--color-accent) 6%, transparent), transparent 54%), var(--color-popup-bg);
+  box-shadow: inset 0 1px rgb(255 255 255 / 12%), 0 16px 46px -14px rgb(8 5 28 / 50%);
+}
+.ade-home-picker button:enabled:hover { background-color: var(--kit-hover); }
+.ade-home-picker button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  color: var(--color-fg);
+}
+.ade-home-picker button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+.ade-home-picker button:has(> span.truncate) { min-height: 34px; }
+.ade-home-picker-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 146px), 1fr));
+  column-gap: 4px;
+}
+.ade-home-picker-list {
+  max-height: clamp(100px, calc(var(--radix-popover-content-available-height) / var(--ade-web-zoom-factor, 1) - 184px), 260px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) {
+    .ade-home-chat-wordmark { animation: home-mark-in 430ms cubic-bezier(.17, .93, .28, 1) backwards; }
+    .ade-home-chat-greeting { animation: home-arrive 310ms 45ms ease-out backwards; }
+    .ade-home-prompt, .ade-home-grid-host, .ade-home-hero { animation: home-arrive 260ms cubic-bezier(.22, 1, .36, 1) backwards; }
+    .ade-home-prompt:focus-within [data-chat-composer-sheen]::after { animation: home-catch-light 380ms ease-out; }
+    .ade-home-picker > div, .ade-home-toggle-icon { animation: home-arrive 180ms ease-out; }
+    :is(.ade-home-corner-tools .ade-home-customize, .ade-home-picker-trigger, .ade-home-send, .ade-home-picker button) {
+      transition: scale 160ms cubic-bezier(.2, .8, .3, 1), background-color 130ms ease, border-color 130ms ease;
+    }
+    :is(.ade-home-corner-tools .ade-home-customize, .ade-home-send):enabled:active { scale: .9; }
+    :is(.ade-home-picker-trigger, .ade-home-picker button):enabled:active { scale: .97; }
+  }
+}
+
+@keyframes home-mark-in {
+  from { opacity: .35; transform: translateY(-6px) scale(.91); }
+}
+@keyframes home-arrive {
+  from { opacity: .35; transform: translateY(5px); }
+}
+@keyframes home-catch-light {
+  from { transform: scaleX(.08); opacity: 0; }
+}
