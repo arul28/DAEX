@@ -2340,7 +2340,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     execute: async ({ issueId, body, allowPublic }) => {
       if (!deps.issueTracker) return { success: false, error: "Linear issue tracker is not available." };
       try {
-        await assertLinearCommentNotMirrored(deps.issueTracker.fetchIssueGithubSync(issueId), { allowPublic });
+        const issueTracker = deps.issueTracker;
+        await assertLinearCommentNotMirrored(() => issueTracker.fetchIssueGithubSync(issueId), { allowPublic });
         const comment = await deps.issueTracker.createComment(issueId, body);
         return { success: true, comment };
       } catch (error) {

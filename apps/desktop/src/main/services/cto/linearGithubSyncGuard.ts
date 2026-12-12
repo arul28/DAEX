@@ -9,11 +9,12 @@ import { isRecord } from "../shared/utils";
  * private notes to a public issue by accident.
  */
 export async function assertLinearCommentNotMirrored(
-  syncs: Promise<LinearIssueGithubSync[]>,
+  lookup: () => Promise<LinearIssueGithubSync[]>,
   options: unknown,
 ): Promise<void> {
+  // Opted in: no lookup at all, so a Linear hiccup never blocks the person.
   if (isRecord(options) && options.allowPublic === true) return;
-  const synced = await syncs;
+  const synced = await lookup();
   if (!synced.length) return;
   const where = synced.map((sync) => (sync.number != null ? `${sync.repo}#${sync.number}` : sync.repo)).join(", ");
   throw new AdeExpectedError(

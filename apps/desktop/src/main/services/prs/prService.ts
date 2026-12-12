@@ -13535,7 +13535,10 @@ export function createPrService({
         path: `/repos/${target.repo.owner}/${target.repo.name}/issues/${target.prNumber}/labels`,
         body: { labels },
       });
-      await refreshAfterMutation(target, { hot: false });
+      // The labels are on GitHub now: a failed local refresh must not read as "not added".
+      await refreshAfterMutation(target, { hot: false }).catch((error: unknown) => {
+        logger.warn("prs.labels_refresh_failed", { prNumber: target.prNumber, error: error instanceof Error ? error.message : String(error) });
+      });
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

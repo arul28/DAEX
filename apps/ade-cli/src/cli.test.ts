@@ -2902,6 +2902,9 @@ describe("daex secrets exec exit code", () => {
       names: ["A", "B", "C"],
     });
     expect(stepArgs(["secrets", "exec", "--", "npm", "test"])).not.toHaveProperty("names");
+    expect(() => buildCliPlan(["secrets", "exec", "--env", "A", "--env=", "--", "npm", "test"])).toThrow(/needs a secret name/);
+    // A global value flag must not swallow the selector after it.
+    expect(() => parseCliArgs(["secrets", "exec", "--workspace-root", "--env=STRIPE", "--", "node", "app.js"])).toThrow(/--workspace-root needs a value/);
   });
 
   it("caps --timeout at the brain's 60 minutes and says so", () => {
@@ -2909,6 +2912,33 @@ describe("daex secrets exec exit code", () => {
     expect(capped).toMatchObject({ kind: "execute", progressNotice: expect.stringContaining("60 minutes") });
     expect(JSON.stringify(capped.kind === "execute" ? capped.steps : null)).toContain(`"timeoutMs":${60 * 60_000}`);
     expect(buildCliPlan(["secrets", "exec", "--timeout", "30m", "--", "npm", "test"])).not.toHaveProperty("progressNotice");
+  });
+});
+
+describe("write commands that publish or destroy", () => {
+  it("posts a Linear comment to the issue named, with consent only as its own word before --", () => {
+    const saved = process.env.ADE_LINEAR_ISSUE_IDS;
+    process.env.ADE_LINEAR_ISSUE_IDS = "ENG-11";
+    try {
+      const argsList = (argv: string[]) =>
+        (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { argsList: unknown[] } } }).params.arguments.argsList;
+      expect(argsList(["linear", "comment", "ENG-22", "--message", "body", "--allow-public"])).toEqual(["ENG-22", "body", { allowPublic: true }]);
+      expect(argsList(["linear", "comment", "done"])).toEqual(["ENG-11", "done"]);
+      // After `--` it is text, never consent.
+      expect(argsList(["linear", "comment", "--issue-id", "ENG-22", "--", "--allow-public", "is", "a", "flag"])).toHaveLength(2);
+    } finally {
+      if (saved === undefined) delete process.env.ADE_LINEAR_ISSUE_IDS; else process.env.ADE_LINEAR_ISSUE_IDS = saved;
+    }
+  });
+
+  it("never reads a typo or a missing label as \"remove every label\"", () => {
+    expect(() => buildCliPlan(["prs", "labels", "set", "123", "--lable=feature"])).toThrow(/unknown option --lable=feature/);
+    expect(() => buildCliPlan(["prs", "labels", "set", "123"])).toThrow(/--clear/);
+    expect(() => buildCliPlan(["prs", "create", "--lane", "l1", "--label", "--draft"])).toThrow(/--label needs a label name/);
+    const labelArgs = (argv: string[]) =>
+      (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
+    expect(labelArgs(["prs", "labels", "add", "--label", "88", "123"])).toMatchObject({ prId: "123", labels: ["88"] });
+    expect(labelArgs(["prs", "labels", "set", "123", "--clear"])).toMatchObject({ prId: "123", labels: [] });
   });
 });
 

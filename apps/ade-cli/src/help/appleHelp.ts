@@ -1505,10 +1505,13 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --path <dir>           The app; --scheme, --workspace | --project, --configuration.
-    --bundle-id <id>       --team-id <id>, --build-number <n>.
-    --out-dir <dir>        Where the archive and .ipa go.
+    --bundle-id <id>       --build-number <n>, --team-id <id>, --team <ASC team>.
+    --out-dir <dir>        Where the exported .ipa goes (--export-only).
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
+
+  --machine cloud takes only --path, --scheme, --configuration, --bundle-id,
+  --team and --build-number.
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)

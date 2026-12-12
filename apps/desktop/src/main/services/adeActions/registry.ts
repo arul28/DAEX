@@ -4476,11 +4476,11 @@ function buildLinearIssueTrackerDomainService(runtime: AdeRuntime): OpaqueServic
     // A comment on a GitHub-synced issue posts to GitHub too: refused unless
     // the caller opts in with `{ allowPublic: true }` (`--allow-public`).
     async createComment(issueId: string, body: string, options?: unknown) {
-      await assertLinearCommentNotMirrored(tracker.fetchIssueGithubSync(issueId), options);
+      await assertLinearCommentNotMirrored(() => tracker.fetchIssueGithubSync(issueId), options);
       return tracker.createComment(issueId, body);
     },
     async updateComment(commentId: string, body: string, options?: unknown) {
-      await assertLinearCommentNotMirrored(tracker.fetchCommentGithubSync(commentId), options);
+      await assertLinearCommentNotMirrored(() => tracker.fetchCommentGithubSync(commentId), options);
       return tracker.updateComment(commentId, body);
     },
     async getConnectionStatus() {
@@ -5121,6 +5121,9 @@ export function buildProviderInstancesDomainService(
  * so it is absent on a runtime without one.
  */
 
+/** What `project_secret.exec` reads; the RPC server stamps `chatSessionId` and `calledBy`. */
+const PROJECT_SECRET_EXEC_KEYS: ReadonlySet<string> = new Set(["command", "cwd", "names", "timeoutMs", "chatSessionId", "calledBy"]);
+
 function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | null {
   const projectSecretService = runtime.projectSecretService;
   if (!projectSecretService) return null;
@@ -5139,6 +5142,11 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
     // No value is ever returned.
     exec: async (args?: unknown) => {
       const input = args && typeof args === "object" ? args as Record<string, unknown> : {};
+      // An unknown field (`only`, `env`) was ignored and every secret went in: refuse it.
+      const unknownKeys = Object.keys(input).filter((key) => !PROJECT_SECRET_EXEC_KEYS.has(key));
+      if (unknownKeys.length) {
+        throw new AdeExpectedError(`secrets exec: unknown field ${unknownKeys.join(", ")}. Pick secrets with names (--env NAME).`, "user");
+      }
       const command = Array.isArray(input.command) ? input.command.filter((part): part is string => typeof part === "string") : [];
       const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : runtime.projectRoot;
       const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch((error: unknown) => {

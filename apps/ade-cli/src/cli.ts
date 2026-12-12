@@ -1544,7 +1544,8 @@ export type CliPlan =
        * The text a PR command sent, and the PR it named, for the notes the
        * summary prints for the reader. `ref` is absent for a PR being made.
        */
-      prText?: { body: string; ref?: string | null };
+      /** `labels`: what `prs create --label` asked for, so a brain that ignored them is caught. */
+      prText?: { body: string; ref?: string | null; labels?: string[] };
       /**
        * Run a recovery step and re-execute the plan once, when the first result
        * says the command cannot succeed without it. Returning false leaves the
@@ -2564,6 +2565,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --query <text>         Search issue titles and descriptions.
     --limit <count>        Limit list results (default 25, maximum 100).
     --body-file <path>     Read a comment or issue description from a file.
+    --allow-public         Comment on a Linear issue synced to GitHub (the comment posts there too).
 `,
   github: `${ADE_BANNER}
   ${BRAND.NAME} GitHub
@@ -3803,7 +3805,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the ones already there
     $ daex prs labels add <pr> bug,ui --label p1    Several: words, a,b, or --label (repeatable)
     $ daex prs labels set <pr> ready-to-merge       Replace every label with these
-    $ daex prs labels set <pr>                      Remove every label
+    $ daex prs labels set <pr> --clear              Remove every label
     $ daex prs create --lane <lane> --label ready   Label a new PR
 
   <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL. Prefer add: set
@@ -7559,6 +7561,9 @@ function splitPrLabels(values: readonly string[]): string[] {
 
 /** `--label a --label b,c`: the names, or null when the flag is absent. A flag that names nothing is refused. */
 function readPrLabelValues(args: string[], names: readonly string[]): string[] | null {
+  // `--label --draft` is a missing label, not a label named "--draft" (and no draft).
+  const swallowed = args.findIndex((arg, at) => names.includes(arg) && (args[at + 1] ?? "").startsWith("-"));
+  if (swallowed >= 0) throw new CliUsageError(`${args[swallowed]} needs a label name.`);
   const values = readRepeatedValues(args, names);
   if (!values.length) return null;
   const labels = splitPrLabels(values);
@@ -7749,8 +7754,10 @@ function resolveLinearWriteCommand(
   if (!issueId) {
     // With no explicit id: if the session injected one and exactly one positional
     // remains for the value, treat that positional as the value. Otherwise the
-    // first positional is the issue id.
-    if (sessionId && (positionals.length <= 1 || explicitValue)) {
+    // first positional is the issue id, also beside a value flag
+    // (`comment ENG-22 -m "…"` must not land on the session's issue).
+    const positionalIsValue = !explicitValue && positionals.length <= 1;
+    if (sessionId && (positionalIsValue || positionals.length === 0)) {
       issueId = sessionId;
     } else {
       issueId = asString(positionals.shift() ?? null);
@@ -7765,6 +7772,19 @@ function resolveLinearWriteCommand(
     value = positionals.length ? positionals.join(" ").trim() : null;
   }
   return { issueId, value };
+}
+
+/**
+ * A consent switch (`--allow-public`) typed as its own word: never after `--`
+ * (literal text) and never as a value flag's value (`-m --allow-public`).
+ */
+export function readConsentFlag(args: string[], names: readonly string[]): boolean {
+  const end = firstTerminatorIndex(args);
+  const index = args.findIndex((arg, at) =>
+    (end < 0 || at < end) && names.includes(arg) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+  if (index < 0) return false;
+  args.splice(index, 1);
+  return true;
 }
 
 /** Shared link/attachment flags (source, include-in-pr, close-on-merge, role). */
@@ -7871,6 +7891,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
         ? readRootValueFlag(argv, index)
         : null;
     if (valueFlag) {
+      // `--workspace-root --env=X` must not take the next flag as its value:
+      // the flag would vanish (for `secrets exec`, every secret went in).
+      if (valueFlag.consumed === 1 && valueFlag.value?.startsWith("-")) {
+        throw new CliUsageError(`${valueFlag.flag} needs a value.`);
+      }
       GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag));
       index += valueFlag.consumed;
       continue;
@@ -7932,6 +7957,8 @@ const FUSED_TARGET_FLAG = /^--(machine|lane|project|project-root|workspace-root|
  * with `-` is the output switch, not text.
  */
 const PARSED_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty", "--headless", "--no-socket"]);
+/** The output switches `parseCliArgs` takes anywhere in the command (the rest only before it). */
+const OUTPUT_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty"]);
 
 /**
  * `"--machine X --lane Y"` or `"--device iPhone 17 Pro"` quoted as one word (a
@@ -11814,7 +11841,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     return {
       kind: "execute",
       label: "PR create",
-      prText: { body: body ?? "" },
+      prText: { body: body ?? "", ...(labels ? { labels } : {}) },
       steps: [
         actionCallStep("result", "create_pr_from_lane", createArgs),
         // Proof the text cites goes up after the PR exists. A failed upload
@@ -12196,13 +12223,21 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     if (mode !== "set" && mode !== "add") {
       throw new CliUsageError("prs labels needs add or set: daex prs labels add <pr> <label>... (see daex prs labels --help).");
     }
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    // Flags and their values first, so `--label 88 123` never reads 88 as the PR.
     const flagged = readPrLabelValues(args, ["--label", "--labels"]) ?? [];
-    // `--arg key=value` first: its value is not a label.
+    const clear = readFlag(args, ["--clear"]);
+    // `--arg key=value` too: its value is not a label.
     const extra = collectGenericObjectArgs(args);
+    const id = requireValue(prId ?? firstPositional(args), "prId");
+    // A typo (`--lable=x`) must not read as "no labels" and clear them all.
+    const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !OUTPUT_SWITCHES.has(entry));
+    if (unknown) throw new CliUsageError(`prs labels: unknown option ${unknown}. Labels go as words, a,b, or --label <name>.`);
     const positional = args.filter((entry) => entry !== "--" && !entry.startsWith("-"));
     const labels = [...new Set([...flagged, ...splitPrLabels(positional)])];
-    // `add` keeps every label already there; `set` replaces them (none clears).
+    // `add` keeps every label already there; `set` replaces them, and
+    // removing every label takes --clear.
+    if (clear && (mode !== "set" || labels.length)) throw new CliUsageError("prs labels: --clear goes alone with set: daex prs labels set <pr> --clear.");
+    if (mode === "set" && !labels.length && !clear) throw new CliUsageError("prs labels set needs labels; to remove every label, pass --clear.");
     if (mode === "add") {
       if (!labels.length) throw new CliUsageError("prs labels add needs at least one label.");
       return {
@@ -25019,13 +25054,14 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
       throw new CliUsageError("secrets exec needs the command after `--`: daex secrets exec [--env NAME] -- npm run deploy");
     }
     const nameValues = readRepeatedValues(args, ["--env", "--name"]);
-    const names = nameValues.flatMap((value) => value.split(",")).map((name) => name.trim()).filter(Boolean);
-    // An empty selector must never widen to "every secret".
-    if (nameValues.length && !names.length) throw new CliUsageError("secrets exec --env needs a secret name.");
+    const splitNames = (value: string) => value.split(",").map((name) => name.trim()).filter(Boolean);
+    // An empty selector must never widen to "every secret", or drop silently.
+    if (nameValues.some((value) => !splitNames(value).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
+    const names = [...new Set(nameValues.flatMap(splitNames))];
     const timeoutValue = readValue(args, ["--timeout"]);
     // Anything else before `--` is refused: a typo such as `--only NAME` was
     // skipped and the command got every secret.
-    const leftover = args.find((arg) => arg !== "--" && !PARSED_SWITCHES.has(arg));
+    const leftover = args.find((arg) => arg !== "--" && !OUTPUT_SWITCHES.has(arg));
     if (leftover !== undefined) {
       throw new CliUsageError(
         leftover.startsWith("-")
@@ -26728,7 +26764,7 @@ function buildLinearPlan(args: string[]): CliPlan {
   if (sub === "comment") {
     // An issue synced to GitHub mirrors the comment there; the brain refuses
     // it unless the caller opts in.
-    const allowPublic = readFlag(args, ["--allow-public"]);
+    const allowPublic = readConsentFlag(args, ["--allow-public"]);
     const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"]);
     const body = requireValue(value, "comment body");
     return {
@@ -26863,7 +26899,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment-edit" || sub === "edit-comment") {
-    const allowPublic = readFlag(args, ["--allow-public"]);
+    const allowPublic = readConsentFlag(args, ["--allow-public"]);
     const commentId = requireValue(asString(readValue(args, ["--comment-id", "--comment"]) ?? firstPositional(args)), "comment id (`daex linear issue-comments <issue> --json` lists them)");
     let body = asString(readTextOrFileOption(args, ["--body", "-m", "--message"], ["--body-file"]) ?? null);
     if (!body) {
@@ -47443,9 +47479,13 @@ function summarizeExecution(args: {
 
   if (plan.label === "PR create" || plan.label === "PR update body") {
     // The body update keeps the result it always returned, with the notes added.
-    const summary = plan.label === "PR create"
+    const created = plan.label === "PR create"
       ? summarizePrCreateResult(values.result ?? values)
       : values.result;
+    // A brain from before `--label` makes the PR and drops the labels without a word.
+    const summary = isRecord(created) && plan.prText?.labels?.length && created.labels === undefined && created.labelsError === undefined
+      ? { ...created, labelsError: `this ${BRAND.NAME} brain does not apply labels at create; update it` }
+      : created;
     if (!isRecord(summary) || !plan.prText) return summary;
     const proofFailure = [values.proofList, values.proofLink]
       .map((step) => (isRecord(step) && step.ok === false ? asString(step.error) : null))
