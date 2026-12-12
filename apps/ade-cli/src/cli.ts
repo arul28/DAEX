@@ -716,6 +716,8 @@ import {
   formatAppleLease,
   formatAppleTests,
   formatAppleWindow,
+  formatAppleScaffoldText,
+  formatExpoSkillsText,
   shapeAppleLeaseAnswer,
   xcodeGenNote,
 } from "./cliAppleFormat";
@@ -734,6 +736,8 @@ import {
 } from "./cliAppleDevice";
 import {
   formatAppleShareCrashesText,
+  formatAppleShareDryRunText,
+  formatAppleShareRevokeText,
   formatAppleShareText,
   tryBuildAppleSharePlan,
 } from "./cliAppleShare";
@@ -899,7 +903,7 @@ import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/s
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
-import { CLEANUP_ADE_TOOLS, isAdeToolWrite } from "./adeToolAccess";
+import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -1228,6 +1232,10 @@ export type FormatterId =
   | "apple-physical-run"
   | "apple-share"
   | "apple-share-crashes"
+  | "apple-share-dry-run"
+  | "apple-share-revoke"
+  | "apple-scaffold"
+  | "expo-skills"
   | "apple-window"
   | "apple-plan"
   | "ios-sim-snapshot"
@@ -4127,11 +4135,18 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
     $ daex apple release --machine cloud         Same on ${BRAND.CLOUD_NAME} (no Mac needed)
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
-    $ daex apple release --dry-run --text        Validate project, signing key, and plan without building
+    $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
+
+  Share to an iPhone with no Apple developer account (AppDrop, $0):
+    $ daex apple share --dry-run --text          What a share would build and publish; builds and uploads nothing
+    $ daex apple share --text                    Build an unsigned .ipa and publish or update this lane's AppDrop link
+    $ daex apple share revoke --text             Delete the link on AppDrop and drop DAEX's saved key (--dry-run, --all, --forget)
+    $ daex apple share crashes --text            Testers' crash reports for the link
 
   Expo and new apps:
-    $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
+    $ daex apple scaffold my-app                 Offline SwiftUI starter (--template expo for Expo), in milliseconds
     $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo --phone --text             Also open it on your iPhone from ${BRAND.NAME} Mobile (publishes a 4-hour relay link)
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
@@ -18684,6 +18699,27 @@ function expoArgsAsApple(args: string[]): string[] {
   return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
 }
 
+/** The shared options `apple share|release` read before their own strict parser. */
+const APPLE_PUBLISH_SHARED_VALUE_FLAGS = [
+  "--lane", "--lane-id", "--chat-session", "--chat-session-id", "--session", "--session-id", "--project-root", "--root",
+];
+
+/** Each shared value flag has a real value: present, not blank, and not another flag. */
+export function assertSharedOptionValues(args: readonly string[], command: string): void {
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (token === "--") break;
+    const eq = token.indexOf("=");
+    const name = eq >= 0 ? token.slice(0, eq) : token;
+    if (!APPLE_PUBLISH_SHARED_VALUE_FLAGS.includes(name)) continue;
+    const value = eq >= 0 ? token.slice(eq + 1) : args[index + 1];
+    if (value === undefined || !value.trim() || (eq < 0 && value.startsWith("-"))) {
+      throw new CliUsageError(`${command}: ${name} requires a value.`);
+    }
+    if (eq < 0) index += 1;
+  }
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -18754,6 +18790,10 @@ function buildIosSimulatorPlan(
   // every other subcommand the claim args are consumed once here so the lane
   // is available to the shared root defaults below without double-reading the
   // flags out of `args`.
+  // `share` and `release` publish: the shared readers below take the next
+  // token as a value without looking, so `--session --dry-run` would swallow
+  // the `--dry-run` and the strict parser would see a real upload. Refused here.
+  if (sub === "share" || sub === "release") assertSharedOptionValues(args, `apple ${sub}`);
   const hasExplicitLaneFlag = args.some(
     (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
   );
@@ -18842,8 +18882,11 @@ function buildIosSimulatorPlan(
   const appleShareHelperPlan = tryBuildAppleSharePlan(
     sub,
     args,
-    { readFlag, readValue, firstPositional, rootArgs, laneId },
-    { shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp") },
+    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message) },
+    {
+      shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp"),
+      shareRevokeMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareRevoke"),
+    },
   );
   if (appleShareHelperPlan) {
     return {
@@ -18851,6 +18894,10 @@ function buildIosSimulatorPlan(
       label: appleShareHelperPlan.label,
       formatter: appleShareHelperPlan.formatter,
       ...(appleShareHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleShareHelperPlan.minTimeoutMs } : {}),
+      // `share --dry-run` that found something a real share would stop on exits 1.
+      ...(appleShareHelperPlan.formatter === "apple-share-dry-run"
+        ? { exitCodeFromResult: (result: unknown) => ((unwrapActionEnvelope(result) as { ready?: unknown } | null)?.ready === false ? 1 : 0) }
+        : {}),
       steps: [iosStep("result", appleShareHelperPlan.method, appleShareHelperPlan.payload)],
     };
   }
@@ -18883,7 +18930,7 @@ function buildIosSimulatorPlan(
     });
   }
   if (sub === "expo" || sub === "expo-preview") {
-    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install]`:
+    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install] [--phone]`:
     // the lane's Expo app on its simulator, in Expo Go when it can run there.
     const expoGo = readFlag(args, ["--expo-go"]);
     const build = readFlag(args, ["--build", "--dev-build"]);
@@ -18906,6 +18953,8 @@ function buildIosSimulatorPlan(
           ...(readFlag(args, ["--install"]) ? { install: true } : {}),
           ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
           ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+          // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
+          ...(readFlag(args, ["--phone", "--physical", "--on-phone"]) ? { physicalPreview: true } : {}),
         })),
       ],
     };
@@ -18919,6 +18968,8 @@ function buildIosSimulatorPlan(
     return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
   }
   if (sub === "expo-skills") {
+    // Its own `--text`: the generic table cut the skill names.
+    const skillsAction = (payload: JsonObject) => ({ ...iosAction("Expo agent skills", "expoSkillsSync", payload), formatter: "expo-skills" as const });
     // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
     // Accepts a positional folder path (matching `daex expo init <dir>`) as well as
     // `--path`/`--app-dir`/`--dir`, and respects `--project-root`, `--lane`, or caller `cwd`
@@ -18943,7 +18994,7 @@ function buildIosSimulatorPlan(
     };
     if (explicitRoot) {
       const resolvedRoot = resolveCliPathArg(explicitRoot);
-      return iosAction("Expo agent skills", "expoSkillsSync", {
+      return skillsAction({
         projectRoot: resolvedRoot,
         ...(laneId ? { laneId } : {}),
         ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
@@ -18951,7 +19002,7 @@ function buildIosSimulatorPlan(
     }
     // An explicit `--lane <id>` owns the root; never override it with a local cwd-resolved projectRoot.
     if (hasExplicitLaneFlag && laneId) {
-      return iosAction("Expo agent skills", "expoSkillsSync", {
+      return skillsAction({
         laneId,
         ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
       });
@@ -18960,52 +19011,46 @@ function buildIosSimulatorPlan(
     const serviceRoot = typeof roots.projectRoot === "string"
       ? roots.projectRoot
       : resolvedWorkspaceFromEnv;
+    // A folder outside the current workspace (a `--no-code` shell, a standalone
+    // app): inside a git monorepo the repo root is `projectRoot` and the app is
+    // `path` (the service accepts only a repository's top); otherwise the folder itself.
+    const standaloneSkills = (absoluteTarget: string) => {
+      let gitRoot: string | null = null;
+      for (let cursor = absoluteTarget; ; cursor = path.dirname(cursor)) {
+        if (fs.existsSync(path.join(cursor, ".git"))) {
+          gitRoot = cursor;
+          break;
+        }
+        if (path.dirname(cursor) === cursor) break;
+      }
+      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
+      return gitRoot && nestedRel && nestedRel !== "."
+        ? skillsAction({ projectRoot: gitRoot, path: nestedRel, ...(laneId ? { laneId } : {}) })
+        : skillsAction({ projectRoot: absoluteTarget, ...(laneId ? { laneId } : {}) });
+    };
     if (appPath) {
       const absoluteTarget = path.resolve(appPath);
       const rel = serviceRoot
         ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(serviceRoot))
         : null;
       if (rel !== null) {
-        return iosAction("Expo agent skills", "expoSkillsSync", { ...roots, path: rel });
+        return skillsAction({ ...roots, path: rel });
       }
-      // Outside the current workspace (e.g. a `--no-code` shell or standalone folder):
-      // if the target sits inside a git monorepo, keep the git repo root as `projectRoot`
-      // and pass the nested app as `path`; otherwise the target folder itself is the root.
-      const findNearestGitRoot = (startDir: string): string | null => {
-        let cursor = path.resolve(startDir);
-        while (true) {
-          if (fs.existsSync(path.join(cursor, ".git"))) return cursor;
-          const parent = path.dirname(cursor);
-          if (parent === cursor) return null;
-          cursor = parent;
-        }
-      };
-      const gitRoot = findNearestGitRoot(absoluteTarget);
-      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
-      if (gitRoot && nestedRel && nestedRel !== ".") {
-        return iosAction("Expo agent skills", "expoSkillsSync", {
-          projectRoot: gitRoot,
-          path: nestedRel,
-          ...(laneId ? { laneId } : {}),
-        });
-      }
-      return iosAction("Expo agent skills", "expoSkillsSync", {
-        projectRoot: absoluteTarget,
-        ...(laneId ? { laneId } : {}),
-      });
+      return standaloneSkills(path.resolve(appPath));
     }
     const cwd = path.resolve(process.cwd());
     const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
       && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;
     if (cwdOutsideWorkspace && !hasExplicitLaneFlag) {
-      return iosAction("Expo agent skills", "expoSkillsSync", { projectRoot: cwd });
+      return standaloneSkills(cwd);
     }
-    return iosAction("Expo agent skills", "expoSkillsSync", { ...roots });
+    return skillsAction({ ...roots });
   }
   if (sub === "scaffold" || sub === "starter") {
-    // `daex apple scaffold --template expo|swiftui <dir> [--name "My App"]`:
+    // `daex apple scaffold [--template swiftui|expo] <dir> [--name "My App"]`:
     // a bundled offline starter, written in milliseconds with no prompts.
-    const template = requireValue(readValue(args, ["--template", "-t"]), "--template (expo or swiftui)");
+    // Under `apple` the starter is SwiftUI unless named (`daex expo init` passes expo).
+    const template = readValue(args, ["--template", "-t"]) ?? "swiftui";
     const name = readValue(args, ["--name"]);
     const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
     const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
@@ -19019,14 +19064,14 @@ function buildIosSimulatorPlan(
     const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
     const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
     const fromRoot = serviceRoot ? path.relative(serviceRoot, absoluteTarget) : "..";
-    return iosAction("Apple starter", "scaffoldStarter", {
+    return { ...iosAction("Apple starter", "scaffoldStarter", {
       ...roots,
       template,
       // `/` on the wire: a Mac reads `apps\\my-app` as one folder name.
       targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot.split(path.sep).join("/") || "." : absoluteTarget,
       ...(name ? { name } : {}),
       ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
-    });
+    }), formatter: "apple-scaffold" as const };
   }
   if (sub === "launch" || sub === "open") {
     // Simulator.app stays closed (the device runs inside ADE) unless
@@ -20014,6 +20059,8 @@ function buildIosSimulatorPlan(
           ? "apple release: archiving and exporting signed .ipa…"
           : "apple release: archiving, signing, and uploading to App Store Connect…",
       formatter: "apple-release" as const,
+      // A dry run that found a problem a real release would stop on exits 1.
+      ...(releaseArgs.dryRun ? { exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0 } : {}),
       steps: [
         iosStep("result", "release", {
           ...(laneId ? { laneId } : {}),
@@ -29932,6 +29979,52 @@ export function shouldAutoRegisterProjectForPlan(
   plan: CliPlan & { kind: "execute" },
 ): boolean {
   return plan.steps.some((step) => !isMachineRuntimeScopedMethod(step.method));
+}
+
+/** A step that only reads: a machine-scoped method, a declared-read action, or a read-only tool. Unknown is not a read. */
+function stepOnlyReads(step: InvocationStep): boolean {
+  if (isMachineRuntimeScopedMethod(step.method)) return true;
+  if (step.method !== "ade/actions/call" || typeof step.params !== "object" || step.params === null) return false;
+  const name = asString(step.params.name);
+  if (name === "run_ade_action") {
+    const call = isRecord(step.params.arguments) ? step.params.arguments : null;
+    const domain = asString(call?.domain);
+    const action = asString(call?.action);
+    return Boolean(domain && action && adeActionAccess(domain, action) === "read");
+  }
+  return Boolean(name && READ_ONLY_ADE_TOOLS.has(name));
+}
+
+/**
+ * A folder DAEX has never used and that is in no git repository: no `.daex`,
+ * no `.ade`, no `.git` here or above. A read there would register it as a
+ * permanent project (a `.daex` folder the brain keeps open) for nothing.
+ */
+export function isPlainStandaloneFolder(root: string): boolean {
+  const resolved = path.resolve(root);
+  if (fs.existsSync(path.join(resolved, ".daex")) || fs.existsSync(path.join(resolved, ".ade"))) return false;
+  let cursor = resolved;
+  while (true) {
+    if (fs.existsSync(path.join(cursor, ".git"))) return false;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return true;
+    cursor = parent;
+  }
+}
+
+/**
+ * Whether a plan may register this folder as a project before it runs.
+ * Read-only commands in a plain folder are refused instead: reading never
+ * made a project, and a hidden one left behind broke later commands when its
+ * `.daex` was deleted. Commands that make something (`expo init`, `chat new`)
+ * still register the folder, as before.
+ */
+export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, projectRoot: string): string | null {
+  if (!shouldAutoRegisterProjectForPlan(plan)) return null;
+  if (!plan.steps.every(stepOnlyReads)) return null;
+  if (!isPlainStandaloneFolder(projectRoot)) return null;
+  return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
 }
 
 export function automaticProjectRegistrationParams(rootPath: string): {
@@ -46426,6 +46519,14 @@ function formatTextOutput(
       return formatAppleShareText(value);
     case "apple-share-crashes":
       return formatAppleShareCrashesText(value);
+    case "apple-share-dry-run":
+      return formatAppleShareDryRunText(value);
+    case "apple-share-revoke":
+      return formatAppleShareRevokeText(value);
+    case "apple-scaffold":
+      return formatAppleScaffoldText(value);
+    case "expo-skills":
+      return formatExpoSkillsText(value);
     case "apple-window":
       return formatAppleWindow(value);
     case "apple-plan":
@@ -48648,6 +48749,14 @@ async function executePlan(
   const connectionOptions = timedConnectionOptions.machine?.trim() && !timedConnectionOptions.machineNoWake && await commandStartsComputer(plan.steps)
     ? { ...timedConnectionOptions, machineCommandWakes: true }
     : timedConnectionOptions;
+  // The brain keeps a registered folder for good; an in-process (headless) run does not.
+  // A caller that names its endpoint (`--socket`, `ADE_RPC_URL`/`ADE_RPC_SOCKET_PATH`) chose the target itself.
+  const namesEndpoint = Boolean(connectionOptions.requireSocket || connectionOptions.socketPath?.trim()
+    || process.env.ADE_RPC_URL?.trim() || process.env.ADE_RPC_SOCKET_PATH?.trim());
+  if (!connectionOptions.headless && !connectionOptions.machine?.trim() && !namesEndpoint) {
+    const refusal = readOnlyPlainFolderRefusal(plan, resolveRoots(options).projectRoot);
+    if (refusal) throw new CliUsageError(refusal);
+  }
   try {
     connection = await createConnection(connectionOptions, {
       autoRegisterProject: shouldAutoRegisterProjectForPlan(plan),

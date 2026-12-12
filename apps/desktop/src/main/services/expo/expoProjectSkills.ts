@@ -329,6 +329,11 @@ async function excludeFromGit(projectRoot: string, names: readonly string[]): Pr
   ]);
   if (excludePath.exitCode !== 0 || prefix.exitCode !== 0) return false;
   const file = path.resolve(projectRoot, excludePath.stdout.trim());
+  // Never through a link: a repository whose `info/exclude` (or `info/`)
+  // points elsewhere would have DAEX append to another checkout's file.
+  const linked = async (target: string): Promise<boolean> =>
+    fs.promises.lstat(target).then((stat) => stat.isSymbolicLink(), () => false);
+  if (await linked(file) || await linked(path.dirname(file))) return false;
   const base = `/${prefix.stdout.trim()}.daex/skills`;
   const wanted = [EXCLUDE_MARKER, `${base}/${MANIFEST_NAME}`, ...names.map((name) => `${base}/${name}/`)];
   const current = await fs.promises.readFile(file, "utf8").catch(() => "");

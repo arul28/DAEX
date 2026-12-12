@@ -333,7 +333,9 @@ the reason, the note or the machine. One per outcome every four hours: at most
 (`APPLE_DEVICE_ANALYTICS_OUTCOMES`, `ANDROID_DEVICE_ANALYTICS_OUTCOMES`): a
 runtime installed or removed, a Duo fold, a lease, an extra device, and for
 Expo `expo_go_preview`, `expo_dev_build_preview` and `starter_scaffolded`
-(`agentTurnProductAnalytics.ts`). Never a project, app, bundle id, path or
+(`agentTurnProductAnalytics.ts`), and AppDrop `appdrop_shared` (a link
+published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
+`share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
 SDK. One event per outcome per installation per UTC day, under the existing
 `ade_feature_used` budget.
 

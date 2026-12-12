@@ -2,6 +2,8 @@ import path from "node:path";
 import { BRAND } from "../../desktop/src/shared/brand";
 import type { AppleLocalReleaseResult } from "../../desktop/src/shared/types/iosSimulator";
 import { APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE } from "../../desktop/src/main/services/apple/appleLocalRelease";
+import { normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/appStoreConnect";
+import { parseStrictFlags } from "./cliStrictFlags";
 
 /**
  * CLI argument parsing, platform gating, and text formatting for
@@ -63,7 +65,7 @@ export function assertAppleReleasePlatform(options: {
   }
 }
 
-const VALUE_FLAGS: Readonly<Record<string, keyof ParsedAppleReleasePayload>> = {
+const VALUE_FLAGS: Readonly<Record<string, string>> = {
   "--path": "path",
   "--app-dir": "path",
   "--scheme": "scheme",
@@ -79,7 +81,7 @@ const VALUE_FLAGS: Readonly<Record<string, keyof ParsedAppleReleasePayload>> = {
   "--out": "outDir",
 };
 
-const BOOLEAN_FLAGS: Readonly<Record<string, "install" | "exportOnly" | "testflight" | "dryRun" | "clean">> = {
+const BOOLEAN_FLAGS: Readonly<Record<string, string>> = {
   "--install": "install",
   "--export-only": "exportOnly",
   "--testflight": "testflight",
@@ -109,75 +111,23 @@ export function parseAppleReleaseFlags(
 ): ParsedAppleReleasePayload {
   const { createUsageError } = options;
   const targetMachine = options.targetMachine?.trim() || null;
-  const payload: ParsedAppleReleasePayload = {};
-  let positionalPath: string | null = null;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]!;
-    if (token === "--") {
-      if (i + 1 < args.length) {
-        throw createUsageError(`apple release: unexpected arguments after -- (${args.slice(i + 1).join(" ")}).`);
-      }
-      break;
-    }
-
-    if (token.startsWith("-")) {
-      const eqIdx = token.indexOf("=");
-      const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
-      const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : null;
-
-      if (flagName in BOOLEAN_FLAGS) {
-        const key = BOOLEAN_FLAGS[flagName]!;
-        if (inlineValue !== null) {
-          throw createUsageError(`apple release: ${flagName} is a boolean flag and does not take a value (got "${token}").`);
-        }
-        payload[key] = true;
-        continue;
-      }
-
-      if (flagName in VALUE_FLAGS) {
-        const key = VALUE_FLAGS[flagName]!;
-        let value: string;
-        if (inlineValue !== null) {
-          value = inlineValue;
-        } else {
-          const next = args[i + 1];
-          if (next === undefined || next.startsWith("-")) {
-            throw createUsageError(`apple release: ${flagName} requires a value.`);
-          }
-          value = next;
-          i += 1;
-        }
-        if (!value.trim()) {
-          throw createUsageError(`apple release: ${flagName} requires a non-empty value.`);
-        }
-        const normalized = PATH_FIELDS.has(key)
-          ? toWirePath(value, flagName, { targetMachine, createUsageError })
-          : value.trim();
-        (payload as Record<string, unknown>)[key] = normalized;
-        continue;
-      }
-
-      throw createUsageError(`apple release: unknown flag "${flagName}". Run \`${BRAND.CLI} apple --help\` to see supported release flags.`);
-    }
-
-    if (positionalPath !== null || payload.path) {
-      throw createUsageError(`apple release: unexpected positional argument "${token}".`);
-    }
-    positionalPath = toWirePath(token, "path", { targetMachine, createUsageError });
+  const parsed = parseStrictFlags("apple release", args, { values: VALUE_FLAGS, booleans: BOOLEAN_FLAGS }, {
+    createUsageError,
+    onValue: (key, value, flag) => (PATH_FIELDS.has(key as keyof ParsedAppleReleasePayload)
+      ? toWirePath(value, flag, { targetMachine, createUsageError })
+      : value),
+  });
+  if (parsed.positional && parsed.values.path) {
+    throw createUsageError("apple release: pass the app folder as an argument or with --path, not both.");
   }
-
-  if (positionalPath && !payload.path) {
-    payload.path = positionalPath;
-  }
-
+  const payload: ParsedAppleReleasePayload = { ...parsed.values, ...parsed.flags };
+  if (parsed.positional) payload.path = toWirePath(parsed.positional, "path", { targetMachine, createUsageError });
   if (payload.workspace && payload.project) {
     throw createUsageError("apple release: pass --workspace or --project, not both.");
   }
   if (payload.exportOnly && payload.testflight) {
     throw createUsageError("apple release: pass --export-only or --testflight, not both.");
   }
-
   return payload;
 }
 
@@ -194,7 +144,7 @@ export function formatAppleReleaseText(raw: unknown): string {
     result.buildNumber ? `(${result.buildNumber})` : null,
   ].filter(Boolean).join(" ");
   const header = result.dryRun
-    ? `Dry run ready for ${label}${versionPart ? ` ${versionPart}` : ""}`
+    ? `${result.ok === false ? "Dry run found problems for" : "Dry run ready for"} ${label}${versionPart ? ` ${versionPart}` : ""}`
     : result.exportOnly
       ? `Exported signed IPA for ${label}${versionPart ? ` ${versionPart}` : ""}`
       : `Uploaded ${label}${versionPart ? ` ${versionPart}` : ""} to App Store Connect`;
@@ -203,8 +153,16 @@ export function formatAppleReleaseText(raw: unknown): string {
   if (result.scheme) lines.push(`  Scheme:        ${result.scheme} (${result.configuration ?? "Release"})`);
   if (result.projectKind) lines.push(`  Project:       ${result.projectKind}${result.containerPath ? ` (${result.containerPath})` : ""}`);
   if (result.ipaPath) lines.push(`  IPA:           ${result.ipaPath}`);
+  if (Array.isArray(result.checks) && result.checks.length > 0) {
+    const mark: Record<string, string> = { pass: "✓", warn: "!", fail: "✗", skip: "-" };
+    lines.push("", "Preflight:");
+    for (const entry of result.checks) lines.push(`  ${mark[entry.status] ?? "?"} ${entry.label}: ${entry.detail}`);
+    lines.push("");
+  }
   if (result.plan) {
-    lines.push(`  Team key:      ${result.plan.teamName ? `${result.plan.teamName} (${result.plan.teamKeyId})` : result.plan.teamKeyId}`);
+    if (result.plan.teamKeyId) {
+      lines.push(`  Team key:      ${result.plan.teamName ? `${result.plan.teamName} (${result.plan.teamKeyId})` : result.plan.teamKeyId}`);
+    }
     lines.push(`  Destination:   ${result.plan.exportDestination} (${result.plan.exportMethod})`);
     if (result.plan.needsJsInstall) lines.push("  Prep:          will install JS dependencies");
     if (result.plan.needsPrebuild) lines.push("  Prep:          will run expo prebuild --platform ios --no-install");
@@ -222,4 +180,136 @@ export function formatAppleReleaseText(raw: unknown): string {
     for (const step of result.nextSteps) lines.push(`  - ${step}`);
   }
   return lines.join("\n");
+}
+
+/** What `daex apple release --machine cloud` sends to `cloud_phone.release`. */
+export type ParsedCloudAppleRelease = {
+  path?: string;
+  scheme?: string;
+  configuration?: string;
+  xcode?: string;
+  clean?: boolean;
+  buildNumber?: string;
+  /** The Apple Developer team ID the cloud signs for (`DEVELOPMENT_TEAM`). */
+  team?: string;
+  bundleId?: string;
+};
+
+const CLOUD_RELEASE_VALUE_FLAGS: Readonly<Record<string, string>> = {
+  "--path": "path",
+  "--app-dir": "path",
+  "--scheme": "scheme",
+  "--target": "scheme",
+  "--configuration": "configuration",
+  "--config": "configuration",
+  "--xcode": "xcode",
+  "--build-number": "buildNumber",
+  "--team-id": "team",
+  "--bundle-id": "bundleId",
+};
+
+/** Mac-only release flags: named in the refusal so the agent knows where to run them. */
+const CLOUD_RELEASE_MAC_ONLY = new Set(["--dry-run", "--export-only", "--workspace", "--project", "--out-dir", "--out", "--install"]);
+
+/** A 10-character Apple Developer team ID (`DEVELOPMENT_TEAM`), as opposed to an App Store Connect team name/issuer. */
+const DEVELOPER_TEAM_ID = /^[A-Z0-9]{10}$/;
+
+/**
+ * Strictly parse `daex apple release --machine cloud`. Every token is a known
+ * flag, its value, or nothing: `--dryrun`, `--no-upload`, a missing `--team`
+ * value or a stray word stop the command (exit 2) instead of starting a real
+ * App Store upload.
+ */
+export function parseCloudAppleReleaseFlags(
+  args: readonly string[],
+  options: { createUsageError: (message: string) => Error; ownLaneId?: string | null },
+): ParsedCloudAppleRelease {
+  const { createUsageError } = options;
+  const command = "apple release --machine cloud";
+  const parsed = parseStrictFlags(command, args, {
+    values: { ...CLOUD_RELEASE_VALUE_FLAGS, "--team": "team", "--lane": "lane", "--lane-id": "lane" },
+    booleans: { "--clean": "clean", "--testflight": "testflight" },
+    refused: Object.fromEntries([...CLOUD_RELEASE_MAC_ONLY].map((flag) => [
+      flag,
+      `${BRAND.CLI} apple release ${flag} is only supported on a local or paired Mac, not --machine cloud. Run without --machine cloud (or pass --machine "<Mac>").`,
+    ])),
+  }, {
+    createUsageError,
+    positional: "none",
+    positionalHint: "Pass the app folder with --path.",
+    onValue: (key, value, flag) => {
+      if (key === "lane") {
+        // Only this chat's own lane: the cloud packs this checkout, never another lane's.
+        if (!options.ownLaneId || value !== options.ownLaneId) {
+          throw createUsageError(`${command} packs this checkout; --lane ${value} is not this shell's lane. Run it from that lane's worktree instead.`);
+        }
+        return null;
+      }
+      if (key === "team" && !DEVELOPER_TEAM_ID.test(value)) {
+        // On a Mac `--team` picks the App Store Connect key; the cloud signs with
+        // the account's default key and takes only an Apple Developer team ID.
+        throw createUsageError(
+          `${command}: ${flag} "${value}" is not an Apple Developer team ID. ${BRAND.CLOUD_NAME} releases sign with your default App Store Connect team; `
+          + "pass --team-id <10-character Developer team ID> for DEVELOPMENT_TEAM, or release on a Mac (--machine \"<Mac>\") to pick another App Store Connect team.",
+        );
+      }
+      // The cloud is a remote target too: an absolute path from this computer means nothing there.
+      return key === "path" ? toWirePath(value, flag, { targetMachine: "cloud", createUsageError }) : value;
+    },
+  });
+  const { testflight: _testflight, ...flags } = parsed.flags;
+  return { ...(parsed.values as Omit<ParsedCloudAppleRelease, "clean">), ...(flags.clean ? { clean: true } : {}) };
+}
+
+type AscTeamSummary = { id?: unknown; teamName?: unknown; keyId?: unknown; isDefault?: unknown };
+
+/**
+ * A cloud release signs with the account's default App Store Connect key (the
+ * server reads only that one). When this project is bound to another team in
+ * Settings, a cloud release would sign and upload with the wrong team, so it
+ * is refused with the two ways that work. Null when the release may go on.
+ * `status` is `app_store_connect.getStatus`; `projectKeys` from
+ * `resolveProjectKeysForRoot` (the same keys a Mac release resolves).
+ */
+export function cloudReleaseTeamRefusal(status: unknown, projectKeys: readonly string[]): string | null {
+  if (!status || typeof status !== "object") {
+    return `Couldn't read which App Store Connect team this project uses, so nothing was uploaded. Try again, or release on a Mac with --machine "<Mac>".`;
+  }
+  const record = status as { connected?: unknown; offHere?: unknown; teams?: unknown; projectTeams?: unknown };
+  // Unconfirmed is refused, never assumed fine: a status that can't be read
+  // here (withheld, unreadable teams) says nothing about which key the cloud
+  // would sign with.
+  if (record.connected !== true && record.offHere !== true) {
+    return `${BRAND.NAME} couldn't confirm your App Store Connect connection and teams on this computer, so nothing was uploaded. `
+      + `Connect it (${BRAND.CLI} integrations connect appstore), or release on a Mac with --machine "<Mac>".`;
+  }
+  // No readable team list (App Store Connect off on this computer, or an older
+  // status): the project's binding can't be checked, so the release can't go.
+  if (!Array.isArray(record.teams) || record.teams.length === 0) {
+    return `${BRAND.NAME} couldn't read your App Store Connect teams on this computer, so it can't confirm which team this project uses; nothing was uploaded. `
+      + `Turn App Store Connect on for this computer in ${BRAND.NAME} Settings, or release on a Mac with --machine "<Mac>".`;
+  }
+  const teams = record.teams as AscTeamSummary[];
+  if (teams.length === 1) return null;
+  const defaultTeam = teams.find((team) => team.isDefault === true) ?? teams[0]!;
+  const bindings = record.projectTeams && typeof record.projectTeams === "object" ? record.projectTeams as Record<string, unknown> : {};
+  const normalizedBindings = new Map<string, string>();
+  for (const [key, teamId] of Object.entries(bindings)) {
+    if (typeof teamId === "string") normalizedBindings.set(normalizeAppStoreConnectProjectKey(key), teamId.trim().toLowerCase());
+  }
+  let boundId: string | null = null;
+  for (const key of projectKeys) {
+    const hit = normalizedBindings.get(normalizeAppStoreConnectProjectKey(key));
+    if (hit) {
+      boundId = hit;
+      break;
+    }
+  }
+  if (!boundId || boundId === String(defaultTeam.id ?? "").trim().toLowerCase()) return null;
+  const bound = teams.find((team) => String(team.id ?? "").trim().toLowerCase() === boundId);
+  const label = (team: AscTeamSummary | undefined, fallback: string): string =>
+    typeof team?.teamName === "string" && team.teamName ? team.teamName : fallback;
+  return `This project is bound to the App Store Connect team "${label(bound, boundId)}", but ${BRAND.CLOUD_NAME} releases sign with your default team `
+    + `"${label(defaultTeam, String(defaultTeam.id ?? "default"))}". Nothing was uploaded. Release on a Mac (${BRAND.CLI} apple release --machine "<Mac>"), which uses the bound team, `
+    + `or make "${label(bound, boundId)}" the default in ${BRAND.NAME} Settings › Integrations › App Store Connect.`;
 }

@@ -204,12 +204,9 @@ import {
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
 import { appleWorkspacePath } from "../apple/appleWorkspace";
-import { buildUnsignedIpa, previewAppleShare, type CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
-import {
-  buildAppDropVaultKey,
-  createAppDropShareProvider,
-  type AppDropVaultStore,
-} from "../apple/appDropShareProvider";
+import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
+import type { AppDropVaultStore } from "../apple/appDropShareProvider";
+import { createAppDropShareService } from "../apple/appDropShareService";
 import { scaffoldStarterForAgent } from "../projects/templates/scaffoldProjectTemplate";
 import { generateXcodeGenProjects, type XcodeGenOptions } from "./xcodeGenProjects";
 import type { LaneDeviceStore } from "./laneDeviceRows";
@@ -486,6 +483,35 @@ export class IosSimulatorTargetRootMismatchError extends Error {
   }
 }
 
+/** What the relay and the phone are told about a published Expo preview (no secrets). */
+function phonePreviewFacts(
+  compat: { compatible: boolean; projectSdk?: number | null; reason?: string | null } | null,
+  projectDir: string | null,
+  sdkMajor: number | null,
+) {
+  return {
+    projectName: projectDir ? path.basename(projectDir) : null,
+    sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
+    compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
+    mismatchReason: compat && !compat.compatible ? compat.reason ?? null : null,
+  };
+}
+
+/**
+ * A published phone preview for the caller. The link carries its own bearer
+ * token: the person gets it (desktop, or DAEX Mobile's controller-only
+ * `apple.previewLink`); an agent's transcript gets only that the preview is
+ * ready and whether App Store Expo Go can open it.
+ */
+function withPhoneLinks(tunnel: { url: string; expUrl: string }, facts: ReturnType<typeof phonePreviewFacts>, agentCaller: boolean) {
+  const phonePreview = {
+    ready: true as const,
+    ...facts,
+    openOn: `${BRAND.NAME} on your iPhone: open this lane's mobile tools and tap Open in Expo Go. The link stops working after 4 hours or when the preview stops.`,
+  };
+  return agentCaller ? { phonePreview } : { tunnelUrl: tunnel.url, expUrl: tunnel.expUrl, phonePreview };
+}
+
 /**
  * A lane was named but no worktree resolved for it. Falling back to the primary
  * checkout builds and screenshots code the lane agent never wrote, and every
@@ -588,6 +614,12 @@ type CreateIosSimulatorServiceArgs = {
   }) => AppStoreConnectCredentialHere | Promise<AppStoreConnectCredentialHere>;
   /** Encrypted vault adapter for persisting AppDrop `manageKey` per project/lane. */
   appDropVault?: AppDropVaultStore | null;
+  /**
+   * This computer's encrypted credential store, for a manage key the account
+   * vault cannot take (signed out, `--no-sync`, refused). Keys are scoped to the
+   * signed-in account here, so another account on this computer never reuses them.
+   */
+  appDropDeviceVault?: AppDropVaultStore | null;
   /** Returns the currently signed-in account ID so async AppDrop shares never save across an account switch. */
   getAppDropAccountId?: () => string | null;
   /** Cloud unsigned ARM64 `.ipa` builder (used on Windows/Linux or `--cloud`). */
@@ -4177,6 +4209,80 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!scope.agentCaller) return resolveScopedRoot(scope);
     const workspace = await resolveScopedRoot({ laneId: scope.laneId });
     return appleWorkspacePath(workspace, scope.projectRoot ?? ".");
+  };
+
+  /**
+   * A folder an agent named for a write that belongs to one project (`expo
+   * skills`). Real path, an existing directory, and either inside the agent's
+   * own lane worktree (whose git worktree is that lane's, not a nested one) or
+   * a standalone folder that belongs to no worktree of this project's
+   * repository (as `expo init <dir>` makes). Another lane's worktree (nested
+   * or attached elsewhere), the primary checkout, a filesystem root and the
+   * home folder are refused.
+   */
+  const resolveAgentNamedRoot = async (requested: string, laneId: string | null): Promise<{ path: string; insideLane: boolean }> => {
+    const refuse = (message: string): never => {
+      throw markExpected(new Error(message), "user");
+    };
+    if (!path.isAbsolute(requested)) refuse(`${requested} is not an absolute folder path.`);
+    let real: string;
+    try {
+      real = fs.realpathSync.native(path.resolve(requested));
+    } catch {
+      return refuse(`Folder ${requested} does not exist.`);
+    }
+    // Later steps trim paths: a real path they would change could land somewhere else.
+    if (real !== real.trim()) refuse(`${requested} resolves to a folder name with leading or trailing spaces; rename it.`);
+    if (!fs.statSync(real).isDirectory()) refuse(`${requested} is not a folder.`);
+    const realOf = (target: string): string => {
+      try {
+        return fs.realpathSync.native(target);
+      } catch {
+        return path.resolve(target);
+      }
+    };
+    /** Exact, case-sensitive containment of two real paths (a case-sensitive volume may hold `Feature` and `feature`). */
+    const exactlyInside = (candidate: string, parent: string): boolean =>
+      candidate === parent || candidate.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
+    const gitRead = async (cwd: string, gitArgs: string[]): Promise<string | null> => {
+      try {
+        const { stdout } = await run("git", ["-C", cwd, ...gitArgs], { timeoutMs: 5_000 });
+        const value = stdout.trim();
+        return value ? realOf(path.resolve(cwd, value)) : null;
+      } catch {
+        return null;
+      }
+    };
+    const [realTop, realCommon, projectCommon] = await Promise.all([
+      gitRead(real, ["rev-parse", "--show-toplevel"]),
+      gitRead(real, ["rev-parse", "--git-common-dir"]),
+      gitRead(args.projectRoot, ["rev-parse", "--git-common-dir"]),
+    ]);
+    const laneRoot = laneId ? await resolveLaneRoot(laneId) : null;
+    if (laneRoot) {
+      const laneReal = realOf(laneRoot);
+      // Inside the lane, and in the lane's own worktree (not a sibling nested under the primary checkout).
+      if (exactlyInside(real, laneReal) && (realTop === null || realTop === laneReal)) return { path: real, insideLane: true };
+    }
+    if (realCommon && projectCommon && realCommon === projectCommon) {
+      refuse(`${requested} is a worktree of this ${BRAND.NAME} project's repository but not your lane's; an agent writes only to its own lane or to a folder outside the project.`);
+    }
+    const projectReal = realOf(args.projectRoot);
+    if (isPathInside(real, projectReal) || isPathInside(projectReal, real)) {
+      refuse(`${requested} is inside this ${BRAND.NAME} project but not your lane's worktree; an agent writes only to its own lane or to a folder outside the project.`);
+    }
+    if (real === path.parse(real).root || isPathInside(realOf(os.homedir()), real)) {
+      refuse(`${requested} is too broad: name the app's own folder.`);
+    }
+    // A standalone folder is its own repository's top (or no repository at all),
+    // and not another DAEX project: those belong to other chats and projects.
+    if (realTop !== null && realTop !== real) {
+      refuse(`${requested} is inside another git repository (${realTop}); name that repository's top folder, or run this from its own ${BRAND.NAME} project.`);
+    }
+    if (fs.existsSync(path.join(real, ".ade")) || fs.existsSync(path.join(real, ".daex", "ade.db"))) {
+      refuse(`${requested} is another ${BRAND.NAME} project; run this from a chat in that project.`);
+    }
+    return { path: real, insideLane: false };
   };
 
   /**
@@ -8243,9 +8349,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     bumpExpoTunnelGeneration(key);
     bumpExpoLaneCleanupGeneration(key);
     args.expoTunnelBridge?.closeLane(key);
-    args.expoTunnelBridge?.clearLaneAppDropShare?.(key);
+    // Its AppDrop badge goes, and a share still building for it stops before uploading.
+    appDrop.onLaneRemoved(key);
     ownedExpoTunnelLanes.delete(key);
-    ownedAppDropShareLanes.delete(key);
     await expoPreviewService?.stopForLane(key).catch((error: unknown) => {
       args.logger.warn("apple.expo_stop_for_lane_failed", { laneId: key, error: error instanceof Error ? error.message : String(error) });
     });
@@ -8771,9 +8877,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // Agent callers are strictly confined to their resolved lane worktree; strip
         // caller-supplied `projectRoot` AFTER lane resolution so an agent without
         // ADE_LANE_ID still resolves its lane, while never escaping to another project.
+        // `expoPreview` keeps the agent marker: its result leaves out the relay's bearer links for agents.
         const callArgs =
           action === "expoPreview"
-            ? { ...rawCallArgs, laneId: runtime.key ?? rawCallArgs.laneId, projectRoot: null }
+            ? { ...rawCallArgs, laneId: runtime.key ?? rawCallArgs.laneId, projectRoot: null, agentCaller: true }
             : rawCallArgs;
         if (!runtime.key) {
           throw new Error(`ios_simulator.${action} needs a lane: run ade from a lane worktree, or pass --lane <lane-id>.`);
@@ -8906,9 +9013,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /* ───────────────────────── Expo ───────────────────────── */
 
-  /** Separate per-project ownership sets so stopping Expo previews never drops AppDrop badge cleanup on dispose. */
+  /** Lanes whose Expo relay link this project's service opened (closed on dispose, never another project's). */
   const ownedExpoTunnelLanes = new Set<string>();
-  const ownedAppDropShareLanes = new Set<string>();
+  /** `daex apple share`: the lane's AppDrop link (build, publish, dry run, revoke, crashes). */
+  const appDrop = createAppDropShareService({
+    projectRoot: args.projectRoot,
+    logger: args.logger,
+    // An agent's folder is resolved inside its lane's worktree; a person's as given.
+    resolveRoot: (scope) => resolveAgentProjectRoot(scope),
+    vault: args.appDropVault ?? null,
+    deviceVault: args.appDropDeviceVault ?? null,
+    getAccountId: () => args.getAppDropAccountId?.() ?? null,
+    cloudUnsignedIpa: args.cloudUnsignedIpa ?? null,
+    badges: args.expoTunnelBridge ?? null,
+    captureAnalytics: (outcome) => args.captureAnalytics?.(outcome),
+  });
   /** Monotonic per-lane tokens to cancel pending tunnel opens on `expoTunnelStop` / `expoPreviewStop` / `stopForLane`. */
   const expoTunnelGenerationByLane = new Map<string, number>();
   const expoLaneCleanupGenerationByLane = new Map<string, number>();
@@ -9052,40 +9171,39 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const safePreviewArgs: AppleExpoPreviewArgs = previewArgs?.agentCaller
         ? { ...previewArgs, projectRoot: null }
         : (previewArgs ?? {});
+      const laneKey = previewArgs?.laneId?.trim() || null;
+      // Taken before the preview runs: a tunnel stop during it must also stop this call's late publish.
+      const tunnelGenAtStart = laneKey ? expoTunnelGeneration(laneKey) : 0;
       const result = await expo().preview(safePreviewArgs);
       args.captureAnalytics?.(result.route === "expo-go" ? "expo_go_preview" : "expo_dev_build_preview");
-      const laneKey = previewArgs?.laneId?.trim() || null;
-      if (laneKey && result.metro?.port && args.expoTunnelBridge) {
-        const expectedPid = result.metro.pid;
-        const expectedPort = result.metro.port;
-        const tunnelGen = expoTunnelGeneration(laneKey);
-        const compat = await checkExpoGoPhysicalCompatibility({
-          projectSdkMajor: result.sdkMajor ?? null,
-          projectDir: result.projectDir ?? null,
-          forceNeedsDevBuild: result.route !== "expo-go",
-        }).catch(() => null);
-        // Re-verify the exact Metro server is still alive AND no stop/cleanup ran during the async compat check.
-        const stillAlive = expoTunnelGeneration(laneKey) === tunnelGen
-          && (expoPreviewService?.status({ laneId: laneKey }).servers.some(
-            (server) => server.port === expectedPort && server.pid === expectedPid,
-          ) ?? false);
-        if (stillAlive) {
-          const tunnel = args.expoTunnelBridge.openTunnel({
-            laneId: laneKey,
-            port: expectedPort,
-            metroPid: expectedPid,
-            sdkMajor: result.sdkMajor ?? compat?.projectSdk ?? null,
-            projectName: result.projectDir ? path.basename(result.projectDir) : null,
-            compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
-            mismatchReason: compat && !compat.compatible ? compat.reason : null,
-          });
-          if (tunnel) {
-            ownedExpoTunnelLanes.add(laneKey);
-            return { ...result, tunnelUrl: tunnel.url, expUrl: tunnel.expUrl, physicalCompat: compat };
-          }
-        }
-      }
-      return result;
+      // The relay link is published only when a phone preview was asked for,
+      // and only for an Expo Go route a phone can open. A plain simulator
+      // preview never puts this Metro on the internet.
+      if (previewArgs?.physicalPreview !== true) return result;
+      // `--phone` always answers whether the phone link exists, so an agent never
+      // tells the person to open a preview that was not published.
+      const notPublished = (reason: string) => ({ ...result, phonePreview: { ready: false as const, reason } });
+      if (result.route !== "expo-go") return notPublished("This app needs a compiled build, which App Store Expo Go cannot open; use daex apple share for the phone.");
+      if (!laneKey || !result.metro?.port) return notPublished("No lane-owned Metro server is running for this preview.");
+      if (!args.expoTunnelBridge) return notPublished(`${BRAND.NAME}'s relay is not connected on this computer; sign in and turn on Relay.`);
+      const expectedPid = result.metro.pid;
+      const expectedPort = result.metro.port;
+      const compat = await checkExpoGoPhysicalCompatibility({
+        projectSdkMajor: result.sdkMajor ?? null,
+        projectDir: result.projectDir ?? null,
+        forceNeedsDevBuild: false,
+      }).catch(() => null);
+      // Re-verify the exact Metro server is still alive AND no stop/cleanup ran since the preview started.
+      const stillAlive = expoTunnelGeneration(laneKey) === tunnelGenAtStart
+        && (expoPreviewService?.status({ laneId: laneKey }).servers.some(
+          (server) => server.port === expectedPort && server.pid === expectedPid,
+        ) ?? false);
+      if (!stillAlive) return notPublished("The preview was stopped before its phone link could be published.");
+      const facts = phonePreviewFacts(compat, result.projectDir ?? null, result.sdkMajor ?? null);
+      const tunnel = args.expoTunnelBridge.openTunnel({ laneId: laneKey, port: expectedPort, metroPid: expectedPid, ...facts });
+      if (!tunnel) return notPublished(`${BRAND.NAME}'s relay is unavailable; sign in and turn on Relay to open this preview on a phone.`);
+      ownedExpoTunnelLanes.add(laneKey);
+      return { ...result, ...withPhoneLinks(tunnel, facts, previewArgs.agentCaller === true), physicalCompat: compat };
     },
     expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
     expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => {
@@ -9168,6 +9286,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const matchingPathServers = expectedAppKey
         ? activeServers.filter((server) => canonicalPathKey(server.projectDir) === expectedAppKey)
         : activeServers.filter((server) => isInsideCanonicalRoot(canonicalPathKey(server.projectDir), scopedRootKey));
+      /** Set when this call started the Metro: it is stopped again if the tunnel then does not open. */
+      let startedHere = false;
       let matched: { projectDir: string; port: number; pid: number; supportsExpoGo?: boolean } | undefined =
         requestedPort !== null
           ? matchingPathServers.find((server) => server.port === requestedPort)
@@ -9194,6 +9314,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           pid: started.pid,
           supportsExpoGo: started.supportsExpoGo,
         };
+        startedHere = !started.reused;
       }
       if (!matched) {
         throw new Error(
@@ -9202,33 +9323,46 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             : `No active Expo Metro server is running for this lane. Start Expo preview first (${BRAND.CLI} expo preview).`,
         );
       }
-      const compat = await checkExpoGoPhysicalCompatibility({
-        projectDir: matched.projectDir,
-        forceNeedsDevBuild: matched.supportsExpoGo === false,
-      }).catch(() => null);
-      if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
-        throw new Error("Expo preview tunnel start was cancelled.");
-      }
-      const stillAlive = expoPreviewService?.status({ laneId: laneKey }).servers.some(
-        (server) => server.port === matched.port && server.pid === matched.pid,
-      ) ?? false;
-      if (!stillAlive) {
-        throw new Error("The lane's Expo Metro server stopped before the preview tunnel could open.");
-      }
-      const opened = args.expoTunnelBridge.openTunnel({
-        laneId: laneKey,
-        port: matched.port,
-        metroPid: matched.pid,
-        sdkMajor: compat?.projectSdk ?? null,
-        projectName: path.basename(matched.projectDir),
-        compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
-        mismatchReason: compat && !compat.compatible ? compat.reason : null,
-      });
-      if (!opened) {
-        throw new Error(`Relay endpoint is unavailable; sign in to ${BRAND.NAME} and enable Relay to open remote Expo Go preview.`);
+      const matchedServer = matched;
+      let compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null;
+      let opened: NonNullable<ReturnType<NonNullable<typeof args.expoTunnelBridge>["openTunnel"]>>;
+      try {
+        compat = await checkExpoGoPhysicalCompatibility({
+          projectDir: matched.projectDir,
+          forceNeedsDevBuild: matched.supportsExpoGo === false,
+        }).catch(() => null);
+        if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
+          throw new Error("Expo preview tunnel start was cancelled.");
+        }
+        const stillAlive = expoPreviewService?.status({ laneId: laneKey }).servers.some(
+          (server) => server.port === matched.port && server.pid === matched.pid,
+        ) ?? false;
+        if (!stillAlive) {
+          throw new Error("The lane's Expo Metro server stopped before the preview tunnel could open.");
+        }
+        const tunnel = args.expoTunnelBridge.openTunnel({
+          laneId: laneKey,
+          port: matched.port,
+          metroPid: matched.pid,
+          ...phonePreviewFacts(compat, matched.projectDir, null),
+        });
+        if (!tunnel) {
+          throw new Error(`Relay endpoint is unavailable; sign in to ${BRAND.NAME} and enable Relay to open remote Expo Go preview.`);
+        }
+        opened = tunnel;
+      } catch (error) {
+        // A Metro this call started, alone on the lane, stops with the failed
+        // tunnel; a server that was already running is left as it was.
+        if (startedHere) {
+          await expoPreviewService?.stopServer({ laneId: laneKey, projectDir: matchedServer.projectDir, pid: matchedServer.pid }).catch((stopError: unknown) => {
+            args.logger.warn("apple.expo_tunnel_metro_stop_failed", { laneId: laneKey, error: stopError instanceof Error ? stopError.message : String(stopError) });
+          });
+        }
+        throw error;
       }
       ownedExpoTunnelLanes.add(laneKey);
-      return { ...opened, laneId: laneKey, port: matched.port, physicalCompat: compat };
+      const links = withPhoneLinks(opened, phonePreviewFacts(compat, matched.projectDir, null), tunnelArgs?.agentCaller === true);
+      return { ...(tunnelArgs?.agentCaller ? {} : opened), laneId: laneKey, port: matched.port, ...links, physicalCompat: compat };
     },
     expoTunnelStop: async (tunnelArgs?: { laneId?: string | null }) => {
       const laneKey = tunnelArgs?.laneId?.trim();
@@ -9285,193 +9419,29 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       });
     },
 
-    /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client. */
-    shareApp: async (shareArgs?: {
-      dryRun?: boolean;
-      laneId?: string | null;
-      projectRoot?: string | null;
-      ipaPath?: string | null;
-      path?: string | null;
-      scheme?: string | null;
-      configuration?: string | null;
-      clean?: boolean;
-      preferCloud?: boolean;
-      xcode?: string | null;
-      label?: string | null;
-      forceNewLink?: boolean;
-      force?: boolean;
-      updateLink?: string | null;
-      manageKey?: string | null;
-      chatSessionId?: string | null;
-      agentCaller?: boolean;
-    }) => {
-      const startAccountId = args.getAppDropAccountId?.() ?? null;
-      const isSameAccount = (): boolean => (args.getAppDropAccountId?.() ?? null) === startAccountId;
-      const scopedRoot = await resolveAgentProjectRoot(shareArgs ?? {});
-      if (shareArgs?.dryRun != null) {
-        if (shareArgs.dryRun === true) return previewAppleShare(scopedRoot, shareArgs);
-        if (shareArgs.dryRun !== false) throw new AdeExpectedError("Invalid dryRun.", "user");
+    /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client (`appDropShareService.ts`). */
+    // A caller that still sends `dryRun` to `shareApp` gets the dry run, never a publish.
+    shareApp: (shareArgs?: Parameters<typeof appDrop.share>[0] & { dryRun?: boolean }) =>
+      shareArgs?.dryRun ? appDrop.dryRun(shareArgs) : appDrop.share(shareArgs),
+    /** `daex apple share --dry-run`: what a share would do; reads only, never builds or uploads. */
+    shareDryRun: (dryRunArgs?: Parameters<typeof appDrop.dryRun>[0]) => appDrop.dryRun(dryRunArgs),
+    shareRevoke: (revokeArgs?: Parameters<typeof appDrop.revoke>[0]) => appDrop.revoke(revokeArgs),
+    shareCrashes: (crashArgs?: Parameters<typeof appDrop.crashes>[0]) => appDrop.crashes(crashArgs),
+    shareCrashesDownload: (crashArgs?: Parameters<typeof appDrop.crashesDownload>[0]) => appDrop.crashesDownload(crashArgs),
+    expoSkillsSync: async (skillsArgs?: AppleExpoSkillsArgs & { agentCaller?: boolean }) => {
+      if (!skillsArgs?.agentCaller) return expo().skills(skillsArgs ?? {});
+      const explicit = typeof skillsArgs.projectRoot === "string" ? skillsArgs.projectRoot.trim() : "";
+      if (!explicit || !path.isAbsolute(explicit)) {
+        // No folder, or one relative to the lane: resolved inside the lane's worktree.
+        const projectRoot = await resolveAgentProjectRoot(skillsArgs);
+        const appPath = skillsArgs.path != null ? appleWorkspacePath(projectRoot, skillsArgs.path) : null;
+        return expo().skills({ ...skillsArgs, projectRoot, path: appPath });
       }
-      const safeSubPath = shareArgs?.path != null ? appleWorkspacePath(scopedRoot, shareArgs.path) : null;
-      let ipaPath = shareArgs?.ipaPath != null ? appleWorkspacePath(scopedRoot, shareArgs.ipaPath, "file") : null;
-      let builtOn: "prebuilt" | "local-mac" | "cloud" = "prebuilt";
-      let buildJob: string | null = null;
-      let buildSeconds: number | null = null;
-      let ownedTempIpaPath: string | null = null;
-
-      if (!ipaPath) {
-        const cloudBuildWrapped: CloudUnsignedIpaFn | undefined = args.cloudUnsignedIpa
-          ? (cloudArgs) => args.cloudUnsignedIpa!({
-            ...cloudArgs,
-            laneId: shareArgs?.laneId ?? null,
-            chatSessionId: shareArgs?.chatSessionId ?? null,
-          })
-          : undefined;
-        const built = await buildUnsignedIpa(
-          {
-            projectRoot: scopedRoot,
-            subPath: safeSubPath ? path.relative(scopedRoot, safeSubPath) || null : null,
-            scheme: shareArgs?.scheme ?? null,
-            configuration: shareArgs?.configuration ?? "Release",
-            clean: shareArgs?.clean ?? false,
-            preferCloud: shareArgs?.preferCloud ?? false,
-            xcode: shareArgs?.xcode ?? null,
-          },
-          { cloudBuild: cloudBuildWrapped },
-        );
-        ipaPath = built.ipaPath;
-        builtOn = built.builtOn;
-        buildJob = built.job ?? null;
-        buildSeconds = built.seconds;
-        ownedTempIpaPath = built.ipaPath;
-      }
-
-      try {
-        const baseVault = args.appDropVault ?? null;
-        const accountPinnedVault: AppDropVaultStore | null = baseVault
-          ? {
-            get: (key) => (isSameAccount() ? baseVault.get(key) : null),
-            set: (key, value) => (isSameAccount() ? baseVault.set(key, value) : false),
-          }
-          : null;
-        const provider = createAppDropShareProvider({ vault: accountPinnedVault });
-        // Always scope by project + lane (not label) so `share` and `share crashes`
-        // resolve the exact same vault envelope regardless of whether --label was passed.
-        const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, shareArgs?.laneId ?? "default");
-        const shared = await provider.share({
-          ipaPath,
-          projectRoot: safeSubPath ?? scopedRoot,
-          allowedRoot: ownedTempIpaPath ? null : scopedRoot,
-          vaultScopeKey,
-          label: shareArgs?.label ?? null,
-          forceNewLink: shareArgs?.forceNewLink ?? false,
-          force: shareArgs?.force ?? false,
-          updateLink: shareArgs?.updateLink ?? null,
-          manageKey: shareArgs?.manageKey ?? null,
-        });
-
-        if (shareArgs?.laneId && args.expoTunnelBridge && isSameAccount()) {
-          ownedAppDropShareLanes.add(shareArgs.laneId);
-          args.expoTunnelBridge.setLaneAppDropShare(shareArgs.laneId, {
-            shareUrl: shared.shareUrl,
-            dropId: shared.dropId,
-            appName: shared.appName,
-            version: shared.shortVersion ? `${shared.shortVersion} (${shared.version})` : shared.version,
-            updatedAt: new Date().toISOString(),
-          });
-        }
-
-        return {
-          ...shared,
-          builtOn,
-          ...(buildJob ? { buildJob } : {}),
-          ...(buildSeconds != null ? { buildSeconds } : {}),
-        };
-      } finally {
-        if (ownedTempIpaPath) {
-          try {
-            fs.rmSync(ownedTempIpaPath, { force: true, maxRetries: 3, retryDelay: 50 });
-          } catch (cleanupError) {
-            args.logger.warn("apple.share_temp_ipa_cleanup_failed", {
-              path: ownedTempIpaPath,
-              error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-            });
-          }
-          const parentDir = path.dirname(ownedTempIpaPath);
-          if (path.basename(parentDir).startsWith("ade-unsigned-ipa-")) {
-            try {
-              fs.rmSync(parentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-            } catch (cleanupError) {
-              args.logger.warn("apple.share_temp_dir_cleanup_failed", {
-                path: parentDir,
-                error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-              });
-            }
-          }
-        }
-      }
-    },
-    shareCrashes: async (crashArgs?: {
-      laneId?: string | null;
-      projectRoot?: string | null;
-      link?: string | null;
-      manageKey?: string | null;
-    }) => {
-      // Strictly read-only: never accepts outDir or mutates the filesystem.
-      const startAccountId = args.getAppDropAccountId?.() ?? null;
-      const baseVault = args.appDropVault ?? null;
-      const accountPinnedVault: AppDropVaultStore | null = baseVault
-        ? {
-          get: (key) => ((args.getAppDropAccountId?.() ?? null) === startAccountId ? baseVault.get(key) : null),
-          set: () => false,
-        }
-        : null;
-      const provider = createAppDropShareProvider({ vault: accountPinnedVault });
-      const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, crashArgs?.laneId ?? "default");
-      return provider.fetchCrashLogs!({
-        linkOrId: crashArgs?.link ?? null,
-        vaultScopeKey,
-        manageKey: crashArgs?.manageKey ?? null,
-        outDir: null,
-      });
-    },
-    shareCrashesDownload: async (crashArgs?: {
-      laneId?: string | null;
-      projectRoot?: string | null;
-      link?: string | null;
-      manageKey?: string | null;
-      outDir?: string | null;
-      agentCaller?: boolean;
-    }) => {
-      const startAccountId = args.getAppDropAccountId?.() ?? null;
-      const requestedOutDir = crashArgs?.outDir?.trim();
-      if (!requestedOutDir) {
-        throw new Error("shareCrashesDownload requires outDir.");
-      }
-      const scopedRoot = await resolveAgentProjectRoot(crashArgs ?? {});
-      const safeOutDir = resolvePathWithinRoot(scopedRoot, requestedOutDir, { allowMissing: true });
-      const baseVault = args.appDropVault ?? null;
-      const accountPinnedVault: AppDropVaultStore | null = baseVault
-        ? {
-          get: (key) => ((args.getAppDropAccountId?.() ?? null) === startAccountId ? baseVault.get(key) : null),
-          set: () => false,
-        }
-        : null;
-      const provider = createAppDropShareProvider({ vault: accountPinnedVault });
-      const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, crashArgs?.laneId ?? "default");
-      return provider.fetchCrashLogs!({
-        linkOrId: crashArgs?.link ?? null,
-        vaultScopeKey,
-        manageKey: crashArgs?.manageKey ?? null,
-        outDir: safeOutDir,
-        allowedRoot: scopedRoot,
-      });
-    },
-    expoSkillsSync: async (skillsArgs: AppleExpoSkillsArgs & { agentCaller?: boolean } = {}) => {
-      if (!skillsArgs.agentCaller) return expo().skills(skillsArgs);
-      const projectRoot = await resolveAgentProjectRoot(skillsArgs);
-      const appPath = skillsArgs.path != null ? appleWorkspacePath(projectRoot, skillsArgs.path) : null;
-      return expo().skills({ ...skillsArgs, projectRoot, path: appPath });
+      // An agent naming a folder (`daex expo skills <dir>`, `--path`, `--project-root`):
+      // its own lane's worktree, or a standalone folder outside this project. Never
+      // another lane's worktree or the primary checkout, which belong to other chats.
+      const root = await resolveAgentNamedRoot(explicit, skillsArgs.laneId ?? null);
+      return expo().skills({ ...skillsArgs, projectRoot: root.path, laneId: root.insideLane ? skillsArgs.laneId ?? null : null });
     },
     scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
       const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
@@ -9798,10 +9768,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         args.expoTunnelBridge?.closeLane(laneKey);
         ownedExpoTunnelLanes.delete(laneKey);
       }
-      for (const laneKey of [...ownedAppDropShareLanes]) {
-        args.expoTunnelBridge?.clearLaneAppDropShare?.(laneKey);
-        ownedAppDropShareLanes.delete(laneKey);
-      }
+      appDrop.dispose();
     },
   });
   return api;

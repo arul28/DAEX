@@ -1655,11 +1655,18 @@ Apple Development
     $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
     $ daex apple release --machine cloud         Same on DAEX Cloud (no Mac needed)
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
-    $ daex apple release --dry-run --text        Validate project, signing key, and plan without building
+    $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
+
+  Share to an iPhone with no Apple developer account (AppDrop, $0):
+    $ daex apple share --dry-run --text          What a share would build and publish; builds and uploads nothing
+    $ daex apple share --text                    Build an unsigned .ipa and publish or update this lane's AppDrop link
+    $ daex apple share revoke --text             Delete the link on AppDrop and drop DAEX's saved key (--dry-run, --all, --forget)
+    $ daex apple share crashes --text            Testers' crash reports for the link
 
   Expo and new apps:
-    $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
+    $ daex apple scaffold my-app                 Offline SwiftUI starter (--template expo for Expo), in milliseconds
     $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo --phone --text             Also open it on your iPhone from DAEX Mobile (publishes a 4-hour relay link)
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/

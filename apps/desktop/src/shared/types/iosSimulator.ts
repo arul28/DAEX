@@ -320,6 +320,8 @@ export const APPLE_AGENT_ACTIONS = [
   "expoTunnelStart",
   "expoTunnelStop",
   "shareApp",
+  "shareDryRun",
+  "shareRevoke",
   "shareCrashes",
   "shareCrashesDownload",
 ] as const;
@@ -352,6 +354,9 @@ export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
   "expo_go_preview",
   "expo_dev_build_preview",
   "starter_scaffolded",
+  /* AppDrop: a share link was published or updated, or a link was deleted on AppDrop by `share revoke`. */
+  "appdrop_shared",
+  "appdrop_revoked",
 ] as const;
 export type AppleDeviceAnalyticsOutcome = (typeof APPLE_DEVICE_ANALYTICS_OUTCOMES)[number];
 
@@ -566,6 +571,12 @@ export type AppleExpoPreviewArgs = {
   install?: boolean | null;
   force?: boolean | null;
   openDrawer?: boolean | null;
+  /**
+   * Also publish this Metro on DAEX's relay so a phone can open it (DAEX
+   * Mobile's one-tap Expo Go). Off by default: a simulator preview stays on
+   * this computer and nothing is reachable from the internet.
+   */
+  physicalPreview?: boolean | null;
   agentCaller?: boolean | null;
 };
 
@@ -699,20 +710,43 @@ export type AppleLocalReleasePlan = {
   archiveArgs: string[];
   exportMethod: "app-store-connect";
   exportDestination: "upload" | "export";
-  teamKeyId: string;
-  teamIssuerId: string;
+  /** Null in a dry run when App Store Connect is not connected (the `appStoreConnect` check says why). */
+  teamKeyId: string | null;
+  teamIssuerId: string | null;
   teamName: string | null;
+};
+
+/** One line of `daex apple release --dry-run`'s preflight checklist. */
+export type AppleReleasePreflightCheck = {
+  id:
+    | "xcode"
+    | "appStoreConnect"
+    | "project"
+    | "scheme"
+    | "bundleId"
+    | "version"
+    | "developmentTeam"
+    | "infoPlist"
+    | "appIcon"
+    | "exportCompliance";
+  label: string;
+  /** `fail` stops a real release; `warn` does not, but App Store Connect or review may ask; `skip` could not be checked. */
+  status: "pass" | "warn" | "fail" | "skip";
+  detail: string;
 };
 
 export type AppleLocalReleaseResult = {
   ok: boolean;
+  /** `--dry-run` only: every preflight check, in order, including the ones after a failure. */
+  checks?: AppleReleasePreflightCheck[];
   appName: string | null;
   bundleId: string | null;
   version: string | null;
   buildNumber: string | null;
   scheme: string | null;
   configuration: string;
-  projectKind: "expo" | "xcode";
+  /** `unknown` only in a dry run that found no project. */
+  projectKind: "expo" | "xcode" | "unknown";
   containerPath: string | null;
   ipaPath?: string | null;
   uploaded: boolean;

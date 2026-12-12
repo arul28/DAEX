@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
+import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTiers";
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
@@ -366,12 +367,14 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const subArgs = parsed.command.slice(1);
   const subcommand = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
   const secondPositional = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
-  const isAppleShareCrashes = primary === "apple" && subcommand === "share" && (secondPositional === "crashes" || secondPositional === "crash");
+  // `share crashes` and `share revoke` talk to AppDrop with the saved key: no code to sync.
+  // (`share --dry-run --machine` does sync: it must check the code a real share would ship.)
+  const appleShareSkipsSourceSync = primary === "apple" && subcommand === "share" && SHARE_SUBCOMMANDS.has(secondPositional);
   // A shell start, a build, or an app launch runs your code. With --machine
   // and no --lane it runs in this chat's copy of it there: only those take
   // `--code synced|as-is|fresh` and `--no-code` (and their older spellings).
   const runsCode = (primary === "shell" && (subcommand === "start" || subcommand === "create"))
-    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand) && !isAppleShareCrashes)
+    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand) && !appleShareSkipsSourceSync)
     // `ade expo` verbs read as their `ade apple` subcommand: Metro runs on the
     // machine with the simulator, from this chat's synced copy there.
     || (primary === "expo" && APPLE_BUILD_VERBS.has(expoCommandAsApple(parsed.command.slice(1)).apple ?? ""))
@@ -391,6 +394,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const command = runsCode ? withCodeFlagAliases(parsed.command) : parsed.command;
   const commandFlags = flagNamesOutsideFreeText(command);
   const workCopyVerb = runsCode && commandFlags.has("--machine");
+  // This shell's lane (a lane on THIS machine), for the source-lane check below.
+  const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
   let codeChosen: string | null = null;
   for (let index = 0; index < command.length; index += 1) {
     const token = command[index]!;
@@ -441,6 +446,18 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       projectAlias = takeValue();
       continue;
     }
+    // `--lane <this chat's own lane>` on a build verb names the SOURCE, not a
+    // lane on the other machine (the Apple planner writes it that way). Kept,
+    // it read as a destination lane there and switched the work-copy sync off,
+    // so the other Mac built whatever stale checkout it had. Dropped, the call
+    // syncs this checkout (dirty files included) into the work copy there.
+    if (workCopyVerb && ownLaneId && (flag === "--lane" || flag === "--lane-id")) {
+      const value = inline ?? command[index + 1];
+      if (value?.trim() === ownLaneId) {
+        if (inline == null) index += 1;
+        continue;
+      }
+    }
     kept.push(token);
   }
   if (projectAlias && !machine && !allMachines) {
@@ -468,7 +485,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   }
   if (machineClone && !machine) throw new CliUsageError("--clone sets the repository up on another machine; add --machine <name>.");
   if (machineNoWake && !machine) throw new CliUsageError("--no-wake keeps a sleeping cloud computer asleep for a --machine command; add --machine <name>.");
-  const usesWorkCopy = workCopyVerb && !commandFlags.has("--lane") && !commandFlags.has("--lane-id");
+  const keptFlags = flagNamesOutsideFreeText(kept);
+  const usesWorkCopy = workCopyVerb && !keptFlags.has("--lane") && !keptFlags.has("--lane-id");
   if (codeChosen && !usesWorkCopy) {
     throw new CliUsageError(`${codeChosen} is for your code there; leave out --lane to use it.`);
   }

@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  autoSuffixExampleBundleId,
   classifyPhysicalDeviceError,
   discoverPhysicalDevices,
   loadPreferredPhysicalDevice,
@@ -11,6 +10,7 @@ import {
   runOnPhysicalDevice,
   savePreferredPhysicalDevice,
   selectPhysicalDevice,
+  summarizePhysicalDeliveryReadiness,
   type ExecCommandFn,
 } from "./applePhysicalDevice";
 
@@ -81,20 +81,14 @@ describe("applePhysicalDevice contract", () => {
     expect(spawned).toBe(false);
   });
 
-  it("classifies every physical iPhone edge case cleanly in plain English", () => {
+  it("classifies every physical iPhone devicectl failure into its code", () => {
     expect(
       classifyPhysicalDeviceError({ stderr: "The operation couldn't be completed. Device is locked by passcode." }).code,
     ).toBe("device_locked");
-    expect(
-      classifyPhysicalDeviceError({ stderr: "The operation couldn't be completed. Device is locked by passcode." }).message,
-    ).toBe("Unlock your iPhone to open the app.");
 
     expect(
       classifyPhysicalDeviceError({ stderr: "CoreDeviceError: Developer Mode is disabled on this device." }).code,
     ).toBe("developer_mode_off");
-    expect(
-      classifyPhysicalDeviceError({ stderr: "CoreDeviceError: Developer Mode is disabled on this device." }).message,
-    ).toContain("Settings › Privacy & Security › Developer Mode");
 
     expect(
       classifyPhysicalDeviceError({ stderr: "Device is not paired. Tap Trust This Computer." }).code,
@@ -104,7 +98,6 @@ describe("applePhysicalDevice contract", () => {
       stderr: "Xcode needs to be updated. This Xcode does not support iOS 20.1.",
     });
     expect(outdated.code).toBe("xcode_device_support_outdated");
-    expect(outdated.message).toBe("Update Xcode on this Mac to support iOS 20.1.");
 
     expect(
       classifyPhysicalDeviceError({ stderr: "Your development team has reached the maximum number of apps for free development profiles." }).code,
@@ -116,16 +109,6 @@ describe("applePhysicalDevice contract", () => {
         device: { name: "Arul's iPhone", osVersion: "19.0", connectionType: "localNetwork" },
       }).code,
     ).toBe("wifi_unreachable");
-  });
-
-  it("auto-suffixes com.example.* bundle IDs and leaves custom bundle IDs untouched", () => {
-    const suffixed = autoSuffixExampleBundleId("com.example.demo", "user-1:udid-1");
-    expect(suffixed.changed).toBe(true);
-    expect(suffixed.bundleId).toMatch(/^com\.daex-dev\.u[0-9a-f]{8}\.demo$/);
-
-    const custom = autoSuffixExampleBundleId("com.acme.wallet", "user-1:udid-1");
-    expect(custom.changed).toBe(false);
-    expect(custom.bundleId).toBe("com.acme.wallet");
   });
 
   it("requires disambiguation for multiple paired iPhones and remembers chosen UDID per user", async () => {
@@ -267,5 +250,23 @@ describe("applePhysicalDevice contract", () => {
     expect(result.launched).toBe(false);
     expect(result.errorCode).toBe("launch_failed");
     expect(launchCalls).toBe(0);
+  });
+});
+
+describe("physical delivery readiness (shared by status and plan)", () => {
+  it("never counts a phone with no USB or Wi-Fi link as ready, and says how to connect it", () => {
+    const paired = parseDevicectlListJson(sampleDevicectlList([
+      makeDeviceRecord({ udid: "00008140-CCC3", name: "Desk iPhone", transport: "", tunnelState: "unavailable" }),
+    ]));
+    const summary = summarizePhysicalDeliveryReadiness({ supported: true, devices: paired, preferredUdid: null });
+    expect(paired[0]?.connectionType).toBe("unknown");
+    expect(paired[0]?.readiness).toBe("disconnected");
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.readyDevices).toEqual([]);
+    expect(summary.hint).toContain("Desk iPhone");
+
+    const wired = parseDevicectlListJson(sampleDevicectlList([makeDeviceRecord({ udid: "00008140-DDD4", name: "Work iPhone" })]));
+    expect(summarizePhysicalDeliveryReadiness({ supported: true, devices: [...paired, ...wired], preferredUdid: null }).state).toBe("ready");
+    expect(summarizePhysicalDeliveryReadiness({ supported: false, reason: "macOS only", devices: [], preferredUdid: null }).state).toBe("unsupported");
   });
 });

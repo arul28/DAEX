@@ -56,6 +56,10 @@ async function startBrain() {
     if (call.domain === "cloud_phone" && call.action === "getStatus") {
       return { domain: "cloud_phone", action: "getStatus", result: { access: "on", reason: null } };
     }
+    // A cloud release first reads which App Store Connect team the project is bound to.
+    if (call.domain === "app_store_connect" && call.action === "getStatus") {
+      return { domain: "app_store_connect", action: "getStatus", result: { connected: true, teams: [{ id: "issuer-a", isDefault: true }] } };
+    }
     if (call.domain === "cloud_phone" && (call.action === "build" || call.action === "release")) {
       builds.push(call.args ?? {});
       return { domain: "cloud_phone", action: call.action, result: { text: "Built.", failed: false } };

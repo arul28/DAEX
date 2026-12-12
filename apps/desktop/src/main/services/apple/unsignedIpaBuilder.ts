@@ -206,6 +206,100 @@ async function resolveLocalXcodeDeveloperDir(
 }
 
 /**
+ * Where an unsigned build runs, read from disk only: an explicit
+ * `.xcodeproj`/`.xcworkspace`, an Expo app (built from its `ios/` after
+ * prebuild), or a native project in the folder or its `ios/`. The real build
+ * and `share --dry-run` both start here, so the plan never drifts from what
+ * runs.
+ */
+async function resolveUnsignedIpaLayout(projectRoot: string, subPath: string | null | undefined): Promise<{
+  root: string;
+  targetDir: string;
+  buildDir: string;
+  explicitContainer: { flag: "-workspace" | "-project"; containerPath: string } | null;
+  expo: boolean;
+  /** Expo with no generated `ios/` project yet: `expo prebuild` runs first. */
+  needsPrebuild: boolean;
+}> {
+  const root = path.resolve(projectRoot);
+  const targetDir = subPath?.trim() ? path.resolve(root, subPath.trim()) : root;
+  if (/\.(xcodeproj|xcworkspace)$/i.test(targetDir)) {
+    return {
+      root,
+      targetDir,
+      buildDir: path.dirname(targetDir),
+      explicitContainer: { flag: targetDir.toLowerCase().endsWith(".xcworkspace") ? "-workspace" : "-project", containerPath: targetDir },
+      expo: false,
+      needsPrebuild: false,
+    };
+  }
+  if ((await detectExpoProject(targetDir)).isExpo) {
+    const iosDir = path.join(targetDir, "ios");
+    // Preserve hand-edited ios/ when it already contains an .xcodeproj.
+    return { root, targetDir, buildDir: iosDir, explicitContainer: null, expo: true, needsPrebuild: !(await hasXcodeProject(iosDir)) };
+  }
+  const nativeInIos = (await exists(path.join(targetDir, "ios"))) && !(await findXcodeContainerInDir(targetDir));
+  return { root, targetDir, buildDir: nativeInIos ? path.join(targetDir, "ios") : targetDir, explicitContainer: null, expo: false, needsPrebuild: false };
+}
+
+export type UnsignedIpaBuildPlan = {
+  /** Where a real share would build: this Mac, or the DAEX Cloud unsigned runner. */
+  buildsOn: "local-mac" | "cloud";
+  projectKind: "xcode" | "expo" | "unknown";
+  /** The folder the build would run in, relative to the project root ("." for the root). */
+  appDir: string;
+  containerPath: string | null;
+  needsPrebuild: boolean;
+  needsXcodegen: boolean;
+  needsPodInstall: boolean;
+  /** Problems a real build would stop on (no project, missing node_modules, no cloud access). */
+  blockers: string[];
+};
+
+/**
+ * What `buildUnsignedIpa` would do, read from disk only: no xcodebuild, no
+ * prebuild, no pod install, no cloud job. For `daex apple share --dry-run`.
+ */
+export async function planUnsignedIpaBuild(
+  input: Pick<UnsignedIpaBuildInput, "projectRoot" | "subPath" | "preferCloud">,
+  options: { platform?: NodeJS.Platform; cloudAvailable?: boolean } = {},
+): Promise<UnsignedIpaBuildPlan> {
+  const platform = options.platform ?? process.platform;
+  const layout = await resolveUnsignedIpaLayout(input.projectRoot, input.subPath);
+  const { root, targetDir, buildDir, needsPrebuild } = layout;
+  const buildsOn: UnsignedIpaBuildPlan["buildsOn"] = platform === "darwin" && !input.preferCloud ? "local-mac" : "cloud";
+  const blockers: string[] = [];
+  if (buildsOn === "cloud" && options.cloudAvailable === false) {
+    blockers.push(`Building an unsigned .ipa from ${platform} needs ${BRAND.CLOUD_NAME}; sign in to your ${BRAND.NAME} account first.`);
+  }
+  const container = layout.explicitContainer
+    ? ((await exists(layout.explicitContainer.containerPath)) ? layout.explicitContainer : null)
+    : layout.expo ? null : await findXcodeContainerInDir(buildDir);
+  const containerPath = container?.containerPath ?? null;
+  const projectKind: UnsignedIpaBuildPlan["projectKind"] = layout.expo
+    ? "expo"
+    : layout.explicitContainer || containerPath || (await exists(path.join(buildDir, "project.yml"))) ? "xcode" : "unknown";
+  if (layout.expo && needsPrebuild && buildsOn === "local-mac") {
+    const hasNodeModules = (await exists(path.join(targetDir, "node_modules"))) || (await exists(path.join(root, "node_modules")));
+    if (!hasNodeModules) blockers.push(`Expo dependencies are not installed in ${targetDir} (no node_modules): run npm install, or pass --cloud.`);
+  }
+  const needsXcodegen = projectKind === "xcode" && !containerPath && (await exists(path.join(buildDir, "project.yml")));
+  if (projectKind === "unknown") {
+    blockers.push(`No Xcode project, workspace, project.yml or Expo app found in ${targetDir}. Pass --path <folder> or an .ipa.`);
+  }
+  return {
+    buildsOn,
+    projectKind,
+    appDir: path.relative(root, targetDir).split(path.sep).join("/") || ".",
+    containerPath: containerPath ? path.relative(root, containerPath).split(path.sep).join("/") : null,
+    needsPrebuild,
+    needsXcodegen,
+    needsPodInstall: projectKind !== "unknown" && !needsPrebuild && (await podsNeedInstall(buildDir)),
+    blockers,
+  };
+}
+
+/**
  * Builds an unsigned ARM64 device `.ipa` locally on macOS (0 cloud credits).
  */
 export async function buildUnsignedIpaLocally(
@@ -221,55 +315,34 @@ export async function buildUnsignedIpaLocally(
   }
   const execCommand = options.execCommand ?? defaultExec;
   const started = Date.now();
-  const root = path.resolve(input.projectRoot);
-  const targetDir = input.subPath?.trim()
-    ? path.resolve(root, input.subPath.trim())
-    : root;
-
+  const layout = await resolveUnsignedIpaLayout(input.projectRoot, input.subPath);
+  const { root, targetDir } = layout;
   const configuration = input.configuration?.trim() || "Release";
   const xcodeEnv: NodeJS.ProcessEnv = { ...process.env };
   if (input.xcode?.trim()) {
     xcodeEnv.DEVELOPER_DIR = await resolveLocalXcodeDeveloperDir(input.xcode.trim(), execCommand);
   }
-  let buildDir = targetDir;
-  let explicitContainer: { flag: "-workspace" | "-project"; containerPath: string } | null = null;
-
-  if (/\.(xcodeproj|xcworkspace)$/i.test(targetDir)) {
-    explicitContainer = {
-      flag: targetDir.toLowerCase().endsWith(".xcworkspace") ? "-workspace" : "-project",
-      containerPath: targetDir,
-    };
-    buildDir = path.dirname(targetDir);
-  } else {
-    const expo = await detectExpoProject(targetDir);
-    if (expo.isExpo) {
-      const iosDir = path.join(targetDir, "ios");
-      // Preserve hand-edited ios/ when it already contains an .xcodeproj.
-      if (!(await hasXcodeProject(iosDir))) {
-        const hasNodeModules = (await exists(path.join(targetDir, "node_modules")))
-          || (await exists(path.join(input.projectRoot, "node_modules")));
-        if (!hasNodeModules) {
-          throw new UnsignedIpaBuildError(
-            `Expo dependencies are not installed in ${targetDir} (missing node_modules). Run npm install (or pass --cloud to build in DAEX Cloud) before sharing.`,
-            "build_failed",
-          );
-        }
-        const localExpo = path.join(targetDir, "node_modules", ".bin", "expo");
-        const cmd = (await exists(localExpo)) ? localExpo : "npx";
-        const args = cmd === localExpo
-          ? ["prebuild", "--platform", "ios", "--no-install"]
-          : ["expo", "prebuild", "--platform", "ios", "--no-install"];
-        await execCommand(cmd, args, {
-          cwd: targetDir,
-          timeout: 10 * 60_000,
-          env: { ...xcodeEnv, CI: "1" },
-        });
-      }
-      buildDir = iosDir;
-    } else if (await exists(path.join(targetDir, "ios"))) {
-      const containerInRoot = await findXcodeContainerInDir(targetDir);
-      if (!containerInRoot) buildDir = path.join(targetDir, "ios");
+  const buildDir = layout.buildDir;
+  const explicitContainer = layout.explicitContainer;
+  if (layout.expo && layout.needsPrebuild) {
+    const hasNodeModules = (await exists(path.join(targetDir, "node_modules")))
+      || (await exists(path.join(input.projectRoot, "node_modules")));
+    if (!hasNodeModules) {
+      throw new UnsignedIpaBuildError(
+        `Expo dependencies are not installed in ${targetDir} (missing node_modules). Run npm install (or pass --cloud to build in DAEX Cloud) before sharing.`,
+        "build_failed",
+      );
     }
+    const localExpo = path.join(targetDir, "node_modules", ".bin", "expo");
+    const cmd = (await exists(localExpo)) ? localExpo : "npx";
+    const prebuildArgs = cmd === localExpo
+      ? ["prebuild", "--platform", "ios", "--no-install"]
+      : ["expo", "prebuild", "--platform", "ios", "--no-install"];
+    await execCommand(cmd, prebuildArgs, {
+      cwd: targetDir,
+      timeout: 10 * 60_000,
+      env: { ...xcodeEnv, CI: "1" },
+    });
   }
 
   // Run XcodeGen if needed.

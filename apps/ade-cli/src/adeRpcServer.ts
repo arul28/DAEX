@@ -5529,10 +5529,17 @@ const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "release",
 ]);
 
-function appleMissingLaneMessage(action: string): string | null {
-  return APPLE_LANE_FREE_ACTIONS.has(action)
-    ? null
-    : `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
+/**
+ * Actions that need no lane when they name a folder (`projectRoot`): the
+ * folder is the project, and the service checks it is the agent's own lane or
+ * a folder outside this project (`daex expo skills <standalone folder>`).
+ */
+const APPLE_FOLDER_SCOPED_ACTIONS: ReadonlySet<string> = new Set(["expoSkillsSync"]);
+
+function appleMissingLaneMessage(action: string, args: Record<string, unknown> = {}): string | null {
+  if (APPLE_LANE_FREE_ACTIONS.has(action)) return null;
+  if (APPLE_FOLDER_SCOPED_ACTIONS.has(action) && typeof args.projectRoot === "string" && args.projectRoot.trim()) return null;
+  return `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
 }
 
 function withAppleAgentCaller(
@@ -5622,7 +5629,7 @@ export function scopeAppleAdeActionArgs(
     method,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
     device: "Apple device",
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
   return withAppleAgentCaller(rest, laneId, callerChatSessionId ?? null);
 }
@@ -5643,7 +5650,7 @@ export async function scopeUnboundAppleAdeActionArgs(
     method: `run_ade_action:ios_simulator.${action}`,
     callerRoot: callerRootRaw,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
   return withAppleAgentCaller(rest, laneId, null);
 }
