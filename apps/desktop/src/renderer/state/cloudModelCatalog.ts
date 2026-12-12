@@ -4,7 +4,7 @@ import { listModelDescriptorsForProvider } from "../../shared/modelRegistry";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { BRAND } from "../../shared/brand";
 import { accountReadStamp, accountScopedKey, isAccountReadCurrent } from "./accountScopedStorage";
-import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "./accountOwnedCaches";
 import { isWebClientMode } from "../lib/webClientMode";
 
 /**
@@ -63,10 +63,12 @@ const read = () => state;
 
 export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: () => void } {
   const snapshot = useSyncExternalStore(subscribe, read, read);
+  const dropEpoch = useAccountOwnedDropEpoch();
   useEffect(() => {
-    // Each time a reader turns on, so a list that failed (signed out, offline) is asked for again.
+    // Each time a reader turns on or an account change clears the catalog,
+    // re-fetch so mounted panels (e.g. AccountCloudProvidersPanel) recover.
     if (enabled && !state.catalog && !state.loading) void load();
-  }, [enabled]);
+  }, [dropEpoch, enabled]);
   return { ...snapshot, retry: () => void load() };
 }
 

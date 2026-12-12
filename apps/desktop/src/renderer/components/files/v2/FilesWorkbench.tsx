@@ -97,6 +97,8 @@ import { useGatedReadEffect } from "../../app/pageReadGate";
 import { usePageKeydown } from "../../app/usePageKeydown";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
+import { isReadStillOwned } from "../../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../../state/accountScopedStorage";
 
 /**
  * Below this pane width the embedded workbench shows ONE surface at a time.
@@ -1265,6 +1267,8 @@ function FilesWorkbenchOnCopy({
       // behind them — this runs before the read so a dirty tab costs nothing.
       const tabId = editorTabId(revalidateWorkspaceId, path);
       if (dirtyTabIdsRef.current.has(tabId)) return;
+      const readStamp = accountReadStamp();
+      const copyKey = files.pin?.key ?? null;
       let fresh: FileContent;
       try {
         fresh = await files.readFile({ workspaceId: revalidateWorkspaceId, path });
@@ -1273,6 +1277,7 @@ function FilesWorkbenchOnCopy({
         // the cache with a failure. The next explicit read surfaces the error.
         return;
       }
+      if (!isReadStillOwned(copyKey, readStamp)) return;
       if (sameFileContent(painted, fresh)) return;
       primeFileContent(files, revalidateWorkspaceId, path, fresh);
       if (dirtyTabIdsRef.current.has(tabId)) return; // Dirtied while we waited.
@@ -1296,8 +1301,11 @@ function FilesWorkbenchOnCopy({
         // The viewer reads the same LRU through useFileContent, so a cached
         // payload makes opening a recently visited file a zero round-trip
         // action instead of re-reading bytes we already hold.
+        const readStamp = accountReadStamp();
+        const copyKey = files.pin?.key ?? null;
         const cached = getCachedFileContent(files, workspaceId, path);
         const content = cached ?? await files.readFile({ workspaceId, path });
+        if (!cached && !isReadStillOwned(copyKey, readStamp)) return;
         if (workspaceIdRef.current !== workspaceId) return;
         primeFileContent(files, workspaceId, path, content);
         // Painting from the LRU costs zero round trips, but nothing invalidates
@@ -1935,6 +1943,26 @@ function FilesWorkbenchOnCopy({
           otherMachines={otherMachineLanes.groups}
           onPickOtherMachineLane={pickOtherMachineLane}
         />
+      ) : null}
+      {workspacesLoadError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px]"
+          style={{ borderColor: COLORS.border, color: COLORS.textMuted }}
+        >
+          <span className="min-w-0 truncate" title={workspacesLoadError}>
+            Couldn&apos;t refresh workspaces: {workspacesLoadError}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspacesLoadError(null);
+              setWorkspacesRefreshToken((token) => token + 1);
+            }}
+            className="shrink-0 rounded border border-border/60 bg-bg/60 px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-bg"
+          >
+            Retry
+          </button>
+        </div>
       ) : null}
       <div className="min-h-0 flex-1">
         <FilesExplorer

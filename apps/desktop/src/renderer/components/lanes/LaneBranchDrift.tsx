@@ -162,10 +162,28 @@ registerAccountOwnedCache("lanes: branch adoption feed and cache", () => {
   emitAdoptionChange();
 });
 
+const MAX_ADOPTION_FEEDS = 4;
+
+function evictExcessAdoptionFeeds(): void {
+  if (adoptionFeedSubs.size <= MAX_ADOPTION_FEEDS) return;
+  for (const [key, sub] of adoptionFeedSubs) {
+    if (adoptionFeedSubs.size <= MAX_ADOPTION_FEEDS) break;
+    if (sub.refs > 0) continue;
+    adoptionFeedSubs.delete(key);
+    try {
+      sub.unsubscribe();
+    } catch {
+      // ignore unsubscribe errors
+    }
+  }
+}
+
 /**
- * Ref-counted lifecycle subscription for a machine, shared by all mounted
- * branch-drift chips for that pin and cleanly unsubscribed when the last chip
- * unmounts or the account changes.
+ * Bounded, ref-counted lifecycle subscription per project pin. Keeps up to
+ * `MAX_ADOPTION_FEEDS` recently visited pins subscribed even when chips unmount
+ * (so returning to a lane within `ADOPTION_NOTICE_MS` still shows `Now on X ·
+ * Switch back`), while evicting older inactive pins and tearing down all feeds
+ * on account switch/sign-out via `registerAccountOwnedCache`.
  */
 function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
   if (typeof window === "undefined" || !window.ade?.lanes?.onLifecycleEvent) {
@@ -173,7 +191,11 @@ function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
   }
   const pinKey = pin.key;
   let entry = adoptionFeedSubs.get(pinKey);
-  if (!entry) {
+  if (entry) {
+    // Refresh recency order in Map.
+    adoptionFeedSubs.delete(pinKey);
+    adoptionFeedSubs.set(pinKey, entry);
+  } else {
     const unsubscribe = window.ade.lanes.onLifecycleEvent((event: LaneLifecycleEvent) => {
       if (event.type !== "lane-branch-updated" || !event.previousBranchRef || !event.branchRef) return;
       const now = Date.now();
@@ -194,6 +216,7 @@ function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
     }, pin);
     entry = { refs: 0, unsubscribe };
     adoptionFeedSubs.set(pinKey, entry);
+    evictExcessAdoptionFeeds();
   }
   entry.refs += 1;
   let released = false;
@@ -202,15 +225,8 @@ function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
     released = true;
     const current = adoptionFeedSubs.get(pinKey);
     if (!current || current !== entry) return;
-    current.refs -= 1;
-    if (current.refs <= 0) {
-      adoptionFeedSubs.delete(pinKey);
-      try {
-        current.unsubscribe();
-      } catch {
-        // ignore unsubscribe errors
-      }
-    }
+    current.refs = Math.max(0, current.refs - 1);
+    evictExcessAdoptionFeeds();
   };
 }
 

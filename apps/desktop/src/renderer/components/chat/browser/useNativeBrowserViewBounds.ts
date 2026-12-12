@@ -223,40 +223,43 @@ function collectHitTestedOverlayElements(
   seen: Set<HTMLElement>,
 ): void {
   if (typeof document.elementFromPoint !== "function") return;
-  const insetX = Math.min(4, surfaceRect.width / 4);
-  const insetY = Math.min(4, surfaceRect.height / 4);
+  const insetX = Math.min(4, surfaceRect.width / 8);
+  const insetY = Math.min(4, surfaceRect.height / 8);
   const xs = [
     surfaceRect.left + insetX,
-    surfaceRect.left + surfaceRect.width / 2,
+    surfaceRect.left + surfaceRect.width * 0.25,
+    surfaceRect.left + surfaceRect.width * 0.5,
+    surfaceRect.left + surfaceRect.width * 0.75,
     surfaceRect.right - insetX,
   ];
   const ys = [
     surfaceRect.top + insetY,
-    surfaceRect.top + surfaceRect.height / 2,
+    surfaceRect.top + surfaceRect.height * 0.25,
+    surfaceRect.top + surfaceRect.height * 0.5,
+    surfaceRect.top + surfaceRect.height * 0.75,
     surfaceRect.bottom - insetY,
   ];
+  // Track traversed nodes separately from `seen` (overlay roots) so encountering
+  // an already-recorded outer ancestor never discards an inner positioned overlay.
+  const visited = new Set<HTMLElement>();
   for (const y of ys) {
     for (const x of xs) {
       const hit = document.elementFromPoint(x, y);
       if (!(hit instanceof HTMLElement)) continue;
       if (hit === surface || surface.contains(hit) || hit.contains(surface)) continue;
-      // Walk up from the hit leaf to the nearest positioned or overlay root
-      // without crossing an ancestor of the browser surface.
+      // Walk up from the hit leaf without crossing an ancestor of the browser
+      // surface, recording every positioned element along the chain.
       let cursor: HTMLElement | null = hit;
-      let matched: HTMLElement | null = null;
       while (cursor && cursor !== document.body && cursor !== document.documentElement) {
         if (cursor === surface || cursor.contains(surface)) break;
-        if (seen.has(cursor)) {
-          matched = null;
-          break;
-        }
+        if (visited.has(cursor)) break;
+        visited.add(cursor);
         const position = window.getComputedStyle(cursor).position;
         if (position === "fixed" || position === "absolute" || position === "sticky") {
-          matched = cursor;
+          seen.add(cursor);
         }
         cursor = cursor.parentElement;
       }
-      if (matched) seen.add(matched);
     }
   }
 }

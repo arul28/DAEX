@@ -916,6 +916,9 @@ function sendPtyResize(runtime: CachedRuntime, dims: TerminalDims): void {
     clearTimeout(runtime.ptyResizeThrottleTimer);
     runtime.ptyResizeThrottleTimer = null;
   }
+  // Supersede any older drag-queued size so a forced resize isn't overwritten
+  // by a stale pre-force size once the forced resize settles.
+  runtime.queuedPtyResizeDims = null;
   runtime.lastPtyResizeSentAt = Date.now();
   runtime.ptyResizeInFlight = true;
   runtime.inFlightPtyResizeDims = dims;
