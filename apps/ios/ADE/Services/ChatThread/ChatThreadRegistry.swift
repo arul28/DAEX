@@ -222,11 +222,22 @@ final class ChatThreadRegistry {
     for key in matchingKeys {
       evict(key)
     }
+    for engine in engines {
+      engine.persistContinuation.finish()
+    }
     guard let store else { return }
-    Task {
+    Task { @MainActor [weak self] in
       for engine in engines {
-        engine.persistContinuation.finish()
         await engine.persistTask.value
+      }
+      // If the machine was re-paired and opened new chats while old writes
+      // drained, drop only the evicted logs that were not reopened.
+      if let self, self.models.keys.contains(where: { $0.machineKey == machineKey }) {
+        let activeKeys = Set(self.models.keys)
+        for engine in engines where !activeKeys.contains(engine.key) {
+          await store.drop(engine.key.logKey)
+        }
+        return
       }
       await store.purgeMachine(machineKey)
     }
@@ -236,11 +247,22 @@ final class ChatThreadRegistry {
   func purgeAll() {
     let engines = models.values.map(\.engine)
     for key in Array(models.keys) { evict(key) }
+    for engine in engines {
+      engine.persistContinuation.finish()
+    }
     guard let store else { return }
-    Task {
+    Task { @MainActor [weak self] in
       for engine in engines {
-        engine.persistContinuation.finish()
         await engine.persistTask.value
+      }
+      // If a new account signed in and opened chats before old writes finished
+      // draining, drop only the evicted chats so the new account's logs stay intact.
+      if let self, !self.models.isEmpty {
+        let activeKeys = Set(self.models.keys)
+        for engine in engines where !activeKeys.contains(engine.key) {
+          await store.drop(engine.key.logKey)
+        }
+        return
       }
       await store.purgeAll()
     }
@@ -478,9 +500,7 @@ final class ChatThreadRegistry {
   private func evict(_ key: ChatThreadKey) {
     endCatchUp(key)
     ingestQueues.removeValue(forKey: key)?.finish()
-    if let entry = models.removeValue(forKey: key) {
-      entry.engine.persistContinuation.finish()
-    }
+    models.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
     liveBatches.removeValue(forKey: key)

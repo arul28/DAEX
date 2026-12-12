@@ -290,7 +290,7 @@ struct PrFlatDiffBody: View {
   }
 
   private var highlightTaskId: String {
-    "\(file.filename)\u{0}\(file.patch?.count ?? 0)"
+    "\(file.filename)\u{0}\(workStableDigest(file.patch ?? ""))"
   }
 
   var body: some View {

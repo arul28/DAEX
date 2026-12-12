@@ -123,15 +123,10 @@ final class KeychainService {
       return backend.add(addQuery) == errSecSuccess
     }
     if updateStatus == errSecParam || updateStatus == errSecDuplicateItem {
-      // If securityd refuses an in-place accessibility class change, replace
-      // the item cleanly without losing the secret.
-      let deleteStatus = backend.delete(query)
-      if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
-        var addQuery = query
-        addQuery[kSecAttrAccessible as String] = accessible
-        addQuery[kSecValueData as String] = data
-        return backend.add(addQuery) == errSecSuccess
-      }
+      // Never delete an existing secret when an in-place accessibility class
+      // update is rejected: fall back to updating the value data so the saved
+      // credential is preserved rather than erased on add failure.
+      return backend.update(query, fields: [kSecValueData as String: data]) == errSecSuccess
     }
     return updateStatus == errSecSuccess
   }

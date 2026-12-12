@@ -377,6 +377,9 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   /// when its answer is forgotten (a sign-in). The New Chat page watches its
   /// machine's value to try its free default again.
   @Published private var generations: [String: Int] = [:]
+  /// Monotonic base bumped on `reset()` so an in-flight read started before
+  /// sign-out can never match the post-reset default generation.
+  @Published private var resetGenerationBase = 0
 
   private var entries: [String: Entry] = [:]
   private var inFlight: [String: Task<(status: WorkFreeModelsStatus?, read: Bool), Never>] = [:]
@@ -411,7 +414,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   }
 
   func generation(for host: ProviderAccountsHost) -> Int {
-    generations[Self.key(for: host)] ?? 0
+    generations[Self.key(for: host)] ?? resetGenerationBase
   }
 
   /// Forgets the machine's answer (a sign-in finished there).
@@ -420,14 +423,16 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     entries[key] = nil
     // A read started before the sign-in must not answer a new ask.
     inFlight[key] = nil
-    generations[key, default: 0] &+= 1
+    generations[key] = (generations[key] ?? resetGenerationBase) &+ 1
   }
 
-  /// Account sign-out / switch: drops cached status across all hosts.
+  /// Account sign-out / switch: drops cached status across all hosts and
+  /// advances the base generation so stale pre-sign-out reads cannot write back.
   func reset() {
     for task in inFlight.values { task.cancel() }
     inFlight.removeAll()
     entries.removeAll()
+    resetGenerationBase = (generations.values.max() ?? resetGenerationBase) &+ 1
     generations.removeAll()
   }
 

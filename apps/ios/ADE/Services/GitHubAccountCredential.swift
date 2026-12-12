@@ -471,19 +471,20 @@ final class GitHubAccountConnection: ObservableObject {
       return .failure(negative.failure)
     }
     let rejectedSha = rejected.map(Self.sha256Hex)
-    if let existingTask = tokenTask {
+    while let existingTask = tokenTask {
       let existingRejectedSha = tokenTaskRejectedSha256
       let result = await existingTask.value
       // If a concurrent refresh did not report `rejected` and returned the same
-      // rejected token, fall through to issue a dedicated rejection request.
+      // rejected token, loop to either coalesce onto another caller's rejection
+      // task or start a single shared rejection request.
       if let rejected,
          existingRejectedSha != rejectedSha,
          case .success(let returned) = result,
          returned == rejected {
-        // Fall through to issue a rejection request below.
-      } else {
-        return result
+        guard userId != nil else { return .failure(.signedOut) }
+        continue
       }
+      return result
     }
     guard userId != nil else { return .failure(.signedOut) }
     let task = Task { @MainActor [weak self] () -> Result<String, GitHubAccountTokenFailure> in
