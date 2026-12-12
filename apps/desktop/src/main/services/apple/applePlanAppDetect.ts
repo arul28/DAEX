@@ -232,14 +232,26 @@ async function collectFiles(
 
 type XcodeSource = "project" | "xcodegen" | "package";
 
-async function detectXcodeSource(dir: string): Promise<XcodeSource | null> {
+/** Native build runners cd to the selected folder. Retain the folder that
+ * actually owns the container/spec, including an app's nested ios directory. */
+async function detectXcodeSource(dir: string): Promise<{ kind: XcodeSource; root: string } | null> {
   const entries = await listSubEntries(dir);
-  const ios = entries.some((item) => item.name === "ios" && item.isDirectory())
-    ? await listSubEntries(path.join(dir, "ios")) : [];
-  const both = [...entries, ...ios];
-  if (both.some((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))) return "project";
-  if (both.some((item) => item.isFile() && item.name === "project.yml")) return "xcodegen";
-  return entries.some((item) => item.isFile() && item.name === "Package.swift") ? "package" : null;
+  const folders = [{ root: dir, entries }];
+  if (entries.some((item) => item.name === "ios" && item.isDirectory())) {
+    const root = path.join(dir, "ios");
+    folders.push({ root, entries: await listSubEntries(root) });
+  }
+  for (const folder of folders) {
+    if (folder.entries.some((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))) {
+      return { kind: "project", root: folder.root };
+    }
+  }
+  for (const folder of folders) {
+    if (folder.entries.some((item) => item.isFile() && item.name === "project.yml")) {
+      return { kind: "xcodegen", root: folder.root };
+    }
+  }
+  return entries.some((item) => item.isFile() && item.name === "Package.swift") ? { kind: "package", root: dir } : null;
 }
 
 /** Limit concurrent reads and release each batch before reading the next.
@@ -297,6 +309,7 @@ async function classifySingleAppDir(
   introspector: DynamicExpoConfigIntrospector | null,
   options: { allowDynamicIntrospect?: boolean } = {},
 ): Promise<{
+  root: string;
   stack: AppleAppStack;
   hasXCTestTarget: boolean;
   xcodeSource?: XcodeSource | null;
@@ -497,7 +510,7 @@ async function classifySingleAppDir(
     }
   }
 
-  if (stack === "other") return { stack, bundleIdentifier, expoSdkMajor, dynamicConfigState, capabilities,
+  if (stack === "other") return { root: dir, stack, bundleIdentifier, expoSdkMajor, dynamicConfigState, capabilities,
     capabilityEvidence: [...evidence].sort(), existingTooling: { easJson: hasEasJson, matchfile: hasMatchfileRoot || hasMatchfileFastlane },
     platformTargets: [], minXcodeVersion: null, reasons, hasXCTestTarget: false, jsTestRunners: [] };
 
@@ -642,8 +655,9 @@ async function classifySingleAppDir(
   if (targets.size === 0) targets.add("ios");
 
   return {
+    root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,
     stack,
-    xcodeSource,
+    xcodeSource: xcodeSource?.kind ?? null,
     hasXCTestTarget,
     jsTestRunners,
     bundleIdentifier,
@@ -695,7 +709,6 @@ export async function detectAppleAppFact(input: {
   // If the target itself is a concrete mobile app, or the caller pinned an explicit subpath, return it directly.
   if (rootResult.stack !== "other" || input.explicitSubpath) {
     return {
-      root: targetDir,
       ...rootResult,
       candidateTargets: [],
     };
@@ -749,7 +762,6 @@ export async function detectAppleAppFact(input: {
       ? await classifySingleAppDir(only.abs, introspector, { allowDynamicIntrospect: true })
       : only.result;
     return {
-      root: only.abs,
       ...refined,
       candidateTargets: [{ path: only.rel, name: only.name, stack: refined.stack }],
       reasons: [`Detected single mobile app at ${only.rel}.`, ...refined.reasons],
@@ -792,7 +804,6 @@ export async function detectAppleAppFact(input: {
   }
 
   return {
-    root: targetDir,
     ...rootResult,
     candidateTargets: [],
   };

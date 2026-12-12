@@ -217,6 +217,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     fs.mkdirSync(app);
     const resolver = createApplePlanResolver({
       projectId: "xcodegen", projectRoot: root, prefs: createApplePlanPrefsStore({ db: null }),
+      probeAsc: async () => baseFacts().asc,
+      probeCloudIphone: async () => baseFacts().cloudIphone,
       probePhysicalIphones: async () => [{ udid: "p", name: "Phone", transport: "usb", paired: true, developerModeEnabled: true, osVersion: "18" }],
       probeHost: async () => ({ platform: "darwin", readiness: "ready" }),
     });
@@ -236,8 +238,21 @@ describe("applePlanResolver topologies & safety contracts", () => {
       expect(plan.options.find((option) => option.id === "appdrop")?.steps[0]?.argv).toContain("--dry-run");
       expect(plan.fallbackOptionId).not.toBe("appdrop");
     }
-    const facts = { ...baseFacts(), app: phone.facts.app };
-    expect(resolveMobilePlan({ intent: "ship", facts }).options.map((option) => option.id)).toEqual(["release-cloud"]);
+    const ship = () => resolver.plan({ intent: "ship", path: "app" });
+    expect((await ship()).options.map((option) => option.id)).toEqual(["release-cloud"]);
+    const ios = path.join(app, "ios");
+    fs.mkdirSync(ios);
+    for (const name of ["project.yml", "tests.yml"]) fs.renameSync(path.join(app, name), path.join(ios, name));
+    for (const intent of ["ship", "preview", "test", "share"] as const) {
+      const nested = await resolver.plan({ intent, path: "app" });
+      expect(nested.target.appRoot).toBe(fs.realpathSync(ios));
+      const id = intent === "ship" ? "release-cloud" : intent === "share" ? "appdrop" : "cloud-iphone";
+      const argv = nested.options.find((option) => option.id === id)?.steps[0]?.argv;
+      expect(argv).toContain("app/ios");
+    }
+    fs.mkdirSync(path.join(ios, "Demo.xcodeproj"));
+    const generated = await ship();
+    expect(generated.options.find((option) => option.id === "release-local-mac")?.steps[0]?.argv).toContain("app/ios");
   });
 
   it("refreshes physical readiness only for phone installs, never caches an app or reroutes a one-time choice", async () => {
