@@ -189,10 +189,6 @@ func adeUsageResetsInMs(_ window: MobileUsageQuotaWindow, now: Date = Date()) ->
 /// last known fill in place — `adeUsageResetsInMs` falls back to the frozen
 /// `resetsInMs` there, which says nothing about the current clock, so zeroing
 /// on it would invent headroom rather than report it.
-/// Divergence from desktop `displayPercent`: an empty or unparsable `resetsAt`
-/// reads as refilled on desktop (its `computeResetsInMs` returns 0) but keeps
-/// the last known fill here, because the polled `resetsInMs` fallback is frozen
-/// at poll time and says nothing about the current clock.
 func adeUsageDisplayPercentUsed(_ window: MobileUsageQuotaWindow, now: Date = Date()) -> Double {
   if let resetsAt = adeUsageParseISODate(window.resetsAt), resetsAt <= now { return 0 }
   return window.clampedPercentUsed

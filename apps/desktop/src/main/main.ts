@@ -480,8 +480,10 @@ import { flushStagedBoardMoves } from "./services/adeActions/sessionBoardMove";
 import {
   createUsageTrackingService,
   isUsageSnapshot,
+  type AccountLiveQuotaFetcher,
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
+import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import { createBudgetCapService } from "./services/usage/budgetCapService";
@@ -9267,6 +9269,86 @@ app.whenReady().then(async () => {
     machineAccountRollupRefreshInFlight = task;
   };
 
+  /**
+   * The quota-only twin of the rollup push: the window pulls the other
+   * machines' live quota (`usage.getLiveQuota`) and hands it to the brain's
+   * tracker (`usage.applyPeerLiveQuota`). The brain's own pull rides its agent
+   * connections, which may not reach a machine the window is paired with, and
+   * waits out a 90 s idle; this runs when a limits surface notes demand (60 s
+   * floor) or a person presses Refresh (`force`). A peer that answers
+   * `pending` started a read it could not finish in the call (agy), so one
+   * forced push follows {@link PENDING_FOLLOW_UP_MS} later, never chained.
+   */
+  const MAX_LIVE_QUOTA_FOLLOW_UPS = 3;
+  let machineAccountLiveQuotaFetcher: AccountLiveQuotaFetcher | null = null;
+  let machineLiveQuotaPushInFlight: Promise<void> | null = null;
+  let machineLiveQuotaPushedAtMs = 0;
+  let machineLiveQuotaFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const pushPeerLiveQuotaToBrain = (
+    rootPath: string,
+    { force = false, followUpCount = 0 }: { force?: boolean; followUpCount?: number } = {},
+  ): void => {
+    const fetcher = machineAccountLiveQuotaFetcher;
+    if (!fetcher) return;
+    if (machineLiveQuotaPushInFlight) {
+      // A follow-up that fires while another push is running must not be
+      // silently dropped, or the peer's pending reading is never collected.
+      if (followUpCount > 0 && followUpCount <= MAX_LIVE_QUOTA_FOLLOW_UPS) {
+        const running = machineLiveQuotaPushInFlight;
+        void running.finally(() => {
+          if (machineLiveQuotaPushInFlight === null) {
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount });
+          }
+        });
+      }
+      return;
+    }
+    const startedAtMs = Date.now();
+    if (!force && startedAtMs - machineLiveQuotaPushedAtMs < MACHINE_ACCOUNT_ROLLUP_MIN_INTERVAL_MS) return;
+    machineLiveQuotaPushedAtMs = startedAtMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MACHINE_ACCOUNT_ROLLUP_TIMEOUT_MS);
+    timer.unref?.();
+    const task = (async () => {
+      try {
+        const quotas = await fetcher({ timeoutMs: MACHINE_ACCOUNT_ROLLUP_TIMEOUT_MS, signal: controller.signal });
+        if (quotas.length === 0) return;
+        await localRuntimePool.callActionForRoot(rootPath, {
+          domain: "usage",
+          action: "applyPeerLiveQuota",
+          args: { quotas, startedAtMs },
+        });
+        const nextFollowUp = followUpCount + 1;
+        if (nextFollowUp <= MAX_LIVE_QUOTA_FOLLOW_UPS && !machineLiveQuotaFollowUpTimer && quotas.some((quota) => quota.pending?.length)) {
+          machineLiveQuotaFollowUpTimer = setTimeout(() => {
+            machineLiveQuotaFollowUpTimer = null;
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount: nextFollowUp });
+          }, PENDING_FOLLOW_UP_MS);
+          machineLiveQuotaFollowUpTimer.unref?.();
+        }
+      } catch (error) {
+        // Best effort, like the rollup push: the brain's own pull still runs.
+        dormantContext?.logger?.debug("usage.peer_live_quota_push_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    })().finally(() => {
+      if (machineLiveQuotaPushInFlight === task) machineLiveQuotaPushInFlight = null;
+    });
+    machineLiveQuotaPushInFlight = task;
+  };
+
+  /** A limits surface asked: push into whichever booted scope the brain answers usage from. */
+  const pushPeerLiveQuotaForDemand = ({ force = false }: { force?: boolean }): void => {
+    // The in-process tracker pulls its peers itself (its fetcher is set in registerIpc).
+    if (shouldUseInProcessProjectRuntime()) return;
+    const root = bootedUsageScopeRoot([...projectContexts.values()]);
+    if (root) pushPeerLiveQuotaToBrain(root, { force });
+  };
+
   const syncMachineUsageEventBridge = (): void => {
     if (shouldUseInProcessProjectRuntime()) return;
     const desired = bootedUsageScopeRoot([...projectContexts.values()]);
@@ -13427,6 +13509,10 @@ app.whenReady().then(async () => {
     onAccountRollupFetcherReady: (fetcher) => {
       machineAccountRollupFetcher = fetcher;
     },
+    onAccountLiveQuotaFetcherReady: (fetcher) => {
+      machineAccountLiveQuotaFetcher = fetcher;
+    },
+    pushPeerLiveQuota: pushPeerLiveQuotaForDemand,
     autoDiagnosticsService,
     createWindow: openAdeWindow,
     projectTabDrag,

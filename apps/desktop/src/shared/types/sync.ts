@@ -3161,6 +3161,7 @@ export type SyncRemoteCommandAction =
   | "usage.getQuotaSnapshot"
   | "usage.getUsageRollup"
   | "usage.refreshQuota"
+  | "usage.noteQuotaDemand"
   | "usage.consumeResetCredit"
   | "usage.getCostBreakdown"
   | "usage.getModelDetail"

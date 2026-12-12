@@ -9793,6 +9793,16 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     return await args.usageTrackingService.forceRefresh({ allowInteractiveAuth: false });
   }, "runtime");
 
+  // A hosted web or phone limits screen is on screen: the same demand lease a
+  // desktop surface notes, so this machine's on-screen-only readers
+  // (Antigravity) read while someone looks. Returns the current display
+  // snapshot at once (matching `usage.getQuotaSnapshot`) while any triggered
+  // poll finishes in the background.
+  register("usage.noteQuotaDemand", { viewerAllowed: true }, async () => {
+    if (!args.usageTrackingService) throw new Error("Usage quota is not available in this runtime.");
+    return args.usageTrackingService.noteQuotaDemand();
+  }, "runtime");
+
   // Spending a credit changes the ACCOUNT's limits, not just this machine's
   // view of them, so it is not viewer-allowed the way reading the meter is.
   register("usage.consumeResetCredit", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {

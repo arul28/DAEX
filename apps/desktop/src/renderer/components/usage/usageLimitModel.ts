@@ -148,9 +148,20 @@ function machineFreshness(machine: UsageAccountMachine): number {
   return Number.isFinite(at) ? at : 0;
 }
 
-/** Headroom, the way the card reads it: 100 − used, clamped. */
+/**
+ * Headroom, the way the card reads it: 100 − used, clamped.
+ *
+ * A window whose reset has passed is full again (`displayPercent`). A window
+ * that reports no reset time keeps its reported fill: there is no reset to
+ * have passed, and reading the empty time as one would call an exhausted
+ * account unused — on the tile and on the top-bar ring that reads these cards.
+ */
 export function percentLeft(window: UsageWindow, nowMs: number): number {
-  return Math.max(0, Math.min(100, 100 - displayPercent(window, nowMs)));
+  const resetAt = Date.parse(window.resetsAt);
+  const used = Number.isFinite(resetAt)
+    ? displayPercent(window, nowMs)
+    : Number.isFinite(window.percentUsed) ? window.percentUsed : 0;
+  return Math.max(0, Math.min(100, 100 - used));
 }
 
 export type LimitSegment = {
@@ -303,6 +314,20 @@ export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
     ?? cards[0]!;
   const secondary = cards.find((card) => card !== primary) ?? null;
   return { primary, secondary };
+}
+
+/**
+ * The soonest reset that restores headroom on `card` (`card.forecast`), falling
+ * back to the soonest positive segment reset when nothing restores.
+ */
+export function soonestRestoreMs(card: LimitCard | null): number {
+  if (!card) return Number.POSITIVE_INFINITY;
+  const forecast = card.forecast?.resetsInMs;
+  if (forecast != null && forecast > 0) return forecast;
+  return card.segments.reduce(
+    (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
+    Number.POSITIVE_INFINITY,
+  );
 }
 
 /**

@@ -455,7 +455,13 @@
 /* Provider on the first line, its window (5-hour, OAuth apps) on its own line
    under it, so neither is cut off on a narrow card. */
 .usage-gauge-title { flex-wrap: wrap; row-gap: 2px; }
-.usage-gauge-title > .kit-eyebrow { flex-basis: 100%; letter-spacing: 0.08em; }
+.usage-gauge-title > .kit-eyebrow {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.06em;
+}
 .usage-gauge-provider { font-size: 12px; font-weight: 500; color: var(--color-fg); }
 .usage-gauge-dial { position: relative; align-self: center; width: 104px; height: 92px; margin-top: 2px; }
 .usage-gauge-dial > svg { position: absolute; inset: 0 0 auto 0; }

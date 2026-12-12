@@ -7091,7 +7091,23 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { id: "cursor:dev@example.com", label: "Default", provider: "cursor", email: "dev@example.com", plan: "Cursor Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "copilot:acme-labs", label: "acme-labs", provider: "copilot", plan: "Copilot Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "opencode:dev@example.com", label: "Default", provider: "opencode", email: "dev@example.com", plan: "OpenCode Go", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
-      { id: "antigravity:local", label: "Default", provider: "antigravity", email: "dev@example.com", plan: "Antigravity Starter Quota", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
+      {
+        id: "antigravity:ada.lovelace@example.com",
+        label: "Default",
+        provider: "antigravity",
+        email: "ada.lovelace@example.com",
+        machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }],
+        url: usageProviderAccountUrl("antigravity"),
+      },
+      {
+        id: "antigravity:elsewhere:jo.martin@example.com",
+        provider: "antigravity",
+        email: "jo.martin@example.com",
+        machines: [{ machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() }],
+        readingFrom: { machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() },
+        notSignedInHere: true,
+        url: usageProviderAccountUrl("antigravity"),
+      },
       {
         id: "codex:dev@example.com",
         instanceId: "codex",
@@ -7188,12 +7204,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { provider: "cursor", windowType: "monthly", accountId: "cursor:dev@example.com", percentUsed: 38, resetsAt: browserMockResetAt(17 * 86_400_000), resetsInMs: 17 * 86_400_000 },
       { provider: "copilot", windowType: "monthly", accountId: "copilot:acme-labs", percentUsed: 97, resetsAt: browserMockResetAt(9 * 86_400_000), resetsInMs: 9 * 86_400_000 },
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
-      // Antigravity meters Gemini and Claude/GPT separately: four windows, each
-      // named by its bucket (`UsageWindow.label`), as the real reader returns.
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:local", percentUsed: 91, resetsAt: browserMockResetAt(1 * 86_400_000 + 4 * 3_600_000), resetsInMs: 1 * 86_400_000 + 4 * 3_600_000 },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:local", percentUsed: 3, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000 },
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:local", percentUsed: 58, resetsAt: browserMockResetAt(6 * 86_400_000 + 14 * 3_600_000), resetsInMs: 6 * 86_400_000 + 14 * 3_600_000 },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:local", percentUsed: 16, resetsAt: browserMockResetAt(2 * 3_600_000 + 36 * 60_000), resetsInMs: 2 * 3_600_000 + 36 * 60_000 },
+      // Antigravity meters Gemini and Claude/GPT separately: four windows per
+      // account, matching the real reader's `antigravity:<email>` attribution.
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 21, resetsAt: browserMockResetAt(6 * 86_400_000 + 4 * 3_600_000), resetsInMs: 6 * 86_400_000 + 4 * 3_600_000, pacing: browserMockPacing(21, 18, 148) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 6, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000, pacing: browserMockPacing(6, 30, 3.5) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(7 * 86_400_000), resetsInMs: 7 * 86_400_000, pacing: browserMockPacing(0, 5, 168) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(5 * 3_600_000), resetsInMs: 5 * 3_600_000, pacing: browserMockPacing(0, 5, 5) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 91, resetsAt: browserMockResetAt(5 * 3_600_000 + 43 * 60_000), resetsInMs: 5 * 3_600_000 + 43 * 60_000, pacing: browserMockPacing(91, 95, 5.7) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 0, resetsAt: browserMockResetAt(4 * 3_600_000 + 54 * 60_000), resetsInMs: 4 * 3_600_000 + 54 * 60_000, pacing: browserMockPacing(0, 2, 4.9) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
     ],
     pacing: browserMockPacing(48, 42, 151),
     providerStatus: {
@@ -7220,8 +7240,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastSuccessAt: now,
         source: "cli",
         updatedAt: now,
-        accountEmail: "dev@example.com",
-        accountPlan: "Antigravity Starter Quota",
+        accountEmail: "ada.lovelace@example.com",
         accountUrl: usageProviderAccountUrl("antigravity"),
       },
     },

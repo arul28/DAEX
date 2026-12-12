@@ -524,7 +524,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getUsageLimits", "getUsageSnapshot",
     ],
     write: [
-      "applyAccountRollups", "consumeResetCredit", "forceRefresh", "noteQuotaDemand",
+      "applyAccountRollups", "applyPeerLiveQuota", "consumeResetCredit", "forceRefresh", "noteQuotaDemand",
       "refreshHistory", "poll", "previewModelRoute", "refreshModelRegistry",
       "setModelPriceOverride", "start", "stop",
     ],

@@ -28,6 +28,7 @@ import { useUsageSnapshot } from "./useUsageSnapshot";
 import "./usageSurfaces.css";
 import { humanizeProvider } from "./usageProviderNames";
 import { usageLeftLevel } from "./usageDesign";
+import { useUsageMachineName } from "./usageMachineNames";
 
 
 const HOUR = 3_600_000;
@@ -70,8 +71,15 @@ function expectedLeft(card: LimitCard): number | null {
   return Math.max(0, Math.min(100, 100 - mean));
 }
 
-function statusTag(left: number, expected: number | null): { text: string; tone: "ok" | "warn" | "crit" } {
+function statusTag(
+  left: number,
+  expected: number | null,
+  atLimitCount = 0,
+): { text: string; tone: "ok" | "warn" | "crit" } {
   if (left <= 5) return { text: "Low", tone: "crit" };
+  // Some pooled accounts are out while others still have room: the pooled
+  // number looks healthy, so say how many are out rather than "On track".
+  if (atLimitCount > 0) return { text: `${atLimitCount} at limit`, tone: "warn" };
   if (left <= 20) return { text: "Watch", tone: "warn" };
   if (expected != null && left < expected - 10) return { text: "Watch", tone: "warn" };
   return { text: "On track", tone: "ok" };
@@ -96,11 +104,37 @@ function cycleProgress(card: LimitCard): { label: string; fraction: number } | n
   return { label: `Day ${day} of ${totalDays}`, fraction };
 }
 
+/**
+ * "2 accounts pooled", and which of them were read on another computer: the
+ * card says "live on this machine", and an account signed in only elsewhere
+ * is that computer's reading, not this one's.
+ */
+function pooledAccountsLine(
+  card: LimitCard,
+  machineName: (machineKey: string | null | undefined, label: string) => string,
+): string | null {
+  if (card.segments.length <= 1) return null;
+  const remote = card.segments.filter((segment) => segment.account?.notSignedInHere || segment.account?.readingFrom);
+  const base = `${card.segments.length} accounts pooled`;
+  if (remote.length === 0) return base;
+  const names = [...new Set(remote.map((segment) => {
+    const from = segment.account?.readingFrom;
+    return from ? machineName(from.machineKey, from.label) : "";
+  }))];
+  const where = names.length === 1 && names[0] ? names[0] : "other computers";
+  return `${base} · ${remote.length} from ${where}`;
+}
+
 function Gauge({ card }: { card: LimitCard }) {
+  const machineName = useUsageMachineName();
   const left = Math.round(card.percentLeft);
   const level = usageLeftLevel(card.percentLeft);
   const expected = expectedLeft(card);
-  const tag = statusTag(card.percentLeft, expected);
+  const atLimitCount = card.segments.filter((segment) => segment.percentLeft <= 0).length;
+  // Only a partial limit: every account out is "Low" already.
+  const partialAtLimit = card.segments.length > 1 && atLimitCount < card.segments.length ? atLimitCount : 0;
+  const tag = statusTag(card.percentLeft, expected, partialAtLimit);
+  const accountsLine = pooledAccountsLine(card, machineName);
   const cycle = cycleProgress(card);
   const start = -SWEEP / 2;
   const valueEnd = start + (SWEEP * Math.max(0, Math.min(100, card.percentLeft))) / 100;
@@ -149,7 +183,7 @@ function Gauge({ card }: { card: LimitCard }) {
           <span>{cycle.label}</span>
         </div>
       ) : null}
-      {card.segments.length > 1 ? <span className="usage-gauge-accounts">{card.segments.length} accounts pooled</span> : null}
+      {accountsLine ? <span className="usage-gauge-accounts" title={accountsLine}>{accountsLine}</span> : null}
     </div>
   );
 }

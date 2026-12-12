@@ -746,9 +746,9 @@ device. Sections receive plain snapshots from
   chat's machine and resends the last message. Before a send,
   `workProviderSignedOutBeforeSend` applies the desktop's test.
 - **Usage** (`SettingsUsagePage`, `ADEUsageDesign.swift` mirrors
-  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.refreshQuota`,
-  stats from `usage.getAdeStats`. `MobileUsageQuotaStore` keys snapshots by host
-  identity and never shows another machine's limits.
+  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.noteQuotaDemand` /
+  `usage.refreshQuota`, stats from `usage.getAdeStats`. `MobileUsageQuotaStore`
+  keys snapshots by host identity and never shows another machine's limits.
 
 ### The Work tab
 

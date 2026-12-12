@@ -67,7 +67,7 @@ function PooledCard({
   openKey: string | null;
   onToggle: (key: string | null) => void;
 }) {
-  const label = `${card.provider} ${card.label}`;
+  const label = `${humanizeProvider(card.provider)} ${card.label}`;
   const percent = Math.round(card.percentLeft);
   // One account and one reading: its reset is the card's reset, so the row
   // list below would only repeat the headline.

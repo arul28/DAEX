@@ -1662,6 +1662,7 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
   const listeners = new Set<(snapshot: UsageSnapshot) => void>();
   let retryIndex = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let demandFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
   let lastReadAt = 0;
   // The last stats read said the host was still filling its caches.
   let refreshing = false;
@@ -1719,6 +1720,8 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
         stopVisibility = null;
         if (retryTimer) clearTimeout(retryTimer);
         retryTimer = null;
+        if (demandFollowUpTimer) clearTimeout(demandFollowUpTimer);
+        demandFollowUpTimer = null;
         // A later listener gets the full retry schedule again.
         retryIndex = 0;
       };
@@ -1743,11 +1746,32 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
     setModelPriceOverride: (args) => call<AdeUsagePriceOverrides>("usage.setModelPriceOverride", args, () => {
       throw new Error("This host cannot save model prices yet.");
     }, false),
+    // A usage surface is on screen: the host's adaptive poller reads the
+    // providers that are only read while someone watches (Antigravity). Best
+    // effort — an older host without the command answers null, never an error.
+    // Because the web adapter has no usage push stream, schedule one bounded
+    // follow-up read to pick up the background poll once it finishes.
+    noteDemand: async () => {
+      if (!infra.commands.hasAction("usage.noteQuotaDemand")) return null;
+      try {
+        const snapshot = await call<UsageSnapshot | null>("usage.noteQuotaDemand", {}, null, false);
+        if (listeners.size > 0 && !demandFollowUpTimer) {
+          demandFollowUpTimer = setTimeout(() => {
+            demandFollowUpTimer = null;
+            if (!isPageHidden() && listeners.size > 0) void notify();
+          }, 8_000);
+        }
+        return snapshot;
+      } catch (error) {
+        console.debug("[ade-web] usage demand not noted", error);
+        return null;
+      }
+    },
     // refreshHistory is deliberately NOT mapped onto usage.refreshQuota: the
     // host keeps the cost-log rescan decoupled from quota polling, so aliasing
     // them would do unrelated work and still leave the stats stale. It needs
-    // its own descriptor. noteDemand has no descriptor at all; both stay with
-    // the fallback proxy rather than faking liveness.
+    // its own descriptor and stays with the fallback proxy rather than faking
+    // liveness.
   } as Partial<Window["ade"]["usage"]>;
 }
 

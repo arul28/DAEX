@@ -4901,7 +4901,10 @@ export function createMultiProjectRpcRequestHandler(
     // another machine's cross-machine limits view. Same gate as the rollup:
     // percentages and reset times, no token or credential.
     if (method === "usage.getLiveQuota") {
-      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota() ?? null;
+      // `triggerDemand`: a peer looking at limits also starts this machine's
+      // on-demand reads (Antigravity); the answer names them in `pending` and
+      // never waits for them.
+      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota({ triggerDemand: true }) ?? null;
     }
 
     // Another machine spends a reset banked here: it shows this machine's
