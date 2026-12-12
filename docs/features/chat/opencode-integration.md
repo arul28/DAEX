@@ -114,12 +114,14 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - A chat's own profile holds a DAEX Free Models relay key or the chat's DAEX
   tool-server addresses, which end with its runtime. No later turn can match
   that profile, so the runtime's teardown stops the server at once
-  (`stopServerOnClose`, `release({ stopIfUnused })`). A turn still running at
-  teardown keeps the 1 min window, so the interrupt reaches the server.
-- The ADE Cloud rest save exports an OpenCode chat's history just before the
-  computer sleeps. A shared server that this export started stops when the
-  export ends (`withOpenCodeClient` `stopIfStarted`). Otherwise it sleeps in
-  memory, slows the next wake, and serves no chat.
+  (`stopServerOnClose`, `release({ stopIfUnused })`). A turn, a background
+  command or a subagent still running at teardown keeps the 1 min window, so
+  the interrupt and the kills reach the server.
+- The ADE Cloud rest save exports each OpenCode chat's history just before
+  the computer rests. Each export releases the shared server with
+  `stopIfUnused` (`withOpenCodeClient`), so the last export stops it unless a
+  chat or terminal still holds it. Otherwise it sleeps in memory, slows the
+  next wake, and serves no chat. A scout adoption's export does the same.
 - `OPENCODE_SERVER_PASSWORD` is random per start; the client sends Basic auth
   (user `opencode`). DAEX never uses `serve --service`.
 - Config is a file named by `OPENCODE_CONFIG`

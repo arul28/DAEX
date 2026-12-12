@@ -110,8 +110,8 @@ export type OpenCodeSessionHandle = {
   initialTitle: string | null;
   /** The session existed before this start (a reopened chat). */
   resumed: boolean;
-  /** `stopServer: false` keeps a server marked `stopServerOnClose` for its idle window. */
-  close(options?: { stopServer?: boolean }): void;
+  /** `keepServer` keeps a `stopServerOnClose` server for its idle window. */
+  close(options?: { keepServer?: boolean }): void;
 };
 
 /** Instruction-entry key for ADE's per-session context. */
@@ -239,9 +239,9 @@ export async function startOpenCodeChatSession(args: {
   ownerKind?: OpenCodeServerOwnerKind;
   ownerId?: string | null;
   /**
-   * The config holds keys or addresses that end with this runtime (a Free
-   * Models relay key, the chat's own tool servers). No later acquire can match
-   * its profile, so close stops the server at once instead of after its idle window.
+   * The config holds keys or addresses that end with this runtime, so no
+   * later acquire can match its profile: close stops the server at once,
+   * unless it is called with `keepServer`.
    */
   stopServerOnClose?: boolean;
   logger?: Logger | null;
@@ -261,8 +261,8 @@ export async function startOpenCodeChatSession(args: {
     logger: args.logger,
   });
   const client = lease.client;
-  const releaseLease = (options?: { stopServer?: boolean }) =>
-    lease.release({ stopIfUnused: args.stopServerOnClose === true && options?.stopServer !== false });
+  const releaseLease = (options?: { keepServer?: boolean }) =>
+    lease.release({ stopIfUnused: args.stopServerOnClose === true && !options?.keepServer });
   const handleFor = (sessionId: string, title: string | null | undefined, resumed: boolean): OpenCodeSessionHandle => ({
     lease,
     client,

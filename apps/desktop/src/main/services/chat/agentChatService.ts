@@ -1853,7 +1853,7 @@ import {
   type DiscoveredLocalModelEntry,
   type OpenCodeAgentProfile,
 } from "../opencode/openCodeConfig";
-import { acquireOpenCodeServer, peekOpenCodeServerUrl, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
+import { acquireOpenCodeServer, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
 import { isOpenCodeProcessAlive, killOpenCodeShellProcessTree } from "../opencode/openCodeServerOrphans";
 import {
   createOpenCodeBackgroundShells,
@@ -24431,21 +24431,18 @@ export function createAgentChatService(args: {
   /**
    * An OpenCode client for work that needs no chat runtime (export, import):
    * the chat's own server when its runtime is live, else a short lease on the
-   * shared one. `stopIfStarted`: a server this call started stops when it is
-   * done, unless something else took a lease meanwhile (the ADE Cloud rest
-   * save, which runs just before the computer sleeps).
+   * shared one. `stopIfUnused`: the server stops when this call is done and
+   * nothing else holds it.
    */
   const withOpenCodeClient = async <T,>(
     managed: ManagedChatSession,
     fn: (client: OpenCodeSessionHandle["client"]) => Promise<T>,
-    options: { stopIfStarted?: boolean } = {},
+    options: { stopIfUnused?: boolean } = {},
   ): Promise<T> => {
     if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
     const personal = isPersonalSession(managed.session);
-    const profile = personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective);
-    const started = options.stopIfStarted === true && peekOpenCodeServerUrl(profile) === null;
     const lease = await acquireOpenCodeServer({
-      profile,
+      profile: personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective),
       // A server this starts must have ADE's agents and providers, or a later
       // lease that only reuses it (terminal, inventory) finds none.
       config: buildOpenCodeConfig({
@@ -24461,7 +24458,7 @@ export function createAgentChatService(args: {
     try {
       return await fn(lease.client);
     } finally {
-      lease.release({ stopIfUnused: started });
+      lease.release({ stopIfUnused: options.stopIfUnused === true });
     }
   };
 
@@ -24607,8 +24604,7 @@ export function createAgentChatService(args: {
         environment: openCodeSessionEnvironment(buildAgentRuntimeEnv(managed)),
         ownerKind: "chat",
         ownerId: managed.session.id,
-        // Teardown releases the relay key and closes the tool servers, so no
-        // later turn can reuse a server whose config holds them.
+        // Teardown ends the relay key and the tool servers this config holds.
         stopServerOnClose: Boolean(freeModelsRegistration) || opencodeMcpLeases.length > 0,
         logger,
       });
@@ -37218,13 +37214,13 @@ export function createAgentChatService(args: {
     }
     if (managed.runtime?.kind === "opencode") {
       const runtime = managed.runtime;
-      stopOpenCodeBackgroundWorkForTeardown(managed, runtime, openCodeReason);
+      const stoppedBackgroundWork = stopOpenCodeBackgroundWorkForTeardown(managed, runtime, openCodeReason);
       runtime.interrupted = true;
       runtime.stopListening();
-      // The OpenCode server outlives this runtime and would keep running an
-      // execution nobody listens to, so a live one is stopped here.
+      // A running turn is interrupted. Its server, and one whose background
+      // work is being killed, keeps its idle window so those requests reach it.
       const hadActiveTurn = Boolean(runtime.activeTurn);
-      if (runtime.activeTurn) {
+      if (hadActiveTurn) {
         void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
       }
@@ -37234,9 +37230,7 @@ export function createAgentChatService(args: {
       // live session id and not from whatever the last persist happened to
       // hold.
       if (preserveProviderResumeState) persistChatState(managed);
-      // A server that still runs the turn keeps its idle window, so the
-      // interrupt above reaches it before the process ends.
-      try { runtime.handle.close({ stopServer: !hadActiveTurn }); } catch { /* ignore */ }
+      try { runtime.handle.close({ keepServer: hadActiveTurn || stoppedBackgroundWork }); } catch { /* ignore */ }
       // Its relay path ends with it, and any request still in flight there.
       runtime.freeModelsRegistration?.release();
       runtime.freeModelsRegistration = null;
@@ -48895,12 +48889,6 @@ export function createAgentChatService(args: {
     persistChatState(managed);
   };
 
-  /**
-   * Stop every background shell and running child session this runtime owns,
-   * and settle their rows. The shell's process tree is killed (OpenCode then
-   * reports the signal to the agent); a child is interrupted. Returns what it
-   * stopped.
-   */
   /** Interrupt every running child session and settle its card. Returns how many. */
   const stopOpenCodeChildren = (managed: ManagedChatSession, runtime: OpenCodeRuntime): number => {
     const children = [...runtime.subagents.entries()].filter(([, child]) => !child.settled).map(([id]) => id);
@@ -48916,12 +48904,13 @@ export function createAgentChatService(args: {
    * stops listening. OpenCode would otherwise wake the session when the work
    * ends, with nobody to hear it, and the shared server stopping later kills
    * it without a word. Stopping it now keeps the transcript truthful.
+   * Returns true when it stopped live work: those kills still ask the server.
    */
   const stopOpenCodeBackgroundWorkForTeardown = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
     reason: string,
-  ): void => {
+  ): boolean => {
     const live = {
       shells: runtime.backgroundShells.size,
       children: [...runtime.subagents.values()].filter((child) => !child.settled).length,
@@ -48933,7 +48922,7 @@ export function createAgentChatService(args: {
       backgroundShellCount: live.shells,
       runningSubagentCount: live.children,
     });
-    if (!live.shells && !live.children) return;
+    if (!live.shells && !live.children) return false;
     const cause = openCodeTeardownCause(reason);
     // A teardown cannot wait for kills to confirm: settle now, kill behind.
     const stopped = {
@@ -48942,7 +48931,7 @@ export function createAgentChatService(args: {
     };
     // The idle and budget paths only reach live work through the stale-work
     // backstop, which announces the stop itself.
-    if (reason === "idle_ttl" || reason === "budget_eviction") return;
+    if (reason === "idle_ttl" || reason === "budget_eviction") return true;
     const parts = [
       stopped.shells ? `${stopped.shells} background ${stopped.shells === 1 ? "command" : "commands"}` : null,
       stopped.children ? `${stopped.children} ${stopped.children === 1 ? "subagent" : "subagents"}` : null,
@@ -48952,6 +48941,7 @@ export function createAgentChatService(args: {
       noticeKind: "info",
       message: `${BRAND.NAME} stopped ${parts} ${cause}. Ask the agent to start ${stopped.shells + stopped.children === 1 ? "it" : "them"} again if still needed.`,
     });
+    return true;
   };
 
   /** Why ADE let go of an OpenCode session, as the end of a sentence. */
@@ -66590,12 +66580,13 @@ export function createAgentChatService(args: {
       }
       // The export API returns the session and its messages as one object;
       // `sanitize` strips secrets such as tool environment values.
-      // The rest save runs just before the computer sleeps: a server it starts
-      // would sleep in memory, slow the wake, and serve no chat after it.
+      // A history-only export is one-off (the ADE Cloud rest save just before
+      // the computer rests, a scout adoption): the last one out stops an
+      // unused server, which would otherwise sleep in memory.
       const exported = await withOpenCodeClient(
         managed,
         (client) => client.experimental.session.export({ sessionID: sessionId, sanitize: true }),
-        { stopIfStarted: options.historyOnly === true },
+        { stopIfUnused: options.historyOnly === true },
       );
       const exportedJson = Buffer.from(JSON.stringify(exported), "utf8");
       if (exportedJson.length > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) {
