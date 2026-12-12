@@ -7,6 +7,7 @@
 import type {
   CtoLinearQuickViewProject,
   CtoLinearQuickViewTeam,
+  LinearIssueGithubSync,
   LinearIssuePullRequest,
   LinearIssueRef,
   NormalizedLinearIssue,
@@ -140,6 +141,30 @@ export function linearPullRequestsFromAttachments(nodes: unknown): LinearIssuePu
   return out;
 }
 
+/**
+ * The GitHub issues among Linear's `syncedWith` entries. Linear mirrors the
+ * issue's comments to each one, so a comment there is a GitHub comment too.
+ */
+export function linearGithubSyncFrom(syncedWith: unknown): LinearIssueGithubSync[] {
+  const out: LinearIssueGithubSync[] = [];
+  const seen = new Set<string>();
+  for (const entry of asArray(syncedWith)) {
+    if (!isRecord(entry) || asString(entry.service)?.toLowerCase() !== "github") continue;
+    const metadata = isRecord(entry.metadata) ? entry.metadata : null;
+    const owner = metadata ? asString(metadata.owner) : null;
+    const name = metadata ? asString(metadata.repo) : null;
+    const number = metadata ? asFiniteNumber(metadata.number) : null;
+    // A sync Linear reports without its repo still counts: it is still a mirror.
+    const repo = owner && name ? `${owner}/${name}` : "an unknown GitHub repository";
+    const url = owner && name ? `https://github.com/${owner}/${name}${number != null ? `/issues/${number}` : ""}` : "";
+    const key = `${repo}#${number ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ repo, number, url });
+  }
+  return out;
+}
+
 /** ADE's own lane / chat links among the attachments (`oauthClient` with `metadata.laneId` / `sessionId`). */
 export function linearAdeLinksFromAttachments(nodes: unknown): Array<{ laneId: string | null; sessionId: string | null }> {
   const out: Array<{ laneId: string | null; sessionId: string | null }> = [];
@@ -261,6 +286,7 @@ export function toNormalizedIssue(node: Record<string, unknown>): NormalizedLine
   // caller can tell "no PRs" from "not loaded".
   const pullRequests = isRecord(node.attachments) ? linearPullRequestsFromAttachments(node.attachments.nodes) : undefined;
   const adeLinks = isRecord(node.attachments) ? linearAdeLinksFromAttachments(node.attachments.nodes) : undefined;
+  const githubSync = "syncedWith" in node ? linearGithubSyncFrom(node.syncedWith) : undefined;
   const issueNumber = asFiniteNumber(node.number);
   const owner = isRecord(node.creator) ? node.creator : null;
   const priority = Number(node.priority ?? 0);
@@ -275,6 +301,7 @@ export function toNormalizedIssue(node: Record<string, unknown>): NormalizedLine
     ...(issueNumber != null ? { number: issueNumber } : {}),
     ...(pullRequests ? { pullRequests } : {}),
     ...(adeLinks ? { adeLinks } : {}),
+    ...(githubSync ? { githubSync } : {}),
     ...(milestone ? { projectMilestoneId: asString(milestone.id), projectMilestoneName: asString(milestone.name) } : {}),
     ...(delegate
       ? {

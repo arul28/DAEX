@@ -285,6 +285,7 @@ import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readMemoryHogs, stopProcessGroup } from "../machineStats/memoryHogs";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { parseLinearGraphQLInput } from "../cto/linearGraphQLInput";
+import { assertLinearCommentNotMirrored } from "../cto/linearGithubSyncGuard";
 import type { CtoMemoryTags } from "../cto/ctoMemoryService";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
@@ -4472,6 +4473,16 @@ function buildLinearIssueTrackerDomainService(runtime: AdeRuntime): OpaqueServic
     async getStatus() {
       return buildRuntimeLinearConnectionStatus(runtime);
     },
+    // A comment on a GitHub-synced issue posts to GitHub too: refused unless
+    // the caller opts in with `{ allowPublic: true }` (`--allow-public`).
+    async createComment(issueId: string, body: string, options?: unknown) {
+      await assertLinearCommentNotMirrored(tracker.fetchIssueGithubSync(issueId), options);
+      return tracker.createComment(issueId, body);
+    },
+    async updateComment(commentId: string, body: string, options?: unknown) {
+      await assertLinearCommentNotMirrored(tracker.fetchCommentGithubSync(commentId), options);
+      return tracker.updateComment(commentId, body);
+    },
     async getConnectionStatus() {
       return buildRuntimeLinearConnectionStatus(runtime);
     },
@@ -5135,7 +5146,9 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
         return [];
       });
       const secrets = await projectSecretService.valuesForProcessFresh();
-      const only = Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string") : null;
+      const only = Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string" && name.trim().length > 0) : null;
+      // A selector that names nothing must not turn into "every secret".
+      if (input.names !== undefined && !only?.length) throw new AdeExpectedError("secrets exec: --env needs a secret name.", "user");
       const chosen = only?.length ? Object.fromEntries(Object.entries(secrets).filter(([name]) => only.includes(name))) : secrets;
       const missing = only?.filter((name) => !(name in secrets)) ?? [];
       // Names saved under an earlier address this computer can't confirm are said, never silently left out.

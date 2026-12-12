@@ -116,6 +116,11 @@ Notes:
 - `set-state` takes a state name (`"In Progress"`, matched within the issue's
   team) or a state id (`--state-id <id>`). `daex linear picker-data --text`
   lists the states and users.
+- An issue synced to a GitHub issue (`daex linear issue` shows `github sync`)
+  mirrors every comment and comment edit to GitHub, often a public repo.
+  `comment` and `comment-edit` refuse there unless you pass `--allow-public`;
+  pass it only when the text is fit for that GitHub issue (no private notes,
+  internal links, or customer details).
 - `comment`, `set-state`, `assign`, and `label` all accept the value via a flag
   too (`--message/-m`, `--state-id`, `--assignee`, `--label`) if a positional is
   ambiguous.

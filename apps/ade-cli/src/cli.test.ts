@@ -2888,6 +2888,22 @@ describe("daex secrets exec exit code", () => {
     }
   });
 
+  it("refuses any selector it does not know before --, so a typo never injects every secret", () => {
+    const stepArgs = (argv: string[]) => {
+      const plan = expectExecutePlan(buildCliPlan(argv));
+      return (plan.steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
+    };
+    expect(() => buildCliPlan(["secrets", "exec", "--only", "STRIPE", "--", "npm", "test"])).toThrow(/unknown option --only.*--env/);
+    expect(() => buildCliPlan(["secrets", "exec", "STRIPE", "--", "npm", "test"])).toThrow(/unexpected "STRIPE"/);
+    expect(() => buildCliPlan(["secrets", "exec", "--env", ",", "--", "npm", "test"])).toThrow(/needs a secret name/);
+    // After `--` every word is the command's own, flags included.
+    expect(stepArgs(["secrets", "exec", "--env", "A,B", "--name", "C", "--", "node", "--only", "-x"])).toMatchObject({
+      command: ["node", "--only", "-x"],
+      names: ["A", "B", "C"],
+    });
+    expect(stepArgs(["secrets", "exec", "--", "npm", "test"])).not.toHaveProperty("names");
+  });
+
   it("caps --timeout at the brain's 60 minutes and says so", () => {
     const capped = buildCliPlan(["secrets", "exec", "--timeout", "90m", "--", "npm", "test"]);
     expect(capped).toMatchObject({ kind: "execute", progressNotice: expect.stringContaining("60 minutes") });

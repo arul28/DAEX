@@ -34,8 +34,13 @@ Push later commits with `daex git push --lane <lane>` for the same reason.
 ```bash
 daex prs create --lane <lane> --base main \
   --title "fix(web): new chats no longer spike CPU" --body-file "$TMPDIR/pr.md" --text
-daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later
+daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later (--file works too)
+daex prs labels add <pr> ready-to-merge                   # add labels, keep the rest
 ```
+
+`prs create --label <name>` (repeat it, or `a,b`) labels the new PR. Prefer
+`prs labels add` over `set`: `set` replaces every label, including ones another
+tool just added.
 
 `--lane` takes the lane's id or its name from `daex lanes list`; run inside a
 lane's worktree, it defaults to that lane. When GitHub's rate limit refuses a

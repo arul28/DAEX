@@ -81,6 +81,7 @@ import type {
   TerminalWatchResult,
 } from "../../../../shared/terminalWatch";
 import type { IssueTracker } from "../../cto/issueTracker";
+import { assertLinearCommentNotMirrored } from "../../cto/linearGithubSyncGuard";
 import { extractLinearImageRefs, isLinearUploadUrl } from "../../cto/linearImages";
 import { resolveAdeLayout } from "../../../../shared/adeLayout";
 import type { createFileService } from "../../files/fileService";
@@ -2330,14 +2331,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   }));
 
   defineLazyTool(tools, "commentOnLinearIssue", () => linear({
-    description: "Post a comment to a Linear issue.",
+    description: "Post a comment to a Linear issue. An issue synced to GitHub mirrors the comment there; set allowPublic only when the comment is fit for that GitHub issue.",
     inputSchema: z.object({
       issueId: z.string(),
       body: z.string(),
+      allowPublic: z.boolean().optional(),
     }),
-    execute: async ({ issueId, body }) => {
+    execute: async ({ issueId, body, allowPublic }) => {
       if (!deps.issueTracker) return { success: false, error: "Linear issue tracker is not available." };
       try {
+        await assertLinearCommentNotMirrored(deps.issueTracker.fetchIssueGithubSync(issueId), { allowPublic });
         const comment = await deps.issueTracker.createComment(issueId, body);
         return { success: true, comment };
       } catch (error) {

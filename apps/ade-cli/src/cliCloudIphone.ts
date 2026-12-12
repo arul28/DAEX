@@ -459,6 +459,8 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     const find = flag(args, "--find");
     return { action: "look", args: { ...(find ? { find } : {}), ...(args.flags.has("--full") ? { full: true } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "read the screen" };
   },
+  // The phone's own word for the same read.
+  look: (args, verb) => VERBS.snapshot!(args, verb),
   // Which app is in front: the screen text's first line names it.
   foreground: () => ({ action: "look", args: {}, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "the app in front", format: foregroundText }),
   "tap-element": (args, verb) => {

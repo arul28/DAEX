@@ -13525,6 +13525,19 @@ export function createPrService({
       await refreshAfterMutation(target, { hot: false });
     },
 
+    /** Adds labels and keeps the ones already there (GitHub's add, not a read-then-replace). */
+    async addLabels(args: SetPrLabelsArgs): Promise<void> {
+      const labels = [...new Set((Array.isArray(args.labels) ? args.labels : []).map((label) => String(label).trim()).filter(Boolean))];
+      if (!labels.length) throw new Error("At least one label is required.");
+      const target = resolvePrTarget(args.prId);
+      await githubService.apiRequest({
+        method: "POST",
+        path: `/repos/${target.repo.owner}/${target.repo.name}/issues/${target.prNumber}/labels`,
+        body: { labels },
+      });
+      await refreshAfterMutation(target, { hot: false });
+    },
+
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
       const body = buildReviewerRequestBody(args);

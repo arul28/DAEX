@@ -166,16 +166,16 @@ function isAllowedExternalArtifactSource(
  * adds `/tmp` only off Windows, and `$TMPDIR` is not the Windows spelling. A
  * Windows agent told to copy its file into `/tmp` retries and fails again.
  */
-function outsideImportRootsError(absolutePath: string, roots: string[]): Error {
+function outsideImportRootsError(absolutePath: string, roots: string[], cacheDir: string): Error {
   const unique = Array.from(new Set(roots.map((root) => root.trim()).filter(Boolean)));
-  const tempHint = process.platform === "win32"
-    ? "the OS temp dir %TEMP% qualifies"
-    : "the OS temp dir $TMPDIR and /tmp both qualify";
-  // The caller's path (ADE-BRAIN-8S): the answer says where to copy it.
+  const tempHint = process.platform === "win32" ? "%TEMP%" : "$TMPDIR or /tmp";
+  // The caller's path (ADE-BRAIN-8S): the answer says where to save it. A
+  // scratch folder elsewhere on the disk (`/Volumes/Dev/scratch`) is the usual
+  // miss, so the project's own cache leads.
   return new AdeExpectedError(
     `Artifact path is outside allowed import roots: ${absolutePath}. `
-    + `Allowed roots: ${unique.join(", ")}. `
-    + `Copy the file into one of them (${tempHint}) and retry.`,
+    + `Save captures in ${cacheDir}, your lane worktree, or the OS temp dir (${tempHint}), then retry. `
+    + `Allowed roots: ${unique.join(", ")}.`,
     "user",
   );
 }
@@ -707,7 +707,7 @@ export function createComputerUseArtifactBrokerService(args: {
       }
       const importRoots = [...allowedImportRoots, ...requestImportRoots];
       if (!isAllowedExternalArtifactSource(absolutePath, importRoots)) {
-        throw outsideImportRootsError(absolutePath, importRoots);
+        throw outsideImportRootsError(absolutePath, importRoots, layout.cacheDir);
       }
       const extension = inferArtifactExtension({ ...input, path: absolutePath }, kind);
       const targetPath = createComputerUseArtifactPath(projectRoot, title, extension);
@@ -1752,7 +1752,7 @@ export function createComputerUseArtifactBrokerService(args: {
       const recoveryImportRoots = [...allowedImportRoots, ...artifactLaneRoots];
       if (!isAllowedExternalArtifactSource(sourcePath, recoveryImportRoots)
         || isDeniedArtifactSource(sourcePath, deniedImportRoots)) {
-        throw outsideImportRootsError(sourcePath, recoveryImportRoots);
+        throw outsideImportRootsError(sourcePath, recoveryImportRoots, layout.cacheDir);
       }
       // Recovery re-imports bytes from a surviving lane worktree, so it is an
       // import like any other and gets the same file-type gate.
@@ -1951,7 +1951,7 @@ export function createComputerUseArtifactBrokerService(args: {
         // Not filed proof already; it has to sit in an import root.
       }
       if (!isAllowedExternalArtifactSource(absolutePath, allowedImportRoots)) {
-        throw outsideImportRootsError(absolutePath, allowedImportRoots);
+        throw outsideImportRootsError(absolutePath, allowedImportRoots, layout.cacheDir);
       }
     },
 
