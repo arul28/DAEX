@@ -119,6 +119,8 @@ export type ApplePlanResolverDeps = {
   probeHost?: (input: { laneId: string | null; minXcodeVersion: string | null }) => Promise<RawHostProbeResult>;
   probeFleet?: (input: { laneId: string | null; projectRoot: string | null }) => Promise<RawPeerMacFact[]>;
   probeCloudIphone?: (input: { chatSessionId: string | null; laneId?: string | null }) => Promise<RawCloudIphoneFact>;
+  /** O(1) live human-hold check run outside cache so a human hold is never stale. */
+  hasHumanCloudPhoneHold?: (input: { chatSessionId: string | null; laneId: string | null }) => boolean;
   probeAsc?: (input: { projectId: string; projectRoot: string | null }) => Promise<RawAscFact>;
   probePhysicalIphones?: PhysicalIphoneProbe;
   readChatIosOverride?: (chatSessionId: string) => string | null;
@@ -1331,6 +1333,26 @@ export function resolveMobilePlan(input: {
       ? ["--team", savedTeam.value]
       : [];
 
+  const macShipSteps = (machineArg: string | null): MobilePlanOption["steps"] => {
+    const isExpoShip = facts.app.stack === "expo-go-compatible" || facts.app.stack === "native-expo";
+    const steps: MobilePlanOption["steps"] = [];
+    if (isExpoShip) {
+      steps.push({
+        label: "Generate native iOS workspace for Expo",
+        argv: ["npx", "expo", "prebuild", "--platform", "ios"],
+      });
+    }
+    steps.push({
+      label: machineArg ? `Check App Store Connect apps (${machineArg})` : "Check App Store Connect apps",
+      argv: ["daex", "asc", ...teamFlags, "apps", "list", "--output", "table"],
+    });
+    steps.push({
+      label: "Upload signed IPA to TestFlight via daex asc",
+      argv: ["daex", "asc", ...teamFlags, "publish", "testflight", "--app", "<APP_ID>", "--ipa", "<IPA_PATH>", "--group", "<GROUP>"],
+    });
+    return steps;
+  };
+
   if (localReady) {
     const name = facts.host.machineName || "This Mac";
     shipOptions.push({
@@ -1341,9 +1363,7 @@ export function resolveMobilePlan(input: {
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: shipCaveats,
       requires: [],
-      steps: [
-        { label: "Check App Store Connect status", argv: ["daex", "asc", ...teamFlags, "apps", "list", "--output", "table"] },
-      ],
+      steps: macShipSteps(null),
       prefWrite: { slot: "release_host", value: "release-local-mac", label: name },
     });
   }
@@ -1357,9 +1377,7 @@ export function resolveMobilePlan(input: {
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: shipCaveats,
       requires: [],
-      steps: [
-        { label: `Check App Store Connect on ${peer.name}`, argv: ["daex", "asc", ...teamFlags, "apps", "list", "--output", "table"] },
-      ],
+      steps: macShipSteps(peer.name),
       prefWrite: { slot: "release_host", value: `release-peer-mac:${peer.machineKey}`, label: peer.name },
     });
   }
@@ -1495,7 +1513,17 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const maxStaleMs = deps.snapshotMaxStaleMs ?? DEFAULT_SNAPSHOT_MAX_STALE_MS;
 
   let fleetCache: CachedValue<RawPeerMacFact[]> | null = null;
-  let cloudCache: CachedValue<RawCloudIphoneFact> | null = null;
+  // Key Cloud iPhone snapshots by (chatSessionId, laneId) so per-chat `busyByOther`
+  // and `humanHoldActive` never bleed across concurrent chats.
+  const cloudCacheByScope = new Map<string, CachedValue<RawCloudIphoneFact>>();
+  const MAX_CLOUD_CACHE_SCOPES = 32;
+  const setCloudCache = (scopeKey: string, next: CachedValue<RawCloudIphoneFact>) => {
+    cloudCacheByScope.set(scopeKey, next);
+    if (cloudCacheByScope.size > MAX_CLOUD_CACHE_SCOPES) {
+      const oldest = cloudCacheByScope.keys().next().value;
+      if (oldest !== undefined) cloudCacheByScope.delete(oldest);
+    }
+  };
 
   const readCached = async <T>(
     getCache: () => CachedValue<T> | null,
@@ -1596,8 +1624,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         [],
       ),
       readCached(
-        () => cloudCache,
-        (next) => { cloudCache = next; },
+        () => cloudCacheByScope.get(`${chatSessionId ?? ""}\u0000${laneId ?? ""}`) ?? null,
+        (next) => { setCloudCache(`${chatSessionId ?? ""}\u0000${laneId ?? ""}`, next); },
         async () => (deps.probeCloudIphone ? await deps.probeCloudIphone({ chatSessionId, laneId }) : defaultCloudFact),
         defaultCloudFact,
       ),
@@ -1632,6 +1660,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ?? (chatSessionId ? "desktop-host" : "headless");
     const interactive = surfaceKind !== "headless" && Boolean(chatSessionId && deps.requestChatInput);
 
+    const liveHumanHold = deps.hasHumanCloudPhoneHold
+      ? deps.hasHumanCloudPhoneHold({ chatSessionId, laneId })
+      : cloudSnap.value.humanHoldActive;
     const teamCount = ascRaw.teamCount ?? ascRaw.teams?.length ?? (ascRaw.connected ? 1 : 0);
     const facts: MobilePlanFacts = {
       host: {
@@ -1668,7 +1699,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         creditsLeft: cloudSnap.value.creditsLeft,
         planRulesId: cloudSnap.value.planRulesId,
         slotHolder: cloudSnap.value.slotHolder,
-        humanHoldActive: cloudSnap.value.humanHoldActive,
+        humanHoldActive: liveHumanHold || cloudSnap.value.humanHoldActive,
         reason: cloudSnap.value.reason,
       },
       app: appFact,
@@ -1899,7 +1930,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
   const invalidateCache = (): void => {
     fleetCache = null;
-    cloudCache = null;
+    cloudCacheByScope.clear();
   };
 
   return {

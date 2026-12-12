@@ -6615,6 +6615,16 @@ function buildIosSimulatorDomainService(
           }).listMachines();
           if (result.state !== "ok") return [];
           const selfId = getOrCreateLocalAccountMachineIdentity().machineKey;
+          const cloudKeys = new Set<string>();
+          try {
+            const instances = await (await getCloudProvider(cloudAccessDeps(runtime)))?.listInstances() ?? [];
+            for (const inst of instances) {
+              const key = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA];
+              if (typeof key === "string" && key.trim()) cloudKeys.add(key.trim());
+            }
+          } catch {
+            // Fall back to cloudStatus merge + hostname heuristics when cloud instances cannot be listed.
+          }
           return result.machines.map((m) => ({
             machineKey: m.machineKey,
             deviceId: m.deviceId ?? undefined,
@@ -6623,6 +6633,7 @@ function buildIosSimulatorDomainService(
             platform: m.platform,
             online: m.online,
             isSelf: m.machineKey === selfId,
+            isCloud: cloudKeys.has(m.machineKey),
             sameLan: m.reachableEndpoints.some((ep) => ep.kind === "lan"),
             modelName: m.deviceType ?? m.customName ?? m.name,
             adeVersion: null,

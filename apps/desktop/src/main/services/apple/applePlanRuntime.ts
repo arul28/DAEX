@@ -290,10 +290,11 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
   const readChatIosOverride = (chatSessionId: string): string | null => {
     try {
       const res = host.agentChatService?.getDeviceSources?.({ sessionId: chatSessionId });
-      const ios = res?.sources?.ios;
+      const ios = res?.sources?.ios as ({ kind?: string; machineKey?: string; machineName?: string } | null | undefined);
       if (!ios) return null;
+      if (ios.kind === "here") return "local-mac";
       if (ios.kind === "cloud") return "ios@cloud";
-      if (ios.kind === "machine") return ios.machineKey ? `machine:${ios.machineKey}` : `ios@${ios.machineName}`;
+      if (ios.kind === "machine") return ios.machineKey ? `machine:${ios.machineKey}` : (ios.machineName ? `ios@${ios.machineName}` : null);
       return null;
     } catch {
       return null;
@@ -318,6 +319,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     probeHost,
     probeFleet,
     probeCloudIphone,
+    hasHumanCloudPhoneHold: host.hasHumanCloudPhoneHold,
     probeAsc,
     probePhysicalIphones: host.probePhysicalIphones,
     readChatIosOverride,
