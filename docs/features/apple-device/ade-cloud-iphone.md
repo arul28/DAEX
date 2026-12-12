@@ -22,7 +22,7 @@ access, credits and limits; clients only show the answer.
 | `apps/account-directory/src/cloud/phoneViewerPage.ts`, `phoneBeta.ts` | Revyl's viewer page; the beta list and its owner route. |
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds one phone token in memory); what a build uploads; the `.zip` an app is registered from. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `cloudPhoneEligibility.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds per-slot phone tokens, lazy archive packing, and per-slot stop/launch isolation); ability-based eligibility and daily spend-cap enforcement; what a build uploads; the `.zip` an app is registered from. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |

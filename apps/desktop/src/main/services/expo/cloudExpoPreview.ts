@@ -22,6 +22,7 @@ type PreviewScope = Pick<CloudExpoPreviewArgs, "root" | "laneId">;
 type PreviewTunnel = {
   ready: () => Promise<number>;
   status: () => CloudPhoneTunnelStatus | undefined;
+  idleSeconds?: () => number;
   launch: (app: ExpoGoIosApp, url: string, phonePort: number) => Promise<{ installSkippedSameBuild: boolean }>;
   stop: () => void;
 };
@@ -80,7 +81,7 @@ async function startPreview(
     ...launched,
     openedUrl,
     phonePort,
-    idleSeconds: CLOUD_PHONE_IDLE_SECONDS,
+    idleSeconds: entry.tunnel.idleSeconds?.() ?? CLOUD_PHONE_IDLE_SECONDS,
     metro: { port: server.port, pid: server.pid, url: server.localUrl, reused: server.reused, nodeVersion: server.node.version },
   };
 }
@@ -217,10 +218,14 @@ export function createCloudExpoPreview(logger: Logger) {
 
   return {
     preview,
-    status: (scope?: Partial<PreviewScope>) => ({
-      servers: [...previews.values()].filter((entry) => matching(entry, scope)).map((entry) => describe(entry, metro.get(entry.key))),
-      idleSeconds: CLOUD_PHONE_IDLE_SECONDS,
-    }),
+    status: (scope?: Partial<PreviewScope>) => {
+      const matched = [...previews.values()].filter((entry) => matching(entry, scope));
+      const idleSeconds = matched.reduce((max, entry) => Math.max(max, entry.tunnel.idleSeconds?.() ?? CLOUD_PHONE_IDLE_SECONDS), CLOUD_PHONE_IDLE_SECONDS);
+      return {
+        servers: matched.map((entry) => describe(entry, metro.get(entry.key))),
+        idleSeconds,
+      };
+    },
     stop,
     dispose: async () => {
       disposed = true;

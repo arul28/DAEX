@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkExpoGoPhysicalCompatibility } from "./expoGoPhysicalCompat";
 
 const tmpDirs: string[] = [];
@@ -90,5 +90,94 @@ describe("expoGoPhysicalCompat contract", () => {
     expect(offline.appStoreSdk).toBe(54);
     expect(offline.offline).toBe(true);
     expect(offline.fromCache).toBe(true);
+  });
+
+  it("short-circuits before fetching Expo versions when forceNeedsDevBuild or custom native code is present", async () => {
+    const cacheDir = await makeTempDir();
+    let networkCalls = 0;
+
+    // 1. forceNeedsDevBuild short-circuits with zero network requests.
+    const forced = await checkExpoGoPhysicalCompatibility({
+      projectSdkMajor: 54,
+      forceNeedsDevBuild: true,
+      cacheDir,
+      fetchImpl: async () => {
+        networkCalls += 1;
+        return new Response(JSON.stringify({ data: { expoGoSdkVersion: "54.0.0" } }), { status: 200 });
+      },
+    });
+    expect(forced.compatible).toBe(false);
+    expect(forced.likelyNeedsDevBuild).toBe(true);
+    expect(networkCalls).toBe(0);
+
+    // 2. Project with expo-dev-client aborts a hanging network request immediately instead of stalling 8s.
+    const projectDir = await makeTempDir();
+    await fs.promises.writeFile(
+      path.join(projectDir, "package.json"),
+      JSON.stringify({ dependencies: { expo: "~54.0.0", "expo-dev-client": "~5.0.0" } }),
+      "utf8",
+    );
+    let fetchStarted = false;
+    let aborted = false;
+    let releaseNetwork!: () => void;
+    const networkGate = new Promise<void>((resolve) => { releaseNetwork = resolve; });
+    const detected = await checkExpoGoPhysicalCompatibility({
+      projectDir,
+      cacheDir,
+      fetchImpl: (_input, init) => {
+        fetchStarted = true;
+        return new Promise<Response>((resolve, reject) => {
+          void networkGate.then(() => resolve(new Response(JSON.stringify({ data: { expoGoSdkVersion: "54.0.0" } }), { status: 200 })));
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      },
+    });
+    // Must resolve before the gated network response releases (either never started or aborted).
+    expect(detected.compatible).toBe(false);
+    expect(detected.likelyNeedsDevBuild).toBe(true);
+    expect(detected.projectSdk).toBe(54);
+    expect(!fetchStarted || aborted).toBe(true);
+    releaseNetwork();
+  });
+
+  it("shares one in-flight iTunes lookup across concurrent callers and respects individual caller AbortSignal", async () => {
+    const cacheDir = await makeTempDir();
+    let fetchCalls = 0;
+    let markFetchStarted!: () => void;
+    let releaseFetch!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+    vi.stubGlobal("fetch", async () => {
+      fetchCalls += 1;
+      markFetchStarted();
+      await fetchGate;
+      return new Response(
+        JSON.stringify({ data: { expoGoSdkVersion: "54.0.0", sdkVersions: { "54.0.0": { iosClientVersion: "54.0.9" } } } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    try {
+      const controllerA = new AbortController();
+      // Omit `fetchImpl` so both callers use global `fetch` and share `inFlightByKey`.
+      const callerA = checkExpoGoPhysicalCompatibility({ projectSdkMajor: 54, cacheDir, signal: controllerA.signal });
+      const callerB = checkExpoGoPhysicalCompatibility({ projectSdkMajor: 54, cacheDir });
+      // Wait until the shared lookup is actually in flight and both callers have joined `inFlightByKey`.
+      await fetchStarted;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      controllerA.abort();
+      const resA = await callerA;
+      expect(resA.compatible).toBe(false);
+      expect(resA.appStoreSdk).toBeNull();
+      releaseFetch();
+      const resB = await callerB;
+      expect(resB.compatible).toBe(true);
+      expect(resB.appStoreSdk).toBe(54);
+      expect(fetchCalls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
