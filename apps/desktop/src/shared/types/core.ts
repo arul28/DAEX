@@ -465,7 +465,7 @@ export type AutoUpdatePreferences = {
 };
 
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
-  automaticInstall: false,
+  automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
 
@@ -473,6 +473,8 @@ export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
   /** Older brains may omit these fields; their updates use the existing in-app flow. */
   installMode?: "automatic" | "manual";
+  /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
+  automaticInstall?: boolean;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;

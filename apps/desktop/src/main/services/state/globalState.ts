@@ -223,6 +223,12 @@ export type GlobalState = {
    * drops this record.
    */
   wentBackFrom?: { version: string; toVersion: string; at: string; pausedAutomaticInstall?: boolean };
+  /**
+   * Set once this machine has been migrated to default-ON automatic updates.
+   * Ensures a subsequent user opt-out (`automaticInstall: false`) persists
+   * permanently across restarts and future updates.
+   */
+  autoUpdateDefaultOnMigratedV1?: boolean;
   autoUpdatePreferences?: AutoUpdatePreferences;
   /** Whether ADE may hold this machine awake while agents run. Default: never. */
   keepAwakePreferences?: KeepAwakePreferences;
@@ -326,21 +332,30 @@ function withHealedAdeCloudRecents(state: GlobalState): GlobalState {
   return { ...state, recentProjects: healed };
 }
 
+/**
+ * Like `writeGlobalState`, but rethrows write errors so callers that need to
+ * log or react to persistence failures (e.g. one-time migrations) can handle
+ * them explicitly.
+ */
+export function writeGlobalStateStrict(filePath: string, state: GlobalState): void {
+  const serialized = `${JSON.stringify(state, null, 2)}\n`;
+  // The file already holds this state (the window restores the tabs it
+  // saved): two fsyncs on the main process would change nothing on disk.
+  try {
+    if (fs.readFileSync(filePath, "utf8") === serialized) return;
+  } catch {
+    // Missing or unreadable: write it.
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  // One atomic writer for the whole app: it keeps the replaced file's
+  // permission bits (this hand-rolled save widened a 0o600 state file under
+  // the process umask) and syncs the temp file and its directory.
+  writeFileAtomic(filePath, serialized, { fsync: true });
+}
+
 export function writeGlobalState(filePath: string, state: GlobalState): void {
   try {
-    const serialized = `${JSON.stringify(state, null, 2)}\n`;
-    // The file already holds this state (the window restores the tabs it
-    // saved): two fsyncs on the main process would change nothing on disk.
-    try {
-      if (fs.readFileSync(filePath, "utf8") === serialized) return;
-    } catch {
-      // Missing or unreadable: write it.
-    }
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    // One atomic writer for the whole app: it keeps the replaced file's
-    // permission bits (this hand-rolled save widened a 0o600 state file under
-    // the process umask) and syncs the temp file and its directory.
-    writeFileAtomic(filePath, serialized, { fsync: true });
+    writeGlobalStateStrict(filePath, state);
   } catch {
     // Non-fatal; global state is a convenience.
   }

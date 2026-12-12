@@ -404,6 +404,7 @@ export function SavedMachineRow({
           : "offline";
   const routeLabel = activeRoute?.kind ? ROUTE_KIND_LABELS[activeRoute.kind] ?? null : null;
   const latency = typeof activeRoute?.latencyMs === "number" ? `${Math.round(activeRoute.latencyMs)} ms` : null;
+  const manualUpdates = row.connected && (status?.automaticInstall === false || manualDownloadUrl !== undefined);
   const detailLine = updatePhase === "checking"
     ? "Checking what's running there…"
     : updatePhase === "sending"
@@ -417,7 +418,12 @@ export function SavedMachineRow({
           : section === "unavailable" && row.unavailableReason
           ? row.unavailableReason
           : row.connected
-            ? [routeLabel ?? "Online", latency, status?.slowLink?.active ? "Slow connection" : null].filter(Boolean).join(" · ")
+            ? [
+                routeLabel ?? "Online",
+                latency,
+                status?.slowLink?.active ? "Slow connection" : null,
+                manualUpdates ? "Manual updates" : null,
+              ].filter(Boolean).join(" · ")
             : targetConnecting && !connectingStale
               ? "Connecting…"
               : onlineLine

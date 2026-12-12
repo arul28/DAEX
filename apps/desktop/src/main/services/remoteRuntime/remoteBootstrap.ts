@@ -169,6 +169,7 @@ type RemoteRuntimeInitializeInfo = {
   /** See `RemoteRuntimeConnectResult.hostUpdateBlock`. */
   hostUpdateBlock: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   packageChannel: string | null;
   capabilities: RemoteRuntimeCapabilities;
@@ -227,6 +228,9 @@ export function validateRemoteRuntimeInitializeResult(args: {
     : null;
   const updateInstallMode = runtimeInfo.updateInstallMode === "in_place" || runtimeInfo.updateInstallMode === "manual_download" || runtimeInfo.updateInstallMode === "runtime_only"
     ? runtimeInfo.updateInstallMode : undefined;
+  const automaticInstall = typeof runtimeInfo.automaticInstall === "boolean"
+    ? runtimeInfo.automaticInstall
+    : undefined;
   const downloadUrl = typeof runtimeInfo.downloadUrl === "string" ? runtimeInfo.downloadUrl : null;
   // Wall-clock age only: `uptimeMs` stops while the computer sleeps, so an older
   // brain's start cannot be told from a restart (`hostUpdateFacts.ts`).
@@ -239,6 +243,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     hostStartedAt: startedAgoMs == null ? null : Date.now() - startedAgoMs,
     hostUpdateBlock: readHostUpdateBlock(runtimeInfo.lastUpdateBlock),
     updateInstallMode,
+    ...(automaticInstall !== undefined ? { automaticInstall } : {}),
     downloadUrl,
     packageChannel,
     capabilities: {
@@ -2746,6 +2751,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
       hostStartedAt: opened.initializeInfo.hostStartedAt,
       hostUpdateBlock: opened.initializeInfo.hostUpdateBlock,
       updateInstallMode: opened.initializeInfo.updateInstallMode,
+      automaticInstall: opened.initializeInfo.automaticInstall,
       downloadUrl: opened.initializeInfo.downloadUrl,
       route: { kind: "ssh", endpoint: `${host}:${connectedRoute.port ?? request.target.port ?? 22}` },
       capabilities: opened.initializeInfo.capabilities,
@@ -3258,6 +3264,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         version: initializeInfo.version ?? runtimeVersion,
         appVersion: initializeInfo.desktopAppVersion,
         updateInstallMode: initializeInfo.updateInstallMode,
+        automaticInstall: initializeInfo.automaticInstall,
         downloadUrl: initializeInfo.downloadUrl,
         route: {
           kind: "ssh",

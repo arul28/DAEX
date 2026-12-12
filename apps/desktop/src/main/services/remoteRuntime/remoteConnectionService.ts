@@ -760,6 +760,7 @@ export class RemoteConnectionService {
         hostStartedAt: result.hostStartedAt ?? null,
         hostUpdateBlock: result.hostUpdateBlock ?? null,
         updateInstallMode: result.updateInstallMode,
+        automaticInstall: result.automaticInstall,
         downloadUrl: result.downloadUrl ?? null,
         arch: result.arch,
         ...(result.route ? { route: result.route } : {}),
@@ -1522,6 +1523,7 @@ export class RemoteConnectionService {
           hostStartedAt: status.version != null ? status.hostStartedAt ?? null : null,
           hostUpdateBlock: status.version != null ? status.hostUpdateBlock ?? null : null,
           updateInstallMode: status.version != null ? status.updateInstallMode : undefined,
+          automaticInstall: status.version != null ? status.automaticInstall : undefined,
           downloadUrl: status.version != null ? status.downloadUrl ?? null : null,
           ...(status.route ? { route: status.route } : {}),
           ...(status.capabilities ? { capabilities: status.capabilities } : {}),
@@ -1781,6 +1783,7 @@ export class RemoteConnectionService {
         hostStartedAt: connectedResult.hostStartedAt ?? null,
         hostUpdateBlock: connectedResult.hostUpdateBlock ?? null,
         updateInstallMode: connectedResult.updateInstallMode,
+        automaticInstall: connectedResult.automaticInstall,
         downloadUrl: connectedResult.downloadUrl ?? null,
         route: connectedResult.route,
         capabilities: connectedResult.capabilities,
@@ -2901,6 +2904,13 @@ export class RemoteConnectionService {
           // Only other traffic proved the link: no round trip to sample.
           if (verdict.rttMs == null) return;
           const pong = verdict.reply;
+          const pongAutomaticInstall = (pong as { automaticInstall?: unknown } | null | undefined)?.automaticInstall;
+          if (
+            typeof pongAutomaticInstall === "boolean"
+            && this.statusById.get(target.id)?.automaticInstall !== pongAutomaticInstall
+          ) {
+            this.mergeStatus(target.id, { automaticInstall: pongAutomaticInstall });
+          }
           // A machine whose ADE froze answers late, and says so: that round
           // trip measured the freeze, not the network, so it is not a sample.
           const hostFrozenMs = Number((pong as Partial<RuntimePingReply> | null | undefined)?.hostFrozenMs);
