@@ -59,6 +59,13 @@ See also [internal architecture](internal-architecture.md) and
   connection's phase (`live`, `held`, `redialing`, `offline`), the fast redial
   window (`REMOTE_FAST_REDIAL_WINDOW_MS`) and the 8 s pending-silence check
   (`REMOTE_PENDING_SILENCE_CHECK_MS`). Main and the renderer both read it.
+- `apps/desktop/src/shared/hostGoingAway.ts`, `apps/ade-cli/src/services/runtime/hostGoingAwayState.ts` —
+  live `host_health.goingAway` announcements (sleep, quit, drain, cloud rest)
+  and local-clock parsing shared across brain, desktop, web client, and iOS.
+- `apps/desktop/src/shared/readTimeoutPolicy.ts` — unified replay-safe read
+  timeout tiers (`light` 8 s / 15 s slow link vs `heavy` 25 s) shared across
+  desktop main (`remoteConnectionPool.ts`) and renderer (`machineReadTimeout.ts`,
+  `projectMachines.ts`, `crossMachineLanes.ts`, `useTimelineStore.ts`).
 - `attachmentUploadRoute.ts`, `attachmentUploadClient.ts` — HTTP attachment
   upload on direct routes.
 
@@ -371,6 +378,26 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
+- **A host that knows it is going away says so.** Before OS sleep/suspend,
+  graceful quit/drain, or a DAEX Cloud idle rest, the brain records the reason
+  in `hostGoingAwayState.ts` and pushes `hostHealth.goingAway: { reason,
+  startedAgoMs }` over every live `host_health` link (and in
+  `hello_ok.hostHealth`). Desktops, the hosted web client, and iOS react in one
+  round trip instead of waiting 22–30 s for silent-link detection: `cloud_rest`
+  transitions straight to resting, `sleep` closes the link to `idle` and starts
+  the return watch without fast-redialing or recording a slow-link drop, and
+  `quit`/`drain` drops the dying link cleanly.
+- **One read timeout rule (`shared/readTimeoutPolicy.ts`).** Every replay-safe
+  read across desktop main (`remoteConnectionPool`), desktop renderer
+  (`machineReadTimeout`, `projectMachines`, `crossMachineLanes`,
+  `useTimelineStore`), and CLI uses one rule per kind of read:
+  `light` reads (in-memory, SQLite, small files, status metadata) fail in **8 s**
+  on a healthy link (**15 s** in slow-link mode), while `heavy` reads (git
+  diffs/status, `lane.list({ includeStatus: true })`, PRs, history operations,
+  large file trees, ripgrep search, transcripts) get **25 s**.
+- **Default opt-in terminal output (`ptyDataIds`).** Windows start with
+  `ptyDataIds: []` so background printing shells on connected machines send no
+  `pty_data` frames until a `TerminalView` explicitly subscribes to a `ptyId`.
 
 ## Compatibility warnings
 

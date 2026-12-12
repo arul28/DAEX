@@ -1426,3 +1426,37 @@ Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, No
 Cross-platform wins shared with Windows (see `docs/perf/macos-baseline.md` for full macOS app-level idle CPU, A3 new-thread, A11 long-thread, and A8 typing numbers): synchronous `--ade-launch-gate-resolved=1` skip for returning users, hidden-until-interactive BrowserWindow reveal (`IPC.appRendererReady`, deferring `maximize()` / `setFullScreen()` until reveal so early keystrokes are never buffered before `<textarea>` mounts), immediate zero-client draft warmup + idle desktop-helper release, instant `WorkViewArea` mode swaps without HTML `inert` or `filter: blur()`, 1-frame deferred WebGL / `ContributionSkyline` mount, synchronous `firstTextOfTurn` delivery flush, self-calming `brainLoopWatchdog` (`1 s → 5 s` after 10 s quiet), relaxed credential backup polling (`5 s → 30 s`), blurred-window pause for Home Weather SVG animations, typing-yield + adaptive stream-flush backpressure in `AgentChatComposer` / `AgentChatPane`, and tightened background chat history / view-cache budgets.
 
 Windows-specific verification: touched `ade-cli` (`brainIdleMemory.test.ts`, `brainLoopWatchdog.test.ts`, `projectRootAccessMonitor.test.ts`: 42 passed, 1 macOS-only skipped) and `desktop` (`macDesktopService.test.ts`: 62 passed) unit tests passed on Windows 11.
+
+## Speed pass leftovers: kept pages, goingAway idle status, unified read timeouts & PTY filter (2026-12-12)
+
+Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, Node v24.13.1), comparing branch base `main` (`fc0aae7a5e`) against `perf/speed-pass-leftovers` under an identical isolated 3-machine rig (`scripts/perf/net/rig.mjs up --profile wan30`: local `mac-proj` + remote `win-proj` and `studio-proj` over 30 ms RTT WAN proxies, 1,000 chats / 20 lanes / ~140 files / 22 commits per project, `no-github.cjs` + `no-agents.cjs`, zero live GitHub or agent calls). Ceilings are unchanged.
+
+### Project switch across all 5 remaining pages (+ controls)
+
+`press-to-paint.mjs projects 3 --route <r>` (`WATCH_MS=2500`, 3 machines × 2 warm rounds = 6 switches per route):
+
+| Route | Metric | Before (`fc0aae7a5e`) | After (`perf/speed-pass-leftovers`) |
+| --- | --- | ---: | ---: |
+| `/files` | remounts / emptied / scroll lost | 6/6 / 0/6 / 0/6 | **0/6 / 0/6 / 0/6** |
+| `/files` | median press→content | 146 ms (local 54 ms) | **141 ms** (local 58 ms) |
+| `/settings` | remounts / scroll lost | 6/6 / 6/6 | **0/6 / 0/6** |
+| `/settings` | median settled / back to 90% / last change | 345 / 158 / 336 ms | **145 (-58%) / 121 (-23%) / 119 ms (-65%, 2.8×)** |
+| `/automations` | remounts / emptied / scroll lost | 6/6 / 0/6 / 0/6 | **0/6 / 0/6 / 0/6** |
+| `/automations` | median back to 90% / last change | 109 / 106 ms | **109 / 106 ms** (local 28 / 22 ms, 0 ms long frame) |
+| `/cto` | inner CTO DOM node kept while parked (`sameNode`) | `false` (`false`) | **`true` (`true`)** |
+| `/cto` | median settled / last change | 364 / 338 ms | **230 (-37%) / 146 ms (-57%, 2.3×)** |
+| `/history` | remounts / scroll lost | 6/6 / 6/6 | **0/6 / 0/6** |
+| `/history` | median back to 90% (local `mac-proj`) | 493 ms (311 ms) | **147 ms (-70%, 3.4×)** (**67 ms**, -78%, 4.6×) |
+| `/work` (control) | median last change | 1,685 ms | **144 ms (-91.5%, 11.7×)** |
+| `/lanes` (control) | remounts / back to 90% / last change | 0/6 / 161 / 155 ms | **0/6 / 170 / 158 ms** |
+| Rapid A→B→C→A (`/files`, 6 switches) | total / per-switch frames / `sameNode` | — | **1,336 ms / 62–95 ms / `true`** |
+
+### Multi-machine `goingAway`, background PTY stream, memory & idle
+
+| Metric | How | Before (`fc0aae7a5e`) | After (`perf/speed-pass-leftovers`) |
+| --- | --- | ---: | ---: |
+| Sleeping remote machine noticed (`wan30` 30 ms RTT) | `machine.reportPowerTransition({ kind: "suspend" })` vs `deadlink` blackhole | 22,025 ms pending / 14,003 ms idle check | **31 ms notice / 71 ms clean `idle` (-99.7%, 310×)** |
+| Printing background shell (15 s, 4 lines/s, no terminal shown) | `desktop-remote.bench.mts pty-stream` (`all` vs default `filtered` `ptyDataIds: []`) | 10.8 KB / 243 `pty_data` frames | **0.8 KB (-92.6%, 13.5×) / 0 `pty_data` frames** (all lifecycle events preserved) |
+| Light replay-safe remote read timeout (normal / slow link) | `shared/readTimeoutPolicy.ts` (`remoteConnectionPool` + renderer) | 25 s (main) / 8–12 s (renderer) | **8 s / 15 s slow link** (heavy reads stay **25 s**) |
+| Renderer JS heap across 3 heavy projects (pre-GC / post-GC) | `cdp.mjs gc` | 189 / 175 MB | **186 / 176 MB** (+1 MB post-GC with all 5 extra pages kept) |
+| Idle across all 7 routes (`route-sweep.mjs`) | nav long tasks / idle IPC/min / idle task ms/s | 0 ms / 0 IPC/min / 0.3–2.4 ms/s | **0 ms / 0 IPC/min / 0.2–2.6 ms/s** (parked pages inert) |

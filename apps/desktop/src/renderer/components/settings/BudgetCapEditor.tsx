@@ -27,6 +27,7 @@ import { ModernRow, ModernRows, ModernSection, SettingsNumber, SettingsSelect } 
 import { ProjectCopyBlock, useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopyScope";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { InlineErrorNotice } from "../ui/notice";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 import { useActiveRepositoryTab } from "../../state/repositoryScope";
 import { useAccountStatus } from "../../lib/account";
@@ -400,8 +401,10 @@ function useSpendSoFar(loaded: Loaded | null, writeKey: string, reloadNonce: num
   // "Today" and "this week" move on while the page stays open: read the clock
   // again whenever the window comes back, so a page left open past midnight
   // does not show yesterday.
+  const pageShown = useProjectPageShown();
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
+    if (!pageShown) return undefined;
     const refresh = () => {
       if (document.visibilityState !== "hidden") setNowMs(Date.now());
     };
@@ -411,7 +414,7 @@ function useSpendSoFar(loaded: Loaded | null, writeKey: string, reloadNonce: num
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, []);
+  }, [pageShown]);
   useEffect(() => setNowMs(Date.now()), [reloadNonce]);
   // Each row's rules count in that row's zone, as the check does (`budgetCapService.ts`).
   const device = deviceTimeZone();

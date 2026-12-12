@@ -93,7 +93,12 @@ import {
   takeSavedSeedPending,
 } from "./crossMachineLaneMemory";
 import { connectionPhase, isSameLiveConnection, REMOTE_FAST_REDIAL_WINDOW_MS } from "../../shared/remoteConnectionPhase";
-import { MACHINE_READ_TIMEOUT_MS, machineReadTimeoutForConnection } from "./machineReadTimeout";
+import {
+  HEAVY_MACHINE_READ_TIMEOUT_MS,
+  MACHINE_READ_TIMEOUT_MS,
+  machineReadTimeoutForConnection,
+  type RemoteReadTier,
+} from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
@@ -133,9 +138,9 @@ export function accountMachineKeyForTargetId(targetId: string | null | undefined
 
 /** Coalescing window for burst-y event sources (lane lifecycle, session churn). */
 const REFRESH_COALESCE_MS = 400;
-/** A machine that stops answering must never stall the sidebar: its read times out, longer on a slow link. */
-function machineReadTimeoutMs(targetId: string): number {
-  return machineReadTimeoutForConnection(runtime.connections.find((candidate) => candidate.target.id === targetId));
+/** A machine that stops answering must never stall the sidebar: its read times out by tier (`light` vs `heavy`). */
+function machineReadTimeoutMs(targetId: string, tier: RemoteReadTier = "light"): number {
+  return machineReadTimeoutForConnection(runtime.connections.find((candidate) => candidate.target.id === targetId), tier);
 }
 /**
  * Failed reads in a row before Work says a machine's chats could not load. The
@@ -2207,12 +2212,13 @@ async function readMachine(
     return;
   }
   if (machineCallsInFlight.has(machineId)) return;
-  const readTimeoutMs = machineReadTimeoutMs(targetId);
+  const lightReadTimeoutMs = machineReadTimeoutMs(targetId, "light");
+  const heavyReadTimeoutMs = machineReadTimeoutMs(targetId, "heavy");
   const track = <T,>(promise: Promise<T>): Promise<T> => trackMachineCall(machineId, promise);
   const readLanes = (includeStatus: boolean) =>
     withTimeout(
       track(listLanes({ includeArchived: false, includeStatus }, binding)),
-      readTimeoutMs,
+      includeStatus ? heavyReadTimeoutMs : lightReadTimeoutMs,
       `lane.list on ${machineName}`,
     );
   const decodeLanes = (result: unknown, includeStatus: boolean): LaneSummary[] => {
@@ -2246,7 +2252,7 @@ async function readMachine(
     try {
       const response = await withTimeout(
         track(listPrs(binding)),
-        readTimeoutMs,
+        heavyReadTimeoutMs,
         `pr.listAll on ${machineName}`,
       );
       return decodeForeignPrs(response);
@@ -2262,7 +2268,7 @@ async function readMachine(
     const lanesDue = statusDue || shouldReadLanes(machineId);
     const readSessionList = () => withTimeout(
       track(listSessions(foreignSessionListArgs(machineId), binding)),
-      readTimeoutMs,
+      lightReadTimeoutMs,
       `session.list on ${machineName}`,
     );
     // While this machine's event feed is healthy, a cadence tick reads only
@@ -2420,7 +2426,7 @@ async function readThisMachine(
         { includeArchived: false, includeStatus },
         binding,
       ),
-      MACHINE_READ_TIMEOUT_MS,
+      includeStatus ? HEAVY_MACHINE_READ_TIMEOUT_MS : MACHINE_READ_TIMEOUT_MS,
       "lane.list on This computer",
     );
     return includeStatus ? lanes : withPreservedLaneStatus(slotId, lanes);
@@ -2435,7 +2441,7 @@ async function readThisMachine(
     try {
       return await withTimeout(
         window.ade.prs.listAll(binding),
-        MACHINE_READ_TIMEOUT_MS,
+        HEAVY_MACHINE_READ_TIMEOUT_MS,
         "pr.listAll on This Mac",
       );
     } catch {

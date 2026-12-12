@@ -42,6 +42,8 @@ import { PR_STATE_COLOR } from "./commitRowModel";
 import { copyText, stripIpcErrorPrefix } from "./historyClipboard";
 import { InlineErrorNotice } from "../ui/notice";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
+import { pinKey } from "../../state/pinKey";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
 
@@ -108,15 +110,21 @@ export function CommitDetailPanel({
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [resolvedCommit, setResolvedCommit] = useState<GitCommitSummary | null>(commit);
 
+  const pageShown = useProjectPageShown();
+  const resolvedPinKey = pin ? pinKey(pin) : "";
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
+
   useEffect(() => {
     setResolvedCommit(commit);
   }, [commit]);
 
   // A commit deep link may arrive with only a sha; fill in the rest.
   useEffect(() => {
-    if (!laneId || !pin || !commit?.sha || (commit.subject && commit.authorName)) return;
+    const activePin = pinRef.current;
+    if (!pageShown || !laneId || !activePin || !commit?.sha || (commit.subject && commit.authorName)) return;
     let cancelled = false;
-    void window.ade.git.getCommit({ laneId, commitSha: commit.sha }, pin)
+    void window.ade.git.getCommit({ laneId, commitSha: commit.sha }, activePin)
       .then((found) => {
         if (!cancelled && found) setResolvedCommit(found);
       })
@@ -124,22 +132,24 @@ export function CommitDetailPanel({
     return () => {
       cancelled = true;
     };
-  }, [laneId, commit, pin]);
+  }, [commit, laneId, pageShown, resolvedPinKey]);
 
   useEffect(() => {
-    if (!laneId || !pin) {
+    const activePin = pinRef.current;
+    if (!laneId || !activePin) {
       setHeadSha(null);
       return;
     }
+    if (!pageShown) return;
     let cancelled = false;
-    void window.ade.git.listRecentCommits({ laneId, limit: 1 }, pin)
+    void window.ade.git.listRecentCommits({ laneId, limit: 1 }, activePin)
       .then((rows) => {
         if (!cancelled) setHeadSha(rows[0]?.sha ?? null);
       })
       .catch(() => {
         if (!cancelled) setHeadSha(null);
       });
-    void window.ade.git.getOriginRemote({ laneId }, pin)
+    void window.ade.git.getOriginRemote({ laneId }, activePin)
       .then((remote) => {
         if (!cancelled) setRepo(githubRepoRefFromRemoteUrl(remote.remoteUrl));
       })
@@ -147,34 +157,45 @@ export function CommitDetailPanel({
     return () => {
       cancelled = true;
     };
-  }, [laneId, pin]);
+  }, [laneId, pageShown, resolvedPinKey]);
 
   const sha = resolvedCommit?.sha ?? null;
+  const loadedDetailKeyRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (!laneId || !sha || !pin) {
+    const activePin = pinRef.current;
+    if (!laneId || !sha || !activePin) {
+      loadedDetailKeyRef.current = null;
       setFullMessage(null);
       setFiles(null);
       return;
     }
+    const detailKey = `${resolvedPinKey}\u0000${laneId}\u0000${sha}`;
+    // Already loaded for this commit: keep the rendered message & file list across
+    // park/unpark instead of flashing blank and dropping scroll.
+    if (loadedDetailKeyRef.current === detailKey) return;
+    if (!pageShown) return;
     let cancelled = false;
     setFullMessage(null);
     setFiles(null);
-    void window.ade.git.getCommitMessage({ laneId, commitSha: sha }, pin)
+    const msgPromise = window.ade.git.getCommitMessage({ laneId, commitSha: sha }, activePin)
       .then((msg) => {
         if (!cancelled) setFullMessage(msg.trim());
       })
       .catch(() => {});
-    void window.ade.git.listCommitFiles({ laneId, commitSha: sha }, pin)
+    const filesPromise = window.ade.git.listCommitFiles({ laneId, commitSha: sha }, activePin)
       .then((rows) => {
         if (!cancelled) setFiles(rows);
       })
       .catch(() => {
         if (!cancelled) setFiles([]);
       });
+    void Promise.all([msgPromise, filesPromise]).then(() => {
+      if (!cancelled) loadedDetailKeyRef.current = detailKey;
+    });
     return () => {
       cancelled = true;
     };
-  }, [laneId, sha, pin]);
+  }, [laneId, pageShown, resolvedPinKey, sha]);
 
   useEffect(() => {
     if (!notice) return;

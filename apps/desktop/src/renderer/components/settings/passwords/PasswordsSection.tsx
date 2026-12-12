@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 import {
   Check,
   ClockCounterClockwise,
@@ -944,9 +945,11 @@ function ActivityView({ uses, items }: { uses: PasswordUseRecord[]; items: Passw
  * runs out (not every second); the countdown in between is local.
  */
 function LiveCode({ itemId }: { itemId: string }) {
+  const pageShown = useProjectPageShown();
   const [state, setState] = useState<{ code: string; expiresAt: number } | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!pageShown) return undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const fetchCode = async () => {
@@ -962,7 +965,7 @@ function LiveCode({ itemId }: { itemId: string }) {
       if (timer) clearTimeout(timer);
       clearInterval(tick);
     };
-  }, [itemId]);
+  }, [itemId, pageShown]);
   if (!state) return <span>saved</span>;
   const left = Math.max(0, Math.ceil((state.expiresAt - now) / 1000));
   return (

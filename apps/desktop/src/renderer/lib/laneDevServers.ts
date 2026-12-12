@@ -2,6 +2,13 @@ import { useEffect, useState } from "react";
 import type { DevServerRecord, OpenProjectBinding } from "../../shared/types";
 import { cacheScopeKey } from "./tabBindingKey";
 import { isUnsupportedAdeActionError } from "../../shared/codedError";
+import { captureError } from "../../shared/sentry/capture";
+import { accountReadStamp } from "../state/accountScopedStorage";
+import {
+  isAccountOwnedCopyKey,
+  isReadStillOwned,
+  registerAccountOwnedCache,
+} from "../state/accountOwnedCaches";
 
 /**
  * The dev servers a lane is running, as seen from any machine.
@@ -114,9 +121,12 @@ function load(key: string, pin: OpenProjectBinding | null, laneId: string): void
     return;
   }
   entry.stale = false;
+  const copyKey = pinKey(pin);
+  const stamp = accountReadStamp();
   // `ALL_LANES` is one entry for every lane of the machine (the chat rows).
   entry.loading = Promise.resolve(list(laneId === ALL_LANES ? {} : { laneId }, pin))
     .then((result) => {
+      if (!isReadStillOwned(copyKey, stamp) || entries.get(key) !== entry) return;
       const next = Array.isArray(result?.servers)
         ? result.servers.filter((server) =>
           laneId === ALL_LANES || !server.source.laneId || server.source.laneId === laneId)
@@ -131,6 +141,7 @@ function load(key: string, pin: OpenProjectBinding | null, laneId: string): void
       syncRecheck();
     })
     .catch((error: unknown) => {
+      if (!isReadStillOwned(copyKey, stamp) || entries.get(key) !== entry) return;
       // Keep what we had. An older runtime has no list to give; anything else
       // (an unreachable machine) is read again on the next re-check, so a row
       // does not stay blank after one failed read.
@@ -141,9 +152,40 @@ function load(key: string, pin: OpenProjectBinding | null, laneId: string): void
     })
     .finally(() => {
       entry.loading = null;
-      if (entry.stale && entries.get(key) === entry) load(key, pin, laneId);
+      if (entry.stale && entries.get(key) === entry && isReadStillOwned(copyKey, stamp)) load(key, pin, laneId);
     });
 }
+
+function entryCopyKey(key: string): string {
+  const split = key.indexOf("|");
+  return split >= 0 ? key.slice(0, split) : key;
+}
+
+registerAccountOwnedCache("laneDevServers", () => {
+  for (const [key, entry] of [...entries]) {
+    if (!isAccountOwnedCopyKey(entryCopyKey(key))) continue;
+    entries.delete(key);
+    const timer = refreshTimers.get(key);
+    if (timer) clearTimeout(timer);
+    refreshTimers.delete(key);
+    entry.servers = EMPTY;
+    entry.failed = false;
+    for (const listener of [...entry.listeners]) listener(EMPTY);
+  }
+  for (const [machineKey, sub] of [...machines]) {
+    if (!isAccountOwnedCopyKey(machineKey)) continue;
+    machines.delete(machineKey);
+    try {
+      sub.dispose();
+    } catch (disposeError) {
+      captureError(disposeError, {
+        fingerprint: ["lane-dev-servers", "account-drop-dispose"],
+        tags: { component: "laneDevServers" },
+      });
+    }
+  }
+  syncRecheck();
+});
 
 function scheduleRefresh(key: string, pin: OpenProjectBinding | null, laneId: string): void {
   const existing = refreshTimers.get(key);

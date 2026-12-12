@@ -6,7 +6,7 @@ import {
   type AdeCloudAccessState,
   type CloudAccessIpcAnswer,
 } from "../../shared/adeCloudMachine";
-import { accountScopeGeneration, accountScopedCopy } from "./accountScopedStorage";
+import { accountReadStamp, accountScopedCopy, isAccountReadCurrent } from "./accountScopedStorage";
 
 /**
  * ADE Cloud's state in this window. ADE Cloud is one machine every account
@@ -105,7 +105,7 @@ function read(): void {
     return;
   }
   reading = true;
-  const account = accountScopeGeneration();
+  const account = accountReadStamp();
   void bridge.read().then(
     (answer) => ({
       access: accessOf(answer),
@@ -116,7 +116,7 @@ function read(): void {
   ).then((next) => {
     reading = false;
     // Started for the last account (before a sign-out or another account): ask again.
-    if (account !== accountScopeGeneration()) {
+    if (!isAccountReadCurrent(account)) {
       readAgain = false;
       read();
       return;

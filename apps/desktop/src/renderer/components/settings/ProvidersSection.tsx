@@ -77,6 +77,7 @@ import type {
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_STATUS_FAILED = `${BRAND.NAME} couldn't read the provider status.`;
@@ -521,15 +522,16 @@ function MachineProvidersSection({
   // The keychain prompt takes focus from this window, and answering it gives
   // focus back. Read the status again then, so the keys show without a manual
   // refresh. The listener exists only while the check waits.
+  const pageShown = useProjectPageShown();
   const secureStorageChecking = status?.apiKeyStore?.secureStorageChecking === true;
   useEffect(() => {
-    if (!secureStorageChecking) return undefined;
+    if (!pageShown || !secureStorageChecking) return undefined;
     const onFocus = () => {
       void refreshStatusRef.current({ force: true, silent: true });
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [secureStorageChecking]);
+  }, [pageShown, secureStorageChecking]);
 
   // Unified OpenCode provider catalog: inventory + auth methods + known API key rows.
   const openCodeCatalog = useMemo((): OpenCodeProviderDetail[] => {

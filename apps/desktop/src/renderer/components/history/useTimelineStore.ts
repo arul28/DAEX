@@ -352,6 +352,7 @@ const createTimelineState: StateCreator<TimelineStore> = (set, get) => {
           machine.pin,
         ),
         machine.machineName,
+        "heavy",
       );
       if (!isLatestRead(key, seq)) return;
       if (!get().machines.some((candidate) => candidate.machineId === key)) return;

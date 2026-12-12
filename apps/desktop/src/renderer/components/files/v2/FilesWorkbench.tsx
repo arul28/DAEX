@@ -93,6 +93,8 @@ import { ArrowLeft, CaretRight, MagnifyingGlass } from "@phosphor-icons/react";
 import { cn } from "../../ui/cn";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../../app/projectSidebar/ProjectSidebarSlot";
+import { useGatedReadEffect } from "../../app/pageReadGate";
+import { usePageKeydown } from "../../app/usePageKeydown";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
 
@@ -894,11 +896,10 @@ function FilesWorkbenchOnCopy({
   }, [dirtyTabIds.size, machinePin, projectCacheKey]);
 
   /* ---- Workspace resolution ---- */
-  useEffect(() => {
-    if (!active) return;
+  useGatedReadEffect(() => {
     // An offline pinned machine cannot answer, and retrying only replaces the
     // honest "it's offline" chip with a generic timeout error. Stop there.
-    if (machinePin && !pinnedMachineOnline) return;
+    if (machinePin && !pinnedMachineOnline) return undefined;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryIndex = 0;
@@ -942,7 +943,7 @@ function FilesWorkbenchOnCopy({
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [active, files, machinePin, pinnedMachineOnline, projectCacheKey, projectRootPath, workspacesRefreshToken]);
+  }, [files, machinePin, pinnedMachineOnline, projectCacheKey, projectRootPath, workspacesRefreshToken], active, !(machinePin && !pinnedMachineOnline));
 
   // Resolve the explorer workspace from the global lane on mount + lane changes.
   useEffect(() => {
@@ -990,15 +991,15 @@ function FilesWorkbenchOnCopy({
 
   /* ---- Editor model lifetime ---- */
 
-  // Monaco models outlive individual tabs; drop them all when this workbench
-  // goes away. Editor lifetime, deliberately not part of the tree hook.
+  // Monaco models outlive individual tabs; keep them alive while this project
+  // surface is parked (so switching projects preserves open editors, scroll,
+  // cursor, folding, and dirty text) and dispose them on real unmount.
   useEffect(() => {
-    if (!active) return;
     const registry = registryRef.current;
     return () => {
       registry.disposeAll();
     };
-  }, [active]);
+  }, []);
 
   /* ---- File watching: refresh the tree on disk changes (debounced) ---- */
   useEffect(() => {
@@ -1764,20 +1765,15 @@ function FilesWorkbenchOnCopy({
   );
 
   // Files-scoped keybindings: ⌘P / ⌘⇧F both open the unified in-depth search.
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const isP = mod && !e.shiftKey && (e.key === "p" || e.key === "P");
-      const isShiftF = mod && e.shiftKey && (e.key === "f" || e.key === "F");
-      if (isP || isShiftF) {
-        e.preventDefault();
-        setOverlay({ kind: "search" });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [active]);
+  usePageKeydown((e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    const isP = mod && !e.shiftKey && (e.key === "p" || e.key === "P");
+    const isShiftF = mod && e.shiftKey && (e.key === "f" || e.key === "F");
+    if (isP || isShiftF) {
+      e.preventDefault();
+      setOverlay({ kind: "search" });
+    }
+  }, { enabled: active });
 
   const handleNativeDragOver = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {

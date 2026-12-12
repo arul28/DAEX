@@ -26,6 +26,7 @@ import { buildRuleSentence } from "./automationCopy";
 import { actionToDraftAction } from "./builder/draftBridge";
 import { RuleList } from "./list/RuleList";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
+import { useGatedReadEffect } from "../app/pageReadGate";
 import { RuleBuilder } from "./builder/RuleBuilder";
 import { TestRunDialog, type TestKind } from "./builder/TestRunControls";
 import { RuleHistory } from "./history/RuleHistory";
@@ -524,11 +525,17 @@ export function AutomationsWorkspace({
     setError(null);
   }, [tabPinKey]);
 
-  // The tab machine's events refresh its rules. Other machines' rules come
-  // from the shared foreign-read loop, so they add no event pump here.
+  // Gated read: runs on mount/copy change or when returning after PARKED_FRESH_MS.
+  // Quick returns within 5 s keep the rendered list and drafts with zero IPC calls.
+  useGatedReadEffect(() => {
+    void refresh();
+  }, [accountReadEpoch, refresh, tabPinKey], active, Boolean(tabPinKey));
+
+  // The tab machine's events refresh its rules while shown. Dropped while parked;
+  // re-attaching on show costs no read. Other machines' rules come from the
+  // shared foreign-read loop, so they add no event pump here.
   useEffect(() => {
     if (!active) return;
-    void refresh();
     const pin = tabPinRef.current;
     if (!pin) return;
     const unsubscribe = window.ade.automations.onEvent((event) => {
@@ -542,7 +549,7 @@ export function AutomationsWorkspace({
         // ignore
       }
     };
-  }, [active, accountReadEpoch, refresh, tabPinKey]);
+  }, [active, tabPinKey]);
 
   /**
    * A new draft names its machine in the recipe ("Runs on"), not in a popup.

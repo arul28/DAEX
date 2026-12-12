@@ -63,6 +63,7 @@ import { CtoAccountCopyView } from "./CtoAccountCopyView";
 import "./ctoPage.css";
 import { BRAND } from "../../../shared/brand";
 import { useMachineLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
+import { useGatedReadEffect } from "../app/pageReadGate";
 
 const MAX_WAKING_RETRIES = 4;
 
@@ -361,13 +362,11 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       });
   }, [isCurrentCto]);
 
-  useEffect(() => {
-    if (!active) return;
+  useGatedReadEffect(() => {
     void loadSummary();
     if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) return;
     rereadSession(sessionCacheKey, ctoPin);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the pin's key
-  }, [active, ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen]);
+  }, [ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen], active, Boolean(ctoPin));
 
   // The CTO keeps the person's clock: routines and "now" use this zone even
   // when it lives on a computer in another one (ADE Cloud runs on UTC). Written
@@ -393,11 +392,12 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
   // Ensure the persistent session. Re-runs when the primary lane hydrates (D6
   // race) so a slow lanes store shows the waking state, never an error card.
-  useEffect(() => {
+  // Gated so a quick project switch back within PARKED_FRESH_MS makes no IPC call.
+  useGatedReadEffect(() => {
     const pin = ctoPinRef.current;
     const ctoApi = window.ade?.cto;
-    if (!active || !ctoApi || !pin) return;
-    if (!identityLoaded || needsModelPick || !primaryLaneId) return;
+    if (!ctoApi || !pin) return undefined;
+    if (!identityLoaded || needsModelPick || !primaryLaneId) return undefined;
 
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -434,7 +434,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [active, ctoPinKey, identityLoaded, needsModelPick, primaryLaneId, sessionCacheKey, wakeAttempt]);
+  }, [ctoPinKey, identityLoaded, needsModelPick, primaryLaneId, sessionCacheKey, wakeAttempt], active, Boolean(ctoPinKey && identityLoaded && !needsModelPick && primaryLaneId));
 
   // The welcome's wake-up plays once, then the thread takes the page.
   useEffect(() => {

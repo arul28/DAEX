@@ -326,6 +326,42 @@ func parseSyncHostLiveUpdating(_ hostHealth: Any?, now: Date = Date()) -> SyncHo
   )
 }
 
+/// Why a host announced it is going away over a live `host_health` frame
+/// (`SyncHostGoingAwayReason` on the desktop).
+enum SyncHostGoingAwayReason: String, Equatable {
+  case sleep
+  case quit
+  case drain
+  case cloudRest = "cloud_rest"
+}
+
+/// A live `host_health.goingAway` announcement pinned to this phone's clock.
+struct SyncHostLiveGoingAway: Equatable {
+  let reason: SyncHostGoingAwayReason
+  let announcedAt: Date
+  let detail: String?
+}
+
+/// Expiry window matching `HOST_GOING_AWAY_EXPIRY_MS` (60 s).
+let syncHostGoingAwayExpirySeconds: TimeInterval = 60
+
+/// Reads `hostHealth.goingAway` (`SyncHostGoingAway` on the desktop). Tolerates
+/// older hosts (no field) and unknown reasons; mirrors `hostGoingAwayFromHealth`.
+func parseSyncHostLiveGoingAway(_ hostHealth: Any?, now: Date = Date()) -> SyncHostLiveGoingAway? {
+  guard let health = hostHealth as? [String: Any],
+        let raw = health["goingAway"] as? [String: Any],
+        let reasonRaw = raw["reason"] as? String,
+        let reason = SyncHostGoingAwayReason(rawValue: reasonRaw) else { return nil }
+  let startedAgoMs = (raw["startedAgoMs"] as? NSNumber)?.doubleValue ?? 0
+  guard startedAgoMs.isFinite, startedAgoMs >= 0,
+        startedAgoMs < syncHostGoingAwayExpirySeconds * 1000 else { return nil }
+  return SyncHostLiveGoingAway(
+    reason: reason,
+    announcedAt: now.addingTimeInterval(-startedAgoMs / 1000),
+    detail: syncMachineUpdateCleanText(raw["detail"] as? String, maxChars: 120)
+  )
+}
+
 /// A machine that reads as "updating" right now.
 struct SyncMachineUpdatingVerdict: Equatable {
   let targetVersion: String?

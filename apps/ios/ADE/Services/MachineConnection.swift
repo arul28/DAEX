@@ -78,6 +78,9 @@ final class MachineConnection {
   /// kept after the link drops so the restart reads "Updating…". Replaced by
   /// every hello and `host_health` frame.
   private(set) var hostLiveUpdating: SyncHostLiveUpdating?
+  /// Going-away notice announced over `host_health.goingAway` (sleep, quit,
+  /// drain, or cloud rest). Replaced by every hello and `host_health` frame.
+  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway?
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
@@ -412,6 +415,7 @@ final class MachineConnection {
     hostAppVersion = nonEmptyTrimmed((payload["brain"] as? [String: Any])?["appVersion"] as? String)
     hostUpdateFacts = HostUpdateFacts.fromHello(payload["brain"] as? [String: Any], now: Date())
     hostLiveUpdating = parseSyncHostLiveUpdating(payload["hostHealth"])
+    hostLiveGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
@@ -645,10 +649,33 @@ final class MachineConnection {
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
     case "host_health":
-      // The machine announces an install in the last frame before its app stops.
+      // The machine announces an install or an intentional sleep/stop in the
+      // last frame before it stops.
+      var changed = false
       let updating = parseSyncHostLiveUpdating(payload)
       if updating != hostLiveUpdating {
         hostLiveUpdating = updating
+        changed = true
+      }
+      if payload["goingAway"] != nil || hostLiveGoingAway != nil {
+        let goingAway = parseSyncHostLiveGoingAway(payload)
+        if goingAway != hostLiveGoingAway {
+          hostLiveGoingAway = goingAway
+          changed = true
+        }
+        if let goingAway {
+          if goingAway.reason == .sleep || goingAway.reason == .cloudRest {
+            stop(reason: "host_going_away_\(goingAway.reason.rawValue)")
+            onChange?()
+            return
+          }
+          // Host is restarting/stopping (`quit` / `drain`): drop the dying
+          // socket immediately so pending reads fail fast while the run loop
+          // handles clean reconnection.
+          socket?.cancel(with: .goingAway, reason: nil)
+        }
+      }
+      if changed {
         onChange?()
       }
     default:

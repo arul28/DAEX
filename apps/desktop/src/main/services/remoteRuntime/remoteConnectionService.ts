@@ -77,6 +77,7 @@ import {
   machineUpdateDisconnectMaskMs,
   resolveMachineUpdatingState,
 } from "../../../shared/machineUpdating";
+import { describeHostGoingAway } from "../../../shared/hostGoingAway";
 import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import type {
   ProjectRemovalOutcome,
@@ -632,7 +633,13 @@ export class RemoteConnectionService {
   /** The connect in flight per machine, and the disconnect generation it started in (`connect`). */
   private readonly connectsInFlightById = new Map<
     string,
-    { generation: number; promise: Promise<RemoteRuntimeConnectResult> }
+    {
+      generation: number;
+      explicit: boolean;
+      background: boolean;
+      promise: Promise<RemoteRuntimeConnectResult>;
+      resetConnectingDeadline: (() => void) | null;
+    }
   >();
   /** Measured round trips and drops per machine, for slow-connection mode. */
   private readonly slowLinkMeasures = new Map<string, SlowLinkMeasure>();
@@ -733,6 +740,7 @@ export class RemoteConnectionService {
       this.dialTelemetry.noteFailed(targetId, error);
     });
     this.pool.setLinkRoundTripReader?.((targetId) => this.linkRoundTripMs(targetId));
+    this.pool.setSlowLinkReader?.((targetId) => this.statusById.get(targetId)?.slowLink?.active === true);
     // A call that finds the machine gone reconnects on its own, without
     // `connect()`. The machine may have restarted on a new version (an update
     // it was just sent), so what it reports now replaces what it reported at
@@ -771,6 +779,7 @@ export class RemoteConnectionService {
         hostStall: result.hostStall ?? null,
         hostStorageWait: result.hostStorageWait ?? null,
         hostUpdating: this.hostUpdatingAfterConnect(targetId, result),
+        hostGoingAway: result.hostGoingAway ?? null,
         connectedAt: result.target.lastConnectedAt ?? Date.now(),
       });
       this.scheduleHostUpdatingExpiry(targetId);
@@ -797,6 +806,56 @@ export class RemoteConnectionService {
       if (!this.registry.get(targetId) || this.manuallyDisconnectedTargetIds.has(targetId)) return;
       this.mergeStatus(targetId, { hostUpdating: updating });
       this.scheduleHostUpdatingExpiry(targetId);
+    });
+    // The machine announced it is going away (OS sleep, quit, drain, or DAEX
+    // Cloud rest) before its socket dropped or went silent. Close the stale
+    // link immediately so no pending or new read hangs for 22-30 s, and skip
+    // slow-link drop penalties and error-banner noise.
+    this.pool.onHostGoingAwayChange?.((targetId, goingAway) => {
+      const target = this.registry.get(targetId);
+      if (!target || this.manuallyDisconnectedTargetIds.has(targetId)) return;
+      if (!goingAway) {
+        this.mergeStatus(targetId, { hostGoingAway: null });
+        return;
+      }
+      this.options.logger?.info("remote.host_going_away", { targetId, reason: goingAway.reason });
+      this.mergeStatus(targetId, { hostGoingAway: goingAway });
+      if (goingAway.reason === "cloud_rest") {
+        this.restAsleep(target);
+        return;
+      }
+      if (goingAway.reason === "sleep") {
+        void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+          this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+        });
+        this.endDropRecovery(targetId);
+        this.automaticReconnectFailuresByTargetId.delete(targetId);
+        this.mergeStatus(targetId, {
+          state: "idle",
+          lastError: null,
+          recovery: null,
+          hostGoingAway: goingAway,
+        });
+        this.hostReturnWatches.start(target.id);
+        return;
+      }
+      // `quit` / `drain`: close the dying link now so pending reads fail fast
+      // and normal recovery watches for the brain's return without counting as
+      // a slow-link network drop.
+      void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+        this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+      });
+      const { recovery } = this.beginRecoveryAfterDrop(target);
+      this.mergeStatus(targetId, {
+        state: "error",
+        ...errorStatusPatch(
+          new Error(describeHostGoingAway(target.name, goingAway.reason)),
+          describeHostGoingAway(target.name, goingAway.reason),
+        ),
+        lastAttemptedAt: Date.now(),
+        recovery,
+        hostGoingAway: goingAway,
+      });
     });
     this.pool.onEntryEvicted((targetId, error) => {
       const current = this.statusById.get(targetId);
@@ -1001,7 +1060,7 @@ export class RemoteConnectionService {
       if (!target) continue;
       this.bumpDisconnectGeneration(targetId);
       this.clearHostUpdatingExpiry(targetId);
-      this.mergeStatus(targetId, { state: "idle", lastError: null, hostUpdating: null });
+      this.mergeStatus(targetId, { state: "idle", lastError: null, hostUpdating: null, hostGoingAway: null });
       this.clearAutomaticReconnectState(targetId);
       if (
         shouldAutoconnectTarget(target)
@@ -1538,6 +1597,7 @@ export class RemoteConnectionService {
           ...(status.hostStorageWait && status.state === "connected" ? { hostStorageWait: status.hostStorageWait } : {}),
           // Kept through the drop an update causes, never past its platform limit.
           ...(this.liveHostUpdating(status, target) ? { hostUpdating: status.hostUpdating } : {}),
+          ...(status.hostGoingAway ? { hostGoingAway: status.hostGoingAway } : {}),
           reconnectBlocked: this.isManuallyDisconnected(target) ? "disconnected" : null,
           ...(this.asleepChecks.isResting(target.id) ? { cloudResting: true as const } : {}),
           ...(status.disconnectedAt != null && !held ? { disconnectedAt: status.disconnectedAt } : {}),
@@ -1629,10 +1689,41 @@ export class RemoteConnectionService {
     options: RemoteConnectionConnectOptions = {},
   ): Promise<RemoteRuntimeConnectResult> {
     const inFlight = this.connectsInFlightById.get(targetId);
-    if (options.explicit !== true && inFlight && this.isDisconnectGenerationCurrent(targetId, inFlight.generation)) {
+    const explicit = options.explicit === true;
+    const background = options.background === true;
+    const canJoinInFlight = inFlight != null
+      && this.isDisconnectGenerationCurrent(targetId, inFlight.generation)
+      && (
+        !explicit
+        || background
+        // Two explicit Connect clicks on the same machine join the one wake & dial.
+        || (inFlight.explicit && !inFlight.background)
+      );
+    if (canJoinInFlight) {
+      if (explicit && !background) {
+        // A second explicit Connect press joins the same wake/dial instead of
+        // spawning a duplicate, while resetting the "still trying" deadline so
+        // the earlier press's timer cannot expire this fresh click early.
+        inFlight.resetConnectingDeadline?.();
+      }
       return await inFlight.promise;
     }
-    const record = { generation: this.getDisconnectGeneration(targetId), promise: this.connectOnce(targetId, options) };
+    const record: {
+      generation: number;
+      explicit: boolean;
+      background: boolean;
+      promise: Promise<RemoteRuntimeConnectResult>;
+      resetConnectingDeadline: (() => void) | null;
+    } = {
+      generation: this.getDisconnectGeneration(targetId),
+      explicit,
+      background,
+      promise: null as unknown as Promise<RemoteRuntimeConnectResult>,
+      resetConnectingDeadline: null,
+    };
+    record.promise = this.connectOnce(targetId, options, (reset) => {
+      record.resetConnectingDeadline = reset;
+    });
     this.connectsInFlightById.set(targetId, record);
     try {
       return await record.promise;
@@ -1644,6 +1735,7 @@ export class RemoteConnectionService {
   private async connectOnce(
     targetId: string,
     options: RemoteConnectionConnectOptions,
+    registerDeadlineReset?: (reset: () => void) => void,
   ): Promise<RemoteRuntimeConnectResult> {
     const target = this.requireTarget(targetId);
     // Taken before the first await so a cancel (disconnect or remove) that
@@ -1712,20 +1804,35 @@ export class RemoteConnectionService {
       return timer;
     };
     let connectingDeadline = quietRedial || reusesOpenLink ? null : armConnectingDeadline(CONNECTING_STATUS_DEADLINE_MS);
+    let connectingDeadlineEndsAt = connectingDeadline ? Date.now() + CONNECTING_STATUS_DEADLINE_MS : 0;
     // A Mac this connect starts: "connecting" holds for its start request and its minutes to come up.
     let macStartDeadline = false;
     const holdForMacStart = () => {
       if (macStartDeadline || !connectingDeadline) return;
       macStartDeadline = true;
       clearTimeout(connectingDeadline);
-      connectingDeadline = armConnectingDeadline(wokenConnectingDeadlineMs(true) + CLOUD_WAKE_START_MS - (Date.now() - connectingSince));
+      const ms = wokenConnectingDeadlineMs(true) + CLOUD_WAKE_START_MS - (Date.now() - connectingSince);
+      connectingDeadlineEndsAt = Date.now() + ms;
+      connectingDeadline = armConnectingDeadline(ms);
     };
     // A Linux computer this connect woke: "connecting" holds for its minutes to come up, from the wake's answer.
     const holdForWokenComputer = () => {
       if (macStartDeadline || !connectingDeadline) return;
       clearTimeout(connectingDeadline);
-      connectingDeadline = armConnectingDeadline(wokenConnectingDeadlineMs(false));
+      const ms = wokenConnectingDeadlineMs(false);
+      connectingDeadlineEndsAt = Date.now() + ms;
+      connectingDeadline = armConnectingDeadline(ms);
     };
+    registerDeadlineReset?.(() => {
+      if (!this.isDisconnectGenerationCurrent(target.id, disconnectGeneration)) return;
+      if (this.latestConnectAttemptById.get(target.id) !== attempt) return;
+      if (connectingDeadline) clearTimeout(connectingDeadline);
+      this.mergeStatus(target.id, { state: "connecting", lastAttemptedAt: Date.now(), lastError: null });
+      const remainingMs = Math.max(0, connectingDeadlineEndsAt - Date.now());
+      const nextMs = Math.max(CONNECTING_STATUS_DEADLINE_MS, remainingMs);
+      connectingDeadlineEndsAt = Date.now() + nextMs;
+      connectingDeadline = armConnectingDeadline(nextMs);
+    });
     try {
       // Asked even with a pool entry: a sleeping box's relay tunnel can look
       // open until a call times out. Only cloud boxes cost a lookup.
