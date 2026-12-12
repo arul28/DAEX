@@ -160,7 +160,7 @@ export type GithubStackMergeDeps = {
 export function createGithubStackMerge(deps: GithubStackMergeDeps) {
   const { githubService, logger } = deps;
   /** Deduplicates background pollers when a 409 attaches to an already-running merge. */
-  const activeBackgroundPolls = new Map<string, Promise<void>>();
+  const activeBackgroundPolls = new Map<string, Promise<AsyncMergeResult>>();
 
   /**
    * Clean up after a stack merge. Lighter than a single-PR merge's cleanup:
@@ -765,38 +765,43 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
     if (first.status !== "pending") return await settle(first);
 
     // Still running. Answer now, and keep polling so the cleanup still runs.
-    // Deduplicate by repo+stack+uuid so attaching via 409 to an already-running
-    // merge never spawns a second concurrent `pollMerge` / `finishMerge`.
+    // Deduplicate the GitHub poll loop by repo+stack+uuid while still attaching
+    // every waiting caller's own `settle(final)` so later operations complete cleanly.
     const pollKey = first.uuid
       ? `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${stackNumber}:${first.uuid}`
       : null;
-    if (!pollKey || !activeBackgroundPolls.has(pollKey)) {
-      const bgPoll = pollMerge(repo, prNumber, first, Date.now() + BACKGROUND_WAIT_MS)
-        .then(async (final) => {
-          if (final.status !== "pending") {
-            await settle(final);
-            return;
-          }
-          // The outcome is unknown, so this is not a failure. GitHub can still
-          // finish the merge after ADE stops polling; leave the operation open
-          // (as the app-quit path above does) and let the PR poller show the
-          // merged or unmerged state when GitHub settles.
-          logger.warn("prs.stack_merge_background_wait_exhausted", {
-            stackNumber,
-            stackPrNumbers,
-            asyncMergeUuid: final.uuid,
-          });
-        })
-        .catch((error) => {
-          logger.warn("prs.stack_merge_background_poll_failed", { stackNumber, error: getErrorMessage(error) });
-        })
-        .finally(() => {
-          if (pollKey && activeBackgroundPolls.get(pollKey) === bgPoll) {
+    let sharedPoll = pollKey ? activeBackgroundPolls.get(pollKey) ?? null : null;
+    if (!sharedPoll) {
+      const createdPoll = pollMerge(repo, prNumber, first, Date.now() + BACKGROUND_WAIT_MS);
+      sharedPoll = createdPoll;
+      if (pollKey) {
+        activeBackgroundPolls.set(pollKey, createdPoll);
+        void createdPoll.finally(() => {
+          if (activeBackgroundPolls.get(pollKey) === createdPoll) {
             activeBackgroundPolls.delete(pollKey);
           }
         });
-      if (pollKey) activeBackgroundPolls.set(pollKey, bgPoll);
+      }
     }
+    void sharedPoll
+      .then(async (final) => {
+        if (final.status !== "pending") {
+          await settle(final);
+          return;
+        }
+        // The outcome is unknown, so this is not a failure. GitHub can still
+        // finish the merge after ADE stops polling; leave the operation open
+        // (as the app-quit path above does) and let the PR poller show the
+        // merged or unmerged state when GitHub settles.
+        logger.warn("prs.stack_merge_background_wait_exhausted", {
+          stackNumber,
+          stackPrNumbers,
+          asyncMergeUuid: final.uuid,
+        });
+      })
+      .catch((error) => {
+        logger.warn("prs.stack_merge_background_poll_failed", { stackNumber, error: getErrorMessage(error) });
+      });
     return await settle(first);
   };
 

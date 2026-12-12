@@ -163,6 +163,12 @@ export function createLaneWorktreeLockService({
   logger?: Pick<Logger, "debug" | "warn"> | null;
 }) {
   function getByKey(worktreeKey: string): LaneWorktreeLockRow | null {
+    if (process.platform === "win32") {
+      return db.get<LaneWorktreeLockRow>(
+        "select * from lane_worktree_locks where worktree_key = ? or lower(worktree_key) = ? limit 1",
+        [worktreeKey, worktreeKey.toLowerCase()],
+      );
+    }
     return db.get<LaneWorktreeLockRow>(
       "select * from lane_worktree_locks where worktree_key = ? limit 1",
       [worktreeKey],
@@ -244,11 +250,15 @@ export function createLaneWorktreeLockService({
     try {
       const existing = getByKey(key);
       if (existing && isExpired(existing, atMs)) {
-        db.run("delete from lane_worktree_locks where worktree_key = ?", [key]);
+        db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       } else if (existing && !ownerMatches(existing, args)) {
         const blocker = formatLaneWorktreeLockBlocker(rowToLock(existing));
         db.run("commit");
         throw new LaneWorktreeLockedError(blocker);
+      } else if (existing && existing.worktree_key !== key) {
+        // Migrate a legacy mixed-case Windows row to the normalized lowercase key
+        // inside the same transaction so only one canonical row exists.
+        db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       }
 
       const token = existing && !isExpired(existing, atMs) && ownerMatches(existing, args)

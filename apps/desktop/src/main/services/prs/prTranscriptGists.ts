@@ -43,12 +43,20 @@ function sanitizeForGist(text: string, localRoots: readonly string[]): string {
   return redactSecrets(sanitizeLocalPaths(text, localRoots));
 }
 
-export function formatPrTranscriptGistMarkdown(context: PrTranscriptGistContext): string {
+function localRootsForContext(context: {
+  worktreePath?: string | null;
+  projectRoot?: string | null;
+}): string[] {
   const localRoots: string[] = [];
   if (context.worktreePath) localRoots.push(context.worktreePath);
   if (context.projectRoot) localRoots.push(context.projectRoot);
   const home = os.homedir();
   if (home) localRoots.push(home);
+  return localRoots;
+}
+
+export function formatPrTranscriptGistMarkdown(context: PrTranscriptGistContext): string {
+  const localRoots = localRootsForContext(context);
 
   const sessionTitle = sanitizeForGist(inlineText(context.session.title) || defaultSessionTitle(context.session), localRoots);
   const laneLabel = sanitizeForGist(inlineText(context.laneName) || context.laneId, localRoots);
@@ -90,14 +98,25 @@ export function transcriptGistDescription(context: {
   repoOwner: string;
   repoName: string;
   prNumber: number;
+  projectRoot?: string | null;
+  worktreePath?: string | null;
   session: Pick<AgentChatSessionSummary, "title" | "sessionId">;
 }): string {
-  const title = redactSecrets(inlineText(context.session.title) || context.session.sessionId);
+  const title = sanitizeForGist(
+    inlineText(context.session.title) || context.session.sessionId,
+    localRootsForContext(context),
+  );
   return `${BRAND.NAME} chat transcript for ${context.repoOwner}/${context.repoName}#${context.prNumber}: ${title}`;
 }
 
-export function transcriptGistLinkTitle(session: Pick<AgentChatSessionSummary, "title" | "provider" | "sessionId">): string {
-  const title = inlineText(session.title) || defaultSessionTitle(session);
+export function transcriptGistLinkTitle(
+  session: Pick<AgentChatSessionSummary, "title" | "provider" | "sessionId">,
+  context: { projectRoot?: string | null; worktreePath?: string | null } = {},
+): string {
+  const title = sanitizeForGist(
+    inlineText(session.title) || defaultSessionTitle(session),
+    localRootsForContext(context),
+  );
   const provider = inlineText(session.provider);
   return provider ? `${title} (${provider})` : title;
 }

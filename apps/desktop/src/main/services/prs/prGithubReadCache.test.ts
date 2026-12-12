@@ -165,7 +165,7 @@ describe("PR security & resilience contracts", () => {
       exportedAt: "2026-12-12T00:00:00.000Z",
       session: {
         sessionId: "sess-1",
-        title: `Fix auth token ${ghToken}`,
+        title: `Fix auth token ${ghToken} in ${worktreePath}/src/auth.ts`,
         provider: "codex",
         model: "gpt-5",
       } as any,
@@ -201,6 +201,10 @@ describe("PR security & resilience contracts", () => {
     const desc = transcriptGistDescription(context);
     expect(desc).not.toContain(ghToken);
     expect(desc).not.toContain(openaiKey);
+    expect(desc).not.toContain(worktreePath);
+    expect(desc).not.toContain(projectRoot);
+    expect(desc).not.toContain(home);
+    expect(desc).toContain("<workspace>/src/auth.ts");
   });
 
   it("engages Tier 3 merge_state / unavailable when rulesets are empty and classic branch protection returns 403", async () => {

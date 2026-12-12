@@ -237,6 +237,7 @@ async function describeUnsavedSubmoduleWork(
   depth = 0,
   mode: RepoWorkMode = "any-doubt",
 ): Promise<string | null> {
+  const registeredSubmodulePaths = new Set<string>();
   const candidateRelPaths = new Set<string>();
   if (fs.existsSync(path.join(repoPath, ".gitmodules"))) {
     const listed = await runGit(
@@ -251,7 +252,10 @@ async function describeUnsavedSubmoduleWork(
       for (const record of listed.stdout.split("\0")) {
         const newline = record.indexOf("\n");
         const relPath = newline >= 0 ? record.slice(newline + 1) : "";
-        if (relPath) candidateRelPaths.add(relPath);
+        if (relPath) {
+          registeredSubmodulePaths.add(relPath);
+          candidateRelPaths.add(relPath);
+        }
       }
     }
   }
@@ -262,6 +266,8 @@ async function describeUnsavedSubmoduleWork(
 
   const realRepoPath = realPathOrNull(repoPath) ?? repoPath;
   for (const relPath of candidateRelPaths) {
+    const isRegisteredSubmodule = registeredSubmodulePaths.has(relPath);
+    const repoLabel = isRegisteredSubmodule ? `submodule ${relPath}` : `git repository ${relPath}`;
     const submodulePath = path.resolve(repoPath, relPath);
     // `path = .` names the lane itself, and a path outside it is not a
     // submodule of this lane.
@@ -297,7 +303,7 @@ async function describeUnsavedSubmoduleWork(
     const pinned = mode === "found"
       ? (await runGit(["rev-parse", "--verify", "--quiet", `HEAD:${relPath}`], { cwd: repoPath, timeoutMs })).stdout.trim() || null
       : null;
-    const work = await describeRepoWork(submodulePath, `submodule ${relPath}`, timeoutMs, depth, mode, pinned);
+    const work = await describeRepoWork(submodulePath, repoLabel, timeoutMs, depth, mode, pinned);
     if (work) return work;
   }
   return null;

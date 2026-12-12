@@ -614,12 +614,14 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         .filter((pr): pr is PrSummary => Boolean(pr && !pr.unmapped && (pr.state === "open" || pr.state === "draft")))
         .map((pr) => pr.id),
     )];
-    let batchRefreshed = false;
+    const refreshedPrIds = new Set<string>();
     if (openBatchPrIds.length > 0) {
       try {
         const refreshed = await prService.refresh({ prIds: openBatchPrIds, invalidateCache: false });
-        for (const entry of refreshed) prs.set(entry.id, entry);
-        batchRefreshed = true;
+        for (const entry of refreshed) {
+          prs.set(entry.id, entry);
+          refreshedPrIds.add(entry.id);
+        }
       } catch (error) {
         logger.debug("prs.watch_refresh_failed", { prIds: openBatchPrIds, error: getErrorMessage(error) });
       }
@@ -637,7 +639,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         }
         inFlight.add(record.id);
         try {
-          await runPass(record, prs, options.force === true, batchRefreshed);
+          await runPass(record, prs, options.force === true, refreshedPrIds.has(record.prId));
         } catch (error) {
           logger.warn("prs.watch_pass_failed", { watchId: record.id, error: getErrorMessage(error) });
         } finally {

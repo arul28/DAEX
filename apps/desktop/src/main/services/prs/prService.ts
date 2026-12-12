@@ -2168,6 +2168,8 @@ export function createPrService({
             repoOwner: args.repo.owner,
             repoName: args.repo.name,
             prNumber: args.prNumber,
+            projectRoot,
+            worktreePath: args.lane.worktreePath,
             session,
           }),
           files: {
@@ -2176,7 +2178,7 @@ export function createPrService({
         });
         if (!gist.htmlUrl) continue;
         links.push({
-          title: transcriptGistLinkTitle(session),
+          title: transcriptGistLinkTitle(session, { projectRoot, worktreePath: args.lane.worktreePath }),
           url: gist.htmlUrl,
           provider: session.provider,
           entryCount: entries.length,
