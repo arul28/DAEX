@@ -887,7 +887,12 @@ describe("createAgentChatService", () => {
       }
       await flushAllQueuedTranscriptWrites();
       first.sessionService.end({ sessionId, status: "detached" });
-      const restarted = createService({ onEvent, sessionService: first.sessionService, laneService: first.laneService }).service;
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      let lowDisk = false;
+      const canPerform = vi.fn(() => ({ allowed: !lowDisk, state: lowDisk ? "exhausted" : "ok" }));
+      const restarted = createService({
+        onEvent, sessionService: first.sessionService, laneService: first.laneService, diskPressureMonitor: { canPerform },
+      }).service;
       await expect(restarted.messageSession(note)).resolves.toMatchObject({ delivery: "queued" });
       await restarted.messageSession({ ...note, kind: "queue", clientSendId: "two", text: "Report two" });
       const messages = () => events.flatMap(({ sessionId: id, event }) =>
@@ -900,7 +905,16 @@ describe("createAgentChatService", () => {
       for (const [index, text] of ["Report one", "Report two"].entries()) {
         await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
           event.sessionId === sessionId && event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === `turn-${index + 2}`);
+        canPerform.mockClear();
+        lowDisk = index === 0;
         mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: `turn-${index + 2}`, status: "completed" } } });
+        if (lowDisk) {
+          await vi.waitFor(() => expect(canPerform).toHaveBeenCalledWith("chat_turn"));
+          expect(messages()).toHaveLength(2);
+          lowDisk = false;
+          // The parent stays idle. No new message or turn end triggers a retry.
+          await vi.advanceTimersByTimeAsync(30_000);
+        }
         await vi.waitFor(() => expect(messages()[index + 2]).toMatchObject({
           text: expect.stringContaining(text), metadata: note.metadata, clientSendId: expect.stringMatching(/^child-note:/),
         }));

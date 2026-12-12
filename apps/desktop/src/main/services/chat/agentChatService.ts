@@ -6716,6 +6716,7 @@ const CTO_INTERIM_REPLY_MAX_CHARS = 600;
 type ManagedChatSession = {
   deferredChildNotes?: DeferredChildNote[];
   deliveringChildNote?: boolean;
+  retryChildNote?: boolean;
   deliveredChildNoteIds?: Set<string>;
   /**
    * The model the chat's open copies were last told (`sessionModelKey`). Set
@@ -83481,6 +83482,11 @@ export function createAgentChatService(args: {
       || hasTurnStartInFlight(sessionId) || usageLimitHoldsQueue(managed)) return;
     const row = sessionService.get(sessionId);
     if (!row || row.archivedAt || row.status !== "running" || chatOwnedByAnotherBrain(sessionId)) return;
+    // A failed preflight (for example low disk space) starts no turn,
+    // so there may be no next idle event. Keep this attempt eligible for
+    // the existing service sweep until its transcript write succeeds.
+    managed.retryChildNote = true;
+    if (diskPressureMonitor?.canPerform("chat_turn").allowed === false) return;
     assertChatNotMovingAway(sessionId, "message_session");
     managed.deliveringChildNote = true;
     const pendingTurnStart = claimPendingTurnStartHandle(sessionId);
@@ -83493,6 +83499,7 @@ export function createAgentChatService(args: {
       }, { awaitDispatch: true, pendingTurnStart });
       if (!managed.deliveredChildNoteIds?.has(next.id)) return;
       await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${sessionId}.jsonl`), { throwOnError: true });
+      managed.retryChildNote = false;
       managed.deferredChildNotes?.shift();
       persistChatState(managed, { sync: true });
       scheduleChildNotes(managed);
@@ -96775,6 +96782,9 @@ export function createAgentChatService(args: {
       exemptionStale: boolean;
     }> = [];
     for (const [, managed] of managedSessions) {
+      // The provider might never have started. Re-enter the normal queue
+      // checks even in that case, and never bypass a new question.
+      if (managed.retryChildNote && !managed.deliveringChildNote) scheduleChildNotes(managed);
       if (!managed.runtime || managed.closed) continue;
       if (isRuntimeProtectedFromIdleReap(managed, now)) continue;
       const silentForMs = now - managed.lastActivityTimestamp;
