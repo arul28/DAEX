@@ -202,7 +202,7 @@ export function AppleIdSignInFlow({
         if (!cancelled) {
           void api.appleIdCancel?.(sessionId).catch(() => undefined);
           clearSecrets();
-          setLocalError(err instanceof Error ? err.message : "Sign-in stopped unexpectedly.");
+          setLocalError(err instanceof Error && err.message ? err.message : "Sign-in stopped unexpectedly.");
           setSnapshot(null);
         }
       }
@@ -270,7 +270,7 @@ export function AppleIdSignInFlow({
       }
       if (!mountedRef.current || opGenRef.current !== gen) return;
       clearSecrets();
-      setLocalError(err instanceof Error ? err.message : "Could not start Apple sign-in.");
+      setLocalError(err instanceof Error && err.message ? err.message : "Could not start Apple sign-in.");
     } finally {
       if (mountedRef.current && opGenRef.current === gen) {
         setSubmitting(false);
@@ -296,7 +296,7 @@ export function AppleIdSignInFlow({
       applySnapshot(next);
     } catch (err) {
       if (!mountedRef.current || opGenRef.current !== gen) return;
-      setLocalError(err instanceof Error ? err.message : "Could not verify that code.");
+      setLocalError(err instanceof Error && err.message ? err.message : "Could not verify that code.");
     } finally {
       if (mountedRef.current && opGenRef.current === gen) {
         setSubmitting(false);
@@ -377,33 +377,33 @@ export function AppleIdSignInFlow({
     if (shownError && !submitting) passwordRef.current?.focus();
   }, [shownError, submitting]);
   const alert = shownError ? (
-        <div className="ade-asc-error-box" role="alert" data-testid="asc-apple-error">
-          <span className="ade-asc-error-text">
-            <WarningCircle size={14} weight="fill" className="ade-asc-error-icon" />
-            <span>{shownError}</span>
-          </span>
-          {expired && active ? (
-            <button type="button" className="ade-asc-secondary" onClick={reset}>Sign in again</button>
-          ) : null}
-          {suggestP8 && onSwitchToManual ? (
-            <button
-              type="button"
-              className="ade-asc-secondary ade-asc-secondary-sm"
-              onClick={() => {
-                const prefill = snapshot?.createdKey
-                  ? { keyId: snapshot.createdKey.keyId, issuerId: snapshot.createdKey.issuerId }
-                  : snapshot?.issuerId
-                    ? { issuerId: snapshot.issuerId }
-                    : undefined;
-                reset();
-                onSwitchToManual(prefill);
-              }}
-            >
-              Use .p8 key
-            </button>
-          ) : null}
-        </div>
-      ) : null;
+    <div className="ade-asc-error-box" role="alert" data-testid="asc-apple-error">
+      <span className="ade-asc-error-text">
+        <WarningCircle size={14} weight="fill" className="ade-asc-error-icon" />
+        <span>{shownError}</span>
+      </span>
+      {expired && active ? (
+        <button type="button" className="ade-asc-secondary" onClick={reset}>Sign in again</button>
+      ) : null}
+      {suggestP8 && onSwitchToManual ? (
+        <button
+          type="button"
+          className="ade-asc-secondary ade-asc-secondary-sm"
+          onClick={() => {
+            const prefill = snapshot?.createdKey
+              ? { keyId: snapshot.createdKey.keyId, issuerId: snapshot.createdKey.issuerId }
+              : snapshot?.issuerId
+                ? { issuerId: snapshot.issuerId }
+                : undefined;
+            reset();
+            onSwitchToManual(prefill);
+          }}
+        >
+          Use .p8 key
+        </button>
+      ) : null}
+    </div>
+  ) : null;
   const revocation = "Revoke it anytime in App Store Connect under Users and Access → Integrations.";
   if (!canUseAppleId) {
     return (
@@ -568,7 +568,7 @@ export function AppleIdSignInFlow({
             </p>
             <button type="button" className="ade-asc-primary" disabled={submitting || disabled || expired}
               onClick={() => void pickTeam(team.publicProviderId)}>
-              {submitting ? "Checking keys…" : "Allow and continue with " + team.name}
+              {submitting ? "Checking keys…" : "Allow Admin access"}
             </button>
           </>
         )}

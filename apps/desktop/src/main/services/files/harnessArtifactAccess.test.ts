@@ -31,7 +31,7 @@ describe("harnessArtifactAccess security boundary", () => {
     await fsp.writeFile(path.join(chatSessionsDir, "other.json"), JSON.stringify({
       sessionId: "other", laneId: "lane", provider: "claude", sdkSessionId: "sdk-1",
     }));
-    const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/g, "-"));
+    const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/gu, "-"));
     await fsp.mkdir(dir, { recursive: true });
     await fsp.writeFile(path.join(dir, "sdk-1.jsonl"), JSON.stringify({
       sessionId: "sdk-1", cwd: outsideDir, slug: "big", message: "See ~/.claude/plans/unrelated.md",
@@ -77,10 +77,9 @@ describe("harnessArtifactAccess security boundary", () => {
     await expect(read(own, { laneId: "sibling" })).rejects.toThrow(/outside allowed/);
     await expect(read(own, { sessionId: "other" })).rejects.toThrow(/outside allowed/);
     await expect(read(foreign)).rejects.toThrow(/outside allowed/);
-    await fsp.symlink(path.dirname(foreign), path.join(brain, "alias"), "dir");
-    await expect(read(path.join(brain, "alias", "notes.md"))).rejects.toThrow(/outside allowed/);
-    await fsp.writeFile(path.join(fakeHome, ".claude", "plans", "unrelated.md"), "foreign");
-    await expect(read("~/.claude/plans/unrelated.md", { sessionId: "other" })).rejects.toThrow(/outside allowed/);
+    await fsp.rename(path.dirname(own), path.join(brain, "saved"));
+    await fsp.symlink(path.dirname(foreign), path.dirname(own), "dir");
+    await expect(read(own)).rejects.toThrow(/outside allowed/);
   });
 
   it("blocks .system_generated, .user_uploaded, dotfiles, nested subdirs, and non-markdown extensions", async () => {
@@ -134,6 +133,20 @@ describe("harnessArtifactAccess security boundary", () => {
     } finally {
       await fsp.rm(redirectedHome, { recursive: true, force: true });
     }
+  });
+
+  it("retains Claude plan ownership across a large tool result without trusting a mentioned path", async () => {
+    const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/gu, "-"));
+    const message = "See ~/.claude/plans/unrelated.md " + "a".repeat(512 * 1024);
+    await fsp.appendFile(path.join(dir, "sdk-1.jsonl"), "\n" + JSON.stringify({ message }));
+    const read = (name: string) => readAllowedHarnessArtifact("~/.claude/plans/" + name, {
+      owner: { ...owner(), sessionId: "other" }, homeDir: fakeHome,
+    });
+    for (const name of ["big.md", "unrelated.md"]) {
+      await fsp.writeFile(path.join(fakeHome, ".claude", "plans", name), name);
+    }
+    await expect(read("big.md")).resolves.toMatchObject({ content: "big.md" });
+    await expect(read("unrelated.md")).rejects.toThrow(/outside allowed/);
   });
 
   it("caps read size and marks truncated files", async () => {

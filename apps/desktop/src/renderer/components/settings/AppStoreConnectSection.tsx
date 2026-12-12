@@ -74,6 +74,7 @@ export function AppStoreConnectSection() {
   const [addingTeam, setAddingTeam] = useState(false);
   const [managing, setManaging] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [pendingCancels, setPendingCancels] = useState(0);
   const [manualOpen, setManualOpen] = useState(false);
   const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
 
@@ -187,7 +188,7 @@ export function AppStoreConnectSection() {
               type="button"
               className="ade-modern-btn"
               data-size="sm"
-              disabled={busy != null}
+              disabled={busy != null || (Boolean(boundTeamId) && !activeTeam)}
               onClick={() => void run("verify", () => api.verify(activeTeam ? { teamId: activeTeam.id } : undefined), "Apple accepted the key.")}
             >
               {busy === "verify" ? <CircleNotch size={12} className="motion-safe:animate-spin" /> : <ArrowsClockwise size={12} />}
@@ -197,43 +198,45 @@ export function AppStoreConnectSection() {
               aria-expanded={managing} onClick={() => setManaging((open) => !open)}>
               {managing ? "Done" : "Manage connection"}
             </button>
-            {managing && <>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-size="sm"
-              data-variant="ghost"
-              disabled={busy != null}
-              onClick={() => {
-                setAddingTeam(true);
-                setManualOpen(!canAppleId);
-              }}
-            >
-              <Plus size={12} /> Add team
-            </button>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-size="sm"
-              data-variant="ghost"
-              disabled={busy != null}
-              onClick={() => {
-                void (async () => {
-                  const ok = await confirmDialog({
-                    title: multiTeam ? "Disconnect all teams?" : "Disconnect App Store Connect?",
-                    message: multiTeam
-                      ? "This removes all connected App Store Connect teams from your account."
-                      : "This removes your App Store Connect key from your account.",
-                    confirmLabel: disconnectTitle,
-                    destructive: true,
-                  });
-                  if (ok) await run("disconnect", () => api.disconnect(), "App Store Connect disconnected.");
-                })();
-              }}
-            >
-              <LinkBreak size={12} /> {disconnectTitle}
-            </button>
-            </>}
+            {managing && (
+              <>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-size="sm"
+                  data-variant="ghost"
+                  disabled={busy != null}
+                  onClick={() => {
+                    setAddingTeam(true);
+                    setManualOpen(!canAppleId);
+                  }}
+                >
+                  <Plus size={12} /> Add team
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-size="sm"
+                  data-variant="ghost"
+                  disabled={busy != null}
+                  onClick={() => {
+                    void (async () => {
+                      const ok = await confirmDialog({
+                        title: multiTeam ? "Disconnect all teams?" : "Disconnect App Store Connect?",
+                        message: multiTeam
+                          ? "This removes all connected App Store Connect teams from your account."
+                          : "This removes your App Store Connect key from your account.",
+                        confirmLabel: disconnectTitle,
+                        destructive: true,
+                      });
+                      if (ok) await run("disconnect", () => api.disconnect(), "App Store Connect disconnected.");
+                    })();
+                  }}
+                >
+                  <LinkBreak size={12} /> {disconnectTitle}
+                </button>
+              </>
+            )}
           </>
         ) : null}
         facts={facts}
@@ -311,7 +314,7 @@ export function AppStoreConnectSection() {
               const p8Form = (
                 <AppStoreConnectP8Form
                   variant="settings"
-                  busy={busy === "connect"}
+                  busy={busy === "connect" || pendingCancels > 0}
                   submitLabel={addingTeam ? "Verify and add team" : "Verify and connect"}
                   prefill={p8Prefill}
                   showTeamName={addingTeam || multiTeam}
@@ -329,7 +332,11 @@ export function AppStoreConnectSection() {
                       {!manualOpen && <AppleIdSignInFlow
                         variant="settings"
                         onSigningInChange={setSigningIn}
-                        disabled={busy != null}
+                        onCancelStarted={(promise) => {
+                          setPendingCancels((count) => count + 1);
+                          void promise.finally(() => setPendingCancels((count) => count - 1));
+                        }}
+                        disabled={busy != null || pendingCancels > 0}
                         onConnected={(nextStatus) => {
                           setStatus(nextStatus);
                           setAddingTeam(false);
@@ -346,6 +353,7 @@ export function AppStoreConnectSection() {
                         <button
                           type="button"
                           className="ade-asc-disclosure-trigger"
+                          disabled={busy != null || pendingCancels > 0}
                           aria-expanded={manualOpen}
                           data-testid="asc-settings-manual-toggle"
                           onClick={() => setManualOpen((prev) => !prev)}

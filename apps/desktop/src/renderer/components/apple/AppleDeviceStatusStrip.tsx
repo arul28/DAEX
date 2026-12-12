@@ -2,7 +2,6 @@ import { AppleLogo } from "../ui/appleIcons";
 import type { NoticeAction } from "../ui/notice";
 import { DeviceErrorStrip, DeviceNoticeStrip } from "../device/DeviceStatusStrip";
 import {
-  APPLE_WAKE_REFUSAL_CODE,
   describeAppleError,
   type AppleErrorAction,
   type AppleErrorDescription,
@@ -38,7 +37,7 @@ export function AppleDeviceStatusStrip({
   if (action && onAction) {
     const isBusy = busyAction === action;
     actions.push({
-      label: (error as { code?: string } | null)?.code === APPLE_WAKE_REFUSAL_CODE ? "Try again" : ACTION_LABEL[action],
+      label: described.wakeRefused ? "Try again" : ACTION_LABEL[action],
       onClick: () => onAction(action),
       disabled: isBusy,
       busy: isBusy,
@@ -51,7 +50,7 @@ export function AppleDeviceStatusStrip({
         icon={<AppleLogo size={13} />}
         sentence={described.sentence}
         actions={actions}
-        onDismiss={action === "wake" && (error as { code?: string } | null)?.code !== APPLE_WAKE_REFUSAL_CODE ? undefined : onDismiss}
+        onDismiss={action === "wake" && !described.wakeRefused ? undefined : onDismiss}
       />
     );
   }

@@ -1,8 +1,8 @@
 import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
-import path from "node:path";
 import {
   HARNESS_ARTIFACT_ALLOWED_EXTENSIONS,
   isSafeHarnessArtifactSegment,
@@ -216,29 +216,25 @@ type ArtifactOwner = {
 // slug is evidence of ownership. A path appearing in a message is not.
 async function ownsClaudePlan(home: string, cwd: string, thread: string, filename: string): Promise<boolean> {
   if (!/^[\w-]+$/.test(thread)) return false;
-  const relative = path.join(".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), thread + ".jsonl");
+  const { claudeProjectSlugForCwd } = await import("../externalSessions/discoveryUtils");
+  const relative = path.join(".claude", "projects", claudeProjectSlugForCwd(cwd), thread + ".jsonl");
   const log = path.join(home, relative);
+  const stat = await fsp.lstat(log);
+  if (!stat.isFile() || stat.nlink !== 1) return false;
   if (!sameCanonicalPath(await fsp.realpath(log), path.join(await fsp.realpath(home), relative), process.platform)) return false;
-  const file = await fsp.open(log, "r");
-  try {
-    if (!(await file.stat()).isFile()) return false;
-    // Bound work even for very long sessions. Slugs are repeated on messages.
-    const bytes = Buffer.alloc(256 * 1024);
-    const size = (await file.stat()).size;
-    const start = Math.max(0, size - bytes.length);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
-    for (const line of bytes.toString("utf8", 0, bytesRead).split("\n").slice(start ? 1 : 0)) {
-      if (!line.includes('"slug"')) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.sessionId === thread && entry.cwd === cwd && typeof entry.slug === "string"
-          && entry.slug === path.parse(filename).name) return true;
-      } catch { /* incomplete record */ }
-    }
-    return false;
-  } finally {
-    await file.close();
+
+  // Stream complete records with bounded memory and stop on the first match.
+  // A large tool result at EOF must not hide an earlier session slug.
+  const { readJsonlLines } = await import("../usage/ledgers/ledgerScanCore");
+  const slug = path.parse(filename).name;
+  for await (const line of readJsonlLines(log)) {
+    if (!line.includes('"slug"') || !line.includes(slug)) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.sessionId === thread && entry.cwd === cwd && entry.slug === slug) return true;
+    } catch { /* A provider can still be writing the final record. */ }
   }
+  return false;
 }
 
 async function chatOwnsArtifact(candidate: LexicalArtifactCandidate, owner: ArtifactOwner): Promise<boolean> {
@@ -246,6 +242,8 @@ async function chatOwnsArtifact(candidate: LexicalArtifactCandidate, owner: Arti
   if (typeof sessionId !== "string" || !/^[\w-]+$/.test(sessionId)) return false;
   const { chatSessionsDir } = resolveAdeLayout(projectRoot);
   const metadata = path.join(chatSessionsDir, sessionId + ".json");
+  const stat = await fsp.lstat(metadata);
+  if (!stat.isFile() || stat.nlink !== 1) return false;
   const canonicalRoot = await fsp.realpath(projectRoot);
   if (!sameCanonicalPath(await fsp.realpath(metadata), path.join(canonicalRoot, path.relative(projectRoot, metadata)), candidate.platform)) return false;
   const record = JSON.parse(await fsp.readFile(metadata, "utf8"));

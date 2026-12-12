@@ -41,12 +41,12 @@ export function HarnessArtifactPreviewModal() {
       return;
     }
 
-    if (!request.workspaceId || !request.sessionId) {
+    if (!request.pin || !request.workspaceId || !request.sessionId) {
       setLoading(false);
       setError("Open this artifact from its original project chat.");
       return;
     }
-    void reader({ path: request.path, workspaceId: request.workspaceId, sessionId: request.sessionId }, request.pin ?? null).then(
+    void reader({ path: request.path, workspaceId: request.workspaceId, sessionId: request.sessionId }, request.pin).then(
       (result) => {
         if (cancelled) return;
         setArtifact(result);
@@ -126,7 +126,7 @@ export function HarnessArtifactPreviewModal() {
             {error}
           </div>
         ) : artifact ? (
-          <div className="space-y-3">
+          <div className="space-y-3 pb-4">
             {artifact.truncated ? (
               <div className="rounded-md border border-border/60 bg-fg/[0.03] px-3 py-1.5 text-[11.5px] text-muted-fg">
                 Showing the first 2 MB of this file.
