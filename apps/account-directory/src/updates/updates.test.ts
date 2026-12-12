@@ -20,6 +20,7 @@ import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { syncAutoRingRelease } from "./ringLayerOffers";
 import { setAccountUpdateTrack } from "./rolloutRings";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -550,6 +551,26 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const late = (await (await sync("founder", "1.2.144-beta.9", 1002144009)).json()) as { pinned: unknown[]; changed: unknown[] };
     expect(late).toMatchObject({ pinned: [], changed: [] });
     expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.1", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+    // A job that loses every race for a pin (another job keeps moving it
+    // between the read and the write) never commits its offer beside it.
+    let raced = 0;
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        raced += 1;
+        h.exec("update update_rings set target_version = ? where ring_name = 'founder' and platform = 'darwin'", `1.2.145-beta.${raced + 1}`);
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const lost = await syncAutoRingRelease(racingDb, {
+      track: "beta", ringName: "founder", targetVersion: "1.2.146-beta.1", platforms: platforms("1.2.146-beta.1"),
+      offer: offer("1.2.146-beta.1", 1002146001), now: NOW,
+    });
+    expect(raced).toBe(3);
+    expect(lost.changed).toEqual([]);
+    expect(lost.pinned.map((p) => p.platform).sort()).toEqual(["*", "linux-x64"]);
+    expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.4", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+
     // The rings it must never touch are exactly as they were.
     expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
   });

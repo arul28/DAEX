@@ -4548,7 +4548,10 @@ describe("autoUpdateService fast signed layers", () => {
     mediaCacheHit: true,
   };
 
-  function makeService(fastLayer: NonNullable<Parameters<typeof createAutoUpdateService>[0]["fastLayer"]>) {
+  function makeService(
+    fastLayer: NonNullable<Parameters<typeof createAutoUpdateService>[0]["fastLayer"]>,
+    extra: Partial<Parameters<typeof createAutoUpdateService>[0]> = {},
+  ) {
     const updater = Object.assign(new FakeAutoUpdater(), {
       requestHeaders: null as Record<string, string> | null,
       downloadUpdate: vi.fn(async () => undefined),
@@ -4578,9 +4581,32 @@ describe("autoUpdateService fast signed layers", () => {
       fetchTrafficCopPolicyImpl: async () => policy,
       updater,
       fastLayer,
+      ...extra,
     });
     return { service, updater, globalStatePath };
   }
+
+  it("holds a fast layer for unsaved edits unless a person on this computer confirmed the loss", async () => {
+    const apply = vi.fn(async () => ({ ok: true }));
+    const { service } = makeService(
+      { checkAndStage: async () => ({ kind: "staged", staged }), prepare: async () => [], apply },
+      { criticalAutoApplyBlockers: [{ id: "unsaved_editors", check: () => ({ blocked: true, reason: "unsaved_files" }) }] },
+    );
+    await service.checkForUpdates({ userInitiated: true });
+    expect(service.getSnapshot()).toMatchObject({ status: "ready", updateKind: "layer_fast" });
+
+    // One-click apply, and a request from a phone or another machine (even one
+    // claiming confirmation): nobody here agreed to lose the edits.
+    await expect(service.quitAndInstall(true)).resolves.toBe(false);
+    await expect(service.quitAndInstall(true, { requestedRemotely: true, unsavedWorkConfirmed: true })).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(service.getSnapshot()).toMatchObject({ status: "ready", updateKind: "layer_fast" });
+
+    // The install dialog on this computer said unsaved edits may be lost.
+    await expect(service.quitAndInstall(true, { unsavedWorkConfirmed: true })).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledWith({ staged, automatic: false });
+    service.dispose();
+  });
 
   it("stages a fast layer instead of the full download and relaunches with the pending install recorded", async () => {
     const apply = vi.fn(async () => ({ ok: true }));
