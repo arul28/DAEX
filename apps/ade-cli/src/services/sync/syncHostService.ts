@@ -528,6 +528,33 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   // counters come from the host over `usage.getAdeStats`, which reads this
   // table locally.
   "lane_usage_tombstones",
+  // Desktop/runtime-only CRR tables with zero Swift read paths anywhere in
+  // `apps/ios/` (verified across the full iOS tree). Outbound filter only:
+  // ack watermarks still advance through filtered versions and older iOS
+  // builds stay compatible without touching CRR metadata.
+  "conflict_proposals",
+  "cto_flow_policies",
+  "cto_flow_policy_revisions",
+  "lane_branch_profiles",
+  "linear_dispatch_queue",
+  "linear_ingress_state",
+  "linear_issue_claims",
+  "linear_issue_snapshots",
+  "linear_sync_state",
+  "linear_workflow_run_steps",
+  "linear_workpads",
+  "model_picker_favorites",
+  "model_picker_recents",
+  "pack_heads",
+  "pack_versions",
+  "packs_index",
+  "phase_cards",
+  "phase_profiles",
+  "runtime_processes",
+  "test_runs",
+  "test_suites",
+  "worker_agent_revisions",
+  "worker_agent_task_sessions",
 ]);
 
 // Tables the host alone is authoritative for. `sync_cluster_state` is the
@@ -2022,6 +2049,7 @@ export function buildSyncHostHelloOkPayload(args: {
         : {}),
       openCodeInboxSteer: true as const,
       prsStackLayeredBypass: true as const,
+      rosterFocusV1: true as const,
       ...(args.macDesktopStreamEnabled
         ? {
             macDesktopStream: true as const,
@@ -9886,10 +9914,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         break;
       }
       case "roster_subscribe": {
+        const rosterPayload = envelope.payload as SyncRosterSubscribePayload | null;
         await rosterFanout.subscribe(
           peer,
           envelope.requestId,
-          (envelope.payload as SyncRosterSubscribePayload | null)?.sinceSeq,
+          rosterPayload?.sinceSeq,
+          rosterPayload?.focusProjectId,
         );
         break;
       }

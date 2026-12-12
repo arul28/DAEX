@@ -349,16 +349,10 @@ struct WorkRootSyncInputs: Equatable {
         folderKey: hubProjectFolderKey(activeProject.rootPath, displayName: activeProject.displayName),
         account: sync.accountCopiesOfActiveProject()
       )
-      // The Work list shows every chat of this repository on the other
-      // machines, and its search and filters cover them all: a paged roster
-      // loads the rest of the matched project now that the user opened it.
-      for repo in remoteMachineRepos {
-        guard let connection = fleet.connection(for: repo.machineKey),
-              connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0 > 0
-        else { continue }
-        let projectId = repo.projectId
-        Task { await connection.loadOlderRosterChats(projectId: projectId, all: true) }
-      }
+      // Do NOT eagerly download `all: true` older Done chats from every fleet
+      // machine on Work open — `rosterChatPagesV1` already delivered all
+      // running, waiting, failed, pinned, and 30 most recent chats per machine.
+      // Older remote chats page in on demand when searching or filtering.
     }
     machineFilterOptions = workMachineFilterOptions(
       primaryName: sync.focusedMachineDisplayName,
@@ -462,6 +456,51 @@ struct WorkRootListScreen: View, Equatable {
   @Binding var path: NavigationPath
   /// The phone's pushed page is an ADE Cloud launch page (`openCloudLaunch`).
   @Binding var cloudLaunchPageOpen: Bool
+
+  private var workIntegrationsTaskKey: String {
+    "\(inputs.activeProjectId ?? ""):\(inputs.activeProjectHostIdentity ?? ""):\(inputs.isAttached)"
+  }
+
+  private var workRemoteSearchPageTaskKey: String? {
+    guard hasActiveFilters, let projectId = inputs.activeProjectId else { return nil }
+    let fleet = syncService.machineFleet
+    let reposKey = inputs.remoteMachineRepos
+      .map { repo -> String in
+        let hasUnloaded = (fleet?.connection(for: repo.machineKey)?
+          .rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0) > 0
+        return "\(repo.machineKey)/\(repo.projectId):\(hasUnloaded ? 1 : 0)"
+      }
+      .sorted()
+      .joined(separator: ",")
+    return "\(projectId):\(reposKey)"
+  }
+
+  private func refreshWorkIntegrations() async {
+    guard inputs.isAttached else {
+      // Preserve detached Cursor-status reset (local state only, zero network).
+      await syncService.refreshCursorCloudConnection()
+      return
+    }
+    async let linear: Void = syncService.refreshLinearConnection()
+    async let cursor: Void = syncService.refreshCursorCloudConnection()
+    async let cloud: Void = syncService.refreshCloudAvailability()
+    GitHubIssuesMenuAvailability.shared.refresh(sync: syncService, projectId: inputs.activeProjectId)
+    _ = await (linear, cursor, cloud)
+  }
+
+  private func loadOlderRemoteChatsForSearch() async {
+    guard hasActiveFilters,
+          !inputs.remoteMachineRepos.isEmpty,
+          let fleet = syncService.machineFleet
+    else { return }
+    for repo in inputs.remoteMachineRepos {
+      guard !Task.isCancelled else { return }
+      guard let connection = fleet.connection(for: repo.machineKey),
+            connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0 > 0
+      else { continue }
+      await connection.loadOlderRosterChats(projectId: repo.projectId, all: true)
+    }
+  }
 
   /// Whether a chat destination's own computer is live. A chat on another
   /// computer follows that computer's link; the focused computer's chats keep
@@ -2560,11 +2599,13 @@ struct WorkRootListScreen: View, Equatable {
       // Keep both integration entry points honest when the active project or
       // paired host changes. Cursor is stricter than Linear here: its toolbar
       // button is rendered only after this host-owned credential probe passes.
-      .task(id: "\(inputs.activeProjectId ?? ""):\(inputs.activeProjectHostIdentity ?? ""):\(inputs.isAttached)") {
-        await syncService.refreshLinearConnection()
-        await syncService.refreshCursorCloudConnection()
-        await syncService.refreshCloudAvailability()
-        GitHubIssuesMenuAvailability.shared.refresh(sync: syncService, projectId: inputs.activeProjectId)
+      .task(id: workIntegrationsTaskKey) {
+        await refreshWorkIntegrations()
+      }
+      // Page in older remote-machine roster chats only on demand when the user
+      // actually searches (bounded to one page per machine instead of `all: true`).
+      .task(id: workRemoteSearchPageTaskKey) {
+        await loadOlderRemoteChatsForSearch()
       }
       .task(id: workProjectionReloadKey) {
         guard let revision = workProjectionReloadKey else { return }

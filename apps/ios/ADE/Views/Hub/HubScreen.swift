@@ -24,8 +24,6 @@ struct HubScreen: View {
   // Every other machine's projects, lanes and chats folded into this one list
   // (one list of projects, chats from all machines inside).
   @State var fleetMerge = HubFleetMerge()
-  /// A project that lives only on another machine while the phone focuses it.
-  @State private var switchingRemoteProjectId: String?
   @State private var addProjectSheetPresented = false
   /// The machine whose saved project order `projectOrder` holds.
   @State private var layoutConnectionKey: String?
@@ -257,7 +255,13 @@ struct HubScreen: View {
         text: "Couldn’t open \(failure.projectName)",
         kind: .failure,
         action: ADEToastAction(title: "Retry") { [syncService] in
-          syncService.selectProject(project)
+          if let machineKey = failure.machineKey {
+            Task { @MainActor in
+              await syncService.openProject(project, onMachine: machineKey, accountProjectId: failure.accountProjectId)
+            }
+          } else {
+            syncService.selectProject(project, accountProjectId: failure.accountProjectId)
+          }
         },
         detail: failure.message
       )
@@ -359,9 +363,9 @@ struct HubScreen: View {
 
   private func handleCreated(_ created: HubCreatedChat) {
     createdToast = created
-    // Nudge a fresh roster so the new chat surfaces under its project promptly,
-    // even if the create routed into a project that wasn't the active one.
-    syncService.requestRosterSnapshot()
+    // The brain marks the roster dirty on chat.create; ensure we are subscribed
+    // with `sinceSeq` instead of forcing a full machine-wide snapshot download.
+    syncService.subscribeRosterIfNeeded()
     toastDismissTask?.cancel()
     toastDismissTask = Task { @MainActor in
       try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -498,7 +502,10 @@ struct HubScreen: View {
     }
     .task(id: rosterRequestKey) {
       guard rosterRequestKey != nil, canShowProjects else { return }
-      syncService.requestRosterSnapshot()
+      // Use delta-preserving subscribe instead of `requestRosterSnapshot()`,
+      // which wiped `sinceSeq` and re-downloaded the entire machine-wide roster
+      // on every Hub appearance and connection state transition.
+      syncService.subscribeRosterIfNeeded()
     }
     .task(id: personalChatsRefreshKey) {
       guard personalChatsRefreshKey != nil else { return }
@@ -518,7 +525,6 @@ struct HubScreen: View {
     .task(id: machineFleet.machines) { rebuildHubProjectPresentations() }
     .onChange(of: machineFleet.restingCloudMachines) { _, _ in rebuildHubProjectPresentations() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
-    .onChange(of: switchingRemoteProjectId) { _, _ in rebuildHubProjectPresentationsNow() }
     .task(id: accountRebuildKey) {
       guard accountRebuildKey != nil else { return }
       rebuildHubProjectPresentations()
@@ -880,11 +886,6 @@ struct HubScreen: View {
       moveProject(draggedId, onto: orderKey)
       return true
     }
-    // While one project is switching in, the tapped row shows its own
-    // spinner and every other row is disabled + dimmed so the catalog
-    // stays visible but non-interactive (M12).
-    .disabled(syncService.isProjectSwitching && !presentation.isSwitching)
-    .opacity(syncService.isProjectSwitching && !presentation.isSwitching ? 0.55 : 1)
   }
 
   /// The line under a tile's name: the account project's GitHub address, or
@@ -1088,14 +1089,12 @@ struct HubScreen: View {
     openFleetCopy(holder.project, onMachine: machineKey, cardId: project.id)
   }
 
-  /// Focuses `machineKey` and opens its own `project` there.
+  /// Opens `project` immediately while focusing `machineKey` in the background.
   private func openFleetCopy(_ project: MobileProjectSummary, onMachine machineKey: String, cardId: String? = nil) {
     pendingHubChatOpen = nil
-    let switching = cardId ?? project.id
-    switchingRemoteProjectId = switching
+    let accountProjectId = accountJoin.accountIdByCardId[cardId ?? project.id]
     Task { @MainActor in
-      await syncService.openProject(project, onMachine: machineKey)
-      if switchingRemoteProjectId == switching { switchingRemoteProjectId = nil }
+      await syncService.openProject(project, onMachine: machineKey, accountProjectId: accountProjectId)
     }
   }
 
@@ -1565,7 +1564,7 @@ struct HubScreen: View {
         project: extra.summary,
         roster: extra.roster,
         isActive: false,
-        isSwitching: switchingRemoteProjectId == extra.summary.id
+        isSwitching: false
       )
     }
 
