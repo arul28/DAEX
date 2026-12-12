@@ -365,13 +365,11 @@ struct WorkSidebarSectionHeader: View {
   private var headerRow: some View {
     HStack(spacing: isQuietRow ? 6 : 8) {
       Button(action: onToggle) {
-        HStack(spacing: isQuietRow ? 6 : 8) {
+        HStack(spacing: 12) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: isQuietRow ? 8 : 9, weight: .bold))
             .foregroundStyle(ADEColor.textMuted.opacity(isQuietRow ? 0.55 : 1))
             .frame(width: 10, alignment: .center)
-
-          sectionIcon
 
           if group.isShelf, group.id != workWorkingSectionId {
             // Snoozed and Settled: desktop's quiet shelf label, grey caps.
@@ -449,9 +447,12 @@ struct WorkSidebarSectionHeader: View {
       }
 
       if isQuietRow, group.isShelf {
-        // A shelf names itself with its icon; the trailing slot says when the
-        // first row comes back (Snoozed) and how many rows it holds.
+        // A shelf names itself with its icon in the trailing cluster; the slot
+        // says when the first row comes back (Snoozed) and how many rows it holds.
         HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
           if let detail = group.shelfDetail {
             Text(detail)
               .font(.caption2)
@@ -466,7 +467,10 @@ struct WorkSidebarSectionHeader: View {
         // Hollow ring + count: the settled tier's own language, matching the
         // desktop sidebar's inline quiet counts. Only a settled-only LANE uses
         // it; the Snoozed shelf used to borrow it and read as settled.
-        HStack(spacing: 3) {
+        HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
           Circle()
             .strokeBorder(ADEColor.textMuted.opacity(0.45), lineWidth: 1)
             .frame(width: 6, height: 6)
@@ -476,13 +480,18 @@ struct WorkSidebarSectionHeader: View {
         .foregroundStyle(ADEColor.textMuted.opacity(0.6))
         .accessibilityHidden(true)
       } else {
-        Text("\(group.displayCount)")
-          .font(.caption2.monospacedDigit().weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 2)
-          .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
-          .accessibilityHidden(true)
+        HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
+          Text("\(group.displayCount)")
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
+        }
+        .accessibilityHidden(true)
       }
     }
     .padding(.horizontal, 4)

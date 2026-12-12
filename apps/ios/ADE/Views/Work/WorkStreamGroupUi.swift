@@ -41,6 +41,8 @@ struct WorkStreamGroupDissolveTarget: Identifiable {
 /// desktop's group header (`renderWorkGroups`, `SessionListPane.tsx`) at phone
 /// size, with the "…" menu holding Edit and Dissolve.
 struct WorkStreamGroupSectionHeader: View {
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
   let bucket: WorkStreamGroupBucket
   let collapsed: Bool
   let canEdit: Bool
@@ -52,21 +54,20 @@ struct WorkStreamGroupSectionHeader: View {
   private var accent: Color { WorkGroupAppearance.color(for: bucket.group.color) }
 
   var body: some View {
-    HStack(spacing: 4) {
+    HStack(alignment: .center, spacing: 0) {
       Button(action: onToggle) {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 12) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 10)
-
-          WorkGroupGlyph(icon: bucket.group.icon, color: bucket.group.color, size: 13)
+            .foregroundStyle(accent.opacity(0.9))
+            .frame(width: 10, alignment: .center)
 
           Text(bucket.group.name)
             .font(.caption.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
             .truncationMode(.tail)
+            .layoutPriority(1)
 
           if collapsed, let detail = bucket.collapsedDetail {
             Text(detail)
@@ -78,45 +79,72 @@ struct WorkStreamGroupSectionHeader: View {
 
           Spacer(minLength: 6)
 
-          Text("\(bucket.displayCount)")
-            .font(.caption2.monospacedDigit().weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
-            .accessibilityHidden(true)
+          HStack(alignment: .center, spacing: 6) {
+            WorkGroupGlyph(icon: bucket.group.icon, color: bucket.group.color, size: 12)
+            countBadge
+          }
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .accessibilityLabel(accessibilityLabel)
       .accessibilityHint(collapsed ? "Double tap to expand." : "Double tap to collapse.")
 
       if canEdit || canDissolve {
-        ADEMenu {
-          if canEdit {
-            Button(action: onEdit) {
-              Label("Edit group", systemImage: "pencil")
-            }
-          }
-          if canDissolve {
-            Button(role: .destructive, action: onDissolve) {
-              Label("Dissolve group", systemImage: "rectangle.stack.badge.minus")
-            }
-          }
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 32, height: 44)
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel("Workstream group actions")
+        actionsMenu
       }
     }
-    .padding(.horizontal, 4)
-    .padding(.vertical, 6)
+    .padding(.leading, 4)
+    .padding(.trailing, canEdit || canDissolve ? 0 : 4)
+    .padding(.top, 4)
+    .padding(.bottom, collapsed ? 4 : 8)
+  }
+
+  private var countBadge: some View {
+    Text("\(bucket.displayCount)")
+      .font(.caption2.monospacedDigit().weight(.semibold))
+      .foregroundStyle(ADEColor.textSecondary)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 2.5)
+      .background(ADEColor.surfaceBackground.opacity(0.75), in: Capsule())
+      .overlay(
+        Capsule()
+          .strokeBorder(ADEColor.glassBorder, lineWidth: 0.5)
+      )
+      .fixedSize()
+      .accessibilityHidden(true)
+  }
+
+  private var actionsMenu: some View {
+    ADEMenu {
+      if canEdit {
+        Button(action: onEdit) {
+          Label("Edit group", systemImage: "pencil")
+        }
+      }
+      if canEdit && canDissolve {
+        Divider()
+      }
+      if canDissolve {
+        Button(role: .destructive, action: onDissolve) {
+          Label("Dissolve group", systemImage: "rectangle.stack.badge.minus")
+        }
+      }
+    } label: {
+      Image(systemName: "ellipsis")
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(width: 28, height: 28)
+        .background(ADEColor.surfaceBackground.opacity(0.75), in: Circle())
+        .overlay(
+          Circle()
+            .strokeBorder(ADEColor.glassBorder, lineWidth: 0.75)
+        )
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+    .accessibilityLabel("Workstream group actions")
   }
 
   private var detailTint: Color {
@@ -222,7 +250,7 @@ struct WorkStreamGroupEditorSheet: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(icon == key ? .white : ADEColor.textSecondary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 40)
+                    .frame(height: 44)
                     .background(
                       icon == key ? WorkGroupAppearance.color(for: color) : ADEColor.surfaceBackground,
                       in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -257,8 +285,8 @@ struct WorkStreamGroupEditorSheet: View {
                       }
                     }
                     .overlay(Circle().stroke(ADEColor.glassBorder, lineWidth: 0.5))
-                    .frame(width: 32, height: 32)
-                    .contentShape(Circle())
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(WorkGroupAppearance.colorLabel(key))
@@ -324,10 +352,14 @@ struct WorkStreamGroupEditorSheet: View {
       if case .edit(_, let count, _, _) = target {
         Text("\(count)")
           .font(.caption2.monospacedDigit().weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
           .padding(.horizontal, 7)
-          .padding(.vertical, 2)
-          .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
+          .padding(.vertical, 2.5)
+          .background(ADEColor.surfaceBackground.opacity(0.75), in: Capsule())
+          .overlay(
+            Capsule()
+              .strokeBorder(ADEColor.glassBorder, lineWidth: 0.5)
+          )
       }
     }
     .padding(14)

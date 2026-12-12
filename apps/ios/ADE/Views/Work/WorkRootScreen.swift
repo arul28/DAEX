@@ -2929,10 +2929,27 @@ struct WorkRootListScreen: View, Equatable {
     group.sessions.filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
   }
 
-  /// Gutter the lane accent rail occupies: the 1pt rail plus the 8pt gap to the
-  /// card. Rows under a lane header shift right by this much; the rail itself is
-  /// drawn in that gutter, so it costs no card width of its own.
-  private static let workLaneRailGutter: CGFloat = 9
+  /// Gutter the lane/group accent rail occupies: the rail is centered at x = 9pt
+  /// (directly under the section header's 10pt disclosure chevron at x = 4..14),
+  /// and the 18pt gutter plus the row card's own 4pt horizontal padding (or 12pt
+  /// gutter + 10pt card padding on a wide Duo/iPad sessions column row) starts
+  /// grouped row text at x = 22pt — directly under the header's title
+  /// (4 + 10 + 8 = 22pt), with a 12.25pt clear gap from the 1.5pt rail.
+  static let workLaneRailGutter: CGFloat = 18
+  static let workLaneWideRailGutter: CGFloat = 12
+
+  private func workEffectiveRailGutter(compact: Bool) -> CGFloat {
+    duoLayout.isWide && !compact ? Self.workLaneWideRailGutter : Self.workLaneRailGutter
+  }
+
+  /// Horizontal center of the section header's disclosure chevron (4pt leading
+  /// padding + half of the 10pt chevron frame), which the vertical accent rail
+  /// aligns to so chevron and rail read as one axis.
+  static let workLaneRailCenterX: CGFloat = 9
+
+  /// Visual opacity for lane and Workstream Group vertical rails: soft enough
+  /// not to read as a table border while still carrying the group's hue.
+  static let workLaneRailOpacity: Double = 0.18
 
   /// One deliberate gap between adjacent lane/status sections. Card-to-card
   /// breathing room stays inside each row; this value owns only the transition
@@ -2942,7 +2959,7 @@ struct WorkRootListScreen: View, Equatable {
   /// Absolute leading indent of a nested child-shell block, measured from the
   /// list's own 16pt margin. Held constant whether or not a lane rail is present
   /// so a nested shell never reads as double-indented under the rail.
-  private static let workChildShellIndent: CGFloat = 30
+  private static let workChildShellIndent: CGFloat = 39
 
   /// The `Lane ▸` submenu's wiring. Every entry is a command the Lanes tab
   /// already sends, so the two surfaces cannot disagree about what a lane action
@@ -3001,7 +3018,7 @@ struct WorkRootListScreen: View, Equatable {
     // lanes, so a single lane color would be a lie there.
     let railColor: Color? = group.laneId == nil
       ? nil
-      : LaneColorPalette.displayColor(forHex: group.laneColor).opacity(0.35)
+      : LaneColorPalette.displayColor(forHex: group.laneColor).opacity(Self.workLaneRailOpacity)
 
     Section {
       if group.isOrphaned && !collapsed {
@@ -3038,6 +3055,7 @@ struct WorkRootListScreen: View, Equatable {
             compact: group.isQuiet && group.laneId != nil,
             showsLaneIdentity: group.laneId == nil,
             railColor: railColor,
+            isFirstInGroup: session.id == rows.first?.id,
             showsDivider: session.id != rows.last?.id
           )
         }
@@ -3104,7 +3122,8 @@ struct WorkRootListScreen: View, Equatable {
           workSessionRows(
             session,
             showsLaneIdentity: true,
-            railColor: accent.opacity(0.35),
+            railColor: accent.opacity(Self.workLaneRailOpacity),
+            isFirstInGroup: session.id == rows.first?.id,
             showsDivider: session.id != rows.last?.id
           )
         }
@@ -3145,11 +3164,13 @@ struct WorkRootListScreen: View, Equatable {
     compact: Bool = false,
     showsLaneIdentity: Bool = true,
     railColor: Color? = nil,
+    isFirstInGroup: Bool = false,
     showsDivider: Bool = false
   ) -> some View {
     // Only the shell drawer renders under a row. Nested subagents live in the
     // parent's Chat Info; the row itself carries their mark.
     let shellDrawer = sessionPresentation.shellDrawerByParentId[session.id]
+    let isLastRowSegment = !showsDivider && shellDrawer == nil
     sessionListRow(
       session,
       compact: compact,
@@ -3164,7 +3185,12 @@ struct WorkRootListScreen: View, Equatable {
     // under the shell drawer instead when there is one, so the drawer reads
     // as part of its parent.
     .workRowHairline(showsDivider && shellDrawer == nil)
-    .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
+    .workLaneAccentRail(
+      railColor,
+      gutter: workEffectiveRailGutter(compact: compact),
+      isFirst: isFirstInGroup,
+      isLast: isLastRowSegment
+    )
     .id(session.id)
     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
     .listRowBackground(Color.clear)
@@ -3188,7 +3214,8 @@ struct WorkRootListScreen: View, Equatable {
     railColor: Color?,
     showsDivider: Bool
   ) -> some View {
-    let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : Self.workLaneRailGutter)
+    let railGutter = workEffectiveRailGutter(compact: false)
+    let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : railGutter)
     if workIsNestedDrawerCollapsed(sectionId: group.collapsedSectionId, collapsedSectionIds: collapsedSectionIds) {
       WorkNestedDrawerMark(group: group) {
         toggleNestedDrawer(group)
@@ -3196,7 +3223,12 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 4)
       .workRowHairline(showsDivider)
-      .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
+      .workLaneAccentRail(
+        railColor,
+        gutter: railGutter,
+        isFirst: false,
+        isLast: !showsDivider
+      )
       .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
@@ -3218,7 +3250,12 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 6)
       .workRowHairline(showsDivider)
-      .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
+      .workLaneAccentRail(
+        railColor,
+        gutter: railGutter,
+        isFirst: false,
+        isLast: !showsDivider
+      )
       .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
@@ -3391,7 +3428,7 @@ struct WorkRootListScreen: View, Equatable {
   }
 }
 
-private extension View {
+extension View {
   /// Hairline at the bottom of a flush row, between siblings of one group.
   /// The last row of a group has none: section spacing and the next header
   /// already mark that boundary.
@@ -3410,9 +3447,9 @@ private extension View {
     }
   }
 
-  /// Indents a session cell into a lane section and draws the lane's accent as a
-  /// 1pt rail in the gutter that indent opens up. Desktop's equivalent is `pl-2`
-  /// on the row container plus a rail at `left-1` (`SessionListPane.tsx`).
+  /// Indents a session cell into a lane or Workstream Group section and draws
+  /// the group's accent as a 1.5pt vertical rail centered at x = 9pt (directly
+  /// under the section header's 10pt disclosure chevron at x = 4..14).
   ///
   /// Deliberately padding + overlay rather than wrapping the row in an `HStack`
   /// with the rail as a sibling: the geometry is identical, but the session row
@@ -3424,15 +3461,35 @@ private extension View {
   /// A nil color means no rail and no indent — status and time sections span
   /// several lanes, so there is no single lane color that would be true there.
   @ViewBuilder
-  func workLaneAccentRail(_ color: Color?, gutter: CGFloat) -> some View {
+  func workLaneAccentRail(
+    _ color: Color?,
+    gutter: CGFloat = WorkRootListScreen.workLaneRailGutter,
+    isFirst: Bool = false,
+    isLast: Bool = false
+  ) -> some View {
     if let color {
+      let railWidth: CGFloat = 1.5
+      let topRadius: CGFloat = isFirst ? railWidth / 2 : 0
+      let bottomRadius: CGFloat = isLast ? railWidth / 2 : 0
       padding(.leading, gutter)
         .overlay(alignment: .leading) {
-          // Spans the full cell height, vertical row padding included, so
-          // consecutive rows in a lane read as one unbroken line.
-          Capsule()
-            .fill(color)
-            .frame(width: 1)
+          // Inset at the top of the first row and bottom of the last row so the
+          // rail frames the grouped text block without colliding with the header
+          // above or the section spacing / shelf rule below, while joining
+          // seamlessly across consecutive rows in the same group.
+          UnevenRoundedRectangle(
+            topLeadingRadius: topRadius,
+            bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius,
+            topTrailingRadius: topRadius,
+            style: .continuous
+          )
+          .fill(color)
+          .frame(width: railWidth)
+          .padding(.leading, WorkRootListScreen.workLaneRailCenterX - railWidth / 2)
+          .padding(.top, isFirst ? 6 : 0)
+          .padding(.bottom, isLast ? 8 : 0)
+          .accessibilityHidden(true)
         }
     } else {
       self

@@ -1322,7 +1322,13 @@ private struct WorkStreamGroupsPreviewHost: View {
       : collapsedSectionIds.contains("work-group:\(bucket.canonicalKey)")
   }
 
-  private func row(_ session: TerminalSessionSummary, railColor: Color?) -> some View {
+  private func row(
+    _ session: TerminalSessionSummary,
+    showsLaneIdentity: Bool = true,
+    railColor: Color?,
+    isFirst: Bool,
+    isLast: Bool
+  ) -> some View {
     WorkSessionListRow(
       session: session,
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
@@ -1330,7 +1336,7 @@ private struct WorkStreamGroupsPreviewHost: View {
       isArchived: false,
       transitionNamespace: nil,
       compact: false,
-      showsLaneIdentity: true,
+      showsLaneIdentity: showsLaneIdentity,
       selectedSessionId: $selectedSessionId,
       isSelecting: false,
       isChecked: false,
@@ -1345,28 +1351,36 @@ private struct WorkStreamGroupsPreviewHost: View {
       onCopyDeepLink: { _ in },
       onGoToLane: { _ in }
     )
-    .overlay(alignment: .leading) {
-      if let railColor {
-        Capsule()
-          .fill(railColor)
-          .frame(width: 1)
-      }
-    }
+    .workRowHairline(!isLast)
+    .workLaneAccentRail(
+      railColor,
+      gutter: WorkRootListScreen.workLaneRailGutter,
+      isFirst: isFirst,
+      isLast: isLast
+    )
   }
 
   var body: some View {
     NavigationStack {
       List {
         ForEach(presentation.workStreamGroups) { bucket in
+          let rows = bucket.members.filter {
+            presentation.topLevelDisplaySessionIds.contains($0.id)
+          }
           Section {
             if !collapsed(bucket) {
-              ForEach(bucket.members.filter {
-                presentation.topLevelDisplaySessionIds.contains($0.id)
-              }) { session in
-                row(session, railColor: WorkGroupAppearance.color(for: bucket.group.color).opacity(0.35))
-                  .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                  .listRowBackground(Color.clear)
-                  .listRowSeparator(.hidden)
+              ForEach(rows) { session in
+                row(
+                  session,
+                  showsLaneIdentity: true,
+                  railColor: WorkGroupAppearance.color(for: bucket.group.color)
+                    .opacity(WorkRootListScreen.workLaneRailOpacity),
+                  isFirst: session.id == rows.first?.id,
+                  isLast: session.id == rows.last?.id
+                )
+                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
               }
             }
           } header: {
@@ -1385,7 +1399,14 @@ private struct WorkStreamGroupsPreviewHost: View {
                   collapsedSectionIds.insert(marker)
                 }
               },
-              onEdit: {},
+              onEdit: {
+                editorTarget = .edit(
+                  group: bucket.group,
+                  memberCount: bucket.members.count,
+                  sessionIds: bucket.members.map(\.id),
+                  groupIds: bucket.groupIds
+                )
+              },
               onDissolve: {}
             )
             .listRowBackground(ADEColor.pageBackground)
@@ -1395,36 +1416,62 @@ private struct WorkStreamGroupsPreviewHost: View {
           .id(bucket.canonicalKey)
         }
         ForEach(presentation.sessionGroups) { group in
-          Section {
-            if !collapsedSectionIds.contains(group.id) {
-              ForEach(group.sessions.filter {
-                presentation.topLevelDisplaySessionIds.contains($0.id)
-              }) { session in
-                row(session, railColor: group.laneColor.map {
-                  LaneColorPalette.displayColor(forHex: $0).opacity(0.35)
-                })
+          let rows = group.sessions.filter {
+            presentation.topLevelDisplaySessionIds.contains($0.id)
+          }
+          if group.isHeaderless {
+            Section {
+              ForEach(rows) { session in
+                row(
+                  session,
+                  showsLaneIdentity: true,
+                  railColor: nil,
+                  isFirst: session.id == rows.first?.id,
+                  isLast: session.id == rows.last?.id
+                )
+                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+              }
+            }
+            .id(group.id)
+          } else {
+            Section {
+              if !collapsedSectionIds.contains(group.id) {
+                ForEach(rows) { session in
+                  row(
+                    session,
+                    showsLaneIdentity: group.laneId == nil,
+                    railColor: group.laneId == nil ? nil : group.laneColor.map {
+                      LaneColorPalette.displayColor(forHex: $0)
+                        .opacity(WorkRootListScreen.workLaneRailOpacity)
+                    },
+                    isFirst: session.id == rows.first?.id,
+                    isLast: session.id == rows.last?.id
+                  )
                   .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                   .listRowBackground(Color.clear)
                   .listRowSeparator(.hidden)
-              }
-            }
-          } header: {
-            WorkSidebarSectionHeader(
-              group: group,
-              collapsed: collapsedSectionIds.contains(group.id),
-              onToggle: {
-                if collapsedSectionIds.contains(group.id) {
-                  collapsedSectionIds.remove(group.id)
-                } else {
-                  collapsedSectionIds.insert(group.id)
                 }
               }
-            )
-            .listRowBackground(ADEColor.pageBackground)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            } header: {
+              WorkSidebarSectionHeader(
+                group: group,
+                collapsed: collapsedSectionIds.contains(group.id),
+                onToggle: {
+                  if collapsedSectionIds.contains(group.id) {
+                    collapsedSectionIds.remove(group.id)
+                  } else {
+                    collapsedSectionIds.insert(group.id)
+                  }
+                }
+              )
+              .listRowBackground(ADEColor.pageBackground)
+              .listRowSeparator(.hidden)
+              .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            }
+            .id(group.id)
           }
-          .id(group.id)
         }
       }
       .listStyle(.plain)
