@@ -41,13 +41,27 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// Bumped by `reset()`: a refresh from before it publishes nothing, and a
   /// new one does not wait for it.
   private var generation = 0
-  private var inFlightGeneration: Int?
+  private var inFlight: (generation: Int, task: Task<Void, Never>)?
 
   func refresh(sync: SyncService, fleet: MachineFleet) async {
     let runGeneration = generation
-    guard inFlightGeneration != runGeneration else { return }
-    inFlightGeneration = runGeneration
-    defer { if inFlightGeneration == runGeneration { inFlightGeneration = nil } }
+    if let inFlight, inFlight.generation == runGeneration {
+      await inFlight.task.value
+      return
+    }
+    let task = Task { @MainActor in
+      await self.performRefresh(sync: sync, fleet: fleet, runGeneration: runGeneration)
+    }
+    inFlight = (runGeneration, task)
+    defer {
+      if inFlight?.generation == runGeneration {
+        inFlight = nil
+      }
+    }
+    await task.value
+  }
+
+  private func performRefresh(sync: SyncService, fleet: MachineFleet, runGeneration: Int) async {
     let repos = sync.listedRemoteReposForActiveProject()
     var results: [String: Result<[LaneListSnapshot], Error>] = [:]
     await withTaskGroup(of: (String, Result<[LaneListSnapshot], Error>).self) { group in
@@ -116,6 +130,8 @@ final class LaneRemoteMachinesModel: ObservableObject {
 
   func reset() {
     generation &+= 1
+    inFlight?.task.cancel()
+    inFlight = nil
     lastRead = [:]
     if !machines.isEmpty { machines = [] }
     if hasRead { hasRead = false }

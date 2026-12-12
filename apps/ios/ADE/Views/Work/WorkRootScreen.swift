@@ -1880,11 +1880,18 @@ struct WorkRootListScreen: View, Equatable {
       )
       .environmentObject(syncService)
     case .throughRow(let laneId):
-      ADEEmptyStateView(symbol: "terminal", title: "CLI started", message: "It runs on its machine.") {
-        Button("Open") { openRemoteMachineTerminal(sessionId: session.id, laneId: laneId) }
-          .buttonStyle(.borderedProminent)
+      ADEEmptyStateView(symbol: "terminal", title: "CLI started", message: "It runs on its machine.", centered: true) {
+        Button {
+          openRemoteMachineTerminal(sessionId: session.id, laneId: laneId)
+        } label: {
+          Text("Open").frame(minHeight: 44)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
-      .adeScreenBackground()
+      .frame(maxWidth: workChatBodyWidth)
+      .padding(.horizontal, 16)
+      .frame(maxWidth: .infinity)
+      .adeAtmosphericBackground(.subtle)
       .workSessionNavigationChrome(mode: inColumn ? .column : .pushedDetail, title: "CLI", trailingControls: { EmptyView() })
     }
   }
@@ -2224,7 +2231,33 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
+  private func workLoadFailure(
+    title: String, message: String, technicalDetail: String? = nil, retry: @escaping () -> Void
+  ) -> some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.triangle.fill",
+      title: title,
+      message: message,
+      tint: ADEColor.danger,
+      centered: true
+    ) {
+      if let technicalDetail {
+        ADETechnicalDetailsFold(text: technicalDetail)
+      }
+      Button(action: retry) { Text("Retry").frame(minHeight: 44) }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+    }
+    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+    .listRowBackground(Color.clear)
+    .listRowSeparator(.hidden)
+  }
+
   private func workList(proxy: ScrollViewProxy, duoColumn: Bool = false) -> some View {
+    let loadError = inputs.workStatus.phase == .ready && !inputs.hostUnreachable ? errorMessage : nil
+    let launches = listedCloudLaunchEntries
+    let listEmpty = displaySessions.isEmpty && launches.isEmpty
+    let hydrationNotice = inputs.hostUnreachable || inputs.suppressHydrationNotices
+      ? nil : inputs.workStatus.inlineHydrationFailureNotice(for: .work)
     let rows = List {
         if isLoadingSkeleton && sessions.isEmpty && optimisticSessions.isEmpty {
           ForEach(0..<3, id: \.self) { _ in
@@ -2238,10 +2271,13 @@ struct WorkRootListScreen: View, Equatable {
           // unreachable; the root toolbar connection button is the single
           // source of truth for connection state. Genuine mid-sync failures
           // while connected still show below via `errorMessage`.
-          if !inputs.hostUnreachable,
-            !inputs.suppressHydrationNotices,
-            let hydrationNotice = inputs.workStatus.inlineHydrationFailureNotice(for: .work)
-          {
+          if listEmpty, let hydrationNotice {
+            workLoadFailure(
+              title: hydrationNotice.title,
+              message: "Try again or check the connection to your machine in Settings.",
+              technicalDetail: hydrationNotice.technicalDetail
+            ) { Task { await reload(refreshRemote: true) } }
+          } else if let hydrationNotice {
             // One slim row, like Lanes and PRs: the cached chats stay in view.
             ADEFlatInlineNotice(
               notice: hydrationNotice,
@@ -2264,7 +2300,7 @@ struct WorkRootListScreen: View, Equatable {
           // Chats starting on ADE Cloud for this project, from this phone or
           // another device: one launch row each, as a chat starting in a new
           // lane lists, until the chat's own row lists.
-          ForEach(listedCloudLaunchEntries) { entry in
+          ForEach(launches) { entry in
             WorkCloudLaunchRow(
               entry: entry,
               duoRow: duoLayout.isWide,
@@ -2282,37 +2318,19 @@ struct WorkRootListScreen: View, Equatable {
 
           // With no computer connected too: this read goes to the account server.
           if cloudReadFailed {
-            ADENoticeCard(
-              title: "\(Brand.cloudName)",
-              message: "\(Brand.name) couldn't read your machines and \(Brand.cloudName) computers, so a new one may be missing.",
-              icon: "exclamationmark.triangle.fill",
-              tint: ADEColor.danger,
-              actionTitle: "Retry",
-              action: { Task { await refreshFromPullGesture() } }
-            )
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
+            workLoadFailure(
+              title: Brand.cloudName,
+              message: "\(Brand.name) couldn't read your machines and \(Brand.cloudName) computers, so a new one may be missing."
+            ) { Task { await refreshFromPullGesture() } }
           }
 
-          if let errorMessage,
-            inputs.workStatus.phase == .ready,
-            !inputs.hostUnreachable
-          {
-            ADENoticeCard(
-              title: "Work view error",
-              message: errorMessage,
-              icon: "exclamationmark.triangle.fill",
-              tint: ADEColor.danger,
-              actionTitle: "Retry",
-              action: { Task { await reload(refreshRemote: true) } }
-            )
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
+          if let loadError {
+            workLoadFailure(title: "Work view error", message: loadError) {
+              Task { await reload(refreshRemote: true) }
+            }
           }
 
-          if displaySessions.isEmpty && listedCloudLaunchEntries.isEmpty {
+          if listEmpty && hydrationNotice == nil && !cloudReadFailed && loadError == nil {
             ADEEmptyStateView(
               symbol: inputs.isLive ? "bubble.left.and.bubble.right" : "terminal",
               title: workSessionEmptyStateTitle(status: selectedStatus, searchText: searchText, hasFilters: hasActiveFilters),
@@ -2322,28 +2340,31 @@ struct WorkRootListScreen: View, Equatable {
                 hasFilters: hasActiveFilters,
                 isLive: inputs.isLive,
                 cloudOnly: AccountService.shared.isSignedIn && !syncService.accountHasOwnComputer(AccountService.shared.machines)
-              )
+              ),
+              centered: true
             ) {
               if hasActiveFilters {
                 // The rows exist; a filter hides them. Offer the way back.
-                Button("Clear filters") {
-                  withAnimation(.snappy(duration: 0.18)) { clearWorkFilters() }
+                Button {
+                  withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { clearWorkFilters() }
+                } label: {
+                  Text("Clear filters").frame(minHeight: 44)
                 }
-                .buttonStyle(.glass)
-                .tint(ADEColor.accent)
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
               } else {
-                Button("New chat") {
+                Button {
                   pushNewChatRoute()
+                } label: {
+                  Text("New chat").frame(minHeight: 44)
                 }
-                .buttonStyle(.glassProminent)
-                .tint(ADEColor.accent)
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
                 .disabled(!canStartNewChat)
               }
             }
             .listRowInsets(EdgeInsets(top: 24, leading: 16, bottom: 16, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-          } else {
+          } else if !listEmpty {
             ForEach(visibleSessionGroups) { group in
               workSessionGroupSection(group)
             }
@@ -2375,7 +2396,7 @@ struct WorkRootListScreen: View, Equatable {
       // takes the column's whole width.
       .contentMargins(.horizontal, duoColumn ? 0 : nil, for: .scrollContent)
       .workListTrailingColumnMargin(enabled: !duoColumn, rowInset: 16)
-      .adeScreenBackground()
+      .adeAtmosphericBackground(.subtle)
       .adeNavigationGlass()
     // The filter panel drops from under the header (search and its filter
     // chip), not over it: on the rows, whose safe area the header insets.
@@ -2399,7 +2420,7 @@ struct WorkRootListScreen: View, Equatable {
             Color.black.opacity(0.001)
               .ignoresSafeArea()
               .onTapGesture {
-                withAnimation(.snappy(duration: 0.18)) { filterPanelOpen = false }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { filterPanelOpen = false }
               }
             workFiltersSection
               .padding(.horizontal, 12)
@@ -2408,7 +2429,7 @@ struct WorkRootListScreen: View, Equatable {
           .transition(.opacity.combined(with: .move(edge: .top)))
         }
       }
-      .animation(.snappy(duration: 0.18), value: filterPanelOpen)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filterPanelOpen)
     let list = workListChrome(rowsWithFilters, duoColumn: duoColumn)
       .safeAreaInset(edge: .bottom, spacing: 0) {
         if isSelecting {

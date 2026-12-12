@@ -2591,6 +2591,10 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       .contentMargins(.bottom, showsRowDock ? 84 : 24, for: .scrollContent)
       .adeScrollDiagnosticsSurface(.prDetail, key: "pr-detail-\(context)")
       .refreshable { await actions.refresh() }
+      // Only the overview scrolls in a reading column. The dock and rail
+      // stay at the edges of the pane and Files keeps the full diff width.
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
       // The ticks and a column of bubbles keep a strip of their own on the
       // trailing edge, so neither ever covers a row.
       .safeAreaInset(edge: .trailing, spacing: 0) { trailingStrip }

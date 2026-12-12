@@ -37,19 +37,24 @@ struct CloudMachineScreen: View {
           CloudMachineSizeCard(store: store, machine: machine)
           CloudMachineControls(store: store, machine: machine, showsOpenWork: showsOpenWork)
         }
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(16)
       } else if store.phase == .loading {
-        ProgressView().frame(maxWidth: .infinity).padding(32)
+        ADELoadingStateView(title: "Loading computer…")
+          .containerRelativeFrame(.vertical)
       } else if let move = store.move(for: shownId), move.state != "failed" {
         // The move deleted this computer and hasn't said it's done yet: its card until it does.
         CloudMoveCard(store: store, move: move)
+          .frame(maxWidth: ADESettingsPageLayout.readingWidth)
           .padding(16)
       } else {
         ADESettingsNotice(message: "That computer is gone. It was deleted, or its lane moved to a new one.", tone: .neutral)
+          .frame(maxWidth: ADESettingsPageLayout.readingWidth)
           .padding(16)
       }
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
     .refreshable { await store.reload() }
     .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
@@ -682,9 +687,9 @@ struct CloudSavedLaneWorkCard: View {
     let rows = withoutComputer
     Group {
       if loadFailed, rows.isEmpty {
-        ADESettingsNotice(message: "Couldn't read your saved lane work.", actionTitle: "Try again") {
+        ADESettingsNotice(message: "Couldn't read your saved lane work.", actionTitle: "Try again", action: {
           Task { await load() }
-        }
+        })
       } else if !rows.isEmpty {
         ADEKitCard(title: "Saved lane work", symbol: "arrow.down.doc", count: "\(rows.count)", hint: "Lanes whose computer is gone") {
           VStack(alignment: .leading, spacing: 12) {
@@ -1102,7 +1107,7 @@ struct CloudLaneDeleteSheet: View {
         }
         .padding(16)
       }
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
       .navigationTitle("Delete \(target.laneName)?")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -1236,7 +1241,7 @@ struct CloudPickPrompt: View {
       Text("Pick a lane or computer").font(.headline)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
   }
 }
 

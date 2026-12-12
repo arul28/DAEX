@@ -103,12 +103,13 @@ where Content.TabValue == SelectionValue {
     .onChange(of: selection) { old, _ in previousSelection = old }
     // A fold, or the inner display turning between landscape (edge bar) and
     // upright, swaps the items a screen puts on its bars: one re-bind per
-    // change. A display with no fold never puts Duo items on a bar
-    // (`DuoAppTabsToolbar` draws nothing in compact), so an ordinary iPhone
-    // turning needs no re-bind — and must not get one: the step below shows
-    // another tab for a frame, which is a visible flash on every rotation.
+    // change. Keep the binding constant on iPad and ordinary iPhones.
+    // Stepping through a tab there would flash it on every size-class change.
     .onChange(of: barBinding) { _, _ in rebindBars() }
-    .onChange(of: chrome.barRebindToken) { _, _ in rebindBars(after: .milliseconds(400)) }
+    .onChange(of: chrome.barRebindToken) { _, _ in
+      guard duo.hasFold else { return }
+      rebindBars(after: .milliseconds(400))
+    }
   }
 
   /// What a screen's bars are bound to right now. Only a foldable display can
@@ -120,7 +121,7 @@ where Content.TabValue == SelectionValue {
   }
 
   private var barBinding: BarBinding {
-    guard duo.hasFold || duo.isWide else {
+    guard duo.hasFold else {
       return BarBinding(isWide: false, hasEdgeBar: false, compactHeight: false)
     }
     return BarBinding(

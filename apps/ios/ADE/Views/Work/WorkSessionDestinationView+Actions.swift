@@ -1727,7 +1727,9 @@ extension WorkSessionDestinationView {
       let target = laneScoped ?? pullRequests.first { $0.githubPrNumber == number }
 
       guard let target else {
-        errorMessage = "PR #\(number) is not cached on this phone yet. Refresh PRs and try again."
+        // PRs may not be hydrated in local SQLite yet — hand off by number so
+        // the PRs tab can live-refresh and open the PR seamlessly.
+        syncService.requestedPrNavigation = PrNavigationRequest(prNumber: number)
         return
       }
 

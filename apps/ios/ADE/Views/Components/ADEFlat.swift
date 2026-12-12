@@ -170,25 +170,29 @@ struct ADEToastAction {
 private struct ADEToastPill: View {
   let message: ADEToastMessage
   let onAction: () -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }
 
   var body: some View {
-    HStack(spacing: 10) {
+    let layout = typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(spacing: 10))
+    layout {
       Image(systemName: message.symbol)
-        .font(.system(size: 16, weight: .semibold))
+        .font(.body.weight(.semibold))
         .foregroundStyle(message.tint)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 1) {
+      VStack(alignment: .leading, spacing: 3) {
         Text(message.text)
-          .font(.footnote.weight(.semibold))
+          .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(message.detail == nil ? 2 : 1)
+          .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
         if let detail = message.detail, !detail.isEmpty {
           Text(detail)
-            .font(.caption)
+            .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(2)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
         }
       }
       .fixedSize(horizontal: false, vertical: true)
@@ -196,21 +200,22 @@ private struct ADEToastPill: View {
         Button(action: onAction) {
           Text(action.title)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
+            .foregroundStyle(ADEColor.accentText)
             .padding(.horizontal, 12)
             .frame(minHeight: 32)
-            .background(ADEColor.accent.opacity(0.14), in: Capsule(style: .continuous))
-            .contentShape(Capsule(style: .continuous))
+            .background(ADEColor.accent.opacity(0.1), in: Capsule(style: .continuous))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .layoutPriority(1)
       }
     }
-    .padding(.leading, 14)
-    .padding(.trailing, message.action == nil ? 16 : 7)
-    .padding(.vertical, message.detail == nil ? 10 : 8)
+    .padding(.leading, 16)
+    .padding(.trailing, message.action == nil || typeSize.isAccessibilitySize ? 16 : 8)
+    .padding(.vertical, message.action == nil || typeSize.isAccessibilitySize ? 12 : 6)
     .background(ADEColor.surfaceBackground, in: shape)
-    .overlay(shape.strokeBorder(message.tint.opacity(0.28), lineWidth: 0.8))
-    .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+    .overlay(ADEKitRim(shape: shape, tint: message.tint))
   }
 }
 

@@ -26,9 +26,14 @@ struct BotBrainPage: View {
   private var brainNotice: String? { botBrainNotice(bot.brain) }
 
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.brain.title, subtitle: BotSettingsRoute.brain.subtitle) {
+    ADESettingsPage(title: BotSettingsRoute.brain.title, subtitle: BotSettingsRoute.brain.subtitle, backdrop: .subtle) {
       if let brainNotice {
-        ADESettingsNotice(message: brainNotice, tone: .warn)
+        ADENoticeCard(
+          title: "Model availability", message: brainNotice,
+          icon: "cpu", tint: ADEColor.warning,
+          actionTitle: (home.live || cloudAtRest) && !model.isFixture && !busy ? "Pick a model" : nil,
+          action: { picking = true }
+        )
       }
 
       ADESettingsSection("Model", hint: modelHint) {
@@ -37,13 +42,14 @@ struct BotBrainPage: View {
             picking = true
           } label: {
             HStack(spacing: 12) {
-              WorkProviderBareLogo(provider: provider, fallbackSymbol: providerIcon(provider), tint: providerTint(provider), size: 18)
-                .frame(width: 28, height: 28)
-                .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              WorkProviderBareLogo(provider: provider, fallbackSymbol: providerIcon(provider), tint: providerTint(provider), size: 20)
+                .frame(width: 36, height: 36)
+                .background(bot.look.tintColor.opacity(0.10), in: Circle())
+                .overlay(ADEKitRim(shape: Circle(), tint: bot.look.tintColor))
               VStack(alignment: .leading, spacing: 2) {
                 Text("Main model")
                   .font(.system(size: 12))
-                  .foregroundStyle(ADEColor.textMuted)
+                  .foregroundStyle(ADEColor.textSecondary)
                 Text(modelId.isEmpty ? "Pick a model" : (workKnownModelDisplayName(modelId) ?? prettyWorkChatModelName(modelId)))
                   .font(.system(size: 15, weight: .medium))
                   .foregroundStyle(ADEColor.textPrimary)
@@ -53,9 +59,10 @@ struct BotBrainPage: View {
                     .foregroundStyle(ADEColor.textSecondary)
                 }
               }
+              .fixedSize(horizontal: false, vertical: true)
               Spacer(minLength: 8)
               if busy {
-                ProgressView().controlSize(.small)
+                ADELoadingIndicator(compact: true)
               } else {
                 ADESettingsChevron()
               }
@@ -64,7 +71,7 @@ struct BotBrainPage: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
           }
-          .buttonStyle(ADEKitRowButtonStyle())
+          .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
           .disabled(!(home.live || cloudAtRest) || busy || model.isFixture)
         }
       }
@@ -72,24 +79,35 @@ struct BotBrainPage: View {
       if home.live {
         ADESettingsSection("Context") {
           ADESettingsRows {
-            ADESettingsRow(
-              title: "Refresh context",
-              hint: refreshStatus ?? "Keeps notes and recent messages",
-              symbol: "arrow.clockwise",
-              tint: .teal
-            ) {
+            HStack(spacing: 12) {
+              ADESettingsIconTile(symbol: "arrow.clockwise", tint: .teal, size: 36)
+              VStack(alignment: .leading, spacing: 3) {
+                Text("Refresh context")
+                  .font(.subheadline.weight(.medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text(refreshStatus ?? "Keeps notes and recent messages")
+                  .font(.footnote)
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
               Button(refreshing ? "Refreshing…" : "Refresh") {
                 Task { await runRefresh() }
               }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(refreshing || model.isFixture)
             }
+            .padding(ADEKit.inset)
           }
         }
       }
 
       if let error {
-        ADESettingsNotice(message: error, tone: .crit)
+        ADENoticeCard(
+          title: "Couldn't update the brain", message: error,
+          icon: "exclamationmark.triangle", tint: ADEColor.danger,
+          actionTitle: nil, action: nil, onDismiss: { self.error = nil }
+        )
       }
     }
     .task(id: cloudAtRest) {

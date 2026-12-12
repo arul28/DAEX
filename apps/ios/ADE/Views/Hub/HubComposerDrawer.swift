@@ -410,19 +410,20 @@ struct HubInlineComposer: View {
         // Why Send is off, above the composer as the web's label says it.
         Text(refusal)
           .font(.caption)
-          .foregroundStyle(ADEColor.warning)
+          .foregroundStyle(ADEColor.warningText)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.horizontal, 4)
       }
       if let errorMessage {
-        HStack(spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
           Image(systemName: "exclamationmark.triangle.fill")
             .font(.caption)
-            .foregroundStyle(ADEColor.danger)
+            .foregroundStyle(ADEColor.dangerText)
           Text(errorMessage)
-            .font(.caption)
-            .foregroundStyle(ADEColor.danger)
+            .font(.footnote)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(ADEColor.dangerText)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(10)
@@ -430,6 +431,8 @@ struct HubInlineComposer: View {
       }
       composerCard
     }
+    .frame(maxWidth: 640)
+    .frame(maxWidth: .infinity)
     .padding(.horizontal, 16)
     .padding(.top, isExpanded ? 12 : 0)
     .padding(.bottom, Self.bottomPadding)
@@ -632,7 +635,6 @@ struct HubInlineComposer: View {
       )
     ) {
       destinationPicker
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
@@ -697,29 +699,31 @@ struct HubInlineComposer: View {
               entryRow(entry)
             }
           } else {
-          if !machineFleet.composerDestinationMachines.isEmpty {
-            HubComposerMachineHeader(name: syncService.focusedMachineDisplayName)
-          }
-          if syncService.projects.isEmpty {
-            emptyPickerRow("No projects on this computer")
-          } else {
-            ForEach(syncService.projects) { project in
-              projectRow(project)
+            let machines = machineFleet.composerDestinationMachines
+            if !machines.isEmpty {
+              HubComposerMachineHeader(name: syncService.focusedMachineDisplayName)
             }
-          }
-          ForEach(machineFleet.composerDestinationMachines) { machine in
-            HubComposerMachineHeader(name: machine.name)
-            ForEach(machine.projects, id: \.projectId) { project in
-              projectRow(project.asRemoteMachineProjectSummary, machineKey: machine.machineKey)
+            if syncService.projects.isEmpty {
+              emptyPickerRow("No projects on this computer")
+            } else {
+              ForEach(syncService.projects) { project in
+                projectRow(project)
+              }
             }
-          }
+            ForEach(machines) { machine in
+              HubComposerMachineHeader(name: machine.name)
+              ForEach(machine.projects, id: \.projectId) { project in
+                projectRow(project.asRemoteMachineProjectSummary, machineKey: machine.machineKey)
+              }
+            }
           }
         }
-        .padding(4)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
       }
       .frame(maxHeight: .infinity)
 
-      Rectangle().fill(ADEKit.rule).frame(height: 0.75)
+      Divider().overlay(ADEKit.rule)
 
       sectionLabel("Lane")
       ScrollView {
@@ -740,29 +744,36 @@ struct HubInlineComposer: View {
             }
           }
         }
-        .padding(4)
+        .padding(.horizontal, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 12)
       }
       .frame(maxHeight: .infinity)
     }
-    .background(ADEKit.surface)
+    .frame(maxWidth: 640)
+    .padding(.top, destinationPickerAsSheet ? 12 : 0)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .adeAtmosphericBackground(.sheet)
   }
 
   private func sectionLabel(_ text: String) -> some View {
-    HStack {
-      ADEEyebrow(text)
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, 12)
-    .padding(.top, 10)
-    .padding(.bottom, 4)
+    Text(text)
+      .font(.subheadline.weight(.semibold))
+      .foregroundStyle(ADEColor.textPrimary)
+      .accessibilityAddTraits(.isHeader)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 16)
+      .padding(.top, 12)
+      .padding(.bottom, 4)
   }
 
   private func emptyPickerRow(_ text: String) -> some View {
     Text(text)
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textMuted)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .multilineTextAlignment(.center)
       .frame(maxWidth: .infinity)
-      .padding(.vertical, 12)
+      .padding(12)
   }
 
   /// The composer's projects when the account lists them: each account
@@ -842,6 +853,54 @@ struct HubInlineComposer: View {
     selectedLaneId = defaultLaneId(forProjectId: copy.project.id)
   }
 
+  /// Keep the same columns when the selection moves or a second line appears.
+  private func destinationLabel<Icon: View>(
+    _ title: String, selected: Bool, machine: String? = nil, branch: String? = nil,
+    @ViewBuilder icon: () -> Icon
+  ) -> some View {
+    HStack(spacing: 9) {
+      icon().frame(width: 22, height: 22)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+          .font(.subheadline.weight(selected ? .semibold : .regular))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        if let machine {
+          Text(machine)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
+        }
+        if let branch, !branch.isEmpty {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.branch")
+              .font(.system(size: 10, weight: .medium))
+            Text(branch)
+              .font(.adeMono(11.5))
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          .foregroundStyle(ADEColor.textSecondary)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Image(systemName: "checkmark")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(ADEColor.accentText)
+        .frame(width: 18)
+        .opacity(selected ? 1 : 0)
+        .accessibilityHidden(!selected)
+    }
+    .padding(.horizontal, 8)
+    .padding(.vertical, 7)
+    .frame(minHeight: 44)
+    .background(
+      selected ? ADEColor.accent.opacity(0.09) : Color.clear,
+      in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+    )
+    .contentShape(Rectangle())
+  }
+
   /// One project, named by the account; when chosen and on more than one
   /// computer, its computers follow as chips (project first, then Start on).
   @ViewBuilder
@@ -856,36 +915,14 @@ struct HubInlineComposer: View {
       } ?? []
       if let copy = hubComposerDefaultCopy(entry, lastAccountMachineKey: last, mainCopies: mains) { pick(copy) }
     } label: {
-      HStack(spacing: 9) {
+      let only = destinations.count == 1 ? destinations.first : nil
+      let machine = only?.machineKey == nil ? nil : only?.machineName
+      destinationLabel(entry.name, selected: isSelected, machine: machine) {
         HubProjectIcon(iconDataUrl: entry.iconDataUrl, isActive: isSelected)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(entry.name)
-            .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if destinations.count == 1, let only = destinations.first, only.machineKey != nil {
-            Text(only.machineName)
-              .font(.system(size: 11.5))
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        if isSelected {
-          Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.accent)
-        }
       }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 6)
-      .background(
-        isSelected ? ADEKit.pressed : Color.clear,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-      )
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
     if isSelected, destinations.count > 1 {
       HubComposerStartOnChips(copies: destinations, isSelected: isPicked, onPick: pick)
     }
@@ -901,28 +938,18 @@ struct HubInlineComposer: View {
       // Switching projects resets only that project's lane selection.
       selectedLaneId = defaultLaneId(forProjectId: project.id)
     } label: {
-      HStack(spacing: 9) {
+      destinationLabel(project.displayName, selected: isSelected) {
         HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: isSelected)
-        Text(project.displayName)
-          .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        if isSelected {
-          Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.accent)
-        }
       }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 6)
-      .background(
-        isSelected ? ADEKit.pressed : Color.clear,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-      )
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+  }
+
+  private var newLaneIcon: some View {
+    Image(systemName: "sparkles")
+      .font(.system(size: 14, weight: .medium))
+      .foregroundStyle(ADEColor.textSecondary)
   }
 
   private func newCloudLaneRow(_ copy: HubComposerCopy) -> some View {
@@ -935,30 +962,10 @@ struct HubInlineComposer: View {
       selectedLaneId = workAutoCreateLaneSentinelId
       destinationPickerPresented = false
     } label: {
-      HStack(spacing: 8) {
-        Image(systemName: "sparkles")
-          .font(.system(size: 12, weight: .regular))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 22)
-        Text("New lane on \(Brand.cloudName)")
-          .font(.system(size: 14, weight: selected ? .semibold : .regular))
-          .foregroundStyle(ADEColor.textPrimary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        if selected {
-          Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.accent)
-        }
-      }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 7)
-      .background(
-        selected ? ADEKit.pressed : Color.clear,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-      )
-      .contentShape(Rectangle())
+      destinationLabel("New lane on \(Brand.cloudName)", selected: selected) { newLaneIcon }
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
   private var autoCreateLaneRow: some View {
@@ -966,30 +973,10 @@ struct HubInlineComposer: View {
       selectedLaneId = workAutoCreateLaneSentinelId
       destinationPickerPresented = false
     } label: {
-      HStack(spacing: 8) {
-        Image(systemName: "sparkles")
-          .font(.system(size: 12, weight: .regular))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 22)
-        Text("New lane")
-          .font(.system(size: 14, weight: isAutoCreateLane ? .semibold : .regular))
-          .foregroundStyle(ADEColor.textPrimary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        if isAutoCreateLane {
-          Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(ADEColor.accent)
-        }
-      }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 7)
-      .background(
-        isAutoCreateLane ? ADEKit.pressed : Color.clear,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-      )
-      .contentShape(Rectangle())
+      destinationLabel("New lane", selected: isAutoCreateLane) { newLaneIcon }
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+    .accessibilityAddTraits(isAutoCreateLane ? .isSelected : [])
   }
 
   /// `copy`: the ADE Cloud computer the lane is on, picked with the lane.
@@ -1005,49 +992,16 @@ struct HubInlineComposer: View {
       selectedLaneId = lane.id
       destinationPickerPresented = false
     } label: {
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 8) {
-          if let emoji = lane.emoji, !emoji.isEmpty {
-            Text(emoji)
-              .font(.system(size: 14))
-              .frame(width: 22)
-          } else {
-            Circle().fill(tint).frame(width: 8, height: 8)
-              .frame(width: 22)
-          }
-          Text(lane.displayName)
-            .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          if isSelected {
-            Image(systemName: "checkmark")
-              .font(.system(size: 12, weight: .bold))
-              .foregroundStyle(ADEColor.accent)
-          }
-        }
-        if !branch.isEmpty {
-          HStack(spacing: 4) {
-            Image(systemName: "arrow.branch")
-              .font(.system(size: 9, weight: .regular))
-              .foregroundStyle(ADEColor.textMuted.opacity(0.6))
-            Text(branch)
-              .font(.adeMono(10.5))
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-          }
-          .padding(.leading, 30)
+      destinationLabel(lane.displayName, selected: isSelected, branch: branch) {
+        if let emoji = lane.emoji, !emoji.isEmpty {
+          Text(emoji).font(.system(size: 15))
+        } else {
+          Circle().fill(tint).frame(width: 9, height: 9)
         }
       }
-      .padding(.horizontal, 8)
-      .padding(.vertical, branch.isEmpty ? 6 : 5)
-      .background(
-        isSelected ? ADEKit.pressed : Color.clear,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-      )
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
   // MARK: Composer card

@@ -400,7 +400,7 @@ struct HubAccountStatusCard: View {
     switch notice {
     case .connecting(let name):
       HStack(spacing: 10) {
-        ProgressView().controlSize(.small)
+        ADELoadingIndicator(compact: true)
         Text(name.map { "Connecting to \($0)…" } ?? "Connecting to your computer…")
           .font(.system(size: 13.5))
           .foregroundStyle(ADEColor.textSecondary)
@@ -509,71 +509,40 @@ struct HubAccountEmptyCard: View {
   var body: some View {
     switch kind {
     case .loading:
-      HStack(spacing: 10) {
-        ProgressView().controlSize(.small)
-        Text("Loading your projects…")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textSecondary)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 28)
+      ADELoadingStateView(title: "Loading your projects…")
     case .connecting:
       HubConnectingCard()
     case .machineEmpty:
       HubEmptyProjectsCard()
     case .cantLoad:
-      emptyLayout(
+      ADEEmptyStateView(
         symbol: "wifi.exclamationmark",
         title: "Can’t load your projects",
-        message: "Connect to the internet, then try again."
+        message: "Connect to the internet, then try again.",
+        tint: ADEColor.warning,
+        centered: true
       ) {
         Button("Try again", action: onRetryList)
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       }
     case .noProjects(let hasComputer, let canAddProject):
-      emptyLayout(
+      ADEEmptyStateView(
         symbol: "folder.badge.plus",
         title: "No projects yet",
         message: hasComputer
           ? "Add a project on one of your computers. It shows here, on every device."
-          : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it."
+          : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it.",
+        centered: true
       ) {
         if canAddProject {
           Button("Add project", action: onAddProject)
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         } else if !hasComputer {
           Button("Connect a computer", action: onConnectComputer)
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         }
       }
     }
-  }
-
-  private func emptyLayout<Actions: View>(
-    symbol: String,
-    title: String,
-    message: String,
-    @ViewBuilder actions: () -> Actions
-  ) -> some View {
-    VStack(spacing: 6) {
-      Image(systemName: symbol)
-        .font(.system(size: 22, weight: .regular))
-        .foregroundStyle(ADEColor.textMuted)
-      Text(title)
-        .font(.system(size: 15, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(message)
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: 320)
-      actions()
-        .padding(.top, 10)
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.vertical, 28)
-    .padding(.horizontal, 16)
   }
 }
 

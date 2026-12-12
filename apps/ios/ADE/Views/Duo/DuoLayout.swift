@@ -304,7 +304,7 @@ extension DuoLayout {
 
 /// The boundary between two columns or two halves. Flat, it is a hairline;
 /// folded, it is empty space exactly the fold's size, so the hinge itself is
-/// the divider. A bend-scaled shadow gives the fold its depth. Never a control
+/// the divider. A bend-scaled gradient gives the fold its depth. Never a control
 /// surface.
 struct DuoSeam: View {
   enum Axis {
@@ -324,26 +324,24 @@ struct DuoSeam: View {
     Group {
       if let foldRect {
         let thickness = axis == .vertical ? foldRect.width : foldRect.height
-        Color.clear
-          .frame(
-            width: axis == .vertical ? max(thickness, 1) : nil,
-            height: axis == .horizontal ? max(thickness, 1) : nil
-          )
-          .overlay {
-            // Only a hint of depth, in the middle third of the fold: the hinge
-            // itself is the divider, and a wider or darker band reads as a slab.
-            LinearGradient(
-              stops: [
-                .init(color: .black.opacity(0), location: 0.35),
-                .init(color: .black.opacity(0.04 * duo.bend), location: 0.5),
-                .init(color: .black.opacity(0), location: 0.65),
-              ],
-              startPoint: axis == .vertical ? .leading : .top,
-              endPoint: axis == .vertical ? .trailing : .bottom
-            )
-          }
-      } else if axis == .vertical {
-        Divider()
+        // Taper to the page color at both edges. Keep the highlight and
+        // depth inside the reserved band, with no shadow on either page.
+        LinearGradient(
+          stops: [
+            .init(color: .clear, location: 0),
+            .init(color: .white.opacity(0.035), location: 0.22),
+            .init(color: .black.opacity(0.10), location: 0.5),
+            .init(color: .black.opacity(0.025), location: 0.78),
+            .init(color: .clear, location: 1),
+          ],
+          startPoint: axis == .vertical ? .leading : .top,
+          endPoint: axis == .vertical ? .trailing : .bottom
+        )
+        .opacity(0.35 + 0.65 * duo.bend)
+        .frame(
+          width: axis == .vertical ? thickness : nil,
+          height: axis == .horizontal ? thickness : nil
+        )
       } else {
         Divider()
       }

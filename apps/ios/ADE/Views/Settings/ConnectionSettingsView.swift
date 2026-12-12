@@ -77,7 +77,6 @@ struct ConnectionSettingsView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 36)
                 }
-                .background(ADEColor.pageBackground.ignoresSafeArea())
               } else {
                 settingsList
                   .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
@@ -196,6 +195,7 @@ struct ConnectionSettingsView: View {
   /// the Duo's list column, whose page column has it.
   private func settingsRootBar<Content: View>(_ content: Content) -> some View {
     content
+      .adeAtmosphericBackground(.ambient)
       .adeNavigationGlass()
       .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
       // Inline, as on every settings page: a large title spent ~90pt on the name.
@@ -256,7 +256,6 @@ struct ConnectionSettingsView: View {
         grouped: { groupedCardList(grouped) }
       )
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 
   /// The split view's list column: flat rows, no cards.
@@ -289,10 +288,8 @@ struct ConnectionSettingsView: View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       // A build with no account directory draws no header at all, so the
       // card would be an empty box.
-      if account.isConfigured {
+      if accountHeaderShows {
         accountHeader
-          // Apple's own profile row stands taller than the rows under it.
-          .padding(.vertical, 3)
           .adeKitCard(padding: nil)
       }
       ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
@@ -515,13 +512,25 @@ struct ConnectionSettingsView: View {
       switch account.phase {
       case .signedIn:
         if let identity = account.identity {
-          SettingsAccountHeaderLink(identity: identity) {
+          SettingsAccountHeaderLink(
+            identity: identity,
+            plan: syncService.cloudSettingsOffered ? rowValue(.adeCloud) : nil
+          ) {
             accountPage
           }
         }
       case .loading:
-        ProgressView()
-          .frame(maxWidth: .infinity, minHeight: 64)
+        HStack(spacing: 12) {
+          ADESkeletonView(width: 50, height: 50, cornerRadius: 25)
+          VStack(alignment: .leading, spacing: 8) {
+            ADESkeletonView(height: 15).frame(maxWidth: 112)
+            ADESkeletonView(height: 11).frame(maxWidth: 164)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Checking your account…")
       default:
         Button {
           signInPresented = true

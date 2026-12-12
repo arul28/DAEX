@@ -232,6 +232,7 @@ struct HubAccountPreviewHost: View {
 
 /// `hub-account-states`: every status line and empty grid, one under another.
 struct HubAccountStatesPreviewHost: View {
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   private let notices: [(String, HubAccountNotice)] = [
     ("List read failed", .savedProjects),
     ("Connecting", .connecting(machineName: "Mac Studio")),
@@ -259,7 +260,7 @@ struct HubAccountStatesPreviewHost: View {
           HubAccountEmptyCard(kind: kind).adeKitCard(padding: nil)
         }
         caption("Cards with no reachable computer")
-        LazyVGrid(columns: HubProjectGridMetrics.columns, spacing: HubProjectGridMetrics.spacing) {
+        LazyVGrid(columns: HubProjectGridMetrics.columns(for: dynamicTypeSize), spacing: HubProjectGridMetrics.spacing) {
           ForEach(HubAccountPreviewData.projects) { project in
             HubProjectTile(
               presentation: HubProjectPresentation(

@@ -14738,3 +14738,31 @@ final class LaneMoveComputerDeleteGateTests: XCTestCase {
     }
   }
 }
+
+final class ADEImageCacheContractTests: XCTestCase {
+  func testStoreInvalidatesDecodedImageWhenReplacementBytesAreUndecodable() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ADEImageCacheContractTests-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cache = ADEImageCache(cacheDirectory: dir)
+    let key = "repo/file/preview.png"
+    let validPng = try XCTUnwrap(
+      Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+    )
+
+    cache.store(validPng, for: key)
+    XCTAssertNotNil(cache.cachedImage(for: key), "valid image bytes should decode and cache")
+
+    cache.store(Data("corrupted-replacement".utf8), for: key)
+    XCTAssertNil(
+      cache.cachedImage(for: key),
+      "undecodable replacement bytes must evict stale decoded pixels for the same key"
+    )
+
+    cache.store(validPng, for: key)
+    XCTAssertNotNil(cache.cachedImage(for: key))
+    cache.removeAll()
+    XCTAssertNil(cache.cachedImage(for: key), "removeAll must clear both decoded and raw caches")
+  }
+}

@@ -110,6 +110,7 @@ struct HubScreen: View {
   @State var selectedIds: Set<String> = []
   @State var removalTarget: HubRemovalSheetTarget?
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The inner display is wide enough for the two-page Home.
   @Environment(\.duoLayout) private var duo
 
@@ -309,7 +310,6 @@ struct HubScreen: View {
     } else {
       NavigationStack {
         ZStack(alignment: .top) {
-          ADEColor.pageBackground.ignoresSafeArea()
           if openChatTarget != nil {
             HubCoverParkingSurface()
           } else if isNoMachineBlankState {
@@ -318,6 +318,8 @@ struct HubScreen: View {
             connectedHub
           }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .adeAtmosphericBackground(.ambient)
         .navigationDestination(isPresented: $personalChatsPresented) {
           PersonalChatsScreen()
         }
@@ -597,7 +599,8 @@ struct HubScreen: View {
       },
       chatsPresented: $personalChatsPresented,
       title: { HubLiveConnectionMenu() },
-      projects: { rosterList },
+      // The wide layout has its own opaque navigation stack per page.
+      projects: { rosterList.adeAtmosphericBackground(.ambient) },
       composer: { composerBar },
       chatsDestination: { PersonalChatsScreen() }
     )
@@ -655,6 +658,13 @@ struct HubScreen: View {
       .padding(.top, 8)
       .padding(.bottom, 16)
     }
+    // Center only a short, empty catalog. Long content still opens at the
+    // top and remains scrollable with large type or the keyboard up.
+    .defaultScrollAnchor(
+      hubProjectPresentations.isEmpty && localSections.isEmpty && hiddenEntries.isEmpty && !selecting
+        ? .center : .top,
+      for: .alignment
+    )
     .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     // While selecting, Select all, the count and Remove… sit under the list
@@ -676,6 +686,34 @@ struct HubScreen: View {
       await reloadAccount()
       if canShowProjects { syncService.requestRosterSnapshot() }
     }
+  }
+
+  private var projectSearchField: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "magnifyingglass")
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+      TextField(
+        "Search projects", text: $projectSearch,
+        prompt: Text("Search projects").foregroundStyle(ADEColor.textSecondary)
+      )
+      .textInputAutocapitalization(.never)
+      .autocorrectionDisabled()
+      .submitLabel(.search)
+      .accessibilityIdentifier("hub-project-search")
+      if !projectSearch.isEmpty {
+        Button { projectSearch = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(.tertiary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear search")
+      }
+    }
+    .font(.body)
+    .padding(.horizontal, 12)
+    .frame(height: 38)
+    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
   }
 
   @ViewBuilder
@@ -732,8 +770,7 @@ struct HubScreen: View {
       )
     }
     if !selecting, !hubProjectPresentations.isEmpty || !localSections.isEmpty {
-      WorkInlineSearchField(text: $projectSearch, prompt: "Search projects")
-        .accessibilityIdentifier("hub-project-search")
+      projectSearchField
     }
     if hubProjectPresentations.isEmpty, hiddenEntries.contains(where: { $0.computerKey == nil }) {
       // Every project is hidden on this phone: say so, not "no projects".
@@ -750,6 +787,8 @@ struct HubScreen: View {
         onConnectComputer: { syncService.presentSettings(.machines) },
         onAddProject: { addProjectSheetPresented = true }
       )
+      .frame(maxWidth: 460)
+      .frame(maxWidth: .infinity)
     } else if filteredHubProjectPresentations.isEmpty, hubSearching {
       if filteredLocalSections.isEmpty {
         Text("Nothing matches \u{201C}\(projectSearch.trimmingCharacters(in: .whitespaces))\u{201D}. The search looks at project names and repositories.")
@@ -762,10 +801,10 @@ struct HubScreen: View {
     } else if filteredHubProjectPresentations.isEmpty {
       HubRosterFilterEmptyState(filter: effectiveRosterFilter)
     } else {
-      LazyVGrid(columns: HubProjectGridMetrics.columns, spacing: HubProjectGridMetrics.spacing) {
-      ForEach(filteredHubProjectPresentations) { presentation in
-        projectTile(presentation)
-      }
+      LazyVGrid(columns: HubProjectGridMetrics.columns(for: dynamicTypeSize), spacing: HubProjectGridMetrics.spacing) {
+        ForEach(filteredHubProjectPresentations) { presentation in
+          projectTile(presentation)
+        }
       }
     }
     ForEach(filteredLocalSections) { section in

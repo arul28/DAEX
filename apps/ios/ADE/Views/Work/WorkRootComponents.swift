@@ -10,6 +10,7 @@ import AVKit
 /// below the rule are rows of chips with a fixed label column. Search itself and
 /// the chip that toggles this panel live in `WorkRootHeader`.
 struct WorkFiltersSection: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Binding var searchText: String
   @Binding var selectedLaneId: String
   @Binding var selectedStatus: WorkSessionStatusFilter
@@ -76,7 +77,7 @@ struct WorkFiltersSection: View {
         sectionLabel("View")
         filterRow("Group by") {
           menuButton("Group by", value: organization.title, active: false) {
-            Picker("Group by", selection: $organization.animation(.snappy(duration: 0.18))) {
+            Picker("Group by", selection: $organization.animation(reduceMotion ? nil : .snappy(duration: 0.18))) {
               ForEach(WorkSessionOrganization.allCases) { option in
                 Text(option.title).tag(option)
               }
@@ -86,7 +87,7 @@ struct WorkFiltersSection: View {
         if organization == .byLane, let foldBusyLanes {
           filterRow("Focus") {
             checkRow("Fold busy lanes", checked: foldBusyLanes.wrappedValue) {
-              withAnimation(.snappy(duration: 0.18)) { foldBusyLanes.wrappedValue.toggle() }
+              withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { foldBusyLanes.wrappedValue.toggle() }
             }
             .accessibilityHint("Lanes with nothing waiting on you fold into a Working section until something needs you or finishes.")
           }
@@ -99,7 +100,7 @@ struct WorkFiltersSection: View {
           Spacer(minLength: 0)
           if activeFilterCount > 0 {
             Button("Reset") {
-              withAnimation(.snappy(duration: 0.18)) { onClear() }
+              withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { onClear() }
             }
             .font(.caption2)
             .foregroundStyle(ADEColor.textSecondary)
@@ -108,7 +109,7 @@ struct WorkFiltersSection: View {
         }
         filterRow("Status") {
           menuButton("Status filter", value: selectedStatus == .all ? "Any" : selectedStatus.title, active: selectedStatus != .all) {
-            Picker("Status", selection: $selectedStatus.animation(.snappy(duration: 0.18))) {
+            Picker("Status", selection: $selectedStatus.animation(reduceMotion ? nil : .snappy(duration: 0.18))) {
               ForEach(WorkSessionStatusFilter.allCases) { status in
                 Text(status == .all ? "Any" : status.title).tag(status)
               }
@@ -120,7 +121,7 @@ struct WorkFiltersSection: View {
             menuButton("Machine filter", value: machineSummary, active: !selectedMachines.isEmpty) {
               ForEach(visibleMachineOptions) { machine in
                 Button {
-                  withAnimation(.snappy(duration: 0.18)) { toggleMachine(machine.id) }
+                  withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { toggleMachine(machine.id) }
                 } label: {
                   if selectedMachines.contains(machine.id) {
                     Label(machine.isLive ? machine.name : "\(machine.name) (offline)", systemImage: "checkmark")
@@ -132,7 +133,7 @@ struct WorkFiltersSection: View {
               if !selectedMachines.isEmpty {
                 Divider()
                 Button("Show all") {
-                  withAnimation(.snappy(duration: 0.18)) { machineFilter.wrappedValue = "" }
+                  withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { machineFilter.wrappedValue = "" }
                 }
               }
             }
@@ -240,7 +241,7 @@ struct WorkFiltersSection: View {
 
   private var clearButton: some View {
     Button {
-      withAnimation(.snappy(duration: 0.18)) {
+      withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
         onClear()
       }
     } label: {
@@ -1799,34 +1800,20 @@ struct WorkProviderLogo: View {
   }
 
   private var containerTint: Color {
-    providerTint(provider) == ADEColor.accent && provider == nil ? tint : providerTint(provider)
+    provider == nil ? tint : providerTint(provider)
   }
 
   var body: some View {
-    if let assetName = providerAssetName(provider) {
-      // `ADEProviderMark` draws a one-colour mark in the text colour, so it
-      // shows on the light theme too.
-      ADEProviderMark(assetName: assetName, size: size * 0.54)
-        .frame(width: size, height: size)
-        .background(
-          containerTint.opacity(0.16),
-          in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-            .stroke(containerTint.opacity(0.22), lineWidth: 0.5)
-        )
-    } else {
-      Image(systemName: fallbackSymbol)
-        .font(.system(size: size * 0.58, weight: .semibold))
-        .foregroundStyle(tint)
-        .frame(width: size, height: size)
-        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-            .stroke(tint.opacity(0.18), lineWidth: 0.5)
-        )
-    }
+    let shape = RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+    WorkProviderBareLogo(
+      provider: provider,
+      fallbackSymbol: fallbackSymbol,
+      tint: tint,
+      size: size * 0.54
+    )
+    .frame(width: size, height: size)
+    .background(containerTint.opacity(0.14), in: shape)
+    .overlay(shape.strokeBorder(containerTint.opacity(0.2), lineWidth: 0.5))
   }
 }
 
@@ -1948,16 +1935,20 @@ struct WorkProviderBareLogo: View {
   let size: CGFloat
 
   var body: some View {
-    if let assetName = providerAssetName(provider) {
-      ADEProviderMark(assetName: assetName, size: size)
+    let asset = providerAssetName(provider)
+    // The OpenCode SVG is literally a hollow rectangle. At row sizes it
+    // looks like a missing character, so use a code mark on Work surfaces.
+    if let asset, asset != "ProviderOpenCode", UIImage(named: asset) != nil {
+      ADEProviderMark(assetName: asset, size: size)
     } else {
-      // A provider with no bundled mark draws a symbol in its accent. Pi's
-      // accent is near-black, which drew an invisible glyph on the dark page,
-      // so a deep accent gives way to the text colour.
-      Image(systemName: fallbackSymbol)
-        .font(.system(size: size * 0.7, weight: .semibold))
-        .foregroundStyle(ADEColor.isDeepChatAccent(tint) ? ADEColor.textPrimary : tint)
+      let symbol = asset == "ProviderOpenCode" ? "chevron.left.forwardslash.chevron.right" : fallbackSymbol
+      Image(systemName: UIImage(systemName: symbol) == nil ? "terminal.fill" : symbol)
+        .resizable()
+        .scaledToFit()
+        .fontWeight(.semibold)
+        .foregroundStyle(asset == "ProviderOpenCode" || ADEColor.isDeepChatAccent(tint) ? ADEColor.textPrimary : tint)
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
   }
 }
@@ -2248,6 +2239,7 @@ struct WorkHeaderProjectButton: View {
 /// chip inside its trailing edge. The chip turns accent while the panel is open
 /// or a lane/status filter is applied, and shows how many are applied.
 struct WorkHeaderSearchField: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Binding var searchText: String
   @Binding var filterOpen: Bool
   let activeFilterCount: Int
@@ -2260,7 +2252,7 @@ struct WorkHeaderSearchField: View {
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
         .accessibilityHidden(true)
-      TextField("Search", text: $searchText)
+      TextField("Search", text: $searchText, prompt: Text("Search").foregroundStyle(ADEColor.textSecondary))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .font(.subheadline)
@@ -2280,7 +2272,7 @@ struct WorkHeaderSearchField: View {
         .accessibilityLabel("Clear search")
       }
       Button {
-        withAnimation(.snappy(duration: 0.2)) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
           filterOpen.toggle()
         }
       } label: {
@@ -2371,6 +2363,7 @@ func workDisplayHasSideRail(_ proxy: GeometryProxy) -> Bool {
 }
 
 struct WorkHeaderOverflowMenu: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var drawer: ActivityDrawerModel
   let showsLinear: Bool
   let showsCursorCloud: Bool
@@ -2458,7 +2451,7 @@ struct WorkHeaderOverflowMenu: View {
         phoneLabel
       }
     }
-    .animation(.snappy(duration: 0.2), value: unread > 0)
+    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: unread > 0)
     .accessibilityLabel(unread > 0 ? "More, \(unread) activity \(unread == 1 ? "item needs" : "items need") you" : "More")
     // Only the entries this menu shows: ADE Cloud is named only for an account that has it.
     .accessibilityHint(showsCloud ? "Activity, Linear, GitHub Issues, Cursor Cloud, \(Brand.cloudName) and Settings" : "Activity, Linear, GitHub Issues, Cursor Cloud and Settings")
@@ -2488,6 +2481,7 @@ struct WorkHeaderOverflowMenu: View {
 /// does. Same bindings as the phone's floating panel, so the two can never
 /// disagree about what is filtered.
 struct WorkFilterMenu: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Binding var organization: WorkSessionOrganization
   @Binding var foldBusyLanes: Bool
   @Binding var selectedStatus: WorkSessionStatusFilter
@@ -2505,18 +2499,18 @@ struct WorkFilterMenu: View {
   var body: some View {
     ADEMenu {
       Section("Group by") {
-        Picker("Group by", selection: $organization.animation(.snappy(duration: 0.18))) {
+        Picker("Group by", selection: $organization.animation(reduceMotion ? nil : .snappy(duration: 0.18))) {
           ForEach(WorkSessionOrganization.allCases) { option in
             Text(option.title).tag(option)
           }
         }
         .pickerStyle(.inline)
         if organization == .byLane {
-          Toggle("Fold busy lanes", isOn: $foldBusyLanes.animation(.snappy(duration: 0.18)))
+          Toggle("Fold busy lanes", isOn: $foldBusyLanes.animation(reduceMotion ? nil : .snappy(duration: 0.18)))
         }
       }
       Section("Show only") {
-        Picker(selection: $selectedStatus.animation(.snappy(duration: 0.18))) {
+        Picker(selection: $selectedStatus.animation(reduceMotion ? nil : .snappy(duration: 0.18))) {
           ForEach(WorkSessionStatusFilter.allCases) { status in
             Text(status == .all ? "Any status" : status.title).tag(status)
           }
@@ -2534,7 +2528,7 @@ struct WorkFilterMenu: View {
                   set: { on in
                     var next = selectedMachines
                     if on { next.insert(machine.id) } else { next.remove(machine.id) }
-                    withAnimation(.snappy(duration: 0.18)) { machineFilter = workSerializeMachineFilter(next) }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { machineFilter = workSerializeMachineFilter(next) }
                   }
                 )
               )
@@ -2542,7 +2536,7 @@ struct WorkFilterMenu: View {
             if !selectedMachines.isEmpty {
               Divider()
               Button("Show all computers") {
-                withAnimation(.snappy(duration: 0.18)) { machineFilter = "" }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { machineFilter = "" }
               }
             }
           } label: {
@@ -2561,7 +2555,7 @@ struct WorkFilterMenu: View {
       }
       if activeFilterCount > 0 {
         Button("Clear filters", systemImage: "xmark.circle") {
-          withAnimation(.snappy(duration: 0.18)) { onClear() }
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { onClear() }
         }
       }
     } label: {
