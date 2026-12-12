@@ -36119,14 +36119,25 @@ async function runServe(
       "./services/runtime/desktopAppUpdateBridge"
     );
     const socketPath = desktopBridgeSocketPath();
-    let routing = await requestDesktopAppUpdate({ socketPath, targetVersion, requestedBy });
+    let routing = await requestDesktopAppUpdate({
+      socketPath,
+      targetVersion,
+      requestedBy,
+      logger: headlessProjectLogger,
+    });
     const closedAppPath = routing.attached ? null : hostAppPath();
     if (closedAppPath && !routing.attached) {
       headlessProjectLogger.info("brain.remote_update_opening_app", {
         appPath: closedAppPath,
         detail: routing.detail,
       });
-      routing = await requestUpdateThroughClosedApp({ appPath: closedAppPath, socketPath, targetVersion, requestedBy });
+      routing = await requestUpdateThroughClosedApp({
+        appPath: closedAppPath,
+        socketPath,
+        targetVersion,
+        requestedBy,
+        logger: headlessProjectLogger,
+      });
     }
     const requester = {
       requestedByKind: requestedBy?.clientKind ?? "unknown",
@@ -36138,6 +36149,7 @@ async function runServe(
         outcome: routing.result.outcome,
         version: routing.result.version,
         openedClosedApp: closedAppPath != null,
+        ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
         ...requester,
       }
       : { route: "standalone", detail: routing.detail, ...requester });
@@ -36206,17 +36218,33 @@ async function runServe(
           const { hostAppPath, requestDesktopAppTrackSwitch, requestTrackSwitchThroughClosedApp } =
             await import("./services/runtime/desktopAppUpdateBridge");
           const socketPath = desktopBridgeSocketPath();
-          let routing = await requestDesktopAppTrackSwitch({ socketPath, track: target, requestedBy });
+          let routing = await requestDesktopAppTrackSwitch({
+            socketPath,
+            track: target,
+            requestedBy,
+            logger: headlessProjectLogger,
+          });
           if (!routing.attached) {
             const { readInstalledDesktopApp } = await import("../../desktop/src/main/services/native/nativeHelperPaths");
             const installed = readInstalledDesktopApp();
             const appPath = hostAppPath() ?? (installed?.updatable ? installed.path : null);
             if (appPath) {
-              routing = await requestTrackSwitchThroughClosedApp({ appPath, socketPath, track: target, requestedBy });
+              routing = await requestTrackSwitchThroughClosedApp({
+                appPath,
+                socketPath,
+                track: target,
+                requestedBy,
+                logger: headlessProjectLogger,
+              });
             }
           }
           headlessProjectLogger.info("brain.remote_track_switch_route", routing.attached
-            ? { route: "desktop_app", target, outcome: routing.result.outcome }
+            ? {
+              route: "desktop_app",
+              target,
+              outcome: routing.result.outcome,
+              ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
+            }
             : { route: "standalone", target, detail: routing.detail });
           return routing;
         },
