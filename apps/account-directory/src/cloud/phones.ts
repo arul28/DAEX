@@ -1535,12 +1535,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     }
   }
   try {
-    const startOfUtcDayMs = Date.UTC(
-      new Date(now).getUTCFullYear(),
-      new Date(now).getUTCMonth(),
-      new Date(now).getUTCDate(),
-    );
-    const [[rowRes, genRes, liveRowsRes, todayRowsRes, reservationsRes], accessResult] = await Promise.all([
+    const [[rowRes, genRes, liveRowsRes], accessResult] = await Promise.all([
       env.DB.batch([
         env.DB.prepare(`
           select state, created_at, stop_at, max_end_at, stopping_at,
@@ -1553,10 +1548,6 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
           .bind(userId),
         env.DB.prepare("select phone_id, provider, rate_milli, created_at from cloud_phones where user_id = ? and state = 'live' order by created_at asc, phone_id asc")
           .bind(userId),
-        env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')")
-          .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
-        env.DB.prepare("select slot, requested_minutes from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
-          .bind(userId, now - UNSURE_START_MS),
       ]),
       phoneAccess(env, userId),
     ]);
@@ -1590,25 +1581,6 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     // Never let background auto-extension widen a session whose initial deadline was capped below the standard session length.
     if (isAutoExtend && phoneRow.max_end_at != null && phoneRow.max_end_at < phoneRow.created_at + CLOUD_PHONE_MAX_MINUTES * 60_000) {
       return fail("phone_at_longest", "This spend-capped DAEX Cloud iPhone session cannot auto-extend.", 409);
-    }
-    if (dailyCapMinutes !== null) {
-      const freshToday = usageTodayUtcOf(
-        (todayRowsRes?.results ?? []) as PhoneRow[],
-        now,
-        (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "requested_minutes">>,
-        slot,
-      );
-      if (hasUnexpiredPendingReplay) {
-        // Pending replay's target stop is already included in `committedSeconds`; refuse only if it exceeds the cap.
-        if (freshToday.committedSeconds > dailyCapMinutes * 60) {
-          return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
-        }
-      } else {
-        const uncommittedSeconds = Math.max(0, dailyCapMinutes * 60 - freshToday.committedSeconds);
-        if (uncommittedSeconds < 60 || Math.round(requestedMinutes) * 60 > uncommittedSeconds) {
-          return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
-        }
-      }
     }
     const snapshotGen = Number((genRes?.results?.[0] as { gen?: number } | undefined)?.gen ?? 0);
     const liveRows = (liveRowsRes?.results ?? []) as Array<{ phone_id: string; provider: string | null; rate_milli: number | null; created_at: number }>;
@@ -1655,6 +1627,73 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     let nextMaxEndAt: number;
     let nextStopAt: number;
 
+    // Serialize spend-capped extensions under the account-wide `phone_start_claim` BEFORE committing
+    // `pending_extend_target_stop` so concurrent extensions on different slots or machines cannot double-spend
+    // the remaining daily budget, releasing the account claim before any external provider call.
+    const reservePendingExtend = async (): Promise<Response | null> => {
+      if (dailyCapMinutes !== null) {
+        const startOfUtcDayMs = Date.UTC(
+          new Date(now).getUTCFullYear(),
+          new Date(now).getUTCMonth(),
+          new Date(now).getUTCDate(),
+        );
+        const [todayRowsRes, reservationsRes] = await env.DB.batch([
+          env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')")
+            .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
+          env.DB.prepare("select slot, requested_minutes from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
+            .bind(userId, now - UNSURE_START_MS),
+        ]);
+        const freshToday = usageTodayUtcOf(
+          (todayRowsRes?.results ?? []) as PhoneRow[],
+          now,
+          (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "requested_minutes">>,
+          slot,
+        );
+        if (hasUnexpiredPendingReplay) {
+          if (freshToday.committedSeconds > dailyCapMinutes * 60) {
+            return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
+          }
+          return null;
+        }
+        const addedSeconds = Math.max(
+          Math.round(requestedMinutes) * 60,
+          Math.max(0, Math.ceil((nextStopAt - baselineEnd) / 1000)),
+        );
+        const uncommittedSeconds = Math.max(0, dailyCapMinutes * 60 - freshToday.committedSeconds);
+        if (uncommittedSeconds < 60 || addedSeconds > uncommittedSeconds) {
+          return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
+        }
+      }
+      if (!hasUnexpiredPendingReplay && providerServer.extend && providerExtendMinutes > 0 && idempotencyKey) {
+        const pendingSaved = await env.DB.prepare(`
+          update cloud_phones
+          set pending_extend_minutes = ?, pending_extend_key = ?, pending_extend_base_max = ?,
+              pending_extend_target_max = ?, pending_extend_target_stop = ?
+          where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
+            and extend_claim = ? and coalesce(extend_version, 0) = ?
+        `).bind(
+          providerExtendMinutes, idempotencyKey, currentMax, nextMaxEndAt, nextStopAt,
+          live.session.id, userId, now, phoneRow.extend_version,
+        ).run();
+        if ((pendingSaved.meta?.changes ?? 0) !== 1) {
+          return fail("phone_not_running", "Your DAEX Cloud iPhone stopped while being extended.", 409);
+        }
+      } else if (dailyCapMinutes !== null && !hasUnexpiredPendingReplay) {
+        // Reserve the added daily budget in D1 immediately under `phone_start_claim` for local-only (Revyl) extensions
+        // so another slot's start/extend sees it before `commitRes` finishes.
+        const budgetReserved = await env.DB.prepare(`
+          update cloud_phones
+          set pending_extend_target_stop = ?
+          where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
+            and extend_claim = ? and coalesce(extend_version, 0) = ?
+        `).bind(nextStopAt, live.session.id, userId, now, phoneRow.extend_version).run();
+        if ((budgetReserved.meta?.changes ?? 0) !== 1) {
+          return fail("phone_not_running", "Your DAEX Cloud iPhone stopped while being extended.", 409);
+        }
+      }
+      return null;
+    };
+
     if (phoneRow.pending_extend_key && phoneRow.pending_extend_minutes != null && phoneRow.pending_extend_minutes > 0) {
       // An earlier extension had an uncertain provider outcome: resolve THAT exact immutable mutation
       // (same idempotency key and same provider minutes) before accepting any new mutation (#7).
@@ -1686,21 +1725,26 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
 
       if (providerServer.extend && providerExtendMinutes > 0) {
         idempotencyKey = `ade-phone-extend-${userId}-${live.session.id}-v${phoneRow.extend_version}-${crypto.randomUUID()}`;
-        // Persist immutable pending extension BEFORE calling provider so uncertain timeouts replay exact amount+key (#7).
-        const pendingSaved = await env.DB.prepare(`
-          update cloud_phones
-          set pending_extend_minutes = ?, pending_extend_key = ?, pending_extend_base_max = ?,
-              pending_extend_target_max = ?, pending_extend_target_stop = ?
-          where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
-            and extend_claim = ? and coalesce(extend_version, 0) = ?
-        `).bind(
-          providerExtendMinutes, idempotencyKey, currentMax, nextMaxEndAt, nextStopAt,
-          live.session.id, userId, now, phoneRow.extend_version,
-        ).run();
-        if ((pendingSaved.meta?.changes ?? 0) !== 1) {
-          return fail("phone_not_running", "Your DAEX Cloud iPhone stopped while being extended.", 409);
-        }
       }
+    }
+
+    if (dailyCapMinutes !== null) {
+      const accountClaim = await env.DB.prepare(
+        "update cloud_accounts set phone_start_claim = ? where user_id = ? and deleted_at is null and (phone_start_claim is null or phone_start_claim < ?)",
+      ).bind(now, userId, now - PHONE_START_CLAIM_MS).run();
+      if ((accountClaim.meta?.changes ?? 0) !== 1) {
+        return fail("phone_extending", "Your DAEX Cloud iPhone is busy updating its session budget. Try again in a moment.", 409);
+      }
+      try {
+        const refused = await reservePendingExtend();
+        if (refused) return refused;
+      } finally {
+        await env.DB.prepare("update cloud_accounts set phone_start_claim = null where user_id = ? and phone_start_claim = ?")
+          .bind(userId, now).run();
+      }
+    } else {
+      const refused = await reservePendingExtend();
+      if (refused) return refused;
     }
 
     if (providerServer.extend && providerExtendMinutes > 0 && idempotencyKey) {
@@ -1774,8 +1818,12 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     logCloud("cloud.phone_extended", { userId, phoneId: live.session.id, provider: live.where.provider, extendedMinutes: reportedExtendedMinutes, slot });
     return json({ ok: true, phoneId: live.session.id, extendedMinutes: reportedExtendedMinutes, maxEndAt: effectiveEndAt } satisfies CloudPhoneExtendResponse);
   } finally {
-    await env.DB.prepare("update cloud_phones set extend_claim = null where phone_id = ? and extend_claim = ?")
-      .bind(live.session.id, now).run();
+    await env.DB.prepare(`
+      update cloud_phones
+      set extend_claim = null,
+          pending_extend_target_stop = case when pending_extend_key is null then null else pending_extend_target_stop end
+      where phone_id = ? and extend_claim = ?
+    `).bind(live.session.id, now).run();
   }
 }
 
@@ -2037,8 +2085,10 @@ async function startPhone(
       minutes = Math.min(requestedMaxMinutes, dividedAllowed);
       // Authoritative account-wide daily spend-cap check inside the serialized `phone_start_claim` critical section
       // so concurrent starts from multiple machines can never exceed a synced daily cap.
+      // Exclude THIS slot's own pending reservation so retrying an uncertain start recovers cleanly instead of self-blocking.
       if (dailyCapMinutes !== null) {
-        const freshToday = usageTodayUtcOf((todayRowsRes?.results ?? []) as PhoneRow[], now, activeReservations, slot);
+        const otherSlotReservations = activeReservations.filter((r) => r.slot !== slot);
+        const freshToday = usageTodayUtcOf((todayRowsRes?.results ?? []) as PhoneRow[], now, otherSlotReservations, slot);
         const otherCommittedSeconds = Math.max(freshToday.seconds, freshToday.committedSeconds - freshToday.slotRemainingSeconds);
         const remainingDailySeconds = Math.max(0, dailyCapMinutes * 60 - otherCommittedSeconds);
         if (remainingDailySeconds < 60) {
@@ -2354,12 +2404,15 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
     return fail("phone_not_running", typeof body.phoneId === "string" && body.phoneId ? "The cloud iPhone this command was using has stopped." : "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
   }
   // Enforce hard session deadlines immediately on proxied calls (e.g. Revyl) without waiting for the 1-minute tick.
-  // Atomically claim `stopping_at` ONLY while persisted `stop_at` is still expired so a concurrent extension wins cleanly.
+  // Atomically claim `stopping_at` ONLY while persisted `stop_at` is still expired (and no unexpired pending extend exists)
+  // so a concurrent extension wins cleanly.
   if (row.stop_at != null && now >= row.stop_at) {
     const expiredClaim = await env.DB.prepare(`
       update cloud_phones set stopping_at = coalesce(stopping_at, ?)
-      where phone_id = ? and user_id = ? and state = 'live' and stop_at is not null and stop_at <= ?
-    `).bind(now, row.phone_id, userId, now).run();
+      where phone_id = ? and user_id = ? and state = 'live'
+        and stop_at is not null and stop_at <= ?
+        and (pending_extend_target_stop is null or pending_extend_target_stop <= ?)
+    `).bind(now, row.phone_id, userId, now, now).run();
     if ((expiredClaim.meta?.changes ?? 0) === 1) {
       const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
       if (waitUntil) waitUntil(stopWork);
