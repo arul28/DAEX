@@ -151,7 +151,7 @@ import { requestMachineRemovalFromUser } from "./services/account/machineRemoval
 import { captureAgentCardAnalytics } from "../../desktop/src/main/services/analytics/featureProductAnalytics";
 import { isRemoteMcpAction } from "../../desktop/src/shared/types/remoteMcp";
 import { isDesktopClientName } from "../../desktop/src/shared/runtimeClientNames";
-import { noteUserClientClosed, noteUserClientOpened, type IdleMemorySources } from "./services/runtime/brainIdleMemory";
+import { noteDesktopQuitting, noteUserClientClosed, noteUserClientOpened, type IdleMemorySources } from "./services/runtime/brainIdleMemory";
 import {
   isRemoteRuntimeEventCategory,
   sanitizeMachineName,
@@ -999,6 +999,7 @@ const RUNTIME_METHODS = new Set([
   "shutdown",
   "exit",
   "runtime/info",
+  "runtime/desktopQuitting",
   "runtime.activitySummary",
   "runtime.updateImpact",
   "account.call",
@@ -6193,6 +6194,14 @@ export function createMultiProjectRpcRequestHandler(
       lanePresence = { laneIds, generation: ++lanePresenceGeneration };
       await applyPendingLanePresence({ throwOnError: true });
       return null;
+    }
+
+    if (method === "runtime/desktopQuitting") {
+      const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
+      const sources: IdleMemorySources | null = sharedScopes
+        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
+        : null;
+      return noteDesktopQuitting(sources);
     }
 
     if (method === "shutdown") {

@@ -1708,7 +1708,9 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // Budgeting below the pane's own resident cap only guaranteed that real chats
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
-const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 32 * 1024 * 1024;
+const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
+const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
  * is arriving; quiet reads back off from it (caps below). The live
@@ -2349,6 +2351,64 @@ type AgentChatSessionViewCache = {
 const AGENT_CHAT_VIEW_CACHE_ENABLED = import.meta.env.MODE !== "test";
 const agentChatSessionViewCacheBySessionId = new Map<string, AgentChatSessionViewCache>();
 const diskCacheViewByEntry = new WeakMap<CloudTranscriptDiskCacheEntry, AgentChatSessionViewCache>();
+/** Sessions currently visible on screen (protected from idle view-cache eviction). */
+const visibleViewCacheSessionRefCount = new Map<string, number>();
+let idleViewCacheTimer: ReturnType<typeof setTimeout> | null = null;
+let idleViewCacheIdleHandle: number | null = null;
+
+function retainVisibleViewCacheSession(sessionId: string): () => void {
+  visibleViewCacheSessionRefCount.set(sessionId, (visibleViewCacheSessionRefCount.get(sessionId) ?? 0) + 1);
+  return () => {
+    const next = (visibleViewCacheSessionRefCount.get(sessionId) ?? 0) - 1;
+    if (next <= 0) visibleViewCacheSessionRefCount.delete(sessionId);
+    else visibleViewCacheSessionRefCount.set(sessionId, next);
+  };
+}
+
+function cancelIdleViewCacheReclaim(): void {
+  if (idleViewCacheTimer !== null) {
+    clearTimeout(idleViewCacheTimer);
+    idleViewCacheTimer = null;
+  }
+  if (idleViewCacheIdleHandle !== null && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+    window.cancelIdleCallback(idleViewCacheIdleHandle);
+    idleViewCacheIdleHandle = null;
+  }
+}
+
+function trimIdleAgentChatSessionViewCache(): void {
+  if (!AGENT_CHAT_VIEW_CACHE_ENABLED || agentChatSessionViewCacheBySessionId.size <= 1) return;
+  let totalBytes = 0;
+  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
+  if (totalBytes <= IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
+  for (const [sessionId, entry] of agentChatSessionViewCacheBySessionId) {
+    if (totalBytes <= IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) break;
+    if ((visibleViewCacheSessionRefCount.get(sessionId) ?? 0) > 0) continue;
+    agentChatSessionViewCacheBySessionId.delete(sessionId);
+    totalBytes -= entry.estimatedBytes;
+  }
+}
+
+/**
+ * One-shot idle trim for `agentChatSessionViewCacheBySessionId` (Synara #2499):
+ * scheduled on chat switch, pane park, or turn end so stale non-visible chats
+ * shrink down to the idle byte budget without touching any active view.
+ */
+function scheduleIdleViewCacheReclaim(): void {
+  if (!AGENT_CHAT_VIEW_CACHE_ENABLED || typeof window === "undefined") return;
+  cancelIdleViewCacheReclaim();
+  idleViewCacheTimer = setTimeout(() => {
+    idleViewCacheTimer = null;
+    if (typeof window.requestIdleCallback === "function") {
+      idleViewCacheIdleHandle = window.requestIdleCallback(() => {
+        idleViewCacheIdleHandle = null;
+        trimIdleAgentChatSessionViewCache();
+      }, { timeout: 2_000 });
+    } else {
+      trimIdleAgentChatSessionViewCache();
+    }
+  }, IDLE_VIEW_CACHE_RECLAIM_DELAY_MS);
+}
 
 function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChatSessionViewCache {
   const existing = diskCacheViewByEntry.get(entry);
@@ -12470,6 +12530,19 @@ export function AgentChatPane({
 
   // A launched chat belongs to the chat view once this pane hides.
   useEffect(() => {
+    if (!renderedSessionId || !isTileVisible) {
+      scheduleIdleViewCacheReclaim();
+      return undefined;
+    }
+    const release = retainVisibleViewCacheSession(renderedSessionId);
+    if (!turnActive) scheduleIdleViewCacheReclaim();
+    return () => {
+      release();
+      scheduleIdleViewCacheReclaim();
+    };
+  }, [isTileVisible, renderedSessionId, turnActive]);
+
+  useEffect(() => {
     if (!isTileVisible) launchedSessionIdsRef.current.clear();
   }, [isTileVisible]);
 
@@ -13423,6 +13496,7 @@ export function AgentChatPane({
   // commit exceeded 16 ms — so growing text never starves composer input.
   const scheduleQueuedEventFlush = useCallback(() => {
     if (eventFlushTimerRef.current != null) return;
+    let inputPendingYields = 0;
     const flush = () => {
       cancelQueuedEventFlush();
       // Re-check live typing at fire time: a flush scheduled 40 ms ago before
@@ -13441,6 +13515,24 @@ export function AgentChatPane({
           ),
         );
         eventFlushTimerRef.current = window.setTimeout(flush, deferMs);
+        return;
+      }
+      // Chromium input-pending yield (Synara #2452): if a discrete user input
+      // event (keystroke or click) is already queued in the browser before this
+      // streaming text flush starts, yield by 1 frame (bounded, and never
+      // delaying first word which flushes synchronously on delivery).
+      const scheduling = typeof navigator !== "undefined"
+        ? (navigator as Navigator & { scheduling?: { isInputPending?: (opts?: { includeContinuous?: boolean }) => boolean } }).scheduling
+        : undefined;
+      if (
+        inputPendingYields < 2
+        && queuedAgeMs < MAX_TYPING_STREAM_DEFER_MS
+        && scheduling?.isInputPending?.({ includeContinuous: false })
+        && pendingEventQueueRef.current.every((ev) => ev.event.type === "text" || ev.event.type === "reasoning")
+      ) {
+        inputPendingYields += 1;
+        eventFlushTimerRef.current = window.setTimeout(flush, 16);
+        eventFlushFrameRef.current = window.requestAnimationFrame(flush);
         return;
       }
       flushQueuedEvents();
@@ -14684,7 +14776,7 @@ export function AgentChatPane({
     draftKeepsMachineDefaultsRef.current = false;
   }, [companionStateKey]);
   useEffect(() => {
-    if (!forceDraft) return undefined;
+    if (!forceDraft || !isTileActive) return undefined;
     return registerDraftModelSetter((pick) => {
       if (!personModelChangeRef.current) return false;
       if (!personModelChangeRef.current(pick.modelId)) return false;
@@ -14692,7 +14784,7 @@ export function AgentChatPane({
       draftKeepsMachineDefaultsRef.current = !pick.rememberLaunchDefaults;
       return true;
     });
-  }, [forceDraft]);
+  }, [forceDraft, isTileActive]);
 
   useEffect(() => {
     const pending = selectedSessionId

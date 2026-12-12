@@ -68,13 +68,23 @@ function parseOneCombo(raw: string): ParsedCombo | null {
   return combo;
 }
 
-function parseBinding(binding: string): ParsedCombo[] {
-  return binding
+const MAX_PARSED_BINDING_CACHE = 256;
+const parsedBindingCache = new Map<string, readonly ParsedCombo[]>();
+
+function parseBinding(binding: string): readonly ParsedCombo[] {
+  const cached = parsedBindingCache.get(binding);
+  if (cached !== undefined) return cached;
+  const parsed = binding
     .split(",")
     .map((alt) => alt.trim())
     .filter(Boolean)
     .map(parseOneCombo)
     .filter((x): x is ParsedCombo => x != null);
+  if (parsedBindingCache.size >= MAX_PARSED_BINDING_CACHE) {
+    parsedBindingCache.clear();
+  }
+  parsedBindingCache.set(binding, parsed);
+  return parsed;
 }
 
 /** A typed key made only of letters (and combining marks) of a script other than Latin. */
@@ -114,19 +124,38 @@ export function eventKeyCandidates(event: LayoutKeyEvent): string[] {
   return [key, physical];
 }
 
-function comboMatchesEvent(combo: ParsedCombo, event: KeyboardEvent): boolean {
-  if (!eventKeyCandidates(event).includes(combo.key)) return false;
+function eventModifierMask(event: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): number {
+  return (event.ctrlKey ? 1 : 0)
+    | (event.metaKey ? 2 : 0)
+    | (event.altKey ? 4 : 0)
+    | (event.shiftKey ? 8 : 0);
+}
 
+function comboModifierMask(combo: ParsedCombo, isMac: boolean): number {
+  const requiredCtrl = combo.ctrl || (combo.mod && !isMac);
+  const requiredMeta = combo.meta || (combo.mod && isMac);
+  return (requiredCtrl ? 1 : 0)
+    | (requiredMeta ? 2 : 0)
+    | (combo.alt ? 4 : 0)
+    | (combo.shift ? 8 : 0);
+}
+
+function comboMatchesEvent(combo: ParsedCombo, event: KeyboardEvent): boolean {
   const isMac = isMacPlatform();
   const requiredCtrl = combo.ctrl || (combo.mod && !isMac);
   const requiredMeta = combo.meta || (combo.mod && isMac);
 
+  // Reject modifier mismatches before computing key candidates or running
+  // Unicode/physical-key regexes (plain typing skips all Mod/Ctrl/Alt chords).
   if (event.ctrlKey !== requiredCtrl) return false;
   if (event.metaKey !== requiredMeta) return false;
   if (event.altKey !== combo.alt) return false;
   if (event.shiftKey !== combo.shift) return false;
 
-  return true;
+  const rawKey = normalizeKey(event.key);
+  if (rawKey === combo.key) return true;
+  if (!rawKey) return false;
+  return eventKeyCandidates(event).includes(combo.key);
 }
 
 export function eventMatchesBinding(event: KeyboardEvent, binding: string): boolean {
@@ -135,6 +164,53 @@ export function eventMatchesBinding(event: KeyboardEvent, binding: string): bool
     if (comboMatchesEvent(combo, event)) return true;
   }
   return false;
+}
+
+export type KeybindingIndex<T> = {
+  /** O(1) lookup by modifier mask and normalized key (with layout/Option fallbacks). */
+  match: (event: KeyboardEvent) => T | null;
+};
+
+/**
+ * Pre-indexes a set of bindings by modifier mask and key so global `keydown`
+ * listeners reject plain typing in O(1) with zero string parsing, zero regexes,
+ * and zero DOM modal queries before a shortcut actually matches.
+ */
+export function createKeybindingIndex<T>(
+  entries: ReadonlyArray<{ binding: string; value: T }>,
+): KeybindingIndex<T> {
+  const isMac = isMacPlatform();
+  const byMask = new Map<number, Map<string, T>>();
+  for (const entry of entries) {
+    for (const combo of parseBinding(entry.binding)) {
+      const mask = comboModifierMask(combo, isMac);
+      let byKey = byMask.get(mask);
+      if (!byKey) {
+        byKey = new Map<string, T>();
+        byMask.set(mask, byKey);
+      }
+      if (!byKey.has(combo.key)) {
+        byKey.set(combo.key, entry.value);
+      }
+    }
+  }
+  return {
+    match(event: KeyboardEvent): T | null {
+      const byKey = byMask.get(eventModifierMask(event));
+      if (!byKey) return null;
+      const rawKey = normalizeKey(event.key);
+      if (!rawKey) return null;
+      const direct = byKey.get(rawKey);
+      if (direct !== undefined) return direct;
+      // Preserve non-Latin and macOS Option physical-key fallbacks.
+      const candidates = eventKeyCandidates(event);
+      for (let i = 1; i < candidates.length; i += 1) {
+        const hit = byKey.get(candidates[i]);
+        if (hit !== undefined) return hit;
+      }
+      return null;
+    },
+  };
 }
 
 /**
