@@ -1584,6 +1584,7 @@ export type AppContext = {
   ctoMemoryService?: CtoMemoryService | null;
   adeProjectService?: AdeProjectService | null;
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
+  jiraCredentialService?: { hydrateFromVault(): Promise<void>; purgeAccountCredentials?(): void } | null;
   linearIssueTracker?: ReturnType<typeof createLinearIssueTracker> | null;
   usageTrackingService?: ReturnType<typeof createUsageTrackingService> | null;
   storageInsightsService?: ReturnType<typeof createStorageInsightsService> | null;

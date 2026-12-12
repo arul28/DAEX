@@ -2238,9 +2238,8 @@ export function registerRuntimeBridge({
         : "";
       if (!rawSourcePath) throw new Error("Attachment source path is required.");
       const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
-      const localProjectRoot = getWindowSession?.(windowId)?.binding?.kind === "local"
-        ? getWindowSession(windowId)?.binding?.rootPath ?? null
-        : null;
+      const localBinding = getWindowSession?.(windowId)?.binding;
+      const localProjectRoot = localBinding?.kind === "local" ? localBinding.rootPath ?? null : null;
       const sourcePath = validateAttachmentSourcePath(rawSourcePath, { projectRoot: localProjectRoot });
       return await remoteConnectionService.uploadChatAttachment({
         targetId: target.id,

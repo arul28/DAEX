@@ -80,7 +80,7 @@ export type DebUpdaterInternals = {
   quitAndInstallCalled?: boolean;
   installDebInBackground?: () => Promise<void>;
   readonly installerPath: string | null;
-  readonly downloadedUpdateHelper: { readonly downloadedFileInfo: unknown } | null;
+  readonly downloadedUpdateHelper: { readonly file?: string | null; readonly downloadedFileInfo: unknown } | null;
   readonly _logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
   hasCommand: (cmd: string) => boolean;
   detectPackageManager: (pms: string[]) => string;
@@ -145,6 +145,7 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
         env: { ...process.env, ...env },
         shell: false,
         stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
       });
       let stderr = "";
       child.stderr?.on("data", (chunk) => {
@@ -163,7 +164,10 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
   };
 
   updater.installDebInBackground = async () => {
-    const rawInstallerPath = updater.installerPath;
+    // Prefer the raw downloaded file path over `LinuxUpdater.installerPath`,
+    // which backslash-escapes spaces for its legacy `bash -c` invocation and
+    // would pass literal `\ ` to `dpkg -i` when executed with `shell: false`.
+    const rawInstallerPath = updater.downloadedUpdateHelper?.file ?? updater.installerPath;
     if (rawInstallerPath == null || updater.downloadedUpdateHelper?.downloadedFileInfo == null) {
       throw new Error("No update filepath provided, can't quit and install");
     }
