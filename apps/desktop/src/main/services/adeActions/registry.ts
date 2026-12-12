@@ -6786,7 +6786,19 @@ export function getAdeActionDomainServices(
     project_health: toService(buildProjectHealthDomainService(runtime)),
     archive: toService(createArchiveService(runtime)),
     budget: toService(runtime.budgetCapService),
-    update: toService(runtime.autoUpdateService),
+    // Actions start an install the plain way only: the options that skip the
+    // unsaved-work hold or pose as an automatic or remote install are for the
+    // app's own callers.
+    update: runtime.autoUpdateService
+      ? toService({
+          ...runtime.autoUpdateService,
+          // `true`, or `{ resumeChats: true }` from an automation's args object.
+          quitAndInstall: (resumeChats?: unknown) => runtime.autoUpdateService!.quitAndInstall(
+            resumeChats === true
+              || (typeof resumeChats === "object" && resumeChats !== null && (resumeChats as { resumeChats?: unknown }).resumeChats === true),
+          ),
+        })
+      : null,
     file: toService(buildFileDomainService(runtime)),
     pty: runtime.ptyService ? toService({
       ...runtime.ptyService,

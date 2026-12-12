@@ -20,6 +20,7 @@ import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { syncAutoRingRelease } from "./ringLayerOffers";
 import { setAccountUpdateTrack } from "./rolloutRings";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -487,6 +488,91 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const daexApp = await h.authed(FOUNDER, "GET", "/updates/feed/stable/latest-mac.yml");
     expect(await otherApp.text()).toContain("version: 2.0.0");
     expect(await daexApp.text()).toContain("version: 1.2.148");
+  });
+
+  it("sync-auto-ring moves only auto-marked non-default rings forward, pins and offer together, keeping the marks", async () => {
+    const h = makeHarness();
+    const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `${base(version)}layer-release.json`,
+      signatureUrl: `${base(version)}layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: version, shellNativeHash: "c".repeat(64), abiHash: "d".repeat(64) },
+      kind: "desktop_and_brain",
+    });
+    const platforms = (version: string) => [
+      { platform: "*", manifestJson: { version } },
+      { platform: "darwin", manifestYml: `version: ${version}\npath: ${base(version)}DAEX.zip\n` },
+      { platform: "win32", manifestYml: `version: ${version}\npath: ${base(version)}DAEX-Setup.exe\n` },
+      { platform: "linux-x64", manifestYml: `version: ${version}\npath: ${base(version)}DAEX.AppImage\n` },
+    ];
+    const pin = (ringName: string, version: string) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName, targetVersion: version, platforms: platforms(version),
+    });
+    const sync = async (ringName: string, version: string, seq: number) => h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "beta", ringName, targetVersion: version, platforms: platforms(version), layerOffer: offer(version, seq),
+    });
+    const rows = (ringName: string) => Object.fromEntries(h.rows(
+      "select platform, target_version, auto_layer_offer, json_extract(layer_offer_json, '$.version') as offer from update_rings where ring_name = ? order by platform",
+      ringName,
+    ).map((row) => [row.platform, row]));
+
+    for (const ring of ["default", "friends", "founder"]) expect((await pin(ring, "1.2.144-beta.5")).status).toBe(200);
+    // founder: darwin marked auto; win32 deliberately not (its layers are paused).
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.144-beta.5", 1002144005), auto: true,
+    })).status).toBe(200);
+    const before = { default: rows("default"), friends: rows("friends") };
+
+    // default is refused outright; friends has no auto mark, so nothing moves.
+    expect((await sync("default", "1.2.145-beta.1", 1002145001)).status).toBe(400);
+    const friends = (await (await sync("friends", "1.2.145-beta.1", 1002145001)).json()) as { pinned: unknown[]; changed: unknown[] };
+    expect(friends).toMatchObject({ pinned: [], changed: [] });
+
+    const moved = (await (await sync("founder", "1.2.145-beta.1", 1002145001)).json()) as {
+      pinned: Array<{ platform: string; fromVersion: string }>;
+      changed: Array<{ platform: string }>;
+    };
+    expect(moved.pinned.map((p) => p.platform).sort()).toEqual(["*", "darwin", "linux-x64"]);
+    expect(moved.changed.map((c) => c.platform)).toEqual(["darwin"]);
+    expect(rows("founder")).toMatchObject({
+      "*": { target_version: "1.2.145-beta.1", auto_layer_offer: 0 },
+      darwin: { target_version: "1.2.145-beta.1", auto_layer_offer: 1, offer: "1.2.145-beta.1" },
+      "linux-x64": { target_version: "1.2.145-beta.1" },
+      win32: { target_version: "1.2.144-beta.5", auto_layer_offer: 0, offer: null },
+    });
+    // A founder Mac whose shell no longer matches the layer gets this beta's full update.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect(await (await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).text()).toContain("version: 1.2.145-beta.1");
+
+    // A late job of an older beta never moves anything back.
+    const late = (await (await sync("founder", "1.2.144-beta.9", 1002144009)).json()) as { pinned: unknown[]; changed: unknown[] };
+    expect(late).toMatchObject({ pinned: [], changed: [] });
+    expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.1", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+    // A job that loses every race for a pin (another job keeps moving it
+    // between the read and the write) never commits its offer beside it.
+    let raced = 0;
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        raced += 1;
+        h.exec("update update_rings set target_version = ? where ring_name = 'founder' and platform = 'darwin'", `1.2.145-beta.${raced + 1}`);
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const lost = await syncAutoRingRelease(racingDb, {
+      track: "beta", ringName: "founder", targetVersion: "1.2.146-beta.1", platforms: platforms("1.2.146-beta.1"),
+      offer: offer("1.2.146-beta.1", 1002146001), now: NOW,
+    });
+    expect(raced).toBe(3);
+    expect(lost.changed).toEqual([]);
+    expect(lost.pinned.map((p) => p.platform).sort()).toEqual(["*", "linux-x64"]);
+    expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.4", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+
+    // The rings it must never touch are exactly as they were.
+    expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
   });
 
   it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {

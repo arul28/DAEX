@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { updateTrackLabel } from "../../../shared/updateTrack";
 import { ArrowsClockwise, Bell } from "@phosphor-icons/react";
-import type { AutoUpdateSnapshot, UpdateTransactionResult } from "../../../shared/types";
+import { isFastLayerUpdateKind, type AutoUpdateSnapshot, type UpdateTransactionResult } from "../../../shared/types";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useAutoUpdateSnapshot } from "./useAutoUpdateSnapshot";
 import { dismissToast, showToast } from "./toast/toastStore";
@@ -12,7 +12,6 @@ import { updateRestartAction } from "./updateRestartAction";
 import { ReportIssueButton } from "./ReportIssueButton";
 import { BrainDownNotice } from "./BrainDownNotice";
 import { BRAND } from "../../../shared/brand";
-import { isFastLayerUpdate } from "./fastLayerPill";
 
 const AUTO_APPLY_TOAST_ID = "ade-auto-update-auto-apply";
 const APP_BANNER = { placement: "docked", priority: APP_BANNER_PRIORITY.app } as const;
@@ -156,13 +155,13 @@ export function AutoUpdateBanner() {
   useEffect(() => () => dismissToast(AUTO_APPLY_TOAST_ID), []);
 
   const showBanner = Boolean(banner) && signature !== dismissedSignature;
-  // A fast layer never raises the top prompt: the quiet pill (Gear 2) and the
-  // True Idle countdown (Gear 1) carry it. Only full updates and failures do.
+  // A fast layer never raises the top prompt: the top-bar button (Gear 2) and
+  // the True Idle countdown (Gear 1) carry it. Only full updates and failures do.
   const showReadyUpdatePrompt =
     snapshot.status === "ready"
     && Boolean(updateVersion)
     && !banner
-    && !isFastLayerUpdate(snapshot)
+    && !isFastLayerUpdateKind(snapshot.updateKind)
     && dismissedReadyVersion !== updateVersion;
 
   useAppBanner(

@@ -459,12 +459,14 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
     secrets: inherit
 
-  # Offers this beta's signed JS layers to the `founder` ring, and only to its
-  # pins the owner marked for automatic layer offers
+  # Moves the `founder` ring to this beta, only when the owner marked one of
+  # its pins for automatic layer offers
   # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`
-  # and/or `--platform win32 --auto`).
-  # Never `default` or `friends`: Traffic Cop refuses `default`, and this job
-  # names no other ring. The CLI checks the layer-release.json signature
+  # and/or `--platform win32 --auto`): the signed JS layer offer AND the ring's
+  # full-update pins together, so a machine whose shell no longer matches the
+  # layer gets this beta's full update rather than the build first pinned.
+  # Never backwards, never `default` or `friends`: Traffic Cop refuses
+  # `default`, and this job names no other ring. The CLI checks the layer-release.json signature
   # before it offers anything. A Traffic Cop problem never fails the beta.
   layer-offer:
     if: ${{ !cancelled() && needs.feed.result == 'success' && needs.resolve.outputs.preview == 'false' }}
@@ -482,7 +484,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Offer the layers to founder pins marked auto
+      - name: Move founder pins marked auto to this beta
         env:
           CLOUD_OWNER_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
           ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
@@ -496,7 +498,7 @@ jobs:
           fi
           ADE_ACCOUNT_ORIGIN="$(node -p 'new URL(process.env.ADE_RING_PINS_URL).origin')"
           export ADE_ACCOUNT_ORIGIN
-          node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder "${TAG_NAME#v}" --only-if-auto --repo "$GH_REPO"
+          node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder "${TAG_NAME#v}" --repo "$GH_REPO"
 
   prune:
     if: ${{ !cancelled() && needs.feed.result == 'success' }}

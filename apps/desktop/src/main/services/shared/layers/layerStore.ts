@@ -408,6 +408,13 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
   }
   const floor = parsed.floor;
   const newestAcceptedMinSeq = parsed.newestAcceptedMinSeq;
+  const activated = isPlainObject(parsed.activated)
+    && typeof parsed.activated.layerId === "string"
+    && isSafeLayerDirName(parsed.activated.layerId)
+    && typeof parsed.activated.atMs === "number"
+    && Number.isFinite(parsed.activated.atMs)
+    ? { layerId: parsed.activated.layerId, atMs: Math.trunc(parsed.activated.atMs) }
+    : null;
 
   return {
     schema: LAYER_STATE_SCHEMA_VERSION,
@@ -422,6 +429,7 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
     updatedAtMs: typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
       ? parsed.updatedAtMs
       : nowMs,
+    ...(activated ? { activated } : {}),
   };
 }
 
@@ -513,7 +521,7 @@ export type LayerStore = {
    * multi-component apply has to undo (another component failed to activate).
    * Floors, strikes and quarantine are left as they are.
    */
-  restoreActivation: (previous: { current: string | null; previousGood: readonly string[] }) => LayerState;
+  restoreActivation: (previous: { current: string | null; previousGood: readonly string[]; activated?: LayerState["activated"] }) => LayerState;
   recordStrike: (
     layerId: string,
     reason: string,
@@ -1009,6 +1017,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       current: layerId,
       previousGood: nextPreviousGood,
       strikes: nextStrikes,
+      activated: { layerId, atMs: Math.trunc(nowMs()) },
     });
 
     return { ok: true, layerId, manifest: verified.manifest, state: saved };
@@ -1044,12 +1053,15 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
   });
 
-  const restoreActivation = (previous: { current: string | null; previousGood: readonly string[] }): LayerState => withStateLock(() => {
+  const restoreActivation: LayerStore["restoreActivation"] = (previous) => withStateLock(() => {
     const { state, safetyLimitsLost } = readStateWithStatus();
     if (safetyLimitsLost) return state;
     const current = previous.current && !state.quarantined[previous.current] ? previous.current : null;
+    // The undone activation never happened: put back when `current` was applied.
+    const { activated: _undone, ...rest } = state;
     return writeState({
-      ...state,
+      ...rest,
+      ...(previous.activated ? { activated: previous.activated } : {}),
       current,
       previousGood: previous.previousGood.filter((id) => id !== current && !state.quarantined[id]).slice(0, MAX_PREVIOUS_GOOD),
     });
