@@ -873,11 +873,16 @@ function AppleDevicePaneOnMachine({
 
   // Another pane may have woken this computer. A fresh successful read or
   // a live stream supersedes a sleep notice, never an unrelated failure.
-  useEffect(() => {
-    if (!status && !streamLive) return;
+  const clearWakeFeedback = useCallback(() => {
     setError((current: unknown) => current && describeAppleError(current).action === "wake" ? null : current);
     setWakeRefusal(null);
-  }, [status, streamLive]);
+  }, []);
+  useEffect(() => {
+    if (status) clearWakeFeedback();
+  }, [status, clearWakeFeedback]);
+  useEffect(() => {
+    if (streamLive) clearWakeFeedback();
+  }, [streamLive, clearWakeFeedback]);
 
   // Reset machine-scoped wake state whenever the pane switches to another runtime pin
   // and bump the monotonic wake sequence so an A -> B -> A race never lets an older A

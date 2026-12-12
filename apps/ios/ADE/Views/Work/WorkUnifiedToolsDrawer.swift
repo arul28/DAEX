@@ -558,16 +558,18 @@ struct WorkIosDeviceToolTabView: View {
           return
         }
         ADEHaptics.light()
-        openURL(url) { accepted in
-          guard !accepted, previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
-          if kind == .expoGo {
-            offerExpoGo = true
-          } else {
-            actionError = "Couldn’t open AppDrop. Check your browser settings and try again."
-          }
+        // Hold this button's progress state until the system accepts or rejects the link.
+        let accepted: Bool = await withCheckedContinuation { continuation in
+          openURL(url) { continuation.resume(returning: $0) }
+        }
+        guard !accepted, previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
+        if kind == .expoGo {
+          offerExpoGo = true
+        } else {
+          actionError = "Couldn’t open AppDrop. Check your browser settings and try again."
         }
       } catch {
-        guard previewGeneration == generation else { return }
+        guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
         actionError = error.localizedDescription
       }
     }
@@ -867,7 +869,7 @@ private struct WorkIosPhonePreviewActionsBar: View {
         Text(expoPreview.projectName ?? "Expo preview").font(.headline)
         // Older hosts send false both for a mismatch and for an unavailable
         // versions service. Leave the tunnel usable when the check is inconclusive.
-        let unverified = expoPreview.mismatchReason?.hasPrefix("Could not") == true
+        let unverified = expoPreview.compatibleWithAppStoreExpoGo == nil || expoPreview.mismatchReason?.hasPrefix("Could not") == true
         if expoPreview.compatibleWithAppStoreExpoGo == false && !unverified {
           let sdk = expoPreview.sdkMajor.map { " (SDK \($0))" } ?? ""
           Label("This project\(sdk) is incompatible with the App Store version of Expo Go. Use a development build.", systemImage: "exclamationmark.triangle")

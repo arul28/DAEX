@@ -1770,12 +1770,10 @@ struct SettingsAppStoreConnectCard: View {
 
   private func projectTeam(_ status: SettingsAppStoreConnectStatus) -> SettingsAppStoreConnectStatus.Team? {
     guard let project = syncService.activeProject, let teams = status.teams else { return nil }
-    var keys: [String] = []
-    if let repo = AccountProjectIdentity(folder: project)?.repoKey {
-      if let account = AccountProjectStore.shared.liveProjects.first(where: { $0.repoKey == repo || $0.aliases.contains(repo) }) {
-        keys = [account.repoKey] + account.aliases
-      }
-      keys.append(repo)
+    let repo = project.repoScopeKey ?? AccountProjectIdentity(folder: project)?.repoKey
+    var keys = [repo].compactMap { $0 }
+    if let repo, let account = AccountProjectStore.shared.liveProjects.first(where: { $0.repoKey == repo || $0.aliases.contains(repo) }) {
+      keys += [account.repoKey] + account.aliases
     }
     func normalize(_ key: String) -> String {
       key.lowercased().replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1786,7 +1784,9 @@ struct SettingsAppStoreConnectCard: View {
         return teams.first { $0.id == teamId }
       }
     }
-    return teams.first(where: \.isDefault)
+    // Older hosts can omit the repository identity. A different project
+    // binding may exist, so never claim the default as a confirmed match.
+    return repo == nil ? nil : teams.first(where: \.isDefault)
   }
 
   var body: some View {
@@ -1812,8 +1812,10 @@ struct SettingsAppStoreConnectCard: View {
           ?? "Key \(status.keyId ?? "")"
         let teams = status.teams ?? []
         if teams.count > 1 {
-          if let active = projectTeam(status), let project = syncService.activeProject {
-            SettingsIconRow(project.displayName, hint: "Uses \(active.teamName ?? active.keyName ?? active.keyId)", symbol: "folder", tint: .blue)
+          if let project = syncService.activeProject {
+            let hint = projectTeam(status).map { "Uses \($0.teamName ?? $0.keyName ?? $0.keyId)" }
+              ?? "Check the project’s team on your computer."
+            SettingsIconRow(project.displayName, hint: hint, symbol: "folder", tint: .blue)
           }
           ForEach(teams) { team in
             let title = trimmedNonEmpty(team.teamName)

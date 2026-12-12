@@ -17,7 +17,7 @@ describe("harnessArtifactAccess security boundary", () => {
 
   beforeEach(async () => {
     fakeHome = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-home-"));
-    outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-outside-"));
+    outsideDir = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-outside-")));
     await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123"), { recursive: true });
     await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated"), { recursive: true });
     await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".user_uploaded"), { recursive: true });
@@ -138,10 +138,12 @@ describe("harnessArtifactAccess security boundary", () => {
 
   it("retains Claude plan ownership across a large tool result without trusting a mentioned path", async () => {
     const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/gu, "-"));
+    const laneRoot = path.join(fakeHome, "lane-alias");
+    await fsp.symlink(outsideDir, laneRoot, "junction");
     const message = "See ~/.claude/plans/unrelated.md " + "a".repeat(512 * 1024);
     await fsp.appendFile(path.join(dir, "sdk-1.jsonl"), "\n" + JSON.stringify({ message }));
     const read = (name: string) => readAllowedHarnessArtifact("~/.claude/plans/" + name, {
-      owner: { ...owner(), sessionId: "other" }, homeDir: fakeHome,
+      owner: { ...owner(), laneRoot, sessionId: "other" }, homeDir: fakeHome,
     });
     for (const name of ["big.md", "unrelated.md"]) {
       await fsp.writeFile(path.join(fakeHome, ".claude", "plans", name), name);

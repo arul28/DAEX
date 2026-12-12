@@ -220,9 +220,11 @@ const MAX_VERIFIED_PLANS = 128;
 
 // Claude keeps plans in a shared directory. Only the provider's own session
 // slug is evidence of ownership. A path appearing in a message is not.
-async function ownsClaudePlan(home: string, cwd: string, thread: string, filename: string): Promise<boolean> {
+async function ownsClaudePlan(home: string, laneRoot: string, thread: string, filename: string): Promise<boolean> {
   if (!/^[\w-]+$/.test(thread)) return false;
   const { claudeProjectSlugForCwd } = await import("../externalSessions/discoveryUtils");
+  // Chat launch resolves a symlinked checkout before Claude names its transcript.
+  const cwd = await fsp.realpath(laneRoot);
   const relative = path.join(".claude", "projects", claudeProjectSlugForCwd(cwd), thread + ".jsonl");
   const log = path.join(home, relative);
   const stat = await fsp.lstat(log, { bigint: true });

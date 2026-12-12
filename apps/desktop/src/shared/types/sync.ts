@@ -1345,6 +1345,8 @@ export type SyncMobileProjectSummary = {
    */
   repoOwner?: string | null;
   repoName?: string | null;
+  /** Host-derived account scope for other hosted Git origins. */
+  repoScopeKey?: string;
   defaultBaseRef: string | null;
   lastOpenedAt: string | null;
   iconDataUrl?: string | null;
