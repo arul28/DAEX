@@ -167,8 +167,133 @@ describe("applePlanResolver topologies & safety contracts", () => {
       if (!("options" in plan)) throw new Error("Missing plan");
       expect(plan.options.find((opt) => opt.id === "cloud-mac:live")?.cost.ratePerMin).toBe(4);
       expect(plan.options.find((opt) => opt.id === "cloud-mac:sleeping")?.cost.ratePerMin).toBe(5);
+      expect(plan.options.find((opt) => opt.id === "cloud-mac:sleeping")?.caveats.join(" ")).toMatch(/asleep.*waking bills hours/);
     } finally {
       platform?.mockRestore();
+    }
+  });
+
+  it("publishes only after a choice, pins the issuer on each Mac, and keeps cloud on the account default", () => {
+    const facts = baseFacts();
+    facts.surface.interactive = false;
+    facts.fleet.peers = rankPeerMacs([{ machineKey: "studio", name: "Studio", online: true }], null);
+    facts.asc = { ...facts.asc, teamCount: 2, multiTeamUnbound: true, boundTeamId: null, boundTeamName: null };
+    facts.asc.teams = [{ id: "TEAM1", name: "Acme" }, { id: "TEAM2", name: "Beta" }];
+    const release = resolveMobilePlan({ intent: "ship", facts, laneId: "mine" });
+    expect(release.chosen?.optionId).toBe("stop");
+    expect(release.options.map((option) => option.steps[0]?.argv)).toEqual([
+      ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM1", "--text"],
+      ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM1", "--text"],
+      ["daex", "apple", "release", "--machine", "cloud", "--text"],
+      ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM2", "--text"],
+      ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM2", "--text"],
+    ]);
+    facts.asc = { ...facts.asc, boundTeamId: "TEAM2", multiTeamUnbound: false };
+    const bound = resolveMobilePlan({ intent: "ship", facts });
+    expect(bound.options).toHaveLength(2);
+    for (const option of bound.options) {
+      expect(option.steps[0]?.argv).toContain("TEAM2");
+      expect(option.caveats.join(" ")).toMatch(/default App Store Connect team/);
+    }
+    for (const intent of ["my-iphone", "share"] as const) {
+      const delivery = resolveMobilePlan({ intent, facts, laneId: "mine" });
+      expect(delivery.options.some((o) => o.id.includes("testflight"))).toBe(true);
+      expect(delivery.chosen?.optionId).toBe(intent === "share" ? "share-static-proof" : "stop");
+      const fallback = delivery.options.find((o) => o.id === delivery.fallbackOptionId);
+      if (intent === "share") {
+        expect(fallback?.steps.map((step) => step.argv[2])).toEqual(["launch", "snapshot", "proof"]);
+        expect(fallback?.steps.every((step) => step.argv.includes("mine"))).toBe(true);
+      }
+    }
+  });
+
+  it("refreshes physical readiness only for phone installs, never caches an app or reroutes a one-time choice", async () => {
+    const root = makeTempDir("apple-device-route-");
+    const nested = path.join(root, "app");
+    const project = path.join(nested, "App.xcodeproj");
+    fs.mkdirSync(project, { recursive: true });
+    const pbx = path.join(project, "project.pbxproj");
+    fs.writeFileSync(pbx, "SDKROOT = iphoneos;");
+    fs.writeFileSync(path.join(nested, "App.swift"), "import StoreKit\nregisterForRemoteNotifications()");
+    let now = 100;
+    const prefs = createApplePlanPrefsStore({ db: null });
+    const probeHost = vi.fn(async () => ({ platform: "darwin" as const, readiness: "ready" as const }));
+    const probePhysicalIphones = vi.fn(async () => (["usb", "wifi"] as const).map((transport) => ({
+      transport, name: transport, udid: transport, paired: true, osVersion: "18", developerModeEnabled: true,
+      readiness: now >= 12_100 ? "locked" as const : "ready" as const,
+    })));
+    const setChatIosOverride = vi.fn();
+    const resolver = createApplePlanResolver({
+      projectId: "app", projectRoot: root, resolveLaneRoot: async () => root, prefs, probeHost, probePhysicalIphones,
+      now: () => new Date(now), readChatIosOverride: () => "ios@cloud", setChatIosOverride,
+      requestChatInput: async (req) => {
+        const answers = { [APPLE_PLAN_OPTION_QUESTION_ID]: ["physical-iphone:wifi"], [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["once"] };
+        await req.beforeAccept?.(answers);
+        return { decision: "accept", answers, responseText: null };
+      },
+    });
+    const scope = { laneId: "lane", chatSessionId: "chat", path: nested };
+    await Promise.all((["preview", "share", "ship"] as const).map((intent) => resolver.plan({ ...scope, intent })));
+    now += 250;
+    const test = await resolver.plan({ ...scope, intent: "test" });
+    expect(test.facts.host.ageMs).toBe(250);
+    expect(test.block?.code).toBe("no_xctest_target");
+    fs.appendFileSync(pbx, '\nproductType = "com.apple.product-type.bundle.unit-test";');
+    const withTests = await resolver.plan({ ...scope, path: undefined, projectRoot: nested, intent: "test" });
+    expect(withTests.options[0]?.steps[0]?.argv).toContain(fs.realpathSync(nested));
+    expect(probePhysicalIphones).not.toHaveBeenCalled();
+    const phone = await resolver.plan({ ...scope, intent: "my-iphone", ask: true });
+    expect(phone.chosen?.optionId).toBe("physical-iphone:wifi");
+    expect(phone.options.filter((o) => o.id.startsWith("physical-iphone:")).map((o) => o.steps[0]?.argv)).toEqual(
+      ["usb", "wifi"].map((id) => ["daex", "apple", "run", "--on", id, "--lane", "lane", "--path", "app", "--text"]));
+    expect(setChatIosOverride).not.toHaveBeenCalled();
+    expect(prefs.getPreferences({ projectId: "app", laneId: "lane" }).resolved).toEqual({});
+    for (const intent of ["my-iphone", "share"] as const) {
+      const plan = await resolver.plan({ ...scope, intent });
+      const appDrop = plan.options.find((o) => o.id === "appdrop");
+      expect(appDrop?.cost.kind).toBe("free");
+      expect(appDrop?.steps[0]?.argv).toContain("--dry-run");
+      expect(appDrop?.steps[1]?.argv).not.toContain("--dry-run");
+      expect(appDrop?.caveats.join(" ")).toMatch(/Push Notification/);
+      expect(appDrop?.caveats.join(" ")).toMatch(/In-App Purchases/);
+    }
+    expect(probeHost).toHaveBeenCalledTimes(1);
+    expect(probePhysicalIphones).toHaveBeenCalledTimes(1);
+    now += 12_001;
+    const locked = await resolver.plan({ ...scope, intent: "my-iphone" });
+    expect(locked.options.some((o) => o.id.startsWith("physical-iphone:"))).toBe(false);
+    expect(probePhysicalIphones).toHaveBeenCalledTimes(2);
+    now += 18_000;
+    const stale = await resolver.plan({ ...scope, intent: "preview" });
+    expect(stale.facts.host).toMatchObject({ stale: true, ageMs: 30_251 });
+    expect(probeHost).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers an Expo relay only for the App Store SDK and keeps JS tests off XCTest routes", async () => {
+    const root = makeTempDir("apple-expo-plan-");
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" }, devDependencies: { vitest: "4" } }));
+    let appStoreSdk = 54;
+    const resolver = createApplePlanResolver({
+      projectId: "expo", projectRoot: root, prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "darwin", readiness: "ready" }),
+      checkExpoGo: async ({ projectSdkMajor } = {}) => ({
+        appStoreSdk, projectSdk: projectSdkMajor ?? null, compatible: appStoreSdk === projectSdkMajor,
+        fromCache: true, offline: false, options: [], reason: "Project SDK 54 differs from App Store Expo Go SDK 55.",
+      }),
+    });
+    const test = await resolver.plan({ intent: "test" });
+    expect(test.why).toMatch(/No XCTest target found.*Vitest/);
+    expect(test.options).toEqual([]);
+    for (const intent of ["my-iphone", "share"] as const) {
+      appStoreSdk = 54;
+      const preview = await resolver.plan({ intent });
+      expect(preview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--phone", "--text"]);
+      expect(preview.chosen?.optionId).not.toBe("expo-go-phone");
+      appStoreSdk++;
+      const mismatch = await resolver.plan({ intent, planId: preview.planId });
+      expect(mismatch.stale?.code).toBe("plan_stale");
+      expect(mismatch.options.some((o) => o.id === "expo-go-phone")).toBe(false);
+      expect(mismatch.why).toMatch(/54.*55.*AppDrop.*expo-upgrade/);
     }
   });
 
@@ -997,8 +1122,10 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       });
       expect(winShare.mode).toBe("ask");
       expect(winShare.fallbackOptionId).toBe("stop");
-      expect(winShare.options[0]?.cost.requiresSpendConsent).toBe(true);
-      expect(winShare.options[0]?.steps[0]?.argv).toContain("cloud");
+      const capture = winShare.options.find((o) => o.id === "share-static-proof-cloud");
+      expect(capture?.cost.requiresSpendConsent).toBe(true);
+      expect(capture?.steps.map((s) => s.argv[2])).toEqual(["launch", "snapshot", "screenshot"]);
+      expect(capture?.steps.every((s) => s.argv.includes("cloud"))).toBe(true);
 
       // `measureCloudIphoneMinutesTodayUtc` reads `CloudPhoneStatusView.recent` accurately and fails closed if truncated today
       const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);

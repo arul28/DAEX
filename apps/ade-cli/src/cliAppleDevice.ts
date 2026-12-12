@@ -60,6 +60,7 @@ export function tryBuildApplePhysicalDevicePlan(
   if (sub === "run") {
     const root = helpers.rootArgs();
     const target = helpers.readValue(args, ["--on", "--device", "--udid"]) ?? "my-iphone";
+    const subpath = helpers.readValue(args, ["--path", "--app-dir"]);
     const appPath = helpers.readValue(args, ["--app", "--app-bundle", "--ipa"]);
     const bundleId = helpers.readValue(args, ["--bundle-id", "--bundle"]);
     const projectPath = helpers.readValue(args, ["--project", "--xcodeproj", "--workspace"]);
@@ -77,6 +78,7 @@ export function tryBuildApplePhysicalDevicePlan(
         ...root,
         ...(helpers.laneId ? { laneId: helpers.laneId } : {}),
         target,
+        ...(subpath ? { path: subpath.split(path.sep).join("/") } : {}),
         ...(appPath ? { appPath } : {}),
         ...(bundleId ? { bundleId } : {}),
         ...(projectPath ? { projectPath } : {}),

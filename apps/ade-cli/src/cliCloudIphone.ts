@@ -227,6 +227,9 @@ function tunnelCall(args: Args): Call {
 }
 
 function expoPreviewCall(args: Args): Call {
+  if (["--phone", "--physical", "--on-phone"].some((flag) => args.flags.has(flag))) {
+    throw new CliUsageError("Omit --machine cloud for a physical iPhone relay. Use daex expo preview --phone.");
+  }
   const expoGo = args.flags.has("--expo-go");
   const build = args.flags.has("--build") || args.flags.has("--dev-build");
   if (expoGo && build) throw new CliUsageError("Choose one of --expo-go and --build.");
@@ -785,7 +788,7 @@ function releaseCall(tokens: readonly string[], root: () => string): Call {
 }
 
 /** One `ade apple` verb as a `cloud_phone` call. */
-function callFor(verb: string, tokens: string[], root: () => string): Call {
+export function cloudAppleCall(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
   if (!handler) {
     throw new CliToolError(
@@ -913,7 +916,7 @@ export function takeCloudRootFlags(command: readonly string[]): { command: strin
 export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]): Promise<{ output: string; exitCode: number }> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null };
   const verb = (command[0] ?? "status").toLowerCase();
-  const call = callFor(verb, command.slice(1), () => buildRoot(parsed.options));
+  const call = cloudAppleCall(verb, command.slice(1), () => buildRoot(parsed.options));
   // A brain from before saved states sends them on as plain controls, after starting a phone
   // that then refuses them: asked first with a status read, which never starts one.
   const controlAction = call.action === "control" ? asString(call.args.action) : null;

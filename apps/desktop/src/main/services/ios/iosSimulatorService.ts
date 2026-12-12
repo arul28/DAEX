@@ -9383,6 +9383,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /* Physical iPhone (`devicectl`): discover, build, install & launch over USB or same Wi-Fi. */
     listPhysicalDevices: async () => discoverPhysicalDevices(),
     runOnPhysicalDevice: async (runArgs?: {
+      path?: string | null;
       target?: string | null;
       appPath?: string | null;
       bundleId?: string | null;
@@ -9396,10 +9397,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       agentCaller?: boolean;
     }) => {
       const effectiveProjectRoot = runArgs?.agentCaller ? null : (runArgs?.projectRoot ?? null);
-      const scopedRoot = await resolveScopedRoot({
-        laneId: runArgs?.laneId ?? null,
-        projectRoot: effectiveProjectRoot,
-      });
+      const workspace = await resolveScopedRoot({ laneId: runArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const scopedRoot = runArgs?.path ? appleWorkspacePath(workspace, runArgs.path) : workspace;
       const safeAppPath = runArgs?.appPath?.trim()
         ? resolvePathWithinRoot(scopedRoot, runArgs.appPath.trim(), { allowMissing: false })
         : null;

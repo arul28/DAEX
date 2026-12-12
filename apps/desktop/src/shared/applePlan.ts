@@ -137,10 +137,14 @@ export type ApplePlanPhysicalIphone = {
   transport: "usb" | "wifi" | "unknown";
   paired: boolean;
   developerModeEnabled: boolean | null;
+  readiness?: "ready" | "locked" | "developer_mode_off" | "untrusted" | "ddi_unavailable" | "wifi_unreachable" | "disconnected";
+  readinessMessage?: string | null;
 };
 
 export type MobilePlanFacts = {
   host: {
+    ageMs?: number;
+    stale?: boolean;
     readiness: AppleHostReadiness;
     platform: "darwin" | "win32" | "linux" | "unknown";
     isCloudHost: boolean;
@@ -187,6 +191,15 @@ export type MobilePlanFacts = {
     platformTargets: ApplePlatformTarget[];
     bundleIdentifier: string | null;
     expoSdkMajor: number | null;
+    expoGoPhysical?: {
+      compatible: boolean;
+      projectSdk: number | null;
+      appStoreSdk: number | null;
+      offline: boolean;
+      reason: string;
+    };
+    hasXCTestTarget?: boolean;
+    jsTestRunners?: string[];
     dynamicConfigState: "none" | "introspected" | "unknown";
     capabilities: ApplePlanAppCapabilities;
     capabilityEvidence: string[];
@@ -212,6 +225,8 @@ export type MobilePlanFacts = {
     defaultTeamName: string | null;
     role: string | null;
     multiTeamUnbound: boolean;
+    teams?: Array<{ id: string; name: string | null }>;
+    storage?: "device" | "account" | null;
   };
   preferences: {
     chatOverride: {
@@ -223,6 +238,9 @@ export type MobilePlanFacts = {
     offlineFallbackNotice: string | null;
   };
   physicalIphone: {
+    ageMs?: number;
+    stale?: boolean;
+    hint?: string | null;
     available: boolean;
     devices: ApplePlanPhysicalIphone[];
     savedUdid: string | null;
@@ -260,6 +278,8 @@ export type MobilePlanOption = {
   cost: MobilePlanCost;
   caveats: string[];
   requires: string[];
+  /** A public link, relay or TestFlight upload always needs an explicit choice. */
+  publishes?: boolean;
   steps: MobilePlanStep[];
   prefWrite?: {
     slot: ApplePlanPrefSlot;
@@ -300,7 +320,7 @@ export type MobilePlan = {
   facts: MobilePlanFacts;
   options: MobilePlanOption[];
   chosen?: MobilePlanChosen | null;
-  /** Always a `$0` option ID or `"stop"` — headless/full-auto NEVER quietly spends. */
+  /** A non-publishing $0 route, or "stop". */
   fallbackOptionId: string;
   remember: {
     slot: ApplePlanPrefSlot | null;

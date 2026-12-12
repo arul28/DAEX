@@ -16,7 +16,9 @@ import {
   measureAuthoritativeCloudIphoneMinutesTodayUtc,
 } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudPhoneStatusView } from "../../../shared/cloudPhone";
-import type { AppStoreConnectStatus } from "../../../shared/appStoreConnect";
+import { resolveProjectKeysForRoot } from "./appleLocalRelease";
+import { discoverPhysicalDevices } from "./applePhysicalDevice";
+import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import {
   ApplePlanPreferenceWriteDeniedError,
@@ -46,10 +48,11 @@ export type ApplePlanRuntimeHost = {
   projectRoot: string | null;
   db: ApplePlanPrefsDb | null;
   iosSimulatorService?: {
+    getClaimedDevice?(args?: { laneId?: string | null }): string | null;
     getStatus?(args?: unknown): Promise<{
       supported?: boolean;
       platform?: string;
-      device?: { udid?: string | null; laneId?: string | null } | null;
+      laneDevice?: { udid?: string | null } | null;
       xcode?: { version?: string | null; firstLaunchPending?: boolean } | null;
     }>;
   } | null;
@@ -58,6 +61,7 @@ export type ApplePlanRuntimeHost = {
     setDeviceSource?(args: ChatSetDeviceSourceArgs): unknown;
     requestChatInput?: Parameters<typeof createApplePlanResolver>[0]["requestChatInput"];
   } | null;
+  getAccountId?: () => string | null;
   getAppStoreConnectStatus?: () => AppStoreConnectStatus | null;
   getCloudPhoneStatus?: (args: { approval?: { chatSessionId?: string | null }; slot?: string | null }) => Promise<CloudPhoneStatusView | null>;
   getCloudAccountStatus?: () => Promise<CloudAccountStatus | null>;
@@ -118,25 +122,39 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
   const prefs = createApplePlanPrefsStore({ db: host.db });
 
   const probeHost = async (input: { laneId: string | null; minXcodeVersion: string | null }): Promise<RawHostProbeResult> => {
-    const base = await defaultProbeHost({ minXcodeVersion: input.minXcodeVersion });
-    if (host.iosSimulatorService?.getStatus) {
-      try {
-        const status = await host.iosSimulatorService.getStatus({ laneId: input.laneId });
-        if (status?.device?.udid) {
-          base.hasLaneSimulator = true;
-          base.laneSimulatorUdid = status.device.udid;
-        }
-      } catch {
-        // Keep base probe result when simulator service status is unavailable.
-      }
+    const [base, status] = await Promise.all([
+      defaultProbeHost({ minXcodeVersion: input.minXcodeVersion }),
+      host.iosSimulatorService?.getStatus?.({ laneId: input.laneId }).catch(() => null),
+    ]);
+    // An unrelated booted simulator in activeDevice is never a lane claim.
+    const udid = host.iosSimulatorService?.getClaimedDevice?.({ laneId: input.laneId }) ?? status?.laneDevice?.udid;
+    if (udid) {
+      base.hasLaneSimulator = true;
+      base.laneSimulatorUdid = udid;
+    }
+    if (status?.supported === false && base.platform === "darwin" && base.readiness === "ready") {
+      base.readiness = "xcode-select->CLT";
+      base.detail = "Apple status reports missing Xcode tools.";
     }
     return base;
+  };
+
+  // A cold fleet and phone probe share the same catalog read.
+  let pendingAccount: { id: string | null; request: Promise<CloudAccountStatus | null> } | null = null;
+  const readAccount = () => {
+    const id = host.getAccountId?.() ?? null;
+    if (pendingAccount?.id === id) return pendingAccount.request;
+    const request = (host.getCloudAccountStatus?.() ?? Promise.resolve(null)).catch(() => null).finally(() => {
+      if (pendingAccount?.request === request) pendingAccount = null;
+    });
+    pendingAccount = { id, request };
+    return request;
   };
 
   const probeFleet = async (): Promise<RawPeerMacFact[]> => {
     const [accountMachines, cloudStatus] = await Promise.all([
       host.listAccountMachines ? host.listAccountMachines().catch(() => []) : Promise.resolve([]),
-      host.getCloudAccountStatus ? host.getCloudAccountStatus().catch(() => null) : Promise.resolve(null),
+      readAccount(),
     ]);
 
     const peers = new Map<string, RawPeerMacFact>();
@@ -195,7 +213,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
             ...(input.slot ? { slot: input.slot } : {}),
           }).catch(() => null)
         : Promise.resolve(null),
-      host.getCloudAccountStatus ? host.getCloudAccountStatus().catch(() => null) : Promise.resolve(null),
+      readAccount(),
     ]);
 
     const humanHoldActive = host.hasHumanCloudPhoneHold?.({
@@ -216,7 +234,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           || (phoneStatus?.minutes != null && phoneStatus.minutes.left <= 0));
       if (creditsOut) {
         kindA = "out-of-credits";
-      } else if (eligibility.activeSession?.busyByOther) {
+      } else if (eligibility.activeSession?.busyByOther || eligibility.activeSession?.unknownProvenance) {
         kindA = "busy";
       } else {
         kindA = "ok";
@@ -257,22 +275,26 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           }
         : null,
       humanHoldActive: eligibility.humanHoldActive,
+      eligibility,
       supportsTests: eligibility.debugTools.tests,
       usedMinutesToday: eligibility.usedMinutesTodayUtc,
       reason: eligibility.reason,
     };
   };
 
-  const probeAsc = async (): Promise<RawAscFact> => {
+  const probeAsc = async ({ projectRoot }: { projectRoot: string | null }): Promise<RawAscFact> => {
     const status = host.getAppStoreConnectStatus?.() ?? null;
     if (!status) return { connected: false };
-    const projectTeams = status.projectTeams ?? {};
-    const boundTeamId = projectTeams[host.projectId]
-      ?? (host.projectRoot ? projectTeams[host.projectRoot] : undefined)
-      ?? null;
-    const teams = (status.teams ?? []).map((t) => ({ id: t.id, name: t.teamName ?? t.keyName ?? null }));
-    const boundTeam = boundTeamId ? teams.find((t) => t.id === boundTeamId) ?? null : null;
-    const defaultTeam = teams[0] ?? null;
+    const bindings = new Map(Object.entries(status.projectTeams ?? {}).map(([key, team]) =>
+      [normalizeAppStoreConnectProjectKey(key), team.trim().toLowerCase()]));
+    const keys = bindings.size && projectRoot ? resolveProjectKeysForRoot(projectRoot) : [];
+    keys.push(host.projectId);
+    if (host.projectRoot) keys.push(`local:${host.projectRoot}`, host.projectRoot);
+    const boundTeamId = keys.map((key) => bindings.get(normalizeAppStoreConnectProjectKey(key))).find(Boolean) ?? null;
+    const teams = (status.teams ?? []).map((t) => ({ id: t.id.trim().toLowerCase(), name: t.teamName ?? t.keyName ?? null }));
+    const boundTeam = teams.find((t) => t.id === boundTeamId);
+    const defaultId = status.teams?.find((t) => t.isDefault)?.id.trim().toLowerCase() ?? status.issuerId?.toLowerCase();
+    const defaultTeam = teams.find((t) => t.id === defaultId) ?? (teams.length === 1 ? teams[0] : null);
     return {
       connected: status.connected === true,
       offHere: status.offHere === true,
@@ -281,7 +303,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       boundTeamName: boundTeam?.name ?? null,
       defaultTeamId: defaultTeam?.id ?? null,
       defaultTeamName: defaultTeam?.name ?? status.teamName ?? null,
-      role: status.connected ? "admin" : null,
+      storage: status.storage,
       teams,
     };
   };
@@ -321,7 +343,23 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     probeCloudIphone,
     hasHumanCloudPhoneHold: host.hasHumanCloudPhoneHold,
     probeAsc,
-    probePhysicalIphones: host.probePhysicalIphones,
+    getAccountId: host.getAccountId,
+    probePhysicalIphones: host.probePhysicalIphones ?? (async () => {
+      const result = await discoverPhysicalDevices();
+      return {
+        hint: result.delivery?.hint ?? result.reason,
+        devices: result.devices.map((device) => ({
+          udid: device.udid,
+          name: device.name,
+          osVersion: device.osVersion,
+          transport: device.connectionType === "wired" ? "usb" : device.connectionType === "localNetwork" ? "wifi" : "unknown",
+          paired: device.readiness !== "untrusted",
+          developerModeEnabled: device.developerModeStatus ? device.developerModeStatus.toLowerCase() === "enabled" : null,
+          readiness: device.readiness,
+          readinessMessage: device.readinessMessage,
+        })),
+      };
+    }),
     readChatIosOverride,
     setChatIosOverride,
     requestChatInput: host.agentChatService?.requestChatInput ?? null,

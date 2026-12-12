@@ -404,12 +404,14 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     }
   };
 
-  const getStatus = (): AppStoreConnectStatus => {
+  const readStatus = (maintenance: boolean): AppStoreConnectStatus => {
     const snapshot = readHere();
-    migrateLegacyCombinedIfNeeded(snapshot);
-    pruneMigratedDeviceCopyIfConfirmed(snapshot);
+    if (maintenance) {
+      migrateLegacyCombinedIfNeeded(snapshot);
+      pruneMigratedDeviceCopyIfConfirmed(snapshot);
+    }
     const { vault, row, here } = snapshot;
-    const pendingKeys = reconcileAndListPendingKeySummaries(snapshot);
+    const pendingKeys = maintenance ? reconcileAndListPendingKeySummaries(snapshot) : [];
     const base = {
       storageNote: !vault ? SIGNED_OUT_NOTE : here.state === "ready" && here.storage === "device" ? DEVICE_WHILE_SIGNED_IN_NOTE : null,
       where: row?.where ? normalizeWhereScope(row.where) : null,
@@ -436,6 +438,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     if (here.state === "off_here") return emptyAppStoreConnectStatus({ ...base, storage: "account", offHere: true });
     return emptyAppStoreConnectStatus(base);
   };
+  const getStatus = () => readStatus(true);
 
   /** Ask Apple; a refusal becomes the sentence to show. */
   const checkWithApple = async (
@@ -1154,6 +1157,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
 
   return {
     getStatus,
+    getPlanningStatus: () => readStatus(false),
 
     /**
      * Start fetching asc while the person fills in the card, so their Connect

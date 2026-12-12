@@ -51,6 +51,7 @@ const ICLOUD_PACKAGES = [
 
 type PackageJsonShape = {
   name?: unknown;
+  scripts?: Record<string, unknown>;
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
 };
@@ -207,12 +208,16 @@ async function collectFiles(
   ]);
   const walk = async (dir: string, relBase: string, depth: number): Promise<void> => {
     if (depth > maxDepth || results.length >= MAX_SCAN_FILES) return;
+    // Inspect top-level build manifests before sampling nested Swift
+    // sources. A large Sources/ tree must not crowd out the test targets.
     const entries = await listSubEntries(dir);
+    const priority = (name: string) => name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift" ? 0 : name === "ios" ? 1 : 2;
+    entries.sort((a, b) => priority(a.name) - priority(b.name));
     for (const entry of entries) {
       if (results.length >= MAX_SCAN_FILES) break;
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
       const abs = path.join(dir, entry.name);
-      if (predicate(rel, entry.name)) {
+      if (entry.isFile() && predicate(rel, entry.name)) {
         results.push(abs);
       }
       if (entry.isDirectory() && !skipDirs.has(entry.name) && !entry.name.endsWith(".xcassets")) {
@@ -252,6 +257,8 @@ async function classifySingleAppDir(
   options: { allowDynamicIntrospect?: boolean } = {},
 ): Promise<{
   stack: AppleAppStack;
+  hasXCTestTarget: boolean;
+  jsTestRunners: string[];
   bundleIdentifier: string | null;
   expoSdkMajor: number | null;
   dynamicConfigState: "none" | "introspected" | "unknown";
@@ -448,6 +455,10 @@ async function classifySingleAppDir(
     }
   }
 
+  if (stack === "other") return { stack, bundleIdentifier, expoSdkMajor, dynamicConfigState, capabilities,
+    capabilityEvidence: [...evidence].sort(), existingTooling: { easJson: hasEasJson, matchfile: hasMatchfileRoot || hasMatchfileFastlane },
+    platformTargets: [], minXcodeVersion: null, reasons, hasXCTestTarget: false, jsTestRunners: [] };
+
   // 3. Scan entitlements, pbxproj, Package.swift, and Swift source files for Apple capabilities & platform targets
   const appleFiles = await collectFiles(
     dir,
@@ -462,11 +473,16 @@ async function classifySingleAppDir(
   );
 
   let minXcodeVersion: string | null = null;
-  let sawExplicitPlatform = false;
+  let hasXCTestTarget = false;
+  const jsTestRunners = ["jest", "vitest"].filter((runner) =>
+    runner in allDeps || (runner === "jest" && "jest-expo" in allDeps)
+    || Object.values(pkg?.scripts ?? {}).some((script) =>
+      typeof script === "string" && script.split(/\s+/).includes(runner)));
 
-  for (const filePath of appleFiles) {
+  const contents = await Promise.all(appleFiles.map(readTextOrNull));
+  for (const [index, filePath] of appleFiles.entries()) {
     const base = path.basename(filePath);
-    const text = await readTextOrNull(filePath);
+    const text = contents[index];
     if (!text) continue;
 
     if (base === ".xcode-version") {
@@ -495,6 +511,8 @@ async function classifySingleAppDir(
     }
 
     if (base === "project.pbxproj" || base === "project.yml") {
+      if (/\bproductType\s*=\s*"?com\.apple\.product-type\.bundle\.(?:unit-test|ui-testing)\b/.test(text)
+        || /^\s*type:\s*["']?bundle\.(?:unit-test|ui-testing)\b/m.test(text)) hasXCTestTarget = true;
       if (!bundleIdentifier) {
         const bid = /PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([A-Za-z0-9.-]+)"?/.exec(text);
         if (bid && !bid[1]!.includes("$(")) bundleIdentifier = bid[1]!;
@@ -512,50 +530,40 @@ async function classifySingleAppDir(
         evidence.add(`${base}:CloudKit`);
       }
       if (/SDKROOT\s*[:=]\s*"?iphoneos"?|SUPPORTED_PLATFORMS[^\n]*iphoneos|platform:\s*iOS/i.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("ios");
       }
       if (/TARGETED_DEVICE_FAMILY\s*[:=]\s*"?1,2"?|TARGETED_DEVICE_FAMILY\s*[:=]\s*"?2"?/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("ipados");
       }
       if (/SDKROOT\s*[:=]\s*"?watchos"?|SUPPORTED_PLATFORMS[^\n]*watchos|platform:\s*watchOS/i.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("watchos");
       }
       if (/SDKROOT\s*[:=]\s*"?appletvos"?|SUPPORTED_PLATFORMS[^\n]*appletvos|platform:\s*tvOS/i.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("tvos");
       }
       if (/SDKROOT\s*[:=]\s*"?xros"?|SUPPORTED_PLATFORMS[^\n]*xros|platform:\s*visionOS/i.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("visionos");
       }
       if (/SDKROOT\s*[:=]\s*"?macosx"?|SUPPORTED_PLATFORMS[^\n]*macosx|platform:\s*macOS/i.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("macos");
       }
     }
 
     if (base === "Package.swift") {
+      if (/\.testTarget\s*\(/.test(text)) hasXCTestTarget = true;
       if (/\.iOS\(/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("ios");
       }
       if (/\.macOS\(/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("macos");
       }
       if (/\.watchOS\(/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("watchos");
       }
       if (/\.tvOS\(/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("tvos");
       }
       if (/\.visionOS\(/.test(text)) {
-        sawExplicitPlatform = true;
         targets.add("visionos");
       }
       if (/purchases-ios|RevenueCat|StoreKit/i.test(text)) {
@@ -591,14 +599,12 @@ async function classifySingleAppDir(
     }
   }
 
-  if (targets.size === 0 && stack !== "other") {
-    targets.add("ios");
-  } else if (stack === "swiftui-xcode" && !sawExplicitPlatform && targets.size === 0) {
-    targets.add("ios");
-  }
+  if (targets.size === 0) targets.add("ios");
 
   return {
     stack,
+    hasXCTestTarget,
+    jsTestRunners,
     bundleIdentifier,
     expoSdkMajor,
     dynamicConfigState,
@@ -685,12 +691,14 @@ export async function detectAppleAppFact(input: {
     result: Awaited<ReturnType<typeof classifySingleAppDir>>;
   }> = [];
 
-  for (const cand of candidateDirs) {
-    // Never execute untrusted dynamic app.config.ts across unselected monorepo siblings during discovery!
-    const res = await classifySingleAppDir(cand.abs, introspector, { allowDynamicIntrospect: false });
-    if (res.stack !== "other") {
-      detected.push({ ...cand, result: res });
-    }
+  // Bound sibling discovery and keep its order deterministic. Never
+  // evaluate an unselected sibling’s dynamic config.
+  candidateDirs.sort((a, b) => a.rel.localeCompare(b.rel));
+  for (let start = 0; start < candidateDirs.length; start += 6) {
+    const batch = await Promise.all(candidateDirs.slice(start, start + 6).map(async (cand) => ({
+      ...cand, result: await classifySingleAppDir(cand.abs, introspector, { allowDynamicIntrospect: false }),
+    })));
+    detected.push(...batch.filter((item) => item.result.stack !== "other"));
   }
 
   if (detected.length === 1) {

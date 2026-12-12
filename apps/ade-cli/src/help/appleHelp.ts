@@ -21,10 +21,62 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
-    --path <dir>           Target a specific app folder inside a monorepo.
+    --path <dir>           Target a specific app in the workspace.
+    --project-root <dir>   Discover apps in this folder.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
     --timeout-ms <ms>      How long --ask waits for the person's pick.
+`,
+  run: `${ADE_BANNER}
+  Install a development build on your iPhone with Xcode and devicectl.
+    $ daex apple devices --physical
+    $ daex apple run --on my-iphone [--path apps/mobile]
+    $ daex apple run --on <UDID> [--machine "<Mac>"] [--team-id <Developer-team-ID>]
+  Trust the Mac, unlock the phone and enable Developer Mode. Use --project
+  or --workspace and --scheme to select an Xcode container. --install-only
+  skips launch. A saved simulator choice does not change this destination.
+`,
+  share: `${ADE_BANNER}
+  Share an unsigned device IPA with Expo's AppDrop ($0).
+    $ daex apple share --dry-run [--path apps/mobile] [--cloud]
+    $ daex apple share [--path <dir> | --ipa <file>] [--cloud] [--new | --update <link>]
+    $ daex apple share crashes [link-or-id] [--out <dir>]
+    $ daex apple share revoke [link-or-id | --all] [--dry-run]
+  Review signing warnings before publishing. Anyone with the link can install.
+  First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
+  Refresh every 7 days. Push, purchases, widgets, App Groups and iCloud can
+  fail with free signing. --cloud sends source to the unsigned build runner.
+  A saved link can be updated. --new creates another. Revoke deletes the
+  remote link. --forget removes only the local reference.
+`,
+  release: `${ADE_BANNER}
+  Sign and upload to TestFlight. Confirm the app, team and upload first.
+    $ daex apple release --dry-run [--path apps/mobile]
+    $ daex apple release [--machine "<Mac>"] [--team <ASC-issuer>] [--team-id <Developer-team-ID>]
+    $ daex apple release --machine cloud [--path apps/mobile] [--team-id <Developer-team-ID>]
+  On a Mac, --dry-run checks readiness without building or uploading and
+  --export-only exports a signed IPA without uploading. A peer syncs your
+  checkout. Cloud uploads source and uses only the default account ASC key
+  on a paid plan. Cloud accepts neither --dry-run nor --export-only.
+`,
+  "expo-init": `${ADE_BANNER}
+  Create an Expo starter offline.
+    $ daex expo init <dir> [--name "My App"] [--bundle-id-prefix com.example]
+  Install dependencies in that folder, then run daex expo plan preview.
+`,
+  "expo-skills": `${ADE_BANNER}
+  Install Expo's agent skills for this app.
+    $ daex expo skills [<dir>] [--text]
+    $ daex expo skills --path apps/mobile
+`,
+  "expo-compat": `${ADE_BANNER}
+    $ daex apple expo-compat [--path apps/mobile]
+  Check this project's SDK and native code against App Store Expo Go.
+`,
+  "expo-tunnel-start": `${ADE_BANNER}
+    $ daex apple expo-tunnel-start [--path apps/mobile] [--port <Metro-port>]
+    $ daex apple expo-tunnel-stop
+  Publish a temporary Metro relay for DAEX Mobile, or close the lane's relay.
 `,
   status: `${ADE_BANNER}
   iOS Simulator: status
@@ -45,6 +97,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Lists available iOS simulator devices. Aliases: list, ls.
 
     $ daex apple devices --text
+    $ daex apple devices --physical --text     Paired iPhones, USB/Wi-Fi reachability and setup hints
 
   Flags:
     --text                 Compact table.
@@ -1437,12 +1490,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple tunnel status --machine cloud
     $ daex apple tunnel stop [port] --machine cloud
 
-  Use the returned loopback URL on the phone. Tunnel traffic leaves the
-  phone's two-minute idle timer in effect. A chat that chose ios@cloud can
+  Use the returned loopback URL on the phone. Read live idle limits in
+  daex apple status --machine cloud. A chat that chose ios@cloud can
   omit --machine cloud.
 `,
   extend: `${ADE_BANNER}
-  Cloud iPhone: extend the active session (up to 8 hours when credits allow)
+  Cloud iPhone: extend the active session within the current plan limits
 
     $ daex apple extend --machine cloud
     $ daex apple extend --minutes 120 --machine cloud
@@ -1462,7 +1515,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Cloud iPhone: inspect, update, or reset device accessibility settings
 
     $ daex apple a11y-settings --machine cloud
-    $ daex apple a11y-settings set --increase-contrast --bold-text --machine cloud
+    $ daex apple a11y-settings set --increase-contrast --machine cloud
     $ daex apple a11y-settings reset --machine cloud
 `,
   "device-state": `${ADE_BANNER}
@@ -1517,6 +1570,14 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
+
+    $ daex expo plan <preview|my-iphone|share|ship|test>
+    $ daex expo init <dir>
+    $ daex expo skills [<dir>]
+    $ daex expo preview --phone                  Publish a temporary relay for DAEX Mobile
+  Check apple expo-compat first. A physical iPhone needs a matching App Store
+  Expo Go SDK. Use a dev build or AppDrop if it differs. On Windows/Linux,
+  --phone runs Metro without a simulator. Keep the relay link private.
 
   Opens the lane's Expo app on its simulator. In Expo Go when the app runs
   there: the Expo Go build for the app's SDK is cached once, installed only
@@ -1688,7 +1749,7 @@ export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
   "expo-preview": "expo",
   "expo-status": "expo",
   "expo-stop": "expo",
-  "expo-skills": "expo",
+  "expo-tunnel-stop": "expo-tunnel-start",
   starter: "scaffold",
   list: "devices",
   ls: "devices",
