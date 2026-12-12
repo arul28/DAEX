@@ -333,7 +333,7 @@ describe("apple release --dry-run preflight", () => {
     await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { readCredential }));
     await runAppleLocalRelease({ dryRun: true, team: "Acme Mobile" }, makeBaseDeps(root, { readCredential }));
     expect(seen[0]?.teamSelector).toBeNull();
-    expect(seen[0]?.projectKeys).toEqual(resolveProjectKeysForRoot(root));
+    expect(seen[0]?.projectKeys).toEqual(await resolveProjectKeysForRoot(root));
     expect(seen[1]?.teamSelector).toBe("Acme Mobile");
   });
 });

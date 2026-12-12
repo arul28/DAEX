@@ -9298,12 +9298,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // Cross-platform parity (Windows, Linux, macOS): when no simulator preview
       // started Metro yet for this target app, start a lane-scoped headless Metro
       // server directly so 1-tap Expo Go preview over the relay works on every OS.
-      if (!matched && requestedPort === null && matchingPathServers.length === 0) {
+      if (!matched && matchingPathServers.length === 0) {
         if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
           throw new Error("Expo preview tunnel start was cancelled.");
         }
         const started = await expo().startMetroOnly({
           laneId: laneKey,
+          port: requestedPort,
           projectRoot: scopedRoot,
           path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
           shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,
@@ -9383,6 +9384,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /* Physical iPhone (`devicectl`): discover, build, install & launch over USB or same Wi-Fi. */
     listPhysicalDevices: async () => discoverPhysicalDevices(),
     runOnPhysicalDevice: async (runArgs?: {
+      path?: string | null;
       target?: string | null;
       appPath?: string | null;
       bundleId?: string | null;
@@ -9392,14 +9394,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       configuration?: string | null;
       teamId?: string | null;
       installOnly?: boolean;
+      rememberDevice?: boolean;
       laneId?: string | null;
       agentCaller?: boolean;
     }) => {
       const effectiveProjectRoot = runArgs?.agentCaller ? null : (runArgs?.projectRoot ?? null);
-      const scopedRoot = await resolveScopedRoot({
-        laneId: runArgs?.laneId ?? null,
-        projectRoot: effectiveProjectRoot,
-      });
+      const workspace = await resolveScopedRoot({ laneId: runArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const scopedRoot = runArgs?.path ? appleWorkspacePath(workspace, runArgs.path) : workspace;
       const safeAppPath = runArgs?.appPath?.trim()
         ? resolvePathWithinRoot(scopedRoot, runArgs.appPath.trim(), { allowMissing: false })
         : null;
@@ -9416,6 +9417,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         configuration: runArgs?.configuration ?? null,
         teamId: runArgs?.teamId ?? null,
         installOnly: runArgs?.installOnly ?? false,
+        rememberDevice: runArgs?.rememberDevice,
       });
     },
 

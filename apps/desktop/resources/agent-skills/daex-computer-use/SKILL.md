@@ -79,7 +79,7 @@ the screen when you are done.
 | What you need to drive | Surface | Skill |
 |---|---|---|
 | An iOS or iPadOS app (SwiftUI, UIKit, bare React Native, Flutter, etc.; a native macOS app is step 3) | `daex apple plan preview --ask` then `daex apple` | **daex-apple** |
-| An Expo app on iOS/iPadOS (its package.json depends on `expo`; a bare React Native app is the row above) | `daex expo plan preview --ask` then `daex expo preview` | **daex-expo** |
+| An Expo app on iOS/iPadOS (its package.json depends on `expo`; a bare React Native app is the row above) | `daex expo plan preview --ask` then the selected preview command | **daex-expo** |
 | An Android app (any machine: the lane's emulator, never `emulator -avd`) | `daex android` | **daex-android** |
 | An Electron app — your dev build, or an installed one such as Slack — or anything whose DOM you need: labels, selectors, hover, its console | `daex app-control` (CDP, one session per lane, runs in the background, no cursor) | **daex-app-control** |
 | A web page or a localhost URL | `daex browser` | **daex-browser** |
@@ -159,9 +159,16 @@ guess. Today only the Mac Desktop prints it. What each value means:
 
 ## Proof per surface
 
+For Apple work use `daex apple plan preview --ask` or the screenshot route in
+`daex apple plan share --ask`. Launch the selected app and verify the expected
+screen with `daex apple snapshot` on the same device before capture. Keep the
+plan’s machine and slot flags. A single run needs no saved device change.
+Use `daex apple plan my-iphone` for physical delivery.
+
 | Surface | Still proof | Video |
 |---|---|---|
-| Apple | `daex apple proof --caption "<what>"` | `daex apple record-start`, then `daex apple record-stop --keep` |
+| Mac iOS Simulator | `daex apple proof --caption "<what>"` | `daex apple record-start`, then `daex apple record-stop --keep` |
+| Cloud iPhone | `daex apple screenshot --machine cloud --caption "<what>"` | `daex apple record start --machine cloud` then `daex apple record stop --machine cloud` |
 | Mac Desktop / Windows Desktop | `daex screen proof --caption "<what>"` | `daex screen record start --caption "<what>"`, then `record stop` |
 | App Control | `daex app-control proof --caption "<what>"` | `daex app-control record start --caption "<what>"`, then `record stop` |
 | Browser | `daex browser proof --tab <id> --caption "<what>"` | `daex browser record start --tab <id> --caption "<what>"`, then `record stop --tab <id>` |
