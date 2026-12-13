@@ -83,6 +83,11 @@ jobs:
               - "apps/web/**"
               - "apps/account-directory/src/cloud/plans.ts"
               - "apps/account-directory/src/cloud/contract.ts"
+              - "apps/account-directory/src/cloud/inviteCode.ts"
+              - "apps/account-directory/src/cloud/billingPaths.ts"
+              - "apps/account-directory/src/cloud/pricingHeader.ts"
+              - "apps/account-directory/src/cloud/errorCodes.ts"
+              - "apps/desktop/src/shared/brandNames.ts"
               - "apps/desktop/src/shared/brand.ts"
               - "package-lock.json"
             webclient:

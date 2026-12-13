@@ -232,6 +232,8 @@ test("release paths control the download even with conflicting queries and never
     for (const method of ["HEAD", "GET"]) {
       for (const [path, location, cache] of [
         ["/download/brain/linux-x64?target=win32-x64", DOWNLOAD_PREFIX + "/daex-linux-x64", REDIRECT_CACHE_CONTROL],
+        ["/download/brain/%6Cinux-x64", DOWNLOAD_PREFIX + "/daex-linux-x64", REDIRECT_CACHE_CONTROL],
+        ["/download/%ZZ", RELEASES_LATEST_PAGE, FALLBACK_CACHE_CONTROL],
         ["/install.sh?script=ps1", stableAssetUrl("install.sh"), SCRIPT_CACHE_CONTROL],
         ["/download/unknown?slug=windows", RELEASES_LATEST_PAGE, FALLBACK_CACHE_CONTROL],
       ]) {

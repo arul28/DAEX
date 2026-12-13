@@ -66,7 +66,19 @@ for run in $(gh run list --repo "$REPO" --workflow deploy-web.yml --branch main 
 done
 for s in $surfaces; do
   if [ "$s" = website ]; then
-    paths="apps/web apps/account-directory/src/cloud/plans.ts apps/account-directory/src/cloud/contract.ts apps/desktop/src/shared/brand.ts package-lock.json"
+    # Keep these inputs aligned with the website filter in deploy-web.yml.
+    paths="
+      apps/web
+      apps/account-directory/src/cloud/plans.ts
+      apps/account-directory/src/cloud/contract.ts
+      apps/account-directory/src/cloud/inviteCode.ts
+      apps/account-directory/src/cloud/billingPaths.ts
+      apps/account-directory/src/cloud/pricingHeader.ts
+      apps/account-directory/src/cloud/errorCodes.ts
+      apps/desktop/src/shared/brandNames.ts
+      apps/desktop/src/shared/brand.ts
+      package-lock.json
+    "
   elif [ "$s" = webclient ]; then
     paths="apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts"
   else

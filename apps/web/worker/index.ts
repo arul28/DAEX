@@ -12,6 +12,15 @@ const SHORTCUTS = new Set(["/welcome", "/quickstart", "/key-concepts", "/changel
 const SITE = "https://daex.dev";
 const DOCS = "https://ade-ac1c6011.mintlify.dev";
 
+function downloadSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Invalid escapes should miss the release allowlist like any unknown slug.
+    return value;
+  }
+}
+
 function redirect(location: string, status: number): Response {
   // Even a 301 on the old root depends on the browser's current sign-in state.
   return new Response(null, { status, headers: { Location: location, "Cache-Control": "no-store" } });
@@ -79,9 +88,9 @@ async function route(request: Request, env: { ASSETS: Assets }, url: URL): Promi
   if (path === "/install.ps1") return install("ps1");
   if (path === "/api/install") return install(searchParams.get("script") ?? undefined);
   const brain = path.match(/^\/download\/brain\/([^/]+)$/);
-  if (brain) return download({ kind: "brain", target: brain[1] });
+  if (brain) return download({ kind: "brain", target: downloadSegment(brain[1]) });
   const app = path.match(/^\/download\/([^/]+)$/);
-  if (app) return download({ kind: "app", slug: app[1] });
+  if (app) return download({ kind: "app", slug: downloadSegment(app[1]) });
   if (path === "/api/download") {
     return download({
       kind: searchParams.get("kind") ?? "",

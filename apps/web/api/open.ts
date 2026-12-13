@@ -366,6 +366,25 @@ function rewriteOg(template: string, target: OpenTarget, url: string): string {
     );
 }
 
+// Bound both the binding call and the body read, even if the binding ignores abort.
+async function readShell(assets: Assets, url: URL): Promise<string | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(null);
+      controller.abort();
+    }, 2000);
+  });
+  try {
+    const request = new Request(new URL("/spa.html", url), { signal: controller.signal });
+    const body = assets.fetch(request).then((shell) => shell.ok ? shell.text() : null);
+    return await Promise.race([body, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export default async function open(request: Request, assets: Assets): Promise<Response> {
   const url = new URL(request.url);
   const target = parseTarget(url.searchParams);
@@ -374,8 +393,8 @@ export default async function open(request: Request, assets: Assets): Promise<Re
   let html: string | null = null;
   if (request.method !== "HEAD") {
     try {
-      const shell = await assets.fetch(new Request(new URL("/spa.html", url)));
-      if (shell.ok) html = rewriteOg(await shell.text(), target, canonical);
+      const shell = await readShell(assets, url);
+      if (shell) html = rewriteOg(shell, target, canonical);
     } catch {
       // The binding can fail independently of the Worker.
     }
