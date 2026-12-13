@@ -78,7 +78,7 @@ import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
 import { InstallOnQuitDeferredError } from "./installOnQuit";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, setSentryUpdateRingResolver } from "../../../shared/sentry/capture";
 import {
   createRecentInteractionBlocker,
   createTrueIdleGate,
@@ -1279,6 +1279,8 @@ export function createAutoUpdateService({
   );
   let accountManagedTrack = false;
   let currentRing: string | null = null;
+  // Updater events in Sentry say which rollout ring this account is in.
+  setSentryUpdateRingResolver(() => currentRing);
   let rolloutHalted: { reason: string | null } | null = null;
   let compatHold: { target: UpdateTrack; reason: string } | null = null;
   let revokedReleases: TrafficCopRevokedRelease[] = [];

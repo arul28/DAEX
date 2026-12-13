@@ -149,7 +149,15 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
   YAML that cannot be made absolute, an email lookup error, and
   `updates.layer_offer_invalid` when a stored ring layer offer cannot be read,
-  which then serves no offer; only ring, track and platform go along), and
+  which then serves no offer; only ring, track and platform go along;
+  `updates.health_unknown_machine` when a check-in names a machine key the
+  directory does not know), a machine newly reporting a failed or rolled-back
+  update (`reportDaexUpdateFailure`, `apps/account-directory/src/daexUpdatesHost.ts`:
+  fingerprint `["updates", "health_failure", ring, platform, update_kind,
+  failure_reason]`, tags `ring`, `platform`, `track`, `update_kind`,
+  `layer_applied`, `outcome`, `failure_reason`, `shell_version`,
+  `in_audience`, once per fingerprint an hour per isolate; never an account
+  or machine), and
   feature-specific warnings
   with a stable `fingerprint`. A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
@@ -499,7 +507,14 @@ Desktop events also carry common properties `platform`, `shell_version`
 (`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
 `layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
 `layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
-with stable fingerprints `["auto_update", step, reason]`. Remote update
+with stable fingerprints `["auto_update", step, reason]`. Every desktop
+event tagged `area: auto_update` also carries `ring` (the rollout ring
+Traffic Cop last named, `setSentryUpdateRingResolver`). A refused update
+health check-in (`POST /updates/health` non-2xx) is a warning with
+fingerprint `["auto_update", "health_report_refused", <status>]`. The iPhone
+app reports a canary-first "Update all" the canary stopped as
+`MachineCanaryStopError` (area `machine_updates.canary_stopped`, outcome and
+untouched count only). Remote update
 liveness-probe timeouts against an unresponsive desktop bridge log
 `brain.desktop_bridge_unresponsive` (warn) and capture a scrubbed Sentry
 warning with stable fingerprint `["desktop_bridge_unresponsive_on_remote_update"]`

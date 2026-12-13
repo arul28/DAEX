@@ -94,7 +94,16 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    * Absent or null: such check-ins do not count toward shared decisions.
    */
   resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
+  /**
+   * A machine newly reporting a failed or rolled-back update, with the ring it
+   * is in: closed fields only, never a machine, an account or a path. The DAEX
+   * host makes it a Sentry warning so a friend's broken update shows at once.
+   */
+  onUpdateFailureReported?: (report: UpdateFailureReport) => void;
 };
+
+/** What `onUpdateFailureReported` gets: the check-in's closed fields and the ring. */
+export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { ringName: string; inAudience: boolean };
 
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
@@ -766,6 +775,9 @@ async function handleHealthReportRequest(
       throw error;
     }
     if (options.verifyMachine && !(await options.verifyMachine(auth.userId, machineKey))) {
+      // A client sending a key the directory does not know (the wrong key file)
+      // is silent everywhere else; this is the one place that can see it.
+      options.onFailure?.("updates.health_unknown_machine", { code: "unknown_machine", platform: input.platform, track: input.track });
       return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
     }
     const now = options.now ?? Date.now();
@@ -784,6 +796,12 @@ async function handleHealthReportRequest(
     const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
     // Only a machine newly turning failing can move the brake's counts.
     if (stored.newFailure) {
+      try {
+        const { appId: _appId, ...fields } = input;
+        options.onUpdateFailureReported?.({ ...fields, ringName, inAudience });
+      } catch {
+        // Reporting never costs the check-in or the brake.
+      }
       try {
         await evaluateAutoBrake(env.DB, {
           appId: input.appId,

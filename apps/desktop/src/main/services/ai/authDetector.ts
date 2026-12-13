@@ -1191,7 +1191,8 @@ export async function verifyProviderApiKey(
   const requests = normalizedProvider === "openai"
     ? [
         request,
-        buildOpenAiVerificationRequest(keyText, "gpt-5-mini"),
+        // Backup for restricted keys without the primary model. A live model only: gpt-5-mini retired 2026-12-11.
+        buildOpenAiVerificationRequest(keyText, "gpt-6.1-terra"),
       ]
     : [request];
 

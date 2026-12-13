@@ -267,11 +267,30 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       }
       platforms = body.platforms;
     }
-    const result = await promoteRing(env.DB, { appId, track, fromRing, toRing, platforms, now });
+    if (body.includeLayerOffers !== undefined && typeof body.includeLayerOffers !== "boolean") {
+      return fail("bad_request", "includeLayerOffers must be a boolean.", 400);
+    }
+    if (body.autoLayerOffer !== undefined && typeof body.autoLayerOffer !== "boolean") {
+      return fail("bad_request", "autoLayerOffer must be a boolean.", 400);
+    }
+    const result = await promoteRing(env.DB, {
+      appId,
+      track,
+      fromRing,
+      toRing,
+      platforms,
+      now,
+      includeLayerOffers: body.includeLayerOffers === true,
+      autoLayerOffer: body.autoLayerOffer === true,
+    });
     if (!result.ok) {
       return fail(result.code, result.message, result.code === "source_ring_empty" ? 404 : 409);
     }
     options.onControlEvent?.(null, { action: "ring_promoted", track, ring: toRing }, `${appId}:${track}:${fromRing}->${toRing}:${result.targetVersion}`, now);
+    const carried = result.promoted
+      .filter((pin) => pin.hasLayerOffer)
+      .map((pin) => ({ appId, track, ringName: toRing, platform: pin.platform, version: pin.layerOfferVersion }));
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName: toRing }, carried, now);
     return json({ ok: true, targetVersion: result.targetVersion, promoted: result.promoted });
   },
 

@@ -505,7 +505,16 @@ async function evaluateStage(
     return result;
   }
   result.status = "promoted";
-  console.log("updates.auto_promoted", JSON.stringify({ appId, track, fromRing, toRing, version: promoted.targetVersion, healthy: result.healthy }));
+  console.log("updates.auto_promoted", JSON.stringify({
+    appId,
+    track,
+    fromRing,
+    toRing,
+    version: promoted.targetVersion,
+    healthy: result.healthy,
+    // Pins that took the source's fast-layer offer (target pins marked auto); `default` is always 0.
+    layerOffers: promoted.promoted.filter((pin) => pin.hasLayerOffer).length,
+  }));
   args.hooks?.onControlEvent?.(
     null,
     { action: "auto_promoted", track, ring: toRing },

@@ -254,6 +254,7 @@
 		A11700000000000000000002 /* MobileUsageQuotaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11700000000000000000001 /* MobileUsageQuotaStore.swift */; };
 		A11800000000000000000004 /* AppUpdateAdvisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11800000000000000000003 /* AppUpdateAdvisor.swift */; };
 		A1D000000000000000000002 /* MachineUpdateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D000000000000000000001 /* MachineUpdateStore.swift */; };
+		A1E900000000000000000002 /* MachineCanaryFleetUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E900000000000000000001 /* MachineCanaryFleetUpdate.swift */; };
 		AB4E00000000000000000004 /* MachineMemoryStress.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB4E00000000000000000003 /* MachineMemoryStress.swift */; };
 		A1E700000000000000000002 /* ClientUpdateGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000001 /* ClientUpdateGate.swift */; };
 		A1D000000000000000000004 /* SettingsMachineUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D000000000000000000003 /* SettingsMachineUpdates.swift */; };
@@ -617,6 +618,7 @@
 		E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */; };
 		A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */; };
 		A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000007 /* ClientUpdateGateTests.swift */; };
+		A1E900000000000000000004 /* MachineCanaryFleetUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */; };
 		A90100000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A90100000000000000000011 /* PrivacyInfo.xcprivacy */; };
 		A90200000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A90200000000000000000011 /* PrivacyInfo.xcprivacy */; };
 		A90300000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A90300000000000000000011 /* PrivacyInfo.xcprivacy */; };
@@ -1193,6 +1195,7 @@
 		A11700000000000000000001 /* MobileUsageQuotaStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MobileUsageQuotaStore.swift; path = ADE/Services/MobileUsageQuotaStore.swift; sourceTree = "<group>"; };
 		A11800000000000000000003 /* AppUpdateAdvisor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppUpdateAdvisor.swift; path = ADE/Services/AppUpdateAdvisor.swift; sourceTree = "<group>"; };
 		A1D000000000000000000001 /* MachineUpdateStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineUpdateStore.swift; path = ADE/Services/MachineUpdateStore.swift; sourceTree = "<group>"; };
+		A1E900000000000000000001 /* MachineCanaryFleetUpdate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineCanaryFleetUpdate.swift; path = ADE/Services/MachineCanaryFleetUpdate.swift; sourceTree = "<group>"; };
 		AB4E00000000000000000003 /* MachineMemoryStress.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineMemoryStress.swift; path = ADE/Services/MachineMemoryStress.swift; sourceTree = "<group>"; };
 		A1E700000000000000000001 /* ClientUpdateGate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClientUpdateGate.swift; path = ADE/Services/ClientUpdateGate.swift; sourceTree = "<group>"; };
 		A1D000000000000000000003 /* SettingsMachineUpdates.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineUpdates.swift; path = ADE/Views/Settings/SettingsMachineUpdates.swift; sourceTree = "<group>"; };
@@ -1300,6 +1303,7 @@
 		D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsContractTests.swift; path = ADETests/WorkUnifiedToolsContractTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHoursAtPriceTests.swift; path = ADETests/CloudHoursAtPriceTests.swift; sourceTree = "<group>"; };
 		A1E700000000000000000007 /* ClientUpdateGateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClientUpdateGateTests.swift; path = ADETests/ClientUpdateGateTests.swift; sourceTree = "<group>"; };
+		A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineCanaryFleetUpdateTests.swift; path = ADETests/MachineCanaryFleetUpdateTests.swift; sourceTree = "<group>"; };
 		A90100000000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ADE/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		A90200000000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ADEWidgets/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		A90300000000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ADEClip/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -2081,6 +2085,7 @@
 				A11700000000000000000001 /* MobileUsageQuotaStore.swift */,
 				A11800000000000000000003 /* AppUpdateAdvisor.swift */,
 				A1D000000000000000000001 /* MachineUpdateStore.swift */,
+				A1E900000000000000000001 /* MachineCanaryFleetUpdate.swift */,
 				AB4E00000000000000000003 /* MachineMemoryStress.swift */,
 				A1E700000000000000000001 /* ClientUpdateGate.swift */,
 				AE00000000000000000000A2 /* PushNotificationService.swift */,
@@ -2321,6 +2326,7 @@
 				D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */,
 				A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */,
 				A1E700000000000000000007 /* ClientUpdateGateTests.swift */,
+				A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */,
 				C5A00000000000000000000E /* SSHBootstrapTests.swift */,
 				D2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift */,
 				D2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift */,
@@ -2806,6 +2812,7 @@
 				A11700000000000000000002 /* MobileUsageQuotaStore.swift in Sources */,
 				A11800000000000000000004 /* AppUpdateAdvisor.swift in Sources */,
 				A1D000000000000000000002 /* MachineUpdateStore.swift in Sources */,
+				A1E900000000000000000002 /* MachineCanaryFleetUpdate.swift in Sources */,
 				AB4E00000000000000000004 /* MachineMemoryStress.swift in Sources */,
 				A1E700000000000000000002 /* ClientUpdateGate.swift in Sources */,
 				A1D000000000000000000004 /* SettingsMachineUpdates.swift in Sources */,
@@ -3253,6 +3260,7 @@
 				E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */,
 				A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */,
 				A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */,
+				A1E900000000000000000004 /* MachineCanaryFleetUpdateTests.swift in Sources */,
 				C5B00000000000000000000E /* SSHBootstrapTests.swift in Sources */,
 				E2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift in Sources */,
 				E2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift in Sources */,

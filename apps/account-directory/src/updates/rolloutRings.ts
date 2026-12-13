@@ -29,6 +29,7 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
+  parseStoredLayerOffer,
   type AccountRingAssignment,
   type LayerOffer,
   type AccountTrackRecord,
@@ -322,21 +323,23 @@ function upsertRingStatement(
     row.layerOffer ? JSON.stringify(row.layerOffer) : null,
     row.now,
   );
+  return { statement, summary: pinSummary(row) };
+}
+
+/** A written pin's summary; `withStoredAutoMarks` fills the stored mark and offer. */
+function pinSummary(row: Parameters<typeof upsertRingStatement>[1]): RingSummary {
   return {
-    statement,
-    summary: {
-      appId: row.appId,
-      track: row.track,
-      ringName: row.ringName,
-      platform: row.platform,
-      targetVersion: row.targetVersion,
-      hasManifestYml: row.manifestYml !== null,
-      hasManifestJson: row.manifestJson !== null,
-      hasLayerOffer: row.layerOffer !== null,
-      layerOfferVersion: row.layerOffer?.version ?? null,
-      autoLayerOffer: false,
-      updatedAt: row.now,
-    },
+    appId: row.appId,
+    track: row.track,
+    ringName: row.ringName,
+    platform: row.platform,
+    targetVersion: row.targetVersion,
+    hasManifestYml: row.manifestYml !== null,
+    hasManifestJson: row.manifestJson !== null,
+    hasLayerOffer: row.layerOffer !== null,
+    layerOfferVersion: row.layerOffer?.version ?? null,
+    autoLayerOffer: false,
+    updatedAt: row.now,
   };
 }
 
@@ -431,6 +434,13 @@ export type PromoteRingResult =
  * refuses when a source pin no longer names that version or a target pin is
  * already at it or newer, and `refuseIfHalted` when either ring is halted
  * (an automatic promotion's checks ran on an earlier read).
+ *
+ * Layer offers: a target pin marked `auto_layer_offer` (or every promoted pin
+ * with `includeLayerOffers`) takes the source pin's valid layer offer; any
+ * other target pin gets none. The mark is checked inside the write, so an
+ * owner who clears it mid-promotion wins, and the target keeps its mark
+ * (`autoLayerOffer: true` sets it on pins that took an offer). `default`
+ * never gets an offer or a mark; asking for one there is refused.
  */
 export async function promoteRing(
   db: D1Database,
@@ -443,6 +453,10 @@ export async function promoteRing(
     now?: number;
     expectedVersion?: string;
     refuseIfHalted?: boolean;
+    /** Carry the source pins' layer offers even onto target pins not marked auto. */
+    includeLayerOffers?: boolean;
+    /** Also mark the target pins that took an offer `auto_layer_offer` (needs `includeLayerOffers`). */
+    autoLayerOffer?: boolean;
   },
 ): Promise<PromoteRingResult> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
@@ -452,6 +466,12 @@ export async function promoteRing(
   const toRing = normalizeRingName(args.toRing);
   if (!fromRing || !toRing) throw new RingValidationError("Valid fromRing and toRing are required");
   if (fromRing === toRing) throw new RingValidationError("fromRing and toRing must differ");
+  if (args.autoLayerOffer && !args.includeLayerOffers) {
+    throw new RingValidationError("autoLayerOffer needs includeLayerOffers.");
+  }
+  if (toRing === DEFAULT_RING_NAME && args.includeLayerOffers) {
+    throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
+  }
   const now = args.now ?? Date.now();
 
   let filterSet: Set<string> | null = null;
@@ -527,7 +547,19 @@ export async function promoteRing(
   const statements: D1PreparedStatement[] = [];
   const promoted: RingSummary[] = [];
   for (const row of selected) {
-    const built = upsertRingStatement(db, {
+    // `default` never carries an offer; an unreadable source offer carries nothing.
+    const offer = toRing === DEFAULT_RING_NAME ? null : parseStoredLayerOffer(row.layer_offer_json);
+    statements.push(promoteRingStatement(db, {
+      appId,
+      track,
+      ringName: toRing,
+      row,
+      offer,
+      include: Boolean(args.includeLayerOffers),
+      markAuto: Boolean(args.autoLayerOffer) && offer !== null,
+      now,
+    }));
+    promoted.push(pinSummary({
       appId,
       track,
       ringName: toRing,
@@ -537,12 +569,60 @@ export async function promoteRing(
       manifestJson: row.manifest_json,
       layerOffer: null,
       now,
-    });
-    statements.push(built.statement);
-    promoted.push(built.summary);
+    }));
   }
   await db.batch(statements);
   return { ok: true, promoted: await withStoredAutoMarks(db, promoted), targetVersion: firstSelected.target_version };
+}
+
+/**
+ * One promoted pin. The source offer lands only when `include` is set or the
+ * target pin is already marked `auto_layer_offer` (checked in the write
+ * itself); otherwise the pin's offer is cleared, as before. A new pin is
+ * unmarked unless `markAuto`, and an existing pin keeps its mark.
+ */
+function promoteRingStatement(
+  db: D1Database,
+  args: {
+    appId: string;
+    track: UpdateTrack;
+    ringName: string;
+    row: UpdateRingRow;
+    offer: LayerOffer | null;
+    include: boolean;
+    markAuto: boolean;
+    now: number;
+  },
+): D1PreparedStatement {
+  const offerJson = args.offer ? JSON.stringify(args.offer) : null;
+  const include = args.include ? 1 : 0;
+  const mark = args.markAuto ? 1 : null;
+  return db.prepare(`
+    insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, auto_layer_offer, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, case when ? = 1 then ? else null end, coalesce(?, 0), ?)
+    on conflict(app_id, track, ring_name, platform) do update set
+      target_version = excluded.target_version,
+      manifest_yml = excluded.manifest_yml,
+      manifest_json = excluded.manifest_json,
+      layer_offer_json = case when ? = 1 or update_rings.auto_layer_offer = 1 then ? else null end,
+      auto_layer_offer = coalesce(?, update_rings.auto_layer_offer),
+      updated_at = excluded.updated_at
+  `).bind(
+    args.appId,
+    args.track,
+    args.ringName,
+    args.row.platform,
+    args.row.target_version,
+    args.row.manifest_yml,
+    args.row.manifest_json,
+    include,
+    offerJson,
+    mark,
+    args.now,
+    include,
+    offerJson,
+    mark,
+  );
 }
 
 export async function listUpdateRings(
@@ -660,16 +740,28 @@ export async function listPinnedTags(
   return { appId: normalizedApp, versions, tags, pins };
 }
 
-/** Fills `autoLayerOffer` from the stored marks: an upsert keeps an existing pin's mark. */
+/**
+ * Fills `autoLayerOffer` and the offer fields from the stored pins: an upsert
+ * keeps an existing pin's mark, and a promotion's offer depends on it.
+ */
 async function withStoredAutoMarks(db: D1Database, summaries: RingSummary[]): Promise<RingSummary[]> {
   const [first] = summaries;
   if (!first) return summaries;
   const rows = (await db.prepare(`
-    select platform, auto_layer_offer from update_rings
+    select platform, auto_layer_offer, layer_offer_json from update_rings
      where app_id = ? and track = ? and ring_name = ?
-  `).bind(first.appId, first.track, first.ringName).all<{ platform: string; auto_layer_offer: number | null }>()).results ?? [];
-  const marks = new Map(rows.map((row) => [row.platform, row.auto_layer_offer === 1]));
-  return summaries.map((summary) => ({ ...summary, autoLayerOffer: marks.get(summary.platform) ?? false }));
+  `).bind(first.appId, first.track, first.ringName).all<{ platform: string; auto_layer_offer: number | null; layer_offer_json: string | null }>()).results ?? [];
+  const stored = new Map(rows.map((row) => [row.platform, row]));
+  return summaries.map((summary) => {
+    const row = stored.get(summary.platform);
+    if (!row) return { ...summary, autoLayerOffer: false };
+    return {
+      ...summary,
+      autoLayerOffer: row.auto_layer_offer === 1,
+      hasLayerOffer: row.layer_offer_json != null,
+      layerOfferVersion: storedOfferVersion(row.layer_offer_json),
+    };
+  });
 }
 
 export type NeutralPlatformStrategy = "wildcard_only" | "lowest_version";
