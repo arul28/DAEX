@@ -10,6 +10,7 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
+import { deleteAccountOwnedKeys, isAccountOwnedCopyKey, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { showToast } from "../app/toast/toastStore";
@@ -110,45 +111,123 @@ function useLaneBranchDriftArmed(laneId: string | null | undefined): boolean {
 
 /** How long the `Now on X · Switch back` chip stays after ADE adopts a branch. */
 const ADOPTION_NOTICE_MS = 10 * 60_000;
+const MAX_RECENT_ADOPTIONS = 128;
 
 type BranchAdoption = { previousBranchRef: string; branchRef: string; at: number };
+type AdoptionFeedEntry = { refs: number; unsubscribe: () => void };
 
 /** Keyed `<machine key>::<lane id>`: a lane id can exist on two machines. */
 const recentAdoptions = new Map<string, BranchAdoption>();
 const adoptionListeners = new Set<() => void>();
-/** The machines whose lifecycle feed is already followed. */
-const adoptionFeedPins = new Set<string>();
+/** Ref-counted lifecycle subscriptions per pin key so IPC listeners never leak. */
+const adoptionFeedSubs = new Map<string, AdoptionFeedEntry>();
 
 function adoptionKey(pinKey: string, laneId: string): string {
   return `${pinKey}::${laneId}`;
+}
+
+function pinKeyOfAdoptionKey(key: string): string | null {
+  const sep = key.indexOf("::");
+  return sep === -1 ? null : key.slice(0, sep);
 }
 
 function emitAdoptionChange(): void {
   for (const listener of [...adoptionListeners]) listener();
 }
 
-/**
- * One app-wide subscription for each machine, started by the first chip of
- * that machine that mounts, so an adoption that lands while another chat is
- * open is still shown on return.
- */
-function ensureAdoptionFeed(pin: OpenProjectBinding): void {
-  if (adoptionFeedPins.has(pin.key) || typeof window === "undefined" || !window.ade?.lanes?.onLifecycleEvent) return;
-  adoptionFeedPins.add(pin.key);
-  window.ade.lanes.onLifecycleEvent((event: LaneLifecycleEvent) => {
-    if (event.type !== "lane-branch-updated" || !event.previousBranchRef || !event.branchRef) return;
-    const key = adoptionKey(pin.key, event.laneId);
-    if (event.adoptedByAgent) {
-      recentAdoptions.set(key, {
-        previousBranchRef: event.previousBranchRef,
-        branchRef: event.branchRef,
-        at: Date.now(),
-      });
-    } else {
+function pruneExpiredAdoptions(now = Date.now()): void {
+  for (const [key, entry] of recentAdoptions) {
+    if (now - entry.at > ADOPTION_NOTICE_MS) {
       recentAdoptions.delete(key);
     }
-    emitAdoptionChange();
-  }, pin);
+  }
+  while (recentAdoptions.size > MAX_RECENT_ADOPTIONS) {
+    const oldest = recentAdoptions.keys().next().value;
+    if (!oldest) break;
+    recentAdoptions.delete(oldest);
+  }
+}
+
+registerAccountOwnedCache("lanes: branch adoption feed and cache", () => {
+  deleteAccountOwnedKeys(recentAdoptions, pinKeyOfAdoptionKey);
+  for (const [pinKey, entry] of [...adoptionFeedSubs.entries()]) {
+    if (!isAccountOwnedCopyKey(pinKey)) continue;
+    adoptionFeedSubs.delete(pinKey);
+    try {
+      entry.unsubscribe();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+  emitAdoptionChange();
+});
+
+const MAX_ADOPTION_FEEDS = 4;
+
+function evictExcessAdoptionFeeds(): void {
+  if (adoptionFeedSubs.size <= MAX_ADOPTION_FEEDS) return;
+  for (const [key, sub] of adoptionFeedSubs) {
+    if (adoptionFeedSubs.size <= MAX_ADOPTION_FEEDS) break;
+    if (sub.refs > 0) continue;
+    adoptionFeedSubs.delete(key);
+    try {
+      sub.unsubscribe();
+    } catch {
+      // ignore unsubscribe errors
+    }
+  }
+}
+
+/**
+ * Bounded, ref-counted lifecycle subscription per project pin. Keeps up to
+ * `MAX_ADOPTION_FEEDS` recently visited pins subscribed even when chips unmount
+ * (so returning to a lane within `ADOPTION_NOTICE_MS` still shows `Now on X ·
+ * Switch back`), while evicting older inactive pins and tearing down all feeds
+ * on account switch/sign-out via `registerAccountOwnedCache`.
+ */
+function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
+  if (typeof window === "undefined" || !window.ade?.lanes?.onLifecycleEvent) {
+    return () => {};
+  }
+  const pinKey = pin.key;
+  let entry = adoptionFeedSubs.get(pinKey);
+  if (entry) {
+    // Refresh recency order in Map.
+    adoptionFeedSubs.delete(pinKey);
+    adoptionFeedSubs.set(pinKey, entry);
+  } else {
+    const unsubscribe = window.ade.lanes.onLifecycleEvent((event: LaneLifecycleEvent) => {
+      if (event.type !== "lane-branch-updated" || !event.previousBranchRef || !event.branchRef) return;
+      const now = Date.now();
+      pruneExpiredAdoptions(now);
+      const key = adoptionKey(pinKey, event.laneId);
+      if (event.adoptedByAgent) {
+        recentAdoptions.delete(key);
+        recentAdoptions.set(key, {
+          previousBranchRef: event.previousBranchRef,
+          branchRef: event.branchRef,
+          at: now,
+        });
+        pruneExpiredAdoptions(now);
+      } else {
+        recentAdoptions.delete(key);
+      }
+      emitAdoptionChange();
+    }, pin);
+    entry = { refs: 0, unsubscribe };
+    adoptionFeedSubs.set(pinKey, entry);
+  }
+  entry.refs += 1;
+  evictExcessAdoptionFeeds();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = adoptionFeedSubs.get(pinKey);
+    if (!current || current !== entry) return;
+    current.refs = Math.max(0, current.refs - 1);
+    evictExcessAdoptionFeeds();
+  };
 }
 
 function dismissAdoption(pin: OpenProjectBinding, laneId: string, adoption: BranchAdoption): void {
@@ -167,10 +246,12 @@ function useRecentBranchAdoption(
   branchRef: string | null,
 ): BranchAdoption | null {
   const pinKey = pin?.key ?? null;
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
   useEffect(() => {
-    if (pin) ensureAdoptionFeed(pin);
-    // `pinKey` carries the pin's identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const activePin = pinRef.current;
+    if (!pinKey || !activePin) return undefined;
+    return acquireAdoptionFeed(activePin);
   }, [pinKey]);
   const getSnapshot = useCallback(
     () => (laneId && pinKey ? recentAdoptions.get(adoptionKey(pinKey, laneId)) ?? null : null),

@@ -357,6 +357,16 @@ describe("sandboxRoot containment", () => {
       platform: "posix",
     })).toBe("ask");
   });
+
+  it("honors a canonical isPathWithinRoot callback to block symlink escapes out of sandboxRoot", () => {
+    expect(evaluatePermissionPolicy({ fallback: "deny", sandboxRoot: "/work/sandbox" }, {
+      toolName: "Write",
+      provider: "claude",
+      paths: ["/work/sandbox/symlink-to-etc-passwd"],
+      platform: "posix",
+      isPathWithinRoot: () => false,
+    })).toBe("deny");
+  });
 });
 
 describe("policyToClaudeToolLists", () => {

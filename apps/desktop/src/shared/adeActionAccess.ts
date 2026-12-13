@@ -405,6 +405,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   cloud: {
     read: [
       "access", "status", "list", "hours", "referral", "make_status", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
+      "health",
       "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
       "kept_lane_move_preview", "kept_lane_move_status",
     ],

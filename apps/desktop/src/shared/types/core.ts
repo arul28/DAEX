@@ -753,6 +753,11 @@ export type AppNavigationTarget =
       /** From a link: the account project (`ap_…`), with or without the pair. */
       accountProjectId?: string | null;
       /**
+       * From a link with no pair: the computer that holds a chat no project
+       * owns (a personal or scout chat). Used like the pair's machine.
+       */
+      accountMachineKey?: string | null;
+      /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
        * list shows it. Never a pair or a wake.

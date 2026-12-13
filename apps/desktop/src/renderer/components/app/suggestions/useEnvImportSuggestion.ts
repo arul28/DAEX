@@ -6,6 +6,7 @@ import { settingsRouteFor } from "../../settings/settingsManifest";
 import { requestLaneEnvImport } from "../../settings/passwords/laneEnvImport";
 import { useSituationalSuggestion } from "./useSituationalSuggestion";
 import { BRAND } from "../../../../shared/brand";
+import { isAdeAvailable } from "../../../lib/adeAvailability";
 
 /**
  * The `.env` tip: the main checkout of the open project has an ignored
@@ -35,7 +36,7 @@ export function useEnvImportSuggestion({
     && !isAdeCloudBinding(pin)
     && !(pin?.kind === "remote" && isAdeCloudComputer({ hostname: pin.hostname ?? null }));
   const file = ownComputer ? status?.envFiles?.[0] ?? null : null;
-  const canImport = Boolean(window.ade?.passwords?.previewLaneEnv);
+  const canImport = isAdeAvailable(window.ade?.passwords?.previewLaneEnv);
   const start = useCallback(() => {
     if (!pin || !file) return;
     requestLaneEnvImport({ path: file, pin });

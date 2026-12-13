@@ -129,8 +129,10 @@ export function useGithubPollGovernor(
   // A timer is a subscription: it runs only while the page is shown.
   useEffect(() => {
     if (!active || !pinKey) return undefined;
-    const id = window.setInterval(() => void refreshBudget(), GITHUB_REQUEST_BUDGET_REFRESH_MS);
-    return () => window.clearInterval(id);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshBudget();
+    }, GITHUB_REQUEST_BUDGET_REFRESH_MS);
+    return () => window.clearInterval(timer);
   }, [active, pinKey, refreshBudget]);
 
   return {

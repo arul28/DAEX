@@ -22,6 +22,9 @@ import { emptyLinearRailData } from "../../../../shared/linearDisplayPreferences
 import { openExternalUrl } from "../../../lib/openExternal";
 import { getCtoCacheScope } from "./linearIssueBrowserData";
 import { LINEAR_SCOPE_PREFIX } from "./linearScope";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { setBounded } from "../../../../shared/boundedMap";
 
 /**
  * The Linear rail's workspace sections: Favorites, Cycles, Initiatives and
@@ -42,8 +45,14 @@ type RailEntry = {
   promise: Promise<void> | null;
 };
 
+const MAX_RAIL_CACHE_ENTRIES = 48;
 const railCache = new Map<string, RailEntry>();
 const listeners = new Set<() => void>();
+
+registerAccountOwnedCache("linear: rail sections cache", () => {
+  railCache.clear();
+  notify();
+});
 
 function notify(): void {
   for (const listener of listeners) listener();
@@ -64,19 +73,24 @@ function loadRail(key: string, pin: OpenProjectBinding, teamKey: string | null):
   const current = railCache.get(key);
   if (current?.promise) return;
   if (current?.data && Date.now() - current.fetchedAt < REFRESH_AFTER_MS) return;
+  const readStamp = accountReadStamp();
   const promise = Promise.resolve()
     .then(() => read({ teamKey }, pin))
     .then((data) => {
-      railCache.set(key, { data: data ?? emptyLinearRailData(), fetchedAt: Date.now(), promise: null });
+      if (!isAccountReadCurrent(readStamp)) return;
+      setBounded(railCache, key, { data: data ?? emptyLinearRailData(), fetchedAt: Date.now(), promise: null }, MAX_RAIL_CACHE_ENTRIES);
     })
     .catch((error: unknown) => {
+      if (!isAccountReadCurrent(readStamp)) return;
       // Keep what was shown; a failed read renders nothing new and no banner.
       console.warn("[linear] rail read failed", error);
       const entry = railCache.get(key);
-      railCache.set(key, { data: entry?.data ?? null, fetchedAt: Date.now(), promise: null });
+      setBounded(railCache, key, { data: entry?.data ?? null, fetchedAt: Date.now(), promise: null }, MAX_RAIL_CACHE_ENTRIES);
     })
-    .finally(notify);
-  railCache.set(key, { data: current?.data ?? null, fetchedAt: current?.fetchedAt ?? 0, promise });
+    .finally(() => {
+      if (isAccountReadCurrent(readStamp)) notify();
+    });
+  setBounded(railCache, key, { data: current?.data ?? null, fetchedAt: current?.fetchedAt ?? 0, promise }, MAX_RAIL_CACHE_ENTRIES);
 }
 
 /**
@@ -89,6 +103,7 @@ export function useLinearRailData(pin: OpenProjectBinding | null, teamKey: strin
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
+  const dropEpoch = useAccountOwnedDropEpoch();
   const supported = typeof window !== "undefined" && typeof window.ade?.cto?.getLinearRailData === "function";
   const key = pinKey && supported ? railKey(pinKey, teamKey) : null;
   const entry = useSyncExternalStore(
@@ -106,7 +121,7 @@ export function useLinearRailData(pin: OpenProjectBinding | null, teamKey: strin
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [key, teamKey]);
+  }, [dropEpoch, key, teamKey]);
 
   return entry?.data ?? null;
 }

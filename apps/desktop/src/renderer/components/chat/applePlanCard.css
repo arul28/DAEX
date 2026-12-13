@@ -1,19 +1,24 @@
 /* Crisp, non-technical Apple routing & spend consent question card. */
 
-.ade-ap-card {
+.ade-apple-plan-card {
   position: relative;
+  container-type: inline-size;
+  color: var(--color-fg);
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   width: 100%;
   border-radius: 11px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-  border-top: 1.5px solid rgba(99, 102, 241, 0.6);
-  background: var(--bg-surface, var(--bg-elevated, #15171c));
+  border: 1px solid var(--color-border);
+  border-top: 1.5px solid var(--color-accent);
+  background: var(--color-card);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
   font-family: var(--font-sans, inherit);
 }
 
-.ade-ap-head {
+[data-theme="light"] .ade-apple-plan-card { color-scheme: light; }
+
+.ade-apple-plan-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -21,55 +26,55 @@
   padding: 7px 10px 0 12px;
 }
 
-.ade-ap-asker {
+.ade-apple-plan-asker {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
-  color: var(--text-secondary, #9aa1b2);
+  color: var(--color-secondary-fg);
 }
 
-.ade-ap-asker-name {
+.ade-apple-plan-asker-name {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.ade-ap-close-btn {
+.ade-apple-plan-close-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 36px;
+  min-height: 36px;
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--text-muted, #868e9f);
+  color: var(--color-secondary-fg);
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
 }
 
-.ade-ap-close-btn:hover:not(:disabled) {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.07));
-  color: var(--text-primary, #eef0f4);
+.ade-apple-plan-close-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  color: var(--color-fg);
 }
 
-.ade-ap-body {
+.ade-apple-plan-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 6px 12px 11px;
 }
 
-.ade-ap-title-row {
+.ade-apple-plan-title-row {
   display: flex;
   align-items: flex-start;
   gap: 9px;
 }
 
-.ade-ap-mark {
+.ade-apple-plan-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -78,76 +83,76 @@
   border-radius: 7px;
   flex-shrink: 0;
   margin-top: 1px;
-  background: rgba(99, 102, 241, 0.16);
-  color: #818cf8;
+  background: var(--color-accent-muted);
+  color: var(--color-accent-text);
 }
 
-.ade-ap-title-copy {
+.ade-apple-plan-title-copy {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
 }
 
-.ade-ap-question {
+.ade-apple-plan-question {
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.3;
-  color: var(--text-primary, #eef0f4);
+  color: var(--color-fg);
   letter-spacing: -0.01em;
 }
 
-.ade-ap-notice {
+.ade-apple-plan-notice {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 12px;
   line-height: 1.35;
-  color: var(--text-secondary, #9aa1b2);
+  color: var(--color-secondary-fg);
 }
 
-.ade-ap-notice-icon {
+.ade-apple-plan-notice-icon {
   flex-shrink: 0;
-  color: #f59e0b;
+  color: var(--color-warning);
 }
 
-.ade-ap-options {
+.ade-apple-plan-options {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.ade-ap-option {
+.ade-apple-plan-option {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
   padding: 9px 10px;
   border-radius: 9px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
-  background: color-mix(in srgb, var(--bg-elevated, #1c1f26) 65%, transparent);
+  border: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-bg) 65%, transparent);
   color: inherit;
   text-align: left;
   cursor: pointer;
   transition: border-color 110ms ease, background-color 110ms ease;
 }
 
-.ade-ap-option:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent-primary, #6366f1) 45%, transparent);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
+.ade-apple-plan-option:hover:not(:has(input:disabled)) {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
 }
 
-.ade-ap-option.is-selected {
-  border-color: color-mix(in srgb, var(--accent-primary, #6366f1) 75%, transparent);
-  background: color-mix(in srgb, var(--accent-primary, #6366f1) 10%, transparent);
+.ade-apple-plan-option.is-selected {
+  border-color: color-mix(in srgb, var(--color-accent) 75%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
 }
 
-.ade-ap-option:disabled {
+.ade-apple-plan-option:has(input:disabled) {
   opacity: 0.6;
   cursor: default;
 }
 
-.ade-ap-option-icon {
+.ade-apple-plan-option-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -156,15 +161,15 @@
   border-radius: 7px;
   flex-shrink: 0;
   background: rgba(16, 185, 129, 0.14);
-  color: #34d399;
+  color: var(--color-success);
 }
 
-.ade-ap-option-icon[data-cost="credits"] {
+.ade-apple-plan-option-icon[data-cost="credits"] {
   background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
+  color: var(--color-warning);
 }
 
-.ade-ap-option-text {
+.ade-apple-plan-option-text {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -172,20 +177,20 @@
   flex: 1;
 }
 
-.ade-ap-option-top {
+.ade-apple-plan-option-top {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.ade-ap-option-title {
+.ade-apple-plan-option-title {
   font-size: 13px;
   font-weight: 600;
-  color: var(--text-primary, #eef0f4);
+  color: var(--color-fg);
 }
 
-.ade-ap-badge {
+.ade-apple-plan-badge {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
@@ -193,45 +198,27 @@
   font-size: 10.5px;
   font-weight: 600;
   background: rgba(16, 185, 129, 0.14);
-  color: #34d399;
+  color: var(--color-success);
 }
 
-.ade-ap-badge[data-cost="credits"] {
+.ade-apple-plan-badge[data-cost="credits"] {
   background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
+  color: var(--color-warning);
 }
 
-.ade-ap-rec {
+.ade-apple-plan-rec {
   font-size: 10.5px;
   font-weight: 500;
-  color: var(--text-tertiary, rgba(154, 161, 178, 0.85));
+  color: var(--color-secondary-fg);
 }
 
-.ade-ap-option-sub {
-  font-size: 11.5px;
+.ade-apple-plan-option-sub {
+  font-size: 12px;
   line-height: 1.35;
-  color: var(--text-secondary, #9aa1b2);
+  color: var(--color-secondary-fg);
 }
 
-.ade-ap-radio-dot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  border: 1.5px solid var(--border-subtle, rgba(255, 255, 255, 0.22));
-  flex-shrink: 0;
-  color: #fff;
-  transition: background-color 110ms ease, border-color 110ms ease;
-}
-
-.ade-ap-option.is-selected .ade-ap-radio-dot {
-  border-color: var(--accent-primary, #6366f1);
-  background: var(--accent-primary, #6366f1);
-}
-
-.ade-ap-footer {
+.ade-apple-plan-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -240,105 +227,150 @@
   padding-top: 2px;
 }
 
-.ade-ap-footer-left {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.ade-ap-remember {
+.ade-apple-plan-remember {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-secondary, #9aa1b2);
+  font-size: 12px;
+  color: var(--color-secondary-fg);
   cursor: pointer;
   user-select: none;
 }
 
-.ade-ap-remember input {
+.ade-apple-plan-remember input {
   margin: 0;
-  accent-color: var(--accent-primary, #6366f1);
+  accent-color: var(--color-accent);
 }
 
-.ade-ap-cap-picker {
+.ade-apple-plan-cap-picker {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
-  color: var(--text-tertiary, rgba(154, 161, 178, 0.85));
+  font-size: 12px;
+  color: var(--color-secondary-fg);
 }
 
-.ade-ap-cap-picker select {
-  height: 22px;
+.ade-apple-plan-cap-picker select {
+  min-height: 36px;
   padding: 0 6px;
   border-radius: 5px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
-  background: var(--bg-elevated, #1c1f26);
-  color: var(--text-primary, #eef0f4);
-  font-size: 11px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-size: 12px;
 }
 
-.ade-ap-actions {
+.ade-apple-plan-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin-left: auto;
 }
 
-.ade-ap-primary-btn {
+.ade-apple-plan-primary-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  min-height: 36px;
   padding: 0 12px;
   border: none;
   border-radius: 7px;
-  background: var(--accent-primary, #6366f1);
-  color: #fff;
+  background: var(--color-accent);
+  color: var(--color-accent-fg);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   transition: filter 110ms ease, opacity 110ms ease;
 }
 
-.ade-ap-primary-btn:hover:not(:disabled) {
+.ade-apple-plan-primary-btn:hover:not(:disabled) {
   filter: brightness(1.08);
 }
 
-.ade-ap-primary-btn:disabled {
+.ade-apple-plan-primary-btn:disabled {
   opacity: 0.55;
   cursor: default;
 }
 
-.ade-ap-secondary-btn {
+.ade-apple-plan-secondary-btn {
   display: inline-flex;
   align-items: center;
-  height: 28px;
+  min-height: 36px;
   padding: 0 10px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  border: 1px solid var(--color-border);
   border-radius: 7px;
   background: transparent;
-  color: var(--text-secondary, #9aa1b2);
+  color: var(--color-secondary-fg);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
 }
 
-.ade-ap-secondary-btn:hover:not(:disabled) {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
-  color: var(--text-primary, #eef0f4);
+.ade-apple-plan-secondary-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  color: var(--color-fg);
 }
 
-.ade-ap-error {
+.ade-apple-plan-error {
   padding: 0 12px 10px;
 }
 
-.ade-ap-receipt-icon {
+.ade-apple-plan-receipt-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #818cf8;
+  color: var(--color-accent-text);
+}
+
+.ade-apple-plan-option input {
+  order: 1;
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent);
+}
+
+.ade-apple-plan-option:has(input:focus-visible) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.ade-apple-plan-spend {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-warning) 9%, transparent);
+  color: var(--color-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ade-apple-plan-spend .ade-apple-plan-remember {
+  color: inherit;
+  min-height: 32px;
+  font-weight: 550;
+}
+
+.ade-apple-plan-cap-picker, .ade-apple-plan-actions, .ade-apple-plan-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ade-apple-plan-recovery {
+  padding: 8px;
+  font-size: 13px;
+  color: var(--color-fg);
+}
+
+@container (max-width: 420px) {
+  .ade-apple-plan-remember, .ade-apple-plan-actions { width: 100%; }
+  .ade-apple-plan-primary-btn { flex: 1; justify-content: center; }
+}
+
+@media (pointer: coarse) {
+  .ade-apple-plan-cap-picker select, .ade-apple-plan-primary-btn, .ade-apple-plan-secondary-btn, .ade-apple-plan-remember { min-height: 44px; }
 }

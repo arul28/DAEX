@@ -1,6 +1,7 @@
 import type { OpenCodeEvent } from "@opencode/client";
 import { describe, expect, it } from "vitest";
 import {
+  forgetOpenCodeSubagentCall,
   mapOpenCodeChildEvent,
   openCodeChildSettled,
   openCodeChildStarted,
@@ -73,5 +74,27 @@ describe("OpenCode child sessions", () => {
     const nextTurn = takeUnbilledOpenCodeChildCost(state);
     expect(nextTurn).toBeCloseTo(0.07);
     expect(openCodeTurnCostUsd(null, nextTurn)).toBeCloseTo(0.07);
+  });
+
+  it("matches parallel children by callForChild and prunes failed spawns without shifting later children", () => {
+    const callByChild = new Map<string, string>([
+      ["child-b", "call-b"],
+      ["child-a", "call-a"],
+    ]);
+    const state: OpenCodeChildSessions = {
+      parentSessionId: "parent-session",
+      subagents: new Map(),
+      pendingSubagentCalls: [],
+      callForChild: (childId) => callByChild.get(childId) ?? null,
+    };
+    rememberOpenCodeSubagentCall(state, "call-failed", { description: "Invalid model" });
+    rememberOpenCodeSubagentCall(state, "call-a", { description: "Audit auth" });
+    rememberOpenCodeSubagentCall(state, "call-b", { description: "Run tests" });
+    forgetOpenCodeSubagentCall(state, "call-failed");
+
+    const startedB = openCodeChildStarted(state, { sessionID: "child-b", parentID: "parent-session" }, "turn-1");
+    const startedA = openCodeChildStarted(state, { sessionID: "child-a", parentID: "parent-session" }, "turn-1");
+    expect(startedB).toMatchObject({ parentToolUseId: "call-b", description: "Run tests" });
+    expect(startedA).toMatchObject({ parentToolUseId: "call-a", description: "Audit auth" });
   });
 });

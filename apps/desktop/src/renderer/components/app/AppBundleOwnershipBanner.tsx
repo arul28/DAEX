@@ -9,6 +9,7 @@ import { Dialog } from "../ui/dialog";
 import { showToast } from "./toast/toastStore";
 import { CopyableCommand } from "../settings/providers/providerUi";
 import { captureError } from "../../../shared/sentry/capture";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
 
 /** Read the bundle a little after the window settles, never on the boot path. */
@@ -25,7 +26,8 @@ const APP_BANNER = { placement: "docked", priority: APP_BANNER_PRIORITY.app } as
  * nothing here takes a remote pin.
  */
 export function AppBundleOwnershipBanner(): JSX.Element | null {
-  const bridge = typeof window !== "undefined" ? window.ade?.appBundleOwnership : undefined;
+  const rawBridge = typeof window !== "undefined" ? window.ade?.appBundleOwnership : undefined;
+  const bridge = isAdeAvailable(rawBridge) && isAdeAvailable(rawBridge?.getStatus) ? rawBridge : undefined;
   const [status, setStatus] = useState<AppBundleOwnershipStatus | null>(null);
   const [fixing, setFixing] = useState(false);
   const [checking, setChecking] = useState(false);

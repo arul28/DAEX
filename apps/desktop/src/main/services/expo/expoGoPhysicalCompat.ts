@@ -204,14 +204,16 @@ export async function fetchAppStoreExpoGoSdkMajor(
   }
 }
 
+const appDropOption: ExpoGoCompatOption = {
+  id: "appdrop_ipa",
+  label: "Share an iPhone build with AppDrop",
+  command: `${BRAND.CLI} apple share`,
+  description: "The link opens AppDrop setup. Enable Developer Mode and the AppDrop VPN once, then sign with a free Apple ID. Refresh every 7 days.",
+};
+
 function buildMismatchOptions(appStoreSdk: number | null): ExpoGoCompatOption[] {
   const options: ExpoGoCompatOption[] = [
-    {
-      id: "appdrop_ipa",
-      label: "Install standalone build via AppDrop ($0)",
-      command: `${BRAND.CLI} apple share`,
-      description: "Builds an unsigned ARM64 .ipa (no Apple Developer account required) and creates a 1-tap AppDrop install link for your iPhone.",
-    },
+    { ...appDropOption },
     {
       id: "dev_build",
       label: "Build & run directly on your iPhone (Mac)",
@@ -237,12 +239,7 @@ function buildNonExpoResult(): ExpoGoPhysicalCompatResult {
     appStoreSdk: null,
     reason: "This project is not an Expo app, so it cannot run in Expo Go.",
     options: [
-      {
-        id: "appdrop_ipa",
-        label: "Install standalone build via AppDrop ($0)",
-        command: `${BRAND.CLI} apple share`,
-        description: "Builds an unsigned ARM64 .ipa and shares a 1-tap iPhone install link via AppDrop.",
-      },
+      { ...appDropOption },
       {
         id: "dev_build",
         label: "Run directly on your iPhone (Mac)",

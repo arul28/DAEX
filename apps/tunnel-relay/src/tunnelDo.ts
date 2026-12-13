@@ -87,6 +87,11 @@ const MAX_BUFFERED_CLIENT_BYTES = 256 * 1024;
 const MAX_BUFFERED_PIPE_FRAMES = 64;
 const MAX_BUFFERED_PIPE_BYTES = 4 * 1024 * 1024;
 const MAX_BUFFERED_PIPE_BYTES_PER_OBJECT = 16 * 1024 * 1024;
+/** Maximum byte size of a single forwarded WebSocket frame on an established tunnel (16 MiB). */
+const MAX_ESTABLISHED_FRAME_BYTES = 16 * 1024 * 1024;
+/** Maximum request body size for `POST /machines/:key/claim` (secret is 32-128 chars). */
+const MAX_CLAIM_BODY_BYTES = 4 * 1024;
+const CLOSE_MESSAGE_TOO_BIG = 1009;
 export const RELAY_READY_VERSION = 2;
 export const LEGACY_CONTROL_EPOCH = "legacy-v1";
 /**
@@ -161,6 +166,8 @@ type SocketAttachment = {
   established?: boolean;
   /** Legacy pre-ready bytes exist only in this instance's bounded memory. */
   legacyBuffered?: true;
+  /** Client IP recorded at `/connect` (from `cf-connecting-ip`) for per-IP slot isolation. */
+  clientIp?: string;
   /** Pipe sockets only: pre-ready host bytes exist only in this instance's memory. */
   pipeBuffered?: true;
   /** Pre-deploy data socket whose volatile pre-ready state cannot be proven. */
@@ -531,9 +538,38 @@ export class TunnelDurableObject implements DurableObject {
 
   private async handleClaim(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+    const rawLength = request.headers.get("content-length");
+    if (rawLength !== null) {
+      const parsedLength = Number(rawLength.trim());
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_CLAIM_BODY_BYTES) {
+        return jsonResponse({ ok: false, error: "payload too large" }, { status: 413 });
+      }
+    }
     let secret = "";
     try {
-      const parsed = (await request.json()) as unknown;
+      const stream = request.body;
+      if (!stream) return jsonResponse({ ok: false, error: "invalid json" }, { status: 400 });
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_CLAIM_BODY_BYTES) {
+          await reader.cancel().catch(() => {});
+          return jsonResponse({ ok: false, error: "payload too large" }, { status: 413 });
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const parsed = JSON.parse(textDecoder.decode(merged)) as unknown;
       if (parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>).secret === "string") {
         secret = ((parsed as Record<string, unknown>).secret as string).trim();
       }
@@ -843,17 +879,25 @@ export class TunnelDurableObject implements DurableObject {
 
     // Separate guest and Expo preview tunnel quotas from owner tunnels so neither
     // guests nor Expo HMR sockets can crowd out the owner's phone (`CLOSE_TOO_MANY`).
+    const clientIp = request.headers.get("cf-connecting-ip")?.trim() || undefined;
     const allClients = this.openSocketsForRole("client");
     const activePoolClients = allClients.filter((ws) => {
       const att = this.normalizedAttachment(ws);
       return !att?.expoToken && Boolean(att?.guestGrantId) === Boolean(guestGrantId);
-    }).length;
+    });
     const maxPoolTunnels = guestGrantId ? this.maxGuestTunnels() : this.maxTunnels();
-    if (activePoolClients >= maxPoolTunnels) {
+    // Prevent a single remote IP observing a non-secret `machineKey` from starving
+    // all 16 owner tunnel slots (`CLD-008`), while still allowing up to half the
+    // pool (default 8) concurrent sockets per NATted user IP.
+    const maxPerIpTunnels = !guestGrantId && clientIp ? Math.max(4, Math.floor(maxPoolTunnels / 2)) : null;
+    const sameIpClients = maxPerIpTunnels !== null
+      ? activePoolClients.filter((ws) => this.normalizedAttachment(ws)?.clientIp === clientIp).length
+      : 0;
+    if (activePoolClients.length >= maxPoolTunnels || (maxPerIpTunnels !== null && sameIpClients >= maxPerIpTunnels)) {
       logTunnel("connect_rejected", {
-        reason: "too_many",
+        reason: maxPerIpTunnels !== null && sameIpClients >= maxPerIpTunnels ? "too_many_per_ip" : "too_many",
         pool: guestGrantId ? "guest" : "owner",
-        activeClients: activePoolClients,
+        activeClients: activePoolClients.length,
         maxTunnels: maxPoolTunnels,
         correlationId,
       });
@@ -873,6 +917,7 @@ export class TunnelDurableObject implements DurableObject {
         correlationId,
         readyVersion,
         waitingHostUntil,
+        ...(clientIp ? { clientIp } : {}),
         ...(pipeKind ? { pipeKind, pipePath } : {}),
       });
       if (!negotiated) return response;
@@ -887,6 +932,7 @@ export class TunnelDurableObject implements DurableObject {
       id,
       epoch: targetEpoch,
       correlationId,
+      ...(clientIp ? { clientIp } : {}),
       ...(guestGrantId ? { guestGrantId } : {}),
       ...(readyVersion ? { readyVersion } : {}),
       // Preserve waitMs even when a control socket appears open: suspended cloud
@@ -1177,6 +1223,11 @@ export class TunnelDurableObject implements DurableObject {
       partner = this.partnerOf(ws, att);
     }
     if (att.established) {
+      if (bufferedFrameBytes(message) > MAX_ESTABLISHED_FRAME_BYTES) {
+        logTunnel("frame_too_large", { role: att.role, bytes: bufferedFrameBytes(message), correlationId: att.correlationId ?? null });
+        this.closePair(ws, att, CLOSE_MESSAGE_TOO_BIG, "frame exceeds relay limit");
+        return;
+      }
       if (!partner) {
         this.closePair(ws, att, CLOSE_FORWARD_FAILED, "relay partner unavailable");
         return;

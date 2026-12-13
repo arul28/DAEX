@@ -44,7 +44,7 @@ export function SessionDeltaCard({
   return (
     <div
       className={cn(
-        "rounded-[12px] border border-fg/[0.06] bg-fg/[0.02] p-3 text-xs backdrop-blur-sm",
+        "rounded-[12px] border border-fg/[0.06] bg-card/85 p-3 text-xs",
         className,
       )}
     >

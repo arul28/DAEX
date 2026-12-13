@@ -127,7 +127,7 @@ function storedDevinCliApiKey(baseEnv: NodeJS.ProcessEnv): string | null {
  * `cognition.ai/preview_is_shell_command`; the row already shows the command,
  * so that block is dropped too.
  */
-function normalizeDevinSessionUpdate(update: AcpSessionUpdate): AcpSessionUpdate {
+export function normalizeDevinSessionUpdate(update: AcpSessionUpdate): AcpSessionUpdate {
   if (update.sessionUpdate === "tool_call" && update.content?.length) {
     const content = update.content.filter((item) => {
       if (item.type !== "content" || item.content.type !== "resource") return true;

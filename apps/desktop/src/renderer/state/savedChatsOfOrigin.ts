@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
 import type { CloudSavedChatRow } from "../../shared/cloudSavedChats";
 import { accountProjectListUserId, onAccountProjectListAccountChange } from "./accountProjectListClient";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The account's saved ADE Cloud chats (`GET /cloud/chats`), of one repository
@@ -14,10 +15,15 @@ type CacheEntry = { at: number; rows: readonly CloudSavedChatRow[]; reading: Pro
 const cache = new Map<string, CacheEntry>();
 const listeners = new Set<() => void>();
 
-onAccountProjectListAccountChange(() => {
+const MAX_SAVED_CHATS_ORIGIN_ENTRIES = 64;
+
+function dropSavedChatsOriginCache(): void {
   cache.clear();
   for (const listener of listeners) listener();
-});
+}
+
+onAccountProjectListAccountChange(dropSavedChatsOriginCache);
+registerAccountOwnedCache("cloud: saved chats by origin", dropSavedChatsOriginCache);
 
 function cacheKey(projectKey: string): string {
   return `${accountProjectListUserId() ?? ""}\0${projectKey}`;
@@ -49,7 +55,13 @@ function read(projectKey: string): void {
     if (cache.get(key) !== next) return;
     for (const listener of listeners) listener();
   });
+  cache.delete(key);
   cache.set(key, next);
+  while (cache.size > MAX_SAVED_CHATS_ORIGIN_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
 }
 
 function useSavedChats(projectKey: string | null): readonly CloudSavedChatRow[] {

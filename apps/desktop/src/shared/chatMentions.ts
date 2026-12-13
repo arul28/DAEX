@@ -184,7 +184,7 @@ export type ParsedChatMention = {
  * ids are all returned; callers dedupe when they only want one block per id.
  */
 export function parseChatMentions(text: string): ParsedChatMention[] {
-  if (!text || !text.includes("@")) return [];
+  if (!text || !text.includes("@") || !text.includes(":")) return [];
   const re = new RegExp(MENTION_TOKEN_SOURCE, "g");
   const out: ParsedChatMention[] = [];
   for (const match of text.matchAll(re)) {

@@ -498,6 +498,8 @@ unbounded hour would spend the 5,000/hour quota.
 Both emit `pr-reconcile` (`running` / `idle`) for the "syncing…" spin.
 
 - **Branch switch before create.** `createFromLane` reads the checked-out branch and adopts it through `laneService.updateBranchRef`; it pushes to `origin/<branch>` unless the upstream names the same branch.
+- **Spent REST quota on create.** A primary REST rate limit on the create call retries once over GraphQL (its own budget): an open PR from the same head repository with that head and base is adopted, else `createPullRequest` makes it. A refresh refused afterwards answers with the saved row.
+- **`daex prs create` lane.** With no `--lane` and no `$ADE_LANE_ID`, the CLI picks the one non-primary lane whose worktree holds the cwd (or `$ADE_WORKSPACE_ROOT`).
 - **Lane branch history.** `laneService` reads the worktree's reflog (`lanes/laneBranchHistory.ts`) and `prService.autoLinkLaneBranchHistory` links the best PR per visited branch (≤ 6 lookups per report per 10 min). It is the only path that recovers a PR opened and merged between polls.
 - A refresh that changes only the sync time does not write the row; the time is kept in memory and persisted at most every 15 minutes.
 

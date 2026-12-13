@@ -401,7 +401,8 @@ async function assertPackagedResolutionClaudeUsageFallback({
         }
       } else {
         try {
-          await execFileAsync(process.execPath, [isolatedCliPath, "--socket", sockPath, "usage", "snapshot", "--json"], {
+          // Adds the scratch project (a brain never adds one on its own), and answers once the pipe is up.
+          await execFileAsync(process.execPath, [isolatedCliPath, "--socket", sockPath, "--role", "cto", "projects", "add", isoProj, "--json"], {
             cwd: isoProj,
             env: cleanEnv,
             timeout: 5_000,
@@ -429,6 +430,12 @@ async function assertPackagedResolutionClaudeUsageFallback({
     }
     if (process.platform !== "win32") {
       await sleep(300);
+      // The scratch folder is a project only once it is added, as a person would.
+      await execFileAsync(
+        process.execPath,
+        [isolatedCliPath, "--socket", sockPath, "--role", "cto", "projects", "add", isoProj, "--json"],
+        { cwd: isoProj, env: cleanEnv, timeout: 15_000, windowsHide: true },
+      );
     }
     const { stdout } = await execFileAsync(
       process.execPath,

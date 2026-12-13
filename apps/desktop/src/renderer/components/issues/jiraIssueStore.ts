@@ -17,6 +17,7 @@ import type { IssueRef } from "../../../shared/issueRefs";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { jiraErrorMessage } from "../../../shared/jiraErrors";
 import { setBounded } from "../../../shared/boundedMap";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { makeJiraIssueContextAttachment } from "../../../shared/chatContextAttachments";
 import { jiraIssueToLaneIssue } from "../../../shared/laneJiraIssue";
 import { getProjectConfigCached } from "../../lib/projectConfigCache";
@@ -79,8 +80,23 @@ type ConnectionEntry = {
   checkedAt: number;
   promise: Promise<JiraConnectionStatus | null> | null;
 };
+const MAX_JIRA_STORE_ENTRIES = 64;
 const connections = new Map<string, ConnectionEntry>();
 const EMPTY_CONNECTION: ConnectionEntry = { status: null, checkedAt: 0, promise: null };
+
+registerAccountOwnedCache("issues: Jira issue store caches", () => {
+  jiraConnectionRevision += 1;
+  connections.clear();
+  threadEntityBindings.clear();
+  projects.clear();
+  createMeta.clear();
+  assignableUsers.clear();
+  labelCatalogs.clear();
+  lists.clear();
+  listRequestVersions.clear();
+  notify();
+  notifyThreadBindings();
+});
 
 export function loadJiraConnectionStatus(
   projectRoot: string | null,
@@ -96,7 +112,7 @@ export function loadJiraConnectionStatus(
   const promise = read(options.pin)
     .then((status) => {
       if (revisionAtStart !== jiraConnectionRevision) return null;
-      connections.set(key, { status, checkedAt: Date.now(), promise: null });
+      setBounded(connections, key, { status, checkedAt: Date.now(), promise: null }, MAX_JIRA_STORE_ENTRIES);
       return status;
     })
     .catch(() => {
@@ -115,7 +131,7 @@ export function rememberJiraConnectionStatus(
   status: JiraConnectionStatus,
   pin?: OpenProjectBinding | null,
 ): void {
-  connections.set(scopeKey(projectRoot, pin), { status, checkedAt: Date.now(), promise: null });
+  setBounded(connections, scopeKey(projectRoot, pin), { status, checkedAt: Date.now(), promise: null }, MAX_JIRA_STORE_ENTRIES);
   notify();
 }
 

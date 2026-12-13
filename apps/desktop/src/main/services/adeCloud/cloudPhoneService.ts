@@ -199,6 +199,22 @@ const DUO_OPEN_POINTS = { width: 951, height: 669 };
 /** A step that presses one point: `tap`, `double-tap` or `hold` with its element. */
 const isTapStep = (step: string): boolean => /^\s*(tap|double-tap|hold)\s+\S/i.test(step);
 
+/**
+ * `wait "Hello v2" 5 exact`: wait for a label that is exactly this text. The providers' own wait matches part of a label, so a Fast Refresh
+ * check passed on the old screen; DAEX polls the screen itself for it.
+ */
+function exactWaitStep(step: string): { label: string; seconds: number } | null {
+  const words = stepWords(step.trim());
+  const last = words.at(-1);
+  if (words[0]?.word.toLowerCase() !== "wait" || words.length < 3 || last?.quoted || last?.word.toLowerCase() !== "exact") return null;
+  const target = readTarget(words[1]!);
+  if (target.by !== "label") return null;
+  const seconds = words.length > 3 ? Number(words[2]!.word) : 10;
+  return { label: target.label, seconds: Number.isFinite(seconds) ? Math.min(30, Math.max(0.5, seconds)) : 10 };
+}
+
+const EXACT_WAIT_POLL_MS = 700;
+
 
 /** The line a build that moved to another phone for its Metal shaders starts with. */
 const METAL_MOVED = "Moved to another cloud iPhone: the first one's Xcode has no Metal Toolchain, which this project's Metal shaders need.";
@@ -1316,25 +1332,49 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
   /**
-   * While a recording runs, the steps go one at a time, and each tap's point is
-   * read from the screen just before it (about a second a tap): the provider
-   * acts on a label without saying where, and the demo draws a ring there.
-   * A step whose point can't be found still runs, with no ring.
+   * Steps one at a time, when DAEX has to act between them: while a recording
+   * runs, each tap's point is read from the screen just before it (about a
+   * second a tap; the provider acts on a label without saying where, and the
+   * demo draws a ring there; a step whose point can't be found still runs,
+   * with no ring); an exact wait (`exactWaitStep`) is polled here.
    */
-  async function actWithRings(phone: Held, driver: CloudPhoneDriver, steps: string[], key: string): Promise<CloudPhoneToolAnswer> {
+  async function actStepByStep(phone: Held, driver: CloudPhoneDriver, steps: string[], ringKey: string | null): Promise<CloudPhoneToolAnswer> {
     const lines: string[] = [];
     let last: CloudPhoneToolAnswer | null = null;
     for (const step of steps) {
-      if (isTapStep(step)) {
-        const at = await tapPointOf(phone, driver, step).catch(() => null);
-        if (at) demoTrackRegistry.note(key, { kind: "tap", by: "agent", x: at.x, y: at.y, ...(at.label ? { label: at.label } : {}) });
+      const wait = exactWaitStep(step);
+      if (wait) {
+        last = await waitForExactLabel(phone, driver, wait);
+      } else {
+        if (ringKey && isTapStep(step)) {
+          const at = await tapPointOf(phone, driver, step).catch(() => null);
+          if (at) demoTrackRegistry.note(ringKey, { kind: "tap", by: "agent", x: at.x, y: at.y, ...(at.label ? { label: at.label } : {}) });
+        }
+        last = await driver.act(phone, [step]);
       }
-      last = await driver.act(phone, [step]);
       if (last.failed) break;
       lines.push(`✓ ${step}`);
     }
     const answer = last!;
     return { ...answer, text: answer.failed ? [...lines, answer.text].join("\n") : `${lines.join("\n")}\n${answer.text}` };
+  }
+
+  async function waitForExactLabel(phone: Held, driver: CloudPhoneDriver, wait: { label: string; seconds: number }): Promise<CloudPhoneToolAnswer> {
+    const by = Date.now() + wait.seconds * 1_000;
+    const wanted = wait.label.trim();
+    for (;;) {
+      const seen = await driver.look(phone, {});
+      // A read the provider refused is its own failure, not "not there yet".
+      if (seen.failed) return seen;
+      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted)) {
+        return { text: `${JSON.stringify(wanted)} is on the screen.`, failed: false, links: [], images: [], stopNotice: seen.stopNotice };
+      }
+      const left = by - Date.now();
+      if (left <= 0) {
+        return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice: seen.stopNotice };
+      }
+      await sleep(Math.min(EXACT_WAIT_POLL_MS, left));
+    }
   }
 
   /** A tap step's point on the screen now, normalized to it; null when it can't be told. */
@@ -2495,7 +2535,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return withPhone(cloudPhoneCallerChat(args), (phone, driver) => driver.look(phone, { ...(find ? { find } : {}), screenshot: args?.screenshot === true, ...(args?.full === true ? { full: true } : {}) }), undefined, { slot });
     },
 
-    /** Steps in `look`'s words: `tap "Sign In"`, `fill #email a@b.c`, `swipe up`, `wait "Welcome" 10`, `home`. */
+    /** Steps in `look`'s words: `tap "Sign In"`, `fill #email a@b.c`, `swipe up`, `wait "Welcome" 10` (`… exact`: the whole label), `home`. */
     async act(args: { steps?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
       const slot = resolveSlot(args);
       const steps = Array.isArray(args?.steps) ? args.steps.filter((step): step is string => typeof step === "string" && step.trim().length > 0) : [];
@@ -2504,8 +2544,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
       return withPhone(cloudPhoneCallerChat(args), (phone, driver) => {
         const track = recordingTracks.get(phone.phoneId);
-        return track && steps.some(isTapStep)
-          ? actWithRings(phone, driver, steps, track.key)
+        const ringKey = track && steps.some(isTapStep) ? track.key : null;
+        return ringKey || steps.some((step) => exactWaitStep(step))
+          ? actStepByStep(phone, driver, steps, ringKey)
           : driver.act(phone, steps);
       }, need, { slot });
     },

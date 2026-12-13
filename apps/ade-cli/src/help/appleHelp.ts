@@ -13,7 +13,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Deterministic capability & decision resolver for Apple/mobile work.
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
-  physical iPhone availability, and spend consent.
+  physical iPhone availability, and spend consent. Plan runs here and lists
+  remote targets. Put --machine on the action. --here selects this Mac once.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
@@ -21,10 +22,40 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
-    --path <dir>           Target a specific app folder inside a monorepo.
+    --path <dir>           Target a specific app in the workspace.
+    --project-root <dir>   Discover apps in this folder.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
     --timeout-ms <ms>      How long --ask waits for the person's pick.
+`,
+  run: `${ADE_BANNER}
+  Install a development build on your iPhone with Xcode and devicectl.
+    $ daex apple devices --physical
+    $ daex apple run --on my-iphone [--path apps/mobile]
+    $ daex apple run --on <UDID> [--machine "<Mac>"] [--team-id <Developer-team-ID>]
+  Trust the Mac, unlock the phone and enable Developer Mode. Use --project
+  or --workspace and --scheme to select an Xcode container. --install-only
+  skips launch. --no-save leaves the preferred iPhone unchanged. A saved
+  simulator choice does not change this destination.
+`,
+  "expo-init": `${ADE_BANNER}
+  Create an Expo starter offline.
+    $ daex expo init <dir> [--name "My App"] [--bundle-id-prefix com.example]
+  Install dependencies in that folder, then run daex expo plan preview.
+`,
+  "expo-skills": `${ADE_BANNER}
+  Install Expo's agent skills for this app.
+    $ daex expo skills [<dir>] [--text]
+    $ daex expo skills --path apps/mobile
+`,
+  "expo-compat": `${ADE_BANNER}
+    $ daex apple expo-compat [--path apps/mobile]
+  Check this project's SDK and native code against App Store Expo Go.
+`,
+  "expo-tunnel-start": `${ADE_BANNER}
+    $ daex apple expo-tunnel-start [--path apps/mobile] [--port <Metro-port>]
+    $ daex apple expo-tunnel-stop
+  Publish a temporary Metro relay for DAEX Mobile, or close the lane's relay.
 `,
   status: `${ADE_BANNER}
   iOS Simulator: status
@@ -45,6 +76,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Lists available iOS simulator devices. Aliases: list, ls.
 
     $ daex apple devices --text
+    $ daex apple devices --physical --text     Paired iPhones, USB/Wi-Fi reachability and setup hints
 
   Flags:
     --text                 Compact table.
@@ -1437,12 +1469,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple tunnel status --machine cloud
     $ daex apple tunnel stop [port] --machine cloud
 
-  Use the returned loopback URL on the phone. Tunnel traffic leaves the
-  phone's two-minute idle timer in effect. A chat that chose ios@cloud can
+  Use the returned loopback URL on the phone. Read live idle limits in
+  daex apple status --machine cloud. A chat that chose ios@cloud can
   omit --machine cloud.
 `,
   extend: `${ADE_BANNER}
-  Cloud iPhone: extend the active session (up to 8 hours when credits allow)
+  Cloud iPhone: extend the active session within the current plan limits
 
     $ daex apple extend --machine cloud
     $ daex apple extend --minutes 120 --machine cloud
@@ -1462,7 +1494,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Cloud iPhone: inspect, update, or reset device accessibility settings
 
     $ daex apple a11y-settings --machine cloud
-    $ daex apple a11y-settings set --increase-contrast --bold-text --machine cloud
+    $ daex apple a11y-settings set --increase-contrast --machine cloud
     $ daex apple a11y-settings reset --machine cloud
 `,
   "device-state": `${ADE_BANNER}
@@ -1477,8 +1509,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   share: `${ADE_BANNER}
   Apple: share (AppDrop)
 
-  Builds the lane's app (or takes an .ipa) and prints a link that installs it
-  on an iPhone. Running it again updates the same link.
+  Expo's AppDrop ($0) takes an unsigned device IPA and returns an install
+  link. Anyone with the link can install. Running it again updates that link.
+  First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
+  Refresh every 7 days. Review warnings before publishing. Push, purchases,
+  widgets, App Groups and iCloud can fail with free signing. --cloud sends
+  source to the unsigned build runner. --forget removes only the local link.
 
     $ daex apple share --dry-run --text          What it would build and publish; does neither
     $ daex apple share --text                    Build and share the lane's app
@@ -1512,11 +1548,23 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
 
+  Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
+  uploads source and requires the default ASC key on a paid plan. Cloud
+  accepts no --dry-run or --export-only. On a Mac, --team selects an ASC
+  issuer. In cloud, --team is an alias for the Developer team ID.
   --machine cloud takes only --path, --scheme, --configuration, --xcode,
   --bundle-id, --team-id | --team, --build-number, --clean and --testflight.
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
+
+    $ daex expo plan <preview|my-iphone|share|ship|test>
+    $ daex expo init <dir>
+    $ daex expo skills [<dir>]
+    $ daex expo preview --phone                  Publish a temporary relay for DAEX Mobile
+  Check apple expo-compat first. A physical iPhone needs a matching App Store
+  Expo Go SDK. Use a dev build or AppDrop if it differs. On Windows/Linux,
+  --phone runs Metro without a simulator. Keep the relay link private.
 
   Opens the lane's Expo app on its simulator. In Expo Go when the app runs
   there: the Expo Go build for the app's SDK is cached once, installed only
@@ -1688,7 +1736,7 @@ export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
   "expo-preview": "expo",
   "expo-status": "expo",
   "expo-stop": "expo",
-  "expo-skills": "expo",
+  "expo-tunnel-stop": "expo-tunnel-start",
   starter: "scaffold",
   list: "devices",
   ls: "devices",

@@ -348,11 +348,19 @@ class FakeD1Database {
         if (row.reset_at < String(values[0])) this.tokenRateLimits.delete(key);
       }
     }
-    if (sql.includes("insert into github_events")) {
+    if (sql.includes("insert into github_events") || sql.includes("insert or ignore into github_events")) {
+      const projectId = String(values[0]);
+      const eventId = String(values[1]);
+      if (
+        sql.includes("insert or ignore")
+        && this.events.some((event) => event.project_id === projectId && event.event_id === eventId)
+      ) {
+        return 0;
+      }
       this.events.push({
         event_seq: this.nextEventSeq++,
-        project_id: String(values[0]),
-        event_id: String(values[1]),
+        project_id: projectId,
+        event_id: eventId,
         github_event: String(values[2]),
         github_delivery: values[3] == null ? null : String(values[3]),
         repository_full_name: values[4] == null ? null : String(values[4]),
@@ -361,6 +369,7 @@ class FakeD1Database {
         payload_json: String(values[7]),
         received_at: String(values[8]),
       });
+      return 1;
     }
     if (sql.includes("delete from github_events")) {
       const cutoff = String(values[0]);
@@ -1940,6 +1949,17 @@ describe("webhook relay", () => {
       healed: true,
       webhookUrl: "https://relay.example.com/github/webhook",
     }));
+
+    // Cooldown throttles repeated app-wide webhook config heals.
+    const throttled = await handleRequest(
+      new Request("https://relay.example.com/github/repos/owner/repo/webhook/heal", {
+        method: "POST",
+        headers: githubAuthHeaders(),
+      }),
+      env,
+    );
+    expect(throttled.status).toBe(429);
+    expect(Number(throttled.headers.get("retry-after"))).toBeGreaterThan(0);
   });
 
   it("refuses webhook heal when the app is not installed on the repository", async () => {
@@ -2000,6 +2020,9 @@ describe("webhook relay", () => {
           { id: 3, guid: "g-3", event: "ping", action: null, status: "OK", status_code: 202, delivered_at: "2026-06-30T00:00:00Z", redelivery: false, repository_id: null, installation_id: null },
           // Repo-scoped but with an unprovable repo id — must fail closed.
           { id: 4, guid: "g-4", event: "pull_request", action: "closed", status: "OK", status_code: 202, delivered_at: "2026-07-02T00:02:00Z", redelivery: false, repository_id: "not-a-number", installation_id: 789 },
+          // Cross-tenant installation event has repository_id: null — must NOT leak.
+          { id: 5, guid: "g-5", event: "installation", action: "created", status: "OK", status_code: 202, delivered_at: "2026-07-02T00:03:00Z", redelivery: false, repository_id: null, installation_id: 9999 },
+          { id: 6, guid: "g-6", event: "installation_repositories", action: "added", status: "OK", status_code: 202, delivered_at: "2026-07-02T00:04:00Z", redelivery: false, repository_id: null, installation_id: 9999 },
         ]), {
           status: 200,
           headers: { "content-type": "application/json" },

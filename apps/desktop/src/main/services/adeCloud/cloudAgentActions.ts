@@ -1142,6 +1142,35 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
     },
 
+    /**
+     * One computer's health, read-only, for a person or an agent (`daex cloud
+     * health`, `daex doctor --machine`): its state and the provider's live
+     * status (since when it is awake, restarts, memory, disk). Wakes nothing
+     * and spends nothing; the CLI adds whether its brain answers over sync.
+     */
+    async health(rawArgs?: unknown) {
+      const { box } = await resolveMachine(text(record(rawArgs), "machine"));
+      const status = await deps.machines.computerStatus(box.instanceId).catch((error: unknown) => {
+        logger.warn?.("cloud.health_status_read_failed", { error: getErrorMessage(error) });
+        return null;
+      });
+      return {
+        machine: { name: box.name, instanceId: box.instanceId, machineKey: box.machineKey },
+        state: box.state,
+        computer: status
+          ? {
+              status: status.status,
+              awakeSince: status.awakeSince,
+              restarts: status.restarts,
+              outOfMemory: status.outOfMemory,
+              memory: status.memory,
+              disk: status.disk,
+              readAt: status.readAt,
+            }
+          : null,
+      };
+    },
+
     async sleep(rawArgs?: unknown) {
       const { box } = await resolveMachine(text(record(rawArgs), "machine"));
       return await runAction(box, { instanceId: box.instanceId, action: "sleep" });

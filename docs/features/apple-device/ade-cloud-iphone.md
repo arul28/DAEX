@@ -498,7 +498,9 @@ daex apple launch --machine cloud   # one command on the phone
   chords), `pinch <scale> --label|x y` (a phone with `pinch`), `snapshot --full`
   (NoMac saves the whole tree as a file link; Revyl lists elements off the
   screen too), `uninstall --bundle-id`,
-  `swipe`/`scroll`, `button home`, `wait-for-element` (up to 30 s).
+  `swipe`/`scroll`, `button home`, `wait-for-element` (up to 30 s; `--exact`
+  needs the whole label, polled by DAEX, so a Fast Refresh check cannot pass
+  on the old text).
 - `screenshot [--out]` files a PNG to proof (`--no-proof` skips; `--out` must be
   inside the project or temp folder). `record start|stop` answers an MP4 link
   valid 7 days.

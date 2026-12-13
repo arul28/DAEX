@@ -786,29 +786,32 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
     </ProjectSurfaceRouterScope>
   ) : null), [active, ctoRendered, ctoWarm, heldWork, isCtoRoute, isWorkRoute, onNewChatPage, shouldRenderWork, showHeldPage, visibleWorkRoute, workShown]);
 
-  const lanesSurface = shouldRenderLanes ? (
-    <Routes location={visibleLanesRoute}>
-      <Route path="/lanes/*" element={
-        <div
-          ref={lanesSurfaceRef}
-          className="ade-project-page h-full min-h-0 w-full"
-          {...parkedSurfaceProps(!isLanesRoute)}
-        >
-          <PageErrorBoundary>
-            <React.Suspense fallback={LazyFallback}>
-              <ProjectSidebarHold held={heldLanes} onShowPage={showHeldPage}>
-                <CloudViewsShownContext.Provider value={active && isLanesRoute}>
-                  <ProjectPageScope shown={active && isLanesRoute}>
-                    <LanesPage active={active && isLanesRoute} />
-                  </ProjectPageScope>
-                </CloudViewsShownContext.Provider>
-              </ProjectSidebarHold>
-            </React.Suspense>
-          </PageErrorBoundary>
-        </div>
-      } />
-    </Routes>
-  ) : null;
+  const lanesShown = active && isLanesRoute;
+  const lanesSurface = React.useMemo(() => (shouldRenderLanes ? (
+    <ProjectSurfaceRouterScope active={lanesShown}>
+      <Routes location={visibleLanesRoute}>
+        <Route path="/lanes/*" element={
+          <div
+            ref={lanesSurfaceRef}
+            className="ade-project-page h-full min-h-0 w-full"
+            {...parkedSurfaceProps(!isLanesRoute)}
+          >
+            <PageErrorBoundary>
+              <React.Suspense fallback={LazyFallback}>
+                <ProjectSidebarHold held={heldLanes} onShowPage={showHeldPage}>
+                  <CloudViewsShownContext.Provider value={lanesShown}>
+                    <ProjectPageScope shown={lanesShown}>
+                      <LanesPage active={lanesShown} />
+                    </ProjectPageScope>
+                  </CloudViewsShownContext.Provider>
+                </ProjectSidebarHold>
+              </React.Suspense>
+            </PageErrorBoundary>
+          </div>
+        } />
+      </Routes>
+    </ProjectSurfaceRouterScope>
+  ) : null), [heldLanes, isLanesRoute, lanesShown, shouldRenderLanes, showHeldPage, visibleLanesRoute]);
 
   return (
     <ProjectSidebarSlotProvider>
@@ -1777,7 +1780,9 @@ function AppNavigationBridge() {
     const superseded = () => navigationSeqRef.current !== navigationSeq;
     const cancelledForProject = () =>
       superseded() || (dispatchProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== dispatchProjectKey);
-    const ownerMachineKey = ("ownership" in target ? target.ownership?.accountMachineKey : null)?.trim() || null;
+    // The pair's machine, else a chat link's own machine (a personal or scout chat).
+    const ownerMachineKey = (("ownership" in target ? target.ownership?.accountMachineKey : null)
+      ?? ("accountMachineKey" in target ? target.accountMachineKey : null))?.trim() || null;
     const allowedOwnerMachines = ownerMachineKey ? [ownerMachineKey] : null;
     const activeBindingMatchesOwner = (): boolean => {
       if (!ownerMachineKey) return true;
@@ -2722,11 +2727,7 @@ export function App() {
       <Router>
         <div
           className={cn(
-            "h-full bg-bg text-fg font-sans antialiased",
-            // See `.ade-app-selection` in index.css. Browsers that serve the
-            // hosted web client may not inherit ::selection, so it keeps the
-            // descendant rule.
-            isWebClientMode() ? "selection:bg-accent/30" : "ade-app-selection",
+            "h-full bg-bg text-fg font-sans antialiased ade-app-selection",
           )}
         >
           {/* Switches the whole look at the times set in Appearance › Schedule. */}

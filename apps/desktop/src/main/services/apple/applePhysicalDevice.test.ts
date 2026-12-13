@@ -181,7 +181,7 @@ describe("applePhysicalDevice contract", () => {
     };
 
     const result = await runOnPhysicalDevice(
-      { target: "my-iphone", appPath: "/tmp/Demo.app", bundleId: "dev.daex.demo" },
+      { target: "00008140-LOCK", rememberDevice: false, appPath: "/tmp/Demo.app", bundleId: "dev.daex.demo" },
       { platform: "darwin", stateDir, execCommand },
     );
     expect(result.ok).toBe(false);
@@ -190,6 +190,7 @@ describe("applePhysicalDevice contract", () => {
     expect(result.errorCode).toBe("device_locked");
     expect(result.message).toBe("Unlock your iPhone to open the app.");
     expect(launchAttempts).toBe(1);
+    expect(await loadPreferredPhysicalDevice({ stateDir })).toBeNull();
   });
 
   it("refuses ambiguous duplicate display names and prioritizes unique hardware IDs over display names", () => {
