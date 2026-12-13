@@ -6028,15 +6028,19 @@ export function AgentChatPane({
     buildSnapshot: (overrideText?: string, overrideUpdatedAt?: string, overrideKeepsMachineDefaults?: boolean) => ComposerDraftStorageSnapshot;
   } | null>(null);
   /**
-   * The items a draft launch just sent, removed from any save of those draft
-   * keys still queued. A save queued by the post-send text clear is built from
-   * the render before the files left the box; the flush when the pane moves to
-   * the new chat would otherwise write the sent files back into the draft.
+   * The items a draft launch just sent, removed from a save of those draft
+   * keys queued before the box let go of them. The post-send text clear queues
+   * a save built from the render before the files left the box (`staleBuild`);
+   * the flush when the pane moves to the new chat would otherwise write the
+   * sent files back into the draft. A save built after that render (a restore
+   * of a failed launch, a new file) is left alone.
    */
   const sentDraftItemsClearRef = useRef<{
     storageKeys: ReadonlySet<string>;
+    staleBuild: unknown;
     clear: (saved: ComposerDraftStorageSnapshot) => ComposerDraftStorageSnapshot;
   } | null>(null);
+  const composerDraftBuildRef = useRef<unknown>(null);
   const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
     storageKey: string;
@@ -15166,7 +15170,9 @@ export function AgentChatPane({
     if (!pending) return;
     const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
     const sent = sentDraftItemsClearRef.current;
-    const snapshot = sent?.storageKeys.has(pending.storageKey) ? sent.clear(built) : built;
+    const snapshot = sent?.storageKeys.has(pending.storageKey) && !pending.snapshot && pending.buildSnapshot === sent.staleBuild
+      ? sent.clear(built)
+      : built;
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
@@ -15744,6 +15750,7 @@ export function AgentChatPane({
     ...((overrideKeepsMachineDefaults ?? draftKeepsMachineDefaultsRef.current) ? { keepsMachineDefaults: true as const } : {}),
     updatedAt: overrideUpdatedAt ?? new Date().toISOString(),
   }), [currentComposerDraftSnapshotBase, draftStore]);
+  composerDraftBuildRef.current = snapshotWithDraftText;
   latestComposerDraftSnapshotRef.current = {
     storageKey: composerDraftStorageKeyValue,
     get snapshot() { return snapshotWithDraftText(); },
@@ -15787,7 +15794,9 @@ export function AgentChatPane({
       if (pending) {
         const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
         const sent = sentDraftItemsClearRef.current;
-        const snapshot = sent?.storageKeys.has(pending.storageKey) ? sent.clear(built) : built;
+        const snapshot = sent?.storageKeys.has(pending.storageKey) && !pending.snapshot && pending.buildSnapshot === sent.staleBuild
+          ? sent.clear(built)
+          : built;
         rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
         writeComposerDraftSnapshot(pending.storageKey, snapshot);
       }
@@ -16458,7 +16467,7 @@ export function AgentChatPane({
     };
 
     const storageKeys = new Set(composerDraftStorageKeyValues);
-    sentDraftItemsClearRef.current = { storageKeys, clear: clearSubmittedContent };
+    sentDraftItemsClearRef.current = { storageKeys, staleBuild: composerDraftBuildRef.current, clear: clearSubmittedContent };
     // A detached renderer-owned launch callback may outlive a newer pane.
     // That pane flushes its composer draft on unmount, so persisted storage is
     // authoritative once this instance is gone.
