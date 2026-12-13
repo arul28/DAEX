@@ -99,14 +99,34 @@ export async function accountOverReportLimit(db: D1Database, appId: string, acco
 }
 
 /**
+ * Whether `ringName` serves `version` on `platform`: its full-update pin or
+ * its layer offer, exact platform or `*`. A ring that pins nothing for the
+ * platform falls back to `default`, as `/updates/feed` does.
+ */
+export async function versionServedToRing(
+  db: D1Database,
+  args: { appId: string; track: UpdateTrack; ringName: string; platform: string; version: string },
+): Promise<boolean> {
+  const rows = (await db.prepare(`
+    select ring_name, target_version, json_extract(layer_offer_json, '$.version') as offer_version
+      from update_rings
+     where app_id = ? and track = ? and ring_name in (?, 'default') and platform in (?, '*')
+  `).bind(args.appId, args.track, args.ringName, args.platform)
+    .all<{ ring_name: string; target_version: string; offer_version: string | null }>()).results ?? [];
+  const own = rows.filter((row) => row.ring_name === args.ringName);
+  const serving = own.length > 0 ? own : rows.filter((row) => row.ring_name === "default");
+  return serving.some((row) => row.target_version === args.version || row.offer_version === args.version);
+}
+
+/**
  * Upserts one machine's check-in. A failure replaces a healthy row; a healthy
  * check-in after a failure keeps the failure and sets `recovered = 1`.
- * `newFailure`: this check-in turned the machine failing (the only case that
- * can change the auto-brake's counts).
+ * `newFailure`: this check-in turned an in-audience machine failing (the only
+ * case that can change the auto-brake's counts).
  */
 export async function recordHealthReport(
   db: D1Database,
-  args: UpdateHealthReportInput & { machineHash: string; accountHash: string; ringName: string; now: number },
+  args: UpdateHealthReportInput & { machineHash: string; accountHash: string; ringName: string; inAudience: boolean; now: number },
 ): Promise<{ outcome: UpdateHealthOutcome; newFailure: boolean }> {
   const previous = await db.prepare(`
     select outcome from update_health_reports
@@ -115,8 +135,8 @@ export async function recordHealthReport(
     .first<{ outcome: UpdateHealthOutcome }>();
   await db.prepare(`
     insert into update_health_reports
-      (app_id, track, version, platform, machine_hash, account_hash, ring_name, update_kind, shell_version, outcome, failure_reason, recovered, reported_at, updated_at)
-    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      (app_id, track, version, platform, machine_hash, account_hash, ring_name, in_audience, update_kind, shell_version, outcome, failure_reason, recovered, reported_at, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     on conflict(app_id, track, version, platform, machine_hash) do update set
       recovered = case
         when update_health_reports.outcome != 'healthy' and excluded.outcome = 'healthy' then 1
@@ -129,6 +149,7 @@ export async function recordHealthReport(
         when update_health_reports.outcome != 'healthy' and excluded.outcome = 'healthy' then update_health_reports.outcome
         else excluded.outcome end,
       ring_name = excluded.ring_name,
+      in_audience = max(update_health_reports.in_audience, excluded.in_audience),
       update_kind = excluded.update_kind,
       shell_version = excluded.shell_version,
       updated_at = excluded.updated_at
@@ -140,6 +161,7 @@ export async function recordHealthReport(
     args.machineHash,
     args.accountHash,
     args.ringName,
+    args.inAudience ? 1 : 0,
     args.updateKind,
     args.shellVersion,
     args.outcome,
@@ -150,7 +172,7 @@ export async function recordHealthReport(
   const wasFailing = previous != null && previous.outcome !== "healthy";
   return {
     outcome: wasFailing && args.outcome === "healthy" ? previous.outcome : args.outcome,
-    newFailure: args.outcome !== "healthy" && !wasFailing,
+    newFailure: args.inAudience && args.outcome !== "healthy" && !wasFailing,
   };
 }
 
@@ -184,6 +206,8 @@ export type VersionHealthSummary = {
   byPlatformRing: Record<string, Record<string, HealthCounts>>;
   /** Per platform, distinct accounts: what the auto-brake thresholds read. */
   accountsByPlatform: Record<string, AccountCounts>;
+  /** Machines that reported a version their ring never offered them; counted nowhere else. */
+  outsideAudience: number;
   topFailureReasons: { reason: string; machines: number }[];
 };
 
@@ -203,27 +227,34 @@ export function failingOf(counts: HealthCounts): number {
   return counts.failed + counts.rolledBack;
 }
 
-/** Unique-machine and distinct-account counts for one version (two grouped reads). */
+/**
+ * Unique-machine and distinct-account counts for one version, from machines
+ * the version was served to (two grouped reads, plus the outside count).
+ */
 export async function readVersionHealth(
   db: D1Database,
   args: { appId: string; track: UpdateTrack; version: string },
 ): Promise<VersionHealthSummary> {
   const { appId, track, version } = args;
-  const [rows, accountRows] = await Promise.all([
+  const [rows, accountRows, outside] = await Promise.all([
     db.prepare(`
       select ring_name, platform, outcome, failure_reason, count(*) as machines
         from update_health_reports
-       where app_id = ? and track = ? and version = ?
+       where app_id = ? and track = ? and version = ? and in_audience = 1
        group by ring_name, platform, outcome, failure_reason
     `).bind(appId, track, version).all<VersionHealthRow>().then((result) => result.results ?? []),
     db.prepare(`
       select platform, count(*) as accounts, sum(failing) as failing_accounts from (
         select platform, account_hash, max(outcome != 'healthy') as failing
           from update_health_reports
-         where app_id = ? and track = ? and version = ?
+         where app_id = ? and track = ? and version = ? and in_audience = 1
          group by platform, account_hash
       ) group by platform
     `).bind(appId, track, version).all<AccountRow>().then((result) => result.results ?? []),
+    db.prepare(`
+      select count(*) as n from update_health_reports
+       where app_id = ? and track = ? and version = ? and in_audience = 0
+    `).bind(appId, track, version).first<{ n: number }>(),
   ]);
   const total = emptyCounts();
   const byRing: Record<string, HealthCounts> = {};
@@ -248,33 +279,27 @@ export async function readVersionHealth(
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
     .slice(0, 5)
     .map(([reason, machines]) => ({ reason, machines }));
-  return { version, total, byRing, byPlatform, byPlatformRing, accountsByPlatform, topFailureReasons };
+  return { version, total, byRing, byPlatform, byPlatformRing, accountsByPlatform, outsideAudience: Number(outside?.n ?? 0), topFailureReasons };
 }
 
-/** Versions on `track` with a failing machine reported since `since`, newest first (the brake sweep's work list). */
-export async function listVersionsWithRecentFailures(
-  db: D1Database,
-  args: { appId: string; track: UpdateTrack; since: number },
-): Promise<string[]> {
-  const rows = (await db.prepare(`
-    select version from update_health_reports
-     where app_id = ? and track = ? and updated_at >= ? and outcome != 'healthy'
-     group by version
-     order by max(updated_at) desc
-     limit 50
-  `).bind(args.appId, args.track, args.since).all<{ version: string }>()).results ?? [];
-  return rows.map((row) => row.version);
-}
-
-/** Deletes up to `PRUNE_BATCH` reports not touched for `UPDATE_HEALTH_RETENTION_MS`. */
+/**
+ * Deletes up to `PRUNE_BATCH` reports not touched for
+ * `UPDATE_HEALTH_RETENTION_MS`, and auto-brake ledger rows as old: a ledger
+ * count must not outlive the check-ins it counted.
+ */
 export async function pruneHealthReports(db: D1Database, now: number): Promise<number> {
-  const result = await db.prepare(`
-    delete from update_health_reports
-     where rowid in (
-       select rowid from update_health_reports where updated_at < ? limit ${PRUNE_BATCH}
-     )
-  `).bind(now - UPDATE_HEALTH_RETENTION_MS).run();
-  return result.meta?.changes ?? 0;
+  const cutoff = now - UPDATE_HEALTH_RETENTION_MS;
+  const [reports] = await db.batch([
+    db.prepare(`
+      delete from update_health_reports
+       where rowid in (select rowid from update_health_reports where updated_at < ? limit ${PRUNE_BATCH})
+    `).bind(cutoff),
+    db.prepare(`
+      delete from update_auto_brakes
+       where rowid in (select rowid from update_auto_brakes where braked_at < ? limit ${PRUNE_BATCH})
+    `).bind(cutoff),
+  ]);
+  return reports?.meta?.changes ?? 0;
 }
 
 // ---------------------------------------------------------------------------

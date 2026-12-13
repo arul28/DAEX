@@ -9,15 +9,20 @@
 -- machine that crash-loops still counts once. A failure (`rolled_back` / `failed`)
 -- sticks over a later `healthy`, which only sets `recovered = 1`, so a bad
 -- release is never masked by a retry. `ring_name` is the account's ring when
--- it reported (read on the server, never from the client). `failure_reason`
--- is a closed slug. Rows past 30 days are pruned by the minute cron.
+-- it reported (read on the server, never from the client). `in_audience` = 1
+-- when that ring (or `default`, when the ring pins nothing for the platform)
+-- serves the version as its full-update pin or layer offer; only those rows
+-- drive the auto-brake and promotion, so nobody can report on a release they
+-- were never offered. Once 1 it stays 1. `failure_reason` is a closed slug. Rows past 30 days are pruned by the minute cron.
 --
 -- update_rollout_policies: per (app, track) switches and thresholds. No row
 -- means the defaults below: observe-only (nothing is revoked or promoted;
 -- the owner sees `would_trip` / `ready_to_promote`).
 --
--- update_auto_brakes: ledger of each auto-brake revocation, so a version the
--- owner unrevoked is not revoked again unless a new machine fails.
+-- update_auto_brakes: ledger of each auto-brake revocation (and of an owner
+-- revocation the brake would have made), kept at the current failing-account
+-- count while revoked, so a version the owner unrevoked is not revoked again
+-- unless a new account fails. Pruned with the check-ins after 30 days.
 --
 -- Additive only: apply this migration before deploying the Worker that reads it.
 
@@ -29,6 +34,7 @@ create table if not exists update_health_reports (
   machine_hash text not null,
   account_hash text not null,
   ring_name text not null default 'default',
+  in_audience integer not null default 0 check (in_audience in (0, 1)),
   update_kind text not null check (update_kind in ('full', 'layer_fast', 'layer_renderer_only')),
   shell_version text,
   outcome text not null check (outcome in ('healthy', 'rolled_back', 'failed')),
@@ -41,9 +47,6 @@ create table if not exists update_health_reports (
 
 create index if not exists idx_update_health_reports_updated
   on update_health_reports (updated_at);
-
-create index if not exists idx_update_health_reports_track_updated
-  on update_health_reports (app_id, track, updated_at);
 
 create index if not exists idx_update_health_reports_account
   on update_health_reports (app_id, account_hash, updated_at);

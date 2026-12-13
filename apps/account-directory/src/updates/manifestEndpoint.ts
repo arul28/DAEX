@@ -24,6 +24,7 @@ import {
   machineHashFor,
   parseHealthReportBody,
   recordHealthReport,
+  versionServedToRing,
   type UpdateHealthReportInput,
 } from "./healthReports";
 import { findRevocation } from "./killSwitch";
@@ -770,7 +771,8 @@ async function handleHealthReportRequest(
     if (await accountOverReportLimit(env.DB, input.appId, accountHash, now)) {
       return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
     }
-    const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, now });
+    const inAudience = await versionServedToRing(env.DB, { ...input, ringName });
+    const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
     // Only a machine newly turning failing can move the brake's counts.
     if (stored.newFailure) {
       try {

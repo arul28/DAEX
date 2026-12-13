@@ -362,7 +362,12 @@ function onOff(raw, flag) {
   throw new Error(`--${flag} must be on or off.`);
 }
 
-const toMs = (hours) => Math.round(Number(hours) * 60 * 60 * 1000);
+function toMs(raw, flag) {
+  const hours = Number(raw);
+  // The server checks milliseconds; say what is wrong in the hours the flag takes.
+  if (!Number.isFinite(hours) || hours < 0) throw new Error(`--${flag} must be a number of hours.`);
+  return Math.round(hours * 60 * 60 * 1000);
+}
 
 /**
  * The `POST /updates/admin/policy` patch for the `policy` command's flags
@@ -379,9 +384,9 @@ export function buildPolicyPatch(flags) {
   if (flags["min-failures"] !== undefined) patch.brakeMinFailures = Number(flags["min-failures"]);
   if (flags["failure-rate"] !== undefined) patch.brakeFailureRate = Number(flags["failure-rate"]);
   if (flags["founder-min-healthy"] !== undefined) patch.founderMinHealthy = Number(flags["founder-min-healthy"]);
-  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = toMs(flags["founder-soak-hours"]);
+  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = toMs(flags["founder-soak-hours"], "founder-soak-hours");
   if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = Number(flags["friends-min-healthy"]);
-  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = toMs(flags["friends-soak-hours"]);
+  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = toMs(flags["friends-soak-hours"], "friends-soak-hours");
   return patch;
 }
 

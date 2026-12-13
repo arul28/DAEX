@@ -1187,10 +1187,11 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     await report("user_3", "failed", { failureReason: "transaction_health" });
     expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin", reason: "auto_brake:3/3_failed_on_darwin" })]);
 
-    // A version no ring pins is never revoked automatically.
+    // A version the account's ring never offered counts nowhere, so it can never be braked.
     const U = "1.2.169-beta.1";
     for (const user of ["user_1", "user_2"]) await checkIn(h, user, "k", { track: "beta", version: U, platform: "darwin", outcome: "failed" });
-    expect((await health(h, U)).versions[0]?.brakes[0]?.status).toBe("unpinned");
+    const outside = (await health(h, U)).versions[0] as unknown as { outsideAudience: number; brakes: unknown[] };
+    expect(outside).toMatchObject({ outsideAudience: 2, brakes: [] });
     expect((await revocations(h)).map((rev) => rev.version)).toEqual([V]);
 
     // Idempotent: more failures from machines already counted change nothing.
@@ -1236,7 +1237,7 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     const NEW = "1.2.171-beta.1";
     await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
     await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
-    registerMachines(h, FOUNDER, ["f1", "f2"]);
+    registerMachines(h, FOUNDER, ["f1", "f2", "f3"]);
     registerMachines(h, FRIEND, ["fr1", "fr2", "fr3", "fr4", "fr5"]);
     registerMachines(h, REGULAR, ["r1"]);
     const pin = (ringName: string, version: string, layerOffer?: unknown) => h.admin("POST", "/updates/admin/pin-release", {
@@ -1307,11 +1308,13 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect((await pin("founder", OLD)).status).toBe(200);
     expect((await evaluate(NOW + 20 * HOUR))[0]?.blockers).toContain("not_newer");
 
-    // One failing machine anywhere blocks the version, even with enough healthy founders.
+    // A failure from someone never offered the version is ignored; one from its ring blocks it.
     const NEXT = "1.2.172-beta.1";
     expect((await pin("founder", NEXT)).status).toBe(200);
     for (const key of ["f1", "f2"]) await checkIn(h, FOUNDER, key, { track: "beta", version: NEXT, platform: "darwin", outcome: "healthy" });
     await checkIn(h, REGULAR, "r1", { track: "beta", version: NEXT, platform: "darwin", outcome: "rolled_back", failureReason: "layer_quarantined" });
+    expect((await evaluate(NOW + 30 * HOUR))[0]).toMatchObject({ status: "ready_to_promote" });
+    await checkIn(h, FOUNDER, "f3", { track: "beta", version: NEXT, platform: "win32", outcome: "rolled_back", failureReason: "crash_loop" });
     const blocked = await evaluate(NOW + 30 * HOUR, false);
     expect(blocked[0]).toMatchObject({ status: "blocked", blockers: ["failures_reported"] });
     expect(ringVersions("friends").every((row) => row.target_version === NEW)).toBe(true);

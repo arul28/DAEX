@@ -62,6 +62,7 @@ describe("updateHealthReporter", () => {
       quarantined: [
         { version: "1.2.170-beta.1", quarantinedAtMs: now - 60_000 },
         { version: "1.2.160-beta.1", quarantinedAtMs: now - 40 * 24 * 60 * 60_000 },
+        { version: "1.2.169-beta.1#layer-abc", quarantinedAtMs: now - 60_000 },
       ],
       now,
     });
