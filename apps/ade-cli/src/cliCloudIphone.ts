@@ -21,12 +21,13 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
-import { cloudReleaseTeamRefusal, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 
 /* ──────────────────────────────────────────────────────────────────────────
-   `ade apple …` on the ADE Cloud iPhone (`ios@cloud`).
+   `daex apple …` on the ADE Cloud iPhone (`ios@cloud`).
 
-   A chat that chose `ade devices use ios@cloud` (or one command with
+   A chat that chose `daex devices use ios@cloud` (or one command with
    `--machine cloud`) drives the account's cloud iPhone with the same verbs it
    uses on a Mac's simulator. Each verb becomes one `cloud_phone` action on
    THIS machine's brain, which holds the phone's token and talks to the phone
@@ -325,7 +326,7 @@ function testsCall(args: Args): Call {
   return { action: "runTests", args: { root: args.root(), ...(sub ? { path: sub } : {}), ...(scheme ? { scheme } : {}), ...(only ? { only } : {}) }, timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "tests" };
 }
 
-/** Each `ade apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
+/** Each `daex apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
 /** `snapshot` / `look`: the screen's text and elements. */
 function readScreenCall(args: Args): Call {
   const find = flag(args, "--find");
@@ -789,7 +790,7 @@ function releaseCall(tokens: readonly string[], root: () => string): Call {
   };
 }
 
-/** One `ade apple` verb as a `cloud_phone` call. */
+/** One `daex apple` verb as a `cloud_phone` call. */
 export function cloudAppleCall(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
   if (!handler) {
@@ -912,8 +913,8 @@ export function takeCloudRootFlags(command: readonly string[]): { command: strin
 }
 
 /**
- * Runs one `ade apple` command on the cloud iPhone. `command` starts with the
- * verb (the `ade apple` primary already taken off).
+ * Runs one `daex apple` command on the cloud iPhone. `command` starts with the
+ * verb (the `daex apple` primary already taken off).
  */
 export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]): Promise<{ output: string; exitCode: number }> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null };
@@ -942,7 +943,24 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
       if (error instanceof CliUsageError) throw error;
       return null;
     });
-    const refusal = cloudReleaseTeamRefusal(ascStatus, await resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
+    const releaseRoot = asString(call.args.root) ?? buildRoot(parsed.options);
+    const projectKeys = await resolveProjectKeysForRoot(releaseRoot);
+    if (call.args.dryRun === true) {
+      // Read here; nothing is built or sent to the cloud.
+      const app = await detectAppleAppFact({ rootPath: releaseRoot, explicitSubpath: asString(call.args.path) }).catch(() => null);
+      const result = cloudReleaseDryRunResult({
+        ascStatus,
+        projectKeys,
+        app,
+        bundleIdFlag: asString(call.args.bundleId),
+        teamIdFlag: asString(call.args.team),
+      });
+      return {
+        output: options.text ? `${formatAppleReleaseText(result)}\n` : formatOutput(result, options, undefined),
+        exitCode: result.ok === true ? 0 : 1,
+      };
+    }
+    const refusal = cloudReleaseTeamRefusal(ascStatus, projectKeys);
     if (refusal) throw new CliToolError(refusal, { verb });
   }
   const plan: CliPlan & { kind: "execute" } = {
@@ -998,7 +1016,7 @@ function brainKnowsControl(status: Record<string, unknown>, action: string): boo
 }
 
 /**
- * The end of `ade apple --help` when the command goes to the cloud iPhone:
+ * The end of `daex apple --help` when the command goes to the cloud iPhone:
  * the verbs it takes, and what this phone can and can't do (a status read,
  * which never starts a phone). The rest of the help is the Mac's.
  */
@@ -1011,7 +1029,7 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
 }
 
 /**
- * `ade apple … --machine cloud` for one command, like a chat's `ios@cloud`
+ * `daex apple … --machine cloud` for one command, like a chat's `ios@cloud`
  * choice: the verb and its arguments with the flag taken out, or null for any
  * other command. Read before machine targeting, which knows no machine "cloud".
  */

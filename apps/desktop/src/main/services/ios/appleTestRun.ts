@@ -229,6 +229,45 @@ function swiftTestingTotal(output: string): { executed: number; failed: number; 
   };
 }
 
+/**
+ * Why a run did not pass, or null when it did. A zero exit with no test run
+ * is a failure too: `-only-testing` that names nothing in the scheme runs
+ * zero tests on some Xcode versions and exits 0, which read as "Tests passed".
+ * `--only` takes `Target/Class/test` (`MyAppTests/LoginTests/testValid`), the
+ * form the failure list prints.
+ */
+export function testRunFailureReason(output: string, run: {
+  exitCode: number | null;
+  timedOut: boolean;
+  timeoutMs: number;
+  testsExecuted: number | null;
+  testsFailed: number | null;
+  buildOnly: boolean;
+  onlyTesting: readonly string[];
+}): string | null {
+  if (run.timedOut) return `xcodebuild timed out after ${Math.round(run.timeoutMs / 60_000)} min.`;
+  const only = run.onlyTesting.map((id) => id.trim()).filter(Boolean);
+  const onlyHint = only.length
+    ? ` --only ${only.join(",")} matched no test in the scheme; it takes Target/Class/test (for example MyAppTests/LoginTests/testValid).`
+    : "";
+  if (run.exitCode !== 0) {
+    if ((run.testsFailed ?? 0) > 0) return `${run.testsFailed} test${run.testsFailed === 1 ? "" : "s"} failed.`;
+    // xcodebuild's own `xcodebuild: error: …` first (a bad scheme or
+    // -only-testing target), then a compiler or linker `error:`.
+    const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const own = lines.find((line) => /^xcodebuild: error:/i.test(line));
+    const compile = lines.find((line) => /(?:^|\s|:)error: /.test(line) && !/^Test Case/.test(line));
+    const line = own ?? compile ?? null;
+    if (line) return line.replace(/^xcodebuild: error:\s*/i, "");
+    if ((run.testsExecuted ?? 0) > 0) return "The test run failed after its tests ran; the log has the details.";
+    return `xcodebuild exited ${run.exitCode ?? "without a code"} before any test ran; the log has the details.${onlyHint}`;
+  }
+  if (!run.buildOnly && (run.testsExecuted ?? 0) === 0) {
+    return `No test ran.${onlyHint || " The scheme has no test target that runs on this device."}`;
+  }
+  return null;
+}
+
 /** Keep the newest `keep` entries of a cache directory, delete the rest. Best effort. */
 async function pruneCacheEntries(directory: string, keep: number): Promise<void> {
   const entries = await fs.promises.readdir(directory).catch(() => [] as string[]);
@@ -312,8 +351,19 @@ export async function runXcodebuildTests(input: {
     }
   }
   const output = await fs.promises.readFile(logPath, "utf8").catch(() => "");
+  const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs });
+  const reason = testRunFailureReason(output, {
+    exitCode,
+    timedOut,
+    timeoutMs,
+    testsExecuted: summary.testsExecuted,
+    testsFailed: summary.testsFailed,
+    buildOnly: input.testArgs.buildOnly === true,
+    onlyTesting: input.testArgs.onlyTesting ?? [],
+  });
   return {
-    passed: exitCode === 0 && !timedOut,
+    passed: reason === null,
+    reason,
     exitCode,
     timedOut,
     deviceUdid: input.device.udid,
@@ -323,7 +373,7 @@ export async function runXcodebuildTests(input: {
     derivedDataPath: input.derivedDataPath,
     resultBundlePath: fs.existsSync(resultBundlePath) ? resultBundlePath : null,
     logPath,
-    ...summarizeXcodebuildTestLog(output, { timedOut, timeoutMs }),
+    ...summary,
     durationMs: Date.now() - startedAt,
   };
 }

@@ -56,12 +56,16 @@ function toWirePath(
 export function assertAppleReleasePlatform(options: {
   targetMachine?: string | null;
   platform?: NodeJS.Platform;
+  dryRun?: boolean;
   createUsageError: (message: string) => Error;
 }): void {
   const platform = options.platform ?? process.platform;
   const targetMachine = options.targetMachine?.trim() || null;
   if (platform !== "darwin" && !targetMachine) {
-    throw options.createUsageError(APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE);
+    throw options.createUsageError(options.dryRun
+      ? `A full release dry run builds with Xcode, so it needs a Mac: \`${BRAND.CLI} apple release --dry-run --machine "<Mac>"\`. `
+        + `From here, \`${BRAND.CLI} apple release --machine cloud --dry-run\` checks App Store Connect, the team and the bundle ID without building.`
+      : APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE);
   }
 }
 
@@ -193,6 +197,8 @@ export type ParsedCloudAppleRelease = {
   /** The Apple Developer team ID the cloud signs for (`DEVELOPMENT_TEAM`). */
   team?: string;
   bundleId?: string;
+  /** Check App Store Connect, the team and the bundle ID here; build and upload nothing. */
+  dryRun?: boolean;
 };
 
 const CLOUD_RELEASE_VALUE_FLAGS: Readonly<Record<string, string>> = {
@@ -209,7 +215,7 @@ const CLOUD_RELEASE_VALUE_FLAGS: Readonly<Record<string, string>> = {
 };
 
 /** Mac-only release flags: named in the refusal so the agent knows where to run them. */
-const CLOUD_RELEASE_MAC_ONLY = new Set(["--dry-run", "--export-only", "--workspace", "--project", "--out-dir", "--out", "--install"]);
+const CLOUD_RELEASE_MAC_ONLY = new Set(["--export-only", "--workspace", "--project", "--out-dir", "--out", "--install"]);
 
 /** A 10-character Apple Developer team ID (`DEVELOPMENT_TEAM`), as opposed to an App Store Connect team name/issuer. */
 const DEVELOPER_TEAM_ID = /^[A-Z0-9]{10}$/;
@@ -228,7 +234,7 @@ export function parseCloudAppleReleaseFlags(
   const command = "apple release --machine cloud";
   const parsed = parseStrictFlags(command, args, {
     values: { ...CLOUD_RELEASE_VALUE_FLAGS, "--team": "team", "--lane": "lane", "--lane-id": "lane" },
-    booleans: { "--clean": "clean", "--testflight": "testflight" },
+    booleans: { "--clean": "clean", "--testflight": "testflight", "--dry-run": "dryRun" },
     refused: Object.fromEntries([...CLOUD_RELEASE_MAC_ONLY].map((flag) => [
       flag,
       `${BRAND.CLI} apple release ${flag} is only supported on a local or paired Mac, not --machine cloud. Run without --machine cloud (or pass --machine "<Mac>").`,
@@ -258,7 +264,60 @@ export function parseCloudAppleReleaseFlags(
     },
   });
   const { testflight: _testflight, ...flags } = parsed.flags;
-  return { ...(parsed.values as Omit<ParsedCloudAppleRelease, "clean">), ...(flags.clean ? { clean: true } : {}) };
+  return {
+    ...(parsed.values as Omit<ParsedCloudAppleRelease, "clean" | "dryRun">),
+    ...(flags.clean ? { clean: true } : {}),
+    ...(flags.dryRun ? { dryRun: true } : {}),
+  };
+}
+
+type CloudReleaseCheck = { label: string; status: "pass" | "warn" | "fail" | "skip"; detail: string };
+
+/**
+ * `apple release --machine cloud --dry-run`: what a cloud release would sign
+ * and upload, read here with nothing built or sent. The App Store Connect
+ * connection and the team the cloud signs with (`cloudReleaseTeamRefusal`),
+ * the app and its bundle ID. A full dry run (signing settings, the archive)
+ * needs Xcode, so it stays on a Mac (`--machine "<Mac>"`).
+ */
+export function cloudReleaseDryRunResult(input: {
+  ascStatus: unknown;
+  projectKeys: readonly string[];
+  app: { root: string | null; stack: string; bundleIdentifier: string | null } | null;
+  bundleIdFlag: string | null;
+  teamIdFlag: string | null;
+}): Record<string, unknown> {
+  const checks: CloudReleaseCheck[] = [];
+  const app = input.app;
+  checks.push(app && app.stack !== "other"
+    ? { label: "App", status: "pass", detail: `${app.root ?? "?"} (${app.stack})` }
+    : { label: "App", status: "fail", detail: "No iOS or Expo app here. Pass --path <app folder>." });
+  const bundleId = input.bundleIdFlag ?? app?.bundleIdentifier ?? null;
+  checks.push(bundleId
+    ? { label: "Bundle ID", status: "pass", detail: bundleId }
+    : { label: "Bundle ID", status: "fail", detail: "None found. Set ios.bundleIdentifier (Expo) or PRODUCT_BUNDLE_IDENTIFIER, or pass --bundle-id." });
+  const refusal = cloudReleaseTeamRefusal(input.ascStatus, input.projectKeys);
+  const status = input.ascStatus && typeof input.ascStatus === "object" ? input.ascStatus as { teams?: unknown } : null;
+  const teams = Array.isArray(status?.teams) ? status.teams as Array<{ teamName?: unknown; isDefault?: unknown }> : [];
+  const defaultTeam = teams.find((team) => team.isDefault === true) ?? teams[0];
+  checks.push(refusal
+    ? { label: "App Store Connect", status: "fail", detail: refusal }
+    : { label: "App Store Connect", status: "pass", detail: `signs with ${typeof defaultTeam?.teamName === "string" ? defaultTeam.teamName : "the default team"}` });
+  checks.push(input.teamIdFlag
+    ? { label: "Developer team", status: "pass", detail: `DEVELOPMENT_TEAM ${input.teamIdFlag}` }
+    : { label: "Developer team", status: "skip", detail: "the project's own DEVELOPMENT_TEAM (pass --team-id to set it)" });
+  const ok = checks.every((check) => check.status !== "fail");
+  return {
+    ok,
+    dryRun: true,
+    appName: app?.root ? path.basename(app.root) : null,
+    bundleId,
+    checks,
+    warnings: ["Signing settings and the archive are checked only by a real build (or a Mac dry run: --machine \"<Mac>\")."],
+    nextSteps: ok
+      ? [`${BRAND.CLI} apple release --machine cloud (builds, signs and uploads to App Store Connect)`]
+      : ["Fix the failed checks above, then run the dry run again."],
+  };
 }
 
 type AscTeamSummary = { id?: unknown; teamName?: unknown; keyId?: unknown; isDefault?: unknown };

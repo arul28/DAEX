@@ -653,10 +653,13 @@ async function classifySingleAppDir(
   }
 
   if (targets.size === 0) targets.add("ios");
+  // A fresh `expo init` app has no node_modules yet: the plan's preview step adds --install.
+  const dependenciesInstalled = expoDetection.isExpo ? await hasNodeModules(dir) : undefined;
 
   return {
     root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,
     stack,
+    ...(dependenciesInstalled !== undefined ? { dependenciesInstalled } : {}),
     xcodeSource: xcodeSource?.kind ?? null,
     hasXCTestTarget,
     jsTestRunners,

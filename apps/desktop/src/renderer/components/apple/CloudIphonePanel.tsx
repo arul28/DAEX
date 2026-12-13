@@ -400,7 +400,7 @@ function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): R
     return (
       <PaneMessage
         title={`${BRAND.CLOUD_NAME} iPhone`}
-        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Agents start it with ade apple launch, which builds this lane's app on it.`}
+        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Agents start it with daex apple launch, which builds this lane's app on it.`}
       />
     );
   }

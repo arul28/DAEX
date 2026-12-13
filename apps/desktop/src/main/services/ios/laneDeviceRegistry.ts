@@ -89,7 +89,7 @@ import { BRAND } from "../../../shared/brand";
  * several gigabytes for a runtime that is merely *known*; a lane asking for a
  * device must not start that. A download is an explicit `runtimeInstall`
  * (`appleRuntimeManager.ts`): the Runtimes section, Install & create, or an
- * agent's `ade apple runtimes install`, which the agent skill says to clear
+ * agent's `daex apple runtimes install`, which the agent skill says to clear
  * with the user first. So every runtime a device is made on comes from the
  * installed list, and an empty list is a refusal
  * (`APPLE_NO_INSTALLED_SIMULATORS`) rather than a download.
@@ -773,7 +773,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       if (ownExtra) {
         throw new AdeExpectedError(
           `${APPLE_DEVICE_IS_EXTRA_CODE}: ${ownExtra.name} is one of this lane's extra devices. To make it the lane's `
-          + `device (the old one stays installed), run: ade apple device-promote --device ${ownExtra.udid}`,
+          + `device (the old one stays installed), run: daex apple device-promote --device ${ownExtra.udid}`,
           "user",
         );
       }
@@ -798,7 +798,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         // Its own lane can make it the lane's device instead, keeping what is
         // installed on it; another lane cannot take it at all.
         + (extraHolder.laneId === laneId
-          ? ` To make it this lane's device, run: ade apple device-promote --device ${match.udid}`
+          ? ` To make it this lane's device, run: daex apple device-promote --device ${match.udid}`
           : ""),
         "user",
       );

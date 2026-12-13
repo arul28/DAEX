@@ -5548,16 +5548,34 @@ function appleMissingLaneMessage(action: string, args: Record<string, unknown> =
   return `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
 }
 
+/**
+ * An agent caller on this computer: not a chat on another machine
+ * (`remote:<device>:<chat>`) and not an outside AI app through DAEX MCP. Only
+ * such a caller may name an Apple or Expo folder outside its lane (a person's
+ * own app folder, `resolveAppleNamedFolder`): it can read that folder from its
+ * own shell anyway, and a caller from elsewhere must not read this one's.
+ */
+function isAgentCallerOnThisComputer(session: SessionState): boolean {
+  if (session.identity.remoteMcpConnectionId) return false;
+  const caller = resolveCallerContext(session);
+  return [session.identity.chatSessionId, caller.chatSessionId, caller.callerId]
+    .every((id) => parseForeignCallerSessionId(id) === null);
+}
+
 function withAppleAgentCaller(
+  session: SessionState,
   rest: Record<string, unknown>,
   laneId: string | null,
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
+  // `localCaller` is set here, never taken from the caller.
+  const { localCaller: _callerSupplied, ...args } = rest;
   return {
-    ...rest,
+    ...args,
     ...(laneId ? { laneId } : {}),
     ...(callerChatSessionId ? { chatSessionId: callerChatSessionId } : {}),
     agentCaller: true,
+    ...(isAgentCallerOnThisComputer(session) ? { localCaller: true } : {}),
   };
 }
 
@@ -5637,7 +5655,7 @@ export function scopeAppleAdeActionArgs(
     device: "Apple device",
     missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, callerChatSessionId ?? null);
+  return withAppleAgentCaller(session, rest, laneId, callerChatSessionId ?? null);
 }
 
 /**
@@ -5658,7 +5676,7 @@ export async function scopeUnboundAppleAdeActionArgs(
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
     missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, null);
+  return withAppleAgentCaller(session, rest, laneId, null);
 }
 
 /** `android_emulator` actions about the machine, not a lane: status, the AVD list and the SDK setup. */

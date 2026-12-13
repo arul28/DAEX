@@ -1,5 +1,5 @@
 /**
- * The ADE Cloud iPhone as a brain drives it: `ade apple …` on a chat whose
+ * The ADE Cloud iPhone as a brain drives it: `daex apple …` on a chat whose
  * iPhone is `ios@cloud`, from any machine (Windows, Linux, a Mac, an ADE
  * Cloud computer).
  *

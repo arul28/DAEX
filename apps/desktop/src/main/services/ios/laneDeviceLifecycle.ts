@@ -276,7 +276,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           return { device: current, previous: null, previousKeptAs: null };
         }
         throw new AdeExpectedError(
-          `${wanted} is not one of this lane's extra devices. ade apple device-list --text lists the lane's devices.`,
+          `${wanted} is not one of this lane's extra devices. daex apple device-list --text lists the lane's devices.`,
           "user",
         );
       }
@@ -284,7 +284,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
       if (extraHolder) {
         throw new AdeExpectedError(
           `${APPLE_LANE_DEVICE_BUSY_CODE}: ${extra.name} is leased to ${extraHolder}, so it cannot become the lane's device now. `
-          + `Wait for that turn to end, or have ${extraHolder} run ade apple lease release --token <t>; then run device-promote again.`,
+          + `Wait for that turn to end, or have ${extraHolder} run daex apple lease release --token <t>; then run device-promote again.`,
           "user",
         );
       }
@@ -298,7 +298,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           throw new AdeExpectedError(
             `${APPLE_LANE_DEVICE_BUSY_CODE}: the lane's device ${current.name} is ${busy}, so it cannot hand over to `
             + `${extra.name} now. Finish or stop that first (stream-stop, record-stop, wait for the test, or have the lease's `
-            + "holder run ade apple lease release --token <t>), then run device-promote again.",
+            + "holder run daex apple lease release --token <t>), then run device-promote again.",
             "user",
           );
         }

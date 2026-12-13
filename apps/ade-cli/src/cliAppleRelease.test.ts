@@ -86,7 +86,9 @@ describe("cloud release and peer Mac source contracts", () => {
     expect(() => parseCloudAppleReleaseFlags(["--dryrun"], { createUsageError: err })).toThrow(/unknown flag/);
     expect(() => parseCloudAppleReleaseFlags(["--no-upload"], { createUsageError: err })).toThrow(/unknown flag/);
     expect(() => parseCloudAppleReleaseFlags(["--team"], { createUsageError: err })).toThrow(/requires a value/);
-    expect(() => parseCloudAppleReleaseFlags(["--dry-run"], { createUsageError: err })).toThrow(/only supported on a local or paired Mac/);
+    // A cloud dry run only reads (App Store Connect, team, bundle ID); the Mac-only flags stay refused.
+    expect(parseCloudAppleReleaseFlags(["--dry-run"], { createUsageError: err })).toEqual({ dryRun: true });
+    expect(() => parseCloudAppleReleaseFlags(["--export-only"], { createUsageError: err })).toThrow(/only supported on a local or paired Mac/);
     expect(() => parseCloudAppleReleaseFlags(["apps/mobile"], { createUsageError: err })).toThrow(/unexpected argument/);
     expect(() => parseCloudAppleReleaseFlags(["--team", "Acme Mobile"], { createUsageError: err })).toThrow(/not an Apple Developer team ID/);
     expect(() => parseCloudAppleReleaseFlags(["--lane", "other"], { createUsageError: err, ownLaneId: "mine" })).toThrow(/not this shell's lane/);

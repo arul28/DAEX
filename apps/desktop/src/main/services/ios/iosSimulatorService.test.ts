@@ -1929,7 +1929,7 @@ describe("iosSimulatorService boot contract", () => {
       // Before the lane has a device, driving verbs refuse instead of falling
       // back to the first booted iPhone (device-1), and a foreign udid is refused.
       await expect(service.tap({ laneId: "lane-f", x: 1, y: 1, agentCaller: true } as never))
-        .rejects.toThrow(/no Apple device yet\. Run `ade apple start`/);
+        .rejects.toThrow(/no Apple device yet\. Run `daex apple start`/);
       await expect(service.screenshot({ laneId: "lane-f", deviceUdid: "device-1", agentCaller: true } as never))
         .rejects.toThrow(/APPLE_DEVICE_NOT_LANE_OWNED: .*already running/);
       expect(helper.sent.filter((command) => command.type === "touch")).toEqual([]);

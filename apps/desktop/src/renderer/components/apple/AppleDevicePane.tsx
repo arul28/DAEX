@@ -310,7 +310,7 @@ function AppleDevicePaneOnMachine({
   statusRef.current = status;
   /**
    * A stream failure, held until a status read after it says the device is
-   * still on. A device turned off on purpose (`ade apple stop`, here or from
+   * still on. A device turned off on purpose (`daex apple stop`, here or from
    * another machine) breaks its stream first, and the relay answers that with
    * a bare 502 before any "off" news arrives: shown at once, it read as a red
    * error over a phone already marked Off.
@@ -1356,7 +1356,7 @@ function AppleDevicePaneOnMachine({
             onSecondaryAction={chooseAnotherDevice}
           />
         )
-        /* ANOTHER agent on another machine (`ade apple … --machine`) holds
+        /* ANOTHER agent on another machine (`daex apple … --machine`) holds
            this device: said here, so the simulator moving on its own has a
            reason; taking it back asks first. Never for this pane's own chat. */
         : otherAgentHolds && state !== "no-device"

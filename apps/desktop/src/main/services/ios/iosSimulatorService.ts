@@ -203,7 +203,7 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { appleWorkspacePath } from "../apple/appleWorkspace";
+import { appleWorkspacePath, resolveAppleNamedFolder } from "../apple/appleWorkspace";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -421,7 +421,7 @@ function describeClaimAge(claimedAt: string | null | undefined): string | null {
  *
  * These messages are read by the drawer, the daemon action log, the iOS app,
  * and the CLI, and only the CLI knows the reader is at a terminal — so the
- * "now run `ade ios-sim ...`" half lives in `iosSimulatorErrorHint` in
+ * "now run `daex ios-sim ...`" half lives in `iosSimulatorErrorHint` in
  * apps/ade-cli/src/cli.ts, keyed off the code. Embedding a command here made
  * every other surface print a shell line its user could not run.
  */
@@ -450,14 +450,14 @@ export class IosSimulatorOwnedBySessionError extends Error {
  *
  * The message names the device and the one way on, because it reaches agents
  * as text: an agent that called `stream-start` without meaning to boot reads
- * it and runs `ade apple start`.
+ * it and runs `daex apple start`.
  */
 export class AppleDeviceOffError extends Error {
   readonly code: typeof APPLE_DEVICE_OFF_CODE = APPLE_DEVICE_OFF_CODE;
   readonly udid: string;
 
   constructor(device: { udid: string; name: string }) {
-    super(`${APPLE_DEVICE_OFF_CODE}: ${device.name} is off. Watching a device never boots it; start it with \`ade apple start\` or the pane's Start button.`);
+    super(`${APPLE_DEVICE_OFF_CODE}: ${device.name} is off. Watching a device never boots it; start it with \`daex apple start\` or the pane's Start button.`);
     this.name = "AppleDeviceOffError";
     this.udid = device.udid;
   }
@@ -1084,6 +1084,9 @@ const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
   };
 };
 
+/** Marks the root `agentExpoPreviewRoot` checked; a symbol, so no wire call can claim it. */
+const AGENT_CHECKED_PROJECT_ROOT: unique symbol = Symbol("agentCheckedProjectRoot");
+
 let run: RunCommand = defaultRunCommand;
 let spawnProcess: SpawnProcess = spawn;
 // Machine-wide and off the event loop once answered: every project's service
@@ -1127,7 +1130,7 @@ export function __testSetIosSimulatorProcessHooks(hooks: {
 
 /**
  * Simulator.app opens for a launch only when the caller asks for it by name
- * (`keepSimulatorInBackground: false`: `ade apple launch --foreground`).
+ * (`keepSimulatorInBackground: false`: `daex apple launch --foreground`).
  * Once it runs, every booted simulator gets a window, so a caller that said
  * nothing (an MCP bot's raw action call, the pane's Launch) stays inside ADE:
  * a headless boot and ADE's own stream.
@@ -2783,8 +2786,8 @@ function deviceStartNote(device: AppleLaneDevice, action: AppleDeviceStartDevice
 
 /** What an agent hears when its lane has no device and the action needs one. */
 const AGENT_NO_LANE_DEVICE_MESSAGE =
-  "This lane has no Apple device yet. Run `ade apple start` to give it its own (it makes a new device and boots it), "
-  + "or `ade apple device-create`.";
+  "This lane has no Apple device yet. Run `daex apple start` to give it its own (it makes a new device and boots it), "
+  + "or `daex apple device-create`.";
 
 /**
  * Actions that drive or read a device: for an agent they run on the lane's own
@@ -2834,7 +2837,7 @@ function isPlainResultObject(value: unknown): value is Record<string, unknown> {
 /** `installApp` met another xcodebuild in the lane's DerivedData (or a launch or test met an install). */
 const APPLE_BUILD_BUSY_CODE = "APPLE_BUILD_BUSY";
 
-/** The lane setting (`ade apple auto-record off`), in the project's KV. */
+/** The lane setting (`daex apple auto-record off`), in the project's KV. */
 function appleAutoRecordKey(laneKey: string): string {
   return `apple.autoRecord.lane.${laneKey}`;
 }
@@ -2856,7 +2859,7 @@ function extraIsNotLaneDeviceError(extra: Pick<AppleLaneDevice, "name" | "udid">
   return new AdeExpectedError(
     `${APPLE_DEVICE_IS_EXTRA_CODE}: ${extra.name} is one of this lane's extra devices, not its own device, so it `
     + "cannot stream, record or launch builds. To make it the lane's device (the old one stays installed), run: "
-    + `ade apple device-promote --device ${extra.udid}`,
+    + `daex apple device-promote --device ${extra.udid}`,
     "user",
   );
 }
@@ -3185,7 +3188,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /*
      * The lane the caller is STANDING IN, before any guess about what is busy.
      *
-     * `ade apple` sends the caller's workspace as `projectRoot` when it has no
+     * `daex apple` sends the caller's workspace as `projectRoot` when it has no
      * lane id to send — which is always, for an agent whose shell carries no
      * `ADE_LANE_ID`: a shared `opencode serve` cannot hold a per-chat
      * environment, so every OpenCode agent is in that position. The service
@@ -3654,7 +3657,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!extra) {
       throw new AdeExpectedError(
         `${APPLE_DEVICE_NOT_LANE_OWNED_CODE}: ${value} is neither this lane's device nor one of its extra devices, so there is no lease to take on it. `
-          + "Run ade apple device-list to see the lane's devices.",
+          + "Run daex apple device-list to see the lane's devices.",
         "user",
       );
     }
@@ -4235,77 +4238,61 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   /**
-   * A folder an agent named for a write that belongs to one project (`expo
-   * skills`). Real path, an existing directory, and either inside the agent's
-   * own lane worktree (whose git worktree is that lane's, not a nested one) or
-   * a standalone folder that belongs to no worktree of this project's
-   * repository (as `expo init <dir>` makes). Another lane's worktree (nested
-   * or attached elsewhere), the primary checkout, a filesystem root and the
-   * home folder are refused.
+   * A folder an agent named outside its lane's worktree: the one rule in
+   * `resolveAppleNamedFolder` (its own lane, or a standalone folder outside
+   * this project; never another lane, the primary checkout or another DAEX
+   * project). `write` also refuses a subfolder of an unrelated repository.
    */
-  const resolveAgentNamedRoot = async (requested: string, laneId: string | null): Promise<{ path: string; insideLane: boolean }> => {
-    const refuse = (message: string): never => {
-      throw markExpected(new Error(message), "user");
-    };
-    if (!path.isAbsolute(requested)) refuse(`${requested} is not an absolute folder path.`);
-    let real: string;
-    try {
-      real = fs.realpathSync.native(path.resolve(requested));
-    } catch {
-      return refuse(`Folder ${requested} does not exist.`);
-    }
-    // Later steps trim paths: a real path they would change could land somewhere else.
-    if (real !== real.trim()) refuse(`${requested} resolves to a folder name with leading or trailing spaces; rename it.`);
-    if (!fs.statSync(real).isDirectory()) refuse(`${requested} is not a folder.`);
-    const realOf = (target: string): string => {
-      try {
-        return fs.realpathSync.native(target);
-      } catch {
-        return path.resolve(target);
-      }
-    };
-    /** Exact, case-sensitive containment of two real paths (a case-sensitive volume may hold `Feature` and `feature`). */
-    const exactlyInside = (candidate: string, parent: string): boolean =>
-      candidate === parent || candidate.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
-    const gitRead = async (cwd: string, gitArgs: string[]): Promise<string | null> => {
+  const resolveAgentNamedRoot = async (
+    requested: string,
+    laneId: string | null,
+    mode: "read" | "write" = "write",
+  ): Promise<{ path: string; insideLane: boolean }> => resolveAppleNamedFolder({
+    requested,
+    laneRoot: laneId ? await resolveLaneRoot(laneId) : null,
+    projectRoot: args.projectRoot,
+    mode,
+    gitRead: async (cwd, gitArgs) => {
       try {
         const { stdout } = await run("git", ["-C", cwd, ...gitArgs], { timeoutMs: 5_000 });
         const value = stdout.trim();
-        return value ? realOf(path.resolve(cwd, value)) : null;
+        if (!value) return null;
+        const resolved = path.resolve(cwd, value);
+        try {
+          return fs.realpathSync.native(resolved);
+        } catch {
+          return resolved;
+        }
       } catch {
         return null;
       }
-    };
-    const [realTop, realCommon, projectCommon] = await Promise.all([
-      gitRead(real, ["rev-parse", "--show-toplevel"]),
-      gitRead(real, ["rev-parse", "--git-common-dir"]),
-      gitRead(args.projectRoot, ["rev-parse", "--git-common-dir"]),
-    ]);
-    const laneRoot = laneId ? await resolveLaneRoot(laneId) : null;
-    if (laneRoot) {
-      const laneReal = realOf(laneRoot);
-      // Inside the lane, and in the lane's own worktree (not a sibling nested under the primary checkout).
-      if (exactlyInside(real, laneReal) && (realTop === null || realTop === laneReal)) return { path: real, insideLane: true };
+    },
+  });
+
+  /**
+   * The root an agent's `expo preview --project-root <dir>` runs from.
+   *
+   * No root: the lane's worktree. A relative one: inside the lane's worktree.
+   * An absolute one from an agent on this computer (`localCaller`, set by the
+   * brain): its own lane, or a standalone app folder outside this project
+   * (`resolveAgentNamedRoot`, read mode), so a person's own `expo init` app
+   * previews on the lane's simulator. A chat on another computer or an outside
+   * AI app keeps the lane's worktree, as before: a path from its machine means
+   * nothing here, and it may not read this one's folders.
+   */
+  const agentExpoPreviewRoot = async (
+    callArgs: Record<string, unknown>,
+    laneId: string,
+  ): Promise<{ projectRoot: null; [AGENT_CHECKED_PROJECT_ROOT]?: string }> => {
+    const requested = typeof callArgs.projectRoot === "string" ? callArgs.projectRoot.trim() : "";
+    if (!requested) return { projectRoot: null };
+    if (!path.isAbsolute(requested)) {
+      const laneRoot = await resolveScopedRoot({ laneId });
+      return { projectRoot: null, [AGENT_CHECKED_PROJECT_ROOT]: appleWorkspacePath(laneRoot, requested) };
     }
-    if (realCommon && projectCommon && realCommon === projectCommon) {
-      refuse(`${requested} is a worktree of this ${BRAND.NAME} project's repository but not your lane's; an agent writes only to its own lane or to a folder outside the project.`);
-    }
-    const projectReal = realOf(args.projectRoot);
-    if (isPathInside(real, projectReal) || isPathInside(projectReal, real)) {
-      refuse(`${requested} is inside this ${BRAND.NAME} project but not your lane's worktree; an agent writes only to its own lane or to a folder outside the project.`);
-    }
-    if (real === path.parse(real).root || isPathInside(realOf(os.homedir()), real)) {
-      refuse(`${requested} is too broad: name the app's own folder.`);
-    }
-    // A standalone folder is its own repository's top (or no repository at all),
-    // and not another DAEX project: those belong to other chats and projects.
-    if (realTop !== null && realTop !== real) {
-      refuse(`${requested} is inside another git repository (${realTop}); name that repository's top folder, or run this from its own ${BRAND.NAME} project.`);
-    }
-    if (fs.existsSync(path.join(real, ".ade")) || fs.existsSync(path.join(real, ".daex", "ade.db"))) {
-      refuse(`${requested} is another ${BRAND.NAME} project; run this from a chat in that project.`);
-    }
-    return { path: real, insideLane: false };
+    if (callArgs.localCaller !== true) return { projectRoot: null };
+    const named = await resolveAgentNamedRoot(requested, laneId, "read");
+    return { projectRoot: null, [AGENT_CHECKED_PROJECT_ROOT]: named.path };
   };
 
   /**
@@ -4933,9 +4920,39 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       .sort((a, b) => b.score - a.score)[0]?.window ?? windows[0] ?? null;
   };
 
+  /**
+   * The Xcode project previews render from: DAEX's own when this is the DAEX
+   * repository, else the app's first workspace or project within three
+   * folders of the root (a workspace beats a project). The setup steps named
+   * DAEX's `apps/ios/ADE.xcodeproj` for every app before.
+   */
   const previewWorkspaceOpenPath = (projectRoot: string): string => {
-    const projectPath = path.join(projectRoot, ADE_IOS_PROJECT);
-    return fs.existsSync(projectPath) ? projectPath : path.join(projectRoot, "apps", "ios");
+    const own = path.join(projectRoot, ADE_IOS_PROJECT);
+    if (fs.existsSync(own)) return own;
+    const skip = new Set(["node_modules", "Pods", "build", "DerivedData", ".git", ".ade", ".daex", ".build"]);
+    let level = [projectRoot];
+    for (let depth = 0; depth <= 3 && level.length; depth += 1) {
+      const next: string[] = [];
+      let project: string | null = null;
+      for (const dir of level) {
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+          if (!entry.isDirectory()) continue;
+          const full = path.join(dir, entry.name);
+          if (entry.name.endsWith(".xcworkspace")) return full;
+          if (entry.name.endsWith(".xcodeproj")) project ??= full;
+          else if (!skip.has(entry.name) && !entry.name.startsWith(".")) next.push(full);
+        }
+      }
+      if (project) return project;
+      level = next;
+    }
+    return projectRoot;
   };
 
   const getPreviewCapability = async (previewArgs: IosSimulatorListPreviewsArgs = {}): Promise<IosSimulatorPreviewCapability> => {
@@ -4959,10 +4976,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (process.platform !== "darwin") setupSteps.push("Use macOS for Xcode Preview rendering.");
     if (!xcodeVersion) setupSteps.push("Install Xcode 26.3 or newer.");
     if (!mcpbridgeAvailable) setupSteps.push("Install or select an Xcode that provides `xcrun mcpbridge`.");
-    if (!xcodeRunning) setupSteps.push("Open apps/ios/ADE.xcodeproj in Xcode before rendering previews.");
+    const projectLabel = path.relative(projectRoot, previewWorkspaceOpenPath(projectRoot)) || path.basename(projectRoot);
+    if (process.platform !== "darwin") {
+      setupSteps.push(`Or render it on a Mac: ${BRAND.CLI} apple preview-render --source <swift-file> --machine "<Mac>".`);
+    }
+    if (!xcodeRunning) setupSteps.push(`Open ${projectLabel} in Xcode before rendering previews.`);
     if (error) setupSteps.push("If Xcode shows an \"Allow\" prompt for ADE Preview Lab, click Allow and keep DAEX open until the retry finishes.");
     if (error) setupSteps.push("If no prompt appears, open Xcode > Settings > Intelligence and enable \"Allow external agents to use Xcode tools\" under Model Context Protocol.");
-    if (xcodeRunning && !error && !selectedWindow) setupSteps.push("Bring the Xcode window for apps/ios/ADE.xcodeproj forward, then retry.");
+    if (xcodeRunning && !error && !selectedWindow) setupSteps.push(`Bring the Xcode window for ${projectLabel} forward, then retry.`);
     return {
       platform: process.platform,
       supported: process.platform === "darwin" && Boolean(xcodeVersion) && mcpbridgeAvailable && xcodeRunning && Boolean(selectedWindow) && !error,
@@ -5229,7 +5250,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const previewDefinitionIndexInFile = Math.max(0, Math.round(Number(renderArgs.previewDefinitionIndexInFile ?? 0)));
     const rawSourceFilePath = typeof renderArgs.sourceFilePath === "string" ? renderArgs.sourceFilePath.trim() : "";
     if (!rawSourceFilePath) {
-      throw new Error("Xcode Preview rendering requires sourceFilePath. Run `ade ios-sim previews --source <swift-file> --text` to find a renderable preview, then pass that file to `ade ios-sim preview-render --source <swift-file>`.");
+      throw new Error("Xcode Preview rendering requires sourceFilePath. Run `daex ios-sim previews --source <swift-file> --text` to find a renderable preview, then pass that file to `daex ios-sim preview-render --source <swift-file>`.");
     }
     const resolvedSourceFile = resolveSwiftSourceFile(projectRoot, rawSourceFilePath);
     if (!resolvedSourceFile) {
@@ -5642,7 +5663,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // The same cooperative single-owner rule `launch` and `shutdown` enforce.
     // Claim overwrites `runtime.activeSession.chatSessionId` outright, so without this
     // it was the cheapest eviction of all: a foreign chat ran
-    // `ade ios-sim claim --lane <anything>` (the CLI defaults the chat id to its
+    // `daex ios-sim claim --lane <anything>` (the CLI defaults the chat id to its
     // own $ADE_CHAT_SESSION_ID), became the owner, and a plain `shutdown` was
     // then accepted — no --force, no impersonation.
     //
@@ -5691,7 +5712,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (runtime.activeLaunchId) throw markExpected(new IosSimulatorLaunchInProgressError(runtime.activeLaunchId), "user");
     if (laneAppInstalls.has(runtime.key)) {
       throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`ade apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
+        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
         "user",
       );
     }
@@ -6016,7 +6037,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const filePath = requestedOutPath
       ? path.resolve(root, requestedOutPath)
       : path.join(cacheDirectory, `shot-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
-    // `outPath` reaches here from an agent's tool call and from `ade ios-sim
+    // `outPath` reaches here from an agent's tool call and from `daex ios-sim
     // screenshot --out`, so an absolute path or a `../..` tail would otherwise
     // let a capture write anywhere the ADE process can — over a source file, a
     // dotfile, or another lane's worktree. Containment is checked after
@@ -6100,7 +6121,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * File a captured still in the proof drawer, and never fail the capture.
    *
    * Round 5 §S3: a recording has filed itself since round 3, but a screenshot
-   * had to be promoted by a second command — `ade apple proof`, which wraps
+   * had to be promoted by a second command — `daex apple proof`, which wraps
    * `screenshot` in an `ingest_computer_use_artifacts` step. Agents took the
    * still and skipped the promotion, and the rail's Screenshot button never
    * promoted anything at all: it wrote a PNG into a cache directory under the
@@ -6133,9 +6154,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      * The broker links an artifact to its owners and derives the lane from
      * them. With a chat owner only, a capture taken by the CLI — where there is
      * no chat session — arrived with an EMPTY owner list, so it belonged to
-     * nobody: `ade proof list` returned it under no scope, project-wide
+     * nobody: `daex proof list` returned it under no scope, project-wide
      * included, while `screenshot` still handed back a real artifact id. It
-     * looked filed and was unreachable. `ade proof attach` never had the bug
+     * looked filed and was unreachable. `daex proof attach` never had the bug
      * because it claims both owners.
      */
     const owners: Array<{ kind: "chat_session" | "lane"; id: string }> = [
@@ -6766,7 +6787,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(shutdownArgs);
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
-    // Without it, `ade apple shutdown` — a step in every chat's own
+    // Without it, `daex apple shutdown` — a step in every chat's own
     // instructions — silently evicted whichever other chat was mid-verify.
     //
     // Cooperative, not enforced: it separates callers that say who they are, so
@@ -7341,7 +7362,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     logger: args.logger,
   });
 
-  /** Lay out the front app's window on an iPad (`ade apple window`); see `appleWindowControl.ts`. */
+  /** Lay out the front app's window on an iPad (`daex apple window`); see `appleWindowControl.ts`. */
   const windowLayout = async (layoutArgs: AppleWindowLayoutArgs = {}): Promise<AppleWindowLayoutResult> => {
     assertDarwin();
     const runtime = resolveRuntime(layoutArgs);
@@ -8040,7 +8061,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         device.name,
         device.extra
           ? "the next --device command boots it again."
-          : "ade apple start boots it again.",
+          : "daex apple start boots it again.",
       ));
   };
 
@@ -8125,8 +8146,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         laneDevice = await laneDevices.ensure({ laneId });
       } else {
         throw new AdeExpectedError(
-          "This lane has no Apple device yet. Run `ade apple device-create` to give it its own, "
-            + "or `ade apple start --udid <udid>` to attach an installed simulator.",
+          "This lane has no Apple device yet. Run `daex apple device-create` to give it its own, "
+            + "or `daex apple start --udid <udid>` to attach an installed simulator.",
           "user",
         );
       }
@@ -8259,9 +8280,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       released: released.released,
       stillRegistered: Boolean(laneDevice),
       note: laneDevice && laneDevice.udid === udid
-        ? `${laneDevice.name} is ${poweredOff ? "powered off" : "off"} and stays registered on the Mac as this lane's device: the next ade apple start boots it again. `
+        ? `${laneDevice.name} is ${poweredOff ? "powered off" : "off"} and stays registered on the Mac as this lane's device: the next daex apple start boots it again. `
           + (isAdeOwnedLaneDevice(laneDevice.origin)
-            ? "It is deleted with the lane (or now: ade apple device-delete)."
+            ? "It is deleted with the lane (or now: daex apple device-delete)."
             : `It is an installed simulator ${BRAND.NAME} did not make, so the lane releases it when it ends; it is never deleted.`)
         : null,
     };
@@ -8318,7 +8339,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   /**
-   * The cleanup pass, now: the storage view's "Clean up" and `ade apple
+   * The cleanup pass, now: the storage view's "Clean up" and `daex apple
    * device-cleanup`. The same pass the background timer runs, plus (with
    * `powerOffIdle`) powering off every ADE device nothing is using.
    *
@@ -8420,7 +8441,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (wanted && !extra && wanted !== laneDevice?.udid && wanted !== laneDevice?.name) {
       throw new AdeExpectedError(
         `${APPLE_DEVICE_NOT_LANE_OWNED_CODE}: ${wanted} is neither this lane's device nor one of its extra devices. `
-          + "Run ade apple device-list to see them; device-create --extra adds one.",
+          + "Run daex apple device-list to see them; device-create --extra adds one.",
         "user",
       );
     }
@@ -8461,7 +8482,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }, device.udid, projectRoot);
       if (target.target.kind === "installed") {
         throw new AdeExpectedError(
-          `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (ade apple apps lists them).`,
+          `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (daex apple apps lists them).`,
           "user",
         );
       }
@@ -8524,7 +8545,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * `xcodebuild test` on the lane's own device (`appleTestRun.ts` runs it).
    *
    * One run at a time in this ADE runtime (`APPLE_TEST_RUN_BUSY`): agents'
-   * `ade apple` calls all reach the brain, so that is one queue per Mac in
+   * `daex apple` calls all reach the brain, so that is one queue per Mac in
    * practice.
    */
   const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleRunTestsResult> => {
@@ -8541,7 +8562,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // same DerivedData, which broke package resolution for both.
     if (laneAppInstalls.has(runtime.key)) {
       throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`ade apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
+        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
         "user",
       );
     }
@@ -8567,7 +8588,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const target = targets.find((candidate) => candidate.id === testArgs.targetId)
         ?? recoverStaleLaunchTarget(testArgs.targetId, targets, projectRoot);
       if (!target?.projectPath || !target.scheme) {
-        throw new Error(`Launch target ${testArgs.targetId} was not found under ${projectRoot}. Run \`ade apple apps\` and pass one of its ids.`);
+        throw new Error(`Launch target ${testArgs.targetId} was not found under ${projectRoot}. Run \`daex apple apps\` and pass one of its ids.`);
       }
       ({ projectPath, scheme, bundleId } = target);
     } else if (testArgs.projectPath?.trim()) {
@@ -8747,8 +8768,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       deleted: recordArgs.id,
       proofArtifactId,
       note: proofArtifactId
-        ? `Deleted recording ${recordArgs.id}. The proof record-stop filed from it stays: ade proof rm ${proofArtifactId} removes it.`
-        : `Deleted recording ${recordArgs.id}. Any proof record-stop filed from it stays in the proof drawer: ade proof list names it, ade proof rm <id> removes it.`,
+        ? `Deleted recording ${recordArgs.id}. The proof record-stop filed from it stays: daex proof rm ${proofArtifactId} removes it.`
+        : `Deleted recording ${recordArgs.id}. Any proof record-stop filed from it stays in the proof drawer: daex proof list names it, daex proof rm <id> removes it.`,
     };
   };
 
@@ -8901,17 +8922,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const guardedCall = async (actionArgs: Record<string, unknown>, rest: unknown[]): Promise<unknown> => {
         const { agentCaller: _agent, ...rawCallArgs } = actionArgs;
         const runtime = resolveRuntime(rawCallArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
-        // Agent callers are strictly confined to their resolved lane worktree; strip
-        // caller-supplied `projectRoot` AFTER lane resolution so an agent without
-        // ADE_LANE_ID still resolves its lane, while never escaping to another project.
-        // `expoPreview` keeps the agent marker: its result leaves out the relay's bearer links for agents.
+        if (!runtime.key) {
+          throw new Error(`ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`);
+        }
+        // `expoPreview` runs on the lane's device, from the lane's worktree or
+        // from a folder the agent named that `agentExpoPreviewRoot` allowed.
+        // It keeps the agent marker: its result leaves out the relay's bearer links for agents.
         const callArgs =
           action === "expoPreview"
-            ? { ...rawCallArgs, laneId: runtime.key ?? rawCallArgs.laneId, projectRoot: null, agentCaller: true }
+            ? {
+                ...rawCallArgs,
+                laneId: runtime.key,
+                ...(await agentExpoPreviewRoot(rawCallArgs, runtime.key)),
+                agentCaller: true,
+              }
             : rawCallArgs;
-        if (!runtime.key) {
-          throw new Error(`ios_simulator.${action} needs a lane: run ade from a lane worktree, or pass --lane <lane-id>.`);
-        }
         const explicit = [callArgs.deviceUdid, callArgs.udid]
           .map((value) => (typeof value === "string" ? value.trim() : ""))
           .find(Boolean) ?? null;
@@ -8926,9 +8951,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
               + `recordings, app log and builds), not on the extra device ${extra.name}. On an extra, use screenshot, snapshot, tap, `
               + "rotate, relaunch and the other per-device commands with --device; delete it with device-delete --device <udid>. "
               + (action === "launch"
-                ? `To build and install the lane's app on ${extra.name} (and start it), run: ade apple install --device ${extra.udid} --launch. `
+                ? `To build and install the lane's app on ${extra.name} (and start it), run: daex apple install --device ${extra.udid} --launch. `
                 : "")
-              + `To make ${extra.name} the lane's device, run: ade apple device-promote --device ${extra.udid}`,
+              + `To make ${extra.name} the lane's device, run: daex apple device-promote --device ${extra.udid}`,
               "user",
             );
           }
@@ -8976,7 +9001,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /**
      * What the machine's low-memory pass left for this lane's devices
      * (`takeLaneMemoryNotices`), added to the answer as `deviceNotice`, which
-     * `ade apple` prints. A call that fails keeps the warning for the next one.
+     * `daex apple` prints. A call that fails keeps the warning for the next one.
      */
     const withMemoryNotice = async (
       actionArgs: Record<string, unknown>,
@@ -9125,7 +9150,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     capLiveStream,
     frame,
     tap,
-    /** A press held at one point: context menus (`ade apple long-press`). */
+    /** A press held at one point: context menus (`daex apple long-press`). */
     longPress,
     /** A live finger's begin/move/end, for a person driving from a viewer. */
     touch,
@@ -9195,8 +9220,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // The preview runs the app on a simulator: macOS only, refused before any install, download or Metro.
     expoPreview: async (previewArgs?: AppleExpoPreviewArgs & { agentCaller?: boolean }) => {
       assertDarwin();
+      // An agent's root is the one `agentExpoPreviewRoot` checked (marked by a
+      // symbol no wire call can carry); any other root it sent is dropped.
+      const checkedRoot = previewArgs?.agentCaller
+        ? (previewArgs as { [AGENT_CHECKED_PROJECT_ROOT]?: string })[AGENT_CHECKED_PROJECT_ROOT] ?? null
+        : null;
       const safePreviewArgs: AppleExpoPreviewArgs = previewArgs?.agentCaller
-        ? { ...previewArgs, projectRoot: null }
+        ? { ...previewArgs, projectRoot: checkedRoot }
         : (previewArgs ?? {});
       const laneKey = previewArgs?.laneId?.trim() || null;
       // Taken before the preview runs: a tunnel stop during it must also stop this call's late publish.
@@ -9631,7 +9661,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      */
     deviceLeaseRelease: async (leaseArgs: { laneId?: string | null; chatSessionId?: string | null; token?: string | null; deviceUdid?: string | null } = {}) => {
       const token = leaseArgs.token?.trim();
-      if (!token) throw new AdeExpectedError("A lease release needs the token `apple lease` printed: ade apple lease release --token <t>.", "user");
+      if (!token) throw new AdeExpectedError("A lease release needs the token `apple lease` printed: daex apple lease release --token <t>.", "user");
       const runtime = resolveRuntime(leaseArgs);
       const ownKey = appleDeviceLeaseKey(runtime.key, null);
       const key = deviceLeases.keyOfToken(token, (candidate) => candidate === ownKey || candidate.startsWith(`${ownKey}\u0000`));
@@ -9640,7 +9670,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           released: false,
           device: null,
           reason: "This token holds no lease on this lane's devices. It was released already, it lapsed (a lease lasts its --ttl unless renewed), "
-            + "or it is from another lane. Run ade apple lease status to see who has the device.",
+            + "or it is from another lane. Run daex apple lease status to see who has the device.",
         };
       }
       deviceLeases.release({ key, token });
@@ -9668,7 +9698,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     /*
      * Whether agent input on this lane starts an automatic recording. On by
-     * default; `ade apple auto-record off` turns it off for the lane, in the
+     * default; `daex apple auto-record off` turns it off for the lane, in the
      * project's KV, so it outlasts a restart. The machine-wide switch is the
      * "Record agent input" setting (Settings ▸ Apple Development).
      */
@@ -9723,7 +9753,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       /*
        * File the bundle's own screen as the artifact.
        *
-       * `ade apple proof-bundle` is documented as a proof verb — the skill
+       * `daex apple proof-bundle` is documented as a proof verb — the skill
        * lists it beside `screenshot` under "proof is automatic" — and it filed
        * NOTHING. It wrote a directory and returned. An agent that ran it and
        * reported proof was wrong, and the only reason that was ever noticed is

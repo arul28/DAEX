@@ -27,7 +27,46 @@ export type StrictFlagOptions = {
   onValue?: (key: string, value: string, flag: string) => string | null;
   /** Checks a positional before it is taken (a misplaced subcommand word). */
   onPositional?: (token: string) => void;
+  /** The `daex help <topic>` a refusal points at. Default: the command's words before its first flag. */
+  helpTopic?: string;
 };
+
+/** `apple release --machine cloud` → `apple release`. */
+function helpTopicOf(command: string): string {
+  return command.split(/\s+--/)[0]!.trim();
+}
+
+/** Edit distance between two short strings: insert, delete, replace, and two neighbours swapped (`--prot` → `--port`) as one edit. */
+function editDistance(left: string, right: string): number {
+  const rows = Array.from({ length: left.length + 1 }, (_, i) => Array.from({ length: right.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
+  for (let i = 1; i <= left.length; i += 1) {
+    for (let j = 1; j <= right.length; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      let best = Math.min(rows[i - 1]![j]! + 1, rows[i]![j - 1]! + 1, rows[i - 1]![j - 1]! + cost);
+      if (i > 1 && j > 1 && left[i - 1] === right[j - 2] && left[i - 2] === right[j - 1]) best = Math.min(best, rows[i - 2]![j - 2]! + 1);
+      rows[i]![j] = best;
+    }
+  }
+  return rows[left.length]![right.length]!;
+}
+
+/** The one known flag within two edits of a typo (`--instal` → `--install`), or null when none or several tie. */
+export function nearestFlag(typed: string, known: readonly string[]): string | null {
+  let best: string | null = null;
+  let bestDistance = 3;
+  let tie = false;
+  for (const flag of new Set(known)) {
+    const distance = editDistance(typed, flag);
+    if (distance < bestDistance) {
+      best = flag;
+      bestDistance = distance;
+      tie = false;
+    } else if (distance === bestDistance) {
+      tie = true;
+    }
+  }
+  return best && !tie ? best : null;
+}
 
 export type StrictFlagResult = {
   values: Record<string, string>;
@@ -70,7 +109,11 @@ export function parseStrictFlags(
       }
       const valueKey = own(spec.values, name);
       if (!valueKey) {
-        throw createUsageError(`${command}: unknown flag "${name}". Run \`${BRAND.CLI} apple --help\` for the supported flags.`);
+        const near = nearestFlag(name, [...Object.keys(spec.values), ...Object.keys(spec.booleans)]);
+        throw createUsageError(
+          `${command}: unknown flag "${name}".${near ? ` Did you mean ${near}?` : ""} `
+          + `Run \`${BRAND.CLI} help ${options.helpTopic ?? helpTopicOf(command)}\` for its flags.`,
+        );
       }
       let raw = inline;
       if (raw === null) {
