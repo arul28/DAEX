@@ -280,6 +280,46 @@ test("the sign-in link forwards a well-formed code to the account directory, and
   assert.equal(captures, 0);
 });
 
+test("docs and analytics proxies keep site credentials and vendor cookies on their own origins", async () => {
+  const originalFetch = globalThis.fetch;
+  const docs = "https://ade-ac1c6011.mintlify.dev";
+  const assets = "https://us-assets.i.posthog.com";
+  const cases = [
+    ["/_t/i/v0/e/?ip=0", "https://us.i.posthog.com/i/v0/e/?ip=0", "POST"],
+    ["/_t/static/array.js", assets + "/static/array.js", "GET"],
+    ["/_t/array/config.js", assets + "/array/config.js", "GET"],
+    ["/docs", docs + "/docs", "GET"],
+    ["/media/current/demo.png", docs + "/docs/media/current/demo.png", "GET"],
+  ] as const;
+  try {
+    for (const [path, upstream, method] of cases) {
+      globalThis.fetch = async (input, init) => {
+        assert.equal(String(input), upstream);
+        assert.equal(init?.method, method);
+        assert.equal(init?.redirect, "manual");
+        const headers = new Headers(init?.headers);
+        for (const name of ["Cookie", "Authorization", "Referer"]) assert.equal(headers.has(name), false, name);
+        assert.equal(headers.get("X-Forwarded-Host"), "daex.dev");
+        if (method === "POST") assert.equal(await new Response(init?.body).text(), "event");
+        return new Response(null, {
+          status: path === "/docs" ? 307 : 204,
+          headers: { "Set-Cookie": "vendor=1", ...(path === "/docs" && { Location: docs + "/docs/welcome?q=1" }) },
+        });
+      };
+      const response = await worker.fetch(new Request("https://daex.dev" + path, {
+        method,
+        headers: { Cookie: "ade_signed_in=1", Authorization: "Bearer example", Referer: "https://daex.dev/open" },
+        body: method === "POST" ? "event" : undefined,
+      }), env);
+      assert.equal(response.status, path === "/docs" ? 307 : 204);
+      assert.equal(response.headers.has("Set-Cookie"), false);
+      if (path === "/docs") assert.equal(response.headers.get("Location"), "https://daex.dev/docs/welcome?q=1");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("old hosts preserve the signed-in handoff and never send app links to marketing", async () => {
   const shell = { ASSETS: { async fetch() { return new Response(); } } };
   for (const host of ["ade-app.dev", "www.ade-app.dev"]) {

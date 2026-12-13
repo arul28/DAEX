@@ -69,7 +69,8 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
       {typeof document === "undefined" || (openPlatform === null && openPhoneKind === null)
         ? null
         : createPortal(
-            <AnimatePresence>
+            // Release the phone dialog's focus and scroll lock before the desktop picker acquires them.
+            <AnimatePresence mode="wait">
               {openPlatform ? (
                 <InstallDialog
                   key="desktop"
