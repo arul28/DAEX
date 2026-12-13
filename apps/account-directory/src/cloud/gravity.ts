@@ -49,7 +49,7 @@ import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmall
 import { readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
 import { gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
-import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
+import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
 import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
@@ -908,7 +908,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   return json({ ok: true });
 }
 
-type FreeModelAdGate = { reason: CloudSponsoredNoAdReason } | { live: boolean; emailHash: string | null; usage: ModelUsage | null };
+type FreeModelAdGate = { reason: CloudSponsoredNoAdReason } | { live: boolean; emailHash: string | null; usage: ModelUsage | null; verifiedChat: boolean };
 
 /**
  * The rules for a card in a chat ADE Free Models served in the last day
@@ -956,7 +956,7 @@ export async function freeModelAdGate(
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   if (!freeYesHolds(consent, who)) return { reason: "consent" };
   if (outsideInferenceCountries(env, who.country)) return { reason: "country" };
-  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null };
+  return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
 }
 
 /** A read started before the request knows it needs it: its result, or the error it failed with. */
@@ -1112,7 +1112,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   if (free) {
     live = free.live;
     emailHash = free.emailHash;
-    if (v3) {
+    // Only a chat with a server-recorded Free Models inference call (`verifiedChat`) may back
+    // or earn Pricing v3 cloud-computer/phone ad-rate proofs under the Free Models bypass; a
+    // client-only `/free-models/seen` report only buys the ad request / meter reset.
+    if (!free.verifiedChat) {
+      targets = { instanceId: null, phoneId: null };
+    } else if (v3) {
       const computer = used(computerRead);
       // The ask sent with a new chat's first message backs its computer before any computer saved the chat; so
       // does a timed card in a new chat's first turn (a computer saves a chat after its turn), for only what
@@ -1194,12 +1199,13 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       if (timed && network === "cloud") timedFromCloudNetwork = { asn };
     } else {
       if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
-      // The notice's delivery is the reply's proof with no request (once per account: it marks the notice shown).
+      // The notice's delivery is the reply's proof with no request (once per account: claimed atomically first).
       if (deliversNotice) {
-        await countAdProof(env, account, { chatId, turnId, kind: "reply", freeModel: free != null, ...targets }, now).catch((error: unknown) => {
-          reportCloudFailure("cloud.ad_price.proof_failed", { message: error instanceof Error ? error.message : "unknown" });
-        });
-        await markNoticeShown(env, userId, now);
+        if (await markNoticeShown(env, userId, now)) {
+          await countAdProof(env, account, { chatId, turnId: `${NOTICE_KEY_PREFIX}${turnId}`, kind: "reply", freeModel: free != null, ...targets }, now).catch((error: unknown) => {
+            reportCloudFailure("cloud.ad_price.proof_failed", { message: error instanceof Error ? error.message : "unknown" });
+          });
+        }
         return none("notice");
       }
     }

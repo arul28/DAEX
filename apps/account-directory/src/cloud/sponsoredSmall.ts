@@ -6,7 +6,7 @@ import { SMALL_NO_CARDS_RATE_MILLI, SMALL_SHAPE, cloudSizeFor, type CloudSize } 
 import { readCloudSettings, type CloudSettings } from "./settings";
 import { readConsent, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { gravitySwitches, pricingV3Mode, pricingV3Reaches, switchReaches } from "./sponsoredSwitch";
-import { boughtPlanIdOf, logCloud, reportCloudFailure, restartStretchStatements, shownPlanIdOf, statusGuard, type AccountRow, type ComputerRow } from "./store";
+import { boughtPlanIdOf, logCloud, reportCloudFailure, settleStatements, shownPlanIdOf, stretchChargeEnd, type AccountRow, type ComputerRow, type StatusGuard } from "./store";
 
 // Free's Small computers: unlimited with sponsored cards, in the US. Where
 // the ad switch reaches a Free account, its Small computers use no credits
@@ -306,16 +306,31 @@ export async function syncSmallRates(
     if (size?.tier !== "small") continue;
     const rate = rateMilliFor(size, smallFree);
     if (rate === computer.multiplier_milli) continue;
-    // The new rate first, held to the row as read; then the stretch so far is
-    // charged at the old rate (bound now) and a new one starts.
+    // Settle the old-rate stretch FIRST under the exact rate+consent guard,
+    // then atomically update multiplier_milli (and awake_since) in one statement.
     // A rate that uses hours is never written over a yes saved meanwhile (a no
     // and a yes racing): the yes's own sync, or the next tick, has the say.
-    const guard = statusGuard(computer);
+    const awakePredicate = computer.awake_since == null ? "awake_since is null" : "awake_since = ?";
+    const awakeBinds = computer.awake_since == null ? [] : [computer.awake_since];
     const yesSince = smallFree ? "" : ` and not exists (select 1 from cloud_sponsored_consent where user_id = cloud_computers.user_id and consent = 'granted' and looked_at >= ?)`;
-    rateUpdates.push(statements.length);
-    statements.push(env.DB.prepare(`update cloud_computers set multiplier_milli = ? where instance_id = ? and multiplier_milli = ? and ${guard.sql}${yesSince}`)
-      .bind(rate, computer.instance_id, computer.multiplier_milli, ...guard.binds, ...(smallFree ? [] : [freeLookSince(now)])));
-    if (computer.awake_since != null && computer.awake_since <= now) statements.push(...restartStretchStatements(env, computer, now));
+    const whereSql = `instance_id = ? and status = ? and ${awakePredicate} and multiplier_milli = ?${yesSince}`;
+    const whereBinds = [computer.instance_id, computer.status, ...awakeBinds, computer.multiplier_milli, ...(smallFree ? [] : [freeLookSince(now)])];
+    const fullGuard: StatusGuard = {
+      sql: `exists (select 1 from cloud_computers where ${whereSql})`,
+      binds: whereBinds,
+    };
+    if (computer.awake_since != null && computer.awake_since <= now) {
+      const restartAt = stretchChargeEnd(computer, now, true);
+      statements.push(...settleStatements(env, computer, now, fullGuard, { partial: true }));
+      rateUpdates.push(statements.length);
+      statements.push(env.DB.prepare(`update cloud_computers set multiplier_milli = ?, awake_since = ? where ${whereSql}`)
+        .bind(rate, restartAt, ...whereBinds));
+      computer.awake_since = restartAt;
+    } else {
+      rateUpdates.push(statements.length);
+      statements.push(env.DB.prepare(`update cloud_computers set multiplier_milli = ? where ${whereSql}`)
+        .bind(rate, ...whereBinds));
+    }
   }
   const results = statements.length ? await env.DB.batch(statements) : [];
   const changed = rateUpdates.filter((at) => (results[at]?.meta?.changes ?? 0) > 0).length;

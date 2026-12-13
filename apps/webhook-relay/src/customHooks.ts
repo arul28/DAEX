@@ -244,9 +244,13 @@ export async function handleCustomHookForward(request: Request, env: RelayEnv, c
   if (contentLengthExceedsLimit(request.headers, MAX_CUSTOM_HOOK_REGISTRATION_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
+  const bodyBytes = await readBodyWithinLimit(request, MAX_CUSTOM_HOOK_REGISTRATION_BYTES);
+  if (!bodyBytes) {
+    return json({ ok: false, error: "payload too large" }, { status: 413 });
+  }
   let payload: Record<string, unknown>;
   try {
-    const parsed = JSON.parse(await request.text()) as unknown;
+    const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as unknown;
     if (!isRecord(parsed)) throw new Error("invalid payload");
     payload = parsed;
   } catch {
@@ -502,9 +506,13 @@ export async function handleCustomHookRegister(request: Request, env: RelayEnv):
   if (contentLengthExceedsLimit(request.headers, MAX_CUSTOM_HOOK_REGISTRATION_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
+  const bodyBytes = await readBodyWithinLimit(request, MAX_CUSTOM_HOOK_REGISTRATION_BYTES);
+  if (!bodyBytes) {
+    return json({ ok: false, error: "payload too large" }, { status: 413 });
+  }
   let payload: Record<string, unknown>;
   try {
-    const parsed = JSON.parse(await request.text()) as unknown;
+    const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as unknown;
     if (!isRecord(parsed)) throw new Error("invalid payload");
     payload = parsed;
   } catch {
@@ -544,7 +552,7 @@ export async function handleCustomHookRegister(request: Request, env: RelayEnv):
   }
   const label = readString(payload, "label").slice(0, 120) || null;
   const now = new Date().toISOString();
-  await env.DB
+  const upsertResult = await env.DB
     .prepare(`
       insert into custom_hooks(hook_id, account_id, token_hash, label, created_at, updated_at)
       values (?, ?, ?, ?, ?, ?)
@@ -552,9 +560,13 @@ export async function handleCustomHookRegister(request: Request, env: RelayEnv):
         token_hash = excluded.token_hash,
         label = coalesce(excluded.label, custom_hooks.label),
         updated_at = excluded.updated_at
+      where custom_hooks.account_id = excluded.account_id
     `)
     .bind(hookId, accountId, await sha256Hex(token), label, now, now)
     .run();
+  if ((upsertResult.meta?.changes ?? 1) === 0) {
+    return json({ ok: false, error: "hook belongs to another account" }, { status: 409 });
+  }
   return json({ ok: true, hookId, path: `/hooks/${hookId}/` });
 }
 
@@ -675,9 +687,13 @@ export async function handleAckCustomHookEvents(request: Request, env: RelayEnv)
   if (contentLengthExceedsLimit(request.headers, 64 * 1024)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
   }
+  const ackBytes = await readBodyWithinLimit(request, 64 * 1024);
+  if (!ackBytes) {
+    return json({ ok: false, error: "payload too large" }, { status: 413 });
+  }
   let eventIds: string[] = [];
   try {
-    const parsed = JSON.parse(await request.text()) as unknown;
+    const parsed = JSON.parse(new TextDecoder().decode(ackBytes)) as unknown;
     const raw = isRecord(parsed) && Array.isArray(parsed.eventIds) ? parsed.eventIds : [];
     eventIds = raw.filter((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 64);
   } catch {

@@ -16,6 +16,8 @@ export type TunnelRelayEnv = SentryEnv & {
   MAX_TUNNELS_PER_MACHINE?: string;
   /** Optional override for the max concurrent lane-share guest tunnels per machine. */
   MAX_GUEST_TUNNELS_PER_MACHINE?: string;
+  /** Optional override for per-IP `/claim` requests per minute. */
+  CLAIM_RATE_LIMIT_PER_MIN?: string;
   /**
    * Shared secret with `ade-account-directory` for sealing/verifying opaque
    * lane-share guest relay admission tokens (`/connect/g1.<token>`).

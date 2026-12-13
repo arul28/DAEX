@@ -133,7 +133,7 @@ describe("account vault", () => {
       .all() as Array<{ ciphertext: string }>;
     expect(stored).toHaveLength(1);
     expect(stored[0]!.ciphertext).not.toContain("UNIQUEMARKER");
-    expect(stored[0]!.ciphertext.startsWith("v1.")).toBe(true);
+    expect(stored[0]!.ciphertext.startsWith("v2.")).toBe(true);
   });
 
   it("gives two identical values different stored bytes", async () => {
