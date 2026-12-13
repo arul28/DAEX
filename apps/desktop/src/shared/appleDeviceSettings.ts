@@ -21,7 +21,7 @@ export const APPLE_DEVICE_SETTING_KEYS = {
 
 /**
  * Agent input starts an automatic recording (filed as proof when it stops).
- * On by default; off here stops it on this machine, `ade apple auto-record
+ * On by default; off here stops it on this machine, `daex apple auto-record
  * off` for one lane, `--no-record` for one call.
  */
 export const APPLE_AUTO_RECORD_SETTING_KEY = APPLE_DEVICE_SETTING_KEYS.autoRecordAgentInput;

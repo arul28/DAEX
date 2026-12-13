@@ -21,12 +21,14 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
-import { cloudReleaseTeamRefusal, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
+import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 
 /* ──────────────────────────────────────────────────────────────────────────
-   `ade apple …` on the ADE Cloud iPhone (`ios@cloud`).
+   `daex apple …` on the ADE Cloud iPhone (`ios@cloud`).
 
-   A chat that chose `ade devices use ios@cloud` (or one command with
+   A chat that chose `daex devices use ios@cloud` (or one command with
    `--machine cloud`) drives the account's cloud iPhone with the same verbs it
    uses on a Mac's simulator. Each verb becomes one `cloud_phone` action on
    THIS machine's brain, which holds the phone's token and talks to the phone
@@ -241,6 +243,9 @@ function expoPreviewCall(args: Args): Call {
   for (const option of ["--path", "--app-dir"] as const) {
     if (args.flags.has(option) && !flag(args, option)) throw new CliUsageError(`${option} needs an app folder.`);
   }
+  if ((flag(args, "--path") ?? flag(args, "--app-dir")) && args.words.length) {
+    throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+  }
   const needs = (flag(args, "--needs") ?? "").split(/[,\s]+/).filter(Boolean);
   return {
     action: "expoPreview",
@@ -331,7 +336,7 @@ function testsCall(args: Args): Call {
   return { action: "runTests", args: { root: args.root(), ...(sub ? { path: sub } : {}), ...(scheme ? { scheme } : {}), ...(only ? { only } : {}) }, timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "tests" };
 }
 
-/** Each `ade apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
+/** Each `daex apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
 /** `snapshot` / `look`: the screen's text and elements. */
 function readScreenCall(args: Args): Call {
   const find = flag(args, "--find");
@@ -838,6 +843,23 @@ const SLOT_ACTIONS: ReadonlySet<string> = new Set([
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);
 
+/** The flags each cloud `expo` verb takes: anything else is a usage error (exit 2) before a phone starts. */
+const CLOUD_EXPO_PREVIEW_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
+  values: { "--path": "path", "--app-dir": "path", "--port": "port", "--lane": "lane", "--slot": "slot", "--needs": "needs" },
+  // The phone and install flags are taken here and refused with their own reason by `expoPreviewCall`.
+  booleans: {
+    "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+    "--phone": "phone", "--physical": "phone", "--on-phone": "phone", "--here": "here",
+  },
+  positional: "one",
+};
+const CLOUD_EXPO_STRICT: Readonly<Record<string, StrictFlagSpec & { positional: "one" | "none" }>> = {
+  expo: CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-preview": CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-status": { values: { "--lane": "lane", "--slot": "slot" }, booleans: {}, positional: "none" },
+  "expo-stop": { values: { "--lane": "lane", "--slot": "slot" }, booleans: { "--all": "all" }, positional: "none" },
+};
+
 /** `apple release --machine cloud`: a signed App Store build sent to App Store Connect, with no Mac and no phone. */
 function releaseCall(tokens: readonly string[], root: () => string): Call {
   const { path: sub, ...rest } = parseCloudAppleReleaseFlags(tokens, {
@@ -852,7 +874,7 @@ function releaseCall(tokens: readonly string[], root: () => string): Call {
   };
 }
 
-/** One `ade apple` verb as a `cloud_phone` call. */
+/** One `daex apple` verb as a `cloud_phone` call. */
 export function cloudAppleCall(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
   if (!handler) {
@@ -863,6 +885,15 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
   }
   // A release publishes: its own strict parser, so a typo never becomes an upload.
   if (verb === "release") return releaseCall(tokens, root);
+  // `expo preview|status|stop` refuse a typo here too, as on a Mac (`--instal` ran before).
+  const expoSpec = Object.hasOwn(CLOUD_EXPO_STRICT, verb) ? CLOUD_EXPO_STRICT[verb]! : null;
+  if (expoSpec) {
+    parseStrictFlags(`expo ${verb === "expo" || verb === "expo-preview" ? "preview" : verb.replace(/^expo-/, "")} --machine cloud`, tokens, expoSpec, {
+      createUsageError: (message) => new CliUsageError(message),
+      positional: expoSpec.positional,
+      helpTopic: "expo",
+    });
+  }
   const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
@@ -975,8 +1006,8 @@ export function takeCloudRootFlags(command: readonly string[]): { command: strin
 }
 
 /**
- * Runs one `ade apple` command on the cloud iPhone. `command` starts with the
- * verb (the `ade apple` primary already taken off).
+ * Runs one `daex apple` command on the cloud iPhone. `command` starts with the
+ * verb (the `daex apple` primary already taken off).
  */
 export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]): Promise<{ output: string; exitCode: number }> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null };
@@ -1005,7 +1036,27 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
       if (error instanceof CliUsageError) throw error;
       return null;
     });
-    const refusal = cloudReleaseTeamRefusal(ascStatus, await resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
+    const releaseRoot = asString(call.args.root) ?? buildRoot(parsed.options);
+    const projectKeys = await resolveProjectKeysForRoot(releaseRoot);
+    if (call.args.dryRun === true) {
+      // Read here; nothing is built or sent to the cloud.
+      const app = await detectAppleAppFact({ rootPath: releaseRoot, explicitSubpath: asString(call.args.path) }).catch(() => null);
+      const result = cloudReleaseDryRunResult({
+        ascStatus,
+        projectKeys,
+        app,
+        bundleIdFlag: asString(call.args.bundleId),
+        teamIdFlag: asString(call.args.team),
+        buildNumberFlag: asString(call.args.buildNumber),
+        configurationFlag: asString(call.args.configuration),
+        xcodeFlag: asString(call.args.xcode),
+      });
+      return {
+        output: options.text ? `${formatAppleReleaseText(result)}\n` : formatOutput(result, options, undefined),
+        exitCode: result.ok === true ? 0 : 1,
+      };
+    }
+    const refusal = cloudReleaseTeamRefusal(ascStatus, projectKeys);
     if (refusal) throw new CliToolError(refusal, { verb });
   }
   const plan: CliPlan & { kind: "execute" } = {
@@ -1061,7 +1112,7 @@ function brainKnowsControl(status: Record<string, unknown>, action: string): boo
 }
 
 /**
- * The end of `ade apple --help` when the command goes to the cloud iPhone:
+ * The end of `daex apple --help` when the command goes to the cloud iPhone:
  * the verbs it takes, and what this phone can and can't do (a status read,
  * which never starts a phone). The rest of the help is the Mac's.
  */
@@ -1074,7 +1125,7 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
 }
 
 /**
- * `ade apple … --machine cloud` for one command, like a chat's `ios@cloud`
+ * `daex apple … --machine cloud` for one command, like a chat's `ios@cloud`
  * choice: the verb and its arguments with the flag taken out, or null for any
  * other command. Read before machine targeting, which knows no machine "cloud".
  */

@@ -191,6 +191,8 @@ export type MobilePlanFacts = {
     platformTargets: ApplePlatformTarget[];
     bundleIdentifier: string | null;
     expoSdkMajor: number | null;
+    /** An Expo app's node_modules exist (here or in a workspace above it). Absent for other stacks. */
+    dependenciesInstalled?: boolean;
     expoGoPhysical?: {
       compatible: boolean;
       projectSdk: number | null;

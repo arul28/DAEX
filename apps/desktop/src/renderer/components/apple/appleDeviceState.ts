@@ -249,7 +249,7 @@ function shellQuote(value: string): string {
 }
 
 /**
- * The `ade apple tap-element` command for an element, preferring the service's
+ * The `daex apple tap-element` command for an element, preferring the service's
  * own ref when the snapshot carries one: the refs are HASHED (`id:<hash>`),
  * and a raw identifier handed to `--ref` matches nothing.
  */

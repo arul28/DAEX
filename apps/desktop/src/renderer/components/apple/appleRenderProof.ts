@@ -10,14 +10,14 @@ import {
 
 /**
  * 3D renders of a lane's device filed as proof, shared by the pane (its
- * Render sheet, and `ade apple render` while a pane is live) and the
+ * Render sheet, and `daex apple render` while a pane is live) and the
  * off-screen render host (`AppleRenderHost`). No React here: both callers
  * hold their own state.
  */
 
 export const APPLE_RENDER_ANGLES = deviceRenderAngles(APPLE_RENDER_ANGLE_IDS);
 
-/** One `ade apple render` a render host took: who asked, and where to answer. */
+/** One `daex apple render` a render host took: who asked, and where to answer. */
 export type AppleRenderJob = {
   requestId: string;
   laneId: string;
@@ -41,7 +41,7 @@ export type AppleRenderFiled = {
  * drawer. For a Duo each pose folds the REAL simulator first and waits for it
  * to settle, so every shot shows the panel and layout that pose really has.
  *
- * Shared by the pane (the Render sheet, and `ade apple render` while a pane is
+ * Shared by the pane (the Render sheet, and `daex apple render` while a pane is
  * live) and the off-screen render host. Every call goes to `runtimePinRef`'s
  * machine, the one that owns the device.
  */
@@ -110,7 +110,7 @@ export async function renderAppleDeviceToProof({
 }
 
 /**
- * Run an acked `ade apple render` and tell the service how it went, on the
+ * Run an acked `daex apple render` and tell the service how it went, on the
  * machine that asked (`pin`). A failed render is reported as its message, so
  * the CLI prints the reason instead of waiting out its 4 minutes.
  */
@@ -133,7 +133,7 @@ export async function completeAppleRenderRequest({
   } catch (cause) {
     error = cause instanceof Error ? cause.message : String(cause);
   }
-  // This render's own proofs, so `ade apple render` cites exactly them.
+  // This render's own proofs, so `daex apple render` cites exactly them.
   await window.ade.iosSimulator.renderComplete({ requestId, filed, error, proofArtifactIds }, pin)
     .catch((cause: unknown) => onLostAnswer?.(cause));
 }
