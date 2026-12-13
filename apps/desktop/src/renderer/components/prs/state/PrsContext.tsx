@@ -183,6 +183,7 @@ type PrsContextWarmCache = {
   dataLoadedAt: number;
 };
 
+const PRS_CONTEXT_WARM_CACHE_MAX_PROJECTS = 6;
 const prsContextWarmCacheByProject = new Map<string, PrsContextWarmCache>();
 
 /** One warm cache per machine copy: the same root on two machines is two databases. */
@@ -203,7 +204,24 @@ registerAccountOwnedCache("prs: PRs surface warm state by copy", () =>
 
 function readPrsContextWarmCache(projectRoot?: string | null, pinKey?: string | null): PrsContextWarmCache | null {
   if (PRS_CONTEXT_CACHE_DISABLED || !pinKey) return null;
-  return prsContextWarmCacheByProject.get(prsContextCacheKey(projectRoot, pinKey)) ?? null;
+  const key = prsContextCacheKey(projectRoot, pinKey);
+  const cached = prsContextWarmCacheByProject.get(key) ?? null;
+  if (cached) {
+    // LRU touch so least-recently-visited projects evict first.
+    prsContextWarmCacheByProject.delete(key);
+    prsContextWarmCacheByProject.set(key, cached);
+  }
+  return cached;
+}
+
+function writePrsContextWarmCache(key: string, value: PrsContextWarmCache): void {
+  prsContextWarmCacheByProject.delete(key);
+  prsContextWarmCacheByProject.set(key, value);
+  while (prsContextWarmCacheByProject.size > PRS_CONTEXT_WARM_CACHE_MAX_PROJECTS) {
+    const oldest = prsContextWarmCacheByProject.keys().next().value;
+    if (!oldest) break;
+    prsContextWarmCacheByProject.delete(oldest);
+  }
 }
 
 /**
@@ -229,15 +247,62 @@ type PrsProviderRoute = { search: string; hash: string };
 
 /** Remove entries from a keyed record whose key is not in the allowed set. */
 function pruneByAllowedIds<T>(record: Record<string, T>, allowedIds: Set<string>): Record<string, T> {
-  const next = Object.fromEntries(
-    Object.entries(record).filter(([id]) => allowedIds.has(id)),
-  ) as Record<string, T>;
-  return jsonEqual(record, next) ? record : next;
+  let removed = false;
+  for (const id in record) {
+    if (Object.prototype.hasOwnProperty.call(record, id) && !allowedIds.has(id)) {
+      removed = true;
+      break;
+    }
+  }
+  if (!removed) return record;
+  const next: Record<string, T> = {};
+  for (const id in record) {
+    if (Object.prototype.hasOwnProperty.call(record, id) && allowedIds.has(id)) {
+      next[id] = record[id]!;
+    }
+  }
+  return next;
 }
 
-/** Shallow-compare two JSON-serializable values to avoid unnecessary re-renders. */
-function jsonEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Fast structural equality for JSON-serializable PR/lane/detail payloads.
+ * Avoids allocating serialized JSON strings on every `prs-updated` and poll tick,
+ * short-circuiting immediately on reference equality or the first differing field.
+ */
+export function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") {
+    return Object.is(a, b);
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  let definedKeysA = 0;
+  for (const key in objA) {
+    if (!Object.prototype.hasOwnProperty.call(objA, key)) continue;
+    const valA = objA[key];
+    if (valA === undefined) continue;
+    definedKeysA += 1;
+    if (!Object.prototype.hasOwnProperty.call(objB, key) || !jsonEqual(valA, objB[key])) {
+      return false;
+    }
+  }
+  let definedKeysB = 0;
+  for (const key in objB) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) continue;
+    if (objB[key] !== undefined) definedKeysB += 1;
+  }
+  return definedKeysA === definedKeysB;
 }
 
 function diffPrIds(prev: PrWithConflicts[], next: PrWithConflicts[]): string[] {
@@ -1122,7 +1187,7 @@ function PrsReaderProvider({
     if (!isReadStillOwned(pinKey, providerAccount)) return;
     if (!initialLoadDone.current && prs.length === 0 && lanes.length === 0) return;
     const cachedAt = Date.now();
-    prsContextWarmCacheByProject.set(cacheKey, {
+    writePrsContextWarmCache(cacheKey, {
       prs,
       lanes,
       selectedPrId,

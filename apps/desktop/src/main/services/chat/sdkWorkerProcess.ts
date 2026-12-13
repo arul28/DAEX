@@ -93,7 +93,16 @@ export function startSdkWorker(args: {
   cwd: string;
   env: NodeJS.ProcessEnv;
 }): ChildProcess {
-  const options = { cwd: args.cwd, env: args.env, stdio: ["ignore", "pipe", "pipe", "ipc"] as const, windowsHide: true };
+  const options = {
+    cwd: args.cwd,
+    env: args.env,
+    stdio: ["ignore", "pipe", "pipe", "ipc"] as const,
+    windowsHide: true,
+    // Start POSIX workers as their own process-group leader so
+    // `terminateChildProcessTree()` (`process.kill(-pid)`) reaps the worker
+    // together with any vendor daemons, shells, or MCP servers it spawned.
+    detached: process.platform !== "win32",
+  };
   if (isEmbeddedAdeRuntime()) {
     return spawn(process.execPath, [SDK_WORKER_COMMANDS[args.worker], ...args.argv], { ...options, stdio: [...options.stdio] });
   }

@@ -10,6 +10,8 @@
  * how you incurred it, then the limits that decide whether you can keep going.
  */
 import React from "react";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { setBounded } from "../../../shared/boundedMap";
 import { ArrowClockwise, ArrowSquareOut, CaretRight } from "@phosphor-icons/react";
 import type {
   AdeTurnUsageSummaryRow,
@@ -93,7 +95,12 @@ const EMPTY_MACHINES: readonly AdeUsageMachineContribution[] = [];
  * carry stale numbers across an app restart — the persisted snapshot in the
  * main process is the only cache that can, and it is version-stamped.
  */
+const MAX_USAGE_STATS_CACHE_ENTRIES = 48;
 const usageStatsCache = new Map<string, AdeUsageStats>();
+
+registerAccountOwnedCache("usage: settings usage stats cache", () => {
+  usageStatsCache.clear();
+});
 
 function statsCacheKey(scope: string, sourceScope: AdeUsageScope, preset: AdeUsageRangePreset): string {
   return `${scope}:${sourceScope}:${preset}`;
@@ -907,7 +914,7 @@ export function AdeUsageSection() {
         });
         if (!result) throw new Error("Stats are unavailable.");
         if (loadSeqRef.current === loadSeq) {
-          usageStatsCache.set(key, result);
+          setBounded(usageStatsCache, key, result, MAX_USAGE_STATS_CACHE_ENTRIES);
           setStats(result);
         }
       } catch (err) {

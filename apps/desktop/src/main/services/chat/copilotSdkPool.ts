@@ -35,7 +35,27 @@ import type {
 import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 
-type Waiter = { resolve: (value: unknown) => void; reject: (error: Error) => void; type: string };
+type Waiter = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  type: string;
+  timer?: NodeJS.Timeout;
+};
+
+const DEFAULT_COPILOT_INIT_LIMIT_MS = 45_000;
+const COPILOT_RPC_TIMEOUT_MS: Partial<Record<CopilotSdkWorkerRequest["type"], number>> = {
+  auth: 20_000,
+  models: 30_000,
+  current_auth: 30_000,
+  account_logout: 20_000,
+  commands: 15_000,
+  set_model: 20_000,
+  set_auto_tier: 20_000,
+  set_permission_mode: 20_000,
+  fork_session: 30_000,
+  abort: 10_000,
+  disconnect: 10_000,
+};
 export type CopilotSdkBridge = {
   onEvent: ((chatId: string, event: unknown) => void) | null;
   onWorkerExit: ((chatId: string, error: Error) => void) | null;
@@ -165,20 +185,51 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
   });
   const waiters = new Map<string, Waiter>();
   const errorClosed = () => new Error("Copilot SDK worker IPC channel is closed.");
-  const send = (message: CopilotSdkWorkerRequest): void => {
+  const normalizeSendError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
+  const send = (message: CopilotSdkWorkerRequest, onError?: (error: Error) => void): void => {
     if (child.exitCode != null || child.killed || child.connected === false) throw errorClosed();
-    child.send(message);
+    child.send(message, (error) => {
+      if (error) onError?.(normalizeSendError(error));
+    });
   };
   const bridge: CopilotSdkBridge = { onEvent: null, onWorkerExit: null, onPermissionRequest: null, onExitPlanRequest: null, onUserInputRequest: null, onMcpAuthRequest: null, onAutoModeSwitchRequest: null, onElicitationRequest: null, onShellAuthRequest: null, onShellAuthCancelled: null };
+  const rejectAll = (error: Error) => {
+    for (const waiter of waiters.values()) {
+      if (waiter.timer) clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    waiters.clear();
+  };
   const pooled: CopilotSdkPooled = {
     process: child,
     bridge,
     request: <T>(type: CopilotSdkWorkerRequest["type"], payload?: unknown) => {
       const requestId = randomUUID();
       return new Promise<T>((resolve, reject) => {
-        waiters.set(requestId, { resolve: (value) => resolve(value as T), reject, type });
-        try { send({ type, requestId, payload } as CopilotSdkWorkerRequest); }
-        catch (error) { waiters.delete(requestId); reject(error instanceof Error ? error : new Error(String(error))); }
+        const timeoutMs = COPILOT_RPC_TIMEOUT_MS[type];
+        const waiter: Waiter = { resolve: (value) => resolve(value as T), reject, type };
+        if (timeoutMs != null) {
+          waiter.timer = setTimeout(() => {
+            const current = waiters.get(requestId);
+            if (!current) return;
+            waiters.delete(requestId);
+            current.reject(new Error(`Copilot SDK ${type} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+          }, timeoutMs);
+          waiter.timer.unref?.();
+        }
+        waiters.set(requestId, waiter);
+        const failWaiter = (error: Error) => {
+          const current = waiters.get(requestId);
+          if (!current) return;
+          if (current.timer) clearTimeout(current.timer);
+          waiters.delete(requestId);
+          current.reject(error);
+        };
+        try {
+          send({ type, requestId, payload } as CopilotSdkWorkerRequest, failWaiter);
+        } catch (error) {
+          failWaiter(normalizeSendError(error));
+        }
       });
     },
     openSession: (config, resume) => pooled.request(resume ? "resume" : "create", config),
@@ -202,8 +253,7 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     utility: (args) => pooled.request("utility", args),
     currentAuth: () => pooled.request("current_auth"),
     dispose: () => {
-      for (const waiter of waiters.values()) waiter.reject(new Error("Copilot SDK worker disposed."));
-      waiters.clear();
+      rejectAll(new Error("Copilot SDK worker disposed."));
       try { send({ type: "dispose", requestId: randomUUID() }); } catch { /* worker already gone */ }
       const timer = setTimeout(() => {
         // Still running: exited on its own neither by code nor by signal.
@@ -219,13 +269,13 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     logger?.warn("agent_chat.copilot_sdk_worker_stderr", { text });
     copilotUpdateRequiredMessage(text, logger);
   });
-  const rejectAll = (error: Error) => { for (const waiter of waiters.values()) waiter.reject(error); waiters.clear(); };
   child.on("message", (raw: unknown) => {
     const message = raw as CopilotSdkWorkerResponse;
     if (!message || typeof message !== "object" || !message.type) return;
     if (message.type === "response") {
       const waiter = waiters.get(message.requestId);
       if (!waiter) return;
+      if (waiter.timer) clearTimeout(waiter.timer);
       waiters.delete(message.requestId);
       if (message.ok) waiter.resolve(message.result);
       else {
@@ -280,10 +330,13 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     noteCopilotRuntimeStatus(status);
     return status;
   });
+  const effectiveInitLimitMs = initLimitMs ?? DEFAULT_COPILOT_INIT_LIMIT_MS;
   try {
-    await (initLimitMs != null
-      ? withinMs(initialized, initLimitMs, `The Copilot runtime did not start in ${Math.round(initLimitMs / 1000)} seconds.`)
-      : initialized);
+    await withinMs(
+      initialized,
+      effectiveInitLimitMs,
+      `The Copilot runtime did not start in ${Math.round(effectiveInitLimitMs / 1000)} seconds.`,
+    );
   }
   catch (error) { pooled.dispose(); throw error; }
   return pooled;

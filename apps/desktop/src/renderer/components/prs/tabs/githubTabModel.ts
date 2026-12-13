@@ -10,6 +10,7 @@ import { BRAND } from "../../../../shared/brand";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../../shared/githubRemote";
 import { GITHUB_PR_FILTER_ME } from "../../../../shared/githubPrSearch";
 import { isTerminalPrState } from "../../../lib/prState";
+import { isAccountOwnedCopyKey, registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import type { OptimisticTerminalState } from "../state/PrsContext";
 import type { GitHubTabSort } from "./prBlockedSort";
 import {
@@ -59,7 +60,15 @@ export type GitHubSnapshotRequestKey = {
 
 export type GitHubFilterCounts = Record<GitHubFilter, number>;
 
-let githubTabWarmCache: GitHubTabWarmCache | null = null;
+let githubTabWarmCache: (GitHubTabWarmCache & { bindingKey?: string | null }) | null = null;
+
+registerAccountOwnedCache("prs: GitHubTab warm snapshot cache", () => {
+  if (!githubTabWarmCache) return;
+  const key = githubTabWarmCache.bindingKey;
+  if (!key || isAccountOwnedCopyKey(key)) {
+    githubTabWarmCache = null;
+  }
+});
 
 export function normalizeGitHubFilter(value: unknown): GitHubFilter {
   return value === "open" || value === "closed" || value === "merged" ? value : "open";
@@ -111,15 +120,19 @@ export function snapshotRequestSatisfies(
   return current.includeExternalClosed && current.historyPageLimit >= requested.historyPageLimit;
 }
 
-export function readGitHubTabWarmCache(projectRoot: string | null): GitHubTabWarmCache | null {
+export function readGitHubTabWarmCache(
+  projectRoot: string | null,
+  bindingKey?: string | null,
+): GitHubTabWarmCache | null {
   if (GITHUB_TAB_CACHE_DISABLED) return null;
   if (!projectRoot) return null;
   if (githubTabWarmCache?.projectRoot !== projectRoot) return null;
+  if (bindingKey !== undefined && (githubTabWarmCache.bindingKey ?? null) !== (bindingKey ?? null)) return null;
   const filter = normalizeGitHubFilter((githubTabWarmCache as { filter?: unknown }).filter);
   return filter === githubTabWarmCache.filter ? githubTabWarmCache : { ...githubTabWarmCache, filter };
 }
 
-export function writeGitHubTabWarmCache(cache: GitHubTabWarmCache): void {
+export function writeGitHubTabWarmCache(cache: GitHubTabWarmCache & { bindingKey?: string | null }): void {
   if (GITHUB_TAB_CACHE_DISABLED) return;
   if (!cache.projectRoot) return;
   githubTabWarmCache = cache;

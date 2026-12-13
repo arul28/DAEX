@@ -3298,6 +3298,8 @@ function holdsAccountSecrets(path: string): boolean {
     || path === CLOUD_EDGE_PATHS.limits
     || path === CLOUD_EDGE_PATHS.accountSecrets
     || path === CLOUD_EDGE_PATHS.cto
+    || path === CLOUD_EDGE_PATHS.botsShelf
+    || BOT_COPY_ROUTE.test(path)
     || path === CLOUD_EDGE_PATHS.linearQuery
     || path === CLOUD_EDGE_PATHS.jiraSearch
     || path === CLOUD_EDGE_PATHS.jiraIssue;

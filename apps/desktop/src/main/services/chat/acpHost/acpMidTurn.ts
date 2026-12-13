@@ -40,9 +40,13 @@ export type AcpMidTurnResult = { delivered: true } | { delivered: false; reason:
 export type AcpMidTurnDelivery = {
   /** True when a message sent now could join the running turn. */
   readonly available: boolean;
+  /** True when one or more `prompt`-style steers are still in flight. */
+  hasPendingSteers(): boolean;
   send(args: AcpMidTurnArgs): Promise<AcpMidTurnResult>;
   /** Wait out every `prompt`-style message sent into the turn; the last answer is the turn's. */
   followSteers(first: AcpPromptResponse): Promise<AcpPromptResponse>;
+  /** Wait for any in-flight `prompt`-style steers to settle after a primary prompt failure. */
+  drainSteers(): Promise<void>;
   /** A turn starts: nothing owed from an earlier one carries over. */
   beginTurn(): void;
   /** The turn ended: drop what is owed and hand undrained messages back. */
@@ -69,10 +73,12 @@ export function createAcpMidTurnDelivery(args: {
 }): AcpMidTurnDelivery {
   const { dialect, connection, turn } = args;
   const midTurn = dialect.midTurnMessage;
-  /** Set once the agent refused a mid-turn message on this session. */
+  /** Set once the agent permanently refused mid-turn messages on this session. */
   let refused = false;
+  /** Set when the agent refused a mid-turn message for the current turn only (e.g. open permission card). */
+  let refusedForTurn = false;
   const offered = (): boolean => Boolean(
-    midTurn && !refused && midTurn.advertised(connection.initializeResult ?? null),
+    midTurn && !refused && !refusedForTurn && midTurn.advertised(connection.initializeResult ?? null),
   );
 
   /** Answers still owed for `prompt`-style sends, oldest first. A refused one resolves null. */
@@ -129,6 +135,8 @@ export function createAcpMidTurnDelivery(args: {
       return offered() && turn.prompting() && !turn.cancelRequested();
     },
 
+    hasPendingSteers: () => steerAnswers.length > 0,
+
     send: async ({ text, blocks, hasAttachments, onLateRefusal, onDropped }) => {
       if (!midTurn || !offered()) {
         return { delivered: false, reason: `${dialect.displayName} does not take a message into the running turn.` };
@@ -181,7 +189,16 @@ export function createAcpMidTurnDelivery(args: {
       steerAnswers.push(args.sendPrompt(blocks).catch((error: unknown) => {
         // A Stop ends the turn the message joined; nothing to restage.
         if (turn.cancelRequested()) return null;
-        if (error instanceof AcpRpcError) refused = true;
+        // Disable steering for the rest of the session when the agent rejects
+        // concurrent prompts as unsupported; on transient refusals (e.g. waiting
+        // on an open permission card or question), pause only for this turn so
+        // later turns can steer again.
+        const transientRefusal = error instanceof AcpRpcError
+          && /\b(waiting for|permission|question|approval|elicitation)\b/i.test(error.message);
+        if (error instanceof AcpRpcError) {
+          if (transientRefusal) refusedForTurn = true;
+          else refused = true;
+        }
         args.logger?.warn("agent_chat.acp_mid_turn_refused", {
           provider: dialect.providerId,
           method: ACP_METHOD.sessionPrompt,
@@ -205,12 +222,20 @@ export function createAcpMidTurnDelivery(args: {
       return response;
     },
 
+    drainSteers: async () => {
+      while (steerAnswers.length) {
+        await steerAnswers.shift()!.catch(() => null);
+      }
+    },
+
     beginTurn: () => {
       steerAnswers = [];
+      refusedForTurn = false;
     },
 
     endTurn: () => {
       steerAnswers = [];
+      refusedForTurn = false;
       returnUndrained();
     },
 

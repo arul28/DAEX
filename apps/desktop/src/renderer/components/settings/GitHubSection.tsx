@@ -174,11 +174,12 @@ export function GitHubSection() {
       });
   }, []);
 
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     let cancelled = false;
     readStatus();
     Promise.resolve()
-      .then(() => window.ade.projectConfig.get(requirePin(pin)))
+      .then(() => window.ade.projectConfig.get(requirePin(pinRef.current)))
       .then((snapshot) => {
         if (cancelled) return;
         setTranscriptGistsEnabled(snapshot.effective.github?.prTranscriptGists?.enabled === true);
@@ -188,7 +189,7 @@ export function GitHubSection() {
     return () => {
       cancelled = true;
     };
-  }, [pin, readStatus]);
+  }, [pinKey, readStatus]);
 
   useEffect(() => {
     if (connectMode.loaded) void readStatus();

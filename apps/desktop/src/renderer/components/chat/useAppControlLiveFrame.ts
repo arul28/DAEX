@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { subscribeToTicker } from "../../lib/ticker";
 import type { AppControlScreencastFrame, OpenProjectBinding } from "../../../shared/types";
 import type { LiveFrameDims } from "./appControlFrameGeometry";
 
@@ -84,8 +85,7 @@ export function useAppControlLiveFrame(
 
   useEffect(() => {
     if (!active || parked) return undefined;
-    const timer = window.setInterval(() => setHealthTick((value) => value + 1), 2_000);
-    return () => window.clearInterval(timer);
+    return subscribeToTicker(2_000, () => setHealthTick((value) => value + 1));
   }, [active, parked]);
 
   // Live frames reach this view only while it holds its lane: over the relay

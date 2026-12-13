@@ -355,14 +355,29 @@ function routeRepoStatus(pathname: string): { projectId: string | null; owner: s
   return null;
 }
 
+/** Maximum time an account-mapped GitHub repo fast-path holds without live GitHub token re-attestation. */
+const ACCOUNT_MAPPING_VERIFY_TTL_MS = 6 * 60 * 60_000;
+/** Minimum cooldown between global GitHub App webhook config heal calls (`PATCH /app/hook/config`). */
+const WEBHOOK_HEAL_COOLDOWN_MS = 5 * 60_000;
+let lastWebhookHealAtMs = 0;
+
+/** Test helper to reset the in-isolate webhook heal cooldown. */
+export function resetWebhookHealCooldownForTests(): void {
+  lastWebhookHealAtMs = 0;
+}
+
+type InstalledGitHubAccountMappingRow = AccountMappingRow & {
+  account_verified_at: string | null;
+};
+
 async function readInstalledGitHubRepositoryAccount(
   env: RelayEnv,
   repo: { owner: string; name: string },
-): Promise<AccountMappingRow | null> {
+): Promise<InstalledGitHubAccountMappingRow | null> {
   return await env.DB
-    .prepare("select account_id from github_app_repositories where repository_key = ? and installed = 1 limit 1")
+    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
     .bind(`${repo.owner}/${repo.name}`.toLowerCase())
-    .first<AccountMappingRow>();
+    .first<InstalledGitHubAccountMappingRow>();
 }
 
 async function githubRepositoryAccountMatches(
@@ -424,6 +439,7 @@ function cacheGitHubRepoAccess(key: string, verdict: GitHubRepoAccessVerdict, no
 export function clearGitHubRepoAuthCacheForTests(): void {
   githubRepoAccessByTokenHashAndRepo.clear();
   githubRateLimitByTokenHash.clear();
+  lastWebhookHealAtMs = 0;
 }
 
 function gitHubRepoAccessStatusFor(
@@ -1147,9 +1163,10 @@ async function associateGitHubRepositoryWithAccount(
   repositoryFullName: string,
   accountId: string,
 ): Promise<boolean> {
+  const verifiedAt = new Date().toISOString();
   await env.DB
-    .prepare("update github_app_repositories set account_id = ?, unlinked_account_id = null where repository_key = ? and account_id is null and (unlinked_account_id is null or unlinked_account_id <> ?)")
-    .bind(accountId, repositoryKey, accountId)
+    .prepare("update github_app_repositories set account_id = ?, account_verified_at = ?, unlinked_account_id = null where repository_key = ? and account_id is null and (unlinked_account_id is null or unlinked_account_id <> ?)")
+    .bind(accountId, verifiedAt, repositoryKey, accountId)
     .run();
   const mapping = await env.DB
     .prepare("select account_id from github_app_repositories where repository_key = ? limit 1")
@@ -1503,9 +1520,9 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   ]);
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   const receivedAt = new Date().toISOString();
-  await env.DB
+  const insertResult = await env.DB
     .prepare(`
-      insert into github_events(
+      insert or ignore into github_events(
         project_id, event_id, github_event, github_delivery, repository_full_name,
         installation_id, summary, payload_json, received_at, account_id
       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1523,6 +1540,9 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
       appRepo?.account_id ?? null,
     )
     .run();
+  if ((insertResult.meta?.changes ?? 1) === 0) {
+    return json({ ok: true, duplicate: true, eventId }, { status: 202 });
+  }
 
   // Installation lifecycle webhooks mutate installed/removed state and must
   // commit before HTTP 202 so a rapid follow-up delivery cannot race them.
@@ -1689,6 +1709,22 @@ async function authorizeRepoEventRead(
   if (accountId) {
     const mapping = await readInstalledGitHubRepositoryAccount(env, repo);
     if (mapping?.account_id === accountId) {
+      // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
+      // refreshing): only an explicit provider re-attestation timestamp holds.
+      const verifiedAtMs = typeof mapping.account_verified_at === "string"
+        ? Date.parse(mapping.account_verified_at)
+        : NaN;
+      if (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS) {
+        return { authorized: true, accountId };
+      }
+      // Bounded post-offboarding TTL expired (or unverified row): re-attest live GitHub access.
+      const reauth = await assertGitHubRepoAuthorized(request, env, repo);
+      if (!reauth.authorized) return { authorized: false, response: reauth.response };
+      await env.DB
+        .prepare("update github_app_repositories set account_verified_at = ? where repository_key = ? and account_id = ?")
+        .bind(new Date().toISOString(), `${repo.owner}/${repo.name}`.toLowerCase(), accountId)
+        .run()
+        .catch(() => {});
       return { authorized: true, accountId };
     }
     if (!mapping) {
@@ -1848,6 +1884,17 @@ async function handleWebhookHeal(request: Request, env: RelayEnv, repo: { owner:
     return json({ ok: false, error }, { status: 409 });
   }
 
+  const nowMs = Date.now();
+  const elapsedMs = nowMs - lastWebhookHealAtMs;
+  if (lastWebhookHealAtMs > 0 && elapsedMs < WEBHOOK_HEAL_COOLDOWN_MS) {
+    const retryAfterSec = Math.max(1, Math.ceil((WEBHOOK_HEAL_COOLDOWN_MS - elapsedMs) / 1000));
+    return json(
+      { ok: false, error: "webhook heal was run recently; try again later" },
+      { status: 429, headers: { "retry-after": String(retryAfterSec) } },
+    );
+  }
+
+  lastWebhookHealAtMs = nowMs;
   const response = await fetch(`${githubApiBaseUrl(env)}/app/hook/config`, {
     method: "PATCH",
     headers: {
@@ -1909,11 +1956,13 @@ async function handleWebhookDeliveries(request: Request, env: RelayEnv, repo: { 
   const deliveries = payload
     .filter(isRecord)
     .filter((item) => {
-      // Keep app-level deliveries (ping/meta have no repository) so webhook
-      // config issues stay visible alongside repo-scoped deliveries. When a
-      // delivery IS repo-scoped, fail closed: drop it unless it provably
-      // matches the repo the caller was authorized for.
-      if (item.repository_id == null) return true;
+      // Only pass through repository-less app health events (`ping`/`meta`).
+      // Never leak other tenants' `installation`, `installation_repositories`,
+      // or `organization` deliveries (which also have `repository_id == null`).
+      if (item.repository_id == null) {
+        const event = readString(item, "event").toLowerCase();
+        return event === "ping" || event === "meta";
+      }
       const repositoryId = Number(item.repository_id);
       if (!Number.isFinite(repositoryId)) return false;
       return auth.repositoryId != null && Math.trunc(repositoryId) === auth.repositoryId;
@@ -1927,7 +1976,9 @@ async function handleWebhookDeliveries(request: Request, env: RelayEnv, repo: { 
       statusCode: Number.isFinite(Number(item.status_code)) ? Math.trunc(Number(item.status_code)) : null,
       deliveredAt: readString(item, "delivered_at") || null,
       redelivery: item.redelivery === true,
-      installationId: Number.isFinite(Number(item.installation_id)) ? Math.trunc(Number(item.installation_id)) : null,
+      installationId: item.repository_id != null && Number.isFinite(Number(item.installation_id))
+        ? Math.trunc(Number(item.installation_id))
+        : null,
     }))
     .slice(0, limit);
 
@@ -1937,12 +1988,14 @@ async function handleWebhookDeliveries(request: Request, env: RelayEnv, repo: { 
 async function handleRepoStatus(request: Request, env: RelayEnv, repo: { projectId: string | null; owner: string; name: string }): Promise<Response> {
   if (request.method !== "GET") return text("method not allowed", 405);
   let accountId: string | null = null;
+  let verifiedLiveGitHubAuth = false;
   if (repo.projectId) {
     const authError = await assertProjectRelayAuthorized(request, env, repo.projectId);
     if (authError) return authError;
     accountId = await authenticateAccount(request, env);
   } else {
     const auth = await assertGitHubRepoAuthorized(request, env, repo);
+    verifiedLiveGitHubAuth = auth.authorized;
     accountId = await authenticateAccount(request, env);
     if (!auth.authorized && (!accountId || !await githubRepositoryAccountMatches(env, repo, accountId))) {
       return auth.response;
@@ -1965,6 +2018,12 @@ async function handleRepoStatus(request: Request, env: RelayEnv, repo: { project
   if (accountId && row && row.account_id == null
     && await associateGitHubRepositoryWithAccount(env, key, row.repository_full_name, accountId)) {
     row = { ...row, account_id: accountId };
+  } else if (verifiedLiveGitHubAuth && accountId && row?.account_id === accountId) {
+    await env.DB
+      .prepare("update github_app_repositories set account_verified_at = ? where repository_key = ? and account_id = ?")
+      .bind(new Date().toISOString(), key, accountId)
+      .run()
+      .catch(() => {});
   }
   const checkedAt = new Date().toISOString();
   const installedFromWebhook = row?.installed === 1 && !row.removed_at;

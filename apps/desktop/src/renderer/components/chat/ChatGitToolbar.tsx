@@ -92,7 +92,11 @@ function checksIcon(status: PrSummary["checksStatus"], state: PrSummary["state"]
     case "failing":
       return <XCircle size={10} weight="fill" className="text-red-400/80" />;
     case "pending":
-      return <Clock size={10} weight="fill" className="text-amber-400/80 animate-pulse" />;
+      return (
+        <span className="inline-flex ade-stepped-pulse">
+          <Clock size={10} weight="fill" className="text-amber-400/80" />
+        </span>
+      );
     // ADE-135: rendered, but muted and never green — nothing verified this
     // commit. Returning null here (the old `default`) hid the finding entirely
     // and left the pill looking identical to a repo with no CI.

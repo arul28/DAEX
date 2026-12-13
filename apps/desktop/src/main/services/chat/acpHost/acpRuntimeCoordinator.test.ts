@@ -47,7 +47,7 @@ describe("createAcpRuntime", () => {
         transcriptBytesWritten: 0,
       },
       provider: "kimi",
-      dialect: kimiDialect,
+      dialect: { ...kimiDialect, modeSetupRequired: false },
       spawnPlan: { command: "kimi", args: ["acp"], env: {}, cwd: "/lane/worktree" },
       invocationKey: "invocation-1",
       permissionMode: "plan",

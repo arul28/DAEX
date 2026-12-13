@@ -105,7 +105,7 @@ export function useLaneDependencyBanners({
     if (!enabled || !scopeKey) return;
     let cancelled = false;
     const run = (refresh = false) => {
-      if (!cancelled) void check(refresh);
+      if (!cancelled && document.visibilityState === "visible") void check(refresh);
     };
     const first = window.setTimeout(() => run(), FIRST_CHECK_DELAY_MS);
     const interval = window.setInterval(() => run(), RECHECK_INTERVAL_MS);
@@ -133,6 +133,7 @@ export function useLaneDependencyBanners({
         setWatchUntil(0);
         return;
       }
+      if (document.visibilityState !== "visible") return;
       void check(true);
     }, UPDATE_WATCH_INTERVAL_MS);
     return () => window.clearInterval(timer);

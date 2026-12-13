@@ -43,6 +43,9 @@ import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedC
 import { BRAND } from "../../shared/brand";
 import { cloudMachineWakeSettled, refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
+import { accountReadStamp, accountScopedKey, isAccountReadCurrent } from "./accountScopedStorage";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { isWebClientMode } from "../lib/webClientMode";
 
 export type AdeCloudChatQueueState = {
   /** Messages the chat shows as its own rows: queued, sending, or waiting for a sign-in. Oldest first. */
@@ -67,16 +70,28 @@ const QUEUE_REREAD_LIMIT_MS = 5 * 60_000;
 /** A message waiting for a new computer is read until its launch could still join. */
 const LAUNCH_REREAD_LIMIT_MS = CLOUD_LAUNCH_JOIN_TTL_MS;
 
-/** Failed messages the person put back or dismissed, by id. Per browser; the server prunes failed rows after 7 days. */
-const DISMISSED_STORAGE_KEY = "ade.cloudQueue.dismissedFailed.v1";
+/** Failed messages the person put back or dismissed, by id. Scoped per account so shared browsers never leak across accounts. */
+const DISMISSED_STORAGE_KEY_BASE = "ade.cloudQueue.dismissedFailed.v1";
 const MAX_DISMISSED = 500;
+const MAX_TRACKED_CHATS = 256;
 let dismissedCache: Set<string> | null = null;
+let dismissedCacheStorageKey: string | null = null;
+
+function resolveDismissedStorageKey(): string | null {
+  const scoped = accountScopedKey("cloudQueue.dismissedFailed.v1");
+  if (scoped) return scoped;
+  // On hosted web, never fall back to an unscoped global localStorage key.
+  return isWebClientMode() ? null : DISMISSED_STORAGE_KEY_BASE;
+}
 
 function dismissedIds(): Set<string> {
-  if (dismissedCache) return dismissedCache;
+  const storageKey = resolveDismissedStorageKey();
+  if (dismissedCache && dismissedCacheStorageKey === storageKey) return dismissedCache;
   dismissedCache = new Set();
+  dismissedCacheStorageKey = storageKey;
+  if (!storageKey) return dismissedCache;
   try {
-    const stored = JSON.parse(window.localStorage.getItem(DISMISSED_STORAGE_KEY) ?? "[]") as unknown;
+    const stored = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]") as unknown;
     if (Array.isArray(stored)) for (const id of stored) if (typeof id === "string") dismissedCache.add(id);
   } catch {
     // No storage (a private window, blocked site data): the choice lasts for this page only.
@@ -88,8 +103,10 @@ function rememberDismissed(messageId: string): void {
   const ids = dismissedIds();
   ids.add(messageId);
   while (ids.size > MAX_DISMISSED) ids.delete(ids.values().next().value as string);
+  const storageKey = resolveDismissedStorageKey();
+  if (!storageKey) return;
   try {
-    window.localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...ids]));
+    window.localStorage.setItem(storageKey, JSON.stringify([...ids]));
   } catch {
     // As above: kept in memory only.
   }
@@ -108,19 +125,42 @@ const queuedAddresses = new Map<string, string>();
 
 const keyOf = (machineKey: string, chatId: string) => `${machineKey.toLowerCase()}\0${chatId}`;
 
+function pruneMapCap<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 /**
  * Names the cloud computer a chat with no pin is queued under (a scout's
  * resting DAEX Cloud home), so its pane reads and shows the messages the
  * account's queue holds for it, also ones sent before this window opened.
  */
 export function rememberAdeCloudChatAddress(chatId: string, machineKey: string): void {
-  if (chatId && machineKey) queuedAddresses.set(chatId, machineKey);
+  if (!chatId || !machineKey) return;
+  queuedAddresses.delete(chatId);
+  queuedAddresses.set(chatId, machineKey);
+  pruneMapCap(queuedAddresses, MAX_TRACKED_CHATS);
 }
 
 function publish(key: string, next: AdeCloudChatQueueState): void {
+  states.delete(key);
   states.set(key, next);
+  pruneMapCap(states, MAX_TRACKED_CHATS);
   for (const listener of listeners) listener();
 }
+
+registerAccountOwnedCache("cloud: chat queue state", () => {
+  states.clear();
+  delivered.clear();
+  queuedAddresses.clear();
+  pickedNewComputerSizes.clear();
+  dismissedCache = null;
+  dismissedCacheStorageKey = null;
+  for (const listener of listeners) listener();
+});
 
 /**
  * How long a message the server delivered keeps its row while the live chat
@@ -149,13 +189,15 @@ function failedRows(messages: CloudChatQueuedMessage[]): CloudChatQueuedMessage[
 export async function refreshAdeCloudChatQueue(machineKey: string, chatId: string): Promise<void> {
   const read = window.ade?.adeCloud?.chatMessages;
   if (!read) return;
+  const stamp = accountReadStamp();
   const key = keyOf(machineKey, chatId);
   const current = states.get(key) ?? EMPTY;
   try {
     const messages = await read({ machineKey, chatId });
-    if (!messages) return;
+    if (!messages || !isAccountReadCurrent(stamp)) return;
     publish(key, { ...(states.get(key) ?? current), messages: openRows(messages), failed: failedRows(messages), readFailed: false });
   } catch (error) {
+    if (!isAccountReadCurrent(stamp)) return;
     console.warn("[cloud] the chat queue read failed", error instanceof Error ? error.message : String(error));
     publish(key, { ...(states.get(key) ?? current), readFailed: true });
   }

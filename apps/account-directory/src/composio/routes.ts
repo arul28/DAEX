@@ -437,21 +437,25 @@ function matchConnectionForTool(
 ): MatchConnectionResult {
   const candidates = connections.filter((c) => c.toolkitSlug === toolkitSlug);
   if (candidates.length === 0) return { kind: "none" };
-  const hint = (
-    typeof rawItem.connected_account_id === "string" ? rawItem.connected_account_id
-      : typeof args.connected_account_id === "string" ? args.connected_account_id
-        : typeof rawItem.account === "string" ? rawItem.account
-          : typeof args.account === "string" ? args.account
-            : ""
-  ).trim();
-  if (hint) {
-    const wanted = hint.toLowerCase();
-    // Ids first: a label can repeat another account's id.
-    const exact = candidates.find((c) => c.id === hint || c.wordId === hint)
-      ?? candidates.find((c) => c.label.toLowerCase() === wanted || c.accountHint?.toLowerCase() === wanted
-        || accountName(c).toLowerCase() === wanted);
-    if (!exact) return { kind: "disallowed_hint", hint };
-    return { kind: "ok", connection: exact };
+  const hints = [
+    typeof rawItem.connected_account_id === "string" ? rawItem.connected_account_id.trim() : "",
+    typeof args.connected_account_id === "string" ? args.connected_account_id.trim() : "",
+    typeof rawItem.account === "string" ? rawItem.account.trim() : "",
+    typeof args.account === "string" ? args.account.trim() : "",
+  ].filter(Boolean);
+  if (hints.length > 0) {
+    let resolved: ComposioConnectionRecord | null = null;
+    for (const hint of hints) {
+      const wanted = hint.toLowerCase();
+      // Ids first: a label can repeat another account's id.
+      const exact = candidates.find((c) => c.id === hint || c.wordId === hint)
+        ?? candidates.find((c) => c.label.toLowerCase() === wanted || c.accountHint?.toLowerCase() === wanted
+          || accountName(c).toLowerCase() === wanted);
+      if (!exact) return { kind: "disallowed_hint", hint };
+      if (resolved && resolved.id !== exact.id) return { kind: "disallowed_hint", hint };
+      resolved = exact;
+    }
+    if (resolved) return { kind: "ok", connection: resolved };
   }
   if (candidates.length === 1) return { kind: "ok", connection: candidates[0]! };
   return {
@@ -677,6 +681,9 @@ async function handleMcpGateway(
     if (parsedTools.length === 0) {
       return mcpToolError(body.id, "No tools were provided to run.");
     }
+    if (parsedTools.length > 25) {
+      return mcpToolError(body.id, "Too many tools in a single batch (maximum 25).");
+    }
 
     const gatedActions: ComposioApprovalActionItem[] = [];
     const resolvedToolkits: string[] = [];
@@ -746,6 +753,7 @@ async function handleMcpGateway(
         arguments: {
           ...item.arguments,
           ...("connected_account_id" in item.arguments ? { connected_account_id: conn.id } : {}),
+          ...("account" in item.arguments ? { account: conn.id } : {}),
         },
       });
     }
