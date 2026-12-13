@@ -34486,6 +34486,14 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // DAEX-WINDOW: projects a failed home move left in the list under the
+  // home's other name come back once, before any client asks for the list.
+  try {
+    const recovered = projectRegistry.importStrandedSiblingList();
+    if (recovered > 0) headlessProjectLogger.info("project_registry.sibling_list_imported", { projects: recovered });
+  } catch (error) {
+    headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));

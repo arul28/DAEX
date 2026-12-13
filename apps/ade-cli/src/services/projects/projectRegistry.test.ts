@@ -39,30 +39,28 @@ describe("ProjectRegistry", () => {
     spawnSyncMock.mockReturnValue({ status: 1, stdout: "" });
   });
 
-  it("finds a project the person added in the list a failed home move stranded under the other name, and no other folder", () => {
+  it("brings a list a failed home move stranded under the other name over once, whole, and never again", () => {
     const root = makeTempRoot();
     const added = path.join(root, "added");
-    const never = path.join(root, "never-added");
     fs.mkdirSync(added);
-    fs.mkdirSync(never);
     const legacyHome = path.join(root, ".ade");
     const currentHome = path.join(root, ".daex");
     fs.mkdirSync(legacyHome);
     fs.mkdirSync(currentHome);
     const legacy = new ProjectRegistry({ adeDir: legacyHome, projectsPath: path.join(legacyHome, "projects.json") } as any);
-    legacy.add(added, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    const record = legacy.add(added, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    legacy.setDisplayName(record.projectId, "My App");
+    fs.mkdirSync(path.join(legacyHome, "project-data"), { recursive: true });
+    fs.writeFileSync(path.join(legacyHome, "project-data", `${record.projectId}.json`), '{"dev":"1","ino":"2"}');
     const current = new ProjectRegistry({ adeDir: currentHome, projectsPath: path.join(currentHome, "projects.json") } as any);
 
+    expect(current.importStrandedSiblingList()).toBe(1);
+    expect(current.findByRootPath(added)).toMatchObject({ displayName: "My App", catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    expect(fs.existsSync(path.join(currentHome, "project-data", `${record.projectId}.json`))).toBe(true);
+    // Removed on purpose afterwards: the stale list never brings it back.
+    current.remove(record.projectId);
+    expect(current.importStrandedSiblingList()).toBe(0);
     expect(current.findByRootPath(added)).toBeNull();
-    expect(current.findInSiblingHomeRegistry(added)).toEqual({ catalogVisibility: "recent", registrationSource: "cli-explicit" });
-    expect(current.findInSiblingHomeRegistry(never)).toBeNull();
-    // Removed from this list on purpose: the stale copy does not bring it back.
-    current.remove(current.add(added).projectId);
-    expect(current.findInSiblingHomeRegistry(added)).toBeNull();
-    // Once `.ade` is the link to `.daex` there is one list, not two.
-    fs.rmSync(legacyHome, { recursive: true });
-    createTestDirectoryLink(currentHome, legacyHome);
-    expect(current.findInSiblingHomeRegistry(added)).toBeNull();
   });
 
   it.each([

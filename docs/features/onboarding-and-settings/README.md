@@ -382,10 +382,13 @@ Renderer components are under `renderer/components/`.
   `project_not_registered`, registering nothing. The CLI prints how to add it
   and never retries on an in-process brain. With `--socket` and an inherited
   `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
-  warns which one it uses. A folder listed in the `projects.json` under the
-  home's other name (`~/.ade` beside a real `~/.daex`, left by a move that
-  failed on Windows) is registered as it was listed there
-  (`findInSiblingHomeRegistry`); that file is only read.
+  warns which one it uses.
+- **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
+  real folders (a move that failed on Windows), the brain at start copies the
+  other name's `projects.json` records this list lacks, whole, with their
+  database records, and touches no project folder
+  (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
+  makes it once, so a project removed later stays removed.
 - **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
   every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
   installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
