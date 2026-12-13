@@ -69,6 +69,7 @@ import {
 import { isRemoteWorkFileOp, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
@@ -7133,10 +7134,11 @@ async function runTool(args: {
         cwd: runtime.projectRoot,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
+        // `open -a` hands this environment to the app it starts.
+        env: guiAppLaunchEnv({
           ...process.env,
           ...(options?.env ?? {}),
-        },
+        }),
       });
       let stdout = "";
       let stderr = "";

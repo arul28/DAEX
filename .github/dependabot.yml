@@ -7,6 +7,15 @@
 #   (production apps/workers/published SDKs) and GitHub Actions.
 # - Bucket 3 (DAEX BOT): daily external API / partner check.
 #
+# One npm block covers every lockfile through `directories`, so a group opens a
+# single PR across all of them (one `typescript` bump, not one per lockfile).
+# Every outdated dependency lands in a group: Dependabot opens an individual PR
+# only for a dependency no group matches, and the catch-all groups below match
+# everything. A dependency goes to the FIRST group it matches, so the order of
+# `groups` matters. At most 8 version-update PRs are open at once (7 npm + 1
+# Actions); a group past the limit waits for a slot. Security-update PRs stay
+# individual and have their own limit.
+#
 # Intentionally omitted:
 # - Throwaway/non-production dirs: packages/demo, evals/ade-mcp,
 #   scripts/perf-animation-lab.
@@ -17,15 +26,24 @@
 version: 2
 
 updates:
-  # Main Electron desktop app (standalone lockfile).
   - package-ecosystem: "npm"
-    directory: "/apps/desktop"
+    directories:
+      # Root npm workspaces (Cloudflare Workers: account-directory,
+      # password-key-service, push-relay, tunnel-relay, webhook-relay) sharing
+      # /package-lock.json.
+      - "/"
+      # Standalone lockfiles.
+      - "/apps/desktop"
+      - "/apps/ade-cli"
+      - "/apps/web"
+      - "/packages/chat-ui"
+      - "/packages/sdk"
     schedule:
       interval: "weekly"
       day: "saturday"
       time: "21:00"
       timezone: "America/New_York"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 7
     labels:
       - "dependencies"
     # Bucket 1 (agent-tool-pins.yml) owns all 8 AI provider SDKs: it runs daily,
@@ -43,145 +61,69 @@ updates:
       - dependency-name: "@microsoft/copilot-sdk"
       - dependency-name: "@muse-code/sdk"
     groups:
-      sentry:
+      # The platform runtimes, down to wrangler: each gets its own PR for
+      # every update type, so their release notes and breaking changes are
+      # reviewed on their own.
+      electron:
         patterns:
-          - "@sentry/*"
-      minor-and-patch:
-        patterns:
-          - "*"
-        exclude-patterns:
-          - "@sentry/*"
           - "electron"
+      electron-builder:
+        patterns:
           - "electron-builder"
+      electron-updater:
+        patterns:
           - "electron-updater"
+      # react and react-dom must move together.
+      react:
+        patterns:
           - "react"
           - "react-dom"
+      vite:
+        patterns:
           - "vite"
-          - "monaco-editor"
-          - "shiki"
-        update-types:
-          - "minor"
-          - "patch"
-
-  # DAEX CLI & runtime (standalone lockfile).
-  - package-ecosystem: "npm"
-    directory: "/apps/ade-cli"
-    schedule:
-      interval: "weekly"
-      day: "saturday"
-      time: "21:00"
-      timezone: "America/New_York"
-    open-pull-requests-limit: 10
-    labels:
-      - "dependencies"
-    ignore:
-      - dependency-name: "@anthropic-ai/claude-agent-sdk"
-      - dependency-name: "@openai/codex"
-      - dependency-name: "@opencode/cli"
-      - dependency-name: "@opencode/client"
-      - dependency-name: "@cursor/sdk"
-      - dependency-name: "@factory/droid-sdk"
-      - dependency-name: "@microsoft/copilot-sdk"
-      - dependency-name: "@muse-code/sdk"
-    groups:
-      sentry:
+      wrangler:
         patterns:
-          - "@sentry/*"
-      minor-and-patch:
-        patterns:
-          - "*"
-        exclude-patterns:
-          - "@sentry/*"
-        update-types:
-          - "minor"
-          - "patch"
-
-  # Root npm workspaces (Cloudflare Workers: account-directory,
-  # password-key-service, push-relay, tunnel-relay, webhook-relay) sharing
-  # /package-lock.json.
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "saturday"
-      time: "21:00"
-      timezone: "America/New_York"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    groups:
-      sentry:
-        patterns:
-          - "@sentry/*"
-      minor-and-patch:
-        patterns:
-          - "*"
-        exclude-patterns:
-          - "@sentry/*"
           - "wrangler"
+      sentry:
+        patterns:
+          - "@sentry/*"
+      # Matched by name, not `dependency-type: development`: apps/desktop
+      # bundles its UI libraries as devDependencies, and those belong in
+      # major-libraries.
+      major-dev-tooling:
+        patterns:
+          - "typescript"
+          - "vitest"
+          - "@vitest/*"
+          - "@types/*"
+          - "@typescript-eslint/*"
+          - "eslint*"
+          - "tsup"
+          - "tsx"
+          - "esbuild"
+          - "jsdom"
+          - "concurrently"
+          - "cross-env"
+          - "wait-on"
+          - "postject"
+          - "@vitejs/*"
+          - "postcss*"
+          - "autoprefixer"
+          - "tailwindcss*"
+          - "@tailwindcss/*"
+          - "prettier*"
+          - "@testing-library/*"
+          - "@electron/*"
+          - "babel-plugin-*"
+          - "@cloudflare/workers-types"
+          - "@cloudflare/vitest-pool-workers"
         update-types:
-          - "minor"
-          - "patch"
-
-  # Marketing web app (standalone lockfile).
-  - package-ecosystem: "npm"
-    directory: "/apps/web"
-    schedule:
-      interval: "weekly"
-      day: "saturday"
-      time: "21:00"
-      timezone: "America/New_York"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    groups:
-      minor-and-patch:
+          - "major"
+      major-libraries:
         patterns:
           - "*"
-        exclude-patterns:
-          - "react"
-          - "react-dom"
-          - "vite"
         update-types:
-          - "minor"
-          - "patch"
-
-  # Published @daex-dev/chat-ui package (standalone lockfile).
-  - package-ecosystem: "npm"
-    directory: "/packages/chat-ui"
-    schedule:
-      interval: "weekly"
-      day: "saturday"
-      time: "21:00"
-      timezone: "America/New_York"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
-        exclude-patterns:
-          - "react"
-          - "react-dom"
-        update-types:
-          - "minor"
-          - "patch"
-
-  # Published @daex-dev/sdk package (standalone lockfile).
-  - package-ecosystem: "npm"
-    directory: "/packages/sdk"
-    schedule:
-      interval: "weekly"
-      day: "saturday"
-      time: "21:00"
-      timezone: "America/New_York"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    ignore:
-      - dependency-name: "@cursor/sdk"
-    groups:
+          - "major"
       minor-and-patch:
         patterns:
           - "*"
@@ -197,7 +139,7 @@ updates:
       day: "saturday"
       time: "21:00"
       timezone: "America/New_York"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     labels:
       - "dependencies"
     groups:

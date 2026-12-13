@@ -22,6 +22,7 @@ import {
   sha512Base64,
 } from "../lib/releaseAssets";
 import { resolveDefaultDesktopAppName } from "./doctor";
+import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
 
 export { DEFAULT_ADE_RELEASE_REPO, manifestNameForPlatform, sha512Base64 };
 
@@ -370,11 +371,14 @@ export function launchDesktopApp(
   appPath: string,
   platform: NodeJS.Platform = process.platform,
 ): void {
+  // The installed CLI runs the app binary as Node; the app must not start as one.
+  const env = guiAppLaunchEnv();
   const child = platform === "darwin"
-    ? spawn("open", [appPath], { detached: true, stdio: "ignore" })
+    ? spawn("open", [appPath], { detached: true, stdio: "ignore", env })
     : spawn(appPath, [], {
       detached: true,
       stdio: "ignore",
+      env,
       // Hides a stray *console* window, not the app's own GUI window -- an
       // Electron app never creates the former, so this is free insurance and
       // keeps every spawn in the repo consistent with the windowsHide rule.
