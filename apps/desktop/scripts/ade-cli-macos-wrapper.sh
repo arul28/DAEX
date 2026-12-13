@@ -52,7 +52,8 @@ default_daex_home() {
         printf '%s' "$USER_HOME/$1"
       fi
     elif [ -d "$USER_HOME/$2" ] && [ ! -L "$USER_HOME/$2" ] \
-      && ! home_holds_state "$USER_HOME/$1" && home_holds_state "$USER_HOME/$2"; then
+      && { { ! home_holds_state "$USER_HOME/$1" && home_holds_state "$USER_HOME/$2"; } \
+        || { [ ! -f "$USER_HOME/$1/projects.json" ] && [ -f "$USER_HOME/$2/projects.json" ]; }; }; then
       printf '%s' "$USER_HOME/$2"
     else
       printf '%s' "$USER_HOME/$1"

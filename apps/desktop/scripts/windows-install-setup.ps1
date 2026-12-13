@@ -199,7 +199,11 @@ function Resolve-ChannelAdeHome([string]$Channel) {
     $legacyItem = if ($legacyExists) { Get-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue } else { $null }
     $primaryIsReal = $primaryItem -and -not ($primaryItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
     $legacyIsReal = $legacyItem -and -not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
-    if ($primaryIsReal -and $legacyIsReal -and -not (& $holdsState $primaryPath) -and (& $holdsState $legacyPath)) {
+    # Mirrors chooseMachineHomeDirName: a real legacy home wins when only it
+    # holds the machine's state, or only it holds the project list.
+    $hasProjects = { param([string]$Dir) Test-Path -LiteralPath (Join-Path $Dir "projects.json") }
+    $legacyHoldsMore = ((-not (& $holdsState $primaryPath)) -and (& $holdsState $legacyPath)) -or ((-not (& $hasProjects $primaryPath)) -and (& $hasProjects $legacyPath))
+    if ($primaryIsReal -and $legacyIsReal -and $legacyHoldsMore) {
       return $legacyPath
     }
     if ($primaryIsReal -or -not $legacyIsReal) {
