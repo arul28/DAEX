@@ -286,10 +286,11 @@ function tokenizeCommandWords(
       i += 1;
       continue;
     }
-    if (ch === "`" || (ch === "$" && source[i + 1] === "(")) {
+    // cmd expands neither `$` nor a backtick; its `%NAME%` is caught above.
+    if (dialect !== "cmd" && (ch === "`" || (ch === "$" && source[i + 1] === "("))) {
       hasUnsafeExpansion = true;
     }
-    if (ch === "$" && i + 1 < source.length && /[A-Za-z_{]/.test(source[i + 1]!)) {
+    if (dialect !== "cmd" && ch === "$" && i + 1 < source.length && /[A-Za-z_{]/.test(source[i + 1]!)) {
       hasUnsafeExpansion = true;
     }
     if (quote === '"') {

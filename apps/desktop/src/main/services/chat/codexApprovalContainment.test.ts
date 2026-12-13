@@ -211,6 +211,7 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
       `pwsh -NoProfile -Command "Get-Content ./README.md -Encoding utf8"`,
       `pwsh -NoProfile -Command "Set-Location -LiteralPath src; Get-Content a.ts"`,
       `rg -F "std::string" src`,
+      `rg '$schema' src`,
     ]) {
       expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(true);
     }
