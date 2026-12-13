@@ -149,6 +149,15 @@
 .ade-ig-hero-panel .ade-ig-account-id span { color: inherit; opacity: 0.75; }
 .ade-ig-hero-panel .ade-ig-avatar { color: inherit; background: rgba(255, 255, 255, 0.18); }
 .ade-ig-hero[data-light="true"] .ade-ig-hero-panel .ade-ig-avatar { background: rgba(16, 21, 28, 0.07); }
+[data-integration="appstore"] .ade-ig-hero-panel .ade-ig-account-id :is(b, span) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+[data-integration="appstore"] .ade-ig-hero-panel .ade-modern-btn[data-variant="ghost"] {
+  color: inherit;
+  opacity: 1;
+}
 .ade-ig-hero-panel-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* A few facts and the top-bar switch along the bottom. */

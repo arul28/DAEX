@@ -3275,4 +3275,148 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("confirms redacted password text input in an isolated tab via private before/after equality without leaking the value", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-private-input-"));
+    const typedValue = "example-password-one";
+    let fieldValue = "";
+    let acceptTyping = true;
+    const seenSalts: string[] = [];
+
+    const makeSnapshot = () => ({
+      url: "https://auth.test/login",
+      title: "Sign in",
+      capturedAt: "2026-12-12T00:00:00.000Z",
+      viewport: { x: 0, y: 0, width: 1280, height: 800 },
+      scroll: { x: 0, y: 0 },
+      elementCount: 1,
+      elements: [{
+        index: 1,
+        tagName: "input",
+        role: "textbox",
+        label: "Password",
+        text: null,
+        value: null,
+        placeholder: null,
+        selector: "input#password",
+        testId: null,
+        href: null,
+        disabled: false,
+        frame: { x: 20, y: 40, width: 240, height: 32 },
+        center: { x: 140, y: 56 },
+      }],
+      focusKey: "input|textbox|password|Password|input#password",
+      textKey: "abcdef01:7",
+    });
+
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
+        fieldValue += params.text;
+        return {};
+      }
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+        const match = /\)\((\{[\s\S]*\})\)$/.exec(params.expression);
+        if (match) {
+          const payload = JSON.parse(match[1]!) as { inputProbeSalt?: string; clear?: boolean; locate?: unknown };
+          if (payload.inputProbeSalt) seenSalts.push(payload.inputProbeSalt);
+          const beforeVal = fieldValue;
+          if (payload.clear) fieldValue = "";
+          const digest = payload.inputProbeSalt
+            ? `${payload.inputProbeSalt}:${beforeVal.length}:${Buffer.from(beforeVal).toString("hex")}`
+            : undefined;
+          const snap = makeSnapshot();
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                snapshot: snap,
+                target: payload.locate ? snap.elements[0] : null,
+                focusKeyAfterLocate: payload.locate ? snap.focusKey : undefined,
+                scrolledIntoView: false,
+                targetReachable: true,
+                ...(payload.inputProbeSalt
+                  ? { inputState: { elementKey: snap.focusKey, valueDigest: digest } }
+                  : {}),
+                error: null,
+              },
+            },
+          };
+        }
+      }
+      return {};
+    });
+
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockImplementation((name: string) => (
+      name === "downloads" ? "/Users/test/Downloads" : tempDir
+    ));
+    const service = createBuiltInBrowserService({
+      onEvent: collector.onEvent,
+    });
+    try {
+      const opened = await service.navigate({
+        url: "https://auth.test/login",
+        newTab: true,
+        isolated: true,
+        profile: "auth-check",
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+      });
+      const tabId = opened.targetTabId!;
+
+      const typed = await service.typeText({
+        tabId,
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+        text: typedValue,
+        waitAfterMs: 0,
+      });
+
+      expect(typed.effect).toEqual({ status: "observed", reason: "the input value changed" });
+      // Baseline and post-action observe shared one ephemeral per-action salt.
+      expect(seenSalts).toHaveLength(2);
+      expect(seenSalts[0]).toBe(seenSalts[1]);
+      // Neither the returned payload nor the persisted observation JSON leaks the typed value or digest.
+      expect(JSON.stringify(typed)).not.toContain(typedValue);
+      expect(JSON.stringify(typed)).not.toContain("valueDigest");
+      expect(JSON.stringify(typed)).not.toContain("inputState");
+      const jsonPath = typed.observation?.filePath?.replace(/\.png$/, ".json");
+      expect(jsonPath).toBeTruthy();
+      const persisted = fs.readFileSync(jsonPath!, "utf8");
+      expect(persisted).not.toContain(typedValue);
+      expect(persisted).not.toContain("valueDigest");
+      expect(persisted).not.toContain("inputState");
+
+      // `fill` on the redacted password input compares the pre-clear value against the post-fill value.
+      const replacementValue = "example-password-two";
+      const filled = await service.fill({
+        tabId,
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+        selector: "input#password",
+        value: replacementValue,
+        waitAfterMs: 0,
+      });
+      expect(filled.effect).toEqual({ status: "observed", reason: "the input value changed" });
+      expect(JSON.stringify(filled)).not.toContain(replacementValue);
+
+      // When typing is dropped (no value change), effect stays unconfirmed.
+      acceptTyping = false;
+      const dropped = await service.typeText({
+        tabId,
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+        text: "ignored-keystrokes",
+        waitAfterMs: 0,
+      });
+      expect(dropped.effect).toEqual({ status: "unconfirmed", reason: "nothing on screen changed" });
+      expect(seenSalts).toHaveLength(6);
+      expect(seenSalts[4]).toBe(seenSalts[5]);
+      expect(seenSalts[4]).not.toBe(seenSalts[0]);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

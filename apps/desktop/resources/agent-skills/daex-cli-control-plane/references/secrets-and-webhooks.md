@@ -23,6 +23,7 @@ and never copy output that could hold one into chat or a log.
 daex secrets list --text                 # names, where each lives, never a value
 daex secrets exec -- npm run deploy      # every secret in the environment
 daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe customers list --api-key "$STRIPE_API_KEY"'
+daex secrets exec --raw --cwd apps/web -- npm run print-config   # in that folder (this project or a lane only); masked stdout only, stderr to stderr, exit code kept
 daex secrets set STRIPE_API_KEY --value sk_...      # this project, every computer
 printf %s "$TOKEN" | daex secrets set TOKEN --stdin
 daex secrets set TOKEN --value-file token.txt

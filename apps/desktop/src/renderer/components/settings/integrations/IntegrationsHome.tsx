@@ -467,8 +467,16 @@ export function IntegrationsHome({
     }
     if (activeTab === "popular") return [{ label: null, rows: allRows.filter((row) => row.popular) }];
     if (activeTab === "connected") return [{ label: null, rows: visibleConnectedRows }];
+    if (activeTab === "mac" && macApps.hosts.length === 1) {
+      const host = macApps.hosts[0]!;
+      const rows = allRows.filter((row) => row.category === "mac");
+      return [
+        { label: CATEGORY_LABELS.mac, rows: rows.filter((row) => !row.key.startsWith("mac:")) },
+        { label: host.isThisMachine ? "On this Mac" : "On " + host.name, rows: rows.filter((row) => row.key.startsWith("mac:")) },
+      ];
+    }
     return [{ label: CATEGORY_LABELS[activeTab], rows: allRows.filter((row) => row.category === activeTab) }];
-  }, [allRows, visibleConnectedRows, needle, activeTab]);
+  }, [allRows, visibleConnectedRows, needle, activeTab, macApps.hosts]);
   const shownGroups = groups.filter((group) => group.rows.length > 0);
 
   const connectedPreview = useMemo(() => {

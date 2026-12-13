@@ -242,6 +242,13 @@ export function ThreadCommentLayer({
   // ── Find every comment's text again ──
   const resolvedRef = useRef<Resolved[]>([]);
   const resolveAll = useCallback(() => {
+    if (commentsRef.current.length === 0) {
+      if (resolvedRef.current.length > 0) {
+        resolvedRef.current = [];
+        setResolved([]);
+      }
+      return;
+    }
     const root = rootRef.current;
     if (!root) return;
     const previous = new Map(resolvedRef.current.map((entry) => [entry.comment.id, entry]));
@@ -322,7 +329,12 @@ export function ThreadCommentLayer({
   }, [comments.length, contentRef, resolveAll]);
 
   // ── Margin width: the free space right of the column ──
+  const hasComments = comments.length > 0;
   useLayoutEffect(() => {
+    if (!hasComments) {
+      setMarginWidth((current) => (current === 0 ? current : 0));
+      return undefined;
+    }
     const scroll = scrollRef.current;
     const content = contentRef.current;
     if (!scroll || !content) return undefined;
@@ -339,7 +351,7 @@ export function ThreadCommentLayer({
     observer.observe(scroll);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [contentRef, scrollRef]);
+  }, [contentRef, hasComments, scrollRef]);
 
   // ── Paint highlights ──
   const layerId = useId();
@@ -564,7 +576,7 @@ export function ThreadCommentLayer({
   // ── Margin card layout: each card at its anchor's height, pushed down past the one above ──
   const cardLayout = useMemo(() => {
     const content = contentRef.current;
-    if (!marginMode || !content) return [];
+    if (!marginMode || !content || !resolved.length) return [];
     const contentTop = content.getBoundingClientRect().top;
     const zoom = cssZoomOf(content);
     const placed: Array<{ comment: ChatThreadComment; top: number }> = [];

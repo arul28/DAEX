@@ -267,7 +267,7 @@ describe("runAppleLocalRelease", () => {
     expect(prebuildCall?.args).toEqual(expect.arrayContaining(["prebuild", "--platform", "ios", "--no-install"]));
   });
 
-  it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", () => {
+  it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", async () => {
     // Fallback diagnostic path (no fixed keyword match) must still redact raw PEM material
     const fallback = diagnoseAppleReleaseError(`Unexpected compiler error:\n${FAKE_PEM}`, "archive");
     expect(fallback).toContain("[private key]");
@@ -285,7 +285,7 @@ describe("runAppleLocalRelease", () => {
     expect(sanitized.ASC_PRIVATE_KEY).toBeUndefined();
     expect(sanitized.ASC_WEB_PASSWORD).toBeUndefined();
 
-    const keys = resolveProjectKeysForRoot("/Volumes/Dev/MyApp/.ade/worktrees/lane-123");
+    const keys = await resolveProjectKeysForRoot("/Volumes/Dev/MyApp/.ade/worktrees/lane-123");
     expect(keys).toContain("local:/volumes/dev/myapp");
     expect(keys).toContain("local:/volumes/dev/myapp/.ade/worktrees/lane-123");
 
@@ -333,7 +333,7 @@ describe("apple release --dry-run preflight", () => {
     await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { readCredential }));
     await runAppleLocalRelease({ dryRun: true, team: "Acme Mobile" }, makeBaseDeps(root, { readCredential }));
     expect(seen[0]?.teamSelector).toBeNull();
-    expect(seen[0]?.projectKeys).toEqual(resolveProjectKeysForRoot(root));
+    expect(seen[0]?.projectKeys).toEqual(await resolveProjectKeysForRoot(root));
     expect(seen[1]?.teamSelector).toBe("Acme Mobile");
   });
 });

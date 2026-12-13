@@ -222,7 +222,10 @@ A session can carry issues without a lane (`session_linear_issues`, through
 `lane_linear_issue_links` (source `chat_attach`), never replacing the primary. At
 agent start the issues go to a context file and the agent gets
 `ADE_LINEAR_ISSUE_IDS` and `ADE_LINEAR_CONTEXT_FILE` (no Linear credentials
-needed). On PR open, session issues link to the PR.
+needed). When `ADE_LINEAR_ISSUE_IDS` is missing, a `daex linear` write that needs
+the session's issue reads `listLinearIssuesForSession` once: one attached issue
+is used, several are refused with their ids. On PR open, session issues link to
+the PR.
 
 ## Batch launch
 

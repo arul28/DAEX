@@ -329,8 +329,11 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
     return .savedProjects
   }
   if inputs.focusedState == .connected || inputs.anyFleetMachineLive { return nil }
+  // Connections establish quietly in the background while project cards stay
+  // immediately tappable; never push the project grid down with a hoppy
+  // "Connecting to <machine>…" card when cards are already on screen.
   if inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting {
-    return .connecting(machineName: inputs.focusedMachineName)
+    return nil
   }
   // A failed connect names its computer even before the phone saved a
   // pairing (an Open from a project's sheet), so the line matches the header.

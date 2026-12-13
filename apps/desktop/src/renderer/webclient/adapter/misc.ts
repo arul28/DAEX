@@ -1153,7 +1153,8 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     localhost: { probePort: async () => false } as AdeNamespace<"localhost">,
     tests: createTestStubs() as AdeNamespace<"tests">,
     computerUse: createComputerUseNamespace(infra),
-    iosSimulator: createAppleDeviceNamespace(call, appleEndpointReader(client)),
+    iosSimulator: guardPinnedMembers(createAppleDeviceNamespace(call, appleEndpointReader(client)),
+      "iosSimulator", { clearSpendConsent: 1 }, infra),
     androidEmulator: createAndroidDeviceNamespace(call, appleEndpointReader(client)),
     builtInBrowser: {
       ...createNativeUnavailableNamespace(),

@@ -110,7 +110,8 @@ daex proof publish --pr <number|url> --in-body
 
 ### Other commands
 
-- `daex proof list [--owner-kind …] [--owner-id …] [--limit n]`: the inferred owner's proof; `--text` leads with the scope the runtime authorized.
+- `daex proof list [--owner-kind …] [--owner-id …] [--limit n]`: the inferred owner's proof; `--text` leads with the scope the runtime authorized. Rows carry `filePath`, the stored file on the brain's machine (inside the artifacts folder), when it exists.
+- A filing command that fails (`attach`, `capture`, `record`) prints its JSON details (`ok: false`, the reason) on stdout and one line on stderr, and exits 1.
 - `daex proof record --seconds <n>` (1–120): records the lane's Mac Desktop display and files a demo; refused with no display unless `--real-screen`.
 - `daex proof step "<text>" [--focus x,y,w,h]`: a caption (≤ 60 chars) and optional camera focus for every recording running on the caller's lane.
 - `daex proof review <id>`: see [below](#checking-a-demo-daex-proof-review).

@@ -1038,7 +1038,11 @@ describe("explicit provider-thread continuity recovery", () => {
           yield { type: "result", subtype: "success", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } };
           return;
         }
-        if (streamError) throw new Error(streamError);
+        // The auto-recovery rebuild starts a fresh query (no redundant
+        // `setPermissionMode` call when mode matches), so the simulated second
+        // loss surfaces on the stream.
+        const secondLossError = streamError ?? permissionModeError;
+        if (secondLossError) throw new Error(secondLossError);
         yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
       })()),
       close: vi.fn(),

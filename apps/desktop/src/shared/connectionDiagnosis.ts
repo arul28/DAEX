@@ -63,15 +63,31 @@ export function describeHostStall(
         : `${BRAND.NAME} there stopped responding for ${formatSeconds(stall.durationMs)} and restarted itself.`,
     };
   }
-  const load = stall.loadAverage1m;
-  const cores = stall.cpuCount;
-  const overloaded = typeof load === "number" && typeof cores === "number" && load > cores;
+  const overload = hostStallOverload(stall);
   return {
     title: `${machine} froze for ${formatSeconds(stall.durationMs)}${when}`,
-    detail: overloaded
-      ? `Its CPU is overloaded (load ${Math.round(load)} on ${cores} cores).`
+    detail: overload
+      ? `Its CPU is overloaded (load ${overload.load} on ${overload.cores} cores).`
       : `${BRAND.NAME} on ${machine} was too busy to answer.`,
   };
+}
+
+/** The load and cores of a freeze whose CPU was overloaded (load above the core count), else null. */
+function hostStallOverload(stall: Pick<SyncHostStall, "loadAverage1m" | "cpuCount">): { load: number; cores: number } | null {
+  const load = stall.loadAverage1m;
+  const cores = stall.cpuCount;
+  return typeof load === "number" && typeof cores === "number" && load > cores ? { load: Math.round(load), cores } : null;
+}
+
+/**
+ * A freeze's cause in a word or two, for a row in a short history, read in
+ * the same order as {@link describeHostStall}: "folder wait", "restarted",
+ * "CPU 21/8", "busy".
+ */
+export function hostStallShortCause(stall: Pick<SyncHostStall, "loadAverage1m" | "cpuCount" | "restarted" | "blockedPath">): string {
+  if (stall.restarted) return stall.blockedPath ? "folder wait" : "restarted";
+  const overload = hostStallOverload(stall);
+  return overload ? `CPU ${overload.load}/${overload.cores}` : "busy";
 }
 
 export type HostStorageWaitSummary = {

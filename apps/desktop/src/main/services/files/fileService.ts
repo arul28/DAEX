@@ -1316,7 +1316,15 @@ export function createFileService({
     },
 
     async readHarnessArtifact(args: FilesReadHarnessArtifactArgs): Promise<HarnessArtifactContent> {
-      return await readAllowedHarnessArtifact(args.path);
+      if (!projectRoot || !args?.sessionId || !args.workspaceId) {
+        throw new Error("Open this artifact from its original project chat.");
+      }
+      // Resolve only project lanes, never an external filesystem workspace.
+      const lane = laneService.resolveWorkspaceById(args.workspaceId);
+      if (!lane.laneId || lane.laneId !== args.workspaceId) throw new Error("Unknown chat workspace.");
+      return await readAllowedHarnessArtifact(args.path, {
+        owner: { projectRoot, laneRoot: lane.rootPath, laneId: lane.laneId, sessionId: args.sessionId },
+      });
     },
 
     isExternalWorkspaceRoot(rootPath: string): boolean {

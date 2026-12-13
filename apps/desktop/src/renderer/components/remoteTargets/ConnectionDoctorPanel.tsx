@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
 import { SANS_FONT } from "../lanes/laneDesignTokens";
 import { machineErrorText } from "../../lib/machineErrorText";
+import { formatSubagentDurationMs } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import type {
   RemoteRuntimeDoctorCheck,
@@ -16,7 +17,8 @@ import {
   type DiagnosisState,
 } from "./DiagnosisRows";
 import { HostReachabilitySection } from "./HostReachabilityCheck";
-import { HostStallNote } from "./HostStallNote";
+import { HOST_STALL_NOTE_WINDOW_MS, HostStallNote } from "./HostStallNote";
+import { recentHostStalls, recordHostStall } from "../../lib/hostStallToast";
 import { BRAND } from "../../../shared/brand";
 
 const wrapStyle: CSSProperties = { gap: 14, padding: "14px 16px" };
@@ -61,6 +63,12 @@ function failureLabel(failure: RemoteRuntimeDoctorFailure | undefined): string |
     default:
       return null;
   }
+}
+
+function formatStallTime(endedAt: number): string {
+  const at = new Date(endedAt);
+  const sameDay = at.toDateString() === new Date().toDateString();
+  return at.toLocaleString(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
 const DIAGNOSIS_STATE: Record<NonNullable<RemoteRuntimeDoctorResult["diagnosis"]>["tone"], DiagnosisState> = {
@@ -110,6 +118,8 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
       try {
         const next = await window.ade.remoteRuntime.runDoctor(machineId);
         if (cancelled) return;
+        // The freeze this check found joins the machine's short history.
+        recordHostStall([machineId], next.hostStall);
         setResult(next);
       } catch (err) {
         if (cancelled) return;
@@ -123,6 +133,9 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
     };
   }, [machineId]);
 
+  // The freeze the note above already tells is not listed again.
+  const noted = result?.hostStall && Date.now() - result.hostStall.endedAt <= HOST_STALL_NOTE_WINDOW_MS ? result.hostStall : null;
+  const pastStalls = recentHostStalls(machineId, { except: noted });
   const checks = result?.checks ?? null;
   const sortedChecks = checks
     ? [...checks].sort((left, right) => Number(right.ok) - Number(left.ok))
@@ -147,6 +160,25 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
       ) : null}
 
       <HostStallNote stall={result?.hostStall} machineName={machineName} />
+
+      {/* The last few freezes: one row each, time · cause · how long. */}
+      {pastStalls.length > 0 ? (
+        <div style={{ display: "grid", gap: 8 }}>
+          <DiagnosisSectionHead label="Recent freezes" />
+          <DiagnosisList label="Recent freezes">
+            {pastStalls.map((stall) => (
+              <DiagnosisRow
+                key={stall.endedAt}
+                state="warning"
+                label={formatStallTime(stall.endedAt)}
+                detail={stall.cause}
+                meta={formatSubagentDurationMs(stall.durationMs)}
+                tooltip={new Date(stall.endedAt).toLocaleString()}
+              />
+            ))}
+          </DiagnosisList>
+        </div>
+      ) : null}
 
       {/* An empty route list under a verdict that already says why adds nothing. */}
       {!loading && !error && checks && (checks.length > 0 || !result?.diagnosis) ? (
