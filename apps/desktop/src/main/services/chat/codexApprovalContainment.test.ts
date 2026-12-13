@@ -159,6 +159,14 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >out.txt 2>&1")).toBe(true);
   });
 
+  // A `cd` that fails (or never runs) leaves the shell where it was, so a
+  // relative path after it must stay inside from both directories.
+  it("checks paths after a cd from the directory it may not have left", () => {
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd missing/deep ; cat ../../x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "false && cd app/src ; cat ../../x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "bash -lc \"sl status -m\"")).toBe(true);
+  });
+
   // The approval does not say which shell runs the command. Bash reads
   // `C:\Users\x` as `C:Usersx`; PowerShell and cmd run the absolute path.
   it.skipIf(process.platform !== "win32")("refuses Windows path spellings that leave the root", () => {
@@ -189,6 +197,13 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
       SANDBOX, path.join(SANDBOX, "app"), null, "Set-Location .. ; Set-Location .. ; type x",
     )).toBe(false);
     const inside = path.join(SANDBOX, "src", "a.ts");
+    for (const command of [
+      `pwsh -NoProfile -Command "Get-Content ./README.md -Encoding utf8"`,
+      `pwsh -NoProfile -Command "Set-Location -LiteralPath src; Get-Content a.ts"`,
+      `rg -F "std::string" src`,
+    ]) {
+      expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(true);
+    }
     expect(codexCommandApprovalStaysWithinRoot(
       SANDBOX, SANDBOX, null, `powershell.exe -NoProfile -Command "Get-Content ${inside}"`,
     )).toBe(true);
