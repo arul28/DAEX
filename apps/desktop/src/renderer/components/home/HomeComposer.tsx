@@ -31,6 +31,8 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer } from "../chat/AgentChatComposer";
+import { AdeCloudTray } from "../chat/AdeCloudComposerParts";
+import { adeCloudAccountBlock, runAdeCloudTrayAction } from "../chat/useAdeCloudDraft";
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
 import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/chatAppearance";
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
@@ -391,6 +393,14 @@ export default function HomeComposer({
   // Ignore status belonging to a previous destination while the new machine loads.
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
+  // DAEX Cloud picked while the account can't start a lane (most often a free
+  // plan whose credits wait for GitHub): Work's own tray above the box, with
+  // its one-click way out. The typed draft and files stay; Send unlocks once
+  // the account reads again.
+  const cloudNotice = useMemo(
+    () => (isCloudTarget ? adeCloudAccountBlock(cloudAccount, { newLane: true, personMessage: true }) : null),
+    [cloudAccount, isCloudTarget],
+  );
 
   // The project's lanes on the chosen computer, for the lane menu. DAEX Cloud
   // starts a lane for each chat, and a computer still to connect has none to read.
@@ -692,8 +702,11 @@ export default function HomeComposer({
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
+            sendBlockedReason={cloudNotice?.tone === "blocked" ? cloudNotice.message : null}
             aboveComposerSlot={copyError ? (
               <p role="alert" className="px-1 pb-1 text-left text-[12px] text-red-300">{copyError}</p>
+            ) : cloudNotice ? (
+              <AdeCloudTray notice={cloudNotice} onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} />
             ) : null}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}

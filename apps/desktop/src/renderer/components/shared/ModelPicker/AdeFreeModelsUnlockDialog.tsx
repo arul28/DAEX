@@ -5,13 +5,12 @@ import type { CloudFreeModelsState } from "../../../../shared/adeCloud";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
 import {
   CloudFreeGithubHold,
+  connectGithubForCloud,
   freeModelsLockHold,
-  openGithubSettings,
   useCloudFreeUnlock,
 } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
 import { Banner } from "../../ui/notice";
 import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
-import { markFreePlanGithubHoldStarted } from "../../../onboarding/onboardingAnalytics";
 
 /**
  * The one sheet for a locked ADE Free Model (`CloudFreeModelsState.locked`):
@@ -20,9 +19,10 @@ import { markFreePlanGithubHoldStarted } from "../../../onboarding/onboardingAna
  * connected, or a card is saved with no charge. The rows stay listed; picking
  * one opens this, never the model.
  *
- * "Add a card (no charge)" opens Stripe's page in the browser
- * (`openFreeUnlock`, account level, no pin) and the sheet waits for the card
- * in place: it reads the account again when the window comes back to the
+ * "Connect GitHub" opens GitHub's one-screen Install & Authorize in the
+ * browser, and "Add a card (no charge)" opens Stripe's page
+ * (`openFreeUnlock`, account level, no pin). Either way the sheet waits in
+ * place: it reads the account again when the window comes back to the
  * front, every few seconds for a few minutes, and on "Check again". Once the
  * account reads unlocked it resolves, and the picker goes on to the consent
  * sheet (if the account hasn't said yes) and then picks the model.
@@ -36,7 +36,8 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   const account = useCloudAccount(true);
   const freeModels = account?.freeModels ?? null;
   const lock = freeModels?.locked ?? null;
-  const [waiting, setWaiting] = useState(false);
+  /** What the sheet waits on in the browser: GitHub's page or the card page. */
+  const [waiting, setWaiting] = useState<"github" | "card" | null>(null);
   const doneRef = useRef(false);
   const finish = useCallback((state: CloudFreeModelsState | null) => {
     if (doneRef.current) return;
@@ -80,13 +81,14 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "free-models", toast: false });
   const startCard = () => {
     void addCard().then((outcome) => {
-      if (outcome === "opened") setWaiting(true);
+      if (outcome === "opened") setWaiting("card");
     });
   };
   const connectGithub = () => {
-    markFreePlanGithubHoldStarted();
-    finish(null);
-    openGithubSettings();
+    // In place: GitHub's page opens, the sheet stays, and the connect's own
+    // account read unlocks the models and picks the one asked for.
+    setWaiting("github");
+    connectGithubForCloud("free_models");
   };
 
   const hold = lock ? freeModelsLockHold(lock) : null;
@@ -96,21 +98,29 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   let actions: DialogAction[];
   if (!hold) {
     actions = [notNow];
-  } else if (waiting) {
+  } else if (waiting === "card") {
     actions = [
       { label: "Open the card page again", variant: "link", busy, onClick: startCard },
+      checkAgain,
+      notNow,
+    ];
+  } else if (waiting === "github") {
+    actions = [
+      { label: "Open GitHub again", variant: "link", onClick: () => connectGithubForCloud("free_models") },
       checkAgain,
       notNow,
     ];
   } else if (checking) {
     actions = [checkAgain, notNow];
   } else {
+    // No GitHub yet: connecting is the one click; a card is the other way.
+    const github = hold.reason === "no_github";
     actions = [
-      ...(hold.canUnlockWithCard
-        ? [{ label: "Add a card (no charge)", variant: "primary" as const, icon: <CreditCard />, busy, autoFocus: true, onClick: startCard }]
+      ...(github
+        ? [{ label: "Connect GitHub", variant: "primary" as const, icon: <GithubLogo />, autoFocus: true, onClick: connectGithub }]
         : []),
-      ...(hold.reason === "no_github"
-        ? [{ label: "Connect GitHub", variant: "secondary" as const, icon: <GithubLogo />, onClick: connectGithub }]
+      ...(hold.canUnlockWithCard
+        ? [{ label: "Add a card (no charge)", variant: github ? "secondary" as const : "primary" as const, icon: <CreditCard />, busy, autoFocus: !github, onClick: startCard }]
         : []),
       notNow,
     ];
@@ -133,6 +143,21 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       <div className="min-h-[76px]" aria-live="polite">
         {!hold ? (
           <Banner layout="inline" announce={false} model={{ id: "ade-free-models-unlock-reading", tone: "info", busy: true, title: "Checking your account…", report: false }} />
+        ) : waiting === "github" ? (
+          <Banner
+            layout="inline"
+            announce={false}
+            testId="ade-free-models-unlock-waiting"
+            model={{
+              id: "ade-free-models-unlock-github",
+              tone: "info",
+              icon: <GithubLogo />,
+              busy: true,
+              title: "Finish on GitHub",
+              detail: `Pick your repositories and authorize ${BRAND.NAME} for GitHub in your browser. This moves on by itself.`,
+              report: false,
+            }}
+          />
         ) : waiting ? (
           <Banner
             layout="inline"

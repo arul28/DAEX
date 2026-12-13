@@ -120,7 +120,7 @@ Over DAEX MCP: the `daex` tool takes exactly `--machine cloud` (and `--size`) on
 | out of DAEX Cloud credits | Tell the person. Credits come back on `hours.resetsAt`. A Small computer keeps working: a lane at `--size small` still starts. |
 | DAEX Cloud can't be started by outside agents on the Free plan | Pass the sentence on to the person as it is, and stop. Only a paid plan lets outside agents use DAEX Cloud. |
 | too many of your computers are awake at once | Put a computer you aren't using to sleep (`daex cloud sleep`), then try again. |
-| Free credits need a GitHub account | The person connects GitHub in Settings › Integrations › GitHub. |
+| Connect GitHub to use your free credits | The person presses Connect GitHub where it shows (the cloud meter, the prompt box, Settings › DAEX Cloud): GitHub's one screen picks repositories and authorizes, then the credits turn on. |
 | Your GitHub account is new, so free credits start on | Tell the person the day. They can add a card (no charge) in Settings › DAEX Cloud to start now. Never add one yourself. |
 | This GitHub account already has a free plan | Tell the person. Only a paid plan gives credits here; never make another account. |
 | DAEX couldn't check your GitHub account | Try again in a few minutes. |

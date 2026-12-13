@@ -99,7 +99,7 @@ func cloudCostTiles(
     let value = words.amount(usedMilli)
     tiles.append(CloudTelemetryMeter(key: "run", label: "This period", value: value, detail: "by this computer", spoken: "This period: \(value) by this computer"))
   }
-  if let account {
+  if let account, !account.needsGitHubForFreeCredits {
     let left = account.hoursLeftMilli
     let included = max(1, account.hours.includedMilli)
     let share = Double(left) / Double(included)

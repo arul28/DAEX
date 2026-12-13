@@ -44,6 +44,9 @@ export type GithubAppEnv = CallerTokenEnv & ClerkAccountEnv & {
   GITHUB_APP_TOKEN_KEY?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
+  /** Server-side product analytics (`cloud/analytics.ts`); nothing is sent without a token. */
+  POSTHOG_PROJECT_TOKEN?: string;
+  POSTHOG_HOST?: string;
 };
 
 export type GithubAppRuntime = {

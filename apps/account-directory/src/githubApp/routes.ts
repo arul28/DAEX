@@ -15,10 +15,14 @@ import {
   GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN,
   GITHUB_APP_SIGN_IN_TTL_MS,
   GITHUB_APP_TOKEN_LIMIT_PER_HOUR,
+  githubAppInstallPath,
   type GithubAppAdoptResponse,
   type GithubAppClientKind,
+  type GithubAppClientReturnStatus,
+  type GithubAppConnectMode,
   type GithubAppDisconnectResponse,
   type GithubAppSignInReadResponse,
+  type GithubAppSetupAction,
   type GithubAppSignInStartResponse,
   type GithubAppStatusResponse,
   type GithubAppTokenResponse,
@@ -35,8 +39,10 @@ import {
   type GithubAppRuntime,
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
-import { checkToken, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
-import { confirmPage, connectedPage, failurePage, installedPage, maskEmail, type FailureKind } from "./pages";
+import { captureGithubAppConnect, type GithubAppConnectEvent } from "../cloud/analytics";
+import { GITHUB_APP_SLUG } from "../../../desktop/src/shared/github/githubAppIdentity";
+import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
+import { confirmPage, connectedPage, failurePage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
 import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Base64Url, sha256Hex, signInAad, signInTokensAad, unseal } from "./seal";
 
 export type { GithubAppEnv } from "./grants";
@@ -195,7 +201,7 @@ async function routeRequest(request: Request, env: GithubAppEnv, route: Route | 
   const userId = caller.userId;
   const now = Date.now();
   switch (route.kind) {
-    case "signIn": return handleSignInStart(request, env, rt, userId, now);
+    case "signIn": return handleSignInStart(request, env, rt, userId, now, waitUntil);
     case "signInRead": return handleSignInRead(rt, userId, route.id, now);
     case "token": return handleToken(request, rt, userId, now);
     case "status": return handleStatus(rt, userId);
@@ -253,6 +259,7 @@ function parseReturnTo(raw: unknown, allowedOrigins: readonly string[]): string 
     url.hash = "";
     url.searchParams.delete("githubSignIn");
     url.searchParams.delete("status");
+    url.searchParams.delete("setup");
     return url.toString();
   } catch {
     return false;
@@ -266,7 +273,7 @@ const githubUnavailable = (seconds: number) =>
 // ---------------------------------------------------------------------------
 // Sign-in
 
-async function handleSignInStart(request: Request, env: GithubAppEnv, rt: GithubAppRuntime, userId: string, now: number): Promise<Response> {
+async function handleSignInStart(request: Request, env: GithubAppEnv, rt: GithubAppRuntime, userId: string, now: number, waitUntil?: WaitUntil): Promise<Response> {
   const body = await readBody(request);
   if (body === "too_large") return fail("too_large", "That request is too large.", 413);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -278,30 +285,86 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
     if (parsed === false) return badRequest("The return address must be a page of the DAEX web app.");
     returnTo = parsed;
   }
+  const requested = body.mode === undefined || body.mode === null || body.mode === "auto"
+    ? "auto"
+    : body.mode === "install" || body.mode === "authorize" ? body.mode : null;
+  if (!requested) return badRequest("The mode must be auto, install or authorize.");
   const wait = await overLimit(rt.db, userId, "sign_in", GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN, 10 * 60_000, now);
   if (wait) return rateLimited(wait);
+  const connectMode: GithubAppConnectMode = requested === "install"
+    ? "install_and_auth"
+    : requested === "authorize" ? "oauth_reauth" : await autoConnectMode(rt, userId, now);
 
   const id = `gs_${randomHex(16)}`;
   const state = randomBase64Url(32);
+  // Sealed for every row (the column is required); only a sign-in sends its challenge and verifier.
   const verifier = randomBase64Url(32);
-  const challenge = await sha256Base64Url(verifier);
   const redirectUri = `${new URL(request.url).origin}${GITHUB_APP_PATHS.callback}`;
   const expiresAt = now + GITHUB_APP_SIGN_IN_TTL_MS;
   await rt.db.prepare(`
-    insert into github_app_sign_ins (id, state_hash, user_id, code_verifier_sealed, client_kind, return_to, redirect_uri, status, created_at, expires_at)
-    values (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-  `).bind(id, await sha256Hex(state), userId, await seal(rt.key, verifier, signInAad(id, userId)), client, returnTo, redirectUri, now, expiresAt).run();
+    insert into github_app_sign_ins (id, state_hash, user_id, code_verifier_sealed, client_kind, return_to, redirect_uri, status, created_at, expires_at, connect_mode)
+    values (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+  `).bind(id, await sha256Hex(state), userId, await seal(rt.key, verifier, signInAad(id, userId)), client, returnTo, redirectUri, now, expiresAt, connectMode).run();
 
-  const authorize = new URL(`${rt.config.webBase}/login/oauth/authorize`);
-  authorize.searchParams.set("client_id", rt.config.clientId);
-  authorize.searchParams.set("redirect_uri", redirectUri);
-  authorize.searchParams.set("state", state);
-  authorize.searchParams.set("code_challenge", challenge);
-  authorize.searchParams.set("code_challenge_method", "S256");
-  logGithubApp({ event: "github_app.sign_in_started", userId, client });
-  const response: GithubAppSignInStartResponse = { signInId: id, authorizeUrl: authorize.toString(), expiresAt };
+  let authorize: URL;
+  if (connectMode === "install_and_auth") {
+    // One GitHub screen: pick repositories, install and authorize. GitHub
+    // sends the person to the App's callback URL with `code`,
+    // `installation_id`, `setup_action` and this `state`. No PKCE here.
+    authorize = new URL(`${rt.config.webBase}${githubAppInstallPath(GITHUB_APP_SLUG)}`);
+    authorize.searchParams.set("state", state);
+  } else {
+    authorize = new URL(`${rt.config.webBase}/login/oauth/authorize`);
+    authorize.searchParams.set("client_id", rt.config.clientId);
+    authorize.searchParams.set("redirect_uri", redirectUri);
+    authorize.searchParams.set("state", state);
+    authorize.searchParams.set("code_challenge", await sha256Base64Url(verifier));
+    authorize.searchParams.set("code_challenge_method", "S256");
+  }
+  logGithubApp({ event: "github_app.sign_in_started", userId, client, connectMode, requested });
+  captureGithubAppConnect(env, waitUntil, userId, { step: "started", client, connectMode }, id, now);
+  const response: GithubAppSignInStartResponse = { signInId: id, authorizeUrl: authorize.toString(), expiresAt, connectMode };
   return json(response, 201);
 }
+
+/**
+ * `mode: auto`. A first connect installs: the sign-in alone gives a token
+ * that sees no repository until the App is installed (the "connected, then
+ * 404" trap). An account whose active grant reaches no installation installs
+ * too. An account whose grant needs signing in again, or that GitHub can't be
+ * asked about now, only signs in again: it was connected before, and a client
+ * that then finds no repositories offers GitHub's install page itself.
+ */
+async function autoConnectMode(rt: GithubAppRuntime, userId: string, now: number): Promise<GithubAppConnectMode> {
+  const grant = await loadGrant(rt.db, userId);
+  if (!grant) return "install_and_auth";
+  if (grant.state !== "active") return "oauth_reauth";
+  const outcome = await serveToken(rt, userId, { rejectedSha256: null }, now).catch(() => null);
+  if (outcome?.kind !== "token") return "oauth_reauth";
+  const installs = await countUserInstallations(rt.config, outcome.token.accessToken);
+  return installs.ok && installs.count === 0 ? "install_and_auth" : "oauth_reauth";
+}
+
+/** `returned` and `connected` for a sign-in row: closed values only (`cloud/analytics.ts`). */
+function captureConnectStep(
+  env: GithubAppEnv,
+  waitUntil: WaitUntil | undefined,
+  row: SignInRow,
+  step: "returned" | "connected",
+  status?: GithubAppConnectEvent["status"],
+): void {
+  captureGithubAppConnect(env, waitUntil, row.user_id, {
+    step,
+    client: row.client_kind,
+    connectMode: row.connect_mode,
+    status,
+    setupAction: row.setup_action,
+  }, row.id, Date.now());
+}
+
+const SETUP_ACTIONS = new Set<GithubAppSetupAction>(["install", "update", "request"]);
+const parseSetupAction = (raw: string | null): GithubAppSetupAction | null =>
+  raw && SETUP_ACTIONS.has(raw as GithubAppSetupAction) ? raw as GithubAppSetupAction : null;
 
 type SignInRow = {
   id: string;
@@ -311,12 +374,14 @@ type SignInRow = {
   return_to: string | null;
   redirect_uri: string;
   status: "pending" | "exchanging" | "confirming" | "done" | "failed" | "expired";
-  result_code: "ok" | "denied" | "error" | null;
+  result_code: "ok" | "denied" | "error" | "requested" | null;
   github_login: string | null;
   github_user_id: number | null;
   tokens_sealed: string | null;
   confirm_hash: string | null;
   expires_at: number;
+  connect_mode: GithubAppConnectMode;
+  setup_action: GithubAppSetupAction | null;
 };
 
 async function handleSignInRead(rt: GithubAppRuntime, userId: string, id: string, now: number): Promise<Response> {
@@ -327,7 +392,13 @@ async function handleSignInRead(rt: GithubAppRuntime, userId: string, id: string
   if (row.status === "done" || row.status === "failed" || row.status === "expired") status = row.status;
   else if ((row.status === "pending" || row.status === "confirming") && row.expires_at <= now) status = "expired";
   else status = "pending";
-  const response: GithubAppSignInReadResponse = { status, resultCode: row.result_code, githubLogin: row.github_login };
+  const response: GithubAppSignInReadResponse = {
+    status,
+    resultCode: row.result_code,
+    githubLogin: row.github_login,
+    setupAction: row.setup_action,
+    connectMode: row.connect_mode,
+  };
   return json(response);
 }
 
@@ -337,15 +408,23 @@ const redirect = (location: string, status: 302 | 303 = 302): Response => new Re
   headers: { location, "cache-control": "no-store", "referrer-policy": "no-referrer" },
 });
 
-/** Where a phone or the web client goes after the callback. Null: show a page (desktop, CLI). */
-function clientReturn(row: SignInRow, status: "ok" | "denied" | "error" | "expired"): string | null {
+/**
+ * Where a phone or the web client goes after the callback. Null: show a page
+ * (desktop, CLI). `setup`: GitHub's `setup_action`, after its install page.
+ */
+function clientReturn(
+  row: SignInRow,
+  status: GithubAppClientReturnStatus,
+  setup: GithubAppSetupAction | null = row.setup_action,
+): string | null {
   if (row.client_kind === "ios") {
-    return `ade://github/connected?signIn=${encodeURIComponent(row.id)}&status=${status}`;
+    return `ade://github/connected?signIn=${encodeURIComponent(row.id)}&status=${status}${setup ? `&setup=${setup}` : ""}`;
   }
   if (row.client_kind === "web" && row.return_to) {
     const url = new URL(row.return_to);
     url.searchParams.set("githubSignIn", row.id);
     url.searchParams.set("status", status);
+    if (setup) url.searchParams.set("setup", setup);
     return url.toString();
   }
   return null;
@@ -359,7 +438,7 @@ function returnTarget(row: SignInRow): string | null {
 }
 
 /** Ends a sign-in that did not save a grant, and drops the tokens it held. */
-async function finishSignIn(rt: GithubAppRuntime, row: SignInRow, status: "failed" | "expired", resultCode: "denied" | "error" | null): Promise<void> {
+async function finishSignIn(rt: GithubAppRuntime, row: SignInRow, status: "failed" | "expired", resultCode: "denied" | "error" | "requested" | null): Promise<void> {
   await rt.db.prepare(`
     update github_app_sign_ins set status = ?, result_code = ?, tokens_sealed = null, confirm_hash = null
     where id = ? and status in ('pending', 'exchanging', 'confirming')
@@ -397,6 +476,15 @@ const EXCHANGE_RETRY_DELAY_MS = 1_000;
  * secret and the PKCE verifier; the token's `GET /user` names the GitHub
  * user.
  *
+ * After GitHub's install page (`connect_mode` `install_and_auth`) the query
+ * also has `installation_id` and `setup_action`, and the code is exchanged
+ * with no verifier (that page takes no PKCE). `installation_id` is never
+ * trusted: anyone can edit it, and the token's own reads decide what DAEX
+ * can see. `setup_action=request` with no code means an organization's
+ * owners must approve the install: nothing connects, and the client says so.
+ * An install DAEX did not start (no state, or an unknown one, from GitHub's
+ * own pages) gets the "installed" page, and its code is never exchanged.
+ *
  * The callback has no bearer, and the state only proves that someone started
  * this sign-in, not that this browser's person did: GitHub returns at once,
  * with no prompt, to a person who already authorized the App. So the grant is
@@ -408,53 +496,76 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   const rt = await githubAppRuntime(env);
   if (!rt) return failurePage("not_configured");
   const state = url.searchParams.get("state") ?? "";
-  if (!state || state.length > 128) return failurePage("unknown");
+  const setupAction = parseSetupAction(url.searchParams.get("setup_action"));
+  if (!state || state.length > 128) {
+    if (setupAction) logGithubApp({ event: "github_app.installed_elsewhere", userId: "unknown", setupAction });
+    return setupAction ? installedPage() : failurePage("unknown");
+  }
   const stateHash = await sha256Hex(state);
   const row = await rt.db.prepare("select * from github_app_sign_ins where state_hash = ?").bind(stateHash).first<SignInRow>();
   if (!row) {
-    logGithubApp({ event: "github_app.sign_in_refused", userId: "unknown", code: "unknown_state" });
-    return failurePage("unknown");
+    logGithubApp({ event: "github_app.sign_in_refused", userId: "unknown", code: "unknown_state", setupAction: setupAction ?? undefined });
+    return setupAction ? installedPage() : failurePage("unknown");
   }
   const now = Date.now();
   if (row.status === "expired" || (row.status === "pending" && row.expires_at <= now)) {
     await finishSignIn(rt, row, "expired", null);
     logGithubApp({ event: "github_app.sign_in_refused", userId: row.user_id, code: "expired_state", client: row.client_kind });
+    captureConnectStep(env, waitUntil, row, "returned", "expired");
     return failureResponse(row, "expired");
   }
   // One use: of two callbacks with the same state only one moves the row on.
   const claim = await rt.db.prepare(`
-    update github_app_sign_ins set status = 'exchanging' where id = ? and status = 'pending' and expires_at > ?
-  `).bind(row.id, now).run();
+    update github_app_sign_ins set status = 'exchanging', setup_action = ? where id = ? and status = 'pending' and expires_at > ?
+  `).bind(setupAction, row.id, now).run();
   if ((claim.meta?.changes ?? 0) !== 1) {
     logGithubApp({ event: "github_app.sign_in_refused", userId: row.user_id, code: "state_reused", client: row.client_kind });
     return failurePage("used");
   }
+  row.setup_action = setupAction;
+  const connectMode = row.connect_mode;
 
   const githubError = url.searchParams.get("error");
   if (githubError) {
     const resultCode = githubError === "access_denied" ? "denied" : "error";
     await finishSignIn(rt, row, "failed", resultCode);
     const oauthError = resultCode === "error" ? githubError.slice(0, 64) : undefined;
-    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: resultCode === "denied" ? "denied" : "github_error", oauthError });
+    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: resultCode === "denied" ? "denied" : "github_error", oauthError, connectMode });
+    captureConnectStep(env, waitUntil, row, "returned", resultCode);
     return failureResponse(row, resultCode === "denied" ? "denied" : "refused", 302, oauthError ?? null);
   }
   const code = url.searchParams.get("code") ?? "";
+  if (!code && setupAction === "request") {
+    // An organization's owners must approve the install. Nothing to exchange;
+    // the repositories show up once they approve.
+    await finishSignIn(rt, row, "failed", "requested");
+    logGithubApp({ event: "github_app.install_requested", userId: row.user_id, client: row.client_kind, connectMode });
+    captureConnectStep(env, waitUntil, row, "returned", "requested");
+    const location = clientReturn(row, "requested");
+    return location ? redirect(location) : installRequestedPage();
+  }
   // The redirect GitHub sends back must be this Worker's own callback, the same URL the sign-in was started with.
   const redirectUri = `${url.origin}${GITHUB_APP_PATHS.callback}`;
+  captureConnectStep(env, waitUntil, row, "returned", code ? "ok" : "error");
   if (!code || code.length > 256 || !constantTimeEqual(redirectUri, row.redirect_uri)) {
     await finishSignIn(rt, row, "failed", "error");
-    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "bad_callback" });
+    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "bad_callback", connectMode, setupAction: setupAction ?? undefined });
     return failureResponse(row, "error");
   }
 
-  let verifier: string;
-  try {
-    verifier = await unseal(rt.key, row.code_verifier_sealed, signInAad(row.id, row.user_id));
-  } catch {
-    await finishSignIn(rt, row, "failed", "error");
-    return failureResponse(row, "error");
+  // GitHub's install page takes no PKCE and picks the callback URL itself, so its code goes with neither.
+  const installed = connectMode === "install_and_auth";
+  let verifier: string | null = null;
+  if (!installed) {
+    try {
+      verifier = await unseal(rt.key, row.code_verifier_sealed, signInAad(row.id, row.user_id));
+    } catch {
+      await finishSignIn(rt, row, "failed", "error");
+      logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "verifier_unreadable", connectMode });
+      return failureResponse(row, "error");
+    }
   }
-  const exchange = () => exchangeCode(rt.config, { code, redirectUri: row.redirect_uri, codeVerifier: verifier }, Date.now());
+  const exchange = () => exchangeCode(rt.config, { code, redirectUri: installed ? null : row.redirect_uri, codeVerifier: verifier }, Date.now());
   let exchanged = await exchange();
   let exchangeAttempts = 1;
   if (!exchanged.ok && exchanged.kind === "transient") {
@@ -473,6 +584,8 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
       oauthError,
       attempts: exchangeAttempts,
       status: exchanged.kind === "transient" ? exchanged.status : undefined,
+      connectMode,
+      setupAction: setupAction ?? undefined,
     });
     // A wrong client id or secret is this Worker's setting, not GitHub refusing the person.
     const kind: FailureKind = exchanged.kind === "refused" ? "refused" : exchanged.kind === "transient" ? "github_busy" : "error";
@@ -491,7 +604,7 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     const dropped = deleteToken(rt.config, exchanged.tokens.accessToken);
     if (waitUntil) waitUntil(dropped); else await dropped;
     await finishSignIn(rt, row, "failed", "error");
-    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: `user_${user.kind}`, attempts: userAttempts });
+    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: `user_${user.kind}`, attempts: userAttempts, connectMode });
     return failureResponse(row, "github_busy");
   }
 
@@ -525,6 +638,7 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     signInId: row.id,
     confirm,
     returnTarget: returnTarget(row),
+    approvalPending: setupAction === "request",
   });
 }
 
@@ -605,12 +719,15 @@ async function handleConfirm(request: Request, env: GithubAppEnv, waitUntil?: Wa
     client: row.client_kind,
     generation: saved.generation,
     replaced: previous ? (replacedLogin ? "other_github_user" : "same_github_user") : "none",
+    connectMode: row.connect_mode,
+    setupAction: row.setup_action ?? undefined,
   });
+  captureConnectStep(env, waitUntil, row, "connected");
 
   const location = clientReturn(row, "ok");
   if (location) return redirect(location, 303);
   const account = await clerkAccount(env, row.user_id);
-  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.verifiedEmails[0]) }, replacedLogin);
+  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.verifiedEmails[0]) }, replacedLogin, row.setup_action === "request");
 }
 
 // ---------------------------------------------------------------------------

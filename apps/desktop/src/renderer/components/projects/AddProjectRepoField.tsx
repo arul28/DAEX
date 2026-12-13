@@ -3,9 +3,9 @@ import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, Lo
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { connectGithubForCloud } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
@@ -130,12 +130,9 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
             type="button"
             className="kit-btn"
             disabled={connecting}
-            onClick={() => {
-              markGithubCloudConnectIntent();
-              void startGithubAccountAppSignIn(() => void github.refresh());
-            }}
+            onClick={() => connectGithubForCloud("repo_picker")}
           >
-            {connecting ? "Waiting for GitHub…" : signInFailed ? "Try again" : "Connect GitHub"}
+            {connecting ? "Finish on GitHub…" : signInFailed ? "Try again" : "Connect GitHub"}
           </button>
         </div>
       </div>
@@ -170,7 +167,12 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
         ) : shown.length === 0 ? (
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
-            {search.trim() ? "No repositories match." : "No repositories found."}
+            <span style={{ flex: 1 }}>{search.trim() ? "No repositories match." : "GitHub shares no repositories yet."}</span>
+            {search.trim() ? null : (
+              <button type="button" className="kit-btn" onClick={() => chooseGithubRepositoriesOnGithub("repo_picker")}>
+                Choose repos on GitHub
+              </button>
+            )}
           </div>
         ) : (
           shown.map((repo) => (

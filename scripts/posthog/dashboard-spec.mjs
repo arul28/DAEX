@@ -41,6 +41,8 @@ export const EVENTS = Object.freeze({
   CLOUD_REFERRAL: "ade_cloud_referral",
   CLOUD_FREE_PLAN: "ade_cloud_free_plan",
   CLOUD_SIGN_IN_STEP: "ade_cloud_sign_in_step",
+  // The account's GitHub App connect (`githubApp/routes.ts`, captured in `cloud/analytics.ts`).
+  GITHUB_APP_CONNECT: "ade_github_app_connect",
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
@@ -360,6 +362,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
+  EVENTS.GITHUB_APP_CONNECT,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -1221,6 +1224,35 @@ export const dashboardSpec = Object.freeze({
               eventNode(EVENTS.WORK_SESSION_STARTED, "Came back for another session"),
             ],
             windowInterval: 30,
+          }),
+        ),
+        insight(
+          "github-connect-server-funnel",
+          "GitHub connect funnel (server)",
+          "Every GitHub App connect the account server started → GitHub sent the person back → the grant was saved, within one day (`ade_github_app_connect`). Server-side, so no ad blocker or page unload loses a step. Break down by `connect_mode` (install_and_auth: GitHub's one-screen Install & Authorize; oauth_reauth: the sign-in alone) to compare them.",
+          funnel({
+            series: ["started", "returned", "connected"].map((step) => eventNode(EVENTS.GITHUB_APP_CONNECT, step, {
+              properties: [eventProperty("step", step)],
+            })),
+            windowInterval: 1,
+          }),
+        ),
+        insight(
+          "github-connect-free-credits-funnel",
+          "Connect GitHub to free credits funnel",
+          "\"Connect GitHub\" clicked in an app (`entry_surface` says where) → back from GitHub → the free credits turned on, within one day (`ade_feature_used`, action `free_plan_github_connect`). The last step carries `repos_visible_count_bucket`: 0 means the sign-in sees no repository yet.",
+          funnel({
+            series: [
+              ["started", "Connect GitHub clicked"],
+              ["returned", "Back from GitHub"],
+              ["unlocked", "Free credits on"],
+            ].map(([outcome, label]) => eventNode(EVENTS.FEATURE_USED, label, {
+              properties: [
+                eventProperty(PROPERTIES.ACTION, "free_plan_github_connect"),
+                eventProperty(PROPERTIES.OUTCOME, outcome),
+              ],
+            })),
+            windowInterval: 1,
           }),
         ),
         insight(

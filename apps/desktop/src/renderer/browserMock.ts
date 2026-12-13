@@ -216,6 +216,7 @@ import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
 import { applyBrowserMockCloud } from "./browserMockCloud";
+import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
@@ -14024,6 +14025,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockProviderLogins((window as any).ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns((window as any).ade); // `?mockWhere=`: sign-ins on each computer
   applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
+  applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat((window as any).ade);
   applyBrowserMockProjectMove((window as any).ade); // `?mockProjectMove=`: Rename folder… and Move project…
   // `?mockToolsPane=`: the Work tools catalogue across machines.

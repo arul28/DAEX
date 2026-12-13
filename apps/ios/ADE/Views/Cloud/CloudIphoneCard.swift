@@ -136,7 +136,7 @@ struct CloudIphoneRunGrid: View {
     } else {
       tiles.append(CloudTelemetryMeter(key: "idle", label: "Idle stop", value: "\(idleMinutes) min", detail: "with no input", spoken: "Idle stop after \(idleMinutes) minutes with no input"))
     }
-    if let minutes = status.minutes, perMinuteMilli > 0 {
+    if words.showsBalance, let minutes = status.minutes, perMinuteMilli > 0 {
       let rate = "\(words.approx(perMinuteMilli)) \(words.approx(perMinuteMilli) == "1" ? "credit" : "credits")/min"
       let sub = [creditsLeft, rate].compactMap { $0 }.joined(separator: " · ")
       tiles.append(CloudTelemetryMeter(
@@ -231,7 +231,7 @@ struct CloudIphoneInspector: View {
     if !status.abilities.isEmpty { facts.append(.init(key: "can", label: "Can do", value: status.abilities.map(cloudIphoneAbilityWord).joined(separator: ", "))) }
     let lacks = Array(Set(status.lacks + (status.toolchains.first?.lacks ?? []))).sorted()
     if !lacks.isEmpty { facts.append(.init(key: "lacks", label: "Can't do", value: lacks.map(cloudIphoneAbilityWord).joined(separator: ", "))) }
-    if let minutes = status.minutes { facts.append(.init(key: "left", label: words.title, value: words.phoneLeft(minutes).text)) }
+    if words.showsBalance, let minutes = status.minutes { facts.append(.init(key: "left", label: words.title, value: words.phoneLeft(minutes).text)) }
     return facts
   }
 }

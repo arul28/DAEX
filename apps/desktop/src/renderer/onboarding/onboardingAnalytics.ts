@@ -6,8 +6,14 @@
  *   coarse `provider` and optional `reason`/`error_code` (never prompts/keys).
  * - Cloud computer create (`cloud_computer_create`): started (clicked) or
  *   failed with coarse `reason`/`error_code`.
- * - Free-plan hold GitHub connect (`free_plan_github_connect`): started,
- *   returned, or failed from the free-plan hold flow with coarse `reason`.
+ * - GitHub connect for the free credits (`free_plan_github_connect`):
+ *   `started` (`entry_surface`, `connect_mode` when the click forced one),
+ *   `returned` (GitHub sent the person back: `return_status`,
+ *   `setup_action`, `connect_mode`), then `unlocked` | `held` | `connected`
+ *   once the account and the repositories were read again
+ *   (`repos_visible_count_bucket`), or `failed` with coarse `reason`.
+ * - Other ways to connect GitHub (`github_connect_fallback_used`): `gh_cli`,
+ *   `pat`, or `grant_repos_retry` (GitHub's install page again for repos).
  *
  * Reporting never blocks UI flows. On the hosted web client when no computer
  * is connected yet, events fall back to `captureWebPreConnectFeature` so
@@ -39,7 +45,7 @@ const KNOWN_FAILURE_REASONS = new Set([
   "out_of_hours", "github_missing", "github_too_new", "github_used",
   "github_checking", "computer_limit", "tier_limit", "owner_limit",
   "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
-  "start_failed", "wrong_account", "cli_missing", "other",
+  "start_failed", "wrong_account", "cli_missing", "requested", "in_progress", "other",
 ]);
 
 const SAFE_ERROR_CODE = /^[a-z][a-z0-9_-]{0,47}$/;
@@ -78,16 +84,27 @@ function normalizeErrorCode(code: string | null | undefined): string | undefined
   return SAFE_ERROR_CODE.test(normalized) ? normalized : undefined;
 }
 
+/** Closed GitHub-connect facts on `free_plan_github_connect` (the policy allowlists each value). */
+type GithubConnectProps = {
+  entry_surface?: GithubConnectEntrySurface;
+  connect_mode?: GithubConnectMode;
+  setup_action?: "install" | "update" | "request" | "none";
+  return_status?: "ok" | "denied" | "error" | "expired" | "requested";
+  repos_visible_count_bucket?: ReposVisibleBucket;
+};
+
 function emitActivationFeature(input: {
   feature: "onboarding" | "connections";
-  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect";
+  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect" | "github_connect_fallback_used";
   outcome: string;
   provider?: string;
   reason?: string;
   errorCode?: string;
+  github?: GithubConnectProps;
   dedupeKey: string;
   minimumIntervalMs: number;
 }): void {
+  const github = Object.fromEntries(Object.entries(input.github ?? {}).filter(([, value]) => typeof value === "string" && value)) as Record<string, string>;
   const properties: Record<string, string> = {
     feature: input.feature,
     action: input.action,
@@ -96,6 +113,7 @@ function emitActivationFeature(input: {
     ...(input.provider ? { provider: input.provider } : {}),
     ...(input.reason ? { reason: input.reason } : {}),
     ...(input.errorCode ? { error_code: input.errorCode } : {}),
+    ...github,
   };
   const fallbackWeb = () => {
     if (!isWebClientMode()) return;
@@ -106,6 +124,7 @@ function emitActivationFeature(input: {
       provider: input.provider,
       reason: input.reason,
       errorCode: input.errorCode,
+      extra: github,
       dedupeKey: input.dedupeKey,
       dedupeMs: input.minimumIntervalMs,
     });
@@ -212,7 +231,31 @@ export function captureCloudComputerCreate(input: {
   });
 }
 
-type FreePlanGithubHoldFlow = { startedAt: number; signInId?: string };
+/** Where a "Connect GitHub" click came from (closed; the policy allowlists each). */
+export type GithubConnectEntrySurface =
+  | "header_meter" | "home_composer" | "new_chat" | "onboarding" | "free_models" | "cloud_dashboard"
+  | "ios" | "home_card" | "settings" | "repo_picker" | "first_run" | "tool_gate";
+/** Which GitHub page the connect opened: the one-screen Install & Authorize, or the sign-in alone. */
+export type GithubConnectMode = "install_and_auth" | "oauth_reauth";
+/** How many repositories the account's GitHub sign-in sees after a connect. */
+export type ReposVisibleBucket = "0" | "1_5" | "6_plus";
+
+export function reposVisibleBucket(count: number): ReposVisibleBucket {
+  if (count <= 0) return "0";
+  return count <= 5 ? "1_5" : "6_plus";
+}
+
+const ENTRY_SURFACES = new Set<GithubConnectEntrySurface>([
+  "header_meter", "home_composer", "new_chat", "onboarding", "free_models", "cloud_dashboard",
+  "ios", "home_card", "settings", "repo_picker", "first_run", "tool_gate",
+]);
+
+type FreePlanGithubHoldFlow = {
+  startedAt: number;
+  signInId?: string;
+  entry?: GithubConnectEntrySurface;
+  connectMode?: GithubConnectMode;
+};
 
 function readFreePlanGithubHoldFlow(): FreePlanGithubHoldFlow | null {
   try {
@@ -227,6 +270,8 @@ function readFreePlanGithubHoldFlow(): FreePlanGithubHoldFlow | null {
     return {
       startedAt: parsed.startedAt,
       ...(typeof parsed.signInId === "string" && /^gs_[0-9a-f]{32}$/.test(parsed.signInId) ? { signInId: parsed.signInId } : {}),
+      ...(parsed.entry && ENTRY_SURFACES.has(parsed.entry) ? { entry: parsed.entry } : {}),
+      ...(parsed.connectMode === "install_and_auth" || parsed.connectMode === "oauth_reauth" ? { connectMode: parsed.connectMode } : {}),
     };
   } catch {
     return null;
@@ -243,23 +288,24 @@ function writeFreePlanGithubHoldFlow(flow: FreePlanGithubHoldFlow | null): void 
   }
 }
 
-/** Records that the user clicked Connect GitHub from a free-plan hold notice. */
-export function markFreePlanGithubHoldStarted(): void {
-  writeFreePlanGithubHoldFlow({ startedAt: Date.now() });
+/** Records a "Connect GitHub" click: where it came from, and the GitHub page when the click forced one. */
+export function markFreePlanGithubHoldStarted(entry: GithubConnectEntrySurface, connectMode?: GithubConnectMode): void {
+  writeFreePlanGithubHoldFlow({ startedAt: Date.now(), entry, ...(connectMode ? { connectMode } : {}) });
   emitActivationFeature({
     feature: "onboarding",
     action: "free_plan_github_connect",
     outcome: "started",
-    dedupeKey: "free_plan_github_connect:started",
+    github: { entry_surface: entry, connect_mode: connectMode },
+    dedupeKey: `free_plan_github_connect:started:${entry}`,
     minimumIntervalMs: 60_000,
   });
 }
 
-/** Attaches the server `signInId` to an active free-plan hold GitHub connect so web OAuth return can settle it. */
-export function recordFreePlanGithubHoldSignInId(signInId: string): void {
+/** Attaches the server `signInId` (and the page it opened) to an active connect so the return can settle it. */
+export function recordFreePlanGithubHoldSignInId(signInId: string, connectMode?: GithubConnectMode | null): void {
   const active = readFreePlanGithubHoldFlow();
   if (!active || !/^gs_[0-9a-f]{32}$/.test(signInId)) return;
-  writeFreePlanGithubHoldFlow({ ...active, signInId });
+  writeFreePlanGithubHoldFlow({ ...active, signInId, ...(connectMode ? { connectMode } : {}) });
 }
 
 /** Returns the active free-plan hold GitHub connect flow, or null if none is active/fresh. */
@@ -267,23 +313,101 @@ export function peekFreePlanGithubHoldFlow(): FreePlanGithubHoldFlow | null {
   return readFreePlanGithubHoldFlow();
 }
 
-/** Settles an active free-plan hold GitHub connect as returned or failed. No-op outside the hold flow or if superseded. */
+/** What a settled connect knew, for the follow-up event after the reads (`captureGithubConnectResult`). */
+export type SettledGithubConnect = { entry?: GithubConnectEntrySurface; connectMode?: GithubConnectMode };
+
+type GithubReturnStatus = "ok" | "denied" | "error" | "expired" | "requested";
+
+function returnStatusOf(outcome: "returned" | "failed", reason: string | null | undefined): GithubReturnStatus | undefined {
+  if (outcome === "returned") return "ok";
+  switch (reason) {
+    case "denied": return "denied";
+    case "expired": return "expired";
+    case "requested": return "requested";
+    case "refused": return "error";
+    default: return undefined;
+  }
+}
+
+/**
+ * Settles an active connect: `returned` when GitHub sent the person back
+ * (with how; a cancel, a refusal, a link that ran out or an org approval is
+ * a return too, then `failed`), `failed` alone when it never got to GitHub.
+ * No-op outside a connect flow or if superseded. Returns what the flow knew.
+ */
 export function settleFreePlanGithubHold(
   outcome: "returned" | "failed",
   reason?: string | null,
   expectedSignInId?: string | null,
-): void {
+  details: { setupAction?: "install" | "update" | "request" | null; connectMode?: GithubConnectMode | null } = {},
+): SettledGithubConnect | null {
   const active = readFreePlanGithubHoldFlow();
-  if (!active) return;
-  if (expectedSignInId && active.signInId !== expectedSignInId) return;
+  if (!active) return null;
+  if (expectedSignInId && active.signInId !== expectedSignInId) return null;
   writeFreePlanGithubHoldFlow(null);
-  const safeReason = outcome === "failed" ? normalizeFailureReason(reason) ?? "other" : undefined;
+  const connectMode = details.connectMode ?? active.connectMode;
+  const github: GithubConnectProps = { entry_surface: active.entry, connect_mode: connectMode };
+  const returnStatus = returnStatusOf(outcome, reason);
+  if (returnStatus) {
+    emitActivationFeature({
+      feature: "onboarding",
+      action: "free_plan_github_connect",
+      outcome: "returned",
+      github: { ...github, return_status: returnStatus, setup_action: details.setupAction ?? "none" },
+      dedupeKey: `free_plan_github_connect:returned:${returnStatus}`,
+      minimumIntervalMs: 60_000,
+    });
+  }
+  if (outcome === "failed") {
+    const safeReason = normalizeFailureReason(reason) ?? "other";
+    emitActivationFeature({
+      feature: "onboarding",
+      action: "free_plan_github_connect",
+      outcome: "failed",
+      reason: safeReason,
+      github,
+      dedupeKey: `free_plan_github_connect:failed:${safeReason}`,
+      minimumIntervalMs: 60_000,
+    });
+  }
+  return { entry: active.entry, connectMode: connectMode ?? undefined };
+}
+
+/**
+ * After a connect returned and the account and repositories were read again:
+ * `unlocked` (the free credits are on), `held` (a GitHub rule still holds
+ * them: `reason`), or `connected` (not on the free rules). With how many
+ * repositories the sign-in sees.
+ */
+export function captureGithubConnectResult(input: {
+  settled: SettledGithubConnect | null;
+  result: "unlocked" | "held" | "connected";
+  heldReason?: "github_missing" | "github_too_new" | "github_used" | "github_checking";
+  reposCount: number | null;
+}): void {
   emitActivationFeature({
     feature: "onboarding",
     action: "free_plan_github_connect",
-    outcome,
-    reason: safeReason,
-    dedupeKey: `free_plan_github_connect:${outcome}:${safeReason ?? ""}`,
+    outcome: input.result,
+    ...(input.result === "held" && input.heldReason ? { reason: input.heldReason } : {}),
+    github: {
+      entry_surface: input.settled?.entry,
+      connect_mode: input.settled?.connectMode,
+      ...(input.reposCount != null ? { repos_visible_count_bucket: reposVisibleBucket(input.reposCount) } : {}),
+    },
+    dedupeKey: `free_plan_github_connect:${input.result}`,
+    minimumIntervalMs: 60_000,
+  });
+}
+
+/** Someone used another way to connect GitHub: the `gh` CLI, a pasted token, or GitHub's install page again for repositories. */
+export function captureGithubConnectFallback(kind: "gh_cli" | "pat" | "grant_repos_retry", entry?: GithubConnectEntrySurface): void {
+  emitActivationFeature({
+    feature: "onboarding",
+    action: "github_connect_fallback_used",
+    outcome: kind,
+    github: { entry_surface: entry },
+    dedupeKey: `github_connect_fallback_used:${kind}:${entry ?? ""}`,
     minimumIntervalMs: 60_000,
   });
 }

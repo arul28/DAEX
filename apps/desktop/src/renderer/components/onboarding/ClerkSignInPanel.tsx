@@ -11,7 +11,13 @@ import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/u
 import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
-const PROVIDER_ORDER = ["oauth_google", "oauth_github", "oauth_apple"] as const;
+/**
+ * GitHub first: signing in with GitHub turns on the free plan's credits with
+ * no second step (the account server reads the GitHub account from Clerk),
+ * where Google or email still have to connect GitHub later.
+ */
+const PROVIDER_ORDER = ["oauth_github", "oauth_google", "oauth_apple"] as const;
+const RECOMMENDED_PROVIDER = "oauth_github";
 const PROVIDER_LABEL: Record<string, string> = {
   oauth_google: "Google",
   oauth_github: "GitHub",
@@ -257,6 +263,7 @@ export function ClerkSignInPanel({
                     <ProviderIcon strategy={strategy} />
                   )}
                   Continue with {PROVIDER_LABEL[strategy]}
+                  {strategy === RECOMMENDED_PROVIDER ? <span className="ade-clerk-recommended">Recommended</span> : null}
                 </button>
               );
             })}

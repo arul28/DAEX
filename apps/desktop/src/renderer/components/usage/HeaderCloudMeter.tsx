@@ -1,8 +1,9 @@
-import { GearSix, Gift } from "@phosphor-icons/react";
+import { GearSix, Gift, GithubLogo } from "@phosphor-icons/react";
 import {
   cloudAccountComputers,
   cloudCatalogOf,
   cloudEarnedHoursOf,
+  cloudFreePlanOf,
   cloudHoursLeftMilli,
   cloudPlanLabelOf,
   cloudReferralOf,
@@ -14,6 +15,14 @@ import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { openInviteDialog } from "../../lib/invitePill";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { CloudMark } from "../remoteTargets/cloudBrand";
+import {
+  NO_GITHUB_DETAIL,
+  cloudFreeGithubHeroLine,
+  connectGithubForCloud,
+  connectGithubForCreditsTitle,
+  freePlanGithubHold,
+  type CloudFreeGithubHoldFacts,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { cn } from "../ui/cn";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT, usageLeftLevel, usageLeftLevelColor } from "./usageDesign";
 import { BRAND } from "../../../shared/brand";
@@ -50,6 +59,24 @@ function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: num
   };
 }
 
+/**
+ * A free account whose credits a GitHub rule holds, with none to show: the
+ * server sends 0 of 0 then. The meter says what unlocks them instead of a red
+ * empty ring (a new account would read it as "no free credits at all").
+ * Null when the meter has real credits to show.
+ */
+function heldWithNothing(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
+  const hold = freePlanGithubHold(state);
+  return hold && hoursOf(state).totalMilli <= 0 ? hold : null;
+}
+
+/** The held meter's one line: "Connect GitHub to use your 500 free credits", or when they start. */
+function heldTitle(hold: CloudFreeGithubHoldFacts, state: CloudAccountState): string {
+  if (hold.reason === "no_github") return connectGithubForCreditsTitle(hold.freeCredits);
+  const github = cloudFreePlanOf(state).github;
+  return (github ? cloudFreeGithubHeroLine(github) : null) ?? `${BRAND.CLOUD_NAME} free credits`;
+}
+
 function hoursLeftPct(state: CloudAccountState): number {
   const { leftMilli, totalMilli } = hoursOf(state);
   return totalMilli > 0 ? (leftMilli / totalMilli) * 100 : 0;
@@ -57,6 +84,8 @@ function hoursLeftPct(state: CloudAccountState): number {
 
 /** "ADE Cloud 43.8 of 100 credits left" for the control's title. */
 export function headerCloudTitle(state: CloudAccountState): string {
+  const held = heldWithNothing(state);
+  if (held) return `${BRAND.CLOUD_NAME}: ${heldTitle(held, state)}`;
   const { leftMilli, totalMilli } = hoursOf(state);
   const words = cloudUnitWords(state);
   return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left`;
@@ -64,8 +93,10 @@ export function headerCloudTitle(state: CloudAccountState): string {
 
 /** The ring: credits left in ADE Cloud's violet, amber at 20% left, red at 5%; the pale arc is what's used. */
 export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
-  const left = Math.max(0, Math.min(100, Math.round(hoursLeftPct(state))));
-  const color = usageLeftLevelColor(usageLeftLevel(left), CLOUD_RING_COLOR);
+  // Held with nothing to show: a calm, whole violet ring (nothing used, nothing low), never red.
+  const held = heldWithNothing(state) != null;
+  const left = held ? 100 : Math.max(0, Math.min(100, Math.round(hoursLeftPct(state))));
+  const color = held ? CLOUD_RING_COLOR : usageLeftLevelColor(usageLeftLevel(left), CLOUD_RING_COLOR);
   const used = 100 - left;
   const center = RING_SIZE / 2;
   const radius = (RING_SIZE - RING_STROKE) / 2;
@@ -78,7 +109,8 @@ export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
       style={{ width: RING_SIZE, height: RING_SIZE }}
       title={headerCloudTitle(state)}
       data-usage-provider="ade-cloud"
-      data-usage-left={String(left)}
+      data-usage-left={held ? undefined : String(left)}
+      data-usage-held={held ? "github" : undefined}
     >
       <svg width={RING_SIZE} height={RING_SIZE} viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`} aria-hidden="true">
         <circle cx={center} cy={center} r={radius} fill="none" stroke={color} strokeWidth={RING_STROKE} />
@@ -125,6 +157,7 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
     ...(state.extraHours?.available ? [`${words.extra} ${state.extraHours.enabled ? "on" : "off"}`] : []),
   ];
   const level = usageLeftLevel(pct);
+  const held = heldWithNothing(state);
   return (
     <section className="usage-cloud-deck" aria-label={BRAND.CLOUD_NAME}>
       <div className="usage-cloud-head">
@@ -155,6 +188,10 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
           </button>
         </span>
       </div>
+      {held ? (
+        <HeldCloudCredits hold={held} state={state} onNavigate={onNavigate} />
+      ) : (
+      <>
       <div className="usage-cloud-metric">
         <span className={cn("usage-cloud-hero-num", USAGE_NUMERIC_CLASS)}>
           {words.num(hours.leftMilli)}
@@ -172,6 +209,38 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       <div className={cn("truncate text-muted-fg", USAGE_TEXT.micro)} title={metaParts.join(" · ")}>
         {metaParts.join(" · ")}
       </div>
+      </>
+      )}
     </section>
+  );
+}
+
+/**
+ * The deck while a GitHub rule holds the free credits and there are none to
+ * show: what unlocks them, with the one click when that is connecting GitHub
+ * (GitHub opens in the browser; the popover closes so the person can go).
+ */
+function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHoldFacts; state: CloudAccountState; onNavigate: () => void }) {
+  const noGithub = hold.reason === "no_github";
+  return (
+    <div className="usage-cloud-held" data-testid="header-cloud-held" data-hold={hold.reason}>
+      <div className="usage-cloud-held-title">{heldTitle(hold, state)}</div>
+      {noGithub ? <div className={cn("text-muted-fg", USAGE_TEXT.micro)}>{NO_GITHUB_DETAIL}</div> : null}
+      {noGithub ? (
+        <button
+          type="button"
+          className="kit-btn kit-btn-primary usage-cloud-held-action"
+          data-size="sm"
+          data-testid="header-cloud-connect-github"
+          onClick={() => {
+            onNavigate();
+            connectGithubForCloud("header_meter");
+          }}
+        >
+          <GithubLogo size={13} weight="fill" aria-hidden />
+          Connect GitHub
+        </button>
+      ) : null}
+    </div>
   );
 }

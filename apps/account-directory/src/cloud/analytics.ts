@@ -257,6 +257,55 @@ export function captureCloudFreePlan(env: CloudEnv, waitUntil: CloudWaitUntil, u
   })());
 }
 
+/* ---- The account's GitHub App connect (`githubApp/routes.ts`) ---- */
+
+/**
+ * - `started`: a connect opened GitHub (`connect_mode`: `install_and_auth`, GitHub's
+ *   one-screen Install & Authorize; `oauth_reauth`, the sign-in alone).
+ * - `returned`: GitHub sent the person back (`status`: `ok`, `denied`, `error`,
+ *   `expired`, or `requested` when an organization's owners must approve; `setup_action`
+ *   after the install page).
+ * - `connected`: the person confirmed and the account's grant is saved.
+ * Never a GitHub login, an installation id, a repository or a token.
+ */
+export type GithubAppConnectStep = "started" | "returned" | "connected";
+
+export type GithubAppConnectEvent = {
+  step: GithubAppConnectStep;
+  client: "desktop" | "web" | "ios" | "cli";
+  connectMode: "install_and_auth" | "oauth_reauth";
+  status?: "ok" | "denied" | "error" | "expired" | "requested";
+  setupAction?: "install" | "update" | "request" | null;
+};
+
+/** One `ade_github_app_connect` per account, step and sign-in (`signInId`, hashed into the uuid, never sent). */
+export function captureGithubAppConnect(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: GithubAppConnectEvent,
+  signInId: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_github_app_connect",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-github-app-connect-v1:${userId}:${event.step}:${signInId}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: event.client,
+        step: event.step,
+        connect_mode: event.connectMode,
+        ...(event.status ? { status: event.status } : {}),
+        ...(event.setupAction ? { setup_action: event.setupAction } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
 /* ---- A cloud start's provider sign-in step (`signIns.ts`, `launches.ts`) ---- */
 
 /**

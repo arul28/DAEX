@@ -1,6 +1,7 @@
 import type {
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
+  GitHubAccountAppSignInStartArgs,
   GitHubAccountAppSignInStartResult,
   GitHubAccountAppSignOutResult,
   GitHubAppUserAuthStatus,
@@ -199,14 +200,15 @@ export function createGithubAccountAppWebMethods(
         return { ...empty, error: code === "signed_out" ? "signed_out" : code === "no_directory" ? "unsupported" : "unavailable" };
       }
     },
-    startAccountAppSignIn: async (): Promise<GitHubAccountAppSignInStartResult> => {
+    startAccountAppSignIn: async (args?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
       try {
+        const mode = args?.mode === "install" || args?.mode === "authorize" ? args.mode : undefined;
         // When connecting GitHub to unlock a free cloud computer, return directly
         // to Home (the cloud-launch card) instead of dropping the user in Settings.
         const returnTo = hasGithubCloudConnectIntent()
           ? `${window.location.origin}/`
           : `${window.location.origin}${window.location.pathname}${window.location.search}`;
-        const answer = await send({ method: "POST", path: "/github/app/sign-in", body: { client: "web", returnTo } });
+        const answer = await send({ method: "POST", path: "/github/app/sign-in", body: { client: "web", returnTo, ...(mode ? { mode } : {}) } });
         const body = record(answer.body);
         const signInId = text(body.signInId);
         const authorizeUrl = text(body.authorizeUrl);
@@ -219,8 +221,9 @@ export function createGithubAccountAppWebMethods(
             host = "";
           }
           if (host !== "github.com") return { ok: false, error: "unavailable", message: null };
+          const connectMode = body.connectMode === "install_and_auth" || body.connectMode === "oauth_reauth" ? body.connectMode : null;
           window.location.assign(authorizeUrl);
-          return { ok: true, signInId, expiresAt };
+          return { ok: true, signInId, expiresAt, connectMode };
         }
         const code = errorCode(answer.body, answer.status);
         return {
@@ -240,9 +243,13 @@ export function createGithubAccountAppWebMethods(
         const body = record(answer.body);
         const status = body.status === "pending" || body.status === "done" || body.status === "failed" || body.status === "expired" ? body.status : null;
         if (answer.status !== 200 || !status) return { ok: false, error: errorCode(answer.body, answer.status) };
-        const resultCode = body.resultCode === "ok" || body.resultCode === "denied" || body.resultCode === "error" ? body.resultCode : null;
+        const resultCode = body.resultCode === "ok" || body.resultCode === "denied" || body.resultCode === "error" || body.resultCode === "requested"
+          ? body.resultCode
+          : null;
         if (status === "done") grantChanged("disconnected");
-        return { ok: true, status, resultCode, githubLogin: text(body.githubLogin) };
+        const setupAction = body.setupAction === "install" || body.setupAction === "update" || body.setupAction === "request" ? body.setupAction : null;
+        const connectMode = body.connectMode === "install_and_auth" || body.connectMode === "oauth_reauth" ? body.connectMode : null;
+        return { ok: true, status, resultCode, githubLogin: text(body.githubLogin), setupAction, connectMode };
       } catch (cause) {
         return { ok: false, error: sendErrorCode(cause) };
       }

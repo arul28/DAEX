@@ -720,7 +720,7 @@ export function CloudToolGate({
         actions={cloudFreeCreditsHoldActions(hold, {
           addCard: () => void addCard(),
           cardBusy,
-          connectGithub: () => connectGithubForCloud(),
+          connectGithub: () => connectGithubForCloud("tool_gate"),
           seePlans: openCloudPlanSettings,
           checkAgain: refresh,
         })}

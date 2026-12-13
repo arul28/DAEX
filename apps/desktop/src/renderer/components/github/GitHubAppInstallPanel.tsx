@@ -33,6 +33,7 @@ import { useGithubAppUserAuth } from "../../lib/useGithubAppUserAuth";
 import {
   githubSignInFailureDetail,
   cancelGithubAccountAppSignIn,
+  restartGithubAccountAppSignInAsAuthorize,
   refreshGithubAccountApp,
   signOutGithubAccountApp,
   startGithubAccountAppSignIn,
@@ -42,6 +43,7 @@ import {
 import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { markFreePlanGithubHoldStarted } from "../../onboarding/onboardingAnalytics";
 import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -378,7 +380,11 @@ export function GitHubAppInstallPanel({
     if (freePlanGithubHold(cloudAccountNow())?.reason === "no_github") {
       markGithubCloudConnectIntent();
     }
+    markFreePlanGithubHoldStarted("settings");
     void startGithubAccountAppSignIn(accountSignInDone);
+  }, [accountSignInDone]);
+  const signInInstead = useCallback(() => {
+    void restartGithubAccountAppSignInAsAuthorize(accountSignInDone);
   }, [accountSignInDone]);
 
   const disconnectAccountApp = useCallback(async () => {
@@ -516,7 +522,7 @@ export function GitHubAppInstallPanel({
     </button>
   ) : null;
   const disconnectControl = useAccountFlow ? accountDisconnectControl : legacyDisconnectControl;
-  const accountFlowNotes = useAccountFlow ? accountFlowPhaseNote(accountPhase, compact) : null;
+  const accountFlowNotes = useAccountFlow ? accountFlowPhaseNote(accountPhase, compact, signInInstead) : null;
   // This machine's own sign-in is a different GitHub user than the account's:
   // ADE keeps this machine's and asks (decision C4).
   const loginMismatchNotice = !compact && accountApp?.loginMismatch && ownAccountState !== "missing" && accountApp.githubLogin ? (
@@ -852,17 +858,21 @@ function accountFlowAxis(
 }
 
 /** Where a connect through the browser stands, under the account row. */
-function accountFlowPhaseNote(phase: GithubAccountAppSignInPhase, compact: boolean): ReactNode {
+function accountFlowPhaseNote(phase: GithubAccountAppSignInPhase, compact: boolean, onSignInInstead: () => void): ReactNode {
   if (phase.kind === "waiting") {
+    const linkProps = { type: "button" as const, className: compact ? undefined : "ade-ig-link", style: compact ? deviceLinkButtonStyle : undefined };
+    const installing = phase.connectMode === "install_and_auth";
     return (
       <p className={compact ? undefined : "ade-ig-note"} style={compact ? authMessageStyle : undefined}>
-        {compact ? null : <span className="ade-ig-dot" data-tone="checking" />} Finish signing in on GitHub in your browser.{" "}
-        <button
-          type="button"
-          className={compact ? undefined : "ade-ig-link"}
-          style={compact ? deviceLinkButtonStyle : undefined}
-          onClick={() => cancelGithubAccountAppSignIn()}
-        >
+        {compact ? null : <span className="ade-ig-dot" data-tone="checking" />}{" "}
+        {installing ? "On GitHub, pick your repositories and authorize." : "Finish signing in on GitHub in your browser."}{" "}
+        {installing ? (
+          <>
+            <button {...linkProps} onClick={onSignInInstead}>Already installed? Sign in instead</button>
+            {" · "}
+          </>
+        ) : null}
+        <button {...linkProps} onClick={() => cancelGithubAccountAppSignIn()}>
           Cancel
         </button>
       </p>

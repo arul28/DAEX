@@ -396,7 +396,7 @@ struct CloudIphoneSheet: View {
   private func header(_ status: CloudIphoneStatus) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let reason = status.phone != nil ? phonePriceNow?.reason : nil
-      let creditsLeft = status.minutes.map { words.phoneLeft($0).text }
+      let creditsLeft = words.showsBalance ? status.minutes.map { words.phoneLeft($0).text } : nil
       if !status.isReady {
         CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft))
       }

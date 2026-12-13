@@ -5,13 +5,26 @@ import {
   githubAppSignInPath,
   type GithubAppAdoptRequest,
   type GithubAppClientKind,
+  type GithubAppConnectMode,
   type GithubAppDisconnectResponse,
   type GithubAppNeedsReauthReason,
+  type GithubAppSetupAction,
   type GithubAppSignInReadResponse,
+  type GithubAppSignInStartRequest,
   type GithubAppSignInStartResponse,
   type GithubAppStatusResponse,
 } from "../../../../account-directory/src/githubApp/contract";
 import { readBoundedAccountDirectoryJson } from "../accountDirectory";
+
+/** The server's connect mode, or null for an older server or a value this build doesn't know. */
+export function connectModeOf(value: unknown): GithubAppConnectMode | null {
+  return value === "install_and_auth" || value === "oauth_reauth" ? value : null;
+}
+
+/** GitHub's `setup_action` as the server relays it, or null. */
+export function setupActionOf(value: unknown): GithubAppSetupAction | null {
+  return value === "install" || value === "update" || value === "request" ? value : null;
+}
 
 /**
  * The client side of the ADE GitHub App sign-in that belongs to the account
@@ -726,11 +739,12 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     return { ok: false, error: "unavailable" };
   };
 
-  const startSignIn = async (): Promise<
+  const startSignIn = async (args: { mode?: GithubAppSignInStartRequest["mode"] } = {}): Promise<
     | { ok: true; signIn: GithubAppSignInStartResponse }
     | { ok: false; error: string; message: string | null }
   > => {
-    const answer = await directoryRequest("POST", GITHUB_APP_PATHS.signIn, { client: options.clientKind });
+    const mode = args.mode === "install" || args.mode === "authorize" ? args.mode : undefined;
+    const answer = await directoryRequest("POST", GITHUB_APP_PATHS.signIn, { client: options.clientKind, ...(mode ? { mode } : {}) });
     if ("error" in answer) return { ok: false, error: answer.error === "no_directory" ? "unsupported" : answer.error, message: null };
     if (answer.status === 200 || answer.status === 201) {
       const body = isRecord(answer.body) ? answer.body : {};
@@ -738,7 +752,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       const authorizeUrl = shortString(body.authorizeUrl, 4096);
       const expiresAt = finiteNumber(body.expiresAt);
       if (signInId && GITHUB_APP_SIGN_IN_ID_PATTERN.test(signInId) && authorizeUrl && expiresAt != null) {
-        return { ok: true, signIn: { signInId, authorizeUrl, expiresAt } };
+        return { ok: true, signIn: { signInId, authorizeUrl, expiresAt, connectMode: connectModeOf(body.connectMode) ?? undefined } };
       }
       return { ok: false, error: "unavailable", message: null };
     }
@@ -763,12 +777,23 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         ? body.status
         : null;
       if (!statusValue) return { ok: false, error: "unavailable" };
-      const resultCode = body.resultCode === "ok" || body.resultCode === "denied" || body.resultCode === "error" ? body.resultCode : null;
+      const resultCode = body.resultCode === "ok" || body.resultCode === "denied" || body.resultCode === "error" || body.resultCode === "requested"
+        ? body.resultCode
+        : null;
       if (statusValue === "done") {
         // The account has a new grant: any negative answer or old token here is stale.
         clearCache();
       }
-      return { ok: true, signIn: { status: statusValue, resultCode, githubLogin: shortString(body.githubLogin, 100) } };
+      return {
+        ok: true,
+        signIn: {
+          status: statusValue,
+          resultCode,
+          githubLogin: shortString(body.githubLogin, 100),
+          setupAction: setupActionOf(body.setupAction),
+          connectMode: connectModeOf(body.connectMode) ?? undefined,
+        },
+      };
     }
     return { ok: false, error: errorCodeOf(answer.body) ?? `http_${answer.status}` };
   };

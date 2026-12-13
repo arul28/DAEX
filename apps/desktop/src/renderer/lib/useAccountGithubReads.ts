@@ -117,6 +117,18 @@ export function useAccountGithubRepositories(enabled: boolean) {
   return { ...read, repositories };
 }
 
+/**
+ * Reads the account's repositories again now (after a GitHub connect, which
+ * changes what its sign-in sees) and answers how many there are, or null when
+ * the read failed or this window has no direct GitHub reads.
+ */
+export async function refreshAccountGithubRepositories(): Promise<number | null> {
+  if (typeof window === "undefined" || !window.ade?.githubDirect) return null;
+  await store.refresh(REPOSITORIES_REQUEST);
+  const snapshot = store.snapshot<"listRepositories">(REPOSITORIES_REQUEST);
+  return snapshot.error || !snapshot.data ? null : snapshot.data.length;
+}
+
 /** The branches of one repository (up to three pages). */
 export function useAccountGithubBranches(repo: GithubDirectRepoRef | null) {
   const owner = repo?.owner ?? null;

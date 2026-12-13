@@ -739,6 +739,7 @@ import type {
   GitHubAppUserAuthStatus,
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
+  GitHubAccountAppSignInStartArgs,
   GitHubAccountAppSignInStartResult,
   GitHubAccountAppSignOutResult,
   GithubDirectClientState,
@@ -15494,8 +15495,8 @@ const adeBridge = {
     // go to this window's main process (registerGithubAccountAppIpc.ts).
     getAccountAppStatus: async (): Promise<GitHubAccountAppAccountStatus> =>
       ipcRenderer.invoke(IPC.githubGetAccountAppStatus),
-    startAccountAppSignIn: async (): Promise<GitHubAccountAppSignInStartResult> =>
-      ipcRenderer.invoke(IPC.githubStartAccountAppSignIn),
+    startAccountAppSignIn: async (args?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> =>
+      ipcRenderer.invoke(IPC.githubStartAccountAppSignIn, args?.mode ? { mode: args.mode } : undefined),
     readAccountAppSignIn: async (args: { signInId: string }): Promise<GitHubAccountAppSignInReadResult> => {
       const result = await ipcRenderer.invoke(IPC.githubReadAccountAppSignIn, args) as GitHubAccountAppSignInReadResult;
       if (result.ok && result.status === "done") {

@@ -1744,6 +1744,19 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   `CloudOutOfHoursDetail`), so clients show it, not "out of credits". The same
   rule locks DAEX Free Models; for them a saved card also unlocks `no_github`
   and `used` (`freeModelsLockOf`).
+- **Connect GitHub to use your free credits** (`no_github`): every surface
+  says "Connect GitHub to use your 500 free credits" (the catalog's free
+  amount, `freeCreditsPhrase`), never "0 of 0 credits", a red ring or
+  "waiting": the top-bar meter (`HeaderCloudMeter.tsx`), Settings' hero and
+  plan card, the Work and Home cloud trays, a sleeping computer's tool, the
+  Free Models sheet, the onboarding tour and the iPhone's cloud card. One
+  click, `connectGithubForCloud(entry)`, opens GitHub's one-screen Install &
+  Authorize on Desktop (system browser) and the web (same tab), with no
+  Settings detour, so a typed draft stays. The return
+  (`finishGithubConnect`) reads the account and the repositories again at
+  once; with 0 repositories it offers "Choose repos on GitHub" instead of an
+  empty list. A desktop with a `gh` login or token is never asked to connect
+  GitHub for repositories, only where free credits or Free Models are held.
 - **Referrals**: one code per account (`https://ade-app.dev/invite/<CODE>`,
   `daex://invite/<CODE>`); 20 credits to both when the friend's first chat runs
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is

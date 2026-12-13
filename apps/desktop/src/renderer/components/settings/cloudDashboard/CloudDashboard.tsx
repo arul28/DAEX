@@ -39,7 +39,7 @@ import type { CloudMachinesState } from "../../remoteTargets/useCloudMachines";
 import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/MachineActionsMenu";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner, type NoticeAction } from "../../ui/notice";
-import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
+import { cloudFreeGithubHeroLine, connectGithubForCloud } from "./CloudFreeGithubNotice";
 import { usageLeftLevel } from "../../usage/usageDesign";
 import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
@@ -470,7 +470,6 @@ function CloudHero({
   const hours = account.hours;
   const earned = cloudEarnedHoursOf(account).leftMilli;
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
-  const level = usageLeftLevel(hoursPct);
   // Small is free unless the account's catalog rates it (Free, sponsored cards off): then its time left shows too.
   const smallRateMilli = cloudSmallRateMilli(catalog);
   // Under Pricing v3, Free's Small with ads on is free: a message still starts it at 0 credits.
@@ -490,6 +489,10 @@ function CloudHero({
   const githubLine = account.rules === "free" && freePlan.github ? cloudFreeGithubHeroLine(freePlan.github) : null;
   const period = heroPeriodChip(account);
   const held = hours.includedMilli <= 0 && (githubLine || blockedSentence) && account.rules === "free";
+  // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
+  const level = held ? null : usageLeftLevel(hoursPct);
+  // No GitHub yet: the plan's free credits, and the one click that turns them on (never "0 of 500").
+  const noGithub = Boolean(held) && freePlan.github?.state === "no_github";
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
@@ -508,7 +511,9 @@ function CloudHero({
   const keepsGoing = extra.available && extra.enabled;
   // Small never uses credits (unless the catalog rates it), so only the bigger sizes pause.
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
-  const pauseLine = held
+  const pauseLine = noGithub
+    ? "Once GitHub is connected, cloud computers run on your free credits."
+    : held
     ? earned > 0
       ? "Your credits from invites run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
       : "Cloud computers wait until the free plan's check clears, or you pick a paid plan."
@@ -530,9 +535,9 @@ function CloudHero({
         <div className="adecd-hero-part adecd-hero-balance" role="group" aria-label={leftLabel} data-level={level}>
           <span className="adecd-label" title={`${cloudSmallHoursSentence(catalog, words)} ${words.unitSentence}`.trim()}>{leftLabel}</span>
           <div className="adecd-hours-num">
-            <b className="kit-num" data-face="ui">{words.num(hours.leftMilli)}</b>
+            <b className="kit-num" data-face="ui">{words.num(noGithub ? planTotal : hours.leftMilli)}</b>
             {/* Free hours held (GitHub rules, or another account used them here): the plan's own number, on hold, never "of 0". */}
-            <span>{held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
+            <span>{noGithub ? `free ${words.noun} with GitHub` : held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
             {/* The plan's lit windows, as art: the computers' count lives in the lanes card's head. */}
             <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
@@ -548,7 +553,9 @@ function CloudHero({
           </ul>
           <ul className="adecd-hours-notes">
             {blockedSentence ? <li data-tone="warn">{blockedSentence}</li> : null}
-            {githubLine ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
+            {githubLine && noGithub ? (
+              <li>{githubLine} <button type="button" className="adecd-linkish" onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></li>
+            ) : githubLine ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
             {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites, used after your plan's. They never expire.`}</li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}

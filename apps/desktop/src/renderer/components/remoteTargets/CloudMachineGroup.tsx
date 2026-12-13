@@ -168,7 +168,7 @@ function CloudBoxOutOfHours({ error, onDismissError, onOpenSettings }: {
       actions={cloudFreeCreditsHoldActions(hold, {
         addCard: () => void addCard(),
         cardBusy: busy,
-        connectGithub: () => connectGithubForCloud(),
+        connectGithub: () => connectGithubForCloud("new_chat"),
         seePlans: () => onOpenSettings?.(),
         checkAgain: refreshCloudAccount,
       })}

@@ -722,11 +722,13 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
  */
 export function captureWebPreConnectFeature(input: {
   feature: "onboarding" | "connections";
-  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect";
+  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect" | "github_connect_fallback_used";
   outcome: string;
   provider?: string;
   reason?: string;
   errorCode?: string;
+  /** Closed GitHub-connect facts (`onboardingAnalytics.ts` builds them from closed unions). */
+  extra?: Record<string, string>;
   dedupeKey?: string;
   dedupeMs?: number;
 }): void {
@@ -744,9 +746,23 @@ export function captureWebPreConnectFeature(input: {
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
       ...(input.errorCode ? { error_code: input.errorCode } : {}),
+      ...webGithubConnectProps(input.extra),
     },
     userId,
   ).catch(() => undefined);
+}
+
+/** Only the GitHub connect funnel's closed keys, each a short slug, cross from the web client. */
+const WEB_GITHUB_CONNECT_KEYS = new Set(["entry_surface", "connect_mode", "setup_action", "return_status", "repos_visible_count_bucket"]);
+const WEB_GITHUB_CONNECT_VALUE = /^[a-z0-9_]{1,24}$/;
+
+function webGithubConnectProps(extra: Record<string, string> | undefined): Record<string, string> {
+  if (!extra) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extra)) {
+    if (WEB_GITHUB_CONNECT_KEYS.has(key) && typeof value === "string" && WEB_GITHUB_CONNECT_VALUE.test(value)) out[key] = value;
+  }
+  return out;
 }
 
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, CheckCircle, Cloud, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep } from "./SetupSteps";
-import { githubSignInFailureDetail, startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { markGithubCloudConnectIntent, setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
+import { chooseGithubRepositoriesOnGithub, githubSignInFailureDetail, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
+import { useLocalGithubReachable } from "../../lib/useLocalGithubReachable";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { connectGithubForCloud, freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { useAccountCloudLaunches } from "../../state/accountCloudLaunches";
@@ -63,13 +64,15 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   // Finished stays finished on this page too: a step that later changes (GitHub disconnected) doesn't bring the card back.
   const doneBefore = useMemo(() => savedKey === doneKey || readFlag(doneKey), [doneKey, savedKey]);
   const projects = list.state === "ready" ? list.projects : [];
-  const githubDone = github.connected;
+  // A `gh` login or token on this computer already reaches GitHub: no "Connect GitHub" step for it.
+  const localGithub = useLocalGithubReachable();
+  const githubDone = github.connected || localGithub === true;
   const projectDone = projects.length > 0;
   const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
     || savedChats.length > 0;
   const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
-  const known = github.loaded && list.state === "ready" && launches.known && priorWork != null;
+  const known = github.loaded && localGithub != null && list.state === "ready" && launches.known && priorWork != null;
   useEffect(() => {
     // Only once every read is in: a step still loading never counts as done for good.
     if (!allDone || !known || !accountProjectListUserId()) return;
@@ -107,6 +110,8 @@ export function GetStartedCard({
   const repos = useAccountGithubRepositories(githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
+  // Read, and the sign-in sees none: GitHub's install page picks them (a skipped pick leaves 0).
+  const reposEmpty = repos.fetchedAt != null && !repos.loading && !repos.error && repos.repositories.length === 0;
   const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
 
   const addRepo = async (repo: { fullName: string; htmlUrl: string | null; owner: string; name: string }) => {
@@ -135,12 +140,12 @@ export function GetStartedCard({
   const steps: SetupStep[] = [
     {
       id: "github",
-      title: github.status?.githubLogin && githubDone ? `GitHub connected as ${github.status.githubLogin}` : "Connect GitHub",
+      title: githubDone ? (github.status?.githubLogin ? `GitHub connected as ${github.status.githubLogin}` : "GitHub connected") : "Connect GitHub",
       hint: githubDone
         ? undefined
         : github.phase.kind === "failed"
           ? githubSignInFailureDetail(github.phase)
-          : `Connect for private repos and pull requests.`,
+          : "For private repos, pull requests and your free cloud credits.",
       state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
       action: githubDone ? undefined : (
         <button
@@ -148,13 +153,10 @@ export function GetStartedCard({
           className="kit-btn kit-btn-primary"
           data-size="sm"
           disabled={connecting}
-          onClick={() => {
-            markGithubCloudConnectIntent();
-            void startGithubAccountAppSignIn(() => void github.refresh());
-          }}
+          onClick={() => connectGithubForCloud("home_card")}
         >
           <GithubLogo size={13} aria-hidden />
-          {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+          {connecting ? "Finish on GitHub…" : "Connect GitHub"}
         </button>
       ),
     },
@@ -168,7 +170,12 @@ export function GetStartedCard({
           Add a project
         </button>
       ),
-      detail: !projectDone && githubDone && recentRepos.length > 0 ? (
+      detail: !projectDone && githubDone && reposEmpty ? (
+        <button type="button" className="ade-repo-chip" onClick={() => chooseGithubRepositoriesOnGithub("home_card")}>
+          <GithubLogo size={11} aria-hidden />
+          <span>Choose repos on GitHub</span>
+        </button>
+      ) : !projectDone && githubDone && recentRepos.length > 0 ? (
         <div className="ade-get-started-chips" aria-label="Recent repositories">
           {recentRepos.map((repo) => (
             <button
@@ -228,6 +235,8 @@ export function GithubCloudReadyCard({
   const repos = useAccountGithubRepositories(ready && githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
+  // GitHub connected but its sign-in sees no repository (none picked on GitHub's page): never an empty "pick one" card.
+  const reposEmpty = repos.fetchedAt != null && !repos.loading && !repos.error && repos.repositories.length === 0;
 
   // Only show once GitHub is connected and a fresh cloud account confirms no policy hold blocks free credits.
   if (!ready || !githubDone || !account || hold != null) return null;
@@ -273,7 +282,9 @@ export function GithubCloudReadyCard({
             <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
               {firstProject
                 ? `Open ${firstProject.name} on a free Small ${BRAND.CLOUD_NAME} computer.`
-                : `Choose a repository to start a free Small ${BRAND.CLOUD_NAME} computer.`}
+                : reposEmpty
+                  ? `Choose which repositories ${BRAND.NAME} can use, or add one by URL.`
+                  : `Choose a repository to start a free Small ${BRAND.CLOUD_NAME} computer.`}
             </p>
           </div>
           <button
@@ -300,6 +311,31 @@ export function GithubCloudReadyCard({
               <Cloud size={14} weight="fill" aria-hidden />
               Start your free cloud computer
             </button>
+          ) : reposEmpty ? (
+            <>
+              <button
+                type="button"
+                className="kit-btn kit-btn-primary"
+                data-size="sm"
+                data-testid="ade-github-cloud-ready-choose-repos"
+                onClick={() => chooseGithubRepositoriesOnGithub("home_card")}
+              >
+                <GithubLogo size={14} weight="fill" aria-hidden />
+                Choose repos on GitHub
+              </button>
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                data-testid="ade-github-cloud-ready-add-url"
+                onClick={() => {
+                  setGithubCloudReady(false);
+                  onAddProject();
+                }}
+              >
+                Add repo by URL
+              </button>
+            </>
           ) : (
             <button
               type="button"

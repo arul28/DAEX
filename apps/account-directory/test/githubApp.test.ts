@@ -86,6 +86,8 @@ function fakeGithub() {
   let issued = 0;
   const live = new Set<string>();
   const deleted: string[] = [];
+  const exchanges: URLSearchParams[] = [];
+  let installations = 0;
   let onRefresh: (() => void) | null = null;
   const issue = () => {
     issued += 1;
@@ -99,9 +101,11 @@ function fakeGithub() {
     if (url === `${WEB}/login/oauth/access_token`) {
       const form = new URLSearchParams(String(init?.body ?? ""));
       if (form.get("grant_type") === "refresh_token") onRefresh?.();
+      else exchanges.push(form);
       return Response.json(issue());
     }
     if (url === `${API}/user`) return Response.json({ id: 4242, login: "octo" });
+    if (url.startsWith(`${API}/user/installations`)) return Response.json({ total_count: installations, installations: [] });
     if (url.startsWith(`${API}/applications/`) && url.endsWith("/token") && init?.method === "POST") {
       return Response.json({ user: { id: 4242, login: "octo" } });
     }
@@ -117,6 +121,10 @@ function fakeGithub() {
   return {
     spy,
     deleted,
+    exchanges,
+    setInstallations: (count: number) => {
+      installations = count;
+    },
     lastAccess: () => `ghu_access_${issued}`,
     isLive: (token: string) => live.has(token),
     onNextRefresh: (fn: () => void) => {
@@ -354,5 +362,122 @@ describe("GitHub App sign-in", () => {
     expect(answer.status).toBe(200);
     expect(grantLogin()).toBeNull();
     expect(github.deleted).toContain(renewedToken);
+  });
+
+  describe("GitHub's one-screen Install & Authorize", () => {
+    const callback = (query: Record<string, string>) =>
+      handleGithubAppRequest(new Request(`${BASE}/github/app/callback?${new URLSearchParams(query).toString()}`), env);
+    const start = async (body: Record<string, unknown>) => {
+      const answer = await call("POST", "/github/app/sign-in", body);
+      expect(answer.status, "sign-in started").toBe(201);
+      const started = await answer.json() as { signInId: string; authorizeUrl: string; connectMode: string };
+      return { ...started, url: new URL(started.authorizeUrl) };
+    };
+    const connect = async () => {
+      const page = await toConfirmPage();
+      await confirmForm({ signIn: page.signInId, confirm: page.confirm, choice: "connect" });
+      expect(grantLogin()).toBe("octo");
+    };
+
+    it("a first connect opens the install page with only the state, and exchanges its code with no PKCE verifier or redirect", async () => {
+      const started = await start({ client: "desktop" });
+      expect(started.connectMode).toBe("install_and_auth");
+      expect(`${started.url.origin}${started.url.pathname}`).toBe(`${WEB}/apps/daex-for-github/installations/new`);
+      expect([...started.url.searchParams.keys()]).toEqual(["state"]);
+
+      const state = started.url.searchParams.get("state") ?? "";
+      const page = await callback({ code: "install-code", installation_id: "99", setup_action: "install", state });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("@octo");
+      const exchange = github.exchanges.at(-1);
+      expect(exchange?.get("code")).toBe("install-code");
+      expect(exchange?.has("code_verifier")).toBe(false);
+      expect(exchange?.has("redirect_uri")).toBe(false);
+      const read = await call("GET", `/github/app/sign-in/${started.signInId}`);
+      expect(await read.json()).toMatchObject({ status: "pending", setupAction: "install", connectMode: "install_and_auth" });
+    });
+
+    it("authorize mode keeps the PKCE sign-in and sends the verifier that matches its challenge", async () => {
+      const started = await start({ client: "desktop", mode: "authorize" });
+      expect(started.connectMode).toBe("oauth_reauth");
+      expect(started.url.pathname).toBe("/login/oauth/authorize");
+      const challenge = started.url.searchParams.get("code_challenge");
+      expect(started.url.searchParams.get("code_challenge_method")).toBe("S256");
+      await callback({ code: "auth-code", state: started.url.searchParams.get("state") ?? "" });
+      const verifier = github.exchanges.at(-1)?.get("code_verifier") ?? "";
+      const digest = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))).toString("base64url");
+      expect(digest).toBe(challenge);
+      expect(github.exchanges.at(-1)?.get("redirect_uri")).toBe(`${BASE}/github/app/callback`);
+    });
+
+    it.each([
+      ["an active grant that reaches an installation signs in again", 1, "oauth_reauth"],
+      ["an active grant that reaches no installation installs", 0, "install_and_auth"],
+    ])("auto: %s", async (_label, installs, mode) => {
+      await connect();
+      github.setInstallations(installs);
+      expect((await start({ client: "desktop" })).connectMode).toBe(mode);
+    });
+
+    it("refuses an unknown mode before a sign-in row is made", async () => {
+      const answer = await call("POST", "/github/app/sign-in", { client: "desktop", mode: "everything" });
+      expect(answer.status).toBe(400);
+      expect(db.raw.prepare("select count(*) as n from github_app_sign_ins").get()).toMatchObject({ n: 0 });
+    });
+
+    it("an organization approval request with no code connects nothing and tells the phone and the web", async () => {
+      const phone = await start({ client: "ios" });
+      const back = await callback({ setup_action: "request", state: phone.url.searchParams.get("state") ?? "" });
+      expect(back.status).toBe(302);
+      expect(back.headers.get("location")).toBe(`ade://github/connected?signIn=${phone.signInId}&status=requested&setup=request`);
+      expect(github.exchanges).toHaveLength(0);
+      expect(grantLogin()).toBeNull();
+      const read = await call("GET", `/github/app/sign-in/${phone.signInId}`);
+      expect(await read.json()).toMatchObject({ status: "failed", resultCode: "requested", setupAction: "request" });
+
+      env.WEB_CLIENT_ORIGIN = "https://app.daex.test";
+      const web = await start({ client: "web", returnTo: "https://app.daex.test/?status=stale&setup=stale" });
+      const webBack = await callback({ setup_action: "request", state: web.url.searchParams.get("state") ?? "" });
+      const location = new URL(webBack.headers.get("location") ?? "");
+      expect(location.origin).toBe("https://app.daex.test");
+      expect(location.searchParams.getAll("status")).toEqual(["requested"]);
+      expect(location.searchParams.getAll("setup")).toEqual(["request"]);
+      expect(location.searchParams.get("githubSignIn")).toBe(web.signInId);
+    });
+
+    it("a confirmed install returns the phone with ok and GitHub's setup action", async () => {
+      const phone = await start({ client: "ios" });
+      const page = await callback({ code: "install-code", installation_id: "7", setup_action: "install", state: phone.url.searchParams.get("state") ?? "" });
+      const html = await page.text();
+      const confirm = html.match(/name="confirm" value="([^"]*)"/)?.[1] ?? "";
+      const done = await confirmForm({ signIn: phone.signInId, confirm, choice: "connect" });
+      expect(done.status).toBe(303);
+      expect(done.headers.get("location")).toBe(`ade://github/connected?signIn=${phone.signInId}&status=ok&setup=install`);
+      expect(grantLogin()).toBe("octo");
+    });
+
+    it("an install DAEX did not start shows the installed page and never exchanges its code", async () => {
+      const queries: Array<Record<string, string>> = [
+        { code: "stray-code", installation_id: "5", setup_action: "install" },
+        { code: "stray-code", installation_id: "5", setup_action: "update", state: "not-a-state-we-made" },
+      ];
+      for (const query of queries) {
+        const page = await callback(query);
+        expect(page.status).toBe(200);
+        expect(await page.text()).toContain("installed");
+      }
+      expect(github.exchanges).toHaveLength(0);
+      // Without a setup action an unknown state is still a broken link.
+      expect((await callback({ code: "stray-code", state: "not-a-state-we-made" })).status).toBe(400);
+    });
+
+    it("the install state is single-use like the sign-in's", async () => {
+      const started = await start({ client: "desktop" });
+      const state = started.url.searchParams.get("state") ?? "";
+      await callback({ code: "install-code", setup_action: "install", state });
+      const again = await callback({ code: "install-code-2", setup_action: "install", state });
+      expect(again.status).toBe(410);
+      expect(github.exchanges).toHaveLength(1);
+    });
   });
 });

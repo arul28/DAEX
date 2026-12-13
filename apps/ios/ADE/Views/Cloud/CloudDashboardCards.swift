@@ -250,26 +250,55 @@ struct CloudHero: View {
   /// The phone's own account read carries `pricing` (the ad price) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
+  @ObservedObject private var github = GitHubAccountConnection.shared
+
+  private func connectGitHub(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
+    let amount = words.number(account.catalog?.plans.free.includedMilli ?? 0)
+    let credits = amount == "0" ? words.free : "\(amount) \(words.free)"
+    return VStack(alignment: .leading, spacing: 14) {
+      Text("Connect GitHub to use your \(credits)")
+        .font(.title3.weight(.semibold))
+        .padding(.trailing, 52) // Leave room for the moon.
+        .foregroundStyle(CloudBrandColor.skyText)
+        .fixedSize(horizontal: false, vertical: true)
+      Button(github.connecting ? "Connecting…" : "Connect GitHub") {
+        Task { @MainActor in
+          await github.connect(forCloudLaunch: true)
+          if github.state.isConnected { await store.refresh() }
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+      .disabled(github.connecting)
+      if let problem = github.problem {
+        Text(problem).font(.footnote).foregroundStyle(CloudBrandColor.skyText2)
+      }
+    }
+  }
+
   var body: some View {
     if let account = store.account {
       let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
       let words = CloudBalanceWords(account)
       VStack(alignment: .leading, spacing: 16) {
         header(account)
-        balance(account, words: words)
-        // No disk: each size has its own disk maximum, and only one
-        // computer's nearly full disk is ever shown (on its own page).
-        if accountStore.account?.pricing != nil {
-          // Pricing v3, each fact once: the computers header has the count and
-          // Sizes the hours at each size; what happens at zero is one line here.
-          if !account.outOfHours, let line = runOutSentence(account, words: words) {
-            Text(line)
-              .font(.system(size: 12))
-              .foregroundStyle(CloudBrandColor.skyText2)
-              .fixedSize(horizontal: false, vertical: true)
-          }
+        if account.needsGitHubForFreeCredits {
+          connectGitHub(account, words: words)
         } else {
-          meters(account, words: words)
+          balance(account, words: words)
+          // No disk: each size has its own disk maximum, and only one
+          // computer's nearly full disk is ever shown (on its own page).
+          if accountStore.account?.pricing != nil {
+            // Pricing v3, each fact once: the computers header has the count and
+            // Sizes the hours at each size; what happens at zero is one line here.
+            if !account.outOfHours, let line = runOutSentence(account, words: words) {
+              Text(line)
+                .font(.system(size: 12))
+                .foregroundStyle(CloudBrandColor.skyText2)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          } else {
+            meters(account, words: words)
+          }
         }
       }
       .padding(16)
@@ -660,17 +689,6 @@ struct CloudNotices: View {
       if let account = store.account {
         if account.billing?.notice == "past_due" {
           ADESettingsNotice(message: "A payment didn't go through, so your plan follows the free plan's limits until it's paid.", tone: .crit)
-        } else if account.outOfHours, cloudFreeGithubHoldLine(account) != nil,
-                  account.freePlan?.github?.state == "no_github" {
-          // The hero explains the GitHub hold. Keep just the action here.
-          Button(github.connecting ? "Connecting…" : "Connect GitHub") {
-            Task { @MainActor in
-              await github.connect(forCloudLaunch: true)
-              if github.state.isConnected { await store.refresh() }
-            }
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .disabled(github.connecting)
         }
         if account.atComputerLimit, let limit = account.computerLimit {
           // Every computer of the plan is taken: a new lane would be refused.
@@ -1055,16 +1073,18 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(CloudMacWords.timeAt(offer, leftMilli: leftMilli, ad: adWords))
-          .font(.system(size: adWords != nil ? 24 : 20, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.6)
-        Text("left on it")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if words.showsBalance {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(CloudMacWords.timeAt(offer, leftMilli: leftMilli, ad: adWords))
+            .font(.system(size: adWords != nil ? 24 : 20, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+          Text("left on it")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)
@@ -1107,16 +1127,18 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(minutes.map { "\($0.formatted(.number.locale(Locale(identifier: "en_US")))) min" } ?? "Unlimited")
-          .font(.system(size: minutes == nil ? 18 : 24, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.6)
-        Text(minutes == nil ? "this month" : "left on it")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if words.showsBalance {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(minutes.map { "\($0.formatted(.number.locale(Locale(identifier: "en_US")))) min" } ?? "Unlimited")
+            .font(.system(size: minutes == nil ? 18 : 24, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+          Text(minutes == nil ? "this month" : "left on it")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)
@@ -1156,23 +1178,25 @@ struct CloudSizesCard: View {
       Spacer(minLength: 8)
       // What the credits left buy at the price paid now (the ad price while ads are on).
       let now = tier.atPriceNow(cloudPricing())
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(now.hoursLeftLabel(leftMilli))
-          .font(.system(size: now.usesHours ? 24 : 18, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.7)
-        Text(now.usesHours ? "left on it" : "this month")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if words.showsBalance {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(now.hoursLeftLabel(leftMilli))
+            .font(.system(size: now.usesHours ? 24 : 18, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+          Text(now.usesHours ? "left on it" : "this month")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityHint("\(tier.runs). \(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: leftMilli, words: words)).")
+    .accessibilityHint("\(tier.runs). \(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: words.showsBalance ? leftMilli : nil, words: words)).")
   }
 }
 
