@@ -37,6 +37,7 @@ import {
   standardSetConfigOption,
 } from "./shared";
 import { readDevinAccount } from "./acpAccounts";
+import { normalizeDevinSessionUpdate } from "./devin";
 
 /** Config option ids the cloud relay offers on `session/new`. */
 export const DEVIN_CLOUD_CONFIG_OPTION_IDS = ["repos", "devin_version", "platform"] as const;
@@ -92,6 +93,7 @@ export const devinCloudDialect = defineAcpDialect({
   degradationNotes: [],
 
   extensionNotifications: {},
+  normalizeSessionUpdate: normalizeDevinSessionUpdate,
   usage: capability(standardAcpUsage),
   localUsage: capabilityAbsent,
   readAccount: readDevinAccount,

@@ -555,7 +555,6 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
     sessions.clear();
     await client?.stop().catch(() => undefined);
     client = null;
-    if (process.connected) process.disconnect();
     return {};
   }
   if (!client || disposed) throw new Error("Copilot SDK worker is not initialized.");
@@ -598,7 +597,18 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
       session = await open(false);
     }
     const autoModeRecovery = recovery && session.capabilities.ui?.autoModeRecovery === true;
-    const { mode: permissionMode, error: permissionError } = await applyPermissionMode(session, req.payload.chatId, req.payload.permissionMode);
+    let permissionMode: CopilotSdkSessionConfig["permissionMode"];
+    let permissionError: string | null;
+    let events: unknown[];
+    try {
+      const applied = await applyPermissionMode(session, req.payload.chatId, req.payload.permissionMode);
+      permissionMode = applied.mode;
+      permissionError = applied.error;
+      events = await session.getEvents();
+    } catch (error) {
+      await session.disconnect().catch(() => undefined);
+      throw error;
+    }
     sessions.set(req.payload.chatId, session);
     watchSession(req.payload.chatId, session);
     postLog("debug", "Copilot session options applied", {
@@ -610,7 +620,7 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
     });
     return {
       sessionId: session.sessionId,
-      events: await session.getEvents(),
+      events,
       permissionMode,
       permissionError,
       autoModeRecovery,
@@ -806,18 +816,35 @@ process.on("message", (raw: unknown) => {
   const req = raw as CopilotSdkWorkerRequest;
   if (!req || typeof req !== "object" || typeof req.requestId !== "string") return;
   void dispatch(req).then(
-    (result) => post({ type: "response", requestId: req.requestId, ok: true, result }),
+    (result) => {
+      post({ type: "response", requestId: req.requestId, ok: true, result });
+      if (req.type === "dispose") {
+        setImmediate(() => {
+          if (process.connected) process.disconnect();
+          process.exit(0);
+        });
+      }
+    },
     (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       // The parent gets the failure in the response and shows or handles it; only
       // crashes are errors here (they become Sentry issues in the pool).
       postLog("warn", "Copilot SDK worker request failed", { type: req.type, error: message });
       post({ type: "response", requestId: req.requestId, ok: false, error: message });
+      if (req.type === "dispose") {
+        setImmediate(() => {
+          if (process.connected) process.disconnect();
+          process.exit(0);
+        });
+      }
     },
   );
 });
 
-process.once("disconnect", () => { settleWaiters(); void dispatch({ type: "dispose", requestId: "disconnect" }); });
+process.once("disconnect", () => {
+  settleWaiters();
+  void dispatch({ type: "dispose", requestId: "disconnect" }).finally(() => process.exit(0));
+});
 process.on("unhandledRejection", (reason) => { postLog("error", "Unhandled rejection in Copilot SDK worker", { error: reason instanceof Error ? reason.message : String(reason) }); process.exit(1); });
 process.on("uncaughtException", (error) => { postLog("error", "Uncaught exception in Copilot SDK worker", { error: error.message, stack: error.stack }); process.exit(1); });
 
