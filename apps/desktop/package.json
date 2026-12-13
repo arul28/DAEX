@@ -173,7 +173,7 @@
     "babel-plugin-react-compiler": "^1.0.0",
     "border-beam": "^1.0.1",
     "clsx": "^2.1.1",
-    "concurrently": "^9.1.0",
+    "concurrently": "^10.1.0",
     "cross-env": "^7.0.3",
     "electron": "^44.10.1",
     "electron-builder": "^26.15.3",
