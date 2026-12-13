@@ -8928,26 +8928,33 @@ export function createLaneService({
           failRunAtLane(laneItem, lane.id, index, `Unable to resolve HEAD for ${lane.name}`);
           break;
         }
+        let verifiedLeaseRemoteSha: string | null = preRemoteHeadSha;
         if (preRemoteHeadSha && preRemoteHeadSha !== laneItem.preHeadSha) {
-          // Require the remote tip to be an ancestor of local HEAD before
-          // rebasing so a subsequent `--force-with-lease` push can never
-          // overwrite commits pushed from another machine that haven't been
-          // pulled into this lane yet.
           const remoteIsAncestor = await runGit(
             ["merge-base", "--is-ancestor", preRemoteHeadSha, laneItem.preHeadSha],
             { cwd: lane.worktree_path, timeoutMs: 8_000 },
           );
           if (remoteIsAncestor.exitCode !== 0) {
-            failRunAtLane(
-              laneItem,
-              lane.id,
-              index,
-              `Remote branch ${remoteBranchForLease} has commits that are not in ${lane.name} yet. Pull/sync the lane before rebasing so remote commits are not overwritten.`,
-            );
-            break;
+            if (pushMode !== "none") {
+              // For push-enabled rebases, require the remote tip to be an
+              // ancestor of local HEAD before rebasing so `--force-with-lease`
+              // can never overwrite commits pushed from another machine.
+              failRunAtLane(
+                laneItem,
+                lane.id,
+                index,
+                `Remote branch ${remoteBranchForLease} has commits that are not in ${lane.name} yet. Pull/sync the lane before rebasing so remote commits are not overwritten.`,
+              );
+              break;
+            }
+            // Local-only catch-ups (`pushMode === "none"`) may legitimately run
+            // repeatedly before pushing, so history can already diverge from
+            // the remote tip. Allow the local rebase without pinning an
+            // unverified remote SHA for a later push.
+            verifiedLeaseRemoteSha = null;
           }
         }
-        preRemoteHeadByLane.set(lane.id, preRemoteHeadSha);
+        preRemoteHeadByLane.set(lane.id, verifiedLeaseRemoteSha);
 
         const alreadyCurrent = await runGit(["merge-base", "--is-ancestor", parentHead, laneItem.preHeadSha], {
           cwd: lane.worktree_path,
