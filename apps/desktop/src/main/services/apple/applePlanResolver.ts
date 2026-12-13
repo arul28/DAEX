@@ -702,6 +702,7 @@ export function resolveMobilePlan(input: {
     supportsSpendConsent: boolean;
     block?: MobilePlan["block"];
     offlineFallbackNotice?: string | null;
+    cardNotice?: string | null;
   }): MobilePlan => {
     const finalFacts: MobilePlanFacts = draft.offlineFallbackNotice !== undefined
       ? {
@@ -765,6 +766,7 @@ export function resolveMobilePlan(input: {
       },
       block: draft.block ?? null,
       stale,
+      ...(draft.cardNotice !== undefined ? { cardNotice: draft.cardNotice } : {}),
     };
   };
 
@@ -1141,13 +1143,18 @@ export function resolveMobilePlan(input: {
     const free = { kind: "free" as const, label: "$0", requiresSpendConsent: false };
     const localFlags = [...laneFlags(laneId), ...pathFlags(explicitSubpath)];
     const notices: string[] = [];
+    // The same notes for the person: no commands, package names or paths.
+    const personNotices: string[] = [];
     const app = facts.app;
     const iosApp = app.stack !== "other" && cloudIphoneSupportsAppPlatform(app);
     const compatibility = app.expoGoPhysical;
     // Expo Go previews and install links run from a lane's copy of the app.
     // Without one their steps would fail, so they are not offered.
     const laneOnly = !laneId && iosApp;
-    if (laneOnly) notices.push("Phone previews and install links run in a lane. Ask your agent to open a lane for this app, then try again.");
+    if (laneOnly) {
+      notices.push("Phone previews and install links run in a lane. Ask your agent to open a lane for this app, then try again.");
+      personNotices.push("Phone previews and install links run in a lane. Ask your agent to open a lane for this app, then try again.");
+    }
     if (iosApp && compatibility && !laneOnly) {
       if (compatibility.compatible && !compatibility.offline) {
         const metroOnly = facts.host.platform === "darwin" && !localReady;
@@ -1172,15 +1179,27 @@ export function resolveMobilePlan(input: {
           ? "Couldn't check the Expo Go version (offline)."
           : compatibility.reason;
         notices.push(`${reason} Create an install link instead.`);
+        personNotices.push(compatibility.offline
+          ? "Couldn't check the Expo Go version. Create an install link instead."
+          : "This app can't open in the App Store version of Expo Go. Create an install link instead.");
       }
     }
 
     // Direct installation requires a generated container. The AppDrop
     // builders on both Mac and cloud can generate it from project.yml.
-    if (phone && xcodeGen) notices.push("Generate the Xcode project before installing directly on an iPhone.");
+    if (phone && xcodeGen) {
+      notices.push("Generate the Xcode project before installing directly on an iPhone.");
+      personNotices.push("This app's Xcode project has to be made before it can install straight onto an iPhone.");
+    }
     if (phone && iosApp && !xcodeGen) {
-      if (facts.physicalIphone.hint && facts.host.platform === "darwin") notices.push(facts.physicalIphone.hint);
-      if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) notices.push(facts.host.detail);
+      if (facts.physicalIphone.hint && facts.host.platform === "darwin") {
+        notices.push(facts.physicalIphone.hint);
+        personNotices.push("To install straight onto an iPhone, plug it into this Mac or keep it on the same Wi-Fi, unlocked.");
+      }
+      if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) {
+        notices.push(facts.host.detail);
+        personNotices.push("This Mac isn't set up to build iPhone apps yet.");
+      }
       const ready = canArchive ? facts.physicalIphone.devices.filter(isPhoneReady) : [];
       for (const device of ready) {
         const transport = device.transport === "wifi" ? "Wi-Fi" : "USB";
@@ -1201,6 +1220,8 @@ export function resolveMobilePlan(input: {
       // Every paired phone is named, ready or not, so none looks missing.
       const waiting = facts.physicalIphone.devices.filter((device) => !ready.includes(device));
       if (waiting.length) {
+        const line = `Not reachable right now: ${waiting.map((device) => device.name).join(", ")}. Unlock ${waiting.length > 1 ? "them" : "it"} and keep ${waiting.length > 1 ? "them" : "it"} on the same Wi-Fi or plugged in.`;
+        personNotices.push(line);
         notices.push(`Not reachable right now: ${waiting.map((device) => device.name).join(", ")}. Unlock ${waiting.length > 1 ? "them" : "it"} and keep ${waiting.length > 1 ? "them" : "it"} on the same Wi-Fi or plugged in.`);
       }
     }
@@ -1310,6 +1331,7 @@ export function resolveMobilePlan(input: {
       rememberSlot: slot,
       supportsSpendConsent: options.some((option) => option.cost.requiresSpendConsent),
       block: options.length ? null : { code: "no_delivery_target", message: unavailable, nextSteps: notices },
+      cardNotice: personNotices.length ? personNotices.join(" ") : null,
     });
   }
 
@@ -1383,8 +1405,13 @@ export function resolveMobilePlan(input: {
   }
   // Carry a one-time issuer choice in the actual release, never in an
   // unrelated ASC listing. Only a Mac can select a non-default issuer.
+  // A team's name only when it is that team's: never the default's name on
+  // another team's upload.
   const choices = multiple ? teams : [{ id: selected, name: teams.find((team) => team.id === selected)?.name
-    ?? facts.asc.boundTeamName ?? facts.asc.defaultTeamName }];
+    ?? (selected && selected === facts.asc.boundTeamId ? facts.asc.boundTeamName : null)
+    ?? (selected && selected === facts.asc.defaultTeamId ? facts.asc.defaultTeamName : null) }];
+  const nameCounts = new Map<string, number>();
+  for (const team of choices) if (team.name) nameCounts.set(team.name, (nameCounts.get(team.name) ?? 0) + 1);
   const shipOptions: MobilePlanOption[] = [];
   const cloudBuilder = (input.eligibility?.capabilities.signedRelease.eligible ?? facts.cloudIphone.kindB === "ok")
     && cloudIphoneSupportsAppPlatform(facts.app);
@@ -1401,7 +1428,10 @@ export function resolveMobilePlan(input: {
   const cloudNote = "Cloud release uploads the checkout and signs only with the default App Store Connect team in the account vault.";
   for (const team of choices) {
     const cloudAllowed = facts.asc.storage !== "device" && team.id && team.id === facts.asc.defaultTeamId;
-    const teamLabel = team.name || team.id || "App Store Connect";
+    // Two teams with one name stay apart by their id.
+    const teamLabel = team.name
+      ? ((nameCounts.get(team.name) ?? 0) > 1 && team.id ? `${team.name} (${team.id})` : team.name)
+      : team.id ? `team ${team.id}` : "your App Store Connect team";
     for (const destination of destinations) {
       const { machine, name } = destination;
       const cloud = destination.id === "release-cloud";
@@ -1413,6 +1443,8 @@ export function resolveMobilePlan(input: {
       ];
       shipOptions.push({
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
+        // (A single team's id stays the destination's, so a saved release host matches; its argv
+        // carries --team, and a late answer is refused when that argv changed.)
         // The team stays in the title: two teams on one Mac must not read alike.
         label: `Upload with ${teamLabel} on ${name} · ${cloud ? "Included on plan" : "Free"}`,
         subtitle: cloud ? `Builds in ${BRAND.CLOUD_NAME} and uploads with your default team.` : `Builds, signs and uploads to TestFlight with ${teamLabel}.`,
@@ -1478,7 +1510,7 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
   // The why may end with the question itself; the card shows that once.
   const why = plan.why.endsWith(question) ? plan.why.slice(0, -question.length).trim() : plan.why;
   const notice = plan.facts.preferences.offlineFallbackNotice
-    ?? (plan.mode === "ask" && why && why !== question ? why : null);
+    ?? (plan.cardNotice !== undefined ? plan.cardNotice : plan.mode === "ask" && why && why !== question ? why : null);
 
   return {
     v: 1,
@@ -1554,7 +1586,20 @@ type OpenPlanAsk = {
   result: Promise<TargetedMobilePlan>;
   answerableUntil: number;
   settledAt: number | null;
+  /** The answer was handed to a run already. */
+  consumed: boolean;
 };
+
+/** The same option at the same price with the same steps (the team, app and machine are in the argv). */
+function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
+  return a.id === b.id
+    && a.label === b.label
+    && a.cost.kind === b.cost.kind
+    && a.cost.requiresSpendConsent === b.cost.requiresSpendConsent
+    && (a.cost.ratePerMin ?? null) === (b.cost.ratePerMin ?? null)
+    && a.cost.label === b.cost.label
+    && JSON.stringify(a.steps.map((step) => step.argv)) === JSON.stringify(b.steps.map((step) => step.argv));
+}
 
 /** One open card per chat, lane, intent and app: a re-run joins it and reads its answer. */
 const openPlanAsks = new Map<string, OpenPlanAsk>();
@@ -1820,8 +1865,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
     // Post the user-only question card. The card outlives this call's wait:
     // a person who answers later is read by the same command run again.
-    const appKey = explicitSubpath ?? appFact.root ?? "";
-    const askKey = [deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000");
+    const appKey = appFact.root ?? explicitSubpath ?? "";
+    const askKey = [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000");
     const nowMs = now().getTime();
     for (const [key, entry] of openPlanAsks) {
       if (entry.settledAt != null && nowMs - entry.settledAt > APPLE_PLAN_ANSWER_KEEP_MS) openPlanAsks.delete(key);
@@ -1833,18 +1878,28 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       const created: OpenPlanAsk = {
         answerableUntil: nowMs + lifetimeMs,
         settledAt: null,
+        consumed: false,
         result: askPerson(resolved, rawArgs, { laneId, chatSessionId, lifetimeMs }),
       };
-      void created.result.then(() => { created.settledAt = now().getTime(); }, () => { created.settledAt = now().getTime(); });
+      const evict = () => { if (openPlanAsks.get(askKey) === created) openPlanAsks.delete(askKey); };
+      // A failed ask, a card that closed unanswered and a card refreshed
+      // after its options expired leave nothing to read: the next run asks again.
+      void created.result.then((settled) => {
+        created.settledAt = now().getTime();
+        if (settled.answerWait?.state === "closed") evict();
+      }, evict);
       openPlanAsks.set(askKey, created);
       ask = created;
     }
     const current = ask;
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
-    const answered = await Promise.race([
-      current.result,
-      new Promise<null>((resolve) => { waitTimer = setTimeout(() => resolve(null), waitMs); }),
-    ]).finally(() => { if (waitTimer) clearTimeout(waitTimer); });
+    // A wait that covers the card's whole life reads the card's own end.
+    const answered = nowMs + waitMs >= current.answerableUntil
+      ? await current.result
+      : await Promise.race([
+        current.result,
+        new Promise<null>((resolve) => { waitTimer = setTimeout(() => resolve(null), waitMs); }),
+      ]).finally(() => { if (waitTimer) clearTimeout(waitTimer); });
     if (!answered) {
       const until = new Date(current.answerableUntil).toISOString();
       return {
@@ -1857,8 +1912,20 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         },
       };
     }
-    // The answer is read once: a later run asks afresh.
+    // An answer is read once, by one run: a second reader of the same pick
+    // (a concurrent or repeated command) never gets runnable steps from it.
     if (openPlanAsks.get(askKey) === current) openPlanAsks.delete(askKey);
+    if (current.consumed && answered.chosen && !answered.chosen.declined) {
+      return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "Another run already used this answer. Nothing ran here." } };
+    }
+    current.consumed = true;
+    // The pick is re-checked against this run's fresh facts before it is
+    // handed out: the same choice, at the same price, running the same steps.
+    const picked = answered.chosen && !answered.chosen.declined
+      ? answered.options.find((option) => option.id === answered.chosen!.optionId) ?? null : null;
+    if (picked && !resolved.options.some((option) => sameRoute(option, picked))) {
+      return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "The person's choice is no longer available. Nothing ran; plan again." } };
+    }
     return answered;
   };
 
@@ -1874,6 +1941,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     let answeredPlan: TargetedMobilePlan = resolved;
     let remembered = false;
     let creditsConfirmed = false;
+    // Options expired under the card: its "Not now" is a refresh, not a refusal.
+    let expiredSeen = false;
     const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
 
     const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
@@ -1907,7 +1976,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
             header: "Credits",
             question: "Using a cloud option spends credits. Confirm to spend them for this run.",
             allowsFreeform: false,
-            options: [{ label: "Spend credits for this run", value: APPLE_PLAN_SPEND_CONFIRM_VALUE }],
+            // A free pick answers "no": a form that needs every question answered still submits it.
+            options: [
+              { label: "Spend credits for this run", value: APPLE_PLAN_SPEND_CONFIRM_VALUE },
+              { label: "Don't spend credits", value: "no", recommended: true },
+            ],
           }]
         : []),
     ];
@@ -1922,7 +1995,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       if (now().getTime() > Date.parse(resolved.validUntil)) {
         const fresh = await plan({ ...rawArgs, ask: false });
         const again = fresh.options.find((o) => o.id === chosenId) ?? null;
-        if (!again || again.cost.kind !== found.cost.kind || again.cost.requiresSpendConsent !== found.cost.requiresSpendConsent) {
+        // A changed price, team, app or machine is a different choice.
+        if (!again || !sameRoute(again, found)) {
+          expiredSeen = true;
           throw new Error("These options have expired. That choice isn't available any more.");
         }
         found = again;
@@ -2012,6 +2087,14 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           answerableUntil: null,
           message: "No answer. The card closed without a pick and nothing ran.",
         },
+      };
+    }
+
+    if (expiredSeen && (cardWasDeclined(response) || !pickedOption)) {
+      return {
+        ...resolved,
+        chosen: null,
+        answerWait: { state: "closed", answerableUntil: null, message: "The options expired before a pick. Nothing ran; plan again." },
       };
     }
 

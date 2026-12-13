@@ -341,6 +341,8 @@ export type MobilePlan = {
    * pick; `closed` means the card closed unanswered and nothing ran.
    */
   answerWait?: MobilePlanAnswerWait | null;
+  /** The card's note in plain words, when `why` carries agent-only detail. */
+  cardNotice?: string | null;
 };
 
 export type MobilePlanAnswerWait = {

@@ -1013,6 +1013,11 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(cardsShown).toBe(1);
       expect(later.answerWait ?? null).toBeNull();
       expect(later.chosen).toMatchObject({ optionId: "cloud-iphone", source: "user-card", remembered: false, creditsConfirmed: true });
+      // The payment answer is used once: the next run asks again instead of reusing it.
+      const again = await waitResolver.plan(waitArgs);
+      expect(cardsShown).toBe(2);
+      expect(again.chosen).toBeNull();
+      expect(again.answerWait?.state).toBe("waiting");
 
       // Unknown daily usage fails closed (never bypasses daily cap)
       store.setSpendConsent(

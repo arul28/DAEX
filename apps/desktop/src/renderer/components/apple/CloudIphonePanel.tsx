@@ -243,6 +243,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     status,
     /** When the billing period ends and the credits refill (ms), when known. */
     periodEnd: account?.billing?.periodEnd ?? null,
+    /** Extra credits are on: the iPhone may still start with the included credits used up. */
+    extraOn: Boolean(account?.extraHours?.enabled),
     refresh,
     phone,
     stranded,
@@ -307,7 +309,7 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
     const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason, phone)}` : "";
     // With the credits used up, Start could only fail: the strip says when
     // they come back and offers the way to add more instead.
-    if (minutes && minutes.left <= 0) {
+    if (minutes && minutes.left <= 0 && !control.extraOn) {
       const refill = control.periodEnd ? `They refill on ${formatCloudDate(control.periodEnd)}` : "They refill with your next billing period";
       const cost = price ? price.text : `${words.count(words.phoneMilliPerMinute / 1000)} a minute`;
       return (
@@ -320,7 +322,9 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
     }
     return (
       <AppleDeviceNoticeStrip
-        sentence={price
+        sentence={minutes && minutes.left <= 0
+          ? `Your included ${BRAND.CLOUD_NAME} credits are used up, so extra credits pay for the iPhone${price ? `: ${price.text}` : ""}.${why}`
+          : price
           ? `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
           : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
         actionLabel={busy === "start" ? "Starting" : "Start"}

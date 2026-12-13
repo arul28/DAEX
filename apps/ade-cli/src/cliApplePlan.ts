@@ -287,7 +287,7 @@ export function formatApplePlanText(raw: unknown): string {
       lines.push(`No answer yet. The card stays open in the chat${time ? ` until ${time}` : ""}.`);
       lines.push("Nothing ran. Run this same command again to read the person's answer; do not pick for them.");
     } else {
-      lines.push("No answer. The card closed without a pick and nothing ran. Ask the person in the chat when they're back.");
+      lines.push(`${plan.answerWait.message || "No answer. The card closed without a pick and nothing ran."} Ask the person in the chat before planning again.`);
     }
     return lines.join("\n");
   }

@@ -12,6 +12,7 @@ import {
   Desktop,
   DeviceMobile,
   Info,
+  Robot,
   SpinnerGap,
   X,
 } from "@phosphor-icons/react";
@@ -25,8 +26,6 @@ import {
   type ApplePlanCardOption,
 } from "../../../shared/applePlan";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
-import { ProviderLogo } from "../shared/ProviderLogos";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -86,7 +85,9 @@ function RefreshPlan({ card, onDecline, responding }: {
       const text = "Please refresh the Apple " + card.intent + " options for this request. Show me the choices before continuing.";
       // A steer joins a running turn and starts one in an idle chat. A send
       // into a running turn is refused, and that refusal read as a stop.
-      await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
+      const steered = await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
+      // A full queue resolves without delivering: that is a failure to show.
+      if (steered?.reason === "queue_full") throw new Error("queue_full");
       setState("sent");
     } catch {
       setState("failed");
@@ -126,13 +127,11 @@ function confirmLabel(title: string): string {
 }
 
 export function ApplePlanComposer({
-  request,
   card,
   responding,
   error,
   onAnswer,
   onDecline,
-  chatProvider,
 }: {
   request: PendingInputRequest;
   card: ApplePlanCardMetadata;
@@ -144,7 +143,6 @@ export function ApplePlanComposer({
 }) {
   const scoutLook = useCtoLook();
   const scoutName = useChatPaneScope()?.scoutName;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
   // The person reads "Your agent", never which model provider runs it.
   const asker = scoutName || "Your agent";
 
@@ -193,7 +191,7 @@ export function ApplePlanComposer({
           {scoutName ? (
             <CtoAvatar look={scoutLook} state="idle" size={15} />
           ) : (
-            <ProviderLogo family={askerFamily} size={14} />
+            <Robot size={14} weight="duotone" aria-hidden />
           )}
           <span className="ade-apple-plan-asker-name">{asker}</span>
         </span>
