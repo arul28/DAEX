@@ -45,7 +45,6 @@ import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./appleP
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts } from "../adeCloud/cloudPhoneEligibility";
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
-import { quoteShellArg } from "../../../shared/shell";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 
@@ -1327,15 +1326,15 @@ export function resolveMobilePlan(input: {
       if (shipping.options.some((option) => option.publishes)) {
         options.push({
           id: phone ? "testflight-my-iphone" : "share-testflight",
-          label: "Send with TestFlight · Apple Developer account",
+          label: "Send with TestFlight · Needs a paid Apple Developer account",
           subtitle: `Sends a build to Apple so ${phone ? "you install it" : "testers install it"} from the TestFlight app.`,
           eta: "15–30 min to show up",
           // No DAEX credits, but Apple's paid membership: the badge says so.
-          cost: { kind: "free", label: "Needs Apple Developer ($99/yr)", requiresSpendConsent: false },
+          cost: { kind: "free", label: "Needs a paid Apple Developer account", outsideAccount: true, requiresSpendConsent: false },
           recommended: false, publishes: true, caveats: capsCaveats,
           requires: ["Paid Apple Developer membership"],
           needs: [
-            "A paid Apple Developer account ($99 a year).",
+            "A paid Apple Developer account.",
             "The TestFlight app from the App Store on each iPhone.",
             `${BRAND.NAME} uploads a new build to App Store Connect. If your app isn't there yet, it makes it first, with your OK.`,
             "You pick the Apple team before anything uploads.",
@@ -1434,7 +1433,7 @@ export function resolveMobilePlan(input: {
   if (!facts.asc.connected) {
     // Everything a first upload needs, so a first-timer sees the whole list.
     const checklist = [
-      "A paid Apple Developer membership (developer.apple.com, $99 a year).",
+      "A paid Apple Developer account (developer.apple.com).",
       "App Store Connect connected to DAEX.",
       "A 1024×1024 app icon and the export compliance setting (DAEX checks both before uploading).",
     ];
@@ -1443,7 +1442,7 @@ export function resolveMobilePlan(input: {
       label: "Connect App Store Connect · Free",
       subtitle: `Connects your Apple developer account to ${BRAND.NAME}.`,
       eta: "About 2 minutes",
-      needs: ["A paid Apple Developer account ($99 a year, at developer.apple.com).", "Sign in with your Apple ID when asked."],
+      needs: ["A paid Apple Developer account (developer.apple.com).", "Sign in with your Apple ID when asked."],
       recommended: true,
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: [],
@@ -1623,6 +1622,7 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
       ...(opt.eta ? { eta: opt.eta } : {}),
       costKind: opt.cost.kind,
       costBadge: opt.cost.label,
+      ...(opt.cost.outsideAccount ? { costOutside: true } : {}),
       recommended: opt.recommended,
       requiresSpendConsent: opt.cost.requiresSpendConsent,
     })),
@@ -2548,8 +2548,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           label: opt.label,
           value: opt.id,
           // A plain card (DAEX Mobile) shows this one line: what happens, and roughly how long.
-          // Credits, or an outside fee (Apple's $99/yr), is on the plain card too; "Free" is already in the label.
-          description: [opt.subtitle, opt.costKind === "credits" || /\$[1-9]/.test(opt.costBadge) ? opt.costBadge : null, opt.eta].filter(Boolean).join(" · "),
+          // Credits, or a paid outside account, is on the plain card too; "Free" is already in the label.
+          description: [opt.subtitle, opt.costKind === "credits" || opt.costOutside ? opt.costBadge : null, opt.eta].filter(Boolean).join(" · "),
           recommended: opt.recommended,
         })),
       },

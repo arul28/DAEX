@@ -10,8 +10,7 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Use `"$DAEX_CLI_PATH"` wherever this guide says `daex`. For a new build, start
 with `daex apple plan ship --ask --text`. Confirm the app, team and destination
 before an upload, submission or change to tester access. Tell the person in
-plain words what TestFlight needs: a paid Apple Developer account ($99 a
-year), the app in App Store Connect, a build upload (15–30 minutes to show
+plain words what TestFlight needs: a paid Apple Developer account, the app in App Store Connect, a build upload (15–30 minutes to show
 up), and Apple's review (often about a day) before people outside their team
 can install it. Offer to walk them through each step, one at a time.
 

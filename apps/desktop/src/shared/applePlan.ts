@@ -265,6 +265,8 @@ export type MobilePlanFacts = {
 export type MobilePlanCost = {
   kind: "free" | "credits";
   label: string;
+  /** No DAEX credits, but an account the person pays someone else for (Apple's developer membership). */
+  outsideAccount?: boolean;
   ratePerMin?: number | null;
   requiresSpendConsent: boolean;
 };
@@ -407,6 +409,8 @@ export type ApplePlanCardOption = {
   eta?: string;
   costKind: "free" | "credits";
   costBadge: string;
+  /** The badge names a paid outside account, not DAEX credits. Absent from an older brain. */
+  costOutside?: boolean;
   recommended: boolean;
   requiresSpendConsent: boolean;
 };
@@ -456,6 +460,7 @@ export function readApplePlanCard(
       subtitle,
       ...(needs.length ? { needs } : {}),
       ...(typeof opt.eta === "string" && opt.eta.trim() ? { eta: opt.eta.trim() } : {}),
+      ...(opt.costOutside === true ? { costOutside: true } : {}),
       costKind,
       costBadge: costBadge || (costKind === "free" ? "Free" : "Uses credits"),
       recommended: opt.recommended === true,

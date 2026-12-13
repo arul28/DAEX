@@ -4430,10 +4430,10 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       },
       {
         "id": "testflight-my-iphone",
-        "label": "Send with TestFlight · Apple Developer account",
+        "label": "Send with TestFlight · Needs a paid Apple Developer account",
         "subtitle": "Sends a build to Apple so you install it from the TestFlight app.",
         "needs": [
-          "A paid Apple Developer account ($99 a year).",
+          "A paid Apple Developer account.",
           "The TestFlight app from the App Store on each iPhone.",
           "DAEX uploads a new build to App Store Connect. If your app isn't there yet, it makes it first, with your OK.",
           "You pick the Apple team before anything uploads.",
@@ -4441,7 +4441,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         ],
         "eta": "15–30 min to show up",
         "costKind": "free",
-        "costBadge": "Needs Apple Developer ($99/yr)",
+        "costBadge": "Needs a paid Apple Developer account",
+        "costOutside": true,
         "recommended": false,
         "requiresSpendConsent": false
       },
@@ -4502,10 +4503,10 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       },
       {
         "id": "share-testflight",
-        "label": "Send with TestFlight · Apple Developer account",
+        "label": "Send with TestFlight · Needs a paid Apple Developer account",
         "subtitle": "Sends a build to Apple so testers install it from the TestFlight app.",
         "needs": [
-          "A paid Apple Developer account ($99 a year).",
+          "A paid Apple Developer account.",
           "The TestFlight app from the App Store on each iPhone.",
           "DAEX uploads a new build to App Store Connect. If your app isn't there yet, it makes it first, with your OK.",
           "You pick the Apple team before anything uploads.",
@@ -4513,7 +4514,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         ],
         "eta": "15–30 min to show up",
         "costKind": "free",
-        "costBadge": "Needs Apple Developer ($99/yr)",
+        "costBadge": "Needs a paid Apple Developer account",
+        "costOutside": true,
         "recommended": false,
         "requiresSpendConsent": false
       },

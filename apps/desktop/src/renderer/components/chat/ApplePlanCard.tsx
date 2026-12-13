@@ -74,9 +74,9 @@ function questionFor(card: ApplePlanCardMetadata) {
     : friendly(card.question, "Which option would you like to use?");
 }
 
-/** A paid outside account (Apple's $99/yr) is not "free" green, though it costs no credits. */
+/** A paid outside account (Apple's developer membership) is not "free" green, though it costs no credits. */
 function badgeKind(option: ApplePlanCardOption): string {
-  return option.costKind === "free" && /\$[1-9]/.test(option.costBadge) ? "external" : option.costKind;
+  return option.costKind === "free" && option.costOutside ? "external" : option.costKind;
 }
 
 function RefreshPlan({ card, onDecline, responding }: {
