@@ -136,7 +136,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     setPollError(null);
     void retryTransientSignInCall(() => read(pinRef.current), { isCancelled: () => cancelled })
       .then((next) => {
-        if (!next) throw new Error("Could not check Antigravity sign-in.");
+        if (!next) throw new Error(`Update ${BRAND.NAME} on ${where} to check Antigravity sign-in.`);
         if (!cancelled) apply(next);
       })
       .catch((err) => {

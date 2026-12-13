@@ -206,7 +206,10 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     request: <T>(type: CopilotSdkWorkerRequest["type"], payload?: unknown) => {
       const requestId = randomUUID();
       return new Promise<T>((resolve, reject) => {
-        const timeoutMs = COPILOT_RPC_TIMEOUT_MS[type];
+        // An approved conversion can run a full summarization request.
+        const converting = type === "set_model" && payload && typeof payload === "object"
+          && "compactionDecision" in payload && payload.compactionDecision === "compact";
+        const timeoutMs = converting ? 180_000 : COPILOT_RPC_TIMEOUT_MS[type];
         const waiter: Waiter = { resolve: (value) => resolve(value as T), reject, type };
         if (timeoutMs != null) {
           waiter.timer = setTimeout(() => {

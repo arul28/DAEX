@@ -77923,8 +77923,15 @@ export function createAgentChatService(args: {
       if (!response.byPerson || response.decision === "decline" || response.decision === "cancel"
         || response.answers.conversion?.length !== 1 || response.answers.conversion[0] !== "convert"
         || !unchanged() || runtime.busy) throw cancelled();
-      const confirmed = await runtime.sdk.setModel(sessionId, model, effort, { ...options, compactionDecision: "compact" });
-      if (confirmed.needsConfirmation) throw cancelled();
+      try {
+        const confirmed = await runtime.sdk.setModel(sessionId, model, effort, { ...options, compactionDecision: "compact" });
+        if (confirmed.needsConfirmation) throw cancelled();
+      } catch (error) {
+        // The worker may finish a conversion after our deadline. Reopen on
+        // the last saved model instead of reusing a session of unknown state.
+        if (managed.runtime === runtime) teardownRuntime(managed, "restart");
+        throw error;
+      }
     }
     if (managed.runtime !== runtime) throw cancelled();
     runtime.modelId = model;
@@ -93875,6 +93882,10 @@ export function createAgentChatService(args: {
 
     const localPending = managed.localPendingInputs.get(itemId);
     if (localPending) {
+      if (localPending.request.source === "claude" && localPending.request.providerMetadata?.autoModeUnchecked === true
+        && resolvedDecision !== "decline" && resolvedDecision !== "cancel" && (!byPerson || resolvedDecision !== "accept")) {
+        throw new AdeExpectedError("Claude needs a person to approve this action once.", "user");
+      }
       // A decline from another window while an answer saves would close the
       // card over a key that is then saved; the save decides first.
       if (localPending.accepting) throw new Error("This answer is already being saved.");

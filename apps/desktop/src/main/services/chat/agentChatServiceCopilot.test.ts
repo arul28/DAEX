@@ -54,12 +54,13 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
-  it.each(["keep", "agent", "convert"])("only spends a Copilot history conversion request with personal consent (%s)", async (answer) => {
+  it.each(["keep", "agent", "convert", "timeout"])("only spends a Copilot history conversion request with personal consent (%s)", async (answer) => {
     replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
     const { harness: { service }, session } = await openCopilotChat("full-auto");
     const sessionId = session.id;
     const pool = mockState.copilotPooled;
     pool.setModel.mockResolvedValueOnce({ needsConfirmation: true });
+    if (answer === "timeout") pool.setModel.mockRejectedValueOnce(new Error("Conversion timed out"));
     const update = service.updateSession({ sessionId, modelId: "github-copilot/other" });
     const outcome = answer === "convert"
       ? expect(update).resolves.toMatchObject({ modelId: "github-copilot/other" })
@@ -74,7 +75,10 @@ describe("copilot chat runtime", () => {
       ...(answer === "agent" ? { runtimeActor: { kind: "agent", chatSessionId: null } } : {}),
     } as never);
     await outcome;
-    if (answer === "convert") {
+    if (answer === "timeout") {
+      expect(pool.disconnect).toHaveBeenCalledWith(sessionId);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    } else if (answer === "convert") {
       expect(pool.setModel.mock.calls[1][3]).toMatchObject({ compactionDecision: "compact" });
     } else {
       expect(pool.setModel).toHaveBeenCalledTimes(1);

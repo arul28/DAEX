@@ -104,9 +104,15 @@ describe("createAgentChatService", () => {
           autoModeUnchecked: true, toolUseID: actor, signal: new AbortController().signal,
         });
         await waitFor(() => Boolean(pending()));
+        const itemId = pending()!.itemId!;
+        if (actor === "agent") {
+          await expect(service.respondToInput({
+            sessionId, itemId, decision: "accept", runtimeActor: { kind: "agent", chatSessionId: null },
+          } as never)).rejects.toThrow();
+          expect(pending()?.itemId).toBe(itemId);
+        }
         await service.respondToInput({
-          sessionId, itemId: pending()!.itemId!, decision: actor === "decline" ? "decline" : "accept",
-          ...(actor === "agent" ? { runtimeActor: { kind: "agent", chatSessionId: null } } : {}),
+          sessionId, itemId, decision: actor === "person" ? "accept" : "decline",
         } as never);
         await expect(result).resolves.toMatchObject({ behavior: actor === "person" ? "allow" : "deny" });
       }
