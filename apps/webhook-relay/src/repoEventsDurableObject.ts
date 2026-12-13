@@ -5,6 +5,8 @@ const PENDING_BROADCAST_STORAGE_KEY = "pendingBroadcastRepo";
 const PENDING_TOPIC_FRAME_STORAGE_KEY = "pendingBroadcastTopicFrame";
 const MAX_TOPIC_LENGTH = 512;
 const MAX_TOPIC_FRAME_BYTES = 4 * 1024;
+const MAX_SUBSCRIBERS_PER_DO = 128;
+const SUBSCRIPTION_EVICTED_CLOSE_CODE = 4429;
 
 /**
  * Non-repo wake topics. Each object instance serves exactly one topic (the
@@ -64,6 +66,20 @@ export class RepoEventsDurableObject implements DurableObject {
       if (!isValidTopic(topic)) return json({ ok: false, error: "topic is invalid" }, { status: 400 });
     } else if (!repo.includes("/")) {
       return json({ ok: false, error: "repo is required" }, { status: 400 });
+    }
+
+    // Bound concurrent WebSocket fanout per DO instance: evict oldest subscribers
+    // if an account or repo exceeds `MAX_SUBSCRIBERS_PER_DO`.
+    const existing = this.state.getWebSockets("subscriber");
+    if (existing.length >= MAX_SUBSCRIBERS_PER_DO) {
+      const overflow = existing.length - MAX_SUBSCRIBERS_PER_DO + 1;
+      for (const oldest of existing.slice(0, overflow)) {
+        try {
+          oldest.close(SUBSCRIPTION_EVICTED_CLOSE_CODE, "too many subscribers");
+        } catch {
+          // already closing
+        }
+      }
     }
 
     const pair = new WebSocketPair();

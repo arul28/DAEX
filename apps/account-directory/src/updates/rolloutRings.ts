@@ -416,12 +416,21 @@ export async function unpinRingRelease(
 
 export type PromoteRingResult =
   | { ok: true; promoted: RingSummary[]; targetVersion: string }
-  | { ok: false; code: "source_ring_empty" | "release_revoked"; message: string; version?: string; reason?: string | null };
+  | {
+    ok: false;
+    code: "source_ring_empty" | "release_revoked" | "source_changed" | "target_changed" | "rollout_halted";
+    message: string;
+    version?: string;
+    reason?: string | null;
+  };
 
 /**
  * Atomically promotes every pinned platform manifest from `fromRing` to
  * `toRing` in a single D1 batch. Refuses to promote a version that is
- * currently revoked on any of the promoted platforms.
+ * currently revoked on any of the promoted platforms. `expectedVersion`
+ * refuses when a source pin no longer names that version or a target pin is
+ * already at it or newer, and `refuseIfHalted` when either ring is halted
+ * (an automatic promotion's checks ran on an earlier read).
  */
 export async function promoteRing(
   db: D1Database,
@@ -432,6 +441,8 @@ export async function promoteRing(
     toRing: string;
     platforms?: readonly string[];
     now?: number;
+    expectedVersion?: string;
+    refuseIfHalted?: boolean;
   },
 ): Promise<PromoteRingResult> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
@@ -469,6 +480,32 @@ export async function promoteRing(
       code: "source_ring_empty",
       message: `No pinned releases found for (${appId}, ${track}, ${fromRing}).`,
     };
+  }
+
+  if (args.expectedVersion !== undefined && selected.some((row) => row.target_version !== args.expectedVersion)) {
+    return {
+      ok: false,
+      code: "source_changed",
+      message: `(${appId}, ${track}, ${fromRing}) no longer pins ${args.expectedVersion}.`,
+    };
+  }
+  if (args.expectedVersion !== undefined) {
+    const expected = args.expectedVersion;
+    const targetRows = await readAllRingRows(db, appId, track, toRing);
+    const promotedPlatforms = new Set(selected.map((row) => row.platform));
+    if (targetRows.some((row) => promotedPlatforms.has(row.platform) && compareUpdateVersions(row.target_version, expected) >= 0)) {
+      return { ok: false, code: "target_changed", message: `(${appId}, ${track}, ${toRing}) is already at ${expected} or newer.` };
+    }
+  }
+  if (args.refuseIfHalted) {
+    const [fromHalt, toHalt] = await Promise.all([
+      getActiveHalt(db, { appId, track, ringName: fromRing }),
+      getActiveHalt(db, { appId, track, ringName: toRing }),
+    ]);
+    const halt = fromHalt ?? toHalt;
+    if (halt) {
+      return { ok: false, code: "rollout_halted", reason: halt.reason, message: `Rollouts are halted for (${appId}, ${track}, ${halt.ringName}).` };
+    }
   }
 
   const revokedList = await listRevokedReleases(db, appId);

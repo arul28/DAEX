@@ -321,7 +321,7 @@ function MediaPreview({
         <img src={thumbnail} alt={title} loading="lazy" draggable={false} className="max-h-60 max-w-full rounded object-contain" />
         {view.kind !== "image" ? (
           <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white/90 ring-1 ring-white/15 backdrop-blur-sm transition-transform group-hover:scale-105">
+            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/75 text-white/90 ring-1 ring-white/15 transition-transform group-hover:scale-105">
               {view.kind === "video" ? <Play size={16} weight="fill" /> : <Cube size={17} weight="bold" />}
             </span>
           </span>

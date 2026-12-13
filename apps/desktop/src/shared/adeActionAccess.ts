@@ -690,7 +690,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
       "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter", "release",
       "setPlanPreference", "clearPlanPreference", "setSpendConsent", "clearSpendConsent",
-      "runOnPhysicalDevice", "expoTunnelStart", "expoTunnelStop", "shareApp", "shareRevoke", "shareCrashesDownload",
+      "runOnPhysicalDevice", "expoTunnelStart", "expoTunnelStop", "expoSendToPhone", "shareApp", "shareRevoke", "shareCrashesDownload",
     ],
   },
   mac_desktop: {

@@ -1,4 +1,5 @@
 import type { FileTreeNode, FilesWorkspace } from "../../../../shared/types";
+import { deleteAccountOwnedKeys, isAccountOwnedCopyKey, registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 
 /**
  * Bounded module-level caches for the Files workbench.
@@ -90,6 +91,27 @@ export function filesProjectCacheKey(
 export function filesTreeCacheKey(projectCacheKey: string, workspaceId: string): string {
   return `${projectCacheKey}::${encodeKeyPart(workspaceId)}`;
 }
+
+/** Extract the machine/copy key from a roster or tree cache key (`null` for local). */
+function copyKeyOfFilesCacheKey(key: string): string | null {
+  const firstSep = key.indexOf("::");
+  const raw = firstSep === -1 ? key : key.slice(0, firstSep);
+  try {
+    const decoded = decodeURIComponent(raw);
+    return decoded === "local" ? null : decoded;
+  } catch {
+    return raw === "local" ? null : raw;
+  }
+}
+
+registerAccountOwnedCache("files: explorer tree and roster caches", () => {
+  deleteAccountOwnedKeys(rosterCache, copyKeyOfFilesCacheKey);
+  for (const key of [...treeCache.keys()]) {
+    if (isAccountOwnedCopyKey(copyKeyOfFilesCacheKey(key))) {
+      removeTreeEntry(key);
+    }
+  }
+});
 
 /* ---- Workspace roster (lightweight) ---- */
 

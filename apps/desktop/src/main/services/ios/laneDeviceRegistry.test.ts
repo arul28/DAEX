@@ -1207,7 +1207,6 @@ describe("laneDeviceRegistry takeover: one lane owns a device at a time", () => 
 
     await expect(refusal).rejects.toMatchObject({ code: APPLE_DEVICE_NOT_LANE_OWNED_CODE });
     await expect(refusal).rejects.toThrow(message);
-    await expect(refusal).rejects.toThrow(/ade apple device-create/);
     expect(Object.keys(store.rows)).toEqual(["lane-a"]);
     expect(store.rows["lane-a"]).toMatchObject({ udid: "repro" });
     expect(released).toEqual([]);

@@ -1136,7 +1136,6 @@ struct WorkNewChatScreen: View {
       .padding(.bottom, headerTier == .compact ? 8 : 16)
       .frame(minHeight: headerTier.showsBranding ? max(0, scrollAreaHeight - bottomControlsHeight) : nil)
     }
-    .frame(maxWidth: workChatReadableWidth)
     .frame(maxWidth: .infinity)
     .scrollBounceBehavior(.basedOnSize)
     .scrollDismissesKeyboard(.interactively)
@@ -1208,8 +1207,7 @@ struct WorkNewChatScreen: View {
         }
       }
       // Match the transcript column before the first send, including the
-      // controls above the composer, even when the inset spans an iPad.
-      .frame(maxWidth: workChatReadableWidth)
+      // controls above the composer: the whole column, like the thread.
       .frame(maxWidth: .infinity)
       .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: shownModelUpgrade)
       .padding(.bottom, 4)

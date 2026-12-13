@@ -660,6 +660,11 @@ struct WorkRootListScreen: View, Equatable {
   /// Both are transient: fetched when the item is tapped, cleared on dismiss.
   @State var manageLaneTarget: LaneListSnapshot?
   @State var manageLaneSnapshots: [LaneListSnapshot] = []
+  /// The Workstream Group editor sheet (create from a row, or edit a group).
+  @State var workGroupEditorTarget: WorkStreamGroupEditorTarget?
+  /// A group waiting on the dissolve confirmation, with its chats.
+  @State var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
+  @State var workGroupErrorMessage: String?
 
   // Wide-only layout state. Every property here is inert on a phone-sized
   // display, where the chat is pushed exactly as it always was.
@@ -1033,6 +1038,38 @@ struct WorkRootListScreen: View, Equatable {
 
   var sessionGroups: [WorkSessionGroup] {
     sessionPresentation.sessionGroups
+  }
+
+  /// Every distinct Workstream Group the list currently holds, for the row
+  /// menu's assignment list. Built once with the presentation, not per row.
+  var workStreamGroupsForAssignment: [SessionWorkGroup] {
+    sessionPresentation.workGroupsForAssignment
+  }
+
+  var workStreamGroups: [WorkStreamGroupBucket] {
+    sessionPresentation.workStreamGroups
+  }
+
+  /// The row menu's group callbacks, typed once here so the row initializer
+  /// (already at the type-checker's limit) only carries two plain values.
+  var workGroupAssignHandler: (TerminalSessionSummary, SessionWorkGroup?) -> Void {
+    { session, group in assignWorkGroup(session, group: group) }
+  }
+
+  var workGroupCreateHandler: (TerminalSessionSummary) -> Void {
+    { session in
+      workGroupEditorTarget = .create(
+        sessionIds: [session.id],
+        suggestedName: session.title
+      )
+    }
+  }
+
+  /// The chats the editor sheet should preview: for a create, the chats that
+  /// will join; for an edit, the group's current members.
+  func workGroupMemberLabels(_ target: WorkStreamGroupEditorTarget) -> [String] {
+    let ids = Set(target.sessionIds)
+    return sessionPresentation.mergedSessions.filter { ids.contains($0.id) }.map(\.title)
   }
 
   var workFiltersSection: some View {
@@ -2350,7 +2387,7 @@ struct WorkRootListScreen: View, Equatable {
             }
             .workRowHairline(true)
             .id(workCloudLaunchRouteSessionId(entry.launchId))
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowInsets(workGroupedRowInsets)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           }
@@ -2404,6 +2441,9 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else if !listEmpty {
+            ForEach(workStreamGroups) { bucket in
+              workStreamGroupSection(bucket)
+            }
             ForEach(visibleSessionGroups) { group in
               workSessionGroupSection(group)
             }
@@ -2812,6 +2852,40 @@ struct WorkRootListScreen: View, Equatable {
       } message: { _ in
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
       }
+      .sheet(item: $workGroupEditorTarget) { target in
+        WorkStreamGroupEditorSheet(
+          target: target,
+          memberLabels: workGroupMemberLabels(target)
+        ) { group in
+          saveWorkGroupEditor(target, group: group)
+        }
+      }
+      .confirmationDialog(
+        workGroupDissolveTarget.map { "Dissolve “\($0.group.name)”?" } ?? "Dissolve this group?",
+        isPresented: Binding(
+          get: { workGroupDissolveTarget != nil },
+          set: { if !$0 { workGroupDissolveTarget = nil } }
+        ),
+        titleVisibility: .visible
+      ) {
+        if let target = workGroupDissolveTarget {
+          Button("Dissolve group", role: .destructive) {
+            workGroupDissolveTarget = nil
+            dissolveWorkGroup(target)
+          }
+        }
+        Button("Cancel", role: .cancel) { workGroupDissolveTarget = nil }
+      } message: {
+        Text("Its chats stay exactly where they are, in their lanes, and become ungrouped.")
+      }
+      .alert("Couldn't change the group", isPresented: Binding(
+        get: { workGroupErrorMessage != nil },
+        set: { if !$0 { workGroupErrorMessage = nil } }
+      )) {
+        Button("OK", role: .cancel) { workGroupErrorMessage = nil }
+      } message: {
+        Text(workGroupErrorMessage ?? "")
+      }
       .sheet(item: $localHandoffSubject) { subject in
         WorkLocalHandoffSheet(subject: subject)
           .environmentObject(syncService)
@@ -2882,16 +2956,64 @@ struct WorkRootListScreen: View, Equatable {
       : collapsedSectionIds.contains(group.id)
   }
 
+  /// Workstream Groups use the same inverted marker for a fully quiet group:
+  /// quiet groups start folded, and only an explicit open is recorded. A group
+  /// with live work follows the lane rule (open unless explicitly closed).
+  private func workStreamGroupIsCollapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
+    bucket.isCollapsed(markers: collapsedSectionIds)
+  }
+
+  private func toggleWorkStreamGroupCollapsed(_ bucket: WorkStreamGroupBucket) {
+    withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+      toggleCollapsed(bucket.collapseMarker)
+    }
+  }
+
   /// Top-level rows of a group, in display order. Child shells are rendered by
   /// their parent row, so they are filtered out here.
   private func workTopLevelSessions(in group: WorkSessionGroup) -> [TerminalSessionSummary] {
     group.sessions.filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
   }
 
-  /// Gutter the lane accent rail occupies: the 1pt rail plus the 8pt gap to the
-  /// card. Rows under a lane header shift right by this much; the rail itself is
-  /// drawn in that gutter, so it costs no card width of its own.
-  private static let workLaneRailGutter: CGFloat = 9
+  /// Gutter the lane/group accent rail occupies: the rail is centered at x = 9pt
+  /// (directly under the section header's 10pt disclosure chevron at x = 4..14),
+  /// and the 18pt gutter plus the row card's own 4pt horizontal padding (or 12pt
+  /// gutter + 10pt card padding on a wide Duo/iPad sessions column row) starts
+  /// grouped row text at x = 22pt — directly under the header's title
+  /// (4 + 10 + `workSectionHeaderTitleSpacing` 8 = 22pt). Change one of these
+  /// and the header and its rows stop sharing a left edge.
+  static let workLaneRailGutter: CGFloat = 18
+  static let workLaneWideRailGutter: CGFloat = 12
+  static let workSectionHeaderTitleSpacing: CGFloat = 8
+
+  /// Side insets of every grouped cell (section headers, rows, drawers). A
+  /// phone keeps the platform's 16pt margins. The Duo/iPad sessions column is a
+  /// sidebar: its rows run to within a few points of the column's edge, so the
+  /// selected row reaches the divider instead of stopping 16pt short of it,
+  /// and the leading side tightens to match.
+  var workGroupedRowInsets: EdgeInsets {
+    duoLayout.isWide
+      ? EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 6)
+      : EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+  }
+
+  /// A compact row keeps the phone gutter in a wide column: its card pads 4pt.
+  static func workRailGutter(wide: Bool, compact: Bool) -> CGFloat {
+    wide && !compact ? workLaneWideRailGutter : workLaneRailGutter
+  }
+
+  private func workEffectiveRailGutter(compact: Bool) -> CGFloat {
+    Self.workRailGutter(wide: duoLayout.isWide, compact: compact)
+  }
+
+  /// Horizontal center of the section header's disclosure chevron (4pt leading
+  /// padding + half of the 10pt chevron frame), which the vertical accent rail
+  /// aligns to so chevron and rail read as one axis.
+  static let workLaneRailCenterX: CGFloat = 9
+
+  /// Visual opacity for lane and Workstream Group vertical rails: soft enough
+  /// not to read as a table border while still carrying the group's hue.
+  static let workLaneRailOpacity: Double = 0.3
 
   /// One deliberate gap between adjacent lane/status sections. Card-to-card
   /// breathing room stays inside each row; this value owns only the transition
@@ -2901,7 +3023,7 @@ struct WorkRootListScreen: View, Equatable {
   /// Absolute leading indent of a nested child-shell block, measured from the
   /// list's own 16pt margin. Held constant whether or not a lane rail is present
   /// so a nested shell never reads as double-indented under the rail.
-  private static let workChildShellIndent: CGFloat = 30
+  private static let workChildShellIndent: CGFloat = 39
 
   /// The `Lane ▸` submenu's wiring. Every entry is a command the Lanes tab
   /// already sends, so the two surfaces cannot disagree about what a lane action
@@ -2966,7 +3088,7 @@ struct WorkRootListScreen: View, Equatable {
     // lanes, so a single lane color would be a lie there.
     let railColor: Color? = group.laneId == nil
       ? nil
-      : LaneColorPalette.displayColor(forHex: group.laneColor).opacity(0.35)
+      : LaneColorPalette.displayColor(forHex: group.laneColor).opacity(Self.workLaneRailOpacity)
 
     Section {
       if group.isOrphaned && !collapsed {
@@ -2995,14 +3117,15 @@ struct WorkRootListScreen: View, Equatable {
           // Compactness is scoped to LANE groups on purpose. A quiet lane folds
           // to compact rows because its header still names the lane, but the
           // Snoozed and Settled shelves span lanes by construction and their
-          // headers name none — and `compactBody` has no lane chip to render.
-          // Folding a shelf to compact would leave three snoozed rows from three
-          // different lanes visually indistinguishable.
+          // headers name none. A compact row names its lane only in small type,
+          // so folding a shelf to compact would leave rows from different lanes
+          // hard to tell apart at a glance.
           workSessionRows(
             session,
             compact: group.isQuiet && group.laneId != nil,
             showsLaneIdentity: group.laneId == nil,
             railColor: railColor,
+            isFirstInGroup: session.id == rows.first?.id,
             showsDivider: session.id != rows.last?.id
           )
         }
@@ -3041,16 +3164,81 @@ struct WorkRootListScreen: View, Equatable {
       // the same token `adeScreenBackground()` paints behind the list.
       .listRowBackground(ADEColor.pageBackground)
       .listRowSeparator(.hidden)
-      .listRowInsets(EdgeInsets(
-        top: 0,
-        leading: 16,
-        bottom: 0,
-        trailing: 16
-      ))
+      .listRowInsets(workGroupedRowInsets)
     }
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
     .id(group.id)
+  }
+
+  /// One Workstream Group: its header, then its chats lifted out of every lane.
+  /// Laid out the way desktop's `renderWorkGroups` does it: a lane with one
+  /// chat here is a plain row carrying its lane chip; a lane with several is a
+  /// recessed lane cluster with its own small heading; snoozed and settled
+  /// members fold into the group's own tails at the bottom. The group's colour
+  /// is the rail down the whole section.
+  @ViewBuilder
+  private func workStreamGroupSection(_ bucket: WorkStreamGroupBucket) -> some View {
+    let collapsed = workStreamGroupIsCollapsed(bucket)
+    let accent = WorkGroupAppearance.color(for: bucket.group.color)
+    let railColor = accent.opacity(Self.workLaneRailOpacity)
+    Section {
+      if !collapsed {
+        let items = workStreamGroupItems(bucket)
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          WorkStreamGroupItemCell(
+            item: item,
+            groupKey: bucket.canonicalKey,
+            railColor: railColor,
+            isFirst: index == 0,
+            isLast: index == items.count - 1,
+            nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+            wide: duoLayout.isWide,
+            rowInsets: workGroupedRowInsets,
+            onToggleMarker: { marker in
+              withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+                toggleCollapsed(marker)
+              }
+            }
+          ) { session, layout in
+            workSessionRows(
+              session,
+              compact: layout.compact,
+              showsLaneIdentity: layout.showsLane,
+              railColor: railColor,
+              isFirstInGroup: layout.isFirst,
+              showsDivider: layout.showsDivider,
+              clusterPosition: layout.cluster,
+              isLastInGroup: layout.isLast
+            )
+          }
+        }
+      }
+    } header: {
+      WorkStreamGroupSectionHeader(
+        bucket: bucket,
+        collapsed: collapsed,
+        canEdit: syncService.supportsWorkGroupEditing(memberSessionIds: bucket.allMemberIds),
+        canDissolve: syncService.supportsWorkGroupDissolve(memberSessionIds: bucket.allMemberIds),
+        onToggle: { toggleWorkStreamGroupCollapsed(bucket) },
+        onEdit: { workGroupEditorTarget = bucket.editorTarget },
+        onDissolve: { workGroupDissolveTarget = bucket.dissolveTarget },
+        wide: duoLayout.isWide
+      )
+      .listRowBackground(ADEColor.pageBackground)
+      .listRowSeparator(.hidden)
+      .listRowInsets(workGroupedRowInsets)
+    }
+    .id("work-group-section:\(bucket.canonicalKey)")
+  }
+
+  private func workStreamGroupItems(_ bucket: WorkStreamGroupBucket) -> [WorkStreamGroupItem] {
+    buildWorkStreamGroupItems(
+      bucket,
+      shownSessionIds: sessionPresentation.topLevelDisplaySessionIds,
+      openMarkers: collapsedSectionIds,
+      lanesById: laneById
+    )
   }
 
   @ViewBuilder
@@ -3059,11 +3247,20 @@ struct WorkRootListScreen: View, Equatable {
     compact: Bool = false,
     showsLaneIdentity: Bool = true,
     railColor: Color? = nil,
-    showsDivider: Bool = false
+    isFirstInGroup: Bool = false,
+    showsDivider: Bool = false,
+    clusterPosition: WorkStreamClusterPosition? = nil,
+    isLastInGroup: Bool? = nil
   ) -> some View {
     // Only the shell drawer renders under a row. Nested subagents live in the
     // parent's Chat Info; the row itself carries their mark.
     let shellDrawer = sessionPresentation.shellDrawerByParentId[session.id]
+    let isLastRowSegment = (isLastInGroup ?? !showsDivider) && shellDrawer == nil
+    // A drawer under the last row of a lane cluster carries the cluster's
+    // rounded bottom; the row above it stays square.
+    let rowClusterPosition: WorkStreamClusterPosition? = shellDrawer != nil && clusterPosition == .last
+      ? .middle
+      : clusterPosition
     sessionListRow(
       session,
       compact: compact,
@@ -3078,9 +3275,15 @@ struct WorkRootListScreen: View, Equatable {
     // under the shell drawer instead when there is one, so the drawer reads
     // as part of its parent.
     .workRowHairline(showsDivider && shellDrawer == nil)
-    .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
+    .workStreamClusterSurface(rowClusterPosition)
+    .workLaneAccentRail(
+      railColor,
+      gutter: workEffectiveRailGutter(compact: compact),
+      isFirst: isFirstInGroup,
+      isLast: isLastRowSegment
+    )
     .id(session.id)
-    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+    .listRowInsets(workGroupedRowInsets)
     .listRowBackground(Color.clear)
     .listRowSeparator(.hidden)
 
@@ -3088,7 +3291,9 @@ struct WorkRootListScreen: View, Equatable {
       nestedChildDrawer(
         group: shellDrawer,
         railColor: railColor,
-        showsDivider: showsDivider
+        showsDivider: showsDivider,
+        clusterPosition: clusterPosition,
+        isLastInGroup: isLastInGroup
       )
     }
   }
@@ -3100,9 +3305,13 @@ struct WorkRootListScreen: View, Equatable {
   private func nestedChildDrawer(
     group: WorkShellDrawer,
     railColor: Color?,
-    showsDivider: Bool
+    showsDivider: Bool,
+    clusterPosition: WorkStreamClusterPosition? = nil,
+    isLastInGroup: Bool? = nil
   ) -> some View {
-    let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : Self.workLaneRailGutter)
+    let railGutter = workEffectiveRailGutter(compact: false)
+    let isLastSegment = isLastInGroup ?? !showsDivider
+    let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : railGutter)
     if workIsNestedDrawerCollapsed(sectionId: group.collapsedSectionId, collapsedSectionIds: collapsedSectionIds) {
       WorkNestedDrawerMark(group: group) {
         toggleNestedDrawer(group)
@@ -3110,8 +3319,14 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 4)
       .workRowHairline(showsDivider)
-      .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
-      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      .workStreamClusterSurface(clusterPosition)
+      .workLaneAccentRail(
+        railColor,
+        gutter: railGutter,
+        isFirst: false,
+        isLast: isLastSegment
+      )
+      .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
     } else {
@@ -3123,7 +3338,8 @@ struct WorkRootListScreen: View, Equatable {
           sessionListRow(
             child,
             compact: true,
-            showsLaneIdentity: true,
+            // Drawn under its parent, which already names the lane.
+            showsLaneIdentity: false,
             transitionNamespace: nil
           )
           .id(child.id)
@@ -3132,8 +3348,14 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 6)
       .workRowHairline(showsDivider)
-      .workLaneAccentRail(railColor, gutter: Self.workLaneRailGutter)
-      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      .workStreamClusterSurface(clusterPosition)
+      .workLaneAccentRail(
+        railColor,
+        gutter: railGutter,
+        isFirst: false,
+        isLast: isLastSegment
+      )
+      .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
     }
@@ -3163,6 +3385,11 @@ struct WorkRootListScreen: View, Equatable {
     boardCard: Bool = false,
     mutedSessionIds: Set<String>? = nil
   ) -> WorkSessionListRow {
+    // Typed locals keep the row initializer (at the type-checker's limit)
+    // free of conditional closure expressions.
+    let groupActionsAvailable = syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
+    let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
+    let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
     return WorkSessionListRow(
       session: session,
       lane: laneById[session.laneId],
@@ -3225,6 +3452,10 @@ struct WorkRootListScreen: View, Equatable {
       // by that brain, so each item asks the host that owns THIS chat.
       tagAvailable: syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id),
       onSetTag: beginSetTag,
+      workGroups: workStreamGroupsForAssignment,
+      // Asked of the chat's own computer, which takes the command.
+      onAssignWorkGroup: rowAssignWorkGroup,
+      onCreateWorkGroup: rowCreateWorkGroup,
       restartAvailable: syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id),
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       localHandoffAvailable: syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id),
@@ -3302,7 +3533,7 @@ struct WorkRootListScreen: View, Equatable {
   }
 }
 
-private extension View {
+extension View {
   /// Hairline at the bottom of a flush row, between siblings of one group.
   /// The last row of a group has none: section spacing and the next header
   /// already mark that boundary.
@@ -3321,9 +3552,9 @@ private extension View {
     }
   }
 
-  /// Indents a session cell into a lane section and draws the lane's accent as a
-  /// 1pt rail in the gutter that indent opens up. Desktop's equivalent is `pl-2`
-  /// on the row container plus a rail at `left-1` (`SessionListPane.tsx`).
+  /// Indents a session cell into a lane or Workstream Group section and draws
+  /// the group's accent as a 1pt vertical rail centered at x = 9pt (directly
+  /// under the section header's 10pt disclosure chevron at x = 4..14).
   ///
   /// Deliberately padding + overlay rather than wrapping the row in an `HStack`
   /// with the rail as a sibling: the geometry is identical, but the session row
@@ -3335,15 +3566,30 @@ private extension View {
   /// A nil color means no rail and no indent — status and time sections span
   /// several lanes, so there is no single lane color that would be true there.
   @ViewBuilder
-  func workLaneAccentRail(_ color: Color?, gutter: CGFloat) -> some View {
+  func workLaneAccentRail(
+    _ color: Color?,
+    gutter: CGFloat = WorkRootListScreen.workLaneRailGutter,
+    isFirst: Bool = false,
+    isLast: Bool = false
+  ) -> some View {
     if let color {
+      // One point, starting a point below the first row's top: it reads as the
+      // header's chevron continuing down the group, not as a border drawn
+      // beside it. A heavier rail inset from the header competed with the
+      // chevron above it.
+      let railWidth: CGFloat = 1
       padding(.leading, gutter)
         .overlay(alignment: .leading) {
-          // Spans the full cell height, vertical row padding included, so
-          // consecutive rows in a lane read as one unbroken line.
-          Capsule()
+          Capsule(style: .continuous)
             .fill(color)
-            .frame(width: 1)
+            .frame(width: railWidth)
+            // Whole points: an 8.5pt offset straddles a pixel, and each list
+            // cell rounded it its own way, so the rail stepped sideways a
+            // pixel between rows.
+            .padding(.leading, (WorkRootListScreen.workLaneRailCenterX - railWidth / 2).rounded(.down))
+            .padding(.top, isFirst ? 1 : 0)
+            .padding(.bottom, isLast ? 10 : 0)
+            .accessibilityHidden(true)
         }
     } else {
       self

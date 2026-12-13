@@ -793,7 +793,7 @@ private struct ConnectAppsFilterBar: View {
           let selected = filter == tab
           Button { filter = tab } label: {
             Text(tab.label)
-              .font(.system(size: 14, weight: selected ? .semibold : .regular))
+              .font(.subheadline.weight(selected ? .semibold : .regular))
               .foregroundStyle(selected ? ADEColor.pageBackground : ADEColor.textPrimary)
               .padding(.horizontal, 14)
               .frame(minHeight: 34)
@@ -1831,7 +1831,7 @@ struct SettingsAppStoreConnectCard: View {
                 Button(appStoreBusy ? "Verifying…" : "Verify") {
                   Task { await verifyAppStore() }
                 }
-                .buttonStyle(ADEKitButtonStyle(prominent: false))
+                .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
                 .disabled(appStoreBusy)
               }
             } else {
@@ -1853,7 +1853,7 @@ struct SettingsAppStoreConnectCard: View {
             Button(appStoreBusy ? "Verifying…" : "Verify") {
               Task { await verifyAppStore() }
             }
-            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
             .disabled(appStoreBusy)
           }
         }
@@ -1865,12 +1865,12 @@ struct SettingsAppStoreConnectCard: View {
         }
         SettingsIconRow(title: "Rotate key", hint: "Replace with a new .p8 file.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
           Button("Rotate") { appStoreFormOpen = true }
-            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
             .disabled(appStoreBusy || appStoreFormOpen)
         }
         SettingsIconRow(title: "Account access", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
           Button(disconnectTitle, role: .destructive) { confirmAppStoreDisconnect = true }
-            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
             .disabled(appStoreBusy)
         }
       } else if appStoreStatus?.offHere == true {
@@ -1886,7 +1886,7 @@ struct SettingsAppStoreConnectCard: View {
           tint: .blue
         ) {
           Button("Connect") { appStoreFormOpen = true }
-            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep, adaptive: true))
         }
       }
       if appStoreFormOpen {

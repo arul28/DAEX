@@ -279,6 +279,10 @@ export function HeaderUsageControl({
   deferInitialRead?: boolean;
 } = {}) {
   const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
+  useEffect(() => {
+    if (open) setHasOpened(true);
+  }, [open]);
   // Other surfaces (the welcome page's usage summary) ask the chip to open.
   // Only the chip answers: the menu-row copy lives inside a closed menu.
   useEffect(() => {
@@ -358,11 +362,14 @@ export function HeaderUsageControl({
 
   const documentVisible = useDocumentVisible();
 
+  const shouldReadProviderStatus = !deferInitialRead || hasOpened;
+
   // Fetch provider connection status so the header only shows configured
-  // Claude/Codex usage meters.
+  // Claude/Codex usage meters. Latched on `hasOpened` when deferred so closing
+  // the popover never triggers an extra `ai.getStatus()` IPC or restarts the timer.
   useEffect(() => {
     if (!window.ade?.ai?.getStatus) return;
-    if (deferInitialRead && !open) {
+    if (!shouldReadProviderStatus) {
       setProviderConnections(undefined);
       return;
     }
@@ -391,7 +398,7 @@ export function HeaderUsageControl({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [bindingRevision, deferInitialRead, documentVisible, open]);
+  }, [bindingRevision, documentVisible, shouldReadProviderStatus]);
 
   const detectedProviders = useMemo<UsageProvider[]>(() => headerUsageProviders({
     connections: providerConnections,

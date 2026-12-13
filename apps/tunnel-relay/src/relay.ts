@@ -398,6 +398,36 @@ async function handleAccountMcp(
   return mcpErrorResponse(404, "ade_mcp_off", MCP_ACCOUNT_UNKNOWN_DESCRIPTION, {}, { reason: "unknown_address" });
 }
 
+const DEFAULT_CLAIM_RATE_LIMIT_PER_MIN = 30;
+const CLAIM_RATE_WINDOW_MS = 60_000;
+const MAX_TRACKED_CLAIM_IPS = 4_096;
+const claimRateByIp = new Map<string, { windowStart: number; count: number }>();
+
+/** Test hook: clear in-isolate `/claim` rate-limit buckets. */
+export function resetTunnelClaimRateLimitsForTests(): void {
+  claimRateByIp.clear();
+}
+
+function admitClaimByIp(request: Request, env: TunnelRelayEnv): boolean {
+  const ip = request.headers.get("cf-connecting-ip")?.trim();
+  if (!ip) return true;
+  const parsed = Number(env.CLAIM_RATE_LIMIT_PER_MIN);
+  const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_CLAIM_RATE_LIMIT_PER_MIN;
+  const now = Date.now();
+  let entry = claimRateByIp.get(ip);
+  if (!entry || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+    if (!entry && claimRateByIp.size >= MAX_TRACKED_CLAIM_IPS) {
+      const oldest = claimRateByIp.keys().next();
+      if (!oldest.done) claimRateByIp.delete(oldest.value);
+    }
+    entry = { windowStart: now, count: 0 };
+    claimRateByIp.set(ip, entry);
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
+}
+
 /**
  * Durable Objects restart under Cloudflare now and then ("storage is no longer
  * accessible", "instance is no longer active", "internal error; reference =
@@ -491,6 +521,16 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     // stream, whatever its method: never sent twice.
     const id = env.TUNNEL.idFromName(machineKey);
     return withoutLostHeader(await fetchDurableObject(() => env.TUNNEL.get(id), request, { retry: "never" }));
+  }
+
+  // Rate-limit unauthenticated `/machines/:key/claim` by client IP before touching
+  // Durable Objects so an internet caller cannot mint unbounded SQLite DO instances.
+  if (route.kind === "claim" && !admitClaimByIp(request, env)) {
+    logTunnel("claim_rate_limited", { machineKeyPrefix: route.machineKey.slice(0, 8) });
+    return jsonResponse(
+      { ok: false, error: "rate limited" },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
   }
 
   // Every route is scoped to a single machine → a single Durable Object

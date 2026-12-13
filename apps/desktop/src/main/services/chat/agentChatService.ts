@@ -30,7 +30,7 @@ import { createWarmIdleCompactionScheduler } from "./warmIdleCompactionScheduler
 import { formatContinuityConversation, isAdeAuthored } from "./continuityConversation";
 import { droidSessionInPlanMode, museSessionInPlanMode, nativeModeBesideWord, settleDroidPlanMode, syncPermissionWordAfterNativeUpdate } from "./sessionPermissionControls";
 import { probeClaudeKeychainLogin } from "../ai/providerCredentialSources";
-import { providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
+import { noteProviderModelsChanged, providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
 import { providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 import { claudePromptCacheTtlOfWrites, normalizeClaudePromptCache, type ClaudePromptCache } from "../../../shared/claudePromptCache";
 import { claudeCompactionSettings, claudeCompactWindow, claudeEstimatedCompactAt, codexAutoCompactTokenLimit, compactionIdleModeDefault, compactionRuntimeSignature, normalizeCompactionSettings } from "../../../shared/compactionSettings";
@@ -1875,6 +1875,7 @@ import {
 } from "../opencode/openCodeSession";
 import {
   buildOpenCodePermissionRequest,
+  forgetOpenCodeSubagentCall,
   mapOpenCodeChildEvent,
   openCodeChildBlocked,
   openCodeChildSettled,
@@ -4032,6 +4033,8 @@ type CodexRuntime = {
    * or the one the startup `account/read` implies. Undefined until either says.
    */
   authMode?: string | null;
+  /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
+  accountRead?: Promise<"recognized" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
   accountPlanType?: string | null;
   /** Model Codex actually ran each turn on, from `model/rerouted`; read by that turn's done event. */
@@ -6161,6 +6164,20 @@ function isRuntimeWorkloadExemptionStale(runtime: ChatRuntime | null, silentForM
     if (openCodeHasBoundedWorkload(runtime)) return false;
     return openCodeHasBackgroundWorkload(runtime);
   }
+  if (runtime.kind === "acp") {
+    // An ACP background subagent (e.g. Antigravity) whose completion never
+    // arrives is likewise self-sealing; expire the exemption once silent past
+    // the stale bar with no live turn, queued steer, or open permission card.
+    if (
+      runtime.busy
+      || Boolean(runtime.activeTurnId)
+      || runtime.pendingSteers.length > 0
+      || runtime.openPermissionIds.size > 0
+    ) {
+      return false;
+    }
+    return runtime.backgroundWork?.hasOpenWork() === true;
+  }
   return false;
 }
 
@@ -6941,6 +6958,8 @@ type ManagedChatSession = {
   backgroundLossWakeState?: "scheduled" | "dispatched";
   /** This process already ran restart recovery for this chat; never twice. */
   restartRecoveryDone?: boolean;
+  /** A restart continue is being armed (`armRestartResume`): a queued scout ask waits for it. */
+  restartContinueArming?: boolean;
   /**
    * `idleSinceAt` as it was when restart recovery began. Recovery closes the
    * cut-off turn and marks the chat idle, which would otherwise read as "the
@@ -18423,6 +18442,15 @@ export function createAgentChatService(args: {
         toolName,
         provider: "claude",
         paths: claudeToolInputPaths(input),
+        isPathWithinRoot: (root, candidate, base) => {
+          const resolved = path.isAbsolute(candidate)
+            ? candidate
+            : base
+              ? path.join(base, candidate)
+              : null;
+          if (!resolved) return false;
+          return codexApprovalPathStaysWithinRoot(root, resolved);
+        },
       })
       : null;
     if (policyDecision === "deny") {
@@ -28816,6 +28844,7 @@ export function createAgentChatService(args: {
     };
     const sessionId = managed.session.id;
     let resumeWillRun = false;
+    managed.restartContinueArming = true;
     void (async () => {
       await scheduledWorkReady;
       if (!scheduledWorkScheduler) return;
@@ -28876,6 +28905,9 @@ export function createAgentChatService(args: {
         });
       }
     })().finally(() => {
+      managed.restartContinueArming = false;
+      // The gate re-checks: held while the continue is still due, and its turn drains them at its end.
+      redrainBotAsks(managed);
       // Recovery held back the parent's "stopped" report for a resume that
       // will not run (capped, archived, the arm failed): send it now, or the
       // parent waits on a child that is not coming back.
@@ -35901,8 +35933,11 @@ export function createAgentChatService(args: {
    */
   const endLoadedWait = (managed: ManagedChatSession, itemId?: string): void => {
     if (itemId && managed.awaitingInputAtLoadItemId && managed.awaitingInputAtLoadItemId !== itemId) return;
+    const wasWaiting = managed.awaitingInputAtLoad === true;
     managed.awaitingInputAtLoad = false;
     managed.awaitingInputAtLoadItemId = null;
+    // Scout asks held behind the card (a card closed with no turn drains nothing else).
+    if (wasWaiting) redrainBotAsks(managed);
   };
 
   const emitPendingInputResolved = (
@@ -35979,11 +36014,17 @@ export function createAgentChatService(args: {
     const metadata = providerMetadata && typeof providerMetadata === "object" && !Array.isArray(providerMetadata)
       ? providerMetadata as Record<string, unknown>
       : {};
+    const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
     if (pending.kind === "permissions") {
       const cwd = typeof metadata.cwd === "string" && metadata.cwd.trim().length
         ? metadata.cwd
         : managed.laneWorktreePath;
-      if (!codexPermissionsStayWithinRoot(codexContainmentRoot(managed), cwd, pending.permissions)) return;
+      if (!codexPermissionsStayWithinRoot(
+        codexContainmentRoot(managed),
+        cwd,
+        pending.permissions,
+        { allowNonFileSystem: !hasPolicySandboxRoot },
+      )) return;
       runtime.sendResponse(pending.requestId, {
         permissions: pending.permissions ?? {},
         scope: "turn",
@@ -35996,6 +36037,8 @@ export function createAgentChatService(args: {
         codexContainmentRoot(managed),
         cwd,
         metadata.additionalPermissions,
+        hasPolicySandboxRoot && typeof metadata.command === "string" ? metadata.command : null,
+        { allowNonFileSystem: !hasPolicySandboxRoot },
       )) return;
       runtime.sendResponse(pending.requestId, {
         decision: mapApprovalDecisionForCodex("accept"),
@@ -44968,7 +45011,7 @@ export function createAgentChatService(args: {
   };
 
   /** ACP tool kinds a side chat refuses outright: anything that writes or leaves plan mode. */
-  const ACP_SIDE_CHAT_REFUSED_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move", "switch_mode"]);
+  const ACP_SIDE_CHAT_REFUSED_KINDS: ReadonlySet<string> = new Set(["edit", "write", "delete", "move", "switch_mode"]);
 
   /**
    * Permission requests that reached a superseded runtime while the chat had
@@ -49158,9 +49201,17 @@ export function createAgentChatService(args: {
       else emitChatEvent(managed, mapped.event);
     }
     // A `subagent` call's child session appears right after it; remember the
-    // call so the child's card links to it and carries its description.
+    // call so the child's card links to it and carries its description. If the
+    // tool settles (e.g. failed before spawning a child), prune any unconsumed
+    // entry so later subagents never shift by one.
     if (event.type === "session.tool.called" && turn.mapper.toolName(event.data.id) === "subagent") {
       rememberOpenCodeSubagentCall(openCodeChildState(runtime), event.data.id, event.data.input);
+    }
+    if (
+      (event.type === "session.tool.failed" || event.type === "session.tool.success")
+      && turn.mapper.toolName(event.data.id) === "subagent"
+    ) {
+      forgetOpenCodeSubagentCall(openCodeChildState(runtime), event.data.id);
     }
     if (event.type === "session.tool.success") {
       const started = openCodeBackgroundShellStarted(event, turn.mapper.toolInput(event.data.id));
@@ -50000,10 +50051,17 @@ export function createAgentChatService(args: {
         const planReadCwd = typeof params.cwd === "string" && params.cwd.trim().length
           ? params.cwd
           : managed.laneWorktreePath;
+        const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
         if (
           shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS })
           && !permissionPolicyDeniesByFallback(managed.session)
-          && codexCommandApprovalStaysWithinRoot(codexContainmentRoot(managed), planReadCwd, params.additionalPermissions)
+          && codexCommandApprovalStaysWithinRoot(
+            codexContainmentRoot(managed),
+            planReadCwd,
+            params.additionalPermissions,
+            hasPolicySandboxRoot ? params.command : null,
+            { allowNonFileSystem: !hasPolicySandboxRoot },
+          )
         ) {
           runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
           return;
@@ -50019,12 +50077,15 @@ export function createAgentChatService(args: {
       const commandCwd = typeof params.cwd === "string" && params.cwd.trim().length
         ? params.cwd
         : managed.laneWorktreePath;
+      const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
       if (
         codexSessionAutoAccepts(managed)
         && codexCommandApprovalStaysWithinRoot(
           codexContainmentRoot(managed),
           commandCwd,
           params.additionalPermissions,
+          hasPolicySandboxRoot ? params.command : null,
+          { allowNonFileSystem: !hasPolicySandboxRoot },
         )
       ) {
         runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
@@ -50158,14 +50219,26 @@ export function createAgentChatService(args: {
         : "Codex requested additional permissions";
       // Auto-allow the ADE `ask_user` tool so the inline question card surfaces
       // immediately instead of being shadowed by a generic "Allow additional
-      // permissions?" prompt. Gated by `ai.chat.autoAllowAskUser` (default: true).
+      // permissions?" prompt. Never trust model-controlled `params.reason`, and
+      // never auto-allow if `params.permissions` carries filesystem, network, or
+      // any other escalation key alongside `tool`/`toolName`.
       if (isAutoAllowAskUserEnabled()) {
-        const permRecord = params.permissions && typeof params.permissions === "object"
+        const permRecord = params.permissions && typeof params.permissions === "object" && !Array.isArray(params.permissions)
           ? params.permissions as Record<string, unknown>
           : null;
         const rawTool = permRecord?.tool ?? permRecord?.toolName;
         const permTool = typeof rawTool === "string" ? rawTool : null;
-        if (isAskUserToolName(permTool) || isAskUserToolName(description)) {
+        const onlyAskUserKeys = permRecord !== null
+          && Object.entries(permRecord).every(([key, value]) => value == null || key === "tool" || key === "toolName");
+        const deniedByPolicy = Boolean(
+          permTool
+          && managed.session.permissionPolicy
+          && evaluatePermissionPolicy(managed.session.permissionPolicy, {
+            toolName: permTool,
+            provider: "codex",
+          }) === "deny",
+        );
+        if (onlyAskUserKeys && isAskUserToolName(permTool) && !deniedByPolicy) {
           runtime.sendResponse(id, {
             permissions: params.permissions ?? {},
             scope: "turn",
@@ -50185,12 +50258,14 @@ export function createAgentChatService(args: {
         });
         return;
       }
+      const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
       if (
         codexSessionAutoAccepts(managed)
         && codexPermissionsStayWithinRoot(
           codexContainmentRoot(managed),
           params.cwd,
           params.permissions,
+          { allowNonFileSystem: !hasPolicySandboxRoot },
         )
       ) {
         runtime.sendResponse(id, {
@@ -56225,15 +56300,21 @@ export function createAgentChatService(args: {
    * changes, so without this every turn's `done.account` guessed from ADE's
    * instance record. A later `account/updated` is newer and wins.
    */
-  const readCodexAccount = (runtime: CodexRuntime): void => {
-    runtime.request<unknown>("account/read", { refreshToken: false })
-      .then((res) => {
-        const account = codexAuthModeFromAccountRead(res);
-        if (!account || runtime.authMode !== undefined) return;
+  const readCodexAccount = async (runtime: CodexRuntime, timeoutMs?: number): Promise<"recognized" | "refused" | null> => {
+    try {
+      const res = await runtime.request<unknown>("account/read", { refreshToken: false }, { timeoutMs });
+      const account = codexAuthModeFromAccountRead(res);
+      if (account && runtime.authMode === undefined) {
         runtime.authMode = account.authMode;
         runtime.accountPlanType = account.planType;
-      })
-      .catch(() => { /* account/read not supported — the instance record decides */ });
+      }
+      return account ? "recognized" : null;
+    } catch (error) {
+      // Only a definitive refusal counts. Offline, timeout and older servers
+      // without account/read say nothing about the saved sign-in.
+      return /\brefresh token (?:was revoked|has expired|has already been used)\b/i.test(getErrorMessage(error))
+        ? "refused" : null;
+    }
   };
 
   const refreshCodexRateLimits = (
@@ -56731,7 +56812,7 @@ export function createAgentChatService(args: {
    */
   const startCodexRuntime = async (
     managed: ManagedChatSession,
-    options: { shared: boolean },
+    options: { shared: boolean; accountReadTimeoutMs?: number },
   ): Promise<CodexRuntime> => {
     const codexDownload = chatPinnedToolDownload(managed, "codex", "Codex");
     if (codexDownload) await codexDownload;
@@ -57096,6 +57177,7 @@ export function createAgentChatService(args: {
       label: managed.session.id,
       ownsThread: (threadId) => managed.session.threadId === threadId || runtime.codexSubagentThreads.has(threadId),
       awaitingThread: () => !managed.session.threadId,
+      acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
       deliver: (payload) => {
         if (payload.id != null) {
           handleCodexServerRequest(managed, runtime, payload as JsonRpcEnvelope);
@@ -57174,7 +57256,7 @@ export function createAgentChatService(args: {
       }),
     ]).then(() => undefined);
 
-    readCodexAccount(runtime);
+    runtime.accountRead = readCodexAccount(runtime, options.accountReadTimeoutMs);
     const bundledSkillRoots = runtime.agentSkillRoots;
     if (bundledSkillRoots.length) {
       // A silent `.catch` here used to make a downgrade indistinguishable from
@@ -60511,7 +60593,8 @@ export function createAgentChatService(args: {
     return runtime;
   };
 
-  const listCodexModelsFromAppServer = async (): Promise<AgentChatModelInfo[]> => {
+  // A null result means the login changed while this runtime was reading it.
+  const probeCodexModels = async (): Promise<AgentChatModelInfo[] | null> => {
     // A model list never downloads Codex: until a turn fetches it, ADE's own list.
     if (!resolveCodexExecutable().path) return codexFallbackModels();
     const tempSession: ManagedChatSession = {
@@ -60595,9 +60678,30 @@ export function createAgentChatService(args: {
 
     let runtime: CodexRuntime | null = null;
 
+    const generation = providerLoginGeneration("codex");
     try {
-      runtime = await startCodexRuntime(tempSession, { shared: false });
-      const response = await runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {});
+      runtime = await startCodexRuntime(tempSession, { shared: false, accountReadTimeoutMs: 5_000 });
+      const [response, account] = await Promise.all([
+        // Model discovery can fail independently of a definitive account answer.
+        runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {}).catch(() => null),
+        runtime.accountRead,
+      ]);
+      // A rejected login can still return a successful model/list with an
+      // older bundled list. Never use it to filter the signed-out picker.
+      if (generation !== providerLoginGeneration("codex")) return null;
+      const instanceId = tempSession.session.instanceId;
+      if (instanceId) {
+        const instance = getMachineProviderInstanceStore().get(instanceId);
+        if (account === "refused" && instance?.signedIn) {
+          reportProviderAccountAuthFailure("codex", instanceId);
+          noteProviderModelsChanged("codex");
+        } else if (instance?.loginBroken) {
+          if (account !== "recognized") return [];
+          reportProviderAccountAuthRestored("codex", instanceId);
+          noteProviderModelsChanged("codex");
+        }
+      }
+      if (account === "refused") return [];
       const rows = Array.isArray(response?.data) ? response.data : [];
       const appServerModels = rows
         .map((row): AgentChatModelInfo | null => {
@@ -60722,7 +60826,7 @@ export function createAgentChatService(args: {
       }
       return codexFallbackModels();
     } catch {
-      return codexFallbackModels();
+      return generation === providerLoginGeneration("codex") ? codexFallbackModels() : null;
     } finally {
       // This throwaway runtime is not a tracked session; suppress exit-side lifecycle hooks.
       tempSession.closed = true;
@@ -62899,9 +63003,10 @@ export function createAgentChatService(args: {
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
+    const where = childChatWhereabouts(child);
     const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) is blocked on a question and stops until it is answered. `
-        + "The person can also answer it in that chat.",
+      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is blocked on a question and stops until it is answered. `
+        + `The person can also answer it in that chat: [Open "${childTitle}"](${where.link}).`,
       "",
       describePendingInputForAgent(child.session.id, { ...request, itemId }),
       "",
@@ -62929,6 +63034,29 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Where a child chat is, for a parent that may be on another computer: the
+   * link `daex link session` prints, with this computer's key so it opens
+   * here from anywhere, and this computer's name as the account lists it.
+   */
+  let accountMachineNameForNotices: string | null = null;
+  const childChatWhereabouts = (child: ManagedChatSession): { link: string; machine: string } => {
+    // The computer hint lets a parent on another computer open it there.
+    const machineKey = localCrossMachineKey();
+    const link = buildDeeplink({
+      kind: "session",
+      sessionId: child.session.id,
+      ...(child.session.laneId ? { laneId: child.session.laneId } : {}),
+      ...(machineKey ? { accountMachineKey: machineKey } : {}),
+    });
+    // The account's name for this computer is read once in the background;
+    // until then the host name stands in.
+    if (accountMachineNameForNotices == null) {
+      void localCrossMachineName().then((name) => { accountMachineNameForNotices = name; }).catch(() => {});
+    }
+    return { link, machine: accountMachineNameForNotices ?? localMachineName("this computer") };
+  };
+
+  /**
    * The child waits on a card only the user can answer: a real-input lease, a
    * consent, a secret. The parent cannot answer it, so it gets the fact, not
    * the question: who waits, on what, and not to start a second chat for the
@@ -62953,11 +63081,13 @@ export function createAgentChatService(args: {
     const what = request.questions.some((question) => question.isSecret)
       ? "a secret only the user can enter"
       : (request.title?.trim() || request.questions[0]?.question?.trim() || "a permission only the user can give");
-    const summary = `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat.`;
+    const where = childChatWhereabouts(child);
+    const summary = `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat (${where.machine}): ${where.link}`;
     const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) is waiting on the user: ${what}.`,
+      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is waiting on the user: ${what}.`,
+      `The card is in that chat: [Open "${childTitle}"](${where.link}).`,
       "Only the user can answer this card; an agent cannot answer or decline it. The subagent stops until they do.",
-      "Do not start another chat for the same work. Tell the user if it is urgent, then carry on with other work.",
+      "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
     ].join(" ");
     const router = getExternalParentRouter();
     const notice: ExternalParentWake = {
@@ -65451,10 +65581,16 @@ export function createAgentChatService(args: {
       case "start_failed":
       case "not_started":
         return new Error(HANDOFF_FORK_START_FAILED[failure.provider]);
-      case "busy":
-        return failure.provider === "copilot"
-          ? new Error("Wait for the current Copilot turn to finish before forking this chat.")
-          : new Error("Wait for the current Muse turn to finish before forking this chat.");
+      case "busy": {
+        const providerNames: Record<typeof failure.provider, string> = {
+          copilot: "Copilot",
+          muse: "Muse",
+          droid: "Droid",
+          kimi: "Kimi",
+          antigravity: "Antigravity",
+        };
+        return new Error(`Wait for the current ${providerNames[failure.provider]} turn to finish before forking this chat.`);
+      }
       case "no_fork_id":
         return new Error(HANDOFF_FORK_NO_ID[failure.provider](failure.sourceId));
     }
@@ -73641,7 +73777,11 @@ export function createAgentChatService(args: {
         return { selectedOption: "cancel", comment: "Droid tool approval is no longer active." };
       }
       const droidOptions = droidProviderOptions(req.options.map((option) => option.value));
-      if (isAutoAllowAskUserEnabled() && isAskUserToolName(req.toolName)) {
+      const batchedToolNames = req.toolNames?.length ? req.toolNames : [req.toolName];
+      const singleAskUserBatch = req.toolUseIds.length <= 1
+        && batchedToolNames.length > 0
+        && batchedToolNames.every((name) => isAskUserToolName(name));
+      if (isAutoAllowAskUserEnabled() && singleAskUserBatch) {
         // Answering a question never raises Droid's autonomy (`proceed_auto_run`).
         const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
         if (allow) return { selectedOption: allow.id };
@@ -90241,6 +90381,8 @@ export function createAgentChatService(args: {
       if (hold) for (const entry of plannedChats) noteChatContinueDropped(entry.sessionId, hold);
       else await continueChatsAfterPlannedStop(plannedChats);
     }
+    // The continues go first; the terminal reopens below need not hold the asks.
+    drainBotAsksAfterRestart();
     if (planned.length === 0 && crash.cutOff.length === 0) {
       pruneCrashState();
       return;
@@ -91716,11 +91858,61 @@ export function createAgentChatService(args: {
         }
   );
 
-  /** Is the scout's chat free to start the next ask now? */
+  /**
+   * A gate on the asks lifted with no turn to drain them at its end: look
+   * again now. Unattended, so never in a chat the person closed or archived
+   * (an archive cancels the continue first, then writes `archivedAt`).
+   */
+  const redrainBotAsks = (managed: ManagedChatSession | null | undefined): void => {
+    if (!managed || managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) return;
+    setTimeout(() => {
+      const row = sessionService.get(managed.session.id);
+      if (!row || row.archivedAt || row.status === "disposed") return;
+      drainBotAsks(managed);
+    }, 0);
+  };
+
+  /** How long a fired continue whose turn has not started (a Cloud sign-in wait) holds the asks. */
+  const RESTART_CONTINUE_DELIVERY_HOLD_MS = 2 * 60_000;
+
+  /**
+   * Until when a restart continue holds this chat's asks: being armed or
+   * armed (no end: its fire, pause, cancel or refusal re-drains, `onTransition`),
+   * or fired by this brain and still being delivered before its turn starts
+   * (at most `RESTART_CONTINUE_DELIVERY_HOLD_MS`: a dispatch that fails before
+   * a turn leaves the row fired). Its turn then holds the chat and its end
+   * drains the asks. Null: no hold. A fired row from an earlier process is the
+   * scheduler's to settle at start, so it never holds them.
+   */
+  const restartContinueHoldUntil = (managed: ManagedChatSession, nowMs = Date.now()): number | null => {
+    if (managed.restartContinueArming === true) return Number.POSITIVE_INFINITY;
+    let until: number | null = null;
+    for (const schedule of scheduledWorkScheduler?.list(managed.session.id) ?? []) {
+      if (!isUpdateResumeScheduledWork(schedule)) continue;
+      if (schedule.status === "scheduled") return Number.POSITIVE_INFINITY;
+      const firedAt = schedule.lastFiredAt ?? 0;
+      if (schedule.status !== "fired" || schedule.activeTurnId || firedAt < serviceStartedAtMs) continue;
+      const end = firedAt + RESTART_CONTINUE_DELIVERY_HOLD_MS;
+      if (end > nowMs) until = Math.max(until ?? 0, end);
+    }
+    return until;
+  };
+
+  /**
+   * Is the scout's chat free to start the next ask now? A chat that rested
+   * through a brain stop loads ended (`closed`, status `ended`); the ask's
+   * send reopens it the way the person's send does. Refusing it held every
+   * ask after a restart until the person typed into the chat (2026-12-11:
+   * four asks to a project CTO waited across five restarts).
+   */
   const botAskCanStart = (managed: ManagedChatSession): boolean =>
     !managed.deleted
-    && !managed.closed
+    && (!managed.closed || managed.session.status === "ended")
     && managed.session.status !== "active"
+    // A turn a restart cut off continues first (its end drains the asks), and
+    // a person's question card left open by the restart is answered first.
+    && restartContinueHoldUntil(managed) === null
+    && managed.awaitingInputAtLoad !== true
     && !runtimeMidTurn(managed)
     && !hasLivePendingInput(managed)
     && !ctoThreadIsBusy(managed);
@@ -91823,7 +92015,9 @@ export function createAgentChatService(args: {
     }
     const waiting = pruneDeletedBotAskChildren(managed);
     const staleLimit = waiting.length > 0 ? BOT_ASK_WAITING_CHILDREN_MAX_MS : BOT_ASK_STALE_IN_FLIGHT_MS;
-    const remainingMs = Math.max(1_000, staleLimit - (Date.now() - managed.botAskInFlight.startedAtMs));
+    const leftMs = staleLimit - (Date.now() - managed.botAskInFlight.startedAtMs);
+    // Past the limit while the chat is still held (a turn, a card): look once a minute, not every second.
+    const remainingMs = leftMs > 0 ? Math.max(1_000, leftMs) : 60_000;
     const timer = setTimeout(() => {
       botAskDrainTimers.delete(sessionId);
       drainBotAsks(managed);
@@ -91858,6 +92052,17 @@ export function createAgentChatService(args: {
     const next = managed.pendingBotAsks?.[0];
     if (!next) return;
     if (!botAskCanStart(managed)) {
+      // Held only by a continue still being delivered: look again when that hold ends.
+      const holdUntil = restartContinueHoldUntil(managed);
+      if (holdUntil !== null && Number.isFinite(holdUntil) && managed.session.status !== "active") {
+        const timer = setTimeout(() => {
+          botAskDrainTimers.delete(sessionId);
+          drainBotAsks(managed);
+        }, Math.max(1_000, holdUntil - Date.now() + 100));
+        timer.unref?.();
+        botAskDrainTimers.set(sessionId, timer);
+        return;
+      }
       // The idle mark can land a moment before the runtime lets go of the
       // turn; look again shortly, then leave it to the next turn end.
       if (attempt < 20 && managed.session.status !== "active") {
@@ -92096,6 +92301,58 @@ export function createAgentChatService(args: {
     onScoutAskAccepted?.({ from: ask.from.kind });
     drainBotAsks(managed);
     return { accepted: true, requestId, delivery: "live" };
+  };
+
+  /**
+   * Once at start: each scout chat that still owes an answer (the relay's
+   * `bot-asks.json`) takes its queued asks now. Without this, asks a stopped
+   * brain had queued waited for a new ask or the person's next message.
+   * Only chats this brain may take up on its own (`chatAutoAdoptable`): a dev
+   * brain leaves the machine brain's scout alone. A bots-scope scout whose
+   * services are not set yet drains when the scope hosts it
+   * (`ensureIdentitySession`); starting it now would refuse and fail the ask.
+   * One file read when no scout here owes anything.
+   */
+  let botAsksDrainedAfterRestart = false;
+  const drainBotAsksAfterRestart = (): void => {
+    if (serviceDisposed || botAsksDrainedAfterRestart) return;
+    botAsksDrainedAfterRestart = true;
+    let sessionIds: string[] = [];
+    try {
+      sessionIds = getBotAskRelay()?.pendingSessionIds() ?? [];
+    } catch (error) {
+      logger.warn("agent_chat.bot_ask_restart_drain_failed", { error: getErrorMessage(error) });
+    }
+    if (sessionIds.length === 0) return;
+    let drained = 0;
+    let skipped = 0;
+    for (const sessionId of sessionIds) {
+      if (serviceDisposed) return;
+      try {
+        const row = sessionService.get(sessionId);
+        const persisted = row ? readPersistedState(sessionId) : null;
+        if (
+          !row
+          // Closed or archived by the person: nothing restarts it unattended (a new ask still may).
+          || row.status === "disposed"
+          || row.archivedAt
+          || persisted?.identityKey !== "cto"
+          || !chatAutoAdoptable(sessionId, persisted, { quiet: true })
+          || scoutChatNotHostedHere(sessionId)
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const managed = ensureManagedSession(sessionId);
+        if (managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) continue;
+        drainBotAsks(managed);
+        drained += 1;
+      } catch (error) {
+        skipped += 1;
+        logger.warn("agent_chat.bot_ask_restart_drain_failed", { sessionId, error: getErrorMessage(error) });
+      }
+    }
+    logger.info("agent_chat.bot_ask_restart_drain", { drained, skipped });
   };
 
   /* Status for the list: working, needs you, and the newest reply, on change only. */
@@ -94623,6 +94880,7 @@ export function createAgentChatService(args: {
       });
     }
     if (refreshProvider) {
+      if (refreshProvider === "codex" && !modelCatalogContainsRefreshProvider(modelCatalogCache, "codex")) return true;
       if (refreshProvider === "copilot" && (copilotCatalogChanged() || !modelCatalogContainsRefreshProvider(modelCatalogCache, "copilot"))) return true;
       const refreshedAt = modelCatalogProviderRefreshedAt.get(refreshProvider);
       return !refreshedAt || Date.now() - refreshedAt > modelCatalogRefreshTtlMs(refreshProvider);
@@ -94649,7 +94907,7 @@ export function createAgentChatService(args: {
     if (refreshProvider === "copilot") {
       return copilotProbedLive && modelCatalogContainsRefreshProvider(catalog, "copilot");
     }
-    if (refreshProvider !== "cursor") return true;
+    if (refreshProvider !== "cursor" && refreshProvider !== "codex") return true;
     return modelCatalogContainsRefreshProvider(catalog, refreshProvider, cursorSource);
   };
 
@@ -94824,7 +95082,8 @@ export function createAgentChatService(args: {
   }): Promise<AgentChatModelInfo[]> => {
     const provider = args.provider;
     if (provider === "codex") {
-      return listCodexModelsFromAppServer();
+      // Retry once with a new runtime if the sign-in changed mid-read.
+      return (await probeCodexModels()) ?? (await probeCodexModels()) ?? [];
     }
     if (provider === "claude") {
       return listClaudeModelsFromSdk();
@@ -95218,7 +95477,10 @@ export function createAgentChatService(args: {
     // catalog, the `chat.getAvailableModels` action, and the `providerUsable`
     // preflight in one place instead of four.
     if (requestedProvider && providerIsDisabled(requestedProvider)) return { models: [], copilotLive: false };
-    const requestKey = `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}:${cursorSource ?? "all"}`;
+    // Codex always starts the same probe. Share its retry across callers so an
+    // older discovery cannot finish last and erase a newly restored catalog.
+    const requestKey = requestedProvider === "codex" ? "codex"
+      : `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}:${cursorSource ?? "all"}`;
     const existingRequest = availableModelsRequests.get(requestKey);
     if (existingRequest) {
       return existingRequest;
@@ -104030,6 +104292,11 @@ ${schedule.prompt}`
         return;
       }
       durableScheduleUiStatusById.set(schedule.id, status);
+      // A restart continue that ends without a turn (paused, cancelled, not
+      // delivered) no longer holds the scout's asks (`restartContinueHoldUntil`).
+      if (isUpdateResumeScheduledWork(schedule) && status !== "scheduled" && status !== "fired") {
+        redrainBotAsks(managedSessions.get(schedule.sessionId));
+      }
       // Pausing this chat's scheduled work pauses its auto-resume row too, and
       // the state clients render has to follow the row rather than keep
       // counting down to a fire time that will not happen. The coordinator owns
@@ -104107,9 +104374,11 @@ ${schedule.prompt}`
     }
   });
   // After the scheduler starts: a mid-turn CLI's reopen is a scheduled row.
+  // It also drains the scout asks a stopped brain queued, once its planned-stop continues are armed;
+  // here too for a reopen that returned or failed before that step (once either way).
   void reopenCliSessionsAfterRestart().catch((error: unknown) => {
     logger.warn("agent_chat.cli_reopen_failed", { error: error instanceof Error ? error.message : String(error) });
-  });
+  }).then(() => drainBotAsksAfterRestart());
 
   /**
    * Scheduled sends. There is no schedule file: the drafts table is the only

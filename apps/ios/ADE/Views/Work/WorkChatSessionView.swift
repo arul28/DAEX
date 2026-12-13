@@ -150,7 +150,6 @@ struct WorkChatOpeningSessionPlaceholder: View {
   var body: some View {
     WorkChatTranscriptSkeleton()
       .padding(.horizontal, 16)
-      .frame(maxWidth: workChatReadableWidth)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .adeAtmosphericBackground(.subtle)
   }
@@ -170,6 +169,9 @@ struct WorkChatConnectingFrame: View {
   /// Replaces the connecting line (no spinner): the chat is not on the
   /// phone, so nothing is loading.
   var unavailableNotice: String? = nil
+  /// The CTO and personal chats keep a reading width; a Work chat's frame
+  /// uses the whole column, like the chat that replaces it.
+  var readableWidth = false
 
   private var connectingText: String {
     guard let machineName = machineName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -191,7 +193,7 @@ struct WorkChatConnectingFrame: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
     }
-    .frame(maxWidth: workChatReadableWidth)
+    .frame(maxWidth: readableWidth ? workChatReadableWidth : .infinity)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .adeAtmosphericBackground(.subtle)
     .adeInspectable("Work.Chat.Connecting")
@@ -3471,6 +3473,13 @@ struct WorkChatSessionView: View {
     }
   }
 
+  /// The thread's width. A Work chat uses the whole column on every device;
+  /// the CTO chat (the one carrying `ctoLive`) and personal chats keep their
+  /// reading width, as the CTO's other pages do.
+  private var chatColumnMaxWidth: CGFloat {
+    ctoLive == nil && !isPersonalChat ? .infinity : workChatReadableWidth
+  }
+
   /// Layout half of the chat column (structure + geometry preferences).
   /// Split from `body` so the type-checker sees bounded expressions; the
   /// behavior chain (onChange/sheet/task) stays in `body`.
@@ -3510,9 +3519,8 @@ struct WorkChatSessionView: View {
           }
           .ignoresSafeArea()
         }
-        // A readable line length on a wide window (an iPad without a second
-        // column, CTO): the thread and its composer stay one centred column.
-        .frame(maxWidth: workChatReadableWidth)
+        // The Work chat takes the whole column; the CTO keeps a reading width.
+        .frame(maxWidth: chatColumnMaxWidth)
         .frame(maxWidth: .infinity)
         // The proxy reports the layout frame; the bands the transcript was
         // allowed to grow into (header + status bar above, home indicator or
@@ -3534,7 +3542,7 @@ struct WorkChatSessionView: View {
         }
 
       bottomChrome
-        .frame(maxWidth: workChatReadableWidth)
+        .frame(maxWidth: chatColumnMaxWidth)
         .onGeometryChange(for: CGFloat.self) { proxy in
           proxy.frame(in: .named(workChatColumnCoordinateSpace)).minY
         } action: { minY in
@@ -3556,7 +3564,7 @@ struct WorkChatSessionView: View {
         )
         // The thread's own leading edge.
         .padding(.horizontal, 16)
-        .frame(maxWidth: workChatReadableWidth, alignment: .leading)
+        .frame(maxWidth: chatColumnMaxWidth, alignment: .leading)
         .padding(.top, max(0, transcriptHeaderInset - transcriptSafeInsets.top - 2))
       }
     }
@@ -4404,12 +4412,15 @@ func workInlinePendingInputMaxHeight(transcriptViewportHeight: CGFloat) -> CGFlo
 /// Flat transcript canvas. Desktop parity: a single dark #0f0f11 fill behind
 /// the agent prose — no card, no gradient. Light mode keeps the app's warm
 /// paper tone so the chat doesn't look out of place there.
-/// The widest the thread and composer get: past it, lines are too long to
-/// read (desktop caps its chat column the same way).
+/// A readable measure for the chat-adjacent pages (CTO, scouts, settings).
+/// The Work chat itself — thread, composer, new-chat draft and its loading
+/// frames — uses the whole column on every device: a phone and the Duo's split
+/// already have little room, and an iPad should not pay a wide empty band on
+/// either side.
 let workChatReadableWidth: CGFloat = 760
 
 /// The chat body's stacked column: cards, empty states and the composer's
-/// inner controls stay this wide inside the readable column.
+/// inner controls stay this wide inside the chat column.
 let workChatBodyWidth: CGFloat = 540
 
 let workChatCanvasBackground = Color(uiColor: UIColor { traits in

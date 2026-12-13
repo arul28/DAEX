@@ -700,7 +700,10 @@ export async function createAcpRuntime<TSteer>(
         ? fallback.unsupported ? new AcpModeUnsupportedError(args.dialect.displayName, caught) : fallback.error
         : caught;
       const required = typeof args.dialect.modeSetupRequired === "function"
-        ? args.dialect.modeSetupRequired(nativeModeValue)
+        ? args.dialect.modeSetupRequired(nativeModeValue, {
+            entryMode: session.entryPlan.mode,
+            initialModeId: session.initialModeId,
+          })
         : args.dialect.modeSetupRequired === true;
       if (!applied && required) {
         // A failed mode setup must never fall through to onReady: the agent may

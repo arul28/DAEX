@@ -24,7 +24,8 @@ export type ProjectTemplateNames = {
 export type ProjectTemplateFile = {
   /** Path inside the project, POSIX separators, never absolute and never `..`. */
   path: string;
-  contents: string;
+  /** Text, or bytes for a binary file (a placeholder icon). */
+  contents: string | Uint8Array;
 };
 
 export type ScaffoldProjectTemplateInput = {

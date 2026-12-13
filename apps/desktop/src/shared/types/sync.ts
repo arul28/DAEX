@@ -3839,6 +3839,7 @@ export type SyncRemoteCommandAction =
   // provisions a device is controller-only, so a viewer role cannot tap.
   | "apple.status"
   | "apple.previewLink"
+  | "apple.sendPreviewToPhone"
   | "automations.webhookList"
   | "automations.webhookListDeliveries"
   | "automations.webhookGetDelivery"

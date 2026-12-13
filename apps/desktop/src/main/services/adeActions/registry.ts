@@ -5738,6 +5738,18 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
   };
   return {
     ...service,
+    getStatus: async (args) => {
+      const status = await service.getStatus(args);
+      if (!runtime.db) return { ...status, dailyCapMinutes: null };
+      try {
+        const { strictestCapMinutes } = await readStrictestCloudPhoneDailyCap(runtime, args);
+        return { ...status, dailyCapMinutes: strictestCapMinutes };
+      } catch (error) {
+        runtime.logger.warn("cloud_phone.spend_cap_status_read_failed", { error: getErrorMessage(error) });
+        // Leave `dailyCapMinutes` unset so callers distinguish an unreadable cap from explicitly uncapped (`null`).
+        return status;
+      }
+    },
     start: guarded(service.start),
     look: guarded(service.look),
     act: guarded(service.act),
@@ -5760,7 +5772,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
       const rawValue = typeof args?.value === "string" ? args.value : undefined;
       const resolvedValue = rawValue && projectRoot && requestedRoot && !path.isAbsolute(rawValue)
         && args?.action === "storekit"
-        && !/^(?:disable|clear|status)$/i.test(rawValue.trim())
+        && !/^(?:status|get|clear|reset|delete|disable|off|none)$/i.test(rawValue.trim())
         && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawValue.trim())
         ? path.resolve(requestedRoot, rawValue)
         : rawValue;
@@ -5890,15 +5902,16 @@ async function resolveCloudPhoneSpendCapScope(
   return { laneId: null, untrustedLaneId: candidate };
 }
 
-async function enforceCloudPhoneDailySpendCap(
+async function readStrictestCloudPhoneDailyCap(
   runtime: AccountDomainRuntime,
-  service: CloudPhoneService,
   args: unknown,
-  options: { slot: string | null; requestedMinutes?: number | null; reusingLiveSlot?: boolean },
-): Promise<{ enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null }> {
-  const db = runtime.db;
-  if (!db) return { enforced: false, capMinutesPerDay: null, maxSessionMinutes: null };
-  const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+): Promise<{
+  prefs: ReturnType<typeof createApplePlanPrefsStore>;
+  projectId: string;
+  laneId: string | null;
+  strictestCapMinutes: number | null;
+}> {
+  const db = runtime.db!;
   const projectId = projectIdOfRuntime(runtime);
   const { laneId, untrustedLaneId } = await resolveCloudPhoneSpendCapScope(runtime, args);
   const prefs = createApplePlanPrefsStore({ db });
@@ -5916,6 +5929,19 @@ async function enforceCloudPhoneDailySpendCap(
   const strictestCapMinutes = projectCap !== null && untrustedCap !== null
     ? Math.min(projectCap, untrustedCap)
     : (projectCap ?? untrustedCap);
+  return { prefs, projectId, laneId, strictestCapMinutes };
+}
+
+async function enforceCloudPhoneDailySpendCap(
+  runtime: AccountDomainRuntime,
+  service: CloudPhoneService,
+  args: unknown,
+  options: { slot: string | null; requestedMinutes?: number | null; reusingLiveSlot?: boolean },
+): Promise<{ enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null }> {
+  const db = runtime.db;
+  if (!db) return { enforced: false, capMinutesPerDay: null, maxSessionMinutes: null };
+  const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+  const { prefs, projectId, laneId, strictestCapMinutes } = await readStrictestCloudPhoneDailyCap(runtime, args);
   if (strictestCapMinutes === null) {
     return { enforced: false, capMinutesPerDay: null, maxSessionMinutes: null };
   }

@@ -9,8 +9,15 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. See **daex-apple** for simulator controls and
-proof. A JS test runner such as Jest or Vitest runs separately from XCTest.
+and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
+(exit 3) is not a refusal: the card stays open, so run the same command again
+to read the answer (see **daex-apple**). See **daex-apple** for simulator
+controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+
+For "send it to a friend", the install link (AppDrop) works for anyone with an
+iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
+previews and install links run in a lane. The starter has a placeholder icon
+and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
 
 ## Make a new app
 
@@ -27,6 +34,14 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - The starter sets `ios.bundleIdentifier` (`com.example.<name>`;
   `--bundle-id-prefix` changes the prefix). Existing files stay as they are.
 - New Project in the DAEX app stays an empty folder. Make the app from chat.
+- A starter outside the project (`/tmp/x/my-app`) previews on your lane's
+  simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
+  A fresh starter has no `node_modules`, so the first preview needs
+  `--install` (the plan adds it). A folder outside the lane runs only on this
+  Mac's simulator; to share it, release it or use another machine, open it as
+  its own project (`daex projects add <folder>`).
+- `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
+  `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 
 ## Run it: Expo Go with Fast Refresh
 
@@ -73,6 +88,10 @@ Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.
+While a preview runs, the person can publish the link themselves: **Open on
+this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
+You never get that link. On a Mac, leave a plain preview running instead of
+adding `--phone` when the person only might want it on their phone.
 
 ## Preview on the DAEX Cloud iPhone or another Mac
 

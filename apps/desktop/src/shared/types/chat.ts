@@ -4929,6 +4929,7 @@ export type AgentChatModelCatalog = {
 
 /** The providers a chat model catalog can re-read on their own (`refreshProvider`); the rest come with any rebuild. */
 export const MODEL_CATALOG_REFRESH_PROVIDERS = [
+  "codex",
   "opencode",
   "pi",
   "muse",

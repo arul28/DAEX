@@ -87,6 +87,7 @@ class FakeSocket {
       pipeKind?: string;
       pipePath?: string;
       guestGrantId?: string;
+      clientIp?: string;
       ts: number;
     },
   ) {}
@@ -129,6 +130,7 @@ class FakeState {
       pipeKind?: string;
       pipePath?: string;
       guestGrantId?: string;
+      clientIp?: string;
     } = {},
   ): FakeSocket {
     const epoch = options.epoch ?? CONTROL_EPOCH;
@@ -150,6 +152,7 @@ class FakeState {
       ...(options.pipeKind ? { pipeKind: options.pipeKind } : {}),
       ...(options.pipePath ? { pipePath: options.pipePath } : {}),
       ...(options.guestGrantId ? { guestGrantId: options.guestGrantId } : {}),
+      ...(options.clientIp ? { clientIp: options.clientIp } : {}),
       ts,
     });
     this.sockets.push(socket);
@@ -188,6 +191,7 @@ function installAcceptSocketStub(durable: TunnelDurableObject, state: FakeState)
         pipeKind?: string;
         pipePath?: string;
         guestGrantId?: string;
+        clientIp?: string;
       },
       afterAccept?: (socket: WebSocket) => void,
     ) => Promise<Response>;
@@ -201,6 +205,7 @@ function installAcceptSocketStub(durable: TunnelDurableObject, state: FakeState)
       pipeKind: attachment.pipeKind,
       pipePath: attachment.pipePath,
       guestGrantId: attachment.guestGrantId,
+      clientIp: attachment.clientIp,
     });
     afterAccept?.(socket as unknown as WebSocket);
     return new Response(null, { status: 200 });
@@ -1672,5 +1677,32 @@ describe("durable socket lifecycle", () => {
     expect(clients[0]?.closes).toEqual([]);
     expect(clients[1]?.closes).toEqual([{ code: 4503, reason: "too many tunnels" }]);
     expect(clients[2]?.closes).toEqual([]);
+  });
+
+  it("caps /claim body size and per-IP owner /connect slots so one IP cannot starve a machine", async () => {
+    const { durable, state } = makeDoHarness({ MAX_TUNNELS_PER_MACHINE: "8" } as TunnelRelayEnv);
+    const oversizedClaim = await durable.fetch(new Request(`https://relay.test/machines/${MACHINE_KEY}/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secret: "a".repeat(5_000) }),
+    }));
+    expect(oversizedClaim.status).toBe(413);
+
+    state.addSocket("control");
+    installAcceptSocketStub(durable, state);
+    // With MAX_TUNNELS_PER_MACHINE=8, a single IP is capped at 4 owner slots.
+    for (let i = 0; i < 5; i += 1) {
+      await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket", "cf-connecting-ip": "198.51.100.10" },
+      }));
+    }
+    // A legitimate client on another IP still gets connected immediately.
+    await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+      headers: { Upgrade: "websocket", "cf-connecting-ip": "203.0.113.20" },
+    }));
+    const clients = state.sockets.filter((socket) => socket.tags.includes("client"));
+    expect(clients[3]?.closes).toEqual([]);
+    expect(clients[4]?.closes).toEqual([{ code: 4503, reason: "too many tunnels" }]);
+    expect(clients[5]?.closes).toEqual([]);
   });
 });

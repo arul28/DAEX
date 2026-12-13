@@ -214,6 +214,19 @@ Beta is an update track of the normal install, not a separate app: same
   (`rollout_halted`) pauses updates quietly without showing a network-error
   banner. When the account server is unreachable or unconfigured, clients fall
   back seamlessly to direct GitHub feeds (`releases/latest` and `beta-feed`).
+- **Update health check-ins** (`updateHealthReporter.ts`): once a packaged
+  launch's boot is healthy (`daex:layer-healthy`) and its post-update
+  transaction finished, Desktop sends `POST /updates/health` for the running
+  version (`healthy`, or `failed` with `transaction_<step>`), each version the
+  crash referee quarantined in the last 30 days (`rolled_back`, `crash_loop`),
+  and an install that came back on the old version (`failed`,
+  `install_not_landed`). At most once per version and outcome (sent keys in
+  `<userData>/update-health-reports.json`); signed out, offline or no machine
+  key sends nothing and tries again next launch; 5 s timeout, never blocks.
+  Traffic Cop uses the check-ins for its auto-brake and staged
+  `founder -> friends -> default` promotion, both observe-only until the owner
+  turns them on (`rollout-rings.mjs policy`; see
+  `apps/account-directory/README.md`).
 - **Checks never cross tracks.** A build is offered only when it is on the
   selected track, newer, not revoked, and not on `~/.ade/update-policy.json`'s
   `skippedVersions` deny-list (shared by Desktop, Brain, CLI, and remote
@@ -479,6 +492,35 @@ Beta is an update track of the normal install, not a separate app: same
   and `GET /client/minimum` are ring-aware when signed in, and every machine
   heartbeat reports `runningVersion`; DAEX Cloud `/booted` reports `dbHealthy`,
   `dbCompatLevel` and `dbHealthError`.
+- **Canary-first "Update all".** Updating two or more other machines at once
+  (Settings › General "Update all N", Every machine, or two or more ticked in
+  this computer's install dialog) no longer sends them all together
+  (`apps/desktop/src/renderer/components/remoteTargets/canaryFleetUpdate.ts`,
+  wired in `machineUpdates.ts`). One machine goes first: the lowest-impact one
+  from the confirmation's impact read (known idle, then known busy, then
+  unknown; no compatibility warning first; then name and id, so the pick is
+  stable). The rest wait (`waitingOn`, rows say "Waiting for <canary>…" with
+  Cancel) until the canary is back connected on its own `targetVersion` and
+  track. The wait listens to connection snapshots (no polling), with one
+  timeout: an install gets its platform's "still updating" window plus 30 s,
+  never under two minutes (macOS/Linux 2 min, Windows 3.5 min); a download
+  gets the 35-minute download grace. A failed update call, a canary that
+  comes back on the old build (the update cards' one-minute settle rule, or
+  an installer block report), or a timeout stops the rollout and leaves every
+  other machine untouched; a dialog says so and offers Try again (the whole
+  set, canary first) or Update remaining anyway (only the untouched
+  machines). Cancel never interrupts the canary already sent. From the
+  install dialog, this computer does not restart after a stopped or cancelled
+  rollout unless the person picks Update remaining anyway or Restart this
+  computer only; when the rollout took longer than 15 s, this computer's
+  unsaved edits and dictation are checked again, and new work stops the
+  restart with a "Save first" toast. One
+  machine updates as before. A canary already on its target counts as healthy
+  at once. With machines on different tracks, each is checked against its own
+  target, and one canary (of either track) gates the whole set. Needs
+  attention's "Update all" never reads done for a stopped rollout (the
+  stopped dialog says why). While any rollout is out, this computer's own
+  restart waits for it.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 
@@ -807,7 +849,12 @@ launch while respecting an active `wentBackFrom` rollback pause (keeping
 `automaticInstall: false` and setting `pausedAutomaticInstall: true` so a newer
 build later restores it cleanly), preserving any subsequent user opt-out
 permanently, and never scheduling automatic installs on `manualInstallOnly`
-builds (such as Linux `.deb`).
+builds (such as Linux `.deb`). The steps live in `autoUpdateDefaultOn.ts`, and the
+closed-app Brain runs the same ones once per start
+(`reconcileHeadlessAutoUpdatePreferences`) on a machine whose desktop never opens,
+only with the desktop closed and never on DAEX Cloud, dev or manual-install builds.
+A box with no desktop data folder (or no file yet) has the default, on; an
+unreadable or corrupt file counts as off.
 
 - With idle-only on, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity

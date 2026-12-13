@@ -3448,6 +3448,30 @@ describe("adeRpcServer", () => {
     expect(show).toHaveBeenLastCalledWith({ surface: "browser", chatSessionId: "chat-b" });
   });
 
+  it("marks only an agent on this computer as allowed to name an Apple folder outside its lane", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => (
+      sessionId === "chat-a" ? { id: sessionId, laneId: "lane-a" } : null
+    ));
+    const getStatus = vi.fn(async (args: unknown) => args);
+    fixture.runtime.iosSimulatorService = { getStatus };
+    const statusAs = async (identity: Record<string, unknown>) => {
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, identity);
+      // A caller's own `localCaller` is never taken.
+      const result = await callTool(handler, "run_ade_action", { domain: "ios_simulator", action: "getStatus", args: { localCaller: true } });
+      expect(result?.isError).toBeUndefined();
+      return getStatus.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+    expect(await statusAs({ callerId: "agent-a", role: "agent", chatSessionId: "chat-a" }))
+      .toMatchObject({ agentCaller: true, localCaller: true, laneId: "lane-a" });
+    // A chat on another machine, and an outside AI app through DAEX MCP: never.
+    expect(await statusAs({ callerId: "remote:peer1:chat-x", role: "agent", chatSessionId: "remote:peer1:chat-x" }))
+      .not.toHaveProperty("localCaller");
+    expect(await statusAs({ callerId: "mcp-1", role: "agent", chatSessionId: "chat-a", remoteMcpConnectionId: "conn-1" }))
+      .not.toHaveProperty("localCaller");
+  });
+
   it("refuses every agent's actions on a tool the person holds, until the hand back", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => (

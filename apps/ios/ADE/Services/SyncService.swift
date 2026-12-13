@@ -14745,6 +14745,284 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// Whether every computer holding one of these chats takes Workstream
+  /// Group edits (a group header's "…"), asked of each chat's own computer as
+  /// the row menu is. Older desktop builds omit the actions; the UI then hides
+  /// the control instead of offering one that fails on some members.
+  func supportsWorkGroupEditing(memberSessionIds: [String]) -> Bool {
+    supportsWorkGroupAction("session.updateWorkGroup", memberSessionIds: memberSessionIds)
+  }
+
+  func supportsWorkGroupDissolve(memberSessionIds: [String]) -> Bool {
+    supportsWorkGroupAction("session.dissolveWorkGroup", memberSessionIds: memberSessionIds)
+  }
+
+  private func supportsWorkGroupAction(_ action: String, memberSessionIds: [String]) -> Bool {
+    !memberSessionIds.isEmpty
+      && memberSessionIds.allSatisfy { supportsChatRemoteAction(action, sessionId: $0) }
+  }
+
+  /// Put chats in a Workstream Group, or take them out with `nil`.
+  ///
+  /// The group is chat-carried metadata (`terminal_sessions.work_group_json`),
+  /// so every id moves through the same host command desktop's drag-and-drop
+  /// uses. Rows are written locally first for instant feedback; the rows of a
+  /// computer that refuses the change are restored.
+  func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws {
+    let uniqueIds = Array(Set(sessionIds
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }))
+    guard !uniqueIds.isEmpty else { return }
+    guard uniqueIds.allSatisfy({ supportsChatRemoteAction("session.setWorkGroup", sessionId: $0) }) else {
+      throw sessionLifecycleUnsupportedError("workstream groups")
+    }
+    let baseline = uniqueIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
+      result[id] = database.fetchSession(id: id)?.workGroup
+    }
+    try database.setSessionWorkGroup(sessionIds: uniqueIds, group: group)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    var failedIds: [String] = []
+    var firstError: Error?
+    for (scope, ids) in workGroupScopesBySessionIds(uniqueIds) {
+      do {
+        _ = try await sendCommand(
+          action: "session.setWorkGroup",
+          args: [
+            "sessionIds": ids,
+            "group": workGroupCommandPayload(group),
+          ],
+          targetProjectId: scope.projectId,
+          targetProjectRootPath: scope.rootPath
+        )
+      } catch {
+        failedIds += ids
+        if firstError == nil { firstError = error }
+      }
+    }
+    try settleWorkGroupWrite(
+      baseline: baseline,
+      written: Dictionary(uniqueKeysWithValues: uniqueIds.map { ($0, group) }),
+      failedIds: failedIds,
+      firstError: firstError
+    )
+  }
+
+  /// Rename a group or change its glyph / colour on every member row. Each row
+  /// keeps its own id; only the display fields move.
+  ///
+  /// `groupIds` are every raw id merged into the group (one per machine that
+  /// made it), so every copy is renamed.
+  func updateWorkGroup(
+    _ group: SessionWorkGroup,
+    groupIds: [String],
+    memberSessionIds: [String]
+  ) async throws {
+    let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return }
+    guard supportsWorkGroupEditing(memberSessionIds: memberIds) else {
+      throw sessionLifecycleUnsupportedError("workstream group editing")
+    }
+    let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let baseline = try database.updateSessionWorkGroupMeta(
+      sessionIds: memberIds,
+      groupIds: rawGroupIds,
+      group: group
+    )
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    let (failedIds, firstError) = await fanOutWorkGroupCommand(
+      action: "session.updateWorkGroup",
+      rawGroupIds: rawGroupIds,
+      memberIds: memberIds,
+      rawIdByMember: baseline.mapValues(\.id),
+      // A rename that changes nothing means the group is gone there (say,
+      // dissolved on desktop while this editor was open): not a success.
+      zeroIsFailure: true
+    ) { groupId in
+      [
+        "groupId": groupId,
+        "name": group.name,
+        "icon": group.icon ?? NSNull(),
+        "color": group.color ?? NSNull(),
+      ]
+    }
+    try settleWorkGroupWrite(
+      baseline: baseline.mapValues { Optional($0) },
+      written: baseline.mapValues { Optional($0.renamed(like: group)) },
+      failedIds: failedIds,
+      firstError: firstError
+    )
+  }
+
+  /// Dissolve a group: every chat keeps its row and history, and becomes
+  /// ungrouped. Mirrors desktop's "Ungroup threads".
+  func dissolveWorkGroup(
+    _ group: SessionWorkGroup,
+    groupIds: [String],
+    memberSessionIds: [String]
+  ) async throws {
+    let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return }
+    guard supportsWorkGroupDissolve(memberSessionIds: memberIds) else {
+      throw sessionLifecycleUnsupportedError("workstream groups")
+    }
+    let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds, groupIds: rawGroupIds)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    let (failedIds, firstError) = await fanOutWorkGroupCommand(
+      action: "session.dissolveWorkGroup",
+      rawGroupIds: rawGroupIds,
+      memberIds: memberIds,
+      rawIdByMember: baseline.mapValues(\.id),
+      // Already gone (a zero count, or desktop's "not found") is what a
+      // dissolve wants.
+      zeroIsFailure: false
+    ) { groupId in ["groupId": groupId] }
+    try settleWorkGroupWrite(
+      baseline: baseline.mapValues { Optional($0) },
+      written: baseline.mapValues { _ -> SessionWorkGroup? in nil },
+      failedIds: failedIds,
+      firstError: firstError
+    )
+  }
+
+  /// Send a group command to every computer holding a member.
+  ///
+  /// When this phone knows which raw ids a computer's chats carry
+  /// (`rawIdByMember`, from the local rows), exactly those are sent and every
+  /// one must apply. A computer whose chats this phone has no row for gets
+  /// every raw id of the group, since it may hold any of them, and passes when
+  /// one applies (a host refuses or zero-counts an id it does not hold).
+  /// Returns the members on computers that failed, and the first error.
+  private func fanOutWorkGroupCommand(
+    action: String,
+    rawGroupIds: [String],
+    memberIds: [String],
+    rawIdByMember: [String: String],
+    zeroIsFailure: Bool,
+    args: (String) -> [String: Any]
+  ) async -> (failedIds: [String], firstError: Error?) {
+    var failedIds: [String] = []
+    var firstError: Error?
+    for (scope, ids) in workGroupScopesBySessionIds(memberIds) {
+      let knownIds = ids.compactMap { rawIdByMember[$0] }
+      let strict = knownIds.count == ids.count
+      let sendIds = strict ? Array(Set(knownIds)) : rawGroupIds
+      var applied = 0
+      var scopeError: Error?
+      for groupId in sendIds {
+        do {
+          let result = try await sendCommand(
+            action: action,
+            args: args(groupId),
+            targetProjectId: scope.projectId,
+            targetProjectRootPath: scope.rootPath
+          )
+          // An older host that sends no count applied what it was asked.
+          let updated = (result as? [String: Any])?["updated"] as? Int ?? 1
+          if updated > 0 || !zeroIsFailure {
+            applied += 1
+          } else if strict, scopeError == nil {
+            scopeError = workGroupNotFoundError()
+          }
+        } catch {
+          // Desktop refuses a group it no longer holds ("was not found")
+          // instead of answering `updated: 0`. For a dissolve that is the
+          // goal already reached, not a failure to roll back.
+          if !zeroIsFailure, workGroupErrorIsNotFound(error) {
+            applied += 1
+            continue
+          }
+          syncConnectLog.error(
+            "work group command failed action=\(action, privacy: .public) group=\(groupId, privacy: .public) error=\(String(describing: error), privacy: .public)"
+          )
+          if scopeError == nil { scopeError = error }
+        }
+      }
+      let failed = strict ? applied < sendIds.count : applied == 0
+      if failed {
+        failedIds += ids
+        if firstError == nil { firstError = scopeError ?? workGroupNotFoundError() }
+      }
+    }
+    return (failedIds, firstError)
+  }
+
+  /// Desktop's `AdeExpectedError("Workstream group '…' was not found.")`.
+  private func workGroupErrorIsNotFound(_ error: Error) -> Bool {
+    let message = error.localizedDescription.lowercased()
+    return message.contains("workstream group") && message.contains("not found")
+  }
+
+  private func workGroupNotFoundError() -> Error {
+    NSError(domain: "ADE", code: 404, userInfo: [
+      NSLocalizedDescriptionKey: "That workstream group is no longer on its computer.",
+    ])
+  }
+
+  /// Finish an optimistic group write: the rows of each computer that refused
+  /// go back to how they were, the rows a computer accepted stay, and the
+  /// first refusal is rethrown so the person hears about it. A row is only
+  /// restored while it still holds what this write put there (`written`): a
+  /// newer group change to the same chat wins over this rollback.
+  private func settleWorkGroupWrite(
+    baseline: [String: SessionWorkGroup?],
+    written: [String: SessionWorkGroup?],
+    failedIds: [String],
+    firstError: Error?
+  ) throws {
+    guard let firstError else { return }
+    var rollbackError: Error?
+    for id in failedIds {
+      guard let previous = baseline[id], let ours = written[id] else { continue }
+      do {
+        try database.restoreSessionWorkGroup(sessionId: id, to: previous, ifStill: ours)
+      } catch {
+        syncConnectLog.error(
+          "work group rollback failed session=\(id, privacy: .public) error=\(String(describing: error), privacy: .public)"
+        )
+        if rollbackError == nil { rollbackError = error }
+      }
+    }
+    // The phone would keep showing a change its computer refused: report it
+    // once per write (no ids or names in the context).
+    if let rollbackError {
+      CrashReporting.capture(rollbackError, context: ["area": "work_group_rollback"])
+    }
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    throw firstError
+  }
+
+  /// Group ids by the machine + project that owns them, so one action call
+  /// reaches each computer with the chats it actually holds.
+  private func workGroupScopesBySessionIds(
+    _ sessionIds: [String]
+  ) -> [(scope: (projectId: String?, rootPath: String?), ids: [String])] {
+    var byScope: [String: (projectId: String?, rootPath: String?, ids: [String])] = [:]
+    for id in sessionIds {
+      let scope = chatCommandScope(for: id)
+      let key = "\(scope.projectId ?? "")|\(scope.rootPath ?? "")"
+      if var existing = byScope[key] {
+        existing.ids.append(id)
+        byScope[key] = existing
+      } else {
+        byScope[key] = (scope.projectId, scope.rootPath, [id])
+      }
+    }
+    return byScope.values.map { (($0.projectId, $0.rootPath), $0.ids) }
+  }
+
+  /// The `group` shape `session.setWorkGroup` accepts: an object with id, name
+  /// and the optional display fields, or `NSNull` to remove membership.
+  private func workGroupCommandPayload(_ group: SessionWorkGroup?) -> Any {
+    guard let group else { return NSNull() }
+    return [
+      "id": group.id,
+      "name": group.name,
+      "icon": group.icon ?? NSNull(),
+      "color": group.color ?? NSNull(),
+    ] as [String: Any]
+  }
+
   func updateSessionMeta(
     sessionId: String,
     title: String? = nil,
@@ -31892,6 +32170,9 @@ extension SyncService {
         attentionRequestedAt: session.attentionRequestedAt,
         attentionMessage: session.attentionMessage,
         lastTurnFailedAt: session.lastTurnFailedAt,
+        // Carried so a fresher local row keeps its group: the roster merge
+        // reads a nil here as "left the group".
+        workGroup: session.workGroup,
         exitCode: session.exitCode,
         settleOverride: session.settleOverride,
         snoozedUntil: session.snoozedUntil,

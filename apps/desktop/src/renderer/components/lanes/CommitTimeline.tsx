@@ -87,6 +87,9 @@ export function CommitTimeline({
   cacheBranchRef?: string | null;
 }) {
   const pin = runtimePin;
+  const pinKey = pin?.key ?? null;
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
   const [commits, setCommits] = React.useState<GitCommitSummary[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -105,10 +108,11 @@ export function CommitTimeline({
     setLoading(true);
     setError(null);
     const epochAtStart = laneGitListEpoch();
+    const activePin = pinRef.current;
     try {
-      const rows = pin
-        ? await readLaneRecentCommitsShared(laneId, limit, pin)
-        : await window.ade.git.listRecentCommits({ laneId, limit }, pin);
+      const rows = activePin
+        ? await readLaneRecentCommitsShared(laneId, limit, activePin)
+        : await window.ade.git.listRecentCommits({ laneId, limit }, activePin);
       const next = [...rows].reverse();
       writeLaneGitListCache(cacheScope, epochAtStart, cacheBranchRef, { commits: next });
       if (!isCurrent()) return;
@@ -120,7 +124,7 @@ export function CommitTimeline({
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [cacheBranchRef, cacheScope, laneId, limit, pin]);
+  }, [cacheBranchRef, cacheScope, laneId, limit, pinKey]);
 
   React.useEffect(() => {
     metaByShaRef.current = new Map();
@@ -128,7 +132,7 @@ export function CommitTimeline({
     setHoveredSha(null);
     setLimit(40);
     didInitialScrollRef.current = false;
-  }, [laneId, pin]);
+  }, [laneId, pinKey]);
 
   // Declared before the read's effect, so the cached rows are queued before its
   // result. A transition keeps them out of the mount's first commit.

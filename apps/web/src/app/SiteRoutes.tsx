@@ -12,6 +12,7 @@ import { SecurityPage } from "./pages/SecurityPage";
 import { TermsPage } from "./pages/TermsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OgImage } from "../components/OgImage";
+import { PRODUCT_ROUTES } from "./pages/product/pages";
 
 function useScrollRestoration() {
   const location = useLocation();
@@ -50,6 +51,10 @@ export function SiteRoutes() {
         {/* The one page every "get the iPhone app" link opens. */}
         <Route path="/ios" element={<IosPage />} />
         <Route path="/pricing" element={<PricingPage />} />
+        {PRODUCT_ROUTES.map(({ path, Page }) => (
+          <Route key={path} path={path} element={<Page />} />
+        ))}
+        {/* Until the Scouts page ships: the home page's Scouts section. */}
         {/* ADE Cloud invites, opened from the link an account shares. */}
         <Route path="/invite/:code" element={<InvitePage />} />
         <Route path="/privacy" element={<PrivacyPage />} />

@@ -418,6 +418,9 @@ struct WorkIosDeviceToolTabView: View {
   @State private var openingPreviewLink: Set<WorkIosPhonePreviewLinkKind> = []
   @State private var previewGeneration = 0
   @State private var offerExpoGo = false
+  /// The computer's answer when this app can't run in App Store Expo Go, so the
+  /// plain "use a development build" message replaces the button.
+  @State private var expoNeedsDevBuild: ApplePreviewSendResult?
   @State private var actionError: String?
 
   private var syncService: SyncService? { SyncService.shared }
@@ -522,6 +525,26 @@ struct WorkIosDeviceToolTabView: View {
     appleStatus?.expoPreview?.active == true
   }
 
+  /// A preview runs on the lane's computer with no phone link yet; the phone
+  /// can ask for one when the person taps.
+  private var hasRunningExpoPreview: Bool {
+    guard appleStatus?.expoPreview?.running == true, let targetLane = activePreviewTargetLaneId else { return false }
+    return syncService?.supportsApplePreviewSend(laneId: targetLane) == true
+  }
+
+  /// What the Expo row shows: the host's facts, with the SDK verdict from a
+  /// refused request folded in.
+  private var shownExpoPreview: AppleDeviceStatusExpoPreview? {
+    guard hasActiveExpoPreview || hasRunningExpoPreview, var preview = appleStatus?.expoPreview else { return nil }
+    if let refusal = expoNeedsDevBuild, refusal.previewId == preview.previewId {
+      preview.compatibleWithAppStoreExpoGo = false
+      preview.sdkMajor = refusal.sdkMajor ?? preview.sdkMajor
+      preview.projectName = refusal.projectName ?? preview.projectName
+      preview.mismatchReason = nil
+    }
+    return preview
+  }
+
   private var hasAvailableAppDropShare: Bool {
     appleStatus?.appDropShare?.available == true
   }
@@ -535,6 +558,21 @@ struct WorkIosDeviceToolTabView: View {
     Task { @MainActor in
       defer { if previewGeneration == generation { openingPreviewLink.remove(kind) } }
       do {
+        // Ask the computer first whenever it can publish: it keeps a live link
+        // for the same preview, and renews one that ran out since the last poll.
+        if kind == .expoGo, appleStatus?.expoPreview?.running == true,
+           syncService.supportsApplePreviewSend(laneId: targetLane) {
+          let sent = try await syncService.sendApplePreviewToPhone(laneId: targetLane, previewId: appleStatus?.expoPreview?.previewId)
+          guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
+          guard sent.ready else {
+            if sent.reason == "needs-dev-build" {
+              expoNeedsDevBuild = sent
+            } else {
+              actionError = sent.message ?? "Couldn’t open this preview. Try again."
+            }
+            return
+          }
+        }
         let links = try await syncService.fetchApplePreviewLinks(laneId: targetLane)
         guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
         let rawUrl: String?
@@ -553,7 +591,7 @@ struct WorkIosDeviceToolTabView: View {
               let scheme = url.scheme?.lowercased(),
               allowedSchemes.contains(scheme) else {
           actionError = kind == .expoGo
-            ? "Expo Go preview tunnel is no longer active."
+            ? "This preview ended. Ask your agent to start it again."
             : "AppDrop install link is no longer available."
           return
         }
@@ -609,9 +647,9 @@ struct WorkIosDeviceToolTabView: View {
       if !isCloudSelected,
          let targetLane = activePreviewTargetLaneId, appleStatusLaneId == targetLane,
          syncService?.supportsApplePreviewLinks(laneId: targetLane) == true,
-         (hasActiveExpoPreview || hasAvailableAppDropShare) {
+         (shownExpoPreview != nil || hasAvailableAppDropShare) {
         WorkIosPhonePreviewActionsBar(
-          expoPreview: hasActiveExpoPreview ? appleStatus?.expoPreview : nil,
+          expoPreview: shownExpoPreview,
           appDropShare: hasAvailableAppDropShare ? appleStatus?.appDropShare : nil,
           opening: openingPreviewLink,
           offerExpoGo: offerExpoGo,
@@ -641,6 +679,7 @@ struct WorkIosDeviceToolTabView: View {
       if nextLane != appleStatusLaneId {
         previewGeneration &+= 1
         offerExpoGo = false
+        expoNeedsDevBuild = nil
         openingPreviewLink.removeAll()
         actionError = nil
         appleStatus = nil
@@ -821,6 +860,10 @@ struct WorkIosDeviceToolTabView: View {
         let next = try await syncService.fetchAppleDeviceStatus(laneId: targetLane)
         guard !Task.isCancelled, !isCloudSelected, appleStatusLaneId == targetLane else { return }
         appleStatus = next
+        // A stopped or restarted preview gets a fresh check on the next tap.
+        if let refusal = expoNeedsDevBuild, next.expoPreview?.previewId != refusal.previewId {
+          expoNeedsDevBuild = nil
+        }
         loading = false
       } catch {
         if !(error is CancellationError) {
@@ -866,10 +909,13 @@ private struct WorkIosPhonePreviewActionsBar: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       if let expoPreview {
-        Text(expoPreview.projectName ?? "Expo preview").font(.headline)
+        Text(expoPreview.projectName ?? "App preview").font(.headline)
         // Older hosts send false both for a mismatch and for an unavailable
-        // versions service. Leave the tunnel usable when the check is inconclusive.
-        let unverified = expoPreview.compatibleWithAppStoreExpoGo == nil || expoPreview.mismatchReason?.hasPrefix("Could not") == true
+        // versions service. Leave the link usable when the check is inconclusive.
+        // A preview with no link yet has not been checked: the computer checks
+        // when the person taps, so it reads as neither fit nor unverified.
+        let published = expoPreview.active == true
+        let unverified = published && (expoPreview.compatibleWithAppStoreExpoGo == nil || expoPreview.mismatchReason?.hasPrefix("Could not") == true)
         if expoPreview.compatibleWithAppStoreExpoGo == false && !unverified {
           let sdk = expoPreview.sdkMajor.map { " (SDK \($0))" } ?? ""
           Label("This project\(sdk) is incompatible with the App Store version of Expo Go. Use a development build.", systemImage: "exclamationmark.triangle")
@@ -885,11 +931,18 @@ private struct WorkIosPhonePreviewActionsBar: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           Button(action: onOpenExpoGo) {
-            if opening.contains(.expoGo) { ProgressView().accessibilityLabel("Opening Expo Go") }
-            else { Label("Open in Expo Go", systemImage: "arrow.up.forward.app.fill") }
+            if opening.contains(.expoGo) { ProgressView().accessibilityLabel("Opening on this iPhone") }
+            else { Label("Open on this iPhone", systemImage: "iphone.and.arrow.forward") }
           }
           .buttonStyle(ADEKitButtonStyle(tone: .accent, wide: true, adaptive: true))
           .disabled(opening.contains(.expoGo))
+          .accessibilityHint("Opens this app preview in Expo Go")
+          if expoPreview.active != true {
+            Text("Your phone gets a private link that works for 4 hours.")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           if offerExpoGo, let store = URL(string: "https://apps.apple.com/app/id982107779") {
             Text("Expo Go couldn’t open this preview.").font(.subheadline)
             Link("Get Expo Go", destination: store)
@@ -922,6 +975,32 @@ private struct WorkIosPhonePreviewActionsBar: View {
     )
   }
 }
+
+#if DEBUG
+/// `-adePreviewScreen expo-phone`: the phone row's states over fixtures.
+struct WorkIosPhonePreviewActionsGallery: View {
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: false, running: true, projectName: "daily-planner"),
+          appDropShare: nil, opening: [], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: true, running: true, sdkMajor: 54, projectName: "daily-planner", compatibleWithAppStoreExpoGo: true),
+          appDropShare: nil, opening: [.expoGo], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: false, running: true, sdkMajor: 51, projectName: "legacy-app", compatibleWithAppStoreExpoGo: false),
+          appDropShare: nil, opening: [], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground)
+  }
+}
+#endif
 
 /// Android view inside `WorkUnifiedToolsDrawer`: Source Switcher + Live Stage.
 struct WorkAndroidDeviceToolTabView: View {

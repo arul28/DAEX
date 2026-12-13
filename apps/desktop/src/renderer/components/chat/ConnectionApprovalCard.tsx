@@ -10,7 +10,8 @@
  * can answer them.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useTicker } from "../../lib/ticker";
 import {
   ArrowSquareOut,
   CaretDown,
@@ -134,14 +135,8 @@ export function ConnectionApprovalComposer({
 }) {
   const scope = useChatRuntimeScope();
   const [expanded, setExpanded] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-
   const expiresAt = card.expiresAt;
-  useEffect(() => {
-    if (expiresAt == null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [expiresAt]);
+  const now = useTicker(1_000, expiresAt != null);
 
   const first = card.actions[0];
   const visual = resolveAppVisual(first?.toolkitSlug ?? "", card.source);

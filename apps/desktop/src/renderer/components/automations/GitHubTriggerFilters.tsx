@@ -56,6 +56,8 @@ export function GitHubTriggerFilters({
   const [collaborators, setCollaborators] = useState<string[]>([]);
   const [repoInfo, setRepoInfo] = useState<{ owner: string; name: string } | null>(null);
   const [loadingPickers, setLoadingPickers] = useState(false);
+  const [pickerLoadError, setPickerLoadError] = useState<string | null>(null);
+  const [pickerReloadToken, setPickerReloadToken] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -63,6 +65,7 @@ export function GitHubTriggerFilters({
       const api = getGithubApi();
       if (!api.detectRepo) return;
       setLoadingPickers(true);
+      setPickerLoadError(null);
       try {
         const repo = parseRepoSlug(trigger.repo) ?? await api.detectRepo();
         if (!repo || cancelled) {
@@ -70,15 +73,24 @@ export function GitHubTriggerFilters({
           return;
         }
         setRepoInfo(repo);
-        const [nextLabels, nextCollabs] = await Promise.all([
-          api.listRepoLabels?.({ owner: repo.owner, name: repo.name }).catch(() => []),
-          api.listRepoCollaborators?.({ owner: repo.owner, name: repo.name }).catch(() => []),
+        const [labelsResult, collabsResult] = await Promise.allSettled([
+          api.listRepoLabels ? api.listRepoLabels({ owner: repo.owner, name: repo.name }) : Promise.resolve([]),
+          api.listRepoCollaborators ? api.listRepoCollaborators({ owner: repo.owner, name: repo.name }) : Promise.resolve([]),
         ]);
         if (cancelled) return;
+        const nextLabels = labelsResult.status === "fulfilled" ? labelsResult.value : [];
+        const nextCollabs = collabsResult.status === "fulfilled" ? collabsResult.value : [];
         setLabels((nextLabels ?? []).map((l) => l.name));
         setCollaborators((nextCollabs ?? []).map((u) => u.login));
-      } catch {
-        // Swallow — pickers fall back to free-text input.
+        const failed = labelsResult.status === "rejected" || collabsResult.status === "rejected";
+        if (failed) {
+          const reason = labelsResult.status === "rejected" ? labelsResult.reason : (collabsResult as PromiseRejectedResult).reason;
+          setPickerLoadError(reason instanceof Error ? reason.message : "Couldn't load GitHub labels or collaborators.");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPickerLoadError(err instanceof Error ? err.message : "Couldn't load GitHub repository filters.");
+        }
       } finally {
         if (!cancelled) setLoadingPickers(false);
       }
@@ -87,7 +99,7 @@ export function GitHubTriggerFilters({
     return () => {
       cancelled = true;
     };
-  }, [trigger.repo]);
+  }, [trigger.repo, pickerReloadToken]);
 
   const authors = trigger.authors ?? (trigger.author ? [trigger.author] : []);
   const setAuthors = (next: string[]) => onPatch({ authors: next, author: undefined });
@@ -107,6 +119,18 @@ export function GitHubTriggerFilters({
 
   return (
     <div className="space-y-3">
+      {pickerLoadError ? (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+          <span className="truncate">Couldn't load repository options: {pickerLoadError}</span>
+          <button
+            type="button"
+            onClick={() => setPickerReloadToken((token) => token + 1)}
+            className="shrink-0 rounded border border-amber-400/40 px-2 py-0.5 text-[10px] font-medium hover:bg-amber-400/15"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
       {isPr ? (
         <div className="space-y-3">
           {fromPoller ? null : (

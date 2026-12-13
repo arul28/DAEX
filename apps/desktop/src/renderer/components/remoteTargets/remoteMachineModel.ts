@@ -796,30 +796,33 @@ export type ConnectedMachine = {
   canUpdate?: boolean;
 };
 
+/** One connected connection as a machine an update can be sent to. */
+export function connectedMachineFromConnection(connection: RemoteRuntimeConnectionStatus): ConnectedMachine {
+  return {
+    id: connection.target.id,
+    name: connection.target.name,
+    ...machineVersionFacts(connection, connection.target),
+    colorKey: machineColorKey(connection.target),
+    arch: connection.arch ?? connection.target.lastSeenArch ?? null,
+    updateInstallMode: connection.updateInstallMode,
+    automaticInstall: connection.automaticInstall,
+    downloadUrl: connection.downloadUrl,
+    hostStartedAt: connection.hostStartedAt ?? null,
+    hostUpdateBlock: connection.hostUpdateBlock ?? null,
+    hasCompatibilityWarning: (connection.compatibilityWarnings ?? []).some(
+      (warning) => !isVersionSkewWarning(warning),
+    ),
+    canUpdate: connection.capabilities?.remoteUpdate !== false,
+  };
+}
+
 /** The machines a connection snapshot says are connected right now. */
 export function connectedMachinesFromSnapshot(
   snapshot: RemoteRuntimeConnectionSnapshot | null | undefined,
 ): ConnectedMachine[] {
   return (snapshot?.connections ?? [])
     .filter((connection) => connection.state === "connected")
-    .map((connection) => {
-      return {
-        id: connection.target.id,
-        name: connection.target.name,
-        ...machineVersionFacts(connection, connection.target),
-        colorKey: machineColorKey(connection.target),
-        arch: connection.arch ?? connection.target.lastSeenArch ?? null,
-        updateInstallMode: connection.updateInstallMode,
-        automaticInstall: connection.automaticInstall,
-        downloadUrl: connection.downloadUrl,
-        hostStartedAt: connection.hostStartedAt ?? null,
-        hostUpdateBlock: connection.hostUpdateBlock ?? null,
-        hasCompatibilityWarning: (connection.compatibilityWarnings ?? []).some(
-          (warning) => !isVersionSkewWarning(warning),
-        ),
-        canUpdate: connection.capabilities?.remoteUpdate !== false,
-      };
-    });
+    .map(connectedMachineFromConnection);
 }
 
 /** The track a machine follows: what it reports, else the track of its version. */

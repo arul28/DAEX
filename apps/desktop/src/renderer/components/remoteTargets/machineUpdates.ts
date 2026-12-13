@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import type { RemoteRuntimeUpdateAndRestartResult } from "../../../shared/types";
+import type { RemoteRuntimeConnectionSnapshot, RemoteRuntimeUpdateAndRestartResult } from "../../../shared/types";
 import { ipcErrorMessage } from "../../lib/format";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import { useAutoUpdateSnapshot } from "../app/useAutoUpdateSnapshot";
 import { confirmMachineTrackSwitch, confirmMachineUpdates, type MachineWithImpact } from "./MachineUpdateImpact";
 import { updateTrackLabel, type UpdateTrack } from "../../../shared/updateTrack";
 import {
+  connectedMachineFromConnection,
   connectedMachinesFromSnapshot,
   isMachineVersionCurrent,
   knownAdeVersions,
@@ -29,6 +30,21 @@ import { BRAND } from "../../../shared/brand";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountScopedCopy } from "../../state/accountScopedStorage";
 import { machineUpdateDisconnectMaskMs, machineUpdateSlowThresholdMs } from "../../../shared/machineUpdating";
+import {
+  canaryTimeoutMs,
+  continueAfterCanaryFailure,
+  isStoppedByCanary,
+  runCanaryFleetUpdate,
+  waitForCanaryHealthy,
+  type CanaryCandidate,
+  type CanaryFleetOutcome,
+  type CanaryFleetResult,
+  type CanaryView,
+  type CanaryVerdict,
+} from "./canaryFleetUpdate";
+import { askAfterCanaryStopped, type CanaryStoppedChoice } from "./CanaryStoppedDialog";
+import { showToast } from "../app/toast/toastStore";
+import { remoteConnectionSnapshotNow, subscribeRemoteConnectionSnapshot } from "../../state/projectMachines";
 
 /**
  * "Update & restart" for other machines, as one store.
@@ -45,6 +61,17 @@ export type MachineUpdatesState = {
   checkingIds: ReadonlySet<string>;
   /** What the last update run left behind, by machine id. */
   attempts: Readonly<Record<string, MachineUpdateAttempt>>;
+  /**
+   * Canary-first "Update all": the machine updated first, by id, and where it
+   * is (being sent the update, or being checked once it is back).
+   */
+  canaryPhases: Readonly<Record<string, "updating" | "verifying">>;
+  /**
+   * Machines held until a canary is back healthy, by id: which canary.
+   * `released`: it came back healthy and this machine's send is starting
+   * (too late to cancel).
+   */
+  waitingOn: Readonly<Record<string, { canaryId: string; canaryName: string; released?: boolean }>>;
 };
 
 /**
@@ -131,6 +158,8 @@ let state: MachineUpdatesState = {
   updatingIds: new Set(),
   checkingIds: new Set(),
   attempts: {},
+  canaryPhases: {},
+  waitingOn: {},
 };
 const listeners = new Set<() => void>();
 
@@ -231,6 +260,7 @@ export function isMachineUpdateBusy(
   nowMs = Date.now(),
 ): boolean {
   if (current.updatingIds.has(machine.id) || current.checkingIds.has(machine.id)) return true;
+  if (current.canaryPhases[machine.id] || current.waitingOn[machine.id]) return true;
   const attempt = current.attempts[machine.id];
   return attempt != null
     && describeMachineUpdateAttempt(attempt, { ...machine, connected: true }, nowMs).inFlight;
@@ -298,14 +328,15 @@ export async function readMachinesUpdateImpact<T extends ConnectedMachine>(
 }
 
 /**
- * The version each machine reports right now, read just before an update is
- * sent. The confirmation asked every machine a question first, which reconnects
- * one that restarted, so this is fresher than the list the person clicked on.
+ * Each connected machine as it reports right now, read just before an update
+ * is sent. The confirmation asked every machine a question first, which
+ * reconnects one that restarted, so this is fresher than the list the person
+ * clicked on.
  */
-async function readLiveVersions(): Promise<Map<string, string | null>> {
+async function readLiveMachines(): Promise<Map<string, ConnectedMachine>> {
   try {
     const snapshot = await window.ade.remoteRuntime.getConnectionSnapshot();
-    return new Map(connectedMachinesFromSnapshot(snapshot).map((machine) => [machine.id, machine.version]));
+    return new Map(connectedMachinesFromSnapshot(snapshot).map((machine) => [machine.id, machine]));
   } catch (error) {
     // Sending without the re-read is safe: the host refuses a version it
     // already has. Reported because the snapshot read should not fail.
@@ -364,57 +395,334 @@ async function runMachineCall(
   return attempt;
 }
 
+/** A machine a released rollout reserved stops waiting: its own send is claiming it now. */
+function releaseWaiting(machineId: string): void {
+  if (!state.waitingOn[machineId]) return;
+  const { [machineId]: _released, ...waitingOn } = state.waitingOn;
+  setState({ waitingOn });
+}
+
 /**
- * Runs an update the person already agreed to, on each machine not already
- * updating, and resolves with each one's outcome once every host has replied.
- * Each machine is sent its own `targetVersion`, a build on its own track; null
- * lets that machine take the newest build on its track.
+ * Sends machines their updates, each reading its live state once per batch
+ * first: a machine that already runs its target (the list read a stale
+ * version) is not sent anything, since an update it does not need would still
+ * restart it on older hosts, stopping whatever runs there. The host refuses
+ * too; this is the first of the two guards. `fresh()` starts a new batch, so
+ * the machines sent after a canary are judged on versions read after it.
  */
-export async function runMachineUpdates<T extends MachineUpdateTarget>(
-  machines: readonly T[],
-): Promise<Array<{ machine: T; attempt: MachineUpdateAttempt }>> {
-  // The person already said yes to these machines, so only one whose update
-  // call is still running is left out (the host would coalesce it anyway).
-  const idle = machines.filter((machine) => !machineUpdateIsManual(machine, state.attempts[machine.id]) && !state.updatingIds.has(machine.id));
-  // A machine that already runs its target (the list read a stale version)
-  // is not sent anything: an update it does not need would still restart it
-  // on older hosts, stopping whatever runs there. The host refuses too; this
-  // is the first of the two guards.
-  const live = idle.some((machine) => machine.targetVersion)
-    ? await readLiveVersions()
-    : new Map<string, string | null>();
-  return await Promise.all(idle.map(async (machine) => {
-    const { targetVersion } = machine;
-    const liveVersion = live.get(machine.id) ?? null;
-    if (targetVersion && isMachineVersionCurrent(liveVersion, targetVersion)) {
-      const attempt = alreadyCurrentAttempt(liveVersion ?? targetVersion);
-      setState({ attempts: { ...state.attempts, [machine.id]: attempt } });
-      return { machine, attempt };
+function machineUpdateSender<T extends MachineUpdateTarget>(): { send: (machine: T) => Promise<MachineUpdateAttempt>; fresh: () => void } {
+  let live: Promise<Map<string, ConnectedMachine>> | null = null;
+  return {
+    fresh: () => {
+      live = null;
+    },
+    send: async (machine) => {
+      const { targetVersion } = machine;
+      live ??= readLiveMachines();
+      const liveMachine = (await live).get(machine.id) ?? null;
+      // An update this computer sent that is still landing (a canary that
+      // timed out, then "Try again") is waited on, not sent a second time:
+      // the host only coalesces a call still in flight, not a restart.
+      // Only the same build: one landing an older build is sent the new one.
+      const existing = state.attempts[machine.id];
+      if (existing?.ok && existing.pendingVersion && (!targetVersion || existing.pendingVersion === targetVersion)) {
+        const view = liveMachine ? { ...liveMachine, connected: true } : { ...machine, connected: false };
+        if (describeMachineUpdateAttempt(existing, view, Date.now()).inFlight) {
+          releaseWaiting(machine.id);
+          return existing;
+        }
+      }
+      if (targetVersion) {
+        const liveVersion = liveMachine?.version ?? null;
+        if (isMachineVersionCurrent(liveVersion, targetVersion)) {
+          const attempt = alreadyCurrentAttempt(liveVersion ?? targetVersion);
+          releaseWaiting(machine.id);
+          setState({ attempts: { ...state.attempts, [machine.id]: attempt } });
+          return attempt;
+        }
+      }
+      // Released and claimed with no await between: no other request can
+      // take the machine in the gap (`runMachineCall` marks it updating first).
+      releaseWaiting(machine.id);
+      return await runMachineUpdate(machine, targetVersion);
+    },
+  };
+}
+
+/** The canary as the snapshot shows it now; null when it is no longer a saved machine. */
+function canaryViewFromSnapshot(
+  snapshot: RemoteRuntimeConnectionSnapshot | null,
+  machine: ConnectedMachine,
+): CanaryView | null {
+  const connection = snapshot?.connections.find((entry) => entry.target.id === machine.id);
+  if (!connection) return null;
+  // A dropped link held as "connected" while it comes back is not healthy.
+  const ready = connection.state === "connected" && connection.reconnectingSinceMs == null;
+  if (ready) return { ...connectedMachineFromConnection(connection), connected: true };
+  return {
+    version: machine.version,
+    track: machine.track,
+    appTrack: machine.appTrack,
+    hostStartedAt: machine.hostStartedAt ?? null,
+    hostUpdateBlock: machine.hostUpdateBlock ?? null,
+    connected: false,
+  };
+}
+
+/**
+ * Waits on the window's shared connection feed (no polling, out-of-order
+ * snapshots already dropped) until the canary is back healthy, failed or
+ * timed out.
+ */
+function waitForMachineHealthy(machine: MachineUpdateTarget, attempt: MachineUpdateAttempt, signal: AbortSignal): Promise<CanaryVerdict> {
+  const timeoutMs = canaryTimeoutMs(attempt, machine.arch, Date.now());
+  const target = attempt.pendingVersion ?? machine.targetVersion ?? "the new version";
+  const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
+  const viewNow = () => canaryViewFromSnapshot(remoteConnectionSnapshotNow(), machine);
+  return waitForCanaryHealthy({
+    attempt,
+    targetVersion: machine.targetVersion,
+    subscribe: (onView) => subscribeRemoteConnectionSnapshot(() => onView(viewNow())),
+    read: async () => viewNow(),
+    timeoutMs,
+    timeoutReason: `It wasn't back on ${target} after ${minutes === 1 ? "a minute" : `${minutes} minutes`}.`,
+    signal,
+  });
+}
+
+/** Rollouts whose remainder can still be cancelled, by canary id. */
+const rolloutControllers = new Map<string, AbortController>();
+
+/**
+ * "Cancel" beside a machine waiting on a canary: the machines still waiting
+ * are not sent anything. The canary's own update, already sent, carries on.
+ */
+export function cancelCanaryRollout(canaryId: string): void {
+  const controller = rolloutControllers.get(canaryId);
+  if (!controller) return;
+  controller.abort();
+  // The rows stop saying "Waiting for…" now, not when the canary is back.
+  const waitingOn = Object.fromEntries(Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId !== canaryId));
+  setState({ waitingOn });
+}
+
+/**
+ * Moves the store with the rollout. On "done" the waiting machines are let go,
+ * unless the rollout `released` them: then each stays reserved until its own
+ * send claims it (`releaseWaiting`), so no other request can take it between.
+ */
+function setCanaryPhase(phase: "updating" | "verifying" | "done", canary: ConnectedMachine, waiting: readonly ConnectedMachine[], released = false): void {
+  const { [canary.id]: _phase, ...otherPhases } = state.canaryPhases;
+  const waitingOn = { ...state.waitingOn };
+  for (const machine of waiting) {
+    if (phase === "done") {
+      const entry = waitingOn[machine.id];
+      if (entry?.canaryId !== canary.id) continue;
+      if (released) waitingOn[machine.id] = { ...entry, released: true };
+      else delete waitingOn[machine.id];
+    } else {
+      waitingOn[machine.id] = { canaryId: canary.id, canaryName: canary.name };
     }
-    return { machine, attempt: await runMachineUpdate(machine, targetVersion) };
-  }));
+  }
+  setState({
+    canaryPhases: phase === "done" ? otherPhases : { ...otherPhases, [canary.id]: phase },
+    waitingOn,
+  });
+}
+
+/** The words for Cancel beside a machine waiting on a canary, on every surface. */
+function canaryCancelLabel(canaryName: string): string {
+  return `Don't update the computers waiting for ${canaryName}`;
+}
+
+/** What a canary-first rollout says on a machine's row: the canary's step, or the canary it waits for (with Cancel). */
+export type MachineCanaryLine = {
+  text: string;
+  waitingFor: { canaryId: string; canaryName: string; cancelLabel: string } | null;
+};
+
+export function machineCanaryLine(current: MachineUpdatesState, machineId: string): MachineCanaryLine | null {
+  const phase = current.canaryPhases[machineId];
+  if (phase) return { text: phase === "updating" ? "Updating first (canary)…" : "Verifying health…", waitingFor: null };
+  const waiting = current.waitingOn[machineId];
+  // Its send is starting: no Cancel, which could no longer stop it.
+  if (waiting?.released) return { text: "Starting update…", waitingFor: null };
+  return waiting
+    ? {
+        text: `Waiting for ${waiting.canaryName}…`,
+        waitingFor: { canaryId: waiting.canaryId, canaryName: waiting.canaryName, cancelLabel: canaryCancelLabel(waiting.canaryName) },
+      }
+    : null;
+}
+
+/**
+ * `canary_fleet_update` (feature "updates", mode manual): how canary-first
+ * rollouts end. Closed outcome only, once per outcome an hour; never a
+ * machine, a version or the reason.
+ */
+function captureCanaryOutcome(outcome: Exclude<CanaryFleetOutcome, "single">): void {
+  void window.ade?.analytics?.capture({
+    event: "ade_feature_used",
+    properties: { feature: "updates", action: "canary_fleet_update", outcome, mode: "manual", source: "renderer_route" },
+    dedupeKey: `canary_fleet_update:${outcome}`,
+    minimumIntervalMs: 60 * 60_000,
+  }).catch(() => undefined);
+}
+
+/** Any canary-first rollout still running (a canary out, or machines waiting on one). */
+export function hasActiveCanaryRollout(): boolean {
+  return Object.keys(state.canaryPhases).length > 0 || Object.keys(state.waitingOn).length > 0;
+}
+
+/** A canary of a rollout in progress, or a machine waiting on one. */
+export function isMachineInCanaryRollout(machineId: string): boolean {
+  return Boolean(state.canaryPhases[machineId] || state.waitingOn[machineId]);
+}
+
+/**
+ * Whether an agreed update may be sent to this machine now: not a manual
+ * download, no update call in flight, not a canary or waiting on one. An
+ * earlier update still landing is let through on purpose: the sender waits
+ * on it instead of sending it twice (`machineUpdateSender`).
+ */
+function canSendMachineUpdate(machine: MachineUpdateTarget): boolean {
+  return !machineUpdateIsManual(machine, state.attempts[machine.id])
+    && !state.updatingIds.has(machine.id)
+    && !isMachineInCanaryRollout(machine.id);
+}
+
+/**
+ * Runs an update the person already agreed to, on each machine that can be
+ * sent one (`canSendMachineUpdate`), and resolves once it is over. Each
+ * machine is sent its own `targetVersion`, a build on its own track; null
+ * lets that machine take the newest build on its track.
+ *
+ * Two or more machines go canary-first (`runCanaryFleetUpdate`): one updates,
+ * and the rest wait until it is back healthy on its target. A canary that
+ * fails, rolls back or times out leaves the rest untouched (`untouched`).
+ */
+export async function runMachineUpdates<T extends CanaryCandidate>(
+  machines: readonly T[],
+): Promise<CanaryFleetResult<T>> {
+  const sender = machineUpdateSender<T>();
+  const controller = new AbortController();
+  const result = await runCanaryFleetUpdate(machines.filter(canSendMachineUpdate), {
+    update: sender.send,
+    waitForHealthy: waitForMachineHealthy,
+    onPhase: (phase, canary, waiting, released) => {
+      if (phase === "updating") rolloutControllers.set(canary.id, controller);
+      if (phase === "done") {
+        if (rolloutControllers.get(canary.id) === controller) rolloutControllers.delete(canary.id);
+        // The rest is judged on versions read after the canary.
+        sender.fresh();
+      }
+      setCanaryPhase(phase, canary, waiting, released);
+    },
+  }, { signal: controller.signal });
+  // A send that threw before claiming its machine must not leave it reserved.
+  if (result.outcome !== "single") {
+    const left = Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId === result.canary.id);
+    if (left.length > 0) setState({ waitingOn: Object.fromEntries(Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId !== result.canary.id)) });
+  }
+  if (result.outcome !== "single") captureCanaryOutcome(result.outcome);
+  if (isStoppedByCanary(result)) {
+    // Grouped by outcome only: never a machine name, a version or a path.
+    captureProblem("Canary-first machine update stopped the rollout", {
+      level: "warning",
+      handled: true,
+      fingerprint: ["machine-updates", "canary-stopped", result.outcome],
+      tags: { outcome: result.outcome, untouched: result.untouched.length },
+    });
+  }
+  return result;
+}
+
+/** How a rollout ended once the person answered every "stopped" dialog. */
+export type SettledCanaryRollout<T extends CanaryCandidate> = {
+  /** The last run (a "Try again" replaces the first). */
+  final: CanaryFleetResult<T>;
+  /** Each machine sent an update along the way, with its latest attempt. */
+  sent: Array<{ machine: T; attempt: MachineUpdateAttempt }>;
+  /** The answer to the last "stopped" dialog; null when it never stopped, or it was closed. */
+  choice: CanaryStoppedChoice;
+  /** What "Update remaining anyway" sent, when picked. */
+  remaining: Array<{ machine: T; attempt: MachineUpdateAttempt }> | null;
+  /** Machines never sent anything by the end. */
+  untouched: T[];
+};
+
+/**
+ * After a canary stopped the rollout, asks what next until it is settled:
+ * Try again (the whole set, canary first, through `rerun`), Update remaining
+ * anyway (only the untouched machines), leave them, or (from this computer's
+ * install, with `restartLabel`) restart this computer only.
+ */
+export async function settleCanaryRollout<T extends CanaryCandidate>(
+  first: CanaryFleetResult<T>,
+  options: { restartLabel?: string; rerun?: (machines: readonly T[]) => Promise<CanaryFleetResult<T>> } = {},
+): Promise<SettledCanaryRollout<T>> {
+  const rerun = options.rerun ?? runMachineUpdates;
+  const sent = new Map<string, { machine: T; attempt: MachineUpdateAttempt }>();
+  const record = (entries: ReadonlyArray<{ machine: T; attempt: MachineUpdateAttempt }>) => {
+    for (const entry of entries) sent.set(entry.machine.id, entry);
+  };
+  record(first.results);
+  let final = first;
+  let choice: CanaryStoppedChoice = null;
+  let remaining: SettledCanaryRollout<T>["remaining"] = null;
+  while (isStoppedByCanary(final)) {
+    choice = await askAfterCanaryStopped({
+      canaryId: final.canary.id,
+      canaryName: final.canary.name,
+      untouchedCount: final.untouched.length,
+      reason: final.reason,
+      timedOut: final.outcome === "canary_timeout",
+      restartLabel: options.restartLabel,
+    });
+    if (choice !== "retry") break;
+    // "Try again" goes canary first or not at all: a canary another request
+    // holds now would leave the rest sent with no health check.
+    if (!canSendMachineUpdate(final.canary)) {
+      showToast({ tone: "warning", title: `${final.canary.name} is busy`, message: "Try again once its update finishes.", report: false });
+      choice = null;
+      break;
+    }
+    final = await rerun([final.canary, ...final.untouched]);
+    record(final.results);
+  }
+  if (choice === "remaining" && isStoppedByCanary(final)) {
+    remaining = await continueAfterCanaryFailure(final, { update: machineUpdateSender<T>().send, canSend: canSendMachineUpdate });
+    record(remaining);
+  }
+  const untouched = final.outcome === "single" ? [] : final.untouched.filter((machine) => !sent.has(machine.id));
+  return { final, sent: [...sent.values()], choice, remaining, untouched };
 }
 
 /**
  * "Update & restart" from a machine row or "Update all": names what is
  * running on each machine and waits for a yes before anything restarts.
+ * Resolves once the rollout is settled (null when nothing was asked or the
+ * person said no).
  */
 export async function requestMachineUpdates(
   machines: readonly MachineUpdateTarget[],
-): Promise<Array<{ machine: MachineUpdateTarget; attempt: MachineUpdateAttempt }> | null> {
+): Promise<SettledCanaryRollout<MachineUpdateTarget & { impact: MachineWithImpact["impact"] }> | null> {
   // A machine already being asked or updated is not asked a second time.
   const idle = machines.filter((machine) => !machineUpdateIsManual(machine, state.attempts[machine.id]) && !isMachineUpdateBusy(state, machine));
   if (idle.length === 0 || !canUpdateOtherMachines()) return null;
   const ids = idle.map((machine) => machine.id);
   setState({ checkingIds: withIds(state.checkingIds, ids, true) });
   let confirmed = false;
+  let withImpact: Awaited<ReturnType<typeof readMachinesUpdateImpact<MachineUpdateTarget>>> = [];
   try {
-    confirmed = await confirmMachineUpdates(await readMachinesUpdateImpact(idle));
+    withImpact = await readMachinesUpdateImpact(idle);
+    confirmed = await confirmMachineUpdates(withImpact);
   } finally {
     setState({ checkingIds: withIds(state.checkingIds, ids, false) });
   }
   if (!confirmed) return null;
-  return await runMachineUpdates(idle);
+  // The impact just read picks the canary: the machine an update interrupts least.
+  return await settleCanaryRollout(await runMachineUpdates(withImpact));
 }
 
 /**

@@ -29,7 +29,7 @@ struct AppleDeviceStatus: Codable, Equatable {
   /// can be a booted simulator the host picked for a lane with none, so only a
   /// `device` whose udid matches this one is the lane's. Absent from older hosts.
   var laneDevice: AppleDeviceStatusLaneDevice?
-  /// Active ephemeral Expo Metro preview tunnel on this lane (for 1-tap "Open in Expo Go").
+  /// Active ephemeral Expo Metro preview tunnel on this lane (for 1-tap "Open on this iPhone").
   var expoPreview: AppleDeviceStatusExpoPreview?
   /// Latest AppDrop share link for this lane (for 1-tap "Open AppDrop / Install").
   var appDropShare: AppleDeviceStatusAppDropShare?
@@ -38,7 +38,14 @@ struct AppleDeviceStatus: Codable, Equatable {
 /// Printable, secret-free Expo preview availability from `apple.status`.
 /// Actual preview URLs are fetched on demand via controller-only `apple.previewLink`.
 struct AppleDeviceStatusExpoPreview: Codable, Equatable {
+  /// The phone link is published.
   var active: Bool?
+  /// A preview runs on the lane's computer, so the phone can ask for its link
+  /// (`apple.sendPreviewToPhone`). Absent from older hosts.
+  var running: Bool?
+  /// The running preview, named back when the phone asks for it, so a
+  /// restart in between is never published unasked.
+  var previewId: String?
   var sdkMajor: Int?
   var projectName: String?
   var compatibleWithAppStoreExpoGo: Bool?
@@ -51,6 +58,21 @@ struct AppleDeviceStatusAppDropShare: Codable, Equatable {
   var appName: String?
   var version: String?
   var updatedAt: String?
+}
+
+/// `apple.sendPreviewToPhone`: whether the lane's running preview is now on
+/// this phone. Never carries the link; `apple.previewLink` returns that.
+struct ApplePreviewSendResult: Codable, Equatable {
+  var ready: Bool
+  /// `not-running` | `needs-dev-build` | `unavailable` | `stopped`; nil when ready.
+  var reason: String?
+  /// The preview this answer is about.
+  var previewId: String?
+  /// One plain sentence for the person; nil when ready.
+  var message: String?
+  var projectName: String?
+  var sdkMajor: Int?
+  var compatibleWithAppStoreExpoGo: Bool?
 }
 
 /// Controller-only preview and install URLs returned by `apple.previewLink`.

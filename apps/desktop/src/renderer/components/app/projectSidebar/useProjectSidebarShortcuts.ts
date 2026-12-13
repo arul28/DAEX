@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { KeybindingsSnapshot } from "../../../../shared/types";
-import { eventMatchesBinding, getEffectiveBinding } from "../../../lib/keybindings";
+import { createKeybindingIndex, getEffectiveBinding } from "../../../lib/keybindings";
 import { isMacPlatform } from "../../../lib/platform";
 import { getProjectSidebarPrefs, toggleProjectSidebarHidden } from "./projectSidebarPrefs";
 import {
@@ -43,38 +43,47 @@ export function useProjectSidebarShortcuts(args: {
 }): void {
   const { enabled, projectRoot, keybindings, navigate, sidebarLocked = false } = args;
 
-  const bindings = useMemo(() => {
-    const tabs = visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS).flatMap((tab) =>
-      tab.keybinding
-        ? [{ to: tab.to, binding: getEffectiveBinding(keybindings, tab.keybinding.id, tab.keybinding.fallback) }]
-        : [],
-    );
-    const toggle = getEffectiveBinding(
-      keybindings,
-      PROJECT_SIDEBAR_TOGGLE_KEYBINDING.id,
-      PROJECT_SIDEBAR_TOGGLE_KEYBINDING.fallback,
-    );
-    return { tabs, toggle };
+  const shortcutIndex = useMemo(() => {
+    type SidebarAction = { kind: "toggle" } | { kind: "tab"; to: string };
+    const entries: Array<{ binding: string; value: SidebarAction }> = [
+      {
+        binding: getEffectiveBinding(
+          keybindings,
+          PROJECT_SIDEBAR_TOGGLE_KEYBINDING.id,
+          PROJECT_SIDEBAR_TOGGLE_KEYBINDING.fallback,
+        ),
+        value: { kind: "toggle" },
+      },
+      ...visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS).flatMap((tab) =>
+        tab.keybinding
+          ? [{
+            binding: getEffectiveBinding(keybindings, tab.keybinding.id, tab.keybinding.fallback),
+            value: { kind: "tab" as const, to: tab.to },
+          }]
+          : [],
+      ),
+    ];
+    return createKeybindingIndex(entries);
   }, [keybindings]);
 
   useEffect(() => {
     if (!enabled) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isImeComposing(event)) return;
+      const hit = shortcutIndex.match(event);
+      if (!hit) return;
       if (keystrokeIsClaimed(event.target)) return;
-      if (eventMatchesBinding(event, bindings.toggle)) {
+      if (hit.kind === "toggle") {
         if (sidebarLocked && !getProjectSidebarPrefs().drawer) return;
         event.preventDefault();
         if (!event.repeat) toggleProjectSidebarHidden();
         return;
       }
-      const tab = bindings.tabs.find((entry) => eventMatchesBinding(event, entry.binding));
-      if (!tab) return;
       event.preventDefault();
       if (event.repeat) return;
-      navigate(projectSidebarTabTarget(tab.to, projectRoot));
+      navigate(projectSidebarTabTarget(hit.to, projectRoot));
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [bindings, enabled, navigate, projectRoot, sidebarLocked]);
+  }, [enabled, navigate, projectRoot, shortcutIndex, sidebarLocked]);
 }

@@ -125,24 +125,36 @@ export function LaneBranchSwitcher({
     setSwitchOperationId(null);
   }, [scope]);
 
+  const [branchesLoadError, setBranchesLoadError] = useState<string | null>(null);
+  const [branchesReloadToken, setBranchesReloadToken] = useState(0);
+
   useEffect(() => {
     setBranches([]);
+    setBranchesLoadError(null);
     if (!active || !open) return;
     let cancelled = false;
     setBranchesLoading(true);
     window.ade.git.listBranches({ laneId: lane.id }, pinRef.current)
-      .then((result) => { if (!cancelled) setBranches(result); })
-      .catch(() => { if (!cancelled) setBranches([]); })
+      .then((result) => {
+        if (cancelled) return;
+        setBranches(result);
+        setBranchesLoadError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBranches([]);
+        setBranchesLoadError(err instanceof Error ? err.message : "Couldn't load branches.");
+      })
       .finally(() => { if (!cancelled) setBranchesLoading(false); });
     return () => { cancelled = true; };
-  }, [active, open, lane.id, pin?.key]);
+  }, [active, open, lane.id, pin?.key, branchesReloadToken]);
 
   // Someone switched branches outside ADE: bring the lane list up to date.
   useEffect(() => {
     if (!active) return;
     const current = branches.find((branch) => branch.isCurrent && !branch.isRemote)?.name ?? null;
     if (!current || current === lane.branchRef) return;
-    refreshLanes().catch(() => {});
+    refreshLanes({ includeStatus: true, includeSnapshots: false }).catch(() => {});
   }, [active, branches, lane.branchRef, refreshLanes]);
 
   useEffect(() => {
@@ -250,7 +262,7 @@ export function LaneBranchSwitcher({
         }
       }
       if (scopeRef.current !== scope) return;
-      await refreshLanes();
+      await refreshLanes({ includeStatus: true, includeSnapshots: false });
       // Another machine has no change feed here; ask the shared union to re-read it.
       if (machineId) requestCrossMachineLanesForMachine(machineId);
       if (scopeRef.current !== scope) return;
@@ -487,7 +499,18 @@ export function LaneBranchSwitcher({
                 {remoteBranches.map((branch) => branchRow(branch, "remote"))}
               </>
             ) : null}
-            {!branchesLoading && localBranches.length === 0 && remoteBranches.length === 0 ? (
+            {!branchesLoading && branchesLoadError ? (
+              <div className="flex items-center justify-between gap-2" style={{ padding: "8px 12px", fontSize: 12, color: COLORS.danger }}>
+                <span className="truncate">Couldn't load branches: {branchesLoadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setBranchesReloadToken((token) => token + 1)}
+                  className="shrink-0 rounded border border-border/60 px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-fg/10"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !branchesLoading && localBranches.length === 0 && remoteBranches.length === 0 ? (
               <div style={{ padding: "6px 12px", fontSize: 12, color: COLORS.textMuted }}>{query ? "No matching branches." : "No branches found."}</div>
             ) : null}
             {error ? (

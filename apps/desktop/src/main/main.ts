@@ -324,7 +324,7 @@ import { localLinkOwnership } from "../../../ade-cli/src/services/projects/local
 import { projectRegistryDiagnosticAttachment } from "../../../ade-cli/src/services/projects/projectRegistryJournal";
 import { isRemoteMachineEvent } from "./sentry/desktopDiagnostics";
 import { buildRosterSnapshot } from "../../../ade-cli/src/services/sync/rosterBuilder";
-import { activeCompileCacheDir, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
+import { activeCompileCacheDir, flushActiveCompileCache, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
 import {
   detectDefaultBaseRef,
   hasGitEntryAbove,
@@ -627,6 +627,11 @@ import {
   runNativeUpdateInstall,
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
+import {
+  createFileSentKeysStore,
+  createUpdateHealthReporter,
+  runLaunchHealthCheckIns,
+} from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
@@ -3192,6 +3197,11 @@ app.whenReady().then(async () => {
     if (reveal) reveal();
   });
   let layerHealthyReported = false;
+  // Settles once the renderer reports a healthy boot (update health check-ins wait on it).
+  let markLayerHealthySeen: () => void = () => {};
+  const layerHealthySeen = new Promise<void>((resolve) => {
+    markLayerHealthySeen = resolve;
+  });
   const trustedLayerHealthyHandle = createTrustedIpcHandle(getMachineMainLogger());
   trustedLayerHealthyHandle(IPC.layerHealthy, () => {
     if (!layerHealthyReported) {
@@ -3204,6 +3214,7 @@ app.whenReady().then(async () => {
         throw new Error("Failed to persist boot health marker");
       }
       layerHealthyReported = true;
+      markLayerHealthySeen();
       if (desktopCrashReferee) {
         const refereeForGc = desktopCrashReferee;
         setTimeout(() => {
@@ -5705,6 +5716,29 @@ app.whenReady().then(async () => {
       .finally(() => {
         localRuntimePool.endUpdateWindow("post_update_transaction");
       });
+  }
+
+  // Update health check-ins (`updateHealthReporter.ts`): once this launch's
+  // boot is healthy and its update transaction has finished, tell Traffic Cop
+  // how the running version went, plus any recent crash rollback or install
+  // that did not land. One send per version and outcome; signed out, offline
+  // or a development build sends nothing. Never waits on startup.
+  if (app.isPackaged && hasUpdateFeed) {
+    const healthReporter = createUpdateHealthReporter({
+      store: createFileSentKeysStore(path.join(app.getPath("userData"), "update-health-reports.json")),
+      getBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+      getAuth: getTrafficCopAuthContext,
+      logger: updateLogger,
+    });
+    void runLaunchHealthCheckIns({
+      reporter: healthReporter,
+      ready: Promise.all([layerHealthySeen, postUpdateTransactionDone ?? Promise.resolve()]),
+      delayMs: DEFERRED_LAUNCH_JOBS_DELAY_MS,
+      getSnapshot: () => autoUpdateService.getSnapshot(),
+      readQuarantined: () => desktopCrashReferee?.crashReferee.readState().quarantinedVersions ?? [],
+      running: { version: runningAppVersion, shellVersion: runningShellVersion, layerApplied: runningLayerApplied },
+      logger: updateLogger,
+    });
   }
 
   // Only the in-process runtime reaches this (see __ADE_IN_PROCESS_PROJECT_RUNTIME__);
@@ -11245,6 +11279,9 @@ app.whenReady().then(async () => {
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
           finalPart("runtime_drain_and_stop", async () => {
+            if (!autoUpdateService.isInstallQuitArmed()) {
+              await settledWithin(localRuntimePool.notifyDesktopQuitting(500), 600, undefined);
+            }
             await localRuntimePool.drain({ timeoutMs: 1_000 });
             await localRuntimePool.stopOwnedRuntimeCooperatively();
           }),
@@ -13850,6 +13887,12 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
+  // Persist the main process's V8 compile cache right after the first window
+  // finishes loading instead of waiting for normal exit, so crashes, updates,
+  // or fast relaunches (A2) always hit warm bytecode.
+  setImmediate(() => {
+    flushActiveCompileCache();
+  });
   // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`
   // + `desktopCrashReferee.markBootHealthy` + external crash rescue GC) is
   // deferred until the renderer sends `daex:layer-healthy` after React mounts

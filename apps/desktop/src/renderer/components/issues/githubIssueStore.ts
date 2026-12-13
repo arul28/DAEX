@@ -9,6 +9,9 @@ import { useActiveProjectRoot } from "../../state/appStore";
 import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
 import { cacheScopePin } from "../../lib/tabBindingKey";
 import { repoRefForTab } from "../prs/state/prsReader";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
+import { setBounded } from "../../../shared/boundedMap";
 
 /**
  * GitHub issues, read the way the issue viewer needs them, inside GitHub's
@@ -292,9 +295,20 @@ export async function loadGitHubIssueComments(
 
 /* ── The project's repository ──────────────────────────────────────────── */
 
+const MAX_GITHUB_ISSUE_STORE_ENTRIES = 64;
 type RepoEntry = { repo: GitHubRepo | null; promise: Promise<GitHubRepo | null> | null; checked: boolean };
 const repos = new Map<string, RepoEntry>();
 const EMPTY_REPO: RepoEntry = { repo: null, promise: null, checked: false };
+
+registerAccountOwnedCache("issues: GitHub issue store caches", () => {
+  repos.clear();
+  summaries.clear();
+  lists.clear();
+  writeAccess.clear();
+  catalogs.clear();
+  createCatalogs.clear();
+  notify();
+});
 
 function loadProjectRepo(projectRoot: string, pin: GitHubIssuePin): Promise<GitHubRepo | null> {
   const current = repos.get(projectRoot);
@@ -302,18 +316,21 @@ function loadProjectRepo(projectRoot: string, pin: GitHubIssuePin): Promise<GitH
   if (current?.checked) return Promise.resolve(current.repo);
   const detect = window.ade?.github?.detectRepo;
   if (!detect || pin === null) return Promise.resolve(null);
+  const readStamp = accountReadStamp();
   const promise = detect(pin)
     .then((repo) => {
-      repos.set(projectRoot, { repo: repo ? { owner: repo.owner, name: repo.name } : null, promise: null, checked: true });
+      if (!isAccountReadCurrent(readStamp)) return null;
+      setBounded(repos, projectRoot, { repo: repo ? { owner: repo.owner, name: repo.name } : null, promise: null, checked: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       notify();
       return repo ?? null;
     })
     .catch(() => {
-      repos.set(projectRoot, { repo: null, promise: null, checked: true });
+      if (!isAccountReadCurrent(readStamp)) return null;
+      setBounded(repos, projectRoot, { repo: null, promise: null, checked: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       notify();
       return null;
     });
-  repos.set(projectRoot, { repo: null, promise, checked: false });
+  setBounded(repos, projectRoot, { repo: null, promise, checked: false }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   return promise;
 }
 
@@ -383,10 +400,12 @@ export function refreshGitHubIssueSummary(repo: GitHubRepo, options: { force?: b
   if (!options.force && current && Date.now() - current.checkedAt < SUMMARY_STALE_MS) return;
   const read = window.ade?.github?.getRepoIssueSummary;
   if (!read || !options.pin) return;
+  const readStamp = accountReadStamp();
   const promise = read({ owner: repo.owner, name: repo.name }, options.pin)
     .then((summary) => {
+      if (!isAccountReadCurrent(readStamp)) return;
       const next: SummaryEntry = { summary, checkedAt: Date.now(), promise: null };
-      summaries.set(key, next);
+      setBounded(summaries, key, next, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       try {
         window.localStorage.setItem(`${SUMMARY_STORAGE_PREFIX}${key}`, JSON.stringify({ summary, checkedAt: next.checkedAt }));
       } catch {
@@ -394,12 +413,15 @@ export function refreshGitHubIssueSummary(repo: GitHubRepo, options: { force?: b
       }
     })
     .catch(() => {
+      if (!isAccountReadCurrent(readStamp)) return;
       // Keep the last answer; try again after the stale window rather than
       // retrying a failing read on every render.
       summaries.set(key, { summary: current?.summary ?? null, checkedAt: Date.now(), promise: null });
     })
-    .finally(notify);
-  summaries.set(key, { summary: current?.summary ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+    .finally(() => {
+      if (isAccountReadCurrent(readStamp)) notify();
+    });
+  setBounded(summaries, key, { summary: current?.summary ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -455,15 +477,18 @@ export function loadGitHubIssueList(
   if (!options.force && current?.status === "ready" && Date.now() - current.fetchedAt < LIST_STALE_MS) return;
   const read = window.ade?.github?.listRepoIssueList;
   if (!read || !options.pin) return;
+  const readStamp = accountReadStamp();
   const promise = read({ owner: repo.owner, name: repo.name, state }, options.pin)
     .then((rows) => {
+      if (!isAccountReadCurrent(readStamp)) return;
       const issues = (rows ?? [])
         .map((row) => normalizeGitHubIssue(repo.owner, repo.name, row))
         .filter((issue): issue is GitHubIssueDetail => issue != null && !issue.isPullRequest);
       for (const issue of issues) primeGitHubIssue(projectRoot, issue, { partial: true });
-      lists.set(key, { issues, fetchedAt: Date.now(), status: "ready", error: null, promise: null });
+      setBounded(lists, key, { issues, fetchedAt: Date.now(), status: "ready", error: null, promise: null }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     })
     .catch((error: unknown) => {
+      if (!isAccountReadCurrent(readStamp)) return;
       lists.set(key, {
         issues: current?.issues ?? [],
         fetchedAt: current?.fetchedAt ?? 0,
@@ -472,8 +497,10 @@ export function loadGitHubIssueList(
         promise: null,
       });
     })
-    .finally(notify);
-  lists.set(key, { ...(current ?? EMPTY_LIST), status: current?.issues.length ? current.status : "loading", promise });
+    .finally(() => {
+      if (isAccountReadCurrent(readStamp)) notify();
+    });
+  setBounded(lists, key, { ...(current ?? EMPTY_LIST), status: current?.issues.length ? current.status : "loading", promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -580,15 +607,20 @@ export function refreshGitHubIssueWriteAccess(repo: GitHubRepo, options: { force
   if (!options.force && current && Date.now() - current.checkedAt < WRITE_ACCESS_STALE_MS) return;
   const read = window.ade?.github?.getIssueWriteAccess;
   if (!read || !options.pin) return;
+  const readStamp = accountReadStamp();
   const promise = read({ owner: repo.owner, name: repo.name, force: options.force === true }, options.pin)
     .then((access) => {
-      writeAccess.set(key, { access, checkedAt: Date.now(), promise: null });
+      if (!isAccountReadCurrent(readStamp)) return;
+      setBounded(writeAccess, key, { access, checkedAt: Date.now(), promise: null }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     })
     .catch(() => {
+      if (!isAccountReadCurrent(readStamp)) return;
       writeAccess.set(key, { access: current?.access ?? null, checkedAt: Date.now(), promise: null });
     })
-    .finally(notify);
-  writeAccess.set(key, { access: current?.access ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+    .finally(() => {
+      if (isAccountReadCurrent(readStamp)) notify();
+    });
+  setBounded(writeAccess, key, { access: current?.access ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
 }
 
 /**
@@ -628,12 +660,14 @@ export function loadGitHubRepoCatalog(repo: GitHubRepo, pin: GitHubIssuePin): vo
   const github = window.ade?.github;
   if (!github || !pin) return;
   const args = { owner: repo.owner, name: repo.name };
+  const readStamp = accountReadStamp();
   const promise = Promise.all([
     github.listRepoLabels?.(args, pin).catch(() => []) ?? Promise.resolve([]),
     github.listRepoCollaborators?.(args, pin).catch(() => []) ?? Promise.resolve([]),
     github.listRepoMilestones?.(args, pin).catch(() => []) ?? Promise.resolve([]),
   ])
     .then(([labels, people, milestones]) => {
+      if (!isAccountReadCurrent(readStamp)) return;
       catalogs.set(key, {
         catalog: {
           labels: (labels ?? []).map((label) => ({
@@ -652,8 +686,10 @@ export function loadGitHubRepoCatalog(repo: GitHubRepo, pin: GitHubIssuePin): vo
         promise: null,
       });
     })
-    .finally(notify);
-  catalogs.set(key, { catalog: current?.catalog ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+    .finally(() => {
+      if (isAccountReadCurrent(readStamp)) notify();
+    });
+  setBounded(catalogs, key, { catalog: current?.catalog ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -792,15 +828,19 @@ export function useGitHubCreateCatalog(repo: GitHubRepo | null): CreateCatalogEn
     if (current?.loaded || current?.promise) return;
     const github = window.ade?.github;
     if (!github) return;
+    const readStamp = accountReadStamp();
     const promise = Promise.all([
       github.listIssueTemplates?.({ owner, name }, readPin).catch(() => null) ?? Promise.resolve(null),
       github.listIssueTypes?.({ owner, name }, readPin).catch(() => []) ?? Promise.resolve([]),
     ])
       .then(([templates, types]) => {
-        createCatalogs.set(key, { templates, types: types ?? [], promise: null, loaded: true });
+        if (!isAccountReadCurrent(readStamp)) return;
+        setBounded(createCatalogs, key, { templates, types: types ?? [], promise: null, loaded: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       })
-      .finally(notify);
-    createCatalogs.set(key, { ...EMPTY_CREATE_CATALOG, promise });
+      .finally(() => {
+        if (isAccountReadCurrent(readStamp)) notify();
+      });
+    setBounded(createCatalogs, key, { ...EMPTY_CREATE_CATALOG, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     notify();
   }, [key, name, owner, pinKey]);
   return entry;

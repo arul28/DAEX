@@ -22,6 +22,7 @@ import {
   notifyMarketingReplaySettled,
   setActiveMarketingReplaySessionId,
 } from "./marketingAnalyticsBrowser";
+import { HERO_HEADLINE_FLAG, rememberHeroHeadlineVariant } from "./heroHeadline";
 
 /** Set on <html> while a page that shows link-carried data is open. */
 const MASK_ALL_TEXT_ATTRIBUTE = "data-ade-replay-mask";
@@ -201,6 +202,12 @@ async function createClient(config: { projectToken: string; apiHost: string; dis
       if (allowed.value) setActiveMarketingReplaySessionId(sessionId);
     });
     setActiveMarketingReplaySessionId(readActiveReplaySessionId());
+    // The home hero's headline test (`heroHeadline.ts`): kept for the next page load.
+    try {
+      instance.onFeatureFlags?.(() => rememberHeroHeadlineVariant(instance.getFeatureFlag(HERO_HEADLINE_FLAG)));
+    } catch {
+      // The control shows.
+    }
   }
 }
 

@@ -168,6 +168,15 @@ export function createAppleDeviceNamespace(
     xcodeRunFirstLaunch: (async (args?: unknown) => invoke("xcodeRunFirstLaunch", args ?? {}, false)) as never,
     derivedDataList: (async (args?: unknown) => invoke("derivedDataList", args ?? {}, true)) as never,
     derivedDataDelete: (async (args?: unknown) => invoke("derivedDataDelete", args ?? {}, false)) as never,
+    expoPreviewStatus: (async (args?: unknown) => invoke("expoPreviewStatus", args ?? {}, true)) as never,
+    // Its own wire action, not the passthrough: it touches no simulator, so an
+    // agent holding the lane's device must not block the person's request.
+    expoSendToPhone: (async (args?: unknown) => call(
+      "apple.sendPreviewToPhone",
+      { laneId: laneOf(args), previewId: (args as { previewId?: unknown } | undefined)?.previewId ?? null },
+      unavailable(NO_HOST),
+      false,
+    )) as never,
 
     recordList: (async (args?: unknown) => call(
       "apple.recordList",

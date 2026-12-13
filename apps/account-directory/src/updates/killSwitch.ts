@@ -79,14 +79,28 @@ export async function revokeRelease(
   if (!platform) throw new RingValidationError(`Invalid platform: ${args.platform}`);
   const reason = boundedText(args.reason, MAX_REASON_CHARS);
   const now = args.now ?? Date.now();
-  await db.prepare(`
+  await revokeReleaseStatement(db, { appId, version, platform, reason, now }).run();
+  return { appId, version, platform, reason, revokedAt: now };
+}
+
+/**
+ * The revocation upsert for already-normalized values. `guard` (an SQL
+ * condition and its parameters) writes it only when the condition holds, so a
+ * caller can put it in one batch with the write it depends on.
+ */
+export function revokeReleaseStatement(
+  db: D1Database,
+  row: { appId: string; version: string; platform: string; reason: string | null; now: number },
+  guard?: { sql: string; params: readonly unknown[] },
+): D1PreparedStatement {
+  const values = guard ? `select ?, ?, ?, ?, ? where ${guard.sql}` : "values (?, ?, ?, ?, ?)";
+  return db.prepare(`
     insert into revoked_releases (app_id, version, platform, reason, revoked_at)
-    values (?, ?, ?, ?, ?)
+    ${values}
     on conflict(app_id, version, platform) do update set
       reason = excluded.reason,
       revoked_at = excluded.revoked_at
-  `).bind(appId, version, platform, reason, now).run();
-  return { appId, version, platform, reason, revokedAt: now };
+  `).bind(row.appId, row.version, row.platform, row.reason, row.now, ...(guard?.params ?? []));
 }
 
 export async function unrevokeRelease(

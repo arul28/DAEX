@@ -73,6 +73,7 @@ import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
+import { AppleExpoPhoneBar } from "./AppleExpoPhoneBar";
 import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
 import { useAppleDeviceStartTracker, useAppleLoadingWatchdog } from "./useAppleDeviceStartTracker";
@@ -185,6 +186,18 @@ function helperAvailable(status: IosSimulatorStatus | null): boolean {
  * machine (`useDeviceMachinePin`). With no machine at all (no computer online
  * for this project) it shows one line and makes no call.
  */
+function rawErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+/** Why the list read failed, in words about the list (not the video stream). */
+function listFailureDetail(error: unknown): string {
+  const described = describeAppleError(error);
+  return described.action === "reconnect" && /fetch|connect|refused|load failed/i.test(described.detail)
+    ? `${BRAND.NAME} couldn't reach this lane's computer. Check that it's online.`
+    : described.sentence;
+}
+
 export function AppleDevicePane(props: AppleDevicePaneProps) {
   const pin = useDeviceMachinePin(props.runtimePin);
   if (!pin) return <WorkToolEmptyLine title="No computer with this project is online" testId="apple-pane-no-computer" />;
@@ -310,7 +323,7 @@ function AppleDevicePaneOnMachine({
   statusRef.current = status;
   /**
    * A stream failure, held until a status read after it says the device is
-   * still on. A device turned off on purpose (`ade apple stop`, here or from
+   * still on. A device turned off on purpose (`daex apple stop`, here or from
    * another machine) breaks its stream first, and the relay answers that with
    * a bare 502 before any "off" news arrives: shown at once, it read as a red
    * error over a phone already marked Off.
@@ -1061,9 +1074,9 @@ function AppleDevicePaneOnMachine({
                     id: "apple-device-list",
                     tone: "error",
                     title: "Couldn't load this lane's simulators.",
-                    detail: describeAppleError(listError).sentence,
+                    detail: listFailureDetail(listError),
                     busy: refreshing,
-                    actions: [{ label: "Retry", onClick: refreshList, disabled: refreshing }],
+                    actions: [{ label: "Try again", onClick: refreshList, disabled: refreshing }],
                   }}
                 />
               </div>
@@ -1315,7 +1328,14 @@ function AppleDevicePaneOnMachine({
   // that response, keeping the original recovery action and its details.
   const underlyingError = error ?? shownStreamError;
   const showWakeRefusal = wakeRefusal && underlyingError && describeAppleError(underlyingError).action === "wake";
-  const stripError = showWakeRefusal ? wakeRefusal : underlyingError;
+  // A failed list read already has its own banner with one button; the same
+  // error in the strip above it said it twice with a second button.
+  const listBannerShown = state === "no-device" && !listLoaded && listFailed;
+  const stripError = showWakeRefusal
+    ? wakeRefusal
+    : listBannerShown && underlyingError === error && error != null && (error === listError || rawErrorText(error) === rawErrorText(listError))
+      ? null
+      : underlyingError;
   const strip = stripError != null
     ? (
       <AppleDeviceStatusStrip
@@ -1356,7 +1376,7 @@ function AppleDevicePaneOnMachine({
             onSecondaryAction={chooseAnotherDevice}
           />
         )
-        /* ANOTHER agent on another machine (`ade apple … --machine`) holds
+        /* ANOTHER agent on another machine (`daex apple … --machine`) holds
            this device: said here, so the simulator moving on its own has a
            reason; taking it back asks first. Never for this pane's own chat. */
         : otherAgentHolds && state !== "no-device"
@@ -1387,6 +1407,7 @@ function AppleDevicePaneOnMachine({
       className={cn("relative flex h-full min-h-0 min-w-0 flex-col bg-surface", className)}
     >
       {strip}
+      <AppleExpoPhoneBar laneId={laneId} pinRef={runtimePinRef} pinKey={runtimePin.key} hidden={hidden} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
         {/* §B3: the device sits on the tools grid's page, not on pure black.
             The STATIC gradient, never the shader — a 30 fps WebGL mesh behind

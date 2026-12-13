@@ -2917,7 +2917,8 @@ struct WorkSessionDestinationView: View {
           machineName: sessionDestinationNavigationSubtitle,
           held: held,
           sessionId: sessionId,
-          unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up."
+          unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up.",
+          readableWidth: usesReadableChatWidth
         )
       } else if initialLoadCompleted, let cloudState = sessionCloudLaneState {
         cloudUnavailableSessionView(state: cloudState)
@@ -3092,13 +3093,18 @@ struct WorkSessionDestinationView: View {
   /// leaves for the Hub with a notice. A slow load over a live connection is
   /// progress, not a failure, so it never times out. The task is cancelled the
   /// moment the real chat replaces the frame.
+  /// The CTO and personal chats keep a reading width; a Work chat fills the
+  /// column (see `WorkChatSessionView.chatColumnMaxWidth`).
+  private var usesReadableChatWidth: Bool { ctoLiveModel != nil || personalChat }
+
   private var connectingFrame: some View {
     // No chat view here, so its thread does not draw the held messages:
     // this frame does, until the chat replaces it.
     WorkChatConnectingFrame(
       machineName: sessionDestinationNavigationSubtitle,
       held: cloudHeldThread(frame: nil),
-      sessionId: sessionId
+      sessionId: sessionId,
+      readableWidth: usesReadableChatWidth
     )
       .task(id: sessionId) { await watchChatConnecting() }
   }

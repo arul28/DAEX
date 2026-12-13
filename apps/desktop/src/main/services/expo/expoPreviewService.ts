@@ -75,6 +75,7 @@ type ExpoPreviewErrorCode =
   | "not_expo"
   | "several_expo_apps"
   | "path_outside_root"
+  | "path_missing"
   | "deps_missing"
   | "install_failed"
   | "expo_go_unavailable"
@@ -171,6 +172,9 @@ export async function resolveExpoAppDir(root: string, requested?: string | null)
     const dir = path.resolve(base, requested.trim());
     if (!(await insideProject(dir, base))) {
       throw new ExpoPreviewError(`${dir} is outside the project ${base}.`, "path_outside_root");
+    }
+    if (!(await fs.promises.stat(dir).then((stat) => stat.isDirectory(), () => false))) {
+      throw new ExpoPreviewError(`There is no folder ${requested.trim()} in ${base}.`, "path_missing");
     }
     if (!(await isExpoAppDir(dir))) throw new ExpoPreviewError(`${dir} is not an Expo app (its package.json does not depend on expo).`, "not_expo");
     return dir;
@@ -637,7 +641,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       const server = metro.get(key);
       const entry = metroLanes.get(key);
       if (!server || !entry) return [];
-      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt }];
+      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo }];
     });
   }
 

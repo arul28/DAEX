@@ -1293,6 +1293,8 @@ import type {
   XcodeDerivedDataArgs,
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
+  AppleExpoPreviewServer,
+  AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
   AppleDeviceDeleteInstalledArgs,
@@ -12374,6 +12376,21 @@ const adeBridge = {
       pin?: OpenProjectBinding | null,
     ): Promise<XcodeDerivedDataDeleteResult> =>
       callIosSimulatorMutation(pin, "derivedDataDelete", args, IPC.iosSimulatorDerivedDataDelete),
+
+    /** The lane's running Expo previews (no link), on the lane's machine. */
+    expoPreviewStatus: (
+      args: { laneId: string },
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ servers: AppleExpoPreviewServer[] }> =>
+      callIosSimulatorActionOr(pin, "expoPreviewStatus", { args }, async () => ({ servers: [] })),
+    /** "Send to my iPhone": publish the lane's running preview for the person's phone. The result never carries the link. */
+    expoSendToPhone: (
+      args: { laneId: string; previewId?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<AppleExpoSendToPhoneResult> =>
+      callIosSimulatorActionOr(pin, "expoSendToPhone", { args }, async () => {
+        throw new Error(IOS_SIMULATOR_NEEDS_RUNTIME_MESSAGE);
+      }),
 
     /**
      * One decoded frame from the running stream.

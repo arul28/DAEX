@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, WarningCircle } from "@phosphor-icons/react";
 import type { AdeCleanupResult, AdeHealthIssue, AdeProjectSnapshot } from "../../../shared/types";
 import { ModernSection } from "./primitives";
@@ -78,6 +78,9 @@ export function ProjectSection() {
   // The copy of the repo the Settings page shows (Settings › Project always
   // hands one).
   const { pin } = useSettingsMachineScope();
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [snapshot, setSnapshot] = useState<AdeProjectSnapshot | null>(null);
   const [busy, setBusy] = useState<"repair" | "integrity" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -87,13 +90,14 @@ export function ProjectSection() {
   const [configOpen, setConfigOpen] = useState(false);
 
   const refresh = useCallback(async () => {
-    const next = await window.ade.project.getSnapshot(requirePin(pin));
+    const next = await window.ade.project.getSnapshot(requirePin(pinRef.current));
     setSnapshot(next);
     return next;
-  }, [pin]);
+  }, [pinKey]);
 
   useEffect(() => {
-    if (!pin) return undefined;
+    const activePin = pinRef.current;
+    if (!pinKey || !activePin) return undefined;
     void refresh().catch((err) => {
       setError(plainErrorText(err, `${BRAND.NAME} couldn't read the project settings.`));
     });
@@ -102,9 +106,9 @@ export function ProjectSection() {
       setSnapshot(event.snapshot);
       setNotice("Project config reloaded.");
       setError(null);
-    }, pin);
+    }, activePin);
     return unsubscribe;
-  }, [pin, refresh]);
+  }, [pinKey, refresh]);
 
   const runAction = useCallback(async (
     kind: "repair" | "integrity",
