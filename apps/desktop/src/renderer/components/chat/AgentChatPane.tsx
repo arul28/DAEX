@@ -554,6 +554,7 @@ import { useHomePromptHandoff } from "./useHomePromptHandoff";
 import { matchesHomePromptProjectTarget, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 
 type StashedPreHandoffDraft = {
+  id: string;
   text: string;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
@@ -563,9 +564,38 @@ type StashedPreHandoffDraft = {
 };
 
 // Holds complete pre-handoff Work/Personal drafts (text, files, and all context
-// items) whenever a Home send displaces a draft that could not be durably saved
-// in full to Saved Drafts.
-const stashedPreHandoffDraftsByKey = new Map<string, StashedPreHandoffDraft>();
+// items) in a per-scope stack whenever a Home send displaces a draft that could
+// not be durably saved in full to Saved Drafts, so subsequent blocked sends
+// never overwrite earlier recoverable drafts.
+const stashedPreHandoffDraftsByKey = new Map<string, StashedPreHandoffDraft[]>();
+let stashedPreHandoffDraftSeq = 0;
+
+function pushStashedPreHandoffDraft(key: string, snapshot: StashedPreHandoffDraft): void {
+  const stack = stashedPreHandoffDraftsByKey.get(key);
+  if (stack) {
+    stack.push(snapshot);
+  } else {
+    stashedPreHandoffDraftsByKey.set(key, [snapshot]);
+  }
+}
+
+function removeStashedPreHandoffDraft(key: string, snapshotId: string): StashedPreHandoffDraft | null {
+  const stack = stashedPreHandoffDraftsByKey.get(key);
+  if (!stack || stack.length === 0) return null;
+  const index = stack.findIndex((entry) => entry.id === snapshotId);
+  if (index < 0) return null;
+  const [removed] = stack.splice(index, 1);
+  if (stack.length === 0) stashedPreHandoffDraftsByKey.delete(key);
+  return removed ?? null;
+}
+
+function popStashedPreHandoffDraft(key: string): StashedPreHandoffDraft | null {
+  const stack = stashedPreHandoffDraftsByKey.get(key);
+  if (!stack || stack.length === 0) return null;
+  const popped = stack.pop() ?? null;
+  if (stack.length === 0) stashedPreHandoffDraftsByKey.delete(key);
+  return popped;
+}
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -24325,10 +24355,9 @@ export function AgentChatPane({
     // When the person returns from a session to an empty draft composer for the
     // same project and scope, restore any unpersisted pre-handoff draft automatically.
     if (prev == null || selectedSessionId != null) return;
-    const stashed = stashedPreHandoffDraftsByKey.get(homeHandoffStashKey);
-    if (!stashed) return;
     if (stripPendingAttachmentTokens(draftStore.get()).trim().length > 0 || hasComposerDraftContentBesidesText) return;
-    stashedPreHandoffDraftsByKey.delete(homeHandoffStashKey);
+    const stashed = popStashedPreHandoffDraft(homeHandoffStashKey);
+    if (!stashed) return;
     setAttachments(stashed.attachments);
     setContextAttachments(stashed.contextAttachments);
     setIosElementContextItems(stashed.iosElementContextItems);
@@ -24370,6 +24399,18 @@ export function AgentChatPane({
         return false;
       }
       if (!homeHandoffReady) return false;
+      const explicitLaneId = handoff.laneId?.trim() || null;
+      if (explicitLaneId) {
+        if (draftNewLaneConfig) clearNewLaneConfig();
+        if (!draftShelfLanes.some((lane) => lane.id === explicitLaneId)) {
+          return !draftLaneCatalogLoading;
+        }
+        if (adeCloudMode ? adeCloudLaneId !== explicitLaneId : draftShelfLaneValue !== explicitLaneId) {
+          handleShelfLaneChange(explicitLaneId);
+          return false;
+        }
+        return !draftNewLaneConfig;
+      }
       const mode = handoff.launch?.laneMode;
       if (!mode) return true;
       // Resolve Primary on this machine only. Moving lanes can remount the
@@ -24383,16 +24424,24 @@ export function AgentChatPane({
       }
       return !draftNewLaneConfig;
     },
-    applyLaunch: ({ modelId: next, launch }) => {
-      const laneReady = launch?.laneMode !== "primary" || homePrimaryLane != null;
+    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId }) => {
+      const chosenLaneId = explicitLaneId?.trim() || null;
+      const laneReady = chosenLaneId
+        ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
+        : launch?.laneMode !== "primary" || homePrimaryLane != null;
       if (!laneReady) {
-        setError({ message: "Primary is unavailable on this computer. Choose a lane to send.", kind: "status" });
+        setError({
+          message: chosenLaneId
+            ? "The selected worktree lane is unavailable. Choose a lane to send."
+            : "Primary is unavailable on this computer. Choose a lane to send.",
+          kind: "status",
+        });
       }
       if (!next) return laneReady;
       const pick = latestPickHandlersRef.current.picker;
       const applied = pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
       if (applied !== true) return false;
-      if (!launch) return true;
+      if (!launch) return laneReady;
       const permission = launch.permissionMode;
       if (permission) {
         const provider = launch.presetId
@@ -24409,12 +24458,16 @@ export function AgentChatPane({
       }
       return laneReady;
     },
-    launchMatches: ({ modelId: requested, launch }) => {
+    launchMatches: ({ modelId: requested, launch, laneId: explicitLaneId }) => {
       if (requested && modelId !== requested) return false;
+      const chosenLaneId = explicitLaneId?.trim() || null;
+      if (chosenLaneId && ((adeCloudMode ? adeCloudLaneId !== chosenLaneId : draftShelfLaneValue !== chosenLaneId) || draftNewLaneConfig)) {
+        return false;
+      }
       if (!launch) return true;
       if (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode)) return false;
-      if (launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
-      if (launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
+      if (!chosenLaneId && launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
+      if (!chosenLaneId && launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
       if (!requested) return true;
       if (launch.permissionMode && launch.permissionMode.provider !== sessionProvider) return false;
       if ((launch.presetId ?? null) !== (draftHarnessPresetId ?? null)) return false;
@@ -24452,7 +24505,9 @@ export function AgentChatPane({
       if (hasPrevDraft) {
         const snapshotKey = homeHandoffStashKey;
         const snapshotCompanionKey = companionStateKey;
+        const snapshotId = `stash-${++stashedPreHandoffDraftSeq}`;
         const snapshot: StashedPreHandoffDraft = {
+          id: snapshotId,
           text: prevRawText,
           attachments: prevAttachments,
           contextAttachments: prevContextAttachments,
@@ -24460,21 +24515,21 @@ export function AgentChatPane({
           appControlContextItems: prevAppControl,
           builtInBrowserContextItems: prevBrowser,
         };
-        stashedPreHandoffDraftsByKey.set(snapshotKey, snapshot);
+        pushStashedPreHandoffDraft(snapshotKey, snapshot);
         const notifyRecoverable = (detail: string) => {
           showToast({
-            id: `home-handoff-stashed-draft:${snapshotKey}`,
+            id: `home-handoff-stashed-draft:${snapshotId}`,
             tone: "info",
             title: "Previous draft kept",
             message: detail,
             actions: [{
               label: "Restore draft",
               onClick: () => {
-                const kept = stashedPreHandoffDraftsByKey.get(snapshotKey);
-                if (!kept || selectedSessionIdRef.current != null || homeHandoffStashKeyRef.current !== snapshotKey) {
+                if (selectedSessionIdRef.current != null || homeHandoffStashKeyRef.current !== snapshotKey) {
                   return;
                 }
-                stashedPreHandoffDraftsByKey.delete(snapshotKey);
+                const kept = removeStashedPreHandoffDraft(snapshotKey, snapshotId);
+                if (!kept) return;
                 setAttachments(kept.attachments);
                 setContextAttachments(kept.contextAttachments);
                 setIosElementContextItems(kept.iosElementContextItems);
@@ -24502,9 +24557,7 @@ export function AgentChatPane({
             modelId: modelId || undefined,
           }, chatPin))
             .then(() => {
-              if (stashedPreHandoffDraftsByKey.get(snapshotKey) === snapshot) {
-                stashedPreHandoffDraftsByKey.delete(snapshotKey);
-              }
+              removeStashedPreHandoffDraft(snapshotKey, snapshotId);
             })
             .catch(() => {
               notifyRecoverable("Couldn't save your previous draft to Drafts, so it was kept in memory.");

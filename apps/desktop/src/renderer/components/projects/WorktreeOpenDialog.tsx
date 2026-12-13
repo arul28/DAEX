@@ -70,10 +70,16 @@ export function WorktreeOpenDialog() {
       return false;
     }
     const activeBindingKey = activeBinding?.key ?? null;
-    openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRoot, laneIdHint ?? "", null);
+    const explicitLaneId = laneIdHint?.trim() || null;
+    const launch = pending.launch
+      ? (explicitLaneId ? { ...pending.launch, laneMode: null } : pending.launch)
+      : undefined;
+    openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRoot, explicitLaneId ?? "", null);
     queueHomePromptHandoff({
       text: pending.text,
       modelId: pending.modelId,
+      launch,
+      laneId: explicitLaneId,
       files: pending.files,
       target: { kind: "project", rootPath: activeRoot, bindingKey: activeBindingKey },
     });

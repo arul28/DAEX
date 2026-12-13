@@ -47,6 +47,7 @@ export type HomePromptHandoff = {
   text: string;
   modelId: string | null;
   launch?: HomePromptLaunch;
+  laneId?: string | null;
   files: readonly File[];
   target: HomePromptHandoffTarget;
   createdAt: number;
@@ -65,6 +66,7 @@ export function queueHomePromptHandoff(input: {
   text: string;
   modelId: string | null;
   launch?: HomePromptLaunch;
+  laneId?: string | null;
   files?: readonly File[];
   target: HomePromptHandoffTarget;
 }): HomePromptHandoff {
@@ -73,12 +75,12 @@ export function queueHomePromptHandoff(input: {
     id: `home-handoff-${Date.now().toString(36)}-${handoffSeq}`,
     text: input.text,
     modelId: input.modelId,
-    launch: input.launch ?? (input.files ? worktreeLaunches.get(input.files) : undefined),
+    launch: input.launch,
+    laneId: input.laneId?.trim() || null,
     files: input.files ? [...input.files] : [],
     target: input.target,
     createdAt: Date.now(),
   };
-  if (input.files) worktreeLaunches.delete(input.files);
   pendingHandoff = entry;
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
@@ -163,10 +165,6 @@ export type PendingWorktreeHomeSend = {
   onConsumed?: () => void;
 };
 
-// WorktreeOpenDialog forwards the original file list (even for a text-only
-// send). Associate its launch only with that specific deferred submission.
-const worktreeLaunches = new WeakMap<readonly File[], HomePromptLaunch>();
-
 let pendingWorktreeHomeSend: PendingWorktreeHomeSend | null = null;
 
 export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null): void {
@@ -180,6 +178,5 @@ export function consumePendingWorktreeHomeSend(activeRootPath: string | null): P
   const matchesParent = Boolean(pending.parentRoot && arePathsEqual(activeRootPath, pending.parentRoot));
   const matchesWorktree = Boolean(pending.worktreeRoot && arePathsEqual(activeRootPath, pending.worktreeRoot));
   if (!matchesParent && !matchesWorktree) return null;
-  if (pending.launch) worktreeLaunches.set(pending.files, pending.launch);
   return pending;
 }
