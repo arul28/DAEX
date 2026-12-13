@@ -1,6 +1,6 @@
 ---
 name: daex-pr-workflows
-description: "Before you open a PR or write its description, and for PR tab data, stacked PRs, checks and comments, rebase conflicts, CI fixes or merging (`daex prs`)."
+description: "Before you open a PR or write its description. PR tab data, stacked PRs, checks, comments, rebase conflicts, CI fixes, merging (`daex prs`)."
 ---
 
 # DAEX PR workflows

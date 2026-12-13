@@ -1,6 +1,6 @@
 ---
 name: daex-cli-control-plane
-description: "DAEX's own state via `daex`: hand work to another DAEX agent and wait or check on it, ask or make the person's scouts (permanent helpers), read another agent's transcript, Work-row status or question, organize Workstream Groups, wake-ups, messages to a chat later, rename the chat, create lanes, secrets, MCP servers, runtime/socket status."
+description: "DAEX state (`daex`): hand work to another agent, wait/check, ask or make scouts (permanent helpers), read another agent's transcript, Work-row status/question, organize Workstream Groups, wake-ups, later chat messages, rename chat, create lanes, secrets, MCP servers, runtime/socket status."
 ---
 
 # DAEX CLI control plane

@@ -1,6 +1,6 @@
 ---
 name: daex-apple
-description: "iOS app or SwiftUI view running on a simulator via `daex apple`, on a Mac or, from any machine (Windows, Linux), the DAEX Cloud iPhone: plan the best free or cloud route (`daex apple plan <intent> --ask`), find or create the lane's device, boot and stream it, drive by element query, screenshots, recordings, proof, SwiftUI previews."
+description: "Boot the iOS simulator on Mac for an iOS app or SwiftUI view, or use DAEX Cloud iPhone (even Windows/Linux). Free/cloud route: `daex apple plan <intent> --ask`. Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
 ---
 
 # DAEX Apple Development

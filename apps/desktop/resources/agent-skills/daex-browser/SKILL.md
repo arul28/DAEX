@@ -1,6 +1,6 @@
 ---
 name: daex-browser
-description: "Any browser work, before any outside browser or tool: open a URL or localhost page, click, fill forms, log in, screenshots, inspect the DOM, check a page renders. DAEX's own browser with a shared signed-in profile (`daex browser`)."
+description: "Any browser work, before outside tools: open a URL or localhost page, click, fill forms, log in, screenshots, inspect DOM, check page renders. Shared signed-in profile (`daex browser`)."
 ---
 
 # DAEX browser
