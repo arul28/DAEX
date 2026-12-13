@@ -499,7 +499,7 @@ visible row and offset; older history loads near the top (local chats
 background-fill after 1.5 s; remote chats only on demand).
 
 A height change above the reader keeps their place, except in the reply
-they are inside (the last row, or one running past the viewport's bottom):
+they are inside (the last row, or one filling half the viewport or more):
 that reply grows below them, so they stay put. Every scroll the list writes
 goes through `writeListScrollTop`, which records where the pane landed, so its
 scroll event is never read as the reader's. A detached list re-pins only when

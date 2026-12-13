@@ -238,14 +238,14 @@ export function reconcileMeasuredScrollTop({
   const rowBottom = rowTop + previousHeight;
   // A row wholly above the viewport pushes everything the reader sees.
   if (rowBottom <= scrollTop) return Math.max(0, scrollTop + delta);
-  // A row straddling the top edge that the reader can only be inside: the
-  // last row, or one running past the viewport's bottom (a long reply). It
-  // grows where content is added (streamed text, a card, a footer at its
-  // end), below what the reader is on, so the reader stays put. Only its
-  // first measure, which replaces an estimate nobody read, is corrected.
-  const readerInside = isLastRow || rowBottom >= scrollTop + clientHeight;
+  // A row straddling the top edge holds the reader when it is the last row or
+  // fills at least half the viewport (a long reply they are inside). It grows
+  // where content is added (streamed text, a card, a footer at its end),
+  // below what the reader is on, so the reader stays put. Only its first
+  // measure, which replaces an estimate nobody read, is corrected.
+  const readerInside = isLastRow || rowBottom - scrollTop >= clientHeight / 2;
   if (readerInside && !firstMeasure) return scrollTop;
-  // Otherwise the reader is on the rows below it, which its growth pushes.
+  // Otherwise the reader is mostly on the rows below it, which its growth pushes.
   return Math.max(0, scrollTop + delta);
 }
 
