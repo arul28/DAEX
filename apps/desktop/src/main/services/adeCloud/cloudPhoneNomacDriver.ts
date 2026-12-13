@@ -12,10 +12,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import {
   CloudPhoneError,
   CloudPhoneGoneError,
+  STOREKIT_RESERVED_PATTERN,
+  STOREKIT_UUID_PATTERN,
   envValues,
+  readVerifiedStoreKitFile,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
@@ -25,6 +29,7 @@ import {
   type CloudPhoneRead,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
+  type VerifiedStoreKitFile,
 } from "./cloudPhoneDriver";
 import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry } from "./cloudPhonePack";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
@@ -237,7 +242,7 @@ function readOf(answer: NomacAnswer): CloudPhoneRead {
 
 /**
  * NoMac's hints name its own tools ("use ui_look with screenshot"), which an
- * agent here cannot call: each becomes the `ade apple` command that does it.
+ * agent here cannot call: each becomes the `daex apple` command that does it.
  * Most specific first.
  */
 const NOMAC_TOOL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -305,34 +310,69 @@ function nomacAppFolder(sha256: string): string {
 }
 
 /**
- * The `.app` the phone found in an unpacked app archive, accepted only inside this archive's own
- * `folder` (a relative answer is read under `root`): no `.` or `..` anywhere, no other folder's
- * leftovers (a reused `app` folder), and only the bundle by its own name.
- * Answered as the phone named it.
+ * The folder names the phone may unpack `folder` into: the name as asked, or NoMac's own
+ * `upload_<first 32 hex of sha-256(name)>` (seen live 2026-12-12). Both are bound to the
+ * name asked for, so to this app's contents: never another build's folder.
+ */
+function nomacUnpackFolders(folder: string): Set<string> {
+  return new Set([folder, `upload_${createHash("sha256").update(folder).digest("hex").slice(0, 32)}`]);
+}
+
+/**
+ * The `.app` the phone found in an unpacked app archive, as the absolute path to install: accepted only
+ * as the archive's one top-level bundle, by its own name, directly inside the root this fetch answered,
+ * and only when that root is an absolute POSIX path ending in this archive's own folder
+ * (`nomacUnpackFolders`). `.` parts and `./` are dropped; `..`, a backslash (the phone is a Mac, so it
+ * is never a separator there) or any other place is refused, so no other build's leftovers are installed.
  */
 function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string): string {
-  const { app } = placed;
-  const clean = (value: string): string => value.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  if (!app || !clean(app)) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
-  // The phone is a Mac: its paths are POSIX, absolute or relative to the unpacked root.
-  const answered = clean(app);
-  const parts = (answered.startsWith("/") ? answered : `${clean(placed.root)}/${answered}`).split("/");
-  if (parts[0] === "") parts.shift();
-  const at = parts.lastIndexOf(folder);
-  const inside = at >= 0 ? parts.slice(at + 1) : [];
-  const last = inside[inside.length - 1] ?? "";
-  if (!inside.length || parts.some((part) => !part || part === "." || part === "..") || !/\.app$/i.test(last)) {
-    throw new CloudPhoneError("The phone answered an app outside what was uploaded. Run the install again.", "fetch_failed");
-  }
+  const { root, app } = placed;
+  const partsOf = (value: string): string[] => value.split("/").filter((part) => part && part !== ".");
+  if (!app || !partsOf(app).length) throw new CloudPhoneError("The cloud iPhone couldn't find the app in what was uploaded.", "fetch_failed");
+  const elsewhere = () => new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
+  const rootParts = partsOf(root);
+  if (!root.startsWith("/") || /\\/.test(root) || /\\/.test(app) || rootParts.includes("..")) throw elsewhere();
+  if (!nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")) throw elsewhere();
+  const parts = app.startsWith("/") ? partsOf(app) : [...rootParts, ...partsOf(app)];
+  if (parts.includes("..") || parts.length !== rootParts.length + 1 || !rootParts.every((part, index) => parts[index] === part)) throw elsewhere();
+  const last = parts[parts.length - 1]!;
   // A Mac may answer a name decomposed (NFD) that this machine spelled composed: the same name.
-  if (last.normalize("NFC") !== bundleName.normalize("NFC")) {
-    throw new CloudPhoneError(`The phone found ${last}, not ${bundleName}, in what was uploaded. Run the install again.`, "fetch_failed");
+  if (!/\.app$/i.test(last) || last.normalize("NFC") !== bundleName.normalize("NFC")) {
+    throw new CloudPhoneError(`The cloud iPhone found ${last} instead of ${bundleName}, so it wasn't installed.`, "fetch_failed");
   }
-  return app;
+  return `/${parts.join("/")}`;
 }
 
 /** That folder in the phone's unpacked copy. */
 const onPhone = (uploadedRoot: string, sub: string | undefined): string => (sub ? `${uploadedRoot}/${sub.replace(/\\/g, "/")}` : uploadedRoot);
+
+/**
+ * Packs a single verified in-memory file into a deterministic POSIX ustar `.tar.gz`
+ * archive without spawning `tar` or re-reading from disk (zero TOCTOU, full Windows parity).
+ */
+function packSingleFileTarGz(filename: string, bytes: Buffer): Buffer {
+  const nameBytes = Buffer.from(filename, "utf8");
+  if (nameBytes.length === 0 || nameBytes.length > 99 || filename.includes("/") || filename.includes("\\") || filename.includes("\0")) {
+    throw new CloudPhoneError("StoreKit filename is not valid for upload.", "bad_request");
+  }
+  const header = Buffer.alloc(512, 0);
+  nameBytes.copy(header, 0);
+  header.write("0000644\0", 100, "ascii");
+  header.write("0000000\0", 108, "ascii");
+  header.write("0000000\0", 116, "ascii");
+  header.write(`${bytes.length.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+  header.write("00000000000\0", 136, "ascii");
+  header.fill(0x20, 148, 156);
+  header.write("0", 156, "ascii");
+  header.write("ustar\0", 257, "ascii");
+  header.write("00", 263, "ascii");
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  const pad = (512 - (bytes.length % 512)) % 512;
+  const tar = Buffer.concat([header, bytes, Buffer.alloc(pad + 1024, 0)]);
+  return gzipSync(tar);
+}
 
 export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDriver {
   const { fetcher } = ctx;
@@ -880,13 +920,72 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const body = response.body;
       if (isGone(response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, `Unpacking ${what}`);
-      if (body?.state === "failed") throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body.error ?? "unknown")}.`, "fetch_failed");
-      if (body?.state !== "running" && typeof body?.root === "string") {
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
         return { root: body.root, app: typeof body.app === "string" ? body.app : null };
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`, "fetch_failed");
       }
       await sleep(CALL_POLL_MS);
     }
     throw new CloudPhoneError(`Unpacking ${what} took over 10 minutes.`, "fetch_timeout");
+  }
+
+  /** Uploads a verified `.storekit` file into its own content-addressed folder on NoMac and returns its POSIX path. */
+  async function uploadStoreKitFile(phone: CloudPhoneHeld, file: VerifiedStoreKitFile): Promise<string> {
+    // Use a fixed safe archive member name so long filenames (up to 120 chars on Revyl) or spaces
+    // never collide with POSIX ustar's 100-byte name field or shell tokenization on NoMac.
+    const memberName = "config.storekit";
+    const archive = packSingleFileTarGz(memberName, file.bytes);
+    const archiveSha = createHash("sha256").update(archive).digest("hex");
+    const folder = `storekit-${archiveSha.slice(0, 32)}`;
+    const link = await nomac(phone, "POST", "/sync/upload", { size: archive.length, sha256: archiveSha });
+    if (isGone(link)) throw new CloudPhoneGoneError();
+    const uploadUrl = link.body?.upload_url;
+    if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) {
+      throw failureOf(link, "Uploading the StoreKit configuration");
+    }
+    const put = await fetcher(uploadUrl, {
+      method: "PUT",
+      headers: { "content-length": String(archive.length) },
+      body: new Uint8Array(archive),
+      signal: AbortSignal.timeout(120_000),
+      redirect: "error",
+    });
+    if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit configuration failed (${put.status}).`, "upload_failed");
+    const key = `ade-fetch-${createHash("sha256").update(`${archiveSha}\0${folder}`).digest("hex").slice(0, 32)}`;
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key);
+      const body = response.body;
+      if (isGone(response)) throw new CloudPhoneGoneError();
+      if (response.status !== 200) throw failureOf(response, "Unpacking the StoreKit configuration");
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
+        const rawRoot = body.root;
+        const rootParts = rawRoot.split("/").filter((part) => part && part !== ".");
+        if (
+          !rawRoot.startsWith("/")
+          || rawRoot.includes("\0")
+          || /\\/.test(rawRoot)
+          || rootParts.includes("..")
+          || !nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")
+        ) {
+          throw new CloudPhoneError("The cloud iPhone returned an invalid path for the StoreKit configuration.", "fetch_failed");
+        }
+        return `/${rootParts.join("/")}/${memberName}`;
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(
+          `Unpacking the StoreKit configuration failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`,
+          "fetch_failed",
+        );
+      }
+      await sleep(CALL_POLL_MS);
+    }
+    throw new CloudPhoneError("Unpacking the StoreKit configuration timed out.", "fetch_timeout");
   }
 
   /**
@@ -996,7 +1095,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const installedId = bundleIdOf(answer.text);
       const expectedId = input.app.bundleId;
       if (!answer.failed && installedId && expectedId && installedId.toLowerCase() !== expectedId.toLowerCase()) {
-        throw new CloudPhoneError(`The phone installed ${installedId}, not ${expectedId}. Run the install again.`, "fetch_failed");
+        throw new CloudPhoneError(`The cloud iPhone installed ${installedId} instead of ${expectedId}.`, "fetch_failed");
       }
       return { answer, bundleId: expectedId ?? installedId };
     },
@@ -1087,9 +1186,32 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return answer;
       }
       // This phone's launch of an installed app takes launch arguments and no env values: said, never dropped quietly.
-      // Its build sets them, and every later launch of the app keeps them (`ade apple launch --env`).
+      // Its build sets them, and every later launch of the app keeps them (`daex apple launch --env`).
       if (input.env) {
         return textAnswer(`This cloud iPhone sets env values with a build: ${BRAND.CLI} apple launch --env KEY=VALUE builds and starts the app with them, and its later launches keep them. A launch of an installed app takes launch arguments (after --).`, true);
+      }
+      if (input.action === "storekit") {
+        const rawValue = (input.value ?? "").trim();
+        if (!rawValue || STOREKIT_RESERVED_PATTERN.test(rawValue)) {
+          return tool(phone, "app_control", {
+            action: "storekit",
+            ...(rawValue ? { value: rawValue.toLowerCase() } : {}),
+            ...(input.app ? { app: input.app } : {}),
+          }, "The phone's storekit");
+        }
+        if (STOREKIT_UUID_PATTERN.test(rawValue)) {
+          return textAnswer("Pass a local .storekit file path on this cloud iPhone.", true);
+        }
+        const verified = input.storekitFile ?? await readVerifiedStoreKitFile(rawValue, input.root);
+        if ("error" in verified) {
+          return textAnswer(verified.error, true);
+        }
+        const remotePath = await uploadStoreKitFile(phone, verified);
+        return tool(phone, "app_control", {
+          action: "storekit",
+          value: remotePath,
+          ...(input.app ? { app: input.app } : {}),
+        }, "The phone's storekit");
       }
       // The tokens (one argument each) quoted as its launch reads them back; an older brain sends only `value`, joined.
       const value = input.args?.length ? input.args.map(launchWord).join(" ") : input.value;

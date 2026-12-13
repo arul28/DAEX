@@ -21,12 +21,14 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
-import { cloudReleaseTeamRefusal, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
+import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 
 /* ──────────────────────────────────────────────────────────────────────────
-   `ade apple …` on the ADE Cloud iPhone (`ios@cloud`).
+   `daex apple …` on the ADE Cloud iPhone (`ios@cloud`).
 
-   A chat that chose `ade devices use ios@cloud` (or one command with
+   A chat that chose `daex devices use ios@cloud` (or one command with
    `--machine cloud`) drives the account's cloud iPhone with the same verbs it
    uses on a Mac's simulator. Each verb becomes one `cloud_phone` action on
    THIS machine's brain, which holds the phone's token and talks to the phone
@@ -233,12 +235,18 @@ function expoPreviewCall(args: Args): Call {
   const expoGo = args.flags.has("--expo-go");
   const build = args.flags.has("--build") || args.flags.has("--dev-build");
   if (expoGo && build) throw new CliUsageError("Choose one of --expo-go and --build.");
-  if (args.flags.has("--install")) throw new CliUsageError("Install the project's dependencies first, then run daex expo preview --machine cloud.");
+  if (args.flags.has("--install")) {
+    throw new CliUsageError("--install is Mac-only (not supported with --machine cloud). If dependencies are already installed, rerun daex expo preview --machine cloud without --install; otherwise run npm install in the app folder first.");
+  }
   const port = flag(args, "--port");
   if (args.flags.has("--port") && !port) throw new CliUsageError("--port needs a local port.");
   for (const option of ["--path", "--app-dir"] as const) {
     if (args.flags.has(option) && !flag(args, option)) throw new CliUsageError(`${option} needs an app folder.`);
   }
+  if ((flag(args, "--path") ?? flag(args, "--app-dir")) && args.words.length) {
+    throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+  }
+  const needs = (flag(args, "--needs") ?? "").split(/[,\s]+/).filter(Boolean);
   return {
     action: "expoPreview",
     args: {
@@ -247,6 +255,7 @@ function expoPreviewCall(args: Args): Call {
       laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null,
       mode: expoGo ? "expo-go" : build ? "build" : "auto",
       ...(port ? { port: portNumber(port) } : {}),
+      ...(needs.length ? { needs } : {}),
     },
     label: "preview Expo on the cloud iPhone", timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
     format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${tunnelIdleNote(value)}\n`,
@@ -291,9 +300,10 @@ function launchCall(args: Args): Call {
     throw new CliUsageError(`daex apple launch builds and starts the app without launch arguments. Build first (daex apple launch without -- …), then start it with them: daex apple relaunch --bundle-id <id> -- ${args.afterDashes.join(" ")}`);
   }
   const env = flag(args, "--env");
+  const needs = (flag(args, "--needs") ?? "").split(/[,\s]+/).filter(Boolean);
   return {
     action: "launch",
-    args: { ...buildArgs(args), ...(env ? { env } : {}) },
+    args: { ...buildArgs(args), ...(env ? { env } : {}), ...(needs.length ? { needs } : {}) },
     timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
     label: "build and run on the cloud iPhone",
   };
@@ -303,9 +313,10 @@ const act = (steps: string[], label: string): Call => ({ action: "act", args: { 
 
 /** A Simulator `.app` built elsewhere (`install --app`, `install-app`), uploaded and installed. */
 function installAppCall(args: Args, app: string): Call {
+  const needs = (flag(args, "--needs") ?? "").split(/[,\s]+/).filter(Boolean);
   return {
     action: "installApp",
-    args: { appPath: path.resolve(app), ...(args.flags.has("--no-launch") ? { launch: false } : {}) },
+    args: { appPath: path.resolve(app), ...(args.flags.has("--no-launch") ? { launch: false } : {}), ...(needs.length ? { needs } : {}) },
     timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
     label: "install the app on the cloud iPhone",
   };
@@ -325,7 +336,7 @@ function testsCall(args: Args): Call {
   return { action: "runTests", args: { root: args.root(), ...(sub ? { path: sub } : {}), ...(scheme ? { scheme } : {}), ...(only ? { only } : {}) }, timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "tests" };
 }
 
-/** Each `ade apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
+/** Each `daex apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
 /** `snapshot` / `look`: the screen's text and elements. */
 function readScreenCall(args: Args): Call {
   const find = flag(args, "--find");
@@ -349,7 +360,21 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     action: "expoStop", args: { root: args.root(), laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null, all: args.flags.has("--all") }, timeoutMs: 30_000, label: "stop cloud Expo preview",
     format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : "No matching cloud Expo previews.\n",
   }),
-  status: () => ({ action: "getStatus", args: {}, timeoutMs: 20_000, label: "cloud iPhone status" }),
+  status: (args) => {
+    const laneId = flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null;
+    let root: string | null = null;
+    try {
+      root = args.root() || null;
+    } catch {
+      root = null;
+    }
+    return {
+      action: "getStatus",
+      args: { ...(laneId ? { laneId } : {}), ...(root ? { root } : {}) },
+      timeoutMs: 20_000,
+      label: "cloud iPhone status",
+    };
+  },
   start: (args) => {
     const foreign = [...args.flags.keys()].filter((name) => !START_FLAGS.has(name));
     if (foreign.length || args.words.length) {
@@ -408,24 +433,27 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   "a11y-settings": (args) => {
     const mode = (args.words[0] ?? "").toLowerCase();
     if (mode && mode !== "get" && mode !== "set" && mode !== "reset") {
-      throw new CliUsageError("daex apple a11y-settings [get|set|reset] [--increase-contrast|--no-increase-contrast] [--reduce-motion|--no-reduce-motion] [--display-size <size>]");
+      throw new CliUsageError("daex apple a11y-settings [get|set|reset] [--increase-contrast|--no-increase-contrast]");
     }
     const boldText = boolOption(args.flags, "--bold-text", "--no-bold-text");
     if (boldText !== undefined) {
       throw new CliUsageError("--bold-text is not supported on iOS simulators (Android 12+ only). Use --increase-contrast on iOS.");
     }
-    const increaseContrast = boolOption(args.flags, "--increase-contrast", "--no-increase-contrast");
     const reduceMotion = boolOption(args.flags, "--reduce-motion", "--no-reduce-motion");
-    const displaySize = flag(args, "--display-size");
-    const hasChanges = increaseContrast !== undefined || reduceMotion !== undefined || displaySize !== null;
+    if (reduceMotion !== undefined) {
+      throw new CliUsageError("--reduce-motion is not available on an iOS simulator (Android/Chrome only). Use a Mac simulator's daex apple accessibility for reduced motion.");
+    }
+    if (args.flags.has("--display-size")) {
+      throw new CliUsageError("--display-size is not available on an iOS simulator (Android only). Use daex apple content-size for Dynamic Type on iOS.");
+    }
+    const increaseContrast = boolOption(args.flags, "--increase-contrast", "--no-increase-contrast");
+    const hasChanges = increaseContrast !== undefined;
     const action = mode || (hasChanges ? "set" : "get");
     return {
       action: "a11ySettings",
       args: {
         action,
         ...(increaseContrast !== undefined ? { increaseContrast } : {}),
-        ...(reduceMotion !== undefined ? { reduceMotion } : {}),
-        ...(displaySize !== null ? { displaySize } : {}),
       },
       timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
       label: "accessibility settings",
@@ -727,6 +755,46 @@ function chatUseLine(use: unknown): string {
   return `This chat's cloud iPhones used ${atLeast}${use.minutes} min this period (${use.phones} phone${use.phones === 1 ? "" : "s"}${atLeast ? " the server still lists" : ""}).\n`;
 }
 
+/** Today's UTC usage and active daily spend cap (when configured), for `--text` status output. */
+function usageTodayLine(value: Record<string, unknown>): string {
+  const today = isRecord(value.usageTodayUtc) ? value.usageTodayUtc : null;
+  const seconds = typeof today?.seconds === "number" && Number.isFinite(today.seconds) && today.seconds >= 0 ? today.seconds : null;
+  const committedSeconds = typeof today?.committedSeconds === "number" && Number.isFinite(today.committedSeconds) && today.committedSeconds >= 0
+    ? today.committedSeconds
+    : null;
+  const toTenths = (sec: number): number => (sec > 0 ? Math.max(0.1, Math.floor(sec / 6) / 10) : 0);
+  const minutes = typeof today?.minutes === "number" && Number.isFinite(today.minutes) && today.minutes >= 0
+    ? today.minutes
+    : seconds !== null ? toTenths(seconds) : null;
+  const capKnown = Object.prototype.hasOwnProperty.call(value, "dailyCapMinutes");
+  const cap = typeof value.dailyCapMinutes === "number" && Number.isFinite(value.dailyCapMinutes) && value.dailyCapMinutes > 0
+    ? value.dailyCapMinutes
+    : null;
+  if (minutes === null && cap === null) return "";
+  if (minutes !== null && cap !== null) {
+    const effectiveCommittedSec = committedSeconds !== null
+      ? Math.max(committedSeconds, seconds ?? Math.round(minutes * 60))
+      : (seconds ?? Math.round(minutes * 60));
+    const remainingSec = Math.max(0, cap * 60 - effectiveCommittedSec);
+    const remaining = Math.round((remainingSec / 60) * 10) / 10;
+    const committedMin = committedSeconds !== null && committedSeconds > (seconds ?? Math.round(minutes * 60))
+      ? Math.round((committedSeconds / 60) * 10) / 10
+      : null;
+    const tail = remainingSec <= 0
+      ? (committedMin !== null ? `${committedMin} min committed; daily cap reached` : "daily cap reached")
+      : (committedMin !== null ? `${committedMin} min committed; ${remaining} min left under daily cap` : `${remaining} min left under daily cap`);
+    return `Today (UTC): ${minutes} / ${cap} min used (${tail}).\n`;
+  }
+  if (minutes !== null) {
+    // Only say "(no daily cap)" when the brain explicitly reported `dailyCapMinutes: null`;
+    // when omitted/unknown (e.g. cap read failed or older brain), omit the cap claim.
+    return capKnown && value.dailyCapMinutes === null
+      ? `Today (UTC): ${minutes} min used (no daily cap).\n`
+      : `Today (UTC): ${minutes} min used.\n`;
+  }
+  return `Daily cap: ${cap} min/day (UTC).\n`;
+}
+
 /**
  * What builds use, before any minute is spent: each cloud iPhone a build may
  * land on (the live one, or the next one's route in order), its Xcode and
@@ -775,6 +843,23 @@ const SLOT_ACTIONS: ReadonlySet<string> = new Set([
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);
 
+/** The flags each cloud `expo` verb takes: anything else is a usage error (exit 2) before a phone starts. */
+const CLOUD_EXPO_PREVIEW_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
+  values: { "--path": "path", "--app-dir": "path", "--port": "port", "--lane": "lane", "--slot": "slot", "--needs": "needs" },
+  // The phone and install flags are taken here and refused with their own reason by `expoPreviewCall`.
+  booleans: {
+    "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+    "--phone": "phone", "--physical": "phone", "--on-phone": "phone", "--here": "here",
+  },
+  positional: "one",
+};
+const CLOUD_EXPO_STRICT: Readonly<Record<string, StrictFlagSpec & { positional: "one" | "none" }>> = {
+  expo: CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-preview": CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-status": { values: { "--lane": "lane", "--slot": "slot" }, booleans: {}, positional: "none" },
+  "expo-stop": { values: { "--lane": "lane", "--slot": "slot" }, booleans: { "--all": "all" }, positional: "none" },
+};
+
 /** `apple release --machine cloud`: a signed App Store build sent to App Store Connect, with no Mac and no phone. */
 function releaseCall(tokens: readonly string[], root: () => string): Call {
   const { path: sub, ...rest } = parseCloudAppleReleaseFlags(tokens, {
@@ -789,7 +874,7 @@ function releaseCall(tokens: readonly string[], root: () => string): Call {
   };
 }
 
-/** One `ade apple` verb as a `cloud_phone` call. */
+/** One `daex apple` verb as a `cloud_phone` call. */
 export function cloudAppleCall(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
   if (!handler) {
@@ -800,6 +885,15 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
   }
   // A release publishes: its own strict parser, so a typo never becomes an upload.
   if (verb === "release") return releaseCall(tokens, root);
+  // `expo preview|status|stop` refuse a typo here too, as on a Mac (`--instal` ran before).
+  const expoSpec = Object.hasOwn(CLOUD_EXPO_STRICT, verb) ? CLOUD_EXPO_STRICT[verb]! : null;
+  if (expoSpec) {
+    parseStrictFlags(`expo ${verb === "expo" || verb === "expo-preview" ? "preview" : verb.replace(/^expo-/, "")} --machine cloud`, tokens, expoSpec, {
+      createUsageError: (message) => new CliUsageError(message),
+      positional: expoSpec.positional,
+      helpTopic: "expo",
+    });
+  }
   const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
@@ -827,7 +921,7 @@ function textOf(call: Call, value: unknown): string {
       ? `build: ${asString(value.build.tool) ?? "build"} running ${Math.max(1, Math.round(Number(value.build.seconds ?? 0) / 60))} min${asString(value.build.line) ? ` · ${asString(value.build.line)}` : ""}${asString(value.build.logLink) ? `\n  full log (2 hours): ${asString(value.build.logLink)}` : ""}\n`
       : "";
     return value.access === "on"
-      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}capabilities: ${Array.isArray(value.capabilities) ? value.capabilities.join(", ") : ""}\n${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
+      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${usageTodayLine(value)}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}capabilities: ${Array.isArray(value.capabilities) ? value.capabilities.join(", ") : ""}\n${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
       : `${BRAND.CLOUD_NAME} iPhone · ${asString(value.reason) ?? "not available"}\n`;
   }
   if (action === "screenshot") {
@@ -912,8 +1006,8 @@ export function takeCloudRootFlags(command: readonly string[]): { command: strin
 }
 
 /**
- * Runs one `ade apple` command on the cloud iPhone. `command` starts with the
- * verb (the `ade apple` primary already taken off).
+ * Runs one `daex apple` command on the cloud iPhone. `command` starts with the
+ * verb (the `daex apple` primary already taken off).
  */
 export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]): Promise<{ output: string; exitCode: number }> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null };
@@ -942,7 +1036,27 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
       if (error instanceof CliUsageError) throw error;
       return null;
     });
-    const refusal = cloudReleaseTeamRefusal(ascStatus, await resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
+    const releaseRoot = asString(call.args.root) ?? buildRoot(parsed.options);
+    const projectKeys = await resolveProjectKeysForRoot(releaseRoot);
+    if (call.args.dryRun === true) {
+      // Read here; nothing is built or sent to the cloud.
+      const app = await detectAppleAppFact({ rootPath: releaseRoot, explicitSubpath: asString(call.args.path) }).catch(() => null);
+      const result = cloudReleaseDryRunResult({
+        ascStatus,
+        projectKeys,
+        app,
+        bundleIdFlag: asString(call.args.bundleId),
+        teamIdFlag: asString(call.args.team),
+        buildNumberFlag: asString(call.args.buildNumber),
+        configurationFlag: asString(call.args.configuration),
+        xcodeFlag: asString(call.args.xcode),
+      });
+      return {
+        output: options.text ? `${formatAppleReleaseText(result)}\n` : formatOutput(result, options, undefined),
+        exitCode: result.ok === true ? 0 : 1,
+      };
+    }
+    const refusal = cloudReleaseTeamRefusal(ascStatus, projectKeys);
     if (refusal) throw new CliToolError(refusal, { verb });
   }
   const plan: CliPlan & { kind: "execute" } = {
@@ -998,7 +1112,7 @@ function brainKnowsControl(status: Record<string, unknown>, action: string): boo
 }
 
 /**
- * The end of `ade apple --help` when the command goes to the cloud iPhone:
+ * The end of `daex apple --help` when the command goes to the cloud iPhone:
  * the verbs it takes, and what this phone can and can't do (a status read,
  * which never starts a phone). The rest of the help is the Mac's.
  */
@@ -1011,7 +1125,7 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
 }
 
 /**
- * `ade apple … --machine cloud` for one command, like a chat's `ios@cloud`
+ * `daex apple … --machine cloud` for one command, like a chat's `ios@cloud`
  * choice: the verb and its arguments with the flag taken out, or null for any
  * other command. Read before machine targeting, which knows no machine "cloud".
  */

@@ -146,7 +146,7 @@ function checkoutChat() {
       "- **Checkout:** the total now rounds once, at the end. The $0.01 drift on multi-item carts is gone.\n" +
       "- **Review:** two follow-ups for the receipt screen. I opened a lane for them.\n" +
       "- **Tests:** 12 new tests, all passing.\n\n" +
-      "Ready to open the PR when you are.",
+      "PR #1301 is open for review.",
     messageId: "m2",
     turnId,
   }, 2500);

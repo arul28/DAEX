@@ -80,7 +80,7 @@ export type IosSimulatorShutdownResult = {
 export type IosSimulatorStatus = {
   /**
    * Set when the active session belongs to an agent on another machine
-   * (`ade apple … --machine`), so this machine's panel can say who is driving.
+   * (`daex apple … --machine`), so this machine's panel can say who is driving.
    */
   remoteHolder?: { machineName: string | null } | null;
   /**
@@ -133,7 +133,7 @@ export type IosSimulatorStatus = {
    *
    * Carried on status so an agent in a lane can learn what it may do with the
    * device from the tool it already calls, instead of reading source or
-   * guessing verb names. Same names on `ade apple`, on the action bus, and
+   * guessing verb names. Same names on `daex apple`, on the action bus, and
    * through `apple.invoke`.
    */
   capabilities?: readonly string[];
@@ -154,7 +154,7 @@ export type IosSimulatorStatusArgs = {
  * added to one of those and not the others is how `deviceStart` shipped
  * reachable from the desktop and unnamed everywhere else.
  *
- * The names are the SERVICE method names, which is also what `ade apple`
+ * The names are the SERVICE method names, which is also what `daex apple`
  * forwards for any subcommand it does not spell out. Add here first.
  */
 export const APPLE_AGENT_ACTIONS = [
@@ -473,7 +473,7 @@ export type IosSimulatorLaunchArgs = {
   build?: boolean;
   mode?: IosSimulatorLaunchMode;
   /**
-   * `false` opens Simulator.app in the foreground (`ade apple launch
+   * `false` opens Simulator.app in the foreground (`daex apple launch
    * --foreground`). Unset or true leaves it closed: the device runs inside ADE.
    */
   keepSimulatorInBackground?: boolean | null;
@@ -722,6 +722,7 @@ export type AppleReleasePreflightCheck = {
     | "xcode"
     | "appStoreConnect"
     | "project"
+    | "cocoapods"
     | "scheme"
     | "bundleId"
     | "version"
@@ -770,7 +771,7 @@ export type IosSimulatorScreenshotArgs = {
    *
    * A screenshot nobody can see is not evidence. Recordings have filed
    * themselves since round 3; a still had to be promoted by a second command
-   * (`ade apple proof`) that agents forgot and the rail's Screenshot button
+   * (`daex apple proof`) that agents forgot and the rail's Screenshot button
    * never ran at all — it wrote a PNG into a cache directory and told nobody.
    * Internal callers that already produce their own artifact — the proof
    * bundle's `screen.png`, the inspector's hit-test still — pass `false`.
@@ -1286,7 +1287,7 @@ export type IosSimulatorEventPayload =
   | AppleDevicePostureEvent
   | AppleRenderRequestEvent;
 
-/** What `ade apple render` asks a desktop window to render of the lane's device. */
+/** What `daex apple render` asks a desktop window to render of the lane's device. */
 export const APPLE_RENDER_ANGLE_IDS = ["front", "three-quarter-left", "three-quarter-right", "current"] as const;
 export type AppleRenderAngleId = (typeof APPLE_RENDER_ANGLE_IDS)[number];
 export const APPLE_RENDER_LIGHTINGS = ["transparent", "studio", "dusk"] as const;
@@ -1792,7 +1793,7 @@ export type IosSimulatorForegroundApp = {
  * `device` rows come from `log stream` on the simulator. `ade` rows are what
  * ADE itself did, interleaved in the same order, so a human reading the log
  * can see that the dark-mode switch happened between two app log lines. An
- * `ade` row carries the `ade ios-sim` command that reproduces it.
+ * `ade` row carries the `daex ios-sim` command that reproduces it.
  */
 export type IosSimulatorLogRow = {
   id: number;
@@ -1909,7 +1910,7 @@ export type IosSimulatorElementActionKind = "tap" | "fill" | "wait" | "assert";
  * The CLI prints the same sentence for coordinate taps, drags and typing.
  */
 export const IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON =
-  "Apple device actions do not compare the screen; run `ade apple find` or `ade apple screenshot` to check";
+  "Apple device actions do not compare the screen; run `daex apple find` or `daex apple screenshot` to check";
 
 export type IosSimulatorElementActionResult = {
   ok: boolean;
@@ -2221,7 +2222,7 @@ export type AppleInstalledRuntime = {
 /* ------------------------------------------------------------------------- *
  * Simulator runtimes: what is installed, what this Xcode expects, and the one
  * download that may be running. Read by the picker's Runtimes section and by
- * `ade apple runtimes`; every call runs on the machine that owns the lane.
+ * `daex apple runtimes`; every call runs on the machine that owns the lane.
  * ------------------------------------------------------------------------- */
 
 /** A simulator that lives on a runtime, so removing the runtime affects it. */
@@ -2552,6 +2553,12 @@ export type AppleRunTestsResult = {
   testsSkipped?: number | null;
   /** The failing test names and the last lines that matter. */
   summary: string;
+  /**
+   * Why the run did not pass, in one line, when it did not: xcodebuild's own
+   * error (`… isn't a member of the specified test plan or scheme`), or "no
+   * test ran" when the run finished with zero tests. Absent from an older brain.
+   */
+  reason?: string | null;
   /** One entry per failing test (XCTest and Swift Testing), in log order. Absent from an older brain. */
   failures?: AppleTestFailure[];
   durationMs: number;
@@ -2571,7 +2578,7 @@ export type AppleTestFailure = {
 };
 
 /**
- * `windowLayout` (`ade apple window`): the front app's window on an iPad in
+ * `windowLayout` (`daex apple window`): the front app's window on an iPad in
  * windowed mode (iPadOS 26+). `size` drags the window's resize grabber;
  * the others are the window's own Move & Resize / Fill & Arrange menu (a long
  * press on its green Zoom button). Every action is checked against the
@@ -2644,7 +2651,7 @@ export type AppleWindowLayoutResult = {
 };
 
 /**
- * `installApp` (`ade apple install --device <udid|name>`): put the lane's app
+ * `installApp` (`daex apple install --device <udid|name>`): put the lane's app
  * on one of its devices, usually an extra, without touching the lane device's
  * session, stream or claim. Builds into the lane's DerivedData (incremental,
  * so a build the lane already has is reused), or with `build: false` installs
@@ -2720,7 +2727,7 @@ export type AppleDeviceListArgs = {
 /**
  * `deviceStart`: attach (or create) if the lane has no device, boot it if it
  * is shut down, wait for `bootstatus`, then open the live view — one call for
- * the picker's Start/Open/Create actions and for `ade apple start`.
+ * the picker's Start/Open/Create actions and for `daex apple start`.
  *
  * `udid` names an installed simulator to attach when the lane owns nothing.
  * `create` makes a new device for the lane instead (see `AppleDeviceCreateArgs`;
@@ -3090,7 +3097,7 @@ export type AppleDeviceStartResult = IosSimulatorStreamStatus & {
  * `down` reveals what is below, like a page-down — which on a touch screen is
  * a finger swiping UP. The sign flip lives in the service so no caller has to
  * hold both models in its head; the helper's own `scroll` speaks in content
- * movement, and `ade apple scroll down` has to mean what a person says.
+ * movement, and `daex apple scroll down` has to mean what a person says.
  */
 export const APPLE_SCROLL_DIRECTIONS = ["up", "down", "left", "right"] as const;
 export type AppleScrollDirection = (typeof APPLE_SCROLL_DIRECTIONS)[number];

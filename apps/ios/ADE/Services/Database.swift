@@ -117,6 +117,7 @@ final class DatabaseService {
     let activityStatus: SessionActivityReport?
     let activityStatusChangedAt: String?
     let lastActivityAt: String?
+    let workGroup: SessionWorkGroup?
   }
 
   private struct ComputerUseArtifactRow {
@@ -1288,8 +1289,8 @@ final class DatabaseService {
             exit_code, transcript_path, head_sha_start, head_sha_end, status, last_output_preview,
             last_output_at, summary, runtime_state, resume_command, resume_metadata_json, manually_named, chat_idle_since_at, chat_session_id,
             pending_input_item_id, archived_at, settled_at, status_note, attention_requested_at, attention_message, attention_source, last_turn_failed_at,
-            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at, work_group_json
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             lane_id = excluded.lane_id,
             lane_name = excluded.lane_name,
@@ -1330,7 +1331,8 @@ final class DatabaseService {
             woke_at = excluded.woke_at,
             woke_reason = excluded.woke_reason,
             activity_status_json = excluded.activity_status_json,
-            activity_status_changed_at = excluded.activity_status_changed_at
+            activity_status_changed_at = excluded.activity_status_changed_at,
+            work_group_json = excluded.work_group_json
         """) { statement in
           try bindText(session.id, to: statement, index: 1)
           try bindText(session.laneId, to: statement, index: 2)
@@ -1488,6 +1490,11 @@ final class DatabaseService {
             try bindText(changedAt, to: statement, index: 41)
           } else {
             sqlite3_bind_null(statement, 41)
+          }
+          if let workGroupJson = SessionWorkGroupCoding.encode(session.workGroup) {
+            try bindText(workGroupJson, to: statement, index: 42)
+          } else {
+            sqlite3_bind_null(statement, 42)
           }
         }
       }
@@ -2114,7 +2121,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
         from terminal_sessions s
         left join lanes l on l.id = s.lane_id
        where l.project_id = ?
@@ -2140,7 +2147,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
         from terminal_sessions s
         left join lanes l on l.id = s.lane_id
        where s.id = ? and (l.project_id = ? or l.id is null)
@@ -2197,7 +2204,8 @@ final class DatabaseService {
       wokeReason: stringValue(statement, index: 37),
       activityStatus: decodeJson(stringValue(statement, index: 38), as: SessionActivityReport.self),
       activityStatusChangedAt: stringValue(statement, index: 39),
-      lastActivityAt: stringValue(statement, index: 40)
+      lastActivityAt: stringValue(statement, index: 40),
+      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41))
     )
   }
 
@@ -2247,7 +2255,8 @@ final class DatabaseService {
       orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId
         ?? row.spawnLineage?.orchestrationParentSessionId,
       launchedBySessionId: row.resumeMetadata?.launchedBySessionId ?? row.spawnLineage?.launchedBySessionId,
-      spawnKind: row.resumeMetadata?.spawnKind ?? row.spawnLineage?.spawnKind
+      spawnKind: row.resumeMetadata?.spawnKind ?? row.spawnLineage?.spawnKind,
+      workGroup: row.workGroup
     )
   }
 
@@ -2342,6 +2351,149 @@ final class DatabaseService {
       try self.bindText(trimmedSessionId, to: statement, index: Int32(binders.count + 1))
     }
     notifyDidChange(touchedTables: ["terminal_sessions"])
+  }
+
+  /// Optimistic local write for Workstream Group membership
+  /// (`terminal_sessions.work_group_json`). The host's `session.setWorkGroup`
+  /// is the source of truth and reconciles over sync; writing here first keeps
+  /// a move from waiting a round trip to show on the phone.
+  func setSessionWorkGroup(sessionIds: [String], group: SessionWorkGroup?) throws {
+    let trimmedIds = sessionIds
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    guard !trimmedIds.isEmpty else { return }
+    let json = SessionWorkGroupCoding.encode(group)
+    try withLock {
+      try inWorkGroupTransactionLocked {
+        for sessionId in Set(trimmedIds) {
+          if let json {
+            _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+              try self.bindText(json, to: statement, index: 1)
+              try self.bindText(sessionId, to: statement, index: 2)
+            }
+          } else {
+            _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+              try self.bindText(sessionId, to: statement, index: 1)
+            }
+          }
+        }
+      }
+      notifyDidChange(touchedTables: ["terminal_sessions"])
+    }
+  }
+
+  /// Roll one row back to `previous`, but only while it still holds `written`
+  /// (what the failed write put there): one statement under one lock, so a
+  /// newer write, local or synced in, always wins over the rollback.
+  func restoreSessionWorkGroup(
+    sessionId: String,
+    to previous: SessionWorkGroup?,
+    ifStill written: SessionWorkGroup?
+  ) throws {
+    let previousJson = SessionWorkGroupCoding.encode(previous)
+    let writtenJson = SessionWorkGroupCoding.encode(written)
+    try withLock {
+      let changed = try execute(
+        "update terminal_sessions set work_group_json = ? where id = ? and work_group_json is ?"
+      ) { statement in
+        if let previousJson {
+          try self.bindText(previousJson, to: statement, index: 1)
+        } else {
+          sqlite3_bind_null(statement, 1)
+        }
+        try self.bindText(sessionId, to: statement, index: 2)
+        if let writtenJson {
+          try self.bindText(writtenJson, to: statement, index: 3)
+        } else {
+          sqlite3_bind_null(statement, 3)
+        }
+      }
+      if changed > 0 {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+  }
+
+  /// One group write as one transaction: a failure part-way leaves no member
+  /// changed, so the caller's rollback never meets a half-applied batch.
+  /// Listeners hear about it only after the commit.
+  private func inWorkGroupTransactionLocked(_ body: () throws -> Void) throws {
+    try exec("begin immediate")
+    do {
+      try body()
+      try exec("commit")
+    } catch {
+      try? exec("rollback")
+      throw error
+    }
+  }
+
+  /// Optimistic local rename / icon / colour change for the group's member
+  /// rows that carry one of its raw ids (a merged group can hold one per
+  /// machine). Scoped to the members because group ids come from names: the
+  /// same id can exist in another project on this phone. Returns each touched
+  /// row's group as it was, for the caller's rollback.
+  func updateSessionWorkGroupMeta(
+    sessionIds: [String],
+    groupIds: [String],
+    group: SessionWorkGroup
+  ) throws -> [String: SessionWorkGroup] {
+    let rawIds = Set(groupIds.filter { !$0.isEmpty })
+    var previous: [String: SessionWorkGroup] = [:]
+    try withLock {
+      try inWorkGroupTransactionLocked {
+        for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
+          // Each row keeps its own id, as the host's `updateWorkGroup` does: a
+          // merged group's copies stay distinct, only the display fields move.
+          guard let json = SessionWorkGroupCoding.encode(existing.renamed(like: group)) else { continue }
+          _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+            try self.bindText(json, to: statement, index: 1)
+            try self.bindText(id, to: statement, index: 2)
+          }
+          previous[id] = existing
+        }
+      }
+      if !previous.isEmpty {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+    return previous
+  }
+
+  /// Optimistic local dissolve: the member rows that still carry one of the
+  /// group's raw ids lose it. A member moved into another group since the
+  /// confirmation opened keeps that group. Returns each cleared row's group as
+  /// it was, for the caller's rollback.
+  func dissolveSessionWorkGroup(sessionIds: [String], groupIds: [String]) throws -> [String: SessionWorkGroup] {
+    let rawIds = Set(groupIds.filter { !$0.isEmpty })
+    var previous: [String: SessionWorkGroup] = [:]
+    try withLock {
+      try inWorkGroupTransactionLocked {
+        for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
+          _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+            try self.bindText(id, to: statement, index: 1)
+          }
+          previous[id] = existing
+        }
+      }
+      if !previous.isEmpty {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+    return previous
+  }
+
+  /// The named rows that carry a readable group.
+  private func workGroupRowsLocked(_ sessionIds: [String]) -> [(id: String, group: SessionWorkGroup)] {
+    let wanted = Set(sessionIds.filter { !$0.isEmpty })
+    guard !wanted.isEmpty else { return [] }
+    let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
+      (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
+    }
+    return rows.compactMap { id, raw in
+      guard wanted.contains(id), let group = SessionWorkGroupCoding.decode(raw) else { return nil }
+      return (id, group)
+    }
   }
 
   /// Optimistic local write for the snooze visibility overlay (`snoozed_until`,
@@ -2673,6 +2825,7 @@ final class DatabaseService {
              null, null, null, null, 0, null, null, null,
     \(dismissedSessionSelect)
     \(crossLaneSessionSelect)
+             , pr.merge_conflicts
         from pull_requests pr
         left join lanes l on l.id = pr.lane_id and l.project_id = pr.project_id
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
@@ -2758,7 +2911,10 @@ final class DatabaseService {
         checksMissingRequired: decodeJson(stringValue(statement, index: 21), as: [String].self),
         chatSessionIds: newlineSeparatedIds(statement, index: 22),
         dismissedChatSessionIds: newlineSeparatedIds(statement, index: 31),
-        crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32)
+        crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32),
+        // The row's own column, which desktop refreshes with the PR; nil when
+        // it has never been read.
+        mergeConflicts: columnIsNull(statement, index: 33) ? nil : sqlite3_column_int(statement, 33) != 0
       )
     }
   }

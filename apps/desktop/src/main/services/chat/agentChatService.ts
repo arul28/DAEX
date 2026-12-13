@@ -62973,9 +62973,10 @@ export function createAgentChatService(args: {
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
+    const where = childChatWhereabouts(child);
     const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) is blocked on a question and stops until it is answered. `
-        + "The person can also answer it in that chat.",
+      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is blocked on a question and stops until it is answered. `
+        + `The person can also answer it in that chat: [Open "${childTitle}"](${where.link}).`,
       "",
       describePendingInputForAgent(child.session.id, { ...request, itemId }),
       "",
@@ -63003,6 +63004,29 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Where a child chat is, for a parent that may be on another computer: the
+   * link `daex link session` prints, with this computer's key so it opens
+   * here from anywhere, and this computer's name as the account lists it.
+   */
+  let accountMachineNameForNotices: string | null = null;
+  const childChatWhereabouts = (child: ManagedChatSession): { link: string; machine: string } => {
+    // The computer hint lets a parent on another computer open it there.
+    const machineKey = localCrossMachineKey();
+    const link = buildDeeplink({
+      kind: "session",
+      sessionId: child.session.id,
+      ...(child.session.laneId ? { laneId: child.session.laneId } : {}),
+      ...(machineKey ? { accountMachineKey: machineKey } : {}),
+    });
+    // The account's name for this computer is read once in the background;
+    // until then the host name stands in.
+    if (accountMachineNameForNotices == null) {
+      void localCrossMachineName().then((name) => { accountMachineNameForNotices = name; }).catch(() => {});
+    }
+    return { link, machine: accountMachineNameForNotices ?? localMachineName("this computer") };
+  };
+
+  /**
    * The child waits on a card only the user can answer: a real-input lease, a
    * consent, a secret. The parent cannot answer it, so it gets the fact, not
    * the question: who waits, on what, and not to start a second chat for the
@@ -63027,11 +63051,13 @@ export function createAgentChatService(args: {
     const what = request.questions.some((question) => question.isSecret)
       ? "a secret only the user can enter"
       : (request.title?.trim() || request.questions[0]?.question?.trim() || "a permission only the user can give");
-    const summary = `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat.`;
+    const where = childChatWhereabouts(child);
+    const summary = `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat (${where.machine}): ${where.link}`;
     const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) is waiting on the user: ${what}.`,
+      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is waiting on the user: ${what}.`,
+      `The card is in that chat: [Open "${childTitle}"](${where.link}).`,
       "Only the user can answer this card; an agent cannot answer or decline it. The subagent stops until they do.",
-      "Do not start another chat for the same work. Tell the user if it is urgent, then carry on with other work.",
+      "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
     ].join(" ");
     const router = getExternalParentRouter();
     const notice: ExternalParentWake = {

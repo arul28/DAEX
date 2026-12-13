@@ -576,7 +576,19 @@ struct WorkSessionRow: View, Equatable {
     compactProviderLogo
     lineageMark(font: .caption2)
     compactTitle
-    if let badge = capsuleBadge {
+    // A quiet row in a Workstream Group can come from any lane: name it, so
+    // two chats with one title in two lanes stay apart.
+    if showsLaneIdentity {
+      Text(renderSignature.laneName)
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(laneTint.opacity(0.85))
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .layoutPriority(-2)
+    }
+    // Settled rows sit under a Settled header that already says it, so a
+    // "Done" capsule on each one repeats the section (desktop draws none).
+    if let badge = capsuleBadge, !isSettled {
       WorkSessionStatusCapsule(badge: badge)
     }
     subagentMarkView
@@ -896,6 +908,11 @@ struct WorkSessionRow: View, Equatable {
     }
   }
 
+  /// The card's own horizontal padding. Section headers, lane cluster
+  /// headings and group trailing counts read it too, so a header's text and
+  /// its rows' text share one left edge and one right edge.
+  static func cardHorizontalPadding(wide: Bool) -> CGFloat { wide ? 10 : 4 }
+
   /// Interaction owns the surface. Background, border and shadow are reserved
   /// for selection and press; state never spends them — and at rest there is
   /// no surface at all: rows sit flush on the page, separated by the list's
@@ -908,7 +925,7 @@ struct WorkSessionRow: View, Equatable {
   /// Status now lives in exactly one place: the right-anchored slot on line 1.
   private func sessionCardSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     content()
-      .padding(.horizontal, duoRow ? 10 : 4)
+      .padding(.horizontal, Self.cardHorizontalPadding(wide: duoRow))
       .padding(.vertical, duoRow ? 11 : 10)
       .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .background(surfaceFill, in: RoundedRectangle(cornerRadius: duoRow ? 14 : 12, style: .continuous))

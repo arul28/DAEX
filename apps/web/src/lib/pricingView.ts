@@ -31,7 +31,8 @@ import {
   type PricingPlan,
   type PricingSize,
 } from "./cloudPricing";
-import { useAdsOn, useSiteOffer, type SiteAds, type SiteOffer } from "./siteOffer";
+import { useAdsOn, useSiteOffer, useSiteOfferSettled, type SiteAds, type SiteOffer } from "./siteOffer";
+import { SMALL_NO_CARDS_RATE_MILLI } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
 
 /** The ad price of a full price in shown credits (Pricing v3): the server's `adRateMilli`, in shown credits. */
@@ -247,3 +248,34 @@ export function creditUnitSentence(view: PricingView): string {
   return `A Medium computer uses ${full(medium)} credits an hour, and ${minutes}. Small computers ${view.freeSmallFree ? "use" : "on paid plans use"} none.`;
 }
 
+
+/**
+ * Pricing v3 as the page shows it before the server answers, or if it never
+ * does: the cloud Mac on, Free's Small at its no-ads rate, and no ad price.
+ * The plans, credits and rates are the server's own files either way; only
+ * the visitor's country (the ad price) waits for the answer.
+ */
+const V3_BEFORE_ANSWER: SiteOffer = { v3: true, mac: true, freeSmallMilli: SMALL_NO_CARDS_RATE_MILLI, ads: null };
+
+export type LivePricing = {
+  /** The answer is in (or the short hold for it is over): ad prices are final. */
+  settled: boolean;
+  /** Every price at full price, the same in every country. */
+  full: PricingView;
+  /** Every price with ads on, where the visitor's country has ads; null elsewhere. */
+  withAds: PricingView | null;
+};
+
+/** `/pricing` and the home page: both columns of the rate table, always under Pricing v3. */
+export function useLivePricing(): LivePricing {
+  const offer = useSiteOffer();
+  const settled = useSiteOfferSettled();
+  return useMemo(() => {
+    const live = offer.v3 ? offer : V3_BEFORE_ANSWER;
+    return {
+      settled,
+      full: pricingViewFor(live, false),
+      withAds: live.v3 && live.ads ? pricingViewFor(live, true) : null,
+    };
+  }, [offer, settled]);
+}

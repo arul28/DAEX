@@ -9,7 +9,7 @@
  */
 import React, { useCallback, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { flushSync } from "react-dom";
-import { ArrowSquareOut, CheckCircle, Eye, EyeSlash, Plugs, Prohibit, SpinnerGap, X } from "@phosphor-icons/react";
+import { ArrowSquareOut, CheckCircle, Eye, EyeSlash, Plugs, Prohibit, Robot, SpinnerGap, X } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -113,6 +113,7 @@ export function CardHeading({
   verb,
   title,
   mono = false,
+  neutral = false,
 }: {
   askerFamily: string;
   asker: string;
@@ -120,10 +121,14 @@ export function CardHeading({
   title: string;
   /** The title is a server name, not a brand. */
   mono?: boolean;
+  /** "Your agent" with a plain mark: no provider logo, name or label. */
+  neutral?: boolean;
 }) {
   return (
     <span className="ade-icc-heading">
-      <span className="ade-icc-asker" title={asker}><ProviderLogo family={askerFamily} size={11} /></span>
+      <span className="ade-icc-asker" title={asker}>
+        {neutral ? <Robot size={11} weight="duotone" aria-hidden /> : <ProviderLogo family={askerFamily} size={11} />}
+      </span>
       <span className="ade-icc-heading-text">
         <span className="ade-icc-heading-dim">{asker} {verb} </span>
         <span className={mono ? "ade-icc-title ade-mcpc-title-mono" : "ade-icc-title"}>{title}</span>

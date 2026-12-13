@@ -373,6 +373,10 @@
 		E10000000000000000000F0A /* WorkCardExpansion.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F0A /* WorkCardExpansion.swift */; };
 		E1000000000000000000003B /* WorkActivityIndicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003B /* WorkActivityIndicator.swift */; };
 		E1000000000000000000003C /* WorkSessionGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003C /* WorkSessionGrouping.swift */; };
+		E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE01 /* SessionWorkGroup.swift */; };
+		E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */; };
+		E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE03 /* WorkStreamGroupUi.swift */; };
+		E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE04 /* LaneStateGrouping.swift */; };
 		E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003D /* WorkSpawnNesting.swift */; };
 		E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AF01 /* WorkLaneFocus.swift */; };
 		E10000000000000000000F01 /* WorkLaneOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F01 /* WorkLaneOrder.swift */; };
@@ -1027,6 +1031,10 @@
 		D10000000000000000000049 /* TerminalSessionScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TerminalSessionScreen.swift; path = ADE/Views/Work/TerminalSessionScreen.swift; sourceTree = "<group>"; };
 		D1000000000000000000004A /* SwiftTermSessionView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SwiftTermSessionView.swift; path = ADE/Views/Work/SwiftTermSessionView.swift; sourceTree = "<group>"; };
 		D1000000000000000000003C /* WorkSessionGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionGrouping.swift; path = ADE/Views/Work/WorkSessionGrouping.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE01 /* SessionWorkGroup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SessionWorkGroup.swift; path = ADE/Models/SessionWorkGroup.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupBuckets.swift; path = ADE/Views/Work/WorkStreamGroupBuckets.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE03 /* WorkStreamGroupUi.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupUi.swift; path = ADE/Views/Work/WorkStreamGroupUi.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE04 /* LaneStateGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneStateGrouping.swift; path = ADE/Views/Lanes/LaneStateGrouping.swift; sourceTree = "<group>"; };
 		D1000000000000000000003D /* WorkSpawnNesting.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSpawnNesting.swift; path = ADE/Views/Work/WorkSpawnNesting.swift; sourceTree = "<group>"; };
 		D1000000000000000000AF01 /* WorkLaneFocus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLaneFocus.swift; path = ADE/Views/Work/WorkLaneFocus.swift; sourceTree = "<group>"; };
 		D10000000000000000000F01 /* WorkLaneOrder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLaneOrder.swift; path = ADE/Views/Work/WorkLaneOrder.swift; sourceTree = "<group>"; };
@@ -1546,6 +1554,7 @@
 				A1000000000000000000000C /* LaneFileTreeComponents.swift */,
 				A1000000000000000000000D /* LaneHelpers.swift */,
 				A1000000000000000000000E /* LaneListViewParts.swift */,
+				D200000000000000000BEE04 /* LaneStateGrouping.swift */,
 				A1C10DE00000000000000001 /* LaneKeptCloudRows.swift */,
 				A1000000000000000000000F /* LaneManageSheet.swift */,
 				C1AE00000000000000A00012 /* LaneMoveSheet.swift */,
@@ -1855,6 +1864,8 @@
 				D10000000000000000000049 /* TerminalSessionScreen.swift */,
 				D1000000000000000000004A /* SwiftTermSessionView.swift */,
 				D1000000000000000000003C /* WorkSessionGrouping.swift */,
+				D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */,
+				D200000000000000000BEE03 /* WorkStreamGroupUi.swift */,
 				D1000000000000000000003D /* WorkSpawnNesting.swift */,
 				D1000000000000000000AF01 /* WorkLaneFocus.swift */,
 				D10000000000000000000F01 /* WorkLaneOrder.swift */,
@@ -2250,6 +2261,7 @@
 			isa = PBXGroup;
 			children = (
 				483C5F1818BAE74B19B84617 /* RemoteModels.swift */,
+				D200000000000000000BEE01 /* SessionWorkGroup.swift */,
 				7C0FFEE00000000000005A01 /* LaneShareModels.swift */,
 				7C0FFEE00000000000005A11 /* LaneShareLinkModels.swift */,
 				D2000000000000000000004F /* RemoteRosterModels.swift */,
@@ -3067,6 +3079,10 @@
 				E10000000000000000000049 /* TerminalSessionScreen.swift in Sources */,
 				E1000000000000000000004A /* SwiftTermSessionView.swift in Sources */,
 				E1000000000000000000003C /* WorkSessionGrouping.swift in Sources */,
+				E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */,
+				E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */,
+				E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */,
+				E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */,
 				E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */,
 				E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */,
 				E10000000000000000000F01 /* WorkLaneOrder.swift in Sources */,

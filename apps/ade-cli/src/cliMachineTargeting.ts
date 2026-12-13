@@ -32,6 +32,8 @@ import { ADE_CLOUD_NAME } from "../../desktop/src/shared/adeCloudMachine";
 import type { CloudAccountState } from "../../desktop/src/shared/adeCloud";
 import { cloudMacOfferOf } from "../../desktop/src/shared/cloudMac";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { AmbiguousAccountMachineError, selectAccountMachine } from "../../desktop/src/shared/accountDirectory";
+import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -51,6 +53,7 @@ import {
   VALUE_CARRIER_FLAGS,
   asString,
   automaticProjectRegistrationParams,
+  proofCallerRootArgs,
   connectMachineRuntimeDaemon,
   executePlan,
   firstPositional,
@@ -852,6 +855,41 @@ export async function createMachineRemoteConnection(
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
 
+  /**
+   * The work-copy args for a call there (`withRemoteAppleArgs`, …), which read
+   * this checkout first. When that read refuses (no git checkout here), a
+   * mistyped `--machine MacBok` is the likelier cause and the one to name:
+   * the account's machine list is read once, and a name it has no machine
+   * for is the answer instead of "… is not a Git checkout".
+   */
+  const remoteWorkArgs = async <T>(read: () => T): Promise<T> => {
+    try {
+      return read();
+    } catch (error) {
+      if (!(error instanceof CliUsageError)) throw error;
+      const roster = await socketClient.request("machines.list", { includeProjects: false }).catch(() => null);
+      const listed = isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines)
+        ? roster.machines.filter(isRecord) as unknown as AdeAccountMachine[]
+        : null;
+      if (listed) {
+        let found = true;
+        try {
+          selectAccountMachine(listed, machine);
+        } catch (miss) {
+          found = miss instanceof AmbiguousAccountMachineError;
+        }
+        if (!found) {
+          const names = listed.map((entry) => asString((entry as { name?: unknown }).name) ?? entry.machineKey).filter(Boolean);
+          throw new CliUsageError(
+            `There is no machine named "${machine}" on your ${BRAND.NAME} account.${names.length ? ` Machines: ${names.join(", ")}.` : ""} `
+            + `\`${BRAND.CLI} machines list --text\` shows them.`,
+          );
+        }
+      }
+      throw error;
+    }
+  };
+
   /** Each `--code as-is` line once, however many calls of this command report it. */
   const asIsLinesPrinted = new Set<string>();
   const printAsIsOnce = (line: string): void => {
@@ -987,7 +1025,7 @@ export async function createMachineRemoteConnection(
       }
       return await callLocalProject("ade/actions/call", {
         ...params,
-        arguments: { ...toolArgs, inputs: localInputs, callerRoot: process.cwd() },
+        arguments: { ...toolArgs, inputs: localInputs, ...proofCallerRootArgs() },
       });
     } finally {
       // The proof is filed (copied into the store) or it failed; either way the
@@ -1408,7 +1446,7 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params && isShellOrTerminalAction(params)) {
         // The checkout the command runs from: the lane worktree, or the project
         // --project-root names (whose remote picked the project there).
-        const shellParams = withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
+        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
         try {
           return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
@@ -1419,7 +1457,7 @@ export async function createMachineRemoteConnection(
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "ios_simulator") {
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
-        const appleParams = withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null);
+        const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null));
         const proofAction = appleActionFiledAsProof(appleParams);
         const answer = await callRemoteCheckingAsIs(method, appleParams, proofAction
           ? async () => ({ result: await fileRemoteAppleProofHere(appleParams, proofAction), machineName: null })
@@ -1427,7 +1465,7 @@ export async function createMachineRemoteConnection(
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
-        const androidParams = withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
+        const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
         const proofAction = androidActionFiledAsProof(androidParams);
         return await callRemoteCheckingAsIs(method, androidParams, proofAction
           ? async () => ({ result: await fileRemoteAndroidProofHere(androidParams, proofAction), machineName: null })

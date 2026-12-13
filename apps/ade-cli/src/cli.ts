@@ -342,7 +342,9 @@ import {
 } from "../../desktop/src/shared/machinePresence";
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
-import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
+import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
@@ -744,6 +746,7 @@ import {
   formatAppleTests,
   formatAppleWindow,
   formatAppleScaffoldText,
+  formatExpoPreviewText,
   formatExpoSkillsText,
   shapeAppleLeaseAnswer,
   xcodeGenNote,
@@ -755,6 +758,7 @@ import {
   isApplePlanCommand,
   parseApplePlanArgs,
   applePlanActionArgs,
+  applePlanExitCode,
   stripApplePlanMachineFlags,
 } from "./cliApplePlan";
 import {
@@ -1046,6 +1050,8 @@ export type GlobalOptions = {
    * flags are tracked separately.
    */
   json: boolean;
+  /** Both `--json` and `--text` were passed (the last one wins, except where a command refuses the pair). */
+  outputConflict?: boolean;
   timeoutMs: number;
   /**
    * Run the command on another machine on the account (`--machine <name>`).
@@ -1263,6 +1269,7 @@ export type FormatterId =
   | "apple-share-dry-run"
   | "apple-share-revoke"
   | "apple-scaffold"
+  | "expo-preview"
   | "expo-skills"
   | "apple-window"
   | "apple-plan"
@@ -8095,11 +8102,13 @@ function parseCliArgs(argv: string[]): ParsedCli {
       continue;
     }
     if (token === "--text") {
+      if (options.json) options.outputConflict = true;
       options.text = true;
       options.json = false;
       continue;
     }
     if (token === "--json") {
+      if (options.text) options.outputConflict = true;
       options.text = false;
       options.json = true;
       continue;
@@ -18976,6 +18985,44 @@ export function assertSharedOptionValues(args: readonly string[], command: strin
   }
 }
 
+/** The generic object-arg flags (`collectGenericObjectArgs`) a strict Apple verb still takes. */
+const GENERIC_OBJECT_ARG_FLAGS: Readonly<Record<string, string>> = {
+  "--input-json": "input", "--json-input": "input", "--input": "input",
+  "--arg": "arg", "--set": "arg", "--arg-json": "argJson", "--set-json": "argJson",
+};
+
+/** `--arg` / `--set` and their JSON forms repeat, one assignment each. */
+const GENERIC_OBJECT_ARG_KEYS: ReadonlySet<string> = new Set(["input", "arg", "argJson"]);
+
+/**
+ * `expo preview|stop|status|init` (and their `apple expo*` / `apple scaffold`
+ * spellings): every remaining word is a known flag, its value, or the one
+ * positional the verb takes. `--totally-bogus`, `--instal` or `--prot 9999`
+ * used to run anyway (the typo dropped, or `9999` read as the app's folder);
+ * now they stop with exit 2, a did-you-mean and the verb's own help.
+ * Checked on a copy: the verb's own readers still take the values.
+ */
+function assertStrictAppleVerbArgs(
+  command: string,
+  helpTopic: string,
+  args: readonly string[],
+  spec: StrictFlagSpec,
+  positional: "one" | "none",
+): StrictFlagResult {
+  return parseStrictFlags(command, args, spec, {
+    createUsageError: (message) => new CliUsageError(message),
+    positional,
+    helpTopic,
+    positionalHint: `Run \`${BRAND.CLI} help ${helpTopic}\` for its flags.`,
+    onValue: (key, value, flag) => {
+      if (key === "port" && !(/^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65_535)) {
+        throw new CliUsageError(`${command}: ${flag} must be a port number from 1 to 65535 (got "${value}").`);
+      }
+      return value;
+    },
+  });
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -18995,7 +19042,8 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: `apple plan ${parsedPlan.intent}`,
       formatter: "apple-plan",
-      ...(parsedPlan.ask ? { minTimeoutMs: 30 * 60_000 } : {}),
+      exitCodeFromResult: applePlanExitCode,
+      ...(parsedPlan.ask ? { minTimeoutMs: 2 * 60 * 60_000 + 60_000 } : {}),
       steps: [
         actionStep(
           "result",
@@ -19030,6 +19078,10 @@ function buildIosSimulatorPlan(
   // token as a value without looking, so `--session --dry-run` would swallow
   // the `--dry-run` and the strict parser would see a real upload. Refused here.
   if (sub === "share" || sub === "release") assertSharedOptionValues(args, `apple ${sub}`);
+  // The strict `expo` verbs too: `--session --instal` must not swallow the typo as a session id.
+  if (["expo", "expo-preview", "expo-status", "expo-stop", "scaffold", "starter"].includes(sub)) {
+    assertSharedOptionValues(args, sub.startsWith("expo") ? "expo" : "apple scaffold");
+  }
   const hasExplicitLaneFlag = args.some(
     (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
   );
@@ -19168,34 +19220,69 @@ function buildIosSimulatorPlan(
   if (sub === "expo" || sub === "expo-preview") {
     // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install] [--phone]`:
     // the lane's Expo app on its simulator, in Expo Go when it can run there.
-    const expoGo = readFlag(args, ["--expo-go"]);
-    const build = readFlag(args, ["--build", "--dev-build"]);
+    // The strict parse is the reading: a repeated flag or a second folder is
+    // never left over for a positional reader to take (`--port 1 --port 1`
+    // made the second `1` the app's folder).
+    const strict = assertStrictAppleVerbArgs("expo preview", "expo", args, {
+      repeatable: GENERIC_OBJECT_ARG_KEYS,
+      values: {
+        ...GENERIC_OBJECT_ARG_FLAGS,
+        "--path": "path", "--app-dir": "path", "--port": "port", "--device": "device", "--udid": "device",
+        "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: {
+        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+        "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
+        "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
+      },
+    }, "one");
+    if (strict.values.path && strict.positional) {
+      throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+    }
+    const appFolder = strict.values.path ?? strict.positional;
+    const expoGo = strict.flags.expoGo === true;
+    const build = strict.flags.build === true;
     if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
-    const phone = readFlag(args, ["--phone", "--physical", "--on-phone"]);
+    const phone = strict.flags.phone === true;
     if (phone && process.platform !== "darwin" && !targetMachine) {
-      if (build || readFlag(args, ["--install"])) {
+      if (build || strict.flags.install) {
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
       }
-      return buildIosSimulatorPlan(["expo-tunnel-start", ...(laneId ? ["--lane", laneId] : []), ...args], globalProjectRoot);
+      if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      return buildIosSimulatorPlan([
+        "expo-tunnel-start",
+        ...(laneId ? ["--lane", laneId] : []),
+        ...(appFolder ? ["--path", appFolder] : []),
+        ...(strict.values.port ? ["--port", strict.values.port] : []),
+        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+      ], globalProjectRoot);
     }
-    const port = readNumberOption(args, ["--port"]);
+    const port = strict.values.port ? Number(strict.values.port) : null;
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
     return {
       kind: "execute",
       label: "Expo preview",
+      formatter: "expo-preview" as const,
+      // `--phone` asked for a phone link: one that was not published is a failure, not a quiet note.
+      ...(phone ? {
+        exitCodeFromResult: (result: unknown) => {
+          const value = unwrapActionEnvelope(result) as { phonePreview?: { ready?: unknown } } | null;
+          return value?.phonePreview?.ready === false ? 1 : 0;
+        },
+      } : {}),
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
       steps: [
         iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
-          deviceUdid: readIosSimulatorDevice(args),
+          deviceUdid: strict.values.device ?? null,
           ...rootArgs(),
           chatSessionId: claimArgs.chatSessionId,
           // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
-          path: (readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args))?.split(path.sep).join("/") ?? null,
+          path: appFolder?.split(path.sep).join("/") ?? null,
           mode: expoGo ? "expo-go" : build ? "build" : "auto",
           ...(port != null ? { port } : {}),
-          ...(readFlag(args, ["--install"]) ? { install: true } : {}),
-          ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
-          ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+          ...(strict.flags.install ? { install: true } : {}),
+          ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
+          ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
           ...(phone ? { physicalPreview: true } : {}),
         })),
@@ -19203,10 +19290,12 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "expo-status") {
+    assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
     return iosAction("Expo Metro servers", "expoPreviewStatus");
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
+    assertStrictAppleVerbArgs("expo stop", "expo", args, { values: {}, booleans: { "--all": "all", "--here": "here" } }, "none");
     const all = readFlag(args, ["--all"]);
     return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
   }
@@ -19293,15 +19382,24 @@ function buildIosSimulatorPlan(
     // `daex apple scaffold [--template swiftui|expo] <dir> [--name "My App"]`:
     // a bundled offline starter, written in milliseconds with no prompts.
     // Under `apple` the starter is SwiftUI unless named (`daex expo init` passes expo).
+    assertStrictAppleVerbArgs("apple scaffold", "apple scaffold", args, {
+      values: {
+        "--template": "template", "-t": "template", "--name": "name",
+        "--bundle-id-prefix": "bundleIdPrefix", "--bundle-prefix": "bundleIdPrefix",
+        "--dir": "dir", "--path": "dir", "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: { "--here": "here" },
+    }, "one");
     const template = readValue(args, ["--template", "-t"]) ?? "swiftui";
     const name = readValue(args, ["--name"]);
     const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    // The root first: its value must never be read as the new folder.
+    const roots = rootArgs();
     const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
     // Relative to where the command runs, as any shell path is. Inside the
     // root the service resolves against (the one sent here, else the
     // workspace), it travels relative to that root, so on another machine
     // (`--machine`) it lands in that machine's copy, not at this path.
-    const roots = rootArgs();
     const absoluteTarget = path.resolve(targetDir);
     // With only a lane sent, its worktree is known here only from the workspace env.
     const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
@@ -19474,7 +19572,7 @@ function buildIosSimulatorPlan(
                 backendStyle: "manual",
                 backendName: "ade-ios-simulator",
                 toolName: "ios-sim proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {
@@ -19542,7 +19640,10 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
-    return iosAction("iOS simulator preview render", "renderPreview", {
+    return {
+      // A render that did not happen (Xcode not ready, no preview image) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator preview render", "renderPreview", {
       ...rootArgs(),
       sourceFilePath: requireValue(
         readValue(args, ["--source", "--file"]),
@@ -19555,7 +19656,8 @@ function buildIosSimulatorPlan(
       ),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    });
+    }),
+    };
   }
   if (
     sub === "preview-current" ||
@@ -20259,7 +20361,9 @@ function buildIosSimulatorPlan(
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
     const targetId = readValue(args, ["--target"]);
     const scheme = readValue(args, ["--scheme"]);
-    const projectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    // `/` on the wire, as for the starter: a Mac reads `apps\\ios\\X.xcodeproj` as one name.
+    const rawProjectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    const projectPath = rawProjectPath && !path.isAbsolute(rawProjectPath) ? rawProjectPath.split(path.sep).join("/") : rawProjectPath;
     const testPlan = readValue(args, ["--test-plan"]);
     const onlyTesting = readList(["--only", "--only-testing"]);
     const skipTesting = readList(["--skip", "--skip-testing"]);
@@ -20272,6 +20376,8 @@ function buildIosSimulatorPlan(
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
       progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes.",
       formatter: "apple-tests" as const,
+      // A failed, timed-out or empty run (no test matched --only) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { passed?: unknown } | null)?.passed === true ? 0 : 1,
       steps: [
         iosStep("result", "runTests", collectGenericObjectArgs(args, {
           ...(laneId ? { laneId } : {}),
@@ -20290,14 +20396,25 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "release") {
-    assertAppleReleasePlatform({
+    // A folder of this computer never reaches another Mac's release: it signed
+    // that Mac's copy of this checkout instead. Refused, not dropped.
+    if (targetMachine && args.some((token) => /^--(?:project-root|root)(?:=|$)/.test(token))) {
+      throw new CliUsageError(
+        `apple release --machine "${targetMachine}": --project-root names a folder on this computer, which the other Mac doesn't have. `
+          + "Run it from that folder's own project, or pass --path <app folder inside this project>.",
+      );
+    }
+    // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
+    const scopedRoot = rootArgs();
+    // Flags first, on every OS: `--dryrun` or `--build-number` with no value is
+    // the answer, not "requires macOS".
+    const releaseArgs = parseAppleReleaseFlags(args, {
       targetMachine,
       createUsageError: (message) => new CliUsageError(message),
     });
-    // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
-    const scopedRoot = rootArgs();
-    const releaseArgs = parseAppleReleaseFlags(args, {
+    assertAppleReleasePlatform({
       targetMachine,
+      dryRun: releaseArgs.dryRun === true,
       createUsageError: (message) => new CliUsageError(message),
     });
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.release");
@@ -23337,7 +23454,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                   backendStyle: "manual",
                   backendName: "ade-browser",
                   toolName: "browser record",
-                  callerRoot: process.cwd(),
+                  ...proofCallerRootArgs(),
                   ...ownerBase,
                   inputs: shouldIngest
                     ? [
@@ -23433,7 +23550,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                 backendStyle: "manual",
                 backendName: "ade-browser",
                 toolName: "browser proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {
@@ -46837,6 +46954,8 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "expo-preview":
+      return formatExpoPreviewText(value);
     case "apple-release":
       return formatAppleReleaseText(value);
     case "apple-lease":
@@ -49800,12 +49919,56 @@ export function deviceShowCommandHere(command: readonly string[]): string[] | nu
   return kept;
 }
 
+/**
+ * `daex --project-root <dir> apple|expo …` from a lane shell, where `<dir>` is
+ * a person's own app folder outside this project (`/tmp/x/tiny-expo`, a
+ * folder under `%TEMP%`): the folder is the app, not a project to open.
+ *
+ * Read as the project, the brain refused it (it adds no folder on its own),
+ * and an older brain registered it as a new hidden project whose lanes did
+ * not exist. The shell's own project (`ADE_PROJECT_ROOT`) stays the project;
+ * the folder moves to the command's own `--project-root`, which the brain
+ * checks against the caller's lane (`resolveAppleNamedFolder`). A folder in
+ * the shell's project, or in any DAEX project, keeps the old meaning, as does
+ * a shell with no project, a remote `--machine` and an account project id.
+ */
+function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
+  const folder = parsed.options.projectRoot;
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
+  if (!folder || !isApple || !shellProject || remote) return parsed;
+  // A network path is never read here (reading one can start an SMB sign-in):
+  // it goes to the command as the app's folder, and the brain refuses it in one line.
+  if (!isNetworkPath(folder)) {
+    const real = realpathIfExists(folder);
+    if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
+    // In a DAEX project (its own, or one it sits in): a project, as before.
+    if (findEnclosingDaexProject(real)) return parsed;
+  }
+  const fence = parsed.command.indexOf("--");
+  const command = fence >= 0
+    ? [...parsed.command.slice(0, fence), "--project-root", folder, ...parsed.command.slice(fence)]
+    : [...parsed.command, "--project-root", folder];
+  return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
+}
+
 async function runCli(
   argv: string[],
 ): Promise<{ output: string; exitCode: number }> {
-  const typed = parseCliArgs(argv);
+  const typed = appleAppFolderRoot(parseCliArgs(argv));
   const showHere = deviceShowCommandHere(typed.command);
-  const planHere = isApplePlanCommand(typed.command);
+  // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
+  let planHere: boolean;
+  try {
+    planHere = isApplePlanCommand(typed.command);
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (planHere && typed.options.outputConflict) {
+    throw new CliUsageError(`apple plan: pass --json or --text, not both. Run \`${BRAND.CLI} help apple plan\` for its flags.`);
+  }
   // A device command with no --machine and no --lane follows the chat's
   // device choice (`ade devices use`), exactly as --machine would; `show` and `plan` stay here.
   const cliDevices = await loadCliDevices();
@@ -50741,6 +50904,61 @@ async function writeProcessOutput(
   });
 }
 
+/** True when the CLI caller requested human-readable `--text` output, using the real CLI parser. */
+function wantsTextErrorOutput(argv: readonly string[]): boolean {
+  try {
+    return parseCliArgs([...argv]).options.text;
+  } catch {
+    return false;
+  }
+}
+
+/** Formats safe human-readable recovery fields from error `details` for `--text` mode without internal `frames`. */
+function formatTextErrorRecoveryLines(errorMessage: string, details: unknown): string[] {
+  if (!isRecord(details)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>([errorMessage.trim()]);
+  const pushLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    if (errorMessage.includes(trimmed)) return;
+    seen.add(trimmed);
+    lines.push(trimmed);
+  };
+  if (typeof details.cause === "string" && details.cause.trim()) {
+    pushLine(details.cause);
+  }
+  if (typeof details.hint === "string" && details.hint.trim()) {
+    pushLine(details.hint);
+  }
+  if (typeof details.nextAction === "string" && details.nextAction.trim()) {
+    pushLine(details.nextAction);
+  }
+  const sessionId = typeof details.sessionId === "string" ? details.sessionId.trim()
+    : typeof details.chatSessionId === "string" ? details.chatSessionId.trim() : "";
+  if (sessionId && !lines.some((line) => line.includes(sessionId))) {
+    pushLine(`Session ID: ${sessionId}`);
+  }
+  if (Array.isArray(details.availableLanes) && details.availableLanes.length > 0) {
+    const laneNames = details.availableLanes
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (isRecord(item)) {
+          const id = typeof item.id === "string" ? item.id.trim() : "";
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          if (name && id && name !== id) return `${name} (${id})`;
+          return name || id;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (laneNames.length > 0) {
+      pushLine(`Available lanes: ${laneNames.join(", ")}`);
+    }
+  }
+  return lines;
+}
+
 /**
  * A network setup failure (an unusable proxy setting, an unreadable OS trust
  * store) goes to stderr, where the brain's other startup notes go; stdout
@@ -50871,6 +51089,8 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliToolError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       // Mac Desktop errors arrive as `MAC_DESKTOP_*: sentence`; the code is the
       // hint table's key, not something a reader needs to see twice.
       await writeProcessOutput(
@@ -50879,7 +51099,7 @@ async function main(): Promise<void> {
       );
       const iosHint = iosSimulatorErrorHint(
         error.message,
-        iosSimulatorSubcommandFromArgv(process.argv.slice(2)),
+        iosSimulatorSubcommandFromArgv(rawArgs),
       );
       if (iosHint) await writeProcessOutput(process.stderr, `${iosHint}\n`);
       // A refusal from another machine (`--machine`) is about that machine,
@@ -50889,32 +51109,51 @@ async function main(): Promise<void> {
       if (desktopHint) await writeProcessOutput(process.stderr, `${desktopHint}\n`);
       const androidHint = androidEmulatorErrorHint(error.message);
       if (androidHint) await writeProcessOutput(process.stderr, `${androidHint}\n`);
-      const machineHint = await chatNotFoundHintNamingMachine(error.message, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(error.message, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
-        await writeProcessOutput(
-          error.detailsOnStdout ? process.stdout : process.stderr,
-          `${JSON.stringify(error.details, null, 2)}\n`,
-        );
+        if (error.detailsOnStdout || !textMode) {
+          // Even if a command explicitly writes structured details to stdout under `--text`,
+          // keep internal brain stack frames (`function:line`) out of text output.
+          const details = textMode && isRecord(error.details) && "frames" in error.details
+            ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
+            : error.details;
+          await writeProcessOutput(
+            error.detailsOnStdout ? process.stdout : process.stderr,
+            `${JSON.stringify(details, null, 2)}\n`,
+          );
+        } else {
+          for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+            await writeProcessOutput(process.stderr, `${line}\n`);
+          }
+        }
       }
       process.exitCode = 1;
       return;
     }
     if (error instanceof CliExecutionError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       await writeProcessOutput(process.stderr, `daex: ${error.message}\n`);
       // `executePlan` wraps a raw failure as "Failed while running …" and keeps
       // the original text in `details.cause`.
       const cause = typeof error.details.cause === "string" ? error.details.cause : "";
-      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(`${error.message}\n${cause}`, null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
-      await writeProcessOutput(
-        process.stderr,
-        `${JSON.stringify(error.details, null, 2)}\n`,
-      );
+      if (textMode) {
+        for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+          await writeProcessOutput(process.stderr, `${line}\n`);
+        }
+      } else {
+        await writeProcessOutput(
+          process.stderr,
+          `${JSON.stringify(error.details, null, 2)}\n`,
+        );
+      }
       process.exitCode = 1;
       return;
     }

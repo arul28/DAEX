@@ -366,13 +366,11 @@ struct WorkSidebarSectionHeader: View {
   private var headerRow: some View {
     HStack(spacing: isQuietRow ? 6 : 8) {
       Button(action: onToggle) {
-        HStack(spacing: isQuietRow ? 6 : 8) {
+        HStack(spacing: WorkRootListScreen.workSectionHeaderTitleSpacing) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: isQuietRow ? 8 : 9, weight: .bold))
             .foregroundStyle(ADEColor.textMuted.opacity(isQuietRow ? 0.55 : 1))
             .frame(width: 10, alignment: .center)
-
-          sectionIcon
 
           if group.isShelf, group.id != workWorkingSectionId {
             // Snoozed and Settled: desktop's quiet shelf label, grey caps.
@@ -450,9 +448,12 @@ struct WorkSidebarSectionHeader: View {
       }
 
       if isQuietRow, group.isShelf {
-        // A shelf names itself with its icon; the trailing slot says when the
-        // first row comes back (Snoozed) and how many rows it holds.
+        // A shelf names itself with its icon in the trailing cluster; the slot
+        // says when the first row comes back (Snoozed) and how many rows it holds.
         HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
           if let detail = group.shelfDetail {
             Text(detail)
               .font(.caption2)
@@ -467,7 +468,10 @@ struct WorkSidebarSectionHeader: View {
         // Hollow ring + count: the settled tier's own language, matching the
         // desktop sidebar's inline quiet counts. Only a settled-only LANE uses
         // it; the Snoozed shelf used to borrow it and read as settled.
-        HStack(spacing: 3) {
+        HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
           Circle()
             .strokeBorder(ADEColor.textMuted.opacity(0.45), lineWidth: 1)
             .frame(width: 6, height: 6)
@@ -477,16 +481,23 @@ struct WorkSidebarSectionHeader: View {
         .foregroundStyle(ADEColor.textMuted.opacity(0.6))
         .accessibilityHidden(true)
       } else {
-        Text("\(group.displayCount)")
-          .font(.caption2.monospacedDigit().weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 2)
-          .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
-          .accessibilityHidden(true)
+        HStack(spacing: 6) {
+          if group.icon != .none {
+            sectionIcon
+          }
+          // Plain muted digits, no capsule: a filled pill on every header was
+          // one more surface per section, and the count is context, not a control.
+          Text("\(group.displayCount)")
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(minWidth: 14, alignment: .trailing)
+        }
+        .accessibilityHidden(true)
       }
     }
-    .padding(.horizontal, 4)
+    .padding(.leading, 4)
+    // The trailing count ends where the rows' status words end.
+    .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: minimal))
     .padding(.vertical, isQuietRow ? 3 : 8)
     .opacity(isQuietRow ? 0.72 : 1)
     .adeContextMenu {
@@ -827,6 +838,13 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.updateSession` (desktop "Set tag…").
   var tagAvailable: Bool = false
   var onSetTag: (TerminalSessionSummary) -> Void = { _ in }
+  /// Every Workstream Group in the project, for the row's group submenu.
+  var workGroups: [SessionWorkGroup] = []
+  /// Put this chat in a group, or take it out with nil. Nil (the default)
+  /// hides the submenu when no host command is available.
+  var onAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = nil
+  /// Open the create-group sheet with this chat as its first member.
+  var onCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = nil
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
@@ -1218,6 +1236,43 @@ struct WorkSessionListRow: View {
           onSetTag(session)
         } label: {
           Label("Set tag…", systemImage: "tag")
+        }
+      }
+      if onAssignWorkGroup != nil || onCreateWorkGroup != nil {
+        ADEMenu {
+          ForEach(workGroups) { group in
+            Button {
+              onAssignWorkGroup?(
+                session,
+                sameWorkGroup(session.workGroup, group) ? nil : group
+              )
+            } label: {
+              if sameWorkGroup(session.workGroup, group) {
+                Label(group.name, systemImage: "checkmark")
+              } else {
+                Label(group.name, systemImage: WorkGroupAppearance.symbol(for: group.icon))
+              }
+            }
+          }
+          if !workGroups.isEmpty && (onCreateWorkGroup != nil || session.workGroup != nil) {
+            Divider()
+          }
+          if let onCreateWorkGroup {
+            Button {
+              onCreateWorkGroup(session)
+            } label: {
+              Label("New group…", systemImage: "plus")
+            }
+          }
+          if session.workGroup != nil, let onAssignWorkGroup {
+            Button {
+              onAssignWorkGroup(session, nil)
+            } label: {
+              Label("Remove from group", systemImage: "xmark")
+            }
+          }
+        } label: {
+          Label("Workstream group", systemImage: "square.stack.3d.up")
         }
       }
       if isChat {

@@ -7,6 +7,7 @@ import copilotMono from "@lobehub/icons-static-svg/icons/githubcopilot.svg";
 import grokMono from "@lobehub/icons-static-svg/icons/grok.svg";
 import kimiColor from "@lobehub/icons-static-svg/icons/kimi-color.svg";
 import qwenColor from "@lobehub/icons-static-svg/icons/qwen-color.svg";
+import antigravityColor from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import openrouterMono from "@lobehub/icons-static-svg/icons/openrouter.svg";
 import ollamaMono from "@lobehub/icons-static-svg/icons/ollama.svg";
 import lmstudioMono from "@lobehub/icons-static-svg/icons/lmstudio.svg";
@@ -78,6 +79,7 @@ export const AGENTS: Provider[] = [
   { id: "devin", name: "Devin", src: devinMark, kind: "agent" },
   { id: "kimi", name: "Kimi", src: kimiColor, kind: "agent" },
   { id: "qwen", name: "Qwen Code", src: qwenColor, kind: "agent" },
+  { id: "antigravity", name: "Antigravity", src: antigravityColor, kind: "agent" },
 ];
 
 export const MODEL_SOURCES: Provider[] = [
