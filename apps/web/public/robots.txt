@@ -13,6 +13,7 @@ Allow: /
 
 User-agent: *
 Disallow: /open
+Disallow: /_og
 
 # The marketing site and the docs (served under /docs by Mintlify) each
 # publish their own sitemap.
