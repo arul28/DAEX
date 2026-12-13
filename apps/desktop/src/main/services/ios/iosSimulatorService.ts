@@ -1086,6 +1086,15 @@ const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
   };
 };
 
+/** A path's real form when it exists, else the path as given. */
+function realpathOrSelf(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
 /** Marks the root `agentExpoPreviewRoot` checked; a symbol, so no wire call can claim it. */
 const AGENT_CHECKED_PROJECT_ROOT: unique symbol = Symbol("agentCheckedProjectRoot");
 
@@ -4315,7 +4324,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const agentCheckedRoot = async (callArgs: Record<string, unknown>, laneId: string): Promise<string> => {
     const requested = String(callArgs.projectRoot ?? "").trim();
-    if (!path.isAbsolute(requested)) return appleWorkspacePath(await resolveScopedRoot({ laneId }), requested);
+    const laneRoot = await resolveScopedRoot({ laneId });
+    if (!path.isAbsolute(requested)) return appleWorkspacePath(laneRoot, requested);
+    // The hot path: a shell with no chat sends its own worktree with every tap.
+    // Inside the lane and outside its `.ade` / `.daex` (where other lanes'
+    // worktrees nest) needs no git: it is the lane's own tree.
+    const realLane = realpathOrSelf(laneRoot);
+    const realRequested = realpathOrSelf(requested);
+    const below = path.relative(realLane, realRequested);
+    if (isPathInside(realRequested, realLane) && !below.split(path.sep).some((part) => part === ".ade" || part === ".daex")) {
+      return appleWorkspacePath(laneRoot, requested);
+    }
     if (callArgs.localCaller !== true) {
       throw new AdeExpectedError(
         `${requested} is outside this lane, and a chat on another computer uses only its own lane here. Leave out --project-root.`,
