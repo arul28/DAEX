@@ -12,6 +12,7 @@ struct LaneDetailScreen: View {
   let initialSnapshot: LaneListSnapshot
   let allLaneSnapshots: [LaneListSnapshot]
   let transitionNamespace: Namespace.ID?
+  let initialSection: LaneDetailSection?
   /// False when the screen is a split column's detail: there is nothing to go
   /// back to in that column.
   let showsBackButton: Bool
@@ -67,7 +68,7 @@ struct LaneDetailScreen: View {
     initialSnapshot: LaneListSnapshot,
     allLaneSnapshots: [LaneListSnapshot],
     transitionNamespace: Namespace.ID? = nil,
-    initialSection: LaneDetailSection = .git,
+    initialSection: LaneDetailSection? = nil,
     showsBackButton: Bool = true,
     embedded: Bool = false,
     machineName: String? = nil,
@@ -78,6 +79,7 @@ struct LaneDetailScreen: View {
     self.initialSnapshot = initialSnapshot
     self.allLaneSnapshots = allLaneSnapshots
     self.transitionNamespace = transitionNamespace
+    self.initialSection = initialSection
     self.showsBackButton = showsBackButton
     self.embedded = embedded
     self.machineName = machineName
@@ -258,6 +260,8 @@ struct LaneDetailScreen: View {
     }
     .padding(.horizontal, 16)
     .padding(.top, 4)
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
   }
 
   @ViewBuilder
@@ -438,6 +442,8 @@ struct LaneDetailScreen: View {
       isShared: shareTarget.map { target in
         LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: syncService).contains(where: \.isLive)
       } ?? false,
+      startsOnGit: embedded || initialSection == .git,
+      gitOnly: embedded,
       forcesGit: inlineDiffRequest != nil
     ) {
       LaneDuoDashboard(
@@ -454,6 +460,8 @@ struct LaneDetailScreen: View {
           syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: chat.sessionId, laneId: laneId)
         }
       )
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
       .refreshable { await loadDetail(refreshRemote: true) }
     } git: {
       if let inlineDiffRequest {
@@ -468,6 +476,8 @@ struct LaneDetailScreen: View {
           if let conflictState = detail.conflictState, conflictState.inProgress {
             conflictSection(conflictState: conflictState)
               .padding(.horizontal, 16)
+              .frame(maxWidth: 800)
+              .frame(maxWidth: .infinity)
           }
           gitActionsPane(detail: detail)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -482,6 +492,8 @@ struct LaneDetailScreen: View {
             }
           }
           .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+          .frame(maxWidth: 800)
+          .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
       }

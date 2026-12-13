@@ -1,3 +1,5 @@
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+
 /** The syntax tree remark-parse returns; only cloned and handed back here. */
 type Root = { type: string };
 
@@ -74,6 +76,8 @@ type ParserProcessor = { parser?: (document: string, file: unknown) => Root };
  * Creates an isolated remark parse cache plugin for a specific markdown
  * extension set (e.g. PR markdown without math vs chat markdown with math).
  */
+let remarkCacheInstanceId = 0;
+
 export function createRemarkCachedParse(limits?: {
   maxTrees?: number;
   maxChars?: number;
@@ -85,6 +89,15 @@ export function createRemarkCachedParse(limits?: {
   const trees = new Map<string, CachedTree>();
   let cachedChars = 0;
   let cachedBytes = 0;
+  const cacheId = ++remarkCacheInstanceId;
+
+  // Parsed chat/PR markdown ASTs can hold text read from remote machines or
+  // cloud accounts, so drop them on sign-out or account switch.
+  registerAccountOwnedCache(`chat: remark markdown parse cache #${cacheId}`, () => {
+    trees.clear();
+    cachedChars = 0;
+    cachedBytes = 0;
+  });
 
   function remember(text: string, tree: Root): void {
     // The key string is kept too (two bytes a character at most).

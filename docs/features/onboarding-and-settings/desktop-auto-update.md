@@ -1,11 +1,12 @@
 # Desktop auto-update
 
-Packaged builds check for and download updates on their own; installing is
-manual unless the person turns on automatic installs. One `quitAndInstall()`
-path serves the top-bar control, the restart banner, Settings, `daex update`
-(through the brain's "Update & restart"), remote "Update & restart", idle
-auto-apply and install-on-quit. `daex update status` reads this app's
-`AutoUpdateSnapshot` over the desktop bridge (`app_update.status`).
+Packaged builds check for, download, and install updates automatically when
+idle by default (per-machine, opt-out in Settings › General). One
+`quitAndInstall()` path serves the top-bar control, the restart banner,
+Settings, `daex update` (through the brain's "Update & restart"), remote
+"Update & restart", idle auto-apply and install-on-quit. `daex update status`
+reads this app's `AutoUpdateSnapshot` over the desktop bridge
+(`app_update.status`).
 
 ## Source file map
 
@@ -59,9 +60,9 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
 - `apps/desktop/src/main/services/shared/layers/` (`shellCompatFile.ts`,
   `layerRuntimeConfig.ts`, `zstdPatch.ts`, `layerApplier.ts`),
   `fastLayerUpdate.ts`, `desktopFastLayerHost.ts`,
-  `renderer/components/app/fastLayerPill.ts`: macOS fast signed-layer
+  `renderer/components/app/updateRestartAction.ts`: macOS fast signed-layer
   updates (Wave 3) — built-in `shell-compat.json`, `zstd` dictionary delta
-  patches, the six local gates, staging, apply paths and the 2-gear pill.
+  patches, the six local gates, staging, apply paths and the one-button UX.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
   transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,
@@ -112,7 +113,12 @@ playbook](../../playbooks/update-gate.md).
 **macOS**: `electron-updater` with the ZIP target. `autoDownload` is off so
 DAEX can preflight size and free space first; differential downloads are off.
 After download, Squirrel.Mac fetches the ZIP through a loopback server and
-ShipIt replaces and relaunches the app. Volume checks: the updater cache before
+ShipIt replaces and relaunches the app. `apps/desktop/package.json` sets
+`NSAppSleepDisabled: true` in `build.mac.extendInfo` (checked by
+`validate-mac-artifacts.mjs`) so macOS App Nap does not suspend Electron's main
+runloop and wedge local IPC servers (`desktop-bridge.sock`, `gh-token-*.sock`)
+while unattended or display-locked, without blocking normal display/system
+sleep. Volume checks: the updater cache before
 download, `process.execPath` before install. The launchd plist keeps
 `ThrottleInterval` at 10 s as crash-loop protection during `.app` swaps, while
 intentional updates and takeovers use `launchctl kickstart -k`
@@ -208,6 +214,19 @@ Beta is an update track of the normal install, not a separate app: same
   (`rollout_halted`) pauses updates quietly without showing a network-error
   banner. When the account server is unreachable or unconfigured, clients fall
   back seamlessly to direct GitHub feeds (`releases/latest` and `beta-feed`).
+- **Update health check-ins** (`updateHealthReporter.ts`): once a packaged
+  launch's boot is healthy (`daex:layer-healthy`) and its post-update
+  transaction finished, Desktop sends `POST /updates/health` for the running
+  version (`healthy`, or `failed` with `transaction_<step>`), each version the
+  crash referee quarantined in the last 30 days (`rolled_back`, `crash_loop`),
+  and an install that came back on the old version (`failed`,
+  `install_not_landed`). At most once per version and outcome (sent keys in
+  `<userData>/update-health-reports.json`); signed out, offline or no machine
+  key sends nothing and tries again next launch; 5 s timeout, never blocks.
+  Traffic Cop uses the check-ins for its auto-brake and staged
+  `founder -> friends -> default` promotion, both observe-only until the owner
+  turns them on (`rollout-rings.mjs policy`; see
+  `apps/account-directory/README.md`).
 - **Checks never cross tracks.** A build is offered only when it is on the
   selected track, newer, not revoked, and not on `~/.ade/update-policy.json`'s
   `skippedVersions` deny-list (shared by Desktop, Brain, CLI, and remote
@@ -394,16 +413,35 @@ Beta is an update track of the normal install, not a separate app: same
     run. No compatible offer falls back to the full closed-app update.
   - **2-gear UX**: Gear 1 (True Idle) uses a 5 s cancelable countdown for a
     fast layer and installs with `automatic: true` (quiet "Updated to" pill).
-    Gear 2 (`fastLayerPill.ts`) labels the pill "Reload to update"
-    (renderer-only), "Apply update (~3 s)", or a dimmed reason ("Waits for 2
-    running chats · terminals restart" with a secondary "Apply anyway", "Save N
-    files first", "Waits for dictation"). Unsaved editors and dictation block
-    every fast apply. The top banner never shows for a fast layer. Settings ›
-    General's hero card button uses the same `fastLayerPillState` copy and
-    actions (`Reload to update`, `Apply update (~3 s)`, or the waiting state +
-    `Apply anyway`) as the top-bar pill.
+    Gear 2 is one button, the same in the top bar and Settings › General's
+    hero card (label from `updateRestartAction.ts`), never a dimmed "Waits
+    for…" button beside a second one. Nothing polls in the background; the
+    click reads what is running. `Reload to update` (renderer-only) reloads on
+    the click while chats, terminals and the Brain keep running; with unsaved
+    files or dictation it shows a toast ("Save N files first") instead, and the
+    main process holds the reload for them too. `Apply update (~3 s)`
+    (`layer_fast`) applies on the click when nothing is running here (no
+    chats, terminals, CLI sessions, unsaved files, dictation), the impact read
+    succeeded and no other connected machine is outdated. Otherwise it opens
+    the same install dialog as a full update (`requestDownloadedUpdateInstall`):
+    title `Apply update to <version>?`, "closes and reopens in ~3 seconds right
+    where you left off", This computer's row (chats and whether they
+    continue, terminals, unsaved files, dictation, phones) and an `Update`
+    box per outdated machine; the button says `Apply anyway (~3 s)` when work
+    is running. Unsaved files and dictation hold every fast apply in the main
+    process except one a person confirmed on this computer after being told
+    unsaved edits may be lost (`unsavedWorkConfirmed`: this dialog, the app
+    menu's install dialog, or the update-required screen), as a manual full
+    update does. Automatic applies, the one-click apply and reload, remote
+    requests (`requestedRemotely`) and CLI/action requests (the action
+    passes no options) keep the hold. A track switch shipped as a layer
+    follows the layer's path (`via` in `updateRestartAction`): a
+    renderer-only switch reloads on the click, a fast-layer switch always
+    opens the dialog. The top banner never shows for a fast layer.
     Settings › General shows one status line when a layer runs, for example
-    `1.2.145-beta.1 · fast update · 3h ago`. No new setting.
+    `1.2.145-beta.1 · fast update · 3h ago`; the time is when the layer was
+    applied (`activated` in the layer store's `state.json`, recorded by
+    `activate`), not when it was staged. No new setting.
   - **Telemetry**: Sentry release and heartbeat `runningVersion` use the
     effective version; Sentry tags, PostHog common properties and the machine
     heartbeat carry `platform`, `shell_version` / `shellVersion` and
@@ -454,6 +492,35 @@ Beta is an update track of the normal install, not a separate app: same
   and `GET /client/minimum` are ring-aware when signed in, and every machine
   heartbeat reports `runningVersion`; DAEX Cloud `/booted` reports `dbHealthy`,
   `dbCompatLevel` and `dbHealthError`.
+- **Canary-first "Update all".** Updating two or more other machines at once
+  (Settings › General "Update all N", Every machine, or two or more ticked in
+  this computer's install dialog) no longer sends them all together
+  (`apps/desktop/src/renderer/components/remoteTargets/canaryFleetUpdate.ts`,
+  wired in `machineUpdates.ts`). One machine goes first: the lowest-impact one
+  from the confirmation's impact read (known idle, then known busy, then
+  unknown; no compatibility warning first; then name and id, so the pick is
+  stable). The rest wait (`waitingOn`, rows say "Waiting for <canary>…" with
+  Cancel) until the canary is back connected on its own `targetVersion` and
+  track. The wait listens to connection snapshots (no polling), with one
+  timeout: an install gets its platform's "still updating" window plus 30 s,
+  never under two minutes (macOS/Linux 2 min, Windows 3.5 min); a download
+  gets the 35-minute download grace. A failed update call, a canary that
+  comes back on the old build (the update cards' one-minute settle rule, or
+  an installer block report), or a timeout stops the rollout and leaves every
+  other machine untouched; a dialog says so and offers Try again (the whole
+  set, canary first) or Update remaining anyway (only the untouched
+  machines). Cancel never interrupts the canary already sent. From the
+  install dialog, this computer does not restart after a stopped or cancelled
+  rollout unless the person picks Update remaining anyway or Restart this
+  computer only; when the rollout took longer than 15 s, this computer's
+  unsaved edits and dictation are checked again, and new work stops the
+  restart with a "Save first" toast. One
+  machine updates as before. A canary already on its target counts as healthy
+  at once. With machines on different tracks, each is checked against its own
+  target, and one canary (of either track) gates the whole set. Needs
+  attention's "Update all" never reads done for a stopped rollout (the
+  stopped dialog says why). While any rollout is out, this computer's own
+  restart waits for it.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 
@@ -594,7 +661,16 @@ work; this section is the wire contract it reads.
   [--platform darwin] [--auto]` downloads `layer-release.json` and checks its
   signature before it offers anything; `clear-layer-offer` removes it.
   `--auto` marks a pin that `beta.yml`'s `layer-offer` job may move to each new
-  beta (`--only-if-auto`, `founder` only). `GET /updates/admin/pinned-tags`
+  beta (`founder` only). That job runs `sync-auto-ring beta founder <version>`
+  (`POST /updates/admin/sync-auto-ring`): in one D1 batch it moves the ring's
+  existing full-update pins (`*`, Linux, and `darwin`/`win32` pins marked
+  auto) to the beta's absolutized manifests and replaces the auto pins' layer
+  offer. So a founder machine whose shell no longer matches the layer gets this
+  beta's full update, not the build first pinned. It refuses `default`,
+  changes nothing on a ring with no pin marked auto, keeps every auto mark, and
+  never moves a pin back: a pin moves only from an older version it still
+  holds, and the offer keeps its seq guard. Against a server without the route
+  the CLI falls back to `set-layer-offer --only-if-auto`. `GET /updates/admin/pinned-tags`
   also lists every offered layer version, so `prune.mjs` keeps its release.
 - **Sentry**: both populations of a beta (full install, and layers on an older
   shell) report release `ade@<version>`, so `beta-gate.mjs` checks both; its
@@ -639,6 +715,16 @@ work; this section is the wire contract it reads.
   updater to Node `http`/`https` for the rest of the launch
   (`updaterNetRecovery.ts`; logs `autoUpdate.net_wedge_detected` /
   `_recovered`).
+- **Wedged desktop bridge on remote update**: before waiting up to 90 s on
+  `app_update.install` or `app_update.switchTrack`,
+  `apps/ade-cli/src/services/runtime/desktopAppUpdateBridge.ts` runs a fast 5 s
+  `app_update.status` liveness probe on the connected socket. Any JSON-RPC error
+  reply (such as `methodNotFound` on an older app or a build without an
+  updater) proves the bridge is alive and proceeds normally. If the probe times
+  out (the OS kernel accepted `connect()` into the listen backlog while
+  Electron's event loop was wedged), the brain fails fast with a clear restart
+  message, logs `brain.desktop_bridge_unresponsive` (warn), and captures a
+  scrubbed Sentry warning (`desktop_bridge_unresponsive_on_remote_update`).
 - **Quit deadline** during handoff: a soft mark at 10 s, 15 s after Squirrel
   signals staging complete, and a hard bound of 5 min on macOS (60 s
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls
@@ -756,15 +842,39 @@ writes the `accepted_update` stop intent and saves its work
 ## Automatic installation
 
 `AutoUpdatePreferences` (Settings › General, saved in `ade-state.json`):
-`automaticInstall` (default false) and `onlyWhenIdle` (default true).
+`automaticInstall` (default `true`, per-machine) and `onlyWhenIdle` (default
+`true`). A one-time migration (`autoUpdateDefaultOnMigratedV1` in
+`ade-state.json`) upgrades existing machines from the legacy `false` default on
+launch while respecting an active `wentBackFrom` rollback pause (keeping
+`automaticInstall: false` and setting `pausedAutomaticInstall: true` so a newer
+build later restores it cleanly), preserving any subsequent user opt-out
+permanently, and never scheduling automatic installs on `manualInstallOnly`
+builds (such as Linux `.deb`). The steps live in `autoUpdateDefaultOn.ts`, and the
+closed-app Brain runs the same ones once per start
+(`reconcileHeadlessAutoUpdatePreferences`) on a machine whose desktop never opens,
+only with the desktop closed and never on DAEX Cloud, dev or manual-install builds.
+A box with no desktop data folder (or no file yet) has the default, on; an
+unreadable or corrupt file counts as off.
 
 - With idle-only on, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity
   clears it. Without idle-only, a ready update starts the countdown at once.
 - The toast "DAEX will update in Ns" offers **Cancel**, which sets
   `autoApplySuppressedUntil`.
-- `ADE_DISABLE_AUTO_UPDATE_APPLY=1` is the kill switch; dev launches never
-  auto-apply.
+- `ADE_DISABLE_AUTO_UPDATE_APPLY=1` is the kill switch; dev launches and
+  `manualInstallOnly` builds never auto-apply.
+- **Remote machine drift visibility**: each brain reports its non-blocking
+  `automaticInstall` preference (`hostUpdateFacts.ts` → `runtimeInfo` /
+  `SyncPeerMetadata`, omitted by older brains and headless hosts) and Desktop
+  exposes `AutoUpdateSnapshot.automaticInstall`. Connected remote machines that
+  have drifted behind on their own track (`driftedRemoteMachines` in
+  `remoteMachineModel.ts` — immediately for `automaticInstall === false` /
+  `manual_download` / older hosts / blocked installs / compatibility warnings,
+  or once >1 release behind for auto-updating hosts, excluding self-updating
+  cloud boxes and actively updating hosts) surface quietly in Settings › General
+  (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
+  updates` hint), and Settings › General › `Every machine` (`Manual updates`
+  tag).
 
 **Installing on quit**: with automatic install on, quitting installs a
 downloaded update only when that stops nothing (`decideInstallOnQuit`,

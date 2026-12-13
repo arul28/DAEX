@@ -23,7 +23,7 @@ import {
 } from "../../desktop/src/shared/types/deviceSources";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
-import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText } from "./cliMachineTargeting";
+import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText, wordIndexOutsideFreeText } from "./cliMachineTargeting";
 import { cloudPhoneAbilityLines } from "./cliCloudIphone";
 import {
   CLI_COMMAND_ALIASES,
@@ -147,7 +147,7 @@ export const CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR =
   `This chat's ${CLOUD_MAC_NAME} runs the simulator itself; the ${BRAND.CLOUD_NAME} iPhone would charge on top. Use \`daex apple\` as it is.`;
 
 /** Cloud iPhone verbs that start and use no phone: a read, or a stop of one already running. */
-const CLOUD_IPHONE_READ_OR_STOP = new Set(["status", "stop", "build-log", "expo-status", "expo-stop"]);
+const CLOUD_IPHONE_READ_OR_STOP = new Set(["status", "stop", "build-log", "expo-status", "expo-stop", "release"]);
 
 /**
  * Why `daex apple … --machine cloud` can't run here, or null. On a DAEX Cloud
@@ -230,6 +230,18 @@ const NOT_A_DEVICE_CHAT_ANSWER = new RegExp(`device choice is kept for ${PRODUCT
 export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed: ParsedCli; cloudIphone: boolean }> {
   const asTyped = { parsed, cloudIphone: false };
   const kind = deviceKindOfCommand(parsed.command[0]?.toLowerCase() ?? "");
+  // Consume the one-command target before consulting chat defaults, even
+  // outside chats. Never discard an explicit remote target.
+  const here = kind === "ios" ? wordIndexOutsideFreeText(parsed.command, "--here") : -1;
+  if (here >= 0) {
+    if (parsed.options.machine || parsed.options.allMachines ||
+        parsed.command.some((word) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(word))) {
+      throw new CliUsageError("--here cannot be combined with a remote machine.");
+    }
+    const command = [...parsed.command];
+    command.splice(here, 1);
+    return { parsed: { ...parsed, command }, cloudIphone: false };
+  }
   const chat = chatIdentity();
   if (!kind || !chat || isAgentCliTerminal(chat)) return asTyped;
   const options = parsed.options;
@@ -239,9 +251,17 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   if (hasHelpFlag([...parsed.command])) return asTyped;
   const sub = firstStandalonePositional(parsed.command.slice(1))?.toLowerCase() ?? "";
   if (!sub || sub === "help") return asTyped;
-  if (parsed.command[0]?.toLowerCase() === "expo" && (sub === "init" || sub === "skills")) return asTyped;
   // A hand-off is the chat's, on the brain that runs it, whichever device the chat uses.
   if (sub === "handoff" || sub === "hand-off") return asTyped;
+  // Signed App Store release targets this Mac unless `--machine <Mac|cloud>` is passed explicitly,
+  // so a chat's simulator choice (`ios@cloud` or a peer Mac) never hijacks a local release.
+  if (kind === "ios") {
+    const expoAlias = parsed.command[0]?.toLowerCase() === "expo";
+    if (["release", "share", "scaffold", "starter", "expo-skills", "expo-compat", "expo-tunnel-start", "expo-tunnel-stop"].includes(sub)
+      || (sub === "run" && !expoAlias)
+      || (expoAlias && ["init", "create", "new", "skills"].includes(sub))
+      || ["--physical", "--iphone", "--attached", "--phone", "--on-phone"].some((flag) => flags.has(flag))) return asTyped;
+  }
   let sources: ChatDeviceSources;
   try {
     sources = await withTimeout(callChatDeviceAction(options, "getDeviceSources", {}, CHOICE_READ_TIMEOUT_MS), CHOICE_READ_TIMEOUT_MS + 1_000, `This machine's ${BRAND.NAME}`);
@@ -710,7 +730,7 @@ async function useDevice(options: GlobalOptions, typed: string): Promise<{ value
     const minutes = status.minutes ? ` Your credits left this period run it about ${status.minutes.left} more ${status.minutes.left === 1 ? "minute" : "minutes"}.` : "";
     // What this cloud iPhone does beyond the basics: an agent learns it here, where it picked the phone.
     const able = cloudPhoneAbilityLines(status, Boolean(status.phoneState && status.phoneState !== "ended")).trim().replace(/\n/g, " ");
-    const text = `This chat's iPhone is the ${BRAND.CLOUD_NAME} iPhone from now on: every later daex apple command drives it with no other flag, and spends your ${BRAND.CLOUD_NAME} credits while it runs.${minutes}${able ? ` ${able}` : ""} daex devices use ios@here brings it back.`;
+    const text = `This chat's iPhone is the ${BRAND.CLOUD_NAME} iPhone from now on: later simulator commands drive it with no other flag and spend your ${BRAND.CLOUD_NAME} credits while it runs.${minutes}${able ? ` ${able}` : ""} daex devices use ios@here brings it back.`;
     // The JSON answer says it too: an agent reading JSON switched every later command without a word.
     return { value: { ok: true, id, sources, note: text }, text };
   }

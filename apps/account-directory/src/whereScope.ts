@@ -110,6 +110,18 @@ export function intersectWhereScopes(
   return { mode: "except", machines: [...new Set([...left.machines, ...right.machines])] };
 }
 
+/** Normalize any project scope key (`repo:...` or `local:...`), folding Windows `\` separators in `local:` keys. */
+export function normalizeProjectScopeKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("local:")) {
+    const rest = trimmed.slice("local:".length).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return rest ? `local:${rest}` : "";
+  }
+  return lower;
+}
+
 /** Normalize any untrusted input into a bounded, deduped `ProjectsScope`. */
 export function normalizeProjectsScope(raw: unknown): ProjectsScope {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -122,7 +134,8 @@ export function normalizeProjectsScope(raw: unknown): ProjectsScope {
     : [...new Set(
         obj.projects
           .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-          .map((p) => p.trim().toLowerCase())
+          .map((p) => normalizeProjectScopeKey(p))
+          .filter(Boolean)
           .slice(0, 128),
       )];
   const personalChats = typeof obj.personalChats === "boolean"
@@ -178,7 +191,7 @@ export function projectsAllowsProject(
   }
   if (normalized.mode === "all") return true;
   const keys = (projectKeys ?? [])
-    .map((k) => k.trim().toLowerCase())
+    .map((k) => normalizeProjectScopeKey(k))
     .filter(Boolean);
   if (keys.length === 0) {
     // Unknown/unscoped project: fail closed for `only`, allow for `except`.
@@ -217,7 +230,7 @@ export type ProjectScopeOption = {
 export function normalizeLocalProjectKey(rootPath: string | null | undefined): string | null {
   const trimmed = rootPath?.trim();
   if (!trimmed) return null;
-  const cleaned = trimmed.replace(/[\\/]+$/, "").toLowerCase();
+  const cleaned = trimmed.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return cleaned ? `local:${cleaned}` : null;
 }
 
@@ -226,11 +239,11 @@ export function findProjectOption(
   projects: readonly ProjectScopeOption[],
   key: string,
 ): ProjectScopeOption | null {
-  const lower = key.trim().toLowerCase();
+  const lower = normalizeProjectScopeKey(key);
   if (!lower) return null;
   return projects.find((project) =>
-    project.key.toLowerCase() === lower
-    || (project.aliases ?? []).some((alias) => alias.toLowerCase() === lower),
+    normalizeProjectScopeKey(project.key) === lower
+    || (project.aliases ?? []).some((alias) => normalizeProjectScopeKey(alias) === lower),
   ) ?? null;
 }
 
@@ -293,12 +306,12 @@ export function formatProjectsLabel(
   const normalized = scope ? normalizeProjectsScope(scope) : DEFAULT_PROJECTS_SCOPE;
   const byKey = new Map<string, string>();
   for (const project of knownProjects) {
-    byKey.set(project.key.toLowerCase(), project.name);
+    byKey.set(normalizeProjectScopeKey(project.key), project.name);
     for (const alias of project.aliases ?? []) {
-      byKey.set(alias.toLowerCase(), project.name);
+      byKey.set(normalizeProjectScopeKey(alias), project.name);
     }
   }
-  const resolveName = (key: string): string => byKey.get(key.toLowerCase()) ?? "Removed project";
+  const resolveName = (key: string): string => byKey.get(normalizeProjectScopeKey(key)) ?? "Removed project";
   const personal = projectsScopeAllowsPersonalChats(normalized);
   const total = normalized.projects.length;
 

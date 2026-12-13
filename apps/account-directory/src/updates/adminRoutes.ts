@@ -25,11 +25,18 @@ import {
   pinRingReleaseBatch,
   promoteRing,
   removeAccountFromRing,
-  setRingLayerOffer,
   summarizePinnedVersions,
   unpinRingRelease,
   type PinPlatformInput,
 } from "./rolloutRings";
+import { setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
+import {
+  getRolloutPolicy,
+  listRolloutPolicies,
+  parseRolloutPolicyPatch,
+  setRolloutPolicy,
+} from "./healthReports";
+import { buildHealthReport, evaluateRollouts, listAutoBrakes } from "./rolloutGuard";
 import {
   ALL_PLATFORMS,
   ALL_RINGS,
@@ -46,6 +53,7 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
+  type UpdateTrack,
   type UpdatesTelemetryHooks,
 } from "./types";
 
@@ -135,6 +143,27 @@ function parsePinPlatformInput(entry: unknown): PinPlatformInput {
 /** An omitted platform means every pin of the ring; any other non-string is refused, never widened. */
 function layerOfferPlatformValid(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
+}
+
+/** One control event per changed ring pin: an offer set (keyed by its version) or cleared. */
+function emitLayerOfferChanges(
+  options: UpdatesAdminOptions,
+  action: "layer_offer_set" | "layer_offer_cleared",
+  key: { appId: string; track: UpdateTrack; ringName: string },
+  changed: readonly LayerOfferChange[],
+  now: number,
+): void {
+  const { appId, track, ringName } = key;
+  for (const change of changed) {
+    options.onControlEvent?.(
+      null,
+      { action, track, ring: ringName, platform: change.platform },
+      action === "layer_offer_set"
+        ? `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`
+        : `${appId}:${track}:${ringName}:${change.platform}`,
+      now,
+    );
+  }
 }
 
 type PostAdminContext = {
@@ -264,15 +293,38 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       onlyIfAuto: body.onlyIfAuto === true,
       now,
     });
-    for (const change of changed) {
-      options.onControlEvent?.(
-        null,
-        { action: "layer_offer_set", track, ring: ringName, platform: change.platform },
-        `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`,
-        now,
-      );
-    }
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName }, changed, now);
     return json({ ok: true, changed });
+  },
+
+  // The release pipeline: moves a ring marked for automatic layer offers to
+  // the new release (its full-update pins and its offer together). Never
+  // `default`, never a ring with no pin marked auto, never backwards.
+  "sync-auto-ring": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const ringName = normalizeRingName(body.ringName);
+    if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
+    const targetVersion = normalizeVersion(body.targetVersion);
+    if (!targetVersion) return fail("bad_request", "Invalid targetVersion.", 400);
+    if (body.layerOffer === undefined || body.layerOffer === null) return fail("bad_request", "layerOffer is required.", 400);
+    if (!Array.isArray(body.platforms) || body.platforms.length === 0) {
+      return fail("bad_request", "platforms must be a non-empty array.", 400);
+    }
+    const { pinned, changed } = await syncAutoRingRelease(env.DB, {
+      appId,
+      track,
+      ringName,
+      targetVersion,
+      platforms: body.platforms.map(parsePinPlatformInput),
+      offer: body.layerOffer,
+      now,
+    });
+    if (pinned.length > 0) {
+      options.onControlEvent?.(null, { action: "release_pinned", track, ring: ringName }, `${appId}:${track}:${ringName}:${targetVersion}`, now);
+    }
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName }, changed, now);
+    return json({ ok: true, pinned, changed });
   },
 
   "clear-layer-offer": async ({ env, appId, body, now, options }) => {
@@ -291,14 +343,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       auto: body.auto as boolean | undefined,
       now,
     });
-    for (const change of changed) {
-      options.onControlEvent?.(
-        null,
-        { action: "layer_offer_cleared", track, ring: ringName, platform: change.platform },
-        `${appId}:${track}:${ringName}:${change.platform}`,
-        now,
-      );
-    }
+    emitLayerOfferChanges(options, "layer_offer_cleared", { appId, track, ringName }, changed, now);
     return json({ ok: true, changed });
   },
 
@@ -336,6 +381,26 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     return json({ ok: true, halt });
   },
 
+  // Owner switches and thresholds for auto-brake and auto-promotion. Both
+  // start off (observe-only) until set here.
+  policy: async ({ env, appId, body, now }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const patch = parseRolloutPolicyPatch(body);
+    const policy = await setRolloutPolicy(env.DB, { appId, track, patch, now });
+    return json({ ok: true, policy });
+  },
+
+  // One evaluation pass now. Dry run unless `dryRun: false`; even then each
+  // part acts only when its policy switch is on.
+  "evaluate-rollouts": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return fail("bad_request", "dryRun must be a boolean.", 400);
+    const evaluation = await evaluateRollouts(env.DB, { appId, track, dryRun: body.dryRun !== false, now, hooks: options });
+    return json({ ok: true, ...evaluation });
+  },
+
   resume: async ({ env, appId, body, now, options }) => {
     const track = normalizeHaltTrackScope(body.track, ALL_TRACKS);
     if (!track) return fail("bad_request", "track must be 'stable', 'beta', or '*'.", 400);
@@ -367,15 +432,42 @@ async function dispatchAdmin(
     return json({ ok: true, ...summary });
   }
 
+  if (action === "health") {
+    if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
+    const appId = normalizeAppId(url.searchParams.get("appId"));
+    if (!appId) return fail("bad_request", "Invalid appId.", 400);
+    const track = normalizeTrack(url.searchParams.get("track") ?? "beta");
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const rawVersion = url.searchParams.get("version");
+    const version = rawVersion ? normalizeVersion(rawVersion) : null;
+    if (rawVersion && !version) return fail("bad_request", "Invalid version.", 400);
+    const report = await buildHealthReport(env.DB, { appId, track, version, now: options.now ?? Date.now() });
+    return json({ ok: true, ...report });
+  }
+
+  if (action === "policy" && request.method === "GET") {
+    const appId = normalizeAppId(url.searchParams.get("appId"));
+    if (!appId) return fail("bad_request", "Invalid appId.", 400);
+    const rawTrack = url.searchParams.get("track");
+    if (rawTrack) {
+      const track = normalizeTrack(rawTrack);
+      if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+      return json({ ok: true, policy: await getRolloutPolicy(env.DB, appId, track) });
+    }
+    return json({ ok: true, policies: await listRolloutPolicies(env.DB, appId) });
+  }
+
   if (action === "status") {
     if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
     const appId = normalizeAppId(url.searchParams.get("appId"));
     if (!appId) return fail("bad_request", "Invalid appId.", 400);
-    const [rings, assignments, halts, revokedReleases] = await Promise.all([
+    const [rings, assignments, halts, revokedReleases, rolloutPolicies, autoBrakes] = await Promise.all([
       listUpdateRings(env.DB, appId),
       listAccountRingAssignments(env.DB, appId),
       listRolloutHalts(env.DB, appId),
       listRevokedReleases(env.DB, appId),
+      listRolloutPolicies(env.DB, appId),
+      listAutoBrakes(env.DB, appId),
     ]);
     const pinned = summarizePinnedVersions(rings);
     return json({
@@ -385,6 +477,8 @@ async function dispatchAdmin(
       assignments,
       halts,
       revokedReleases,
+      rolloutPolicies,
+      autoBrakes,
       pinnedTags: pinned.tags,
       pinnedVersions: pinned.versions,
     });

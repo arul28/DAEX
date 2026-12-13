@@ -168,6 +168,8 @@ import type {
   XcodeDerivedDataArgs,
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
+  AppleExpoPreviewServer,
+  AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
   AppleDeviceDeleteInstalledArgs,
@@ -3925,6 +3927,16 @@ declare global {
           args: XcodeDerivedDataDeleteArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<XcodeDerivedDataDeleteResult>;
+        /** The lane's running Expo previews (no link), on the lane's machine. */
+        expoPreviewStatus: (
+          args: { laneId: string },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ servers: AppleExpoPreviewServer[] }>;
+        /** Person-only: publish the lane's running preview for the person's phone. Never returns the link. */
+        expoSendToPhone: (
+          args: { laneId: string; previewId?: string | null },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<AppleExpoSendToPhoneResult>;
         frame: (
           args: AppleFrameArgs | undefined,
           pin: OpenProjectBinding,
@@ -3982,6 +3994,20 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AppleDevicePosture>;
         getDuoModel: (pin?: OpenProjectBinding | null) => Promise<AppleDuoModelResult>;
+        clearSpendConsent?: (
+          args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+          pin: OpenProjectBinding,
+        ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
+        setPlanPreference?: (
+          args: {
+            slot: string;
+            value: string;
+            laneId?: string | null;
+            label?: string | null;
+            writer?: "device-picker" | "question-card" | "plan-ask-card";
+          },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;
         renderComplete: (
           args: { requestId: string; filed: number; error: string | null; proofArtifactIds?: string[] },
@@ -5927,7 +5953,7 @@ declare global {
         setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
-        setProjectTeam: (args: { projectKey: string; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
         appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
@@ -6469,7 +6495,8 @@ declare global {
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
       updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
-      updateQuitAndInstall: (options?: { resumeChats?: boolean }) => Promise<boolean>;
+      /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
+      updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;
       updateCancelAutoApply: () => Promise<boolean>;
       updateDismissInstalledNotice: () => Promise<void>;
       /** Quits and reopens ADE after the usual quit warnings. False when unavailable. */

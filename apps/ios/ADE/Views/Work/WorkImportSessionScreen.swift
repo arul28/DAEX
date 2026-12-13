@@ -206,54 +206,26 @@ struct WorkImportSessionScreen: View {
     activeLanes.first(where: { $0.id == laneId })?.name
   }
 
-  private func bucket(_ session: ExternalSessionSummary) -> String {
-    session.importLaneBucket(liveLaneIds: liveLaneIds, originLaneId: originLaneId ?? lane.id)
-  }
-
-  private var scanLaneKeys: Set<String> {
-    Set(sessions.map(bucket))
-  }
-
-  private func matchesLane(_ session: ExternalSessionSummary) -> Bool {
-    laneFilter == workImportAllLanesFilter || bucket(session) == laneFilter
-  }
-
   private func matchesProvider(_ session: ExternalSessionSummary) -> Bool {
     providerFilter == workImportAllProvidersFilter || workExternalSessionProviderKey(session.provider) == providerFilter
   }
 
   private var inLane: [ExternalSessionSummary] {
-    sessions.filter(matchesLane)
-  }
-
-  private var inProvider: [ExternalSessionSummary] {
-    sessions.filter(matchesProvider)
-  }
-
-  /// Chips count the sessions under the current lane filter.
-  private var providerCounts: [String: Int] {
-    var counts: [String: Int] = [:]
-    for session in inLane {
-      counts[workExternalSessionProviderKey(session.provider), default: 0] += 1
-    }
-    return counts
-  }
-
-  /// Lane rows count the sessions under the current provider filter.
-  private var laneCounts: [String: Int] {
-    var counts: [String: Int] = [:]
-    for session in inProvider {
-      counts[bucket(session), default: 0] += 1
-    }
-    return counts
+    guard laneFilter != workImportAllLanesFilter else { return sessions }
+    let ids = liveLaneIds
+    let origin = originLaneId ?? lane.id
+    return sessions.filter { $0.importLaneBucket(liveLaneIds: ids, originLaneId: origin) == laneFilter }
   }
 
   /// Every agent the machine was asked about gets a chip, so the filter
   /// always names all of them: the ones with sessions first, then the ones
   /// with none here (dimmed, still tappable: their empty state points to
   /// where else to look).
-  private var providerChips: [WorkImportProviderCount] {
-    let counts = providerCounts
+  private func providerChips(in filtered: [ExternalSessionSummary]) -> [WorkImportProviderCount] {
+    var counts: [String: Int] = [:]
+    for session in filtered {
+      counts[workExternalSessionProviderKey(session.provider), default: 0] += 1
+    }
     let offered = scanProviders.filter { !unsupportedProviders.contains($0) }
     let withSessions = offered.filter { (counts[$0] ?? 0) > 0 }
     let without = offered.filter { (counts[$0] ?? 0) == 0 }
@@ -266,10 +238,12 @@ struct WorkImportSessionScreen: View {
     }
   }
 
-  private var visibleGroups: [WorkImportSessionGroup] {
+  private func visibleGroups(in visible: [ExternalSessionSummary]) -> [WorkImportSessionGroup] {
     var groups: [WorkImportSessionGroup] = []
-    for session in visibleSessions {
-      let label = workImportDateGroup(session.updatedAt ?? session.createdAt)
+    let now = Date()
+    let calendar = Calendar.current
+    for session in visible {
+      let label = workImportDateGroup(session.updatedAt ?? session.createdAt, now: now, calendar: calendar)
       if groups.last?.label == label {
         groups[groups.count - 1].rows.append(session)
       } else {
@@ -308,8 +282,7 @@ struct WorkImportSessionScreen: View {
   }
 
   /// The row the preview shows: the chosen one, else the newest.
-  private var activeSession: ExternalSessionSummary? {
-    let visible = visibleSessions
+  private func activeSession(in visible: [ExternalSessionSummary]) -> ExternalSessionSummary? {
     if let selectedKey, let row = visible.first(where: { $0.importIdentity == selectedKey }) { return row }
     return visible.first
   }
@@ -330,10 +303,12 @@ struct WorkImportSessionScreen: View {
           splitBody(proxy: proxy)
         } else {
           compactBody
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
       }
     }
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.sheet)
     .adeNavigationGlass()
     .navigationTitle(compactDetailShown ? "Session" : "Import session")
     .navigationBarTitleDisplayMode(.inline)
@@ -379,9 +354,13 @@ struct WorkImportSessionScreen: View {
       if case .sideBySide(let rect) = fold { return rect }
       return nil
     }()
+    // The list and preview share one sorted result and one selection lookup.
+    let visible = visibleSessions
+    let active = activeSession(in: visible)
     let width = proxy.size.width
     // Book: the list is the left page. Flat: desktop's proportions.
     let listWidth = foldRect.map { max(280, $0.minX) } ?? min(420, max(300, width * 0.4))
+    let previewMaxWidth: CGFloat = 680
     let oneRow = foldRect == nil && width >= workImportOneRowControlsMinWidth
     VStack(spacing: 0) {
       if oneRow {
@@ -391,35 +370,39 @@ struct WorkImportSessionScreen: View {
           .padding(.bottom, 10)
         Divider().overlay(ADEKit.rule)
       }
-      HStack(spacing: 0) {
-        VStack(spacing: 0) {
-          if !oneRow {
-            controls(oneRow: false)
-              .padding(.horizontal, 16)
-              .padding(.top, 8)
-              .padding(.bottom, 10)
+      if oneRow && visible.isEmpty {
+        // A single centered state spans the flat display while there is no preview.
+        listContent(visible, selectable: true)
+          .frame(maxWidth: 640)
+      } else {
+        HStack(spacing: 0) {
+          VStack(spacing: 0) {
+            if !oneRow {
+              controls(oneRow: false)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+            }
+            listContent(visible, selectable: true, activeKey: active?.importIdentity)
           }
-          listContent(selectable: true)
-        }
-        .frame(width: listWidth)
-        DuoSeam(axis: .vertical, foldRect: foldRect)
-        previewColumn
+          .frame(width: listWidth)
+          DuoSeam(axis: .vertical, foldRect: foldRect)
+          Group {
+            if let active {
+              sessionPreview(active)
+                .id(active.importIdentity)
+            } else {
+              Color.clear
+            }
+          }
+          .frame(maxWidth: previewMaxWidth)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
       }
     }
-  }
-
-  @ViewBuilder
-  private var previewColumn: some View {
-    if let session = activeSession {
-      sessionPreview(session)
-        .id(session.importIdentity)
-    } else if loading {
-      WorkImportCenterState(systemImage: nil, tint: ADEColor.textMuted, title: "Scanning sessions…", detail: nil, actionTitle: nil, action: nil, showsProgress: true)
-    } else {
-      // Nothing under the filters: the list says why and what to do.
-      Color.clear
-    }
+    // Keep the two columns centered together without moving the physical fold.
+    .frame(maxWidth: foldRect == nil ? listWidth + previewMaxWidth : .infinity)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
   }
 
   // MARK: - Compact: list, then the preview
@@ -434,7 +417,7 @@ struct WorkImportSessionScreen: View {
           .padding(.horizontal, 16)
           .padding(.top, 8)
           .padding(.bottom, 10)
-        listContent(selectable: false)
+        listContent(visibleSessions, selectable: false)
       }
     }
   }
@@ -523,11 +506,24 @@ struct WorkImportSessionScreen: View {
   }
 
   private var laneFilterPicker: some View {
-    WorkImportLaneFilterMenu(
+    let ids = liveLaneIds
+    let origin = originLaneId ?? lane.id
+    var keys = Set<String>()
+    var counts: [String: Int] = [:]
+    var total = 0
+    for session in sessions {
+      let key = session.importLaneBucket(liveLaneIds: ids, originLaneId: origin)
+      keys.insert(key)
+      if matchesProvider(session) {
+        counts[key, default: 0] += 1
+        total += 1
+      }
+    }
+    return WorkImportLaneFilterMenu(
       lanes: activeLanes,
-      scanKeys: scanLaneKeys,
-      counts: laneCounts,
-      totalCount: inProvider.count,
+      scanKeys: keys,
+      counts: counts,
+      totalCount: total,
       selection: $laneFilter
     )
   }
@@ -558,15 +554,16 @@ struct WorkImportSessionScreen: View {
   }
 
   private var providerFilterBar: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
+    let filtered = inLane
+    return ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 2) {
         WorkImportProviderSegment(
           provider: workImportAllProvidersFilter,
-          count: inLane.count,
+          count: filtered.count,
           selected: providerFilter == workImportAllProvidersFilter,
           action: { selectProvider(workImportAllProvidersFilter) }
         )
-        ForEach(providerChips) { chip in
+        ForEach(providerChips(in: filtered)) { chip in
           WorkImportProviderSegment(
             provider: chip.provider,
             count: chip.count,
@@ -591,7 +588,9 @@ struct WorkImportSessionScreen: View {
   // MARK: - List
 
   @ViewBuilder
-  private func listContent(selectable: Bool) -> some View {
+  private func listContent(
+    _ visible: [ExternalSessionSummary], selectable: Bool, activeKey: String? = nil
+  ) -> some View {
     if let sourceError, !remoteLanesLoading {
       WorkImportCenterState(
         systemImage: "desktopcomputer.trianglebadge.exclamationmark",
@@ -610,12 +609,16 @@ struct WorkImportSessionScreen: View {
         actionTitle: "Try again",
         action: { Task { await loadSessions() } }
       )
-    } else if visibleSessions.isEmpty && loading {
-      WorkImportCenterState(systemImage: nil, tint: ADEColor.textMuted, title: "Scanning \(selectedMachine.name)…", detail: nil, actionTitle: nil, action: nil, showsProgress: true)
+    } else if visible.isEmpty && loading {
+      ScrollView {
+        ADELoadingStateView(title: "Scanning \(selectedMachine.name)…")
+      }
+      .defaultScrollAnchor(.center, for: .alignment)
+      .scrollBounceBehavior(.basedOnSize)
     } else if sessions.isEmpty {
       WorkImportCenterState(
         systemImage: "tray",
-        tint: ADEColor.textMuted,
+        tint: ADEColor.accent,
         title: "No sessions found",
         detail: emptyScanDetail,
         actionTitle: scope == "project" ? "Look in all folders" : "Scan again",
@@ -623,19 +626,19 @@ struct WorkImportSessionScreen: View {
           if scope == "project" { scope = "all" } else { Task { await loadSessions() } }
         }
       )
-    } else if visibleSessions.isEmpty {
+    } else if visible.isEmpty {
       emptyFilterState
     } else {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(visibleGroups) { group in
+          ForEach(visibleGroups(in: visible)) { group in
             Text(group.label)
               .font(.footnote.weight(.semibold))
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
               .accessibilityAddTraits(.isHeader)
               .padding(.horizontal, 16)
-              .padding(.top, 14)
-              .padding(.bottom, 4)
+              .padding(.top, 18)
+              .padding(.bottom, 6)
             ForEach(group.rows, id: \.importIdentity) { session in
               let key = session.importIdentity
               Button {
@@ -645,23 +648,24 @@ struct WorkImportSessionScreen: View {
                   session: session,
                   lanes: activeLanes,
                   showsLane: rowsShowLane,
-                  selected: selectable && activeSession?.importIdentity == key,
+                  selected: selectable && activeKey == key,
                   showsChevron: !selectable
                 )
               }
-              .buttonStyle(.plain)
-              .padding(.horizontal, 8)
+              .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
+              .padding(.horizontal, 6)
             }
           }
           if let failedNotice {
             Label(failedNotice, systemImage: "exclamationmark.triangle")
               .font(.caption)
-              .foregroundStyle(ADEColor.warning)
+              .foregroundStyle(ADEColor.warningText)
+              .fixedSize(horizontal: false, vertical: true)
               .padding(.horizontal, 16)
               .padding(.vertical, 12)
           }
         }
-        .padding(.bottom, 16)
+        .padding(.bottom, 32)
       }
       .scrollContentBackground(.hidden)
       .refreshable { await loadSessions() }
@@ -677,20 +681,20 @@ struct WorkImportSessionScreen: View {
     let title = providerName.map { "No \($0) sessions in \(laneFilterName)" } ?? "No sessions in \(laneFilterName)"
     if laneFilter != workImportAllLanesFilter {
       WorkImportCenterState(
-        systemImage: "tray", tint: ADEColor.textMuted, title: title, detail: nil,
+        systemImage: "line.3.horizontal.decrease", tint: ADEColor.accent, title: title, detail: "",
         actionTitle: "Show all lanes",
         action: { laneFilter = workImportAllLanesFilter }
       )
     } else if scope == "project" {
       WorkImportCenterState(
-        systemImage: "tray", tint: ADEColor.textMuted, title: title,
+        systemImage: "tray", tint: ADEColor.accent, title: title,
         detail: "\(selectedMachine.name) may have \(providerName ?? "other") sessions in folders outside this project.",
         actionTitle: "Look in all folders",
         action: { scope = "all" }
       )
     } else {
       WorkImportCenterState(
-        systemImage: "tray", tint: ADEColor.textMuted, title: title, detail: nil,
+        systemImage: "line.3.horizontal.decrease", tint: ADEColor.accent, title: title, detail: "",
         actionTitle: "Show all agents",
         action: { selectProvider(workImportAllProvidersFilter) }
       )
@@ -1167,45 +1171,23 @@ private struct WorkImportSessionGroup: Identifiable {
 
 /// A centered empty/error state with one way forward, never a dead end.
 private struct WorkImportCenterState: View {
-  let systemImage: String?
+  let systemImage: String
   let tint: Color
   let title: String
-  let detail: String?
-  let actionTitle: String?
-  let action: (() -> Void)?
-  var showsProgress = false
+  let detail: String
+  let actionTitle: String
+  let action: () -> Void
 
   var body: some View {
-    VStack(spacing: 8) {
-      if showsProgress {
-        ProgressView()
-          .controlSize(.regular)
-      } else if let systemImage {
-        Image(systemName: systemImage)
-          .font(.title3)
-          .foregroundStyle(tint)
-          .accessibilityHidden(true)
-      }
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(showsProgress ? ADEColor.textSecondary : ADEColor.textPrimary)
-        .multilineTextAlignment(.center)
-      if let detail {
-        Text(detail)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if let actionTitle, let action {
+    ScrollView {
+      ADEEmptyStateView(symbol: systemImage, title: title, message: detail, tint: tint) {
         Button(actionTitle, action: action)
           .buttonStyle(ADEKitButtonStyle())
-          .padding(.top, 6)
       }
+      .padding(16)
     }
-    .frame(maxWidth: 360)
-    .padding(.horizontal, 24)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .defaultScrollAnchor(.center, for: .alignment)
+    .scrollBounceBehavior(.basedOnSize)
   }
 }
 

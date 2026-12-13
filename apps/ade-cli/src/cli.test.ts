@@ -2888,10 +2888,78 @@ describe("daex secrets exec exit code", () => {
     }
   });
 
+  it("refuses any selector it does not know before --, so a typo never injects every secret", () => {
+    const stepArgs = (argv: string[]) => {
+      const plan = expectExecutePlan(buildCliPlan(argv));
+      return (plan.steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
+    };
+    expect(() => buildCliPlan(["secrets", "exec", "--only", "STRIPE", "--", "npm", "test"])).toThrow(/unknown option --only.*--env/);
+    expect(() => buildCliPlan(["secrets", "exec", "STRIPE", "--", "npm", "test"])).toThrow(/unexpected "STRIPE"/);
+    expect(() => buildCliPlan(["secrets", "exec", "--env", ",", "--", "npm", "test"])).toThrow(/needs a secret name/);
+    // After `--` every word is the command's own, flags included.
+    expect(stepArgs(["secrets", "exec", "--env", "A,B", "--name", "C", "--", "node", "--only", "-x"])).toMatchObject({
+      command: ["node", "--only", "-x"],
+      names: ["A", "B", "C"],
+    });
+    expect(stepArgs(["secrets", "exec", "--", "npm", "test"])).not.toHaveProperty("names");
+    expect(() => buildCliPlan(["secrets", "exec", "--env", "A", "--env=", "--", "npm", "test"])).toThrow(/needs a secret name/);
+    // A global value flag must not swallow the selector after it.
+    expect(() => parseCliArgs(["secrets", "exec", "--workspace-root", "--env=STRIPE", "--", "node", "app.js"])).toThrow(/--workspace-root needs a value/);
+  });
+
   it("caps --timeout at the brain's 60 minutes and says so", () => {
     const capped = buildCliPlan(["secrets", "exec", "--timeout", "90m", "--", "npm", "test"]);
     expect(capped).toMatchObject({ kind: "execute", progressNotice: expect.stringContaining("60 minutes") });
     expect(JSON.stringify(capped.kind === "execute" ? capped.steps : null)).toContain(`"timeoutMs":${60 * 60_000}`);
     expect(buildCliPlan(["secrets", "exec", "--timeout", "30m", "--", "npm", "test"])).not.toHaveProperty("progressNotice");
+  });
+});
+
+describe("write commands that publish or destroy", () => {
+  it("lands on the issue or PR named, and never reads text, a typo or a missing value as consent or \"remove every label\"", () => {
+    const saved = process.env.ADE_LINEAR_ISSUE_IDS;
+    process.env.ADE_LINEAR_ISSUE_IDS = "ENG-11";
+    try {
+      const argsList = (argv: string[]) =>
+        (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { argsList: unknown[] } } }).params.arguments.argsList;
+      expect(argsList(["linear", "comment", "ENG-22", "--message", "body", "--allow-public"])).toEqual(["ENG-22", "body", { allowPublic: true }]);
+      expect(argsList(["linear", "comment", "done"])).toEqual(["ENG-11", "done"]);
+      // After `--` it is text, never consent.
+      expect(argsList(["linear", "comment", "--issue-id", "ENG-22", "--", "--allow-public", "is", "a", "flag"])).toEqual(["ENG-22", "--allow-public is a flag"]);
+    } finally {
+      if (saved === undefined) delete process.env.ADE_LINEAR_ISSUE_IDS; else process.env.ADE_LINEAR_ISSUE_IDS = saved;
+    }
+    expect(() => buildCliPlan(["prs", "labels", "set", "123", "--lable=feature"])).toThrow(/unknown option --lable=feature/);
+    expect(() => buildCliPlan(["prs", "labels", "set", "123"])).toThrow(/--clear/);
+    expect(() => buildCliPlan(["prs", "create", "--lane", "l1", "--label", "--draft"])).toThrow(/--label needs a label name/);
+    const labelArgs = (argv: string[]) =>
+      (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
+    expect(labelArgs(["prs", "labels", "add", "--label", "88", "123"])).toMatchObject({ prId: "123", labels: ["88"] });
+    expect(labelArgs(["prs", "labels", "set", "123", "--clear"])).toMatchObject({ prId: "123", labels: [] });
+    expect(() => buildCliPlan(["prs", "labels", "set", "123", "ready", "--arg-json", "labels=[]"])).toThrow(/not --arg/);
+  });
+});
+
+describe("shell start option terminator isolation", () => {
+  it("does not parse --profile or --provider after -- as DAEX tracked-CLI launch flags", () => {
+    const plan = buildCliPlan(["shell", "start", "--wait", "--", "daex", "asc", "profiles", "list", "--profile", "appstore", "--provider", "codex"]);
+    expect(plan.kind).toBe("execute");
+    if (plan.kind === "execute") {
+      expect(plan.label).toBe("shell start");
+      const createStep = plan.steps[plan.steps.length - 1]!;
+      const params = typeof createStep.params === "function"
+        ? createStep.params({ lanes: [{ id: "lane-primary", laneType: "primary" }] })
+        : createStep.params;
+      expect(params).toMatchObject({
+        arguments: {
+          domain: "pty",
+          action: "create",
+          args: expect.objectContaining({
+            toolType: "shell",
+            startupCommand: "daex asc profiles list --profile appstore --provider codex",
+          }),
+        },
+      });
+    }
   });
 });

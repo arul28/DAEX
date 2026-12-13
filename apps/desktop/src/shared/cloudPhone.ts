@@ -65,7 +65,7 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
  * the spending guard; `build` refuses where builds need the phone, and
  * `release` on the Free plan.
  */
-export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildLog"] as const;
+export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildUnsignedIpa", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
 export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", "extend", "tunnelStatus", "tunnelStop", "expoStatus", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
@@ -227,4 +227,11 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
    * the viewer or another machine shows only after this brain's next fold.
    */
   fold?: CloudPhoneFold | null;
+  /** Active daily Cloud iPhone spend cap in minutes/day (UTC) for this project/lane, when configured. */
+  dailyCapMinutes?: number | null;
 };
+
+/** A cloud build's configuration: any the project defines (Debug, Release, its own), as a plain name a build command can carry. */
+export const CLOUD_BUILD_CONFIGURATION = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
+/** An Xcode version a cloud build may ask for (`27.2`). */
+export const CLOUD_XCODE_VERSION = /^\d{2}\.\d$/;

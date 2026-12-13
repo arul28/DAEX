@@ -17,6 +17,11 @@
 //   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform darwin --auto
 //   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform win32 --auto
 //   node scripts/release-tools/rollout-rings.mjs clear-layer-offer beta founder --platform darwin --no-auto
+//   node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder 1.2.145-beta.2
+//   node scripts/release-tools/rollout-rings.mjs health --track beta
+//   node scripts/release-tools/rollout-rings.mjs policy --track beta --auto-brake on --auto-promote off
+//   node scripts/release-tools/rollout-rings.mjs evaluate --track beta          (dry run)
+//   node scripts/release-tools/rollout-rings.mjs evaluate --track beta --apply
 
 import fs from "node:fs";
 import path from "node:path";
@@ -39,7 +44,24 @@ const USAGE = `Usage: node scripts/release-tools/rollout-rings.mjs <command> [ar
 
 Commands:
   status [--app daex] [--json]
-      Show active ring pins, account assignments, halts, revocations, and pinned tags.
+      Show active ring pins, account assignments, halts, revocations, rollout policy
+      (observe vs active), auto-brake revocations, and pinned tags.
+
+  health [version] [--track beta|stable] [--json]
+      Unique-machine update health check-ins (healthy / rolled back / failed) per ring and
+      platform, top failure reasons, auto-brake status, and promotion readiness. Without a
+      version: every version pinned on the track.
+
+  policy [--track beta|stable] [--auto-brake on|off] [--auto-promote on|off]
+         [--min-failures N] [--failure-rate 0.1] [--founder-single-failure on|off]
+         [--founder-min-healthy N] [--founder-soak-hours H]
+         [--friends-min-healthy N] [--friends-soak-hours H]
+      Show (no setting flags) or change the auto-brake / auto-promotion policy of a track.
+      Both start off (observe-only): nothing is revoked or promoted until turned on.
+
+  evaluate [--track beta|stable] [--apply]
+      One auto-brake + auto-promotion pass now. A dry run unless --apply; even with --apply,
+      each part acts only when its policy switch is on.
 
   pinned-tags [--app daex|*] [--json]
       Print every version/tag currently pinned in update_rings (for CI prune exemptions).
@@ -74,8 +96,14 @@ Commands:
   set-layer-offer <stable|beta> <ring> <version> [--platform darwin|win32] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
       Offer the signed JS layers of GitHub tag v<version> to a ring's pin (never 'default'). Downloads
       layer-release.json and checks its Ed25519 signature against the baked keys first. --auto marks
-      the pin so the release pipeline may replace the offer with each new release; --only-if-auto
-      changes only pins already marked (what the pipeline runs).
+      the pin so the release pipeline (sync-auto-ring) moves it to each new release; --only-if-auto
+      changes only pins already marked.
+
+  sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name] [--app daex]
+      What the release pipeline runs. If the ring (never 'default') has a pin marked --auto, moves it to
+      GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
+      and its automatic layer offer. Never moves a pin to an older version. Against a server without this
+      route it falls back to set-layer-offer --only-if-auto.
 
   clear-layer-offer <stable|beta> <ring> [--platform darwin|win32] [--no-auto] [--app daex]
       Remove a ring pin's layer offer (--no-auto also clears the auto mark).
@@ -151,9 +179,18 @@ const VALUE_FLAGS = new Set([
   "reason",
   "track",
   "ring",
+  "auto-brake",
+  "auto-promote",
+  "min-failures",
+  "failure-rate",
+  "founder-single-failure",
+  "founder-min-healthy",
+  "founder-soak-hours",
+  "friends-min-healthy",
+  "friends-soak-hours",
 ]);
 
-const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto"]);
+const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto", "apply"]);
 
 export function parseCliArgs(argv) {
   const positionals = [];
@@ -213,7 +250,9 @@ async function apiCall(origin, token, method, routePath, body) {
   }
   if (!response.ok) {
     const detail = parsed?.error?.message ?? parsed?.error ?? text ?? `HTTP ${response.status}`;
-    throw new Error(`${method} ${routePath} failed (${response.status}): ${detail}`);
+    const error = new Error(`${method} ${routePath} failed (${response.status}): ${detail}`);
+    error.status = response.status;
+    throw error;
   }
   return parsed;
 }
@@ -316,6 +355,82 @@ export async function buildLayerOffer(
   };
 }
 
+function onOff(raw, flag) {
+  const value = String(raw).trim().toLowerCase();
+  if (["on", "true", "1", "yes"].includes(value)) return true;
+  if (["off", "false", "0", "no"].includes(value)) return false;
+  throw new Error(`--${flag} must be on or off.`);
+}
+
+function toMs(raw, flag) {
+  const hours = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+  // The server checks milliseconds; say what is wrong in the hours the flag takes.
+  if (!Number.isFinite(hours) || hours < 0) throw new Error(`--${flag} must be a number of hours.`);
+  return Math.round(hours * 60 * 60 * 1000);
+}
+
+/**
+ * The `POST /updates/admin/policy` patch for the `policy` command's flags
+ * (empty: only show). Converts types only; the server checks the ranges and
+ * its 400 message says what is wrong.
+ */
+export function buildPolicyPatch(flags) {
+  const patch = {};
+  if (flags["auto-brake"] !== undefined) patch.autoBrakeEnabled = onOff(flags["auto-brake"], "auto-brake");
+  if (flags["auto-promote"] !== undefined) patch.autoPromoteEnabled = onOff(flags["auto-promote"], "auto-promote");
+  if (flags["founder-single-failure"] !== undefined) {
+    patch.brakeFounderSingleFailure = onOff(flags["founder-single-failure"], "founder-single-failure");
+  }
+  if (flags["min-failures"] !== undefined) patch.brakeMinFailures = Number(flags["min-failures"]);
+  if (flags["failure-rate"] !== undefined) patch.brakeFailureRate = Number(flags["failure-rate"]);
+  if (flags["founder-min-healthy"] !== undefined) patch.founderMinHealthy = Number(flags["founder-min-healthy"]);
+  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = toMs(flags["founder-soak-hours"], "founder-soak-hours");
+  if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = Number(flags["friends-min-healthy"]);
+  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = toMs(flags["friends-soak-hours"], "friends-soak-hours");
+  return patch;
+}
+
+const hours = (ms) => `${Math.round((ms / 3_600_000) * 10) / 10}h`;
+
+function policyLine(policy) {
+  const brake = policy.autoBrakeEnabled ? "ACTIVE" : "observe";
+  const promote = policy.autoPromoteEnabled ? "ACTIVE" : "observe";
+  return `[${policy.track}] auto-brake ${brake} (>= ${policy.brakeMinFailures} failing & >= ${Math.round(policy.brakeFailureRate * 100)}%`
+    + `${policy.brakeFounderSingleFailure ? ", any founder failure" : ""}), auto-promote ${promote}`
+    + ` (founder ${policy.founderMinHealthy} healthy/${hours(policy.founderMinSoakMs)}, friends ${policy.friendsMinHealthy} healthy/${hours(policy.friendsMinSoakMs)})`;
+}
+
+function stageLine(stage) {
+  const versions = `${stage.sourceVersion ?? "-"} -> ${stage.targetVersion ?? "-"}`;
+  const detail = stage.blockers.length ? ` [${stage.blockers.join(", ")}]` : "";
+  return `${stage.fromRing} -> ${stage.toRing}: ${stage.status} (${versions}; ${stage.healthy}/${stage.minHealthy} healthy, ${stage.failing} failing)${detail}`;
+}
+
+function countsLine(counts) {
+  return `${counts.healthy} healthy, ${counts.rolledBack} rolled back, ${counts.failed} failed (${counts.machines} machines)`;
+}
+
+function printHealth(data) {
+  console.log(`Update Health (app: ${data.appId}, track: ${data.track})`);
+  console.log(`  ${policyLine(data.policy)}`);
+  if (!data.versions?.length) console.log("  (no versions pinned on this track)");
+  for (const version of data.versions ?? []) {
+    console.log("");
+    console.log(`${version.version}: ${countsLine(version.total)}`);
+    for (const [ring, counts] of Object.entries(version.byRing ?? {})) console.log(`  ring ${ring.padEnd(10)} ${countsLine(counts)}`);
+    for (const [platform, counts] of Object.entries(version.byPlatform ?? {})) console.log(`  ${platform.padEnd(15)} ${countsLine(counts)}`);
+    if (version.topFailureReasons?.length) {
+      console.log(`  top failures: ${version.topFailureReasons.map((r) => `${r.reason} (${r.machines})`).join(", ")}`);
+    }
+    for (const brake of version.brakes ?? []) {
+      if (brake.status !== "ok") console.log(`  brake ${brake.platform}: ${brake.status}${brake.reason ? ` — ${brake.reason}` : ""}`);
+    }
+  }
+  console.log("");
+  console.log("Promotion readiness:");
+  for (const stage of data.promotions ?? []) console.log(`  ${stageLine(stage)}`);
+}
+
 function printStatus(data) {
   console.log(`Rollout Rings Status (app: ${data.appId})`);
   console.log("");
@@ -359,6 +474,18 @@ function printStatus(data) {
     }
   }
   console.log("");
+  console.log("Rollout Policy:");
+  for (const policy of data.rolloutPolicies ?? []) console.log(`  ${policyLine(policy)}`);
+  if (!data.rolloutPolicies?.length) console.log("  (server has no rollout policy yet)");
+  const brakes = data.autoBrakes ?? [];
+  if (brakes.length) {
+    console.log("");
+    console.log("Auto-Brake Alerts:");
+    for (const brake of brakes) {
+      console.log(`  [${brake.track}] ${brake.version} (${brake.platform}) — ${brake.reason}${brake.stillRevoked ? "" : " (unrevoked by owner)"}`);
+    }
+  }
+  console.log("");
   console.log(`Pinned Tags (${data.pinnedTags?.length ?? 0}): ${(data.pinnedTags ?? []).join(", ") || "(none)"}`);
 }
 
@@ -366,6 +493,38 @@ const COMMANDS = {
   status: async ({ call, appId }) => {
     const data = await call("GET", `/updates/admin/status?appId=${encodeURIComponent(appId)}`);
     return { data, print: () => printStatus(data) };
+  },
+  health: async ({ call, appId, args, flags }) => {
+    const [version] = args;
+    const track = flags.track ?? "beta";
+    const query = `appId=${encodeURIComponent(appId)}&track=${encodeURIComponent(track)}${version ? `&version=${encodeURIComponent(version)}` : ""}`;
+    const data = await call("GET", `/updates/admin/health?${query}`);
+    return { data, print: () => printHealth(data) };
+  },
+  policy: async ({ call, appId, flags }) => {
+    const track = flags.track ?? "beta";
+    const patch = buildPolicyPatch(flags);
+    const data = Object.keys(patch).length
+      ? await call("POST", "/updates/admin/policy", { appId, track, ...patch })
+      : await call("GET", `/updates/admin/policy?appId=${encodeURIComponent(appId)}&track=${encodeURIComponent(track)}`);
+    return {
+      data,
+      print: () => console.log(`${Object.keys(patch).length ? "Updated" : "Current"} rollout policy (${appId}): ${policyLine(data.policy)}`),
+    };
+  },
+  evaluate: async ({ call, appId, flags }) => {
+    const track = flags.track ?? "beta";
+    const data = await call("POST", "/updates/admin/evaluate-rollouts", { appId, track, dryRun: !flags.apply });
+    return {
+      data,
+      print: () => {
+        console.log(`${data.dryRun ? "Dry run" : "Evaluated"} (${appId}): ${policyLine(data.policy)}`);
+        const brakes = (data.brakes ?? []).filter((brake) => brake.status !== "ok");
+        if (!brakes.length) console.log("  auto-brake: nothing over the thresholds");
+        for (const brake of brakes) console.log(`  brake ${brake.version} (${brake.platform}): ${brake.status}${brake.reason ? ` — ${brake.reason}` : ""}`);
+        for (const stage of data.promotions ?? []) console.log(`  ${stageLine(stage)}`);
+      },
+    };
   },
   "pinned-tags": async ({ call, appId }) => {
     const data = await call("GET", `/updates/admin/pinned-tags?appId=${encodeURIComponent(appId)}`);
@@ -465,6 +624,37 @@ const COMMANDS = {
           ? `Offered layers ${layerOffer.version} (seq ${layerOffer.seq}, ${layerOffer.kind}) on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ")}).`
           : `No pin of [${track}] ring '${ringName}' is marked for automatic layer offers; nothing changed.`,
       ),
+    };
+  },
+  "sync-auto-ring": async ({ call, appId, args, flags }) => {
+    const [track, ringName, version] = args;
+    if (!track || !ringName || !version) throw new Error("Usage: sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name]");
+    if (ringName === "default") throw new Error("Automatic ring sync is ring-only; the default ring never moves on its own.");
+    const repo = flags.repo ?? DEFAULT_REPO;
+    const layerOffer = await buildLayerOffer(repo, version);
+    const platforms = await buildGithubPlatforms(repo, version);
+    let data;
+    let fellBack = false;
+    try {
+      data = await call("POST", "/updates/admin/sync-auto-ring", { appId, track, ringName, targetVersion: version, platforms, layerOffer });
+    } catch (error) {
+      // A server deployed before this route: keep at least the offer moving.
+      if (error?.status !== 404) throw error;
+      fellBack = true;
+      const offered = await call("POST", "/updates/admin/set-layer-offer", { appId, track, ringName, layerOffer, onlyIfAuto: true });
+      data = { ok: true, pinned: [], changed: offered.changed ?? [] };
+    }
+    return {
+      data: { ...data, fellBack },
+      print: () => {
+        if (fellBack) console.log("Server has no sync-auto-ring route yet; moved only the layer offer.");
+        if (!data.pinned.length && !data.changed.length) {
+          console.log(`[${track}] ring '${ringName}' has no pin marked for automatic layer offers, or is already at ${version} or newer; nothing changed.`);
+          return;
+        }
+        if (data.pinned.length) console.log(`Pinned ${version} on [${track}] ring '${ringName}' (${data.pinned.map((p) => `${p.platform} from ${p.fromVersion}`).join(", ")}).`);
+        if (data.changed.length) console.log(`Offered layers ${layerOffer.version} (seq ${layerOffer.seq}, ${layerOffer.kind}) on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ")}).`);
+      },
     };
   },
   "clear-layer-offer": async ({ call, appId, args, flags }) => {

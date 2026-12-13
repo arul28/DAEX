@@ -180,6 +180,7 @@ import {
   type ExternalSessionProvider,
   type ExternalSessionSummary,
   type ComputerUseArtifactOwner,
+  type ComputerUseArtifactRecord,
   type LaneCreator,
   type LaneLinearIssue,
   type LaneLinearIssueLink,
@@ -1402,6 +1403,11 @@ const TOOL_SPECS: ToolSpec[] = [
         body: { type: "string" },
         draft: { type: "boolean", default: false },
         closeLinearIssueOnMerge: { type: "boolean", default: true },
+        labels: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          description: "Labels to add once the PR exists. The PR is made even if GitHub refuses them; `labelsError` says why.",
+        },
         sessionId: { type: "string", minLength: 1 },
         allowDirtyWorktree: {
           type: "boolean",
@@ -3625,15 +3631,28 @@ async function prepareRemoteWorkShell(
   const remoteWork = ptyArgs.remoteWork as Record<string, unknown>;
   const command = typeof ptyArgs.startupCommand === "string" ? ptyArgs.startupCommand.trim() : "";
   // The command's argv when the caller had one (`-- npm test`): rendered here,
-  // for this machine's shell.
-  const argv = Array.isArray(remoteWork.argv)
-    && remoteWork.argv.length > 0
-    && remoteWork.argv.length <= 1_000
-    && remoteWork.argv.every((part) => typeof part === "string")
-    ? remoteWork.argv as string[]
-    : null;
+  // for this machine's shell. Reject oversized, null, or malformed argv explicitly so
+  // an argv-based request can never downgrade silently to a POSIX shell string (#34).
+  let argv: string[] | null = null;
+  if ("argv" in remoteWork && remoteWork.argv !== undefined) {
+    if (
+      !Array.isArray(remoteWork.argv)
+      || remoteWork.argv.length === 0
+      || !remoteWork.argv.every((part) => typeof part === "string" && !part.includes("\0"))
+      || (remoteWork.argv[0] as string).trim().length === 0
+    ) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv must be a non-empty array of NUL-free strings with a non-empty executable.", { code: "invalid_argv" });
+    }
+    if (remoteWork.argv.length > 1_000) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv exceeds the 1,000-argument limit.", { code: "argv_too_long" });
+    }
+    if (remoteWork.exitWhenDone !== true) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Structured remoteWork.argv requires exitWhenDone: true.", { code: "invalid_argv" });
+    }
+    argv = remoteWork.argv as string[];
+  }
   let launch: Record<string, unknown> = command ? { startupCommand: command } : {};
-  if (remoteWork.exitWhenDone === true && command) {
+  if (remoteWork.exitWhenDone === true && (argv || command)) {
     let preferredShellPath: string | null = null;
     try {
       const settings = await runtime.ptyService.getShellSettings();
@@ -4504,7 +4523,7 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
  * (`build`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend", "buildUnsignedIpa"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -5501,30 +5520,62 @@ export function scopeTrustedChatlessMacDesktopAdeActionArgs(
 /** `ios_simulator` reads an agent may make without a lane: listings and status. */
 const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
+  "listPhysicalDevices",
+  "expoCheckPhysicalCompat",
+  "shareCrashes",
   "listLaunchTargets",
   "deviceList",
   "getStreamStatus",
   // Machine-wide: Xcode's DerivedData belongs to the Mac, not a lane.
   "derivedDataList",
+  // Local/peer Mac release works both inside a lane worktree and from a standalone project root.
+  "release",
 ]);
 
-function appleMissingLaneMessage(action: string): string | null {
-  return APPLE_LANE_FREE_ACTIONS.has(action)
-    ? null
-    : `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
+/**
+ * Actions that need no lane when they name a folder (`projectRoot`): the
+ * folder is the project, and the service checks it is the agent's own lane or
+ * a folder outside this project (`daex expo skills <standalone folder>`).
+ */
+const APPLE_FOLDER_SCOPED_ACTIONS: ReadonlySet<string> = new Set(["expoSkillsSync"]);
+
+function appleMissingLaneMessage(action: string, args: Record<string, unknown> = {}): string | null {
+  if (APPLE_LANE_FREE_ACTIONS.has(action)) return null;
+  if (APPLE_FOLDER_SCOPED_ACTIONS.has(action) && typeof args.projectRoot === "string" && args.projectRoot.trim()) return null;
+  return `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
+}
+
+/**
+ * An agent caller on this computer: not a chat on another machine
+ * (`remote:<device>:<chat>`) and not an outside AI app through DAEX MCP. Only
+ * such a caller may name an Apple or Expo folder outside its lane (a person's
+ * own app folder, `resolveAppleNamedFolder`): it can read that folder from its
+ * own shell anyway, and a caller from elsewhere must not read this one's.
+ */
+function isAgentCallerOnThisComputer(session: SessionState): boolean {
+  if (session.identity.remoteMcpConnectionId) return false;
+  const caller = resolveCallerContext(session);
+  return [session.identity.chatSessionId, caller.chatSessionId, caller.callerId]
+    .every((id) => parseForeignCallerSessionId(id) === null);
 }
 
 function withAppleAgentCaller(
+  session: SessionState,
   rest: Record<string, unknown>,
   laneId: string | null,
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
+  // `localCaller` is set here, never taken from the caller.
+  const { localCaller: _callerSupplied, ...args } = rest;
   return {
-    ...rest,
+    ...args,
     ...(laneId ? { laneId } : {}),
     ...(callerChatSessionId ? { chatSessionId: callerChatSessionId } : {}),
     agentCaller: true,
+    ...(isAgentCallerOnThisComputer(session) ? { localCaller: true } : {}),
   };
 }
 
@@ -5602,9 +5653,9 @@ export function scopeAppleAdeActionArgs(
     method,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
     device: "Apple device",
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, callerChatSessionId ?? null);
+  return withAppleAgentCaller(session, rest, laneId, callerChatSessionId ?? null);
 }
 
 /**
@@ -5623,9 +5674,9 @@ export async function scopeUnboundAppleAdeActionArgs(
     method: `run_ade_action:ios_simulator.${action}`,
     callerRoot: callerRootRaw,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, null);
+  return withAppleAgentCaller(session, rest, laneId, null);
 }
 
 /** `android_emulator` actions about the machine, not a lane: status, the AVD list and the SDK setup. */
@@ -7519,6 +7570,13 @@ async function runTool(args: {
       : baseObjectArgs;
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
+    // `localCaller` (may name an Apple folder outside its lane) is set only by
+    // the agent scoping below (`withAppleAgentCaller`), never by any caller:
+    // not a person's client, not an outside AI app at the cto role.
+    if (domain === "ios_simulator" && "localCaller" in scopedObjectArgs) {
+      const { localCaller: _claimed, ...appleArgs } = scopedObjectArgs;
+      scopedObjectArgs = appleArgs;
+    }
     // `terminal.write { fromUser }` claims an agent's shell for the person (it is
     // then never auto-archived). Only a user client may say that.
     if (domain === "terminal" && action === "write" && "fromUser" in scopedObjectArgs && !isUserClientSession(session)) {
@@ -7761,6 +7819,16 @@ async function runTool(args: {
       const chatSessionId = stampedChatSessionIdOf(session, callerCtx)
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
+      const callerIsPerson = mayUseUserOnlyActions(session) && !chatSessionId;
+      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `build`, `release`).
+      if (!callerIsPerson && (action === "extend" || action === "build" || action === "release")) {
+        const ceiling = chatSessionId
+          ? runtime.agentChatService?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null
+          : null;
+        if (ceiling === "plan") {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "This chat is in plan mode, so it doesn't use the DAEX Cloud iPhone.");
+        }
+      }
       scopedObjectArgs = { ...phoneArgs, ...(chatSessionId ? { approval: { chatSessionId } } : {}) };
     }
     if (domain === "chat" && CROSS_MACHINE_MOVE_ACTIONS.has(action)) {
@@ -10045,6 +10113,13 @@ async function runTool(args: {
     ) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "The requested proof owner is not authorized for this caller.");
     }
+    // The stored file on this host, for rows the caller may already see. The
+    // broker confines it to the project's artifacts folder; a missing file or
+    // a hosted URL gets no path.
+    const withFilePath = <T extends ComputerUseArtifactRecord>(artifact: T): T & { filePath?: string } => {
+      const filePath = runtime.computerUseArtifactBrokerService.resolveArtifactFilePath(artifact);
+      return filePath && fs.existsSync(filePath) ? { ...artifact, filePath } : artifact;
+    };
     // Named ids are read one by one, so an old item is not lost behind the
     // newest `limit` (`ade proof publish` posts the items the agent names).
     const requestedIds = Array.isArray(toolArgs.artifactIds)
@@ -10080,7 +10155,8 @@ async function runTool(args: {
         scope: { projectWide: false, owners: owners.map((owner) => ({ kind: owner.kind, id: owner.id })) },
         artifacts: [...artifacts.values()]
           .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-          .slice(0, limit),
+          .slice(0, limit)
+          .map(withFilePath),
       };
     }
     return {
@@ -10099,7 +10175,7 @@ async function runTool(args: {
           // Same exclusion as the scoped branch above, for the same reason.
           ...PROOF_LISTING_ARTIFACT_FILTER,
           limit: asNumber(toolArgs.limit, 50),
-        })),
+        }).map(withFilePath)),
     };
   }
 
@@ -10649,6 +10725,9 @@ async function runTool(args: {
     const draft = asBoolean(toolArgs.draft, false);
     const allowDirtyWorktree = asBoolean(toolArgs.allowDirtyWorktree, false);
     const includeAdeLink = typeof toolArgs.includeAdeLink === "boolean" ? toolArgs.includeAdeLink : undefined;
+    const labels = [...new Set((Array.isArray(toolArgs.labels) ? toolArgs.labels : [])
+      .map((label) => (typeof label === "string" ? label.trim() : ""))
+      .filter(Boolean))];
     // The authenticated chat identity is authoritative: an agent must not be
     // able to forge `sessionId` and link this PR to an unrelated chat. Only
     // fall back to the tool argument when the caller has no chat identity.
@@ -10673,7 +10752,21 @@ async function runTool(args: {
       }
       throw error;
     });
-    return { pr, ...prLinkUrls(pr) };
+    // After the PR exists, so a refused label says so instead of a silent log
+    // line, and never costs the PR.
+    let labelsError: string | null = null;
+    if (labels.length) {
+      try {
+        await prSvc.addLabels({ prId: pr.id, labels });
+      } catch (error) {
+        labelsError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    return {
+      pr,
+      ...prLinkUrls(pr),
+      ...(labels.length ? (labelsError ? { labelsError } : { labels }) : {}),
+    };
   }
 
   if (name === "pr_update_title") {

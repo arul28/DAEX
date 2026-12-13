@@ -9,6 +9,7 @@ import { ADE_CLOUD_NAME, CloudMark } from "../remoteTargets/cloudBrand";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { CloudDashboard } from "./cloudDashboard/CloudDashboard";
 import "./cloudDashboard/cloudDashboard.css";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 function errorText(error: unknown, fallback: string): string {
@@ -52,11 +53,12 @@ export function CloudSection() {
     }
   }, [bridge]);
 
+  const pageShown = useProjectPageShown();
   useEffect(() => {
-    if (enabled) void load();
-  }, [enabled, load]);
+    if (enabled && pageShown) void load();
+  }, [enabled, load, pageShown]);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !pageShown) return;
     const off = bridge?.onStatusChanged?.(() => { void load(); });
     const onFocus = () => { void load(); };
     window.addEventListener("focus", onFocus);
@@ -64,7 +66,7 @@ export function CloudSection() {
       off?.();
       window.removeEventListener("focus", onFocus);
     };
-  }, [bridge, enabled, load]);
+  }, [bridge, enabled, load, pageShown]);
 
   if (!enabled) return null;
   if (!bridge) {

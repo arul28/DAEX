@@ -410,6 +410,14 @@ export function createLinearIssueTracker(args: {
       return args.client.updateComment(commentId, body);
     },
 
+    fetchIssueGithubSync(issueId) {
+      return args.client.fetchIssueGithubSync(issueId);
+    },
+
+    fetchCommentGithubSync(commentId) {
+      return args.client.fetchCommentGithubSync(commentId);
+    },
+
     addLabel(issueId, labelName) {
       return args.client.addLabel(issueId, labelName);
     },

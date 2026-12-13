@@ -22,7 +22,7 @@ access, credits and limits; clients only show the answer.
 | `apps/account-directory/src/cloud/phoneViewerPage.ts`, `phoneBeta.ts` | Revyl's viewer page; the beta list and its owner route. |
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds one phone token in memory); what a build uploads; the `.zip` an app is registered from. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `cloudPhoneEligibility.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds per-slot phone tokens, lazy archive packing, and per-slot stop/launch isolation); ability-based eligibility and daily spend-cap enforcement; what a build uploads; the `.zip` an app is registered from. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
@@ -498,7 +498,9 @@ daex apple launch --machine cloud   # one command on the phone
   chords), `pinch <scale> --label|x y` (a phone with `pinch`), `snapshot --full`
   (NoMac saves the whole tree as a file link; Revyl lists elements off the
   screen too), `uninstall --bundle-id`,
-  `swipe`/`scroll`, `button home`, `wait-for-element` (up to 30 s).
+  `swipe`/`scroll`, `button home`, `wait-for-element` (up to 30 s; `--exact`
+  needs the whole label, polled by DAEX, so a Fast Refresh check cannot pass
+  on the old text).
 - `screenshot [--out]` files a PNG to proof (`--no-proof` skips; `--out` must be
   inside the project or temp folder). `record start|stop` answers an MP4 link
   valid 7 days.
@@ -607,7 +609,16 @@ daex apple launch --machine cloud   # one command on the phone
   from the session `build.app_upload` gave that digest. Past it the install is refused (429 `app_upload_limit`) and
   never sent through a runner instead. A lookup of an app sent before adds
   no D1 work at all. Registered apps are kept, not deleted after install, so
-  a hot app (Expo Go of one SDK) stays a one-call install.
+  a hot app (Expo Go of one SDK) stays a one-call install. On NoMac the
+  `.tar.gz` unpacks into its own folder, `app-<appDigest>`, read before and
+  right after the pack; an app rebuilt in between gets its archive's own
+  folder. (NoMac's fetch writes only what changed, so a shared folder kept an
+  earlier build's files.) NoMac stores that folder as `upload_<first 32 hex of
+  sha-256(name)>`; either name is accepted, both bound to the app's contents. The
+  `.app` the phone answers is used only inside that folder (`.` parts ignored,
+  `..` refused) and under the bundle's own name, and an install that reports
+  another bundle id fails. Archives are packed only when a driver asks and removed after,
+  whichever way the install ends; an Expo preview stopped mid-pack sends nothing.
 - `open-url`, `logs [--grep] [--since] [--wait-for] [--crashes]`,
   `test [--scheme] [--only]`.
 - `act "<step>" …` sends steps in the screen's words: `tap "Label"`, `tap #id`,

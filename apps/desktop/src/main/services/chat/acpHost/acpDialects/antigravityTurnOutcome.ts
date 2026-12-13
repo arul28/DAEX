@@ -223,14 +223,22 @@ function antigravityTurnFailure(
  * Taken before a prompt: notes where the session log ends, and returns the
  * check that reads what the prompt added. Never throws.
  */
+function antigravityCliDirForEnv(env?: NodeJS.ProcessEnv): string {
+  const envHome = process.platform === "win32"
+    ? env?.USERPROFILE?.trim() || env?.HOME?.trim()
+    : env?.HOME?.trim();
+  return envHome ? path.join(envHome, ".gemini", "antigravity-cli") : antigravityCliDir();
+}
+
 export async function watchAntigravityTurnOutcome(
-  { sessionId }: { sessionId: string },
+  { sessionId, env }: { sessionId: string; env?: NodeJS.ProcessEnv },
   cliDir?: string,
 ): Promise<AcpTurnOutcomeCheck> {
   const typedOnly: AcpTurnOutcomeCheck = async (response) => {
     return antigravityTurnFailure(response?.stopReason, undefined);
   };
-  const file = antigravityConversationDb(sessionId, cliDir);
+  const resolvedCliDir = cliDir ?? antigravityCliDirForEnv(env);
+  const file = antigravityConversationDb(sessionId, resolvedCliDir);
   if (!file) return typedOnly;
   // A session the CLI has not written yet starts at -1: every step is new.
   const startIndex = fs.existsSync(file) ? readSteps(file, lastStepIndex) : -1;

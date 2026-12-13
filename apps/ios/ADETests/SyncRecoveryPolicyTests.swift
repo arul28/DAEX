@@ -689,7 +689,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
 
     XCTAssertEqual(plan.map(\.endpoint), [lastGood, tailnet, relay])
     XCTAssertEqual(plan.map(\.delayNanoseconds), [0, 250_000_000, 500_000_000])
-    XCTAssertEqual(SyncConnectionRaceTiming.overallBudgetNanoseconds, 10_000_000_000)
+    XCTAssertEqual(SyncConnectionRaceTiming.overallBudgetNanoseconds, 14_000_000_000)
   }
 
   func testAuthenticatedRaceAcceptsOneWinnerAndRejectsSlowLoser() {

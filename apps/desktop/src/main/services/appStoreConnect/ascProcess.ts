@@ -1,15 +1,20 @@
-import { spawn } from "node:child_process";
-import crypto from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto, { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { terminateProcessTree } from "../shared/processExecution";
+import { isEmbeddedAdeRuntime, terminateProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
+  APP_STORE_CONNECT_TEAMS_DEVICE_KEY,
+  APP_STORE_CONNECT_TEAMS_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KIND,
   APP_STORE_CONNECT_VAULT_SCOPE,
+  decodeAppStoreConnectTeamsAddon,
   decodeAppStoreConnectVaultBundle,
+  mergeAppStoreConnectVaultParts,
   resolveAppStoreConnectTeam,
   type AppStoreConnectCheckFailure,
   type AppStoreConnectVaultBundle,
@@ -33,11 +38,35 @@ export const ASC_TOOL = "asc";
 export const ASC_CHECK_TIMEOUT_MS = 25_000;
 
 /**
- * Inherited variables that would pick another key or profile over ours: a
- * profile, a key file or base64 key, a bearer token (or its command), strict
- * auth, or ambient web-session credentials.
+ * Inherited variables that would pick another key, profile, broker, or web
+ * session over ours (including all `ASC_WEB_*` variables such as
+ * `ASC_WEB_BROKER_URL`, `ASC_WEB_BROKER_TOKEN`, and `ASC_WEB_SESSION_CACHE`).
+ * Matched case-insensitively because Windows env vars are case-insensitive,
+ * while preserving non-auth convenience vars like `ASC_APP_ID`.
  */
-const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|WEB_(?:APPLE_ID|PASSWORD|SESSION|SESSION_CACHE_DIR|SESSION_CACHE_BACKEND|2FA_CODE_COMMAND|2FA_METHOD|2FA_PHONE_ID|SECURITY_KEY_PIN))$/;
+const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|CONFIG_PATH|BYPASS_KEYCHAIN|TELEMETRY_DISABLED|WEB_.*)$/i;
+
+/**
+ * Strip inherited ASC auth/config variables case-insensitively along with any
+ * casing variant of keys in `overrides`, then apply `overrides`.
+ */
+export function stripAscEnvVars(
+  base: NodeJS.ProcessEnv,
+  overrides: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(base)) {
+    const upper = name.toUpperCase();
+    if (ASC_INHERITED_AUTH_ENV.test(upper)) continue;
+    if (overrideUpper.has(upper)) continue;
+    env[name] = value;
+  }
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
 
 /**
  * What every `asc` run gets, with or without a key: an empty throwaway config
@@ -62,19 +91,14 @@ export function ascWebIsolationEnv(
   base: NodeJS.ProcessEnv,
   sessionDir: string,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const name of Object.keys(env)) {
-    if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
-  }
-  return {
-    ...env,
+  return stripAscEnvVars(base, {
     ...ascIsolationEnv(path.join(sessionDir, "config.json")),
     ASC_WEB_DONT_STORE_PASSWORD: "1",
     ASC_WEB_SESSION_CACHE_BACKEND: "file",
     ASC_WEB_SESSION_CACHE_DIR: path.join(sessionDir, "web-cache"),
     ASC_WEB_NO_AUTO_LOGIN: "1",
     ASC_SPINNER_DISABLED: "1",
-  };
+  });
 }
 
 /**
@@ -87,18 +111,13 @@ export function ascChildEnv(
   credential: AppStoreConnectVaultCredential,
   configPath: string,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const name of Object.keys(env)) {
-    if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
-  }
-  return {
-    ...env,
+  return stripAscEnvVars(base, {
     ...ascIsolationEnv(configPath),
     ASC_KEY_TYPE: "team",
     ASC_KEY_ID: credential.keyId,
     ASC_ISSUER_ID: credential.issuerId,
     ASC_PRIVATE_KEY: credential.privateKeyPem,
-  };
+  });
 }
 
 /**
@@ -198,19 +217,171 @@ export async function ascChildEnvWithBearerToken(
     // Rare Windows TEMP path with cmd-unsafe characters: fall back to direct env key.
     return ascChildEnv(base, credential, configPath);
   }
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const name of Object.keys(env)) {
-    if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
-  }
   const jwt = mintAppStoreConnectJwt(credential);
   await fs.promises.writeFile(tokenPath, jwt, { mode: 0o600 });
   const quotedPath = quotePathForAscShellCommand(tokenPath, platform);
   const bearerCommand = platform === "win32" ? `type ${quotedPath}` : `cat ${quotedPath}`;
-  return {
-    ...env,
+  return stripAscEnvVars(base, {
     ...ascIsolationEnv(configPath),
     ASC_BEARER_TOKEN_COMMAND: bearerCommand,
+  });
+}
+
+/**
+ * Build a cross-platform command + env pair for `asc` shell hooks
+ * (`ASC_BEARER_TOKEN_COMMAND` and `--two-factor-code-command`).
+ *
+ * On POSIX, `asc 7.17.0` executes `/bin/sh -c <command>` so single-quoted
+ * paths work directly.
+ *
+ * On Windows, `asc 7.17.0` executes `cmd /d /s /c <command>` via Go's
+ * `exec.CommandContext`, which applies `syscall.EscapeArg` (turning inner `"`
+ * into `\"`, which `cmd.exe` does NOT unescape). To stay 100% immune to spaces,
+ * `&`, `%`, and quoting under Go's launcher, the Windows command uses
+ * `powershell.exe -NoProfile -NonInteractive -EncodedCommand <utf16le-base64>`
+ * containing ZERO quotes or paths, while the actual paths ride safely in
+ * dedicated `DAEX_ASC_HELPER_*` environment variables and the loopback token
+ * stays inside the `0o600` helper/config file (never in argv).
+ */
+export function buildAscLoopbackHelperCommand(options: {
+  helperPath: string;
+  embedded: boolean;
+  envPrefix: string;
+  platform?: NodeJS.Platform;
+  nodeExecPath?: string;
+}): { command: string; env: Record<string, string> } {
+  const platform = options.platform ?? process.platform;
+  const nodeExecPath = options.nodeExecPath ?? process.execPath;
+  if (platform === "win32") {
+    const binEnv = `${options.envPrefix}_BIN`;
+    const argEnv = `${options.envPrefix}_ARG`;
+    const psScript = options.embedded
+      ? `& curl.exe -fsS --noproxy 127.0.0.1 -K $env:${argEnv}`
+      : `& $env:${binEnv} $env:${argEnv}`;
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    let powershellExe = "powershell.exe";
+    if (process.platform === "win32") {
+      try {
+        const trusted = windowsPowerShellCommand("win32");
+        // Keep the shell hook strictly quote-free (immune to Go `cmd /c` escaping).
+        if (trusted && !/[\s"&|<>^%]/.test(trusted)) {
+          powershellExe = trusted;
+        }
+      } catch {
+        // Fall back to standard powershell.exe when SystemRoot resolution is unavailable.
+      }
+    }
+    return {
+      command: `${powershellExe} -NoProfile -NonInteractive -EncodedCommand ${encoded}`,
+      env: options.embedded
+        ? { [argEnv]: options.helperPath }
+        : { [binEnv]: nodeExecPath, [argEnv]: options.helperPath },
+    };
+  }
+  const quotedHelper = quotePathForAscShellCommand(options.helperPath, platform);
+  if (options.embedded) {
+    return {
+      command: `curl -fsS --noproxy 127.0.0.1 -K ${quotedHelper}`,
+      env: {},
+    };
+  }
+  const quotedNode = quotePathForAscShellCommand(nodeExecPath, platform);
+  return {
+    command: `${quotedNode} ${quotedHelper}`,
+    env: {},
   };
+}
+
+/**
+ * Runs `run(env)` with an authenticated loopback HTTP token minter behind
+ * `ASC_BEARER_TOKEN_COMMAND`. Every renewal request from `asc` (including past
+ * the ~9-minute renewal window) mints a fresh ES256 JWT on demand, and neither
+ * the `.p8` private key nor a plaintext JWT is ever written to disk.
+ */
+export async function withAscBearerTokenEnv<T>(
+  base: NodeJS.ProcessEnv,
+  credential: AppStoreConnectVaultCredential,
+  configPath: string,
+  run: (env: NodeJS.ProcessEnv) => Promise<T>,
+  platform: NodeJS.Platform = process.platform,
+): Promise<T> {
+  const configDir = path.dirname(configPath);
+  const token = randomBytes(24).toString("hex");
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname !== "/token" || reqUrl.searchParams.get("token") !== token) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    try {
+      const jwt = mintAppStoreConnectJwt(credential);
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`${jwt}\n`);
+    } catch {
+      res.writeHead(500);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  try {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Could not bind local App Store Connect token minter.");
+    }
+    const loopbackUrl = `http://127.0.0.1:${addr.port}/token?token=${token}`;
+    const embedded = isEmbeddedAdeRuntime();
+    let helperPath: string;
+    if (embedded) {
+      helperPath = path.join(configDir, "get-bearer.curl");
+      await fs.promises.writeFile(
+        helperPath,
+        `url = ${JSON.stringify(loopbackUrl)}\nnoproxy = "127.0.0.1"\n`,
+        { mode: 0o600 },
+      );
+    } else {
+      helperPath = path.join(configDir, "get-bearer.cjs");
+      const helperSource = [
+        'for (const k of ["HTTP_PROXY","http_proxy","ALL_PROXY","all_proxy","NODE_USE_ENV_PROXY"]) delete process.env[k];',
+        'const http = require("node:http");',
+        `const url = ${JSON.stringify(loopbackUrl)};`,
+        "const req = http.get(url, (res) => {",
+        '  if (res.statusCode !== 200) { process.exit(1); }',
+        '  let body = "";',
+        '  res.setEncoding("utf8");',
+        '  res.on("data", (chunk) => { body += chunk; });',
+        '  res.on("end", () => { process.stdout.write(body.trim()); process.exit(body.trim() ? 0 : 1); });',
+        "});",
+        'req.on("error", () => process.exit(1));',
+        "",
+      ].join("\n");
+      await fs.promises.writeFile(helperPath, helperSource, { mode: 0o700 });
+    }
+    const built = buildAscLoopbackHelperCommand({
+      helperPath,
+      embedded,
+      envPrefix: "DAEX_ASC_BEARER",
+      platform,
+    });
+    const env = stripAscEnvVars(base, {
+      ...ascIsolationEnv(configPath),
+      ...built.env,
+      ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+      ASC_BEARER_TOKEN_COMMAND: built.command,
+    });
+    return await run(env);
+  } finally {
+    await new Promise<void>((resolve) => {
+      try {
+        server.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
 }
 
 /** asc commands that read nothing from Apple: its version, and its help anywhere in the words. */
@@ -223,17 +394,173 @@ export function ascArgsNeedNoKey(args: readonly string[]): boolean {
 
 type Warn = (event: string, data?: Record<string, unknown>) => void;
 
+export const ASC_TEMP_OWNER_PID_FILE = ".daex-owner.pid";
+const ASC_TEMP_DIR_PREFIX_RE = /^daex-asc-(?:signin-)?/;
+const STALE_ASC_TEMP_MAX_AGE_MS = 30 * 60_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+/**
+ * Terminate a child process tree and await both tree kill and child close so
+ * temp files and handles (especially on Windows) are released before `rm`.
+ * Escalates to SIGKILL/forced kill if graceful termination does not close the child.
+ * Returns `true` when the child closed cleanly, `false` if termination timed out.
+ */
+export async function terminateAndWaitChild(
+  child: ChildProcess,
+  options?: { signal?: NodeJS.Signals; waitMs?: number; skipInitialSignal?: boolean },
+): Promise<boolean> {
+  const waitMs = options?.waitMs ?? 5_000;
+  const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+  if (alreadyExited) return true;
+  let closedCleanly = false;
+  const closed = new Promise<boolean>((resolve) => {
+    let done = false;
+    let postExitTimer: ReturnType<typeof setTimeout> | null = null;
+    let escalateTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      closedCleanly = ok;
+      clearTimeout(timer);
+      if (postExitTimer) clearTimeout(postExitTimer);
+      if (escalateTimer) clearTimeout(escalateTimer);
+      child.off("close", onClose);
+      child.off("exit", onExit);
+      resolve(ok);
+    };
+    const onClose = () => finish(true);
+    // Prefer `close` so stdio descriptors/handles are guaranteed released before
+    // temp-dir cleanup; only fall back after a brief post-exit grace if a
+    // grandchild kept an inherited pipe open.
+    const onExit = () => {
+      if (done || postExitTimer) return;
+      postExitTimer = setTimeout(() => finish(true), Math.min(1_000, waitMs));
+      postExitTimer.unref?.();
+    };
+    const initialSignal = options?.signal ?? "SIGTERM";
+    if (initialSignal !== "SIGKILL") {
+      escalateTimer = setTimeout(() => {
+        if (done || child.exitCode !== null || child.signalCode !== null) return;
+        void terminateProcessTreeAsync(child, "SIGKILL").catch(() => false);
+      }, Math.max(250, Math.floor(waitMs / 2)));
+      escalateTimer.unref?.();
+    }
+    const timer = setTimeout(() => finish(false), waitMs);
+    timer.unref?.();
+    child.once("close", onClose);
+    child.once("exit", onExit);
+  });
+  const initialKilled = options?.skipInitialSignal
+    ? true
+    : await terminateProcessTreeAsync(child, options?.signal ?? "SIGTERM").catch(() => false);
+  if (!initialKilled && !closedCleanly && child.exitCode === null && child.signalCode === null) {
+    await terminateProcessTreeAsync(child, "SIGKILL").catch(() => false);
+  }
+  return await closed;
+}
+
+/**
+ * Reclaim abandoned DAEX `asc` temporary directories (`daex-asc-*` and
+ * `daex-asc-signin-*`) that carry our `.daex-owner.pid` marker and whose
+ * owning PID is no longer alive (or whose marker is corrupt and older than
+ * `maxAgeMs`). Never removes unmarked directories, active live-PID directories
+ * (even when older than `maxAgeMs`), or symlinks.
+ */
+export async function reclaimStaleAscTempDirs(options?: {
+  tempRoot?: string;
+  maxAgeMs?: number;
+  warn?: Warn;
+}): Promise<number> {
+  const root = options?.tempRoot ?? os.tmpdir();
+  const maxAgeMs = options?.maxAgeMs ?? STALE_ASC_TEMP_MAX_AGE_MS;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const nowMs = Date.now();
+  let removed = 0;
+  for (const entry of entries) {
+    if (!ASC_TEMP_DIR_PREFIX_RE.test(entry.name)) continue;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const dirPath = path.join(root, entry.name);
+    try {
+      const stat = await fs.promises.lstat(dirPath);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      const markerPath = path.join(dirPath, ASC_TEMP_OWNER_PID_FILE);
+      const markerStat = await fs.promises.lstat(markerPath).catch(() => null);
+      if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) continue;
+      let rawPid: string;
+      try {
+        rawPid = await fs.promises.readFile(markerPath, "utf8");
+      } catch {
+        // Fail closed on transient read errors (EMFILE, EACCES, EBUSY): never delete an unreadable active dir.
+        continue;
+      }
+      const ownerPid = Number.parseInt(rawPid.trim(), 10);
+      let shouldRemove = false;
+      if (Number.isInteger(ownerPid) && ownerPid > 0) {
+        // Never touch a directory owned by this process or another still-live process,
+        // regardless of directory age (long-running uploads/waits can exceed 30 minutes).
+        shouldRemove = ownerPid !== process.pid && !isPidAlive(ownerPid);
+      } else if (nowMs - stat.mtimeMs >= maxAgeMs) {
+        shouldRemove = true;
+      }
+      if (!shouldRemove) continue;
+      await fs.promises.rm(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      removed += 1;
+    } catch (error: unknown) {
+      options?.warn?.("app_store_connect.stale_temp_reclaim_failed", {
+        dir: entry.name,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return removed;
+}
+
 /** An empty config folder for one run, removed after it whatever happens. */
-export async function withAscConfigDir<T>(run: (configPath: string) => Promise<T>, warn?: Warn): Promise<T> {
-  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-asc-"));
+export async function withAscConfigDir<T>(
+  run: (configPath: string) => Promise<T>,
+  warn?: Warn,
+  options?: { tempRoot?: string },
+): Promise<T> {
+  const base = options?.tempRoot ?? os.tmpdir();
+  const dir = await fs.promises.mkdtemp(path.join(base, "daex-asc-"));
+  await fs.promises.chmod(dir, 0o700).catch(() => undefined);
+  await fs.promises.writeFile(path.join(dir, ASC_TEMP_OWNER_PID_FILE), `${process.pid}\n`, { mode: 0o600 }).catch(() => undefined);
+  let removed = false;
+  const syncFallback = () => {
+    if (removed) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed = true;
+    } catch {
+      // Best-effort sync exit fallback; startup reclamation handles locked Windows files.
+    }
+  };
+  process.once("exit", syncFallback);
   try {
     return await run(path.join(dir, "config.json"));
   } finally {
-    // It holds no key (the key is only in the run's environment); a folder
-    // left behind (a Windows file still locked after a kill) is only noise.
-    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch((error: unknown) => {
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      removed = true;
+      process.off("exit", syncFallback);
+    } catch (error: unknown) {
       warn?.("app_store_connect.config_dir_cleanup_failed", { message: error instanceof Error ? error.message : String(error) });
-    });
+    }
   }
 }
 
@@ -311,32 +638,56 @@ function parseAppsCount(stdout: string): number | null {
  */
 export async function checkAscCredential(
   credential: AppStoreConnectVaultCredential,
-  options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn },
+  options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn; signal?: AbortSignal },
 ): Promise<AscCheckResult> {
+  if (options.signal?.aborted) {
+    return { ok: false, failure: { kind: "unavailable", message: "Sign-in was cancelled." } };
+  }
   const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
-  return await withAscConfigDir(async (configPath) => await new Promise<AscCheckResult>((resolve) => {
+  return await withAscConfigDir(async (configPath) => {
+    // Re-check abort after async temp-dir creation so a cancelled verification never spawns `asc`.
+    if (options.signal?.aborted) {
+      return { ok: false, failure: { kind: "unavailable", message: "Sign-in was cancelled." } };
+    }
+    return await new Promise<AscCheckResult>((resolve) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let terminating: Promise<unknown> | null = null;
     const finish = (result: AscCheckResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      options.signal?.removeEventListener("abort", onAbort);
+      const finalize = () => resolve(result);
+      if (terminating) void terminating.finally(finalize);
+      else finalize();
     };
     const child = spawn(options.binaryPath, ["apps", "list", "--limit", "1", "--output", "json"], {
-      env: {
-        ...ascChildEnv(options.env ?? process.env, credential, configPath),
+      env: stripAscEnvVars(options.env ?? process.env, {
+        ...ascIsolationEnv(configPath),
+        ASC_KEY_TYPE: "team",
+        ASC_KEY_ID: credential.keyId,
+        ASC_ISSUER_ID: credential.issuerId,
+        ASC_PRIVATE_KEY: credential.privateKeyPem,
         // asc's own limits stay under ours, so its answer arrives first.
         ASC_TIMEOUT: `${Math.max(5, Math.floor(timeoutMs / 1000) - 5)}s`,
         ASC_MAX_RETRIES: "1",
         ASC_SPINNER_DISABLED: "1",
-      },
+      }),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
+    const onAbort = () => {
+      terminating = terminateAndWaitChild(child);
+      finish({
+        ok: false,
+        failure: { kind: "unavailable", message: "Sign-in was cancelled." },
+      });
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
-      terminateProcessTree(child);
+      terminating = terminateAndWaitChild(child);
       finish({
         ok: false,
         failure: {
@@ -362,7 +713,8 @@ export async function checkAscCredential(
     child.on("close", (code) => {
       finish(code === 0 ? { ok: true, appsCount: parseAppsCount(stdout) } : { ok: false, failure: describeAscCheckFailure(stderr, code) });
     });
-  }), options.warn);
+    });
+  }, options.warn);
 }
 
 /** A vault row as this module reads it. */
@@ -377,49 +729,127 @@ export type AppStoreConnectVaultReader = {
 /** The minimum of the machine's encrypted credential file this module reads. */
 export type AppStoreConnectDeviceReader = { getSync(key: string): string | null };
 
-/** The account's App Store Connect row, unless it was deleted. */
-export function findAppStoreConnectVaultRow<Row extends AppStoreConnectVaultRow>(rows: ReadonlyArray<Row>): Row | null {
-  return rows.find((item) => item.kind === APP_STORE_CONNECT_VAULT_KIND && item.key === APP_STORE_CONNECT_VAULT_KEY && item.deleted !== true) ?? null;
+/** The account's App Store Connect row (active only, excluding tombstones). */
+export function findAppStoreConnectVaultRow<Row extends AppStoreConnectVaultRow>(
+  rows: ReadonlyArray<Row>,
+  key: string = APP_STORE_CONNECT_VAULT_KEY,
+): Row | null {
+  return rows.find((item) => item.kind === APP_STORE_CONNECT_VAULT_KIND && item.key === key && item.deleted !== true) ?? null;
+}
+
+/** The account's App Store Connect row including tombstones (preserves tombstone revision for CAS writes). */
+export function findAppStoreConnectRawVaultRow<Row extends AppStoreConnectVaultRow>(
+  rows: ReadonlyArray<Row>,
+  key: string = APP_STORE_CONNECT_VAULT_KEY,
+): Row | null {
+  return rows.find((item) => item.kind === APP_STORE_CONNECT_VAULT_KIND && item.key === key) ?? null;
 }
 
 export type AppStoreConnectBundleHere =
   | { state: "ready"; bundle: AppStoreConnectVaultBundle; storage: "account" | "device" }
   | { state: "off_here" }
+  | { state: "unreadable" }
   | { state: "missing" };
 
 export type AppStoreConnectCredentialHere =
   | { state: "ready"; credential: AppStoreConnectVaultCredential; storage: "account" | "device" }
   | { state: "unknown_team"; selector: string; ambiguous: boolean; available: string[] }
   | { state: "off_here" }
+  | { state: "unreadable" }
   | { state: "missing" };
+
+/**
+ * Strictly reads the device-only multi-team bundle (combining primary + companion keys).
+ * Fails closed as `"unreadable"` if a present primary or companion entry cannot be decoded
+ * so device writes/verifications never silently drop an unreadable/newer-schema companion.
+ */
+export function readDeviceAppStoreConnectBundleStrict(
+  device: AppStoreConnectDeviceReader | null,
+  warn?: Warn,
+): { state: "ready"; bundle: AppStoreConnectVaultBundle } | { state: "unreadable" } | { state: "missing" } {
+  let deviceRaw: string | null = null;
+  let deviceTeamsRaw: string | null = null;
+  try {
+    deviceRaw = device?.getSync(APP_STORE_CONNECT_DEVICE_KEY) ?? null;
+    deviceTeamsRaw = device?.getSync(APP_STORE_CONNECT_TEAMS_DEVICE_KEY) ?? null;
+  } catch (error) {
+    // An unreadable credential file reads as "not connected" here; the warning says why.
+    warn?.("app_store_connect.device_read_failed", { message: error instanceof Error ? error.message : String(error) });
+    return { state: "missing" };
+  }
+  if (deviceRaw == null && deviceTeamsRaw == null) return { state: "missing" };
+  if (deviceTeamsRaw != null && !decodeAppStoreConnectTeamsAddon(deviceTeamsRaw)) {
+    return { state: "unreadable" };
+  }
+  if (deviceRaw == null) {
+    // Companion exists without primary on device: cannot safely overwrite.
+    return { state: "unreadable" };
+  }
+  const merged = mergeAppStoreConnectVaultParts(deviceRaw, deviceTeamsRaw);
+  return merged ? { state: "ready", bundle: merged } : { state: "unreadable" };
+}
+
+/** Reads the device-only multi-team bundle (combining primary + companion keys). */
+export function readDeviceAppStoreConnectBundle(
+  device: AppStoreConnectDeviceReader | null,
+  warn?: Warn,
+): AppStoreConnectVaultBundle | null {
+  const strict = readDeviceAppStoreConnectBundleStrict(device, warn);
+  return strict.state === "ready" ? strict.bundle : null;
+}
 
 /** Reads the full multi-team (or legacy single-key) bundle this computer may use. */
 export function readAppStoreConnectBundleHere(args: {
   vault: AppStoreConnectVaultReader | null;
   device: AppStoreConnectDeviceReader | null;
   row?: AppStoreConnectVaultRow | null;
+  rawRow?: AppStoreConnectVaultRow | null;
+  teamsRow?: AppStoreConnectVaultRow | null;
   warn?: Warn;
 }): AppStoreConnectBundleHere {
   const vault = args.vault;
   if (vault) {
-    const row = args.row !== undefined ? args.row : findAppStoreConnectVaultRow(vault.list(APP_STORE_CONNECT_VAULT_SCOPE));
-    if (row?.withheld) return { state: "off_here" };
-    const bundle = decodeAppStoreConnectVaultBundle(
-      vault.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY),
-    );
-    if (bundle) return { state: "ready", bundle, storage: "account" };
-    // The account has a key this computer cannot read: never an older copy saved here instead.
-    if (row) return { state: "missing" };
+    const needsList = args.row === undefined || args.teamsRow === undefined || args.rawRow === undefined;
+    const rows = needsList ? vault.list(APP_STORE_CONNECT_VAULT_SCOPE) : null;
+    const row = args.row !== undefined ? args.row : findAppStoreConnectVaultRow(rows!, APP_STORE_CONNECT_VAULT_KEY);
+    const rawRow = args.rawRow !== undefined ? args.rawRow : findAppStoreConnectRawVaultRow(rows!, APP_STORE_CONNECT_VAULT_KEY);
+    const teamsRow = args.teamsRow !== undefined ? args.teamsRow : findAppStoreConnectVaultRow(rows!, APP_STORE_CONNECT_TEAMS_VAULT_KEY);
+    // A withheld primary OR companion row always blocks this computer, even if the primary row is missing/tombstoned.
+    if (row?.withheld || teamsRow?.withheld) return { state: "off_here" };
+    if (row) {
+      const primaryRaw = vault.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY);
+      const teamsRaw = teamsRow
+        ? vault.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_TEAMS_VAULT_KEY)
+        : null;
+      // If an active companion row exists but cannot be decoded strictly, fail closed as unreadable
+      // so a write never drops additional teams or project bindings.
+      if (teamsRow && !decodeAppStoreConnectTeamsAddon(teamsRaw)) {
+        return { state: "unreadable" };
+      }
+      const primaryBundle = decodeAppStoreConnectVaultBundle(primaryRaw);
+      if (primaryBundle) {
+        const merged = mergeAppStoreConnectVaultParts(primaryRaw, teamsRaw);
+        if (merged) return { state: "ready", bundle: merged, storage: "account" };
+      }
+      // The account has a key this computer cannot read: never an older copy saved here instead.
+      return { state: "unreadable" };
+    }
+    // Companion row exists without an active primary row:
+    // - Always validate the companion row first so a malformed or newer-schema
+    //   companion fails closed as unreadable even when primary is tombstoned.
+    // - If primary has no tombstone, sync may be partial -> fail closed as unreadable.
+    // - If primary was explicitly tombstoned (e.g. legacy disconnect) and companion
+    //   is a valid v1 orphan, treat as missing so reconnect works cleanly.
+    if (teamsRow) {
+      const teamsRaw = vault.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_TEAMS_VAULT_KEY);
+      if (!decodeAppStoreConnectTeamsAddon(teamsRaw) || rawRow?.deleted !== true) {
+        return { state: "unreadable" };
+      }
+    }
   }
-  let deviceRaw: string | null = null;
-  try {
-    deviceRaw = args.device?.getSync(APP_STORE_CONNECT_DEVICE_KEY) ?? null;
-  } catch (error) {
-    // An unreadable credential file reads as "not connected" here; the warning says why.
-    args.warn?.("app_store_connect.device_read_failed", { message: error instanceof Error ? error.message : String(error) });
-  }
-  const device = decodeAppStoreConnectVaultBundle(deviceRaw);
-  return device ? { state: "ready", bundle: device, storage: "device" } : { state: "missing" };
+  const device = readDeviceAppStoreConnectBundleStrict(args.device, args.warn);
+  if (device.state === "ready") return { state: "ready", bundle: device.bundle, storage: "device" };
+  return device;
 }
 
 /**

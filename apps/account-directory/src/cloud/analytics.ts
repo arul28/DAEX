@@ -451,6 +451,8 @@ export type UpdateControlAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "auto_brake_triggered"
+  | "auto_promoted"
   | "cloud_returned_to_stable"
   | "cloud_return_held"
   | "cloud_boot_unhealthy"

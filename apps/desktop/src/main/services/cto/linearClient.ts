@@ -12,6 +12,7 @@ import type {
   LinearCatalogLabel,
   LinearCatalogState,
   LinearCatalogUser,
+  LinearIssueGithubSync,
   NormalizedLinearIssue,
 } from "../../../shared/types";
 import type { LinearCredentialService } from "./linearCredentialService";
@@ -23,6 +24,8 @@ import { isRecord, toOptionalString as asString, asArray, sleep, getErrorMessage
 import {
   ISSUE_DETAIL_FIELDS_FRAGMENT,
   ISSUE_FIELDS_FRAGMENT,
+  ISSUE_GITHUB_SYNC_FIELDS,
+  linearGithubSyncFrom,
   type LinearRateBudget,
   LinearRequestError,
   type LinearRequestMeter,
@@ -864,6 +867,27 @@ export function createLinearClient(args: LinearClientArgs) {
     };
   };
 
+  /** The GitHub issues an issue syncs with: a comment on it posts to each one too. */
+  const fetchIssueGithubSync = async (issueId: string): Promise<LinearIssueGithubSync[]> => {
+    const data = await request<{ issue?: Record<string, unknown> | null }>({
+      query: `query IssueGithubSync($id: String!) { issue(id: $id) { ${ISSUE_GITHUB_SYNC_FIELDS} } }`,
+      variables: { id: issueId },
+      maxRetries: 2,
+    });
+    return data.issue && isRecord(data.issue) ? linearGithubSyncFrom(data.issue.syncedWith) : [];
+  };
+
+  /** The GitHub issues a comment's issue syncs with: an edit to it reaches each one too. */
+  const fetchCommentGithubSync = async (commentId: string): Promise<LinearIssueGithubSync[]> => {
+    const data = await request<{ comment?: Record<string, unknown> | null }>({
+      query: `query CommentGithubSync($id: String!) { comment(id: $id) { issue { ${ISSUE_GITHUB_SYNC_FIELDS} } } }`,
+      variables: { id: commentId },
+      maxRetries: 2,
+    });
+    const issue = data.comment && isRecord(data.comment) && isRecord(data.comment.issue) ? data.comment.issue : null;
+    return issue ? linearGithubSyncFrom(issue.syncedWith) : [];
+  };
+
   /** Deletes a comment. Linear has no way to bring one back. */
   const deleteComment = (commentId: string): Promise<void> => runSuccessMutation(
     "commentDelete",
@@ -1503,6 +1527,8 @@ export function createLinearClient(args: LinearClientArgs) {
     createComment,
     updateComment,
     fetchComment,
+    fetchIssueGithubSync,
+    fetchCommentGithubSync,
     deleteComment,
     archiveIssue,
     unarchiveIssue,

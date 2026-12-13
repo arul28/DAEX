@@ -7,22 +7,26 @@ them.
 
 ## The vault contract
 
-All teams live in one account vault item (`shared/appStoreConnect.ts`), keeping
+Teams live across two account vault items (`shared/appStoreConnect.ts`), keeping
 100% backwards compatibility with single-key readers and the cloud release
-builder:
+builder while preventing older desktop clients from erasing extra teams during
+Verify:
 
-- scope `all`, kind `integration`, key `appstore`.
-- Top-level JSON ALWAYS holds the default team:
+- Primary item: scope `all`, kind `integration`, key `appstore` — strictly the
+  legacy single-key JSON shape for the default team:
   `{ keyId, issuerId, privateKeyPem, keyName?, teamName?, verifiedAt? }`.
-- When multiple teams or per-project bindings exist, the same JSON item adds
-  `teams?: AppStoreConnectTeamCredential[]` and
-  `projectTeams?: Record<string, string>` (project scope key → team `issuerId`).
+- Companion item (written whenever >1 team or per-project bindings exist):
+  scope `all`, kind `integration`, key `appstore_teams` — holds all connected
+  teams (`teams: AppStoreConnectTeamCredential[]`), `primaryTeamId`,
+  `primaryTeamName`, and `projectTeams: Record<string, string>` (project scope
+  key → team `issuerId`). All writes use CAS revision protection.
 
-Which computers receive the vault item is controlled by its computer scope
+Which computers receive the vault items is controlled by their computer scope
 (`where`). A computer outside it receives no value ("withheld"), so `daex asc`
-there stops before downloading `asc`, and status reports "Off on this computer".
+and writes there fail closed and status reports "Off on this computer".
 A signed-out computer keeps its keys in its own encrypted credential file
-(`app-store-connect`), never synced.
+(`app-store-connect` and `app-store-connect-teams`), never synced or uploaded
+unless explicitly migrated.
 
 ## 1-Click Sign in with Apple ID (desktop-local only)
 
@@ -38,27 +42,40 @@ remote sync so Apple ID passwords never travel over a relay):
    loopback `127.0.0.1` IPC bridge for `--two-factor-code-command` (supporting
    trusted-device 6-digit codes, SMS with multi-phone selection, and macOS USB
    security keys).
-3. If `availableProviders.length > 1`, prompts the person to pick their team.
-4. Checks `asc web api-keys list --output json`: if an active `"DAEX"` team key
-   already exists, warns and lets the person either create a fresh key or switch
-   to the `.p8` tab with the Key ID prefilled.
-5. Mints an `ADMIN` team key via `asc web api-keys create`, verifies it with
-   `asc apps list --limit 1 --output json`, saves to the encrypted vault, and
-   wipes `<tmp>` in `finally`.
+3. Enumerates available teams via a read-only provider probe (`ASC_READ_ONLY=1`)
+   and always requires explicit team confirmation before listing or minting an
+   Admin key (refusing automatic creation if provider identity cannot be
+   confirmed).
+4. Checks `asc web api-keys list --output json` with strict JSON/completeness
+   validation (failing closed on truncation, malformed output, or individual-only
+   fallback): if an active `"DAEX"` team key already exists, warns and lets the
+   person either create a fresh key or switch to the `.p8` tab with the Key ID
+   prefilled.
+5. Mints an `ADMIN` team key via `asc web api-keys create` (passing both
+   `--public-provider-id` and `--provider-id`), preserves the one-time `.p8` in
+   encrypted pending storage on this computer before deleting the plaintext file
+   so failed verification/save never loses it, verifies it with
+   `asc apps list --limit 1 --output json`, saves to the captured DAEX account
+   vault (revalidating sign-in identity), and wipes `<tmp>` in `finally`.
 
 ## Running `daex asc`
 
 - Multi-team selection: `--team <name|issuerId>` / `DAEX_ASC_TEAM` wins, then
-  the current project's bound team in `projectTeams`, then the default team.
-- Standard REST API subcommands receive a short-lived ES256 JWT via
-  `ASC_BEARER_TOKEN_COMMAND` (`ascChildEnvWithBearerToken`) so the raw `.p8`
-  key never enters the child environment. Commands that need the raw key
-  (`xcode`, `signing`, `publish`, `distribute`, `auth`, `web`, `--watch`/`--wait`)
-  receive `ASC_PRIVATE_KEY` inside an ephemeral config directory wiped on exit.
+  the current project's bound team in `projectTeams` (honoring `--project-root`
+  and active account project aliases), then the default team.
+- Standard REST API subcommands receive fresh on-demand ES256 JWTs via an
+  authenticated loopback `ASC_BEARER_TOKEN_COMMAND` (`withAscBearerTokenEnv`) so
+  the raw `.p8` key and plaintext JWTs never touch disk and long-running runs
+  renew cleanly. Commands that need the raw key (`xcode`, `signing`, `publish`,
+  `distribute`, `auth`, `web`, `--watch`/`--wait`) receive `ASC_PRIVATE_KEY`
+  inside an ephemeral config directory wiped on exit. All inherited `ASC_*`
+  auth/web variables are stripped case-insensitively.
 - On first use in a git project, `ascProjectSkills.ts` non-blockingly syncs an
   allowlist of non-conflicting MIT skills from pinned
-  `rorkai/app-store-connect-cli-skills` into `<project>/.daex/skills/` with a
-  3-line DAEX preamble and `info/exclude` entries.
+  `rorkai/app-store-connect-cli-skills` into `<project>/.daex/skills/` using an
+  interprocess lock, content hashes, atomic renames, a 3-line DAEX preamble, and
+  `info/exclude` entries so user-created and user-modified folders are never
+  overwritten.
 
 ## Surfaces
 

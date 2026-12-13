@@ -14,6 +14,7 @@ struct BotMemoryPage: View {
   private var syncService: SyncService { syncPublishes.service }
   @State private var addingOpenWork = false
   @State private var newOpenWorkDraft = ""
+  @FocusState private var openWorkFocused: Bool
   @State private var openWorkBusy = false
   @State private var actionError: String?
   @State private var tidying = false
@@ -27,9 +28,11 @@ struct BotMemoryPage: View {
   }
 
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.memory.title, subtitle: BotSettingsRoute.memory.subtitle) {
+    ADESettingsPage(title: BotSettingsRoute.memory.title, subtitle: BotSettingsRoute.memory.subtitle, backdrop: .subtle) {
       if let line = botHomePartsLine(bot, home: home) {
-        ADESettingsNotice(message: line, tone: .neutral)
+        ADEEmptyStateView(
+          symbol: "bookmark", title: "Memory unavailable", message: line, tint: bot.look.tintColor
+        )
       } else if home.resting {
         BotWakeLine(bot: bot) { await model.loadMemory(bot, sync: syncService) }
       } else if model.memory == nil, let readError = model.errors["memory"] {
@@ -49,14 +52,14 @@ struct BotMemoryPage: View {
               hash: memory.rulesHash,
               limit: memory.rulesLimitBytes ?? ctoRulesMaxBytes,
               placeholder: "- Ask before landing a PR.",
-              accent: ADEColor.accent
+              accent: ADEColor.accentText
             )
           }
         }
 
         if let skills = memory.skills {
           ADESettingsSection("Skills", hint: "One how-to per kind of task") {
-            CtoSkillsList(store: host, skills: skills, accent: ADEColor.accent, ownerName: bot.name)
+            CtoSkillsList(store: host, skills: skills, accent: ADEColor.accentText, ownerName: bot.name)
               .padding(.horizontal, ADEKit.inset)
               .adeKitCard(padding: nil)
           }
@@ -71,7 +74,7 @@ struct BotMemoryPage: View {
             limit: memory.memoryLimitBytes ?? 4096,
             overflowMovesOut: memory.notesOverflowArchives == true,
             placeholder: "- Deploys go through the release lane",
-            accent: ADEColor.accent
+            accent: ADEColor.accentText
           )
         }
 
@@ -83,30 +86,31 @@ struct BotMemoryPage: View {
             hash: memory.userNotesHash,
             limit: memory.userNotesLimitBytes ?? 2048,
             placeholder: "- Prefers short answers",
-            accent: ADEColor.accent
+            accent: ADEColor.accentText
           )
         }
 
         openWorkSection(memory.openWork ?? [])
 
         ADESettingsSection("Archive", hint: "What left the notes, facts from past turns, and story versions") {
-          CtoArchiveSection(store: host, accent: ADEColor.accent)
-            .padding(.horizontal, ADEKit.inset)
-            .padding(.vertical, 12)
-            .adeKitCard(padding: nil)
+          CtoArchiveSection(store: host, accent: bot.look.tintColor)
         }
 
-        if let error = actionError ?? host.errorText ?? model.errors["memory"] {
-          ADESettingsNotice(message: error, tone: .crit)
+        if let error = actionError ?? host.errorText {
+          ADENoticeCard(
+            title: "Couldn't update memory", message: error,
+            icon: "exclamationmark.triangle", tint: ADEColor.danger,
+            actionTitle: nil, action: nil,
+            onDismiss: {
+              if actionError != nil { actionError = nil } else { host.errorText = nil }
+            }
+          )
+        } else if let readError = model.errors["memory"] {
+          BotReadFailedLine(what: "memory", error: readError) { await model.loadMemory(bot, sync: syncService) }
         }
       } else {
-        HStack(spacing: 10) {
-          ProgressView().controlSize(.small)
-          Text("Loading memory…").font(.subheadline).foregroundStyle(ADEColor.textSecondary)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .adeKitCard(padding: nil)
+        ADELoadingStateView(title: "Loading memory…")
+          .adeKitCard(padding: nil)
       }
     }
     .scrollDismissesKeyboard(.interactively)
@@ -126,20 +130,35 @@ struct BotMemoryPage: View {
       : finishedWork > 0
         ? "A tidy would clear \(finishedWork) finished open-work \(finishedWork == 1 ? "item" : "items")"
         : "Nothing to tidy right now"
-    let lastTidy = health.lastTidyAt.flatMap { ISO8601DateFormatter().date(from: $0) }
-      .map { " · tidied \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
+    let lastTidy = health.lastTidyAt.flatMap { BotRegistry.parseISODate($0) }
+      .map { " · tidied \($0.formatted(.relative(presentation: .numeric)))" } ?? ""
     return ADESettingsSection("Memory health", hint: "Tidies by itself after 12 of your messages once it's three-quarters full, never on a timer") {
-      ADESettingsRows {
-        ADESettingsRow(title: status, hint: tidyNote ?? "\(size(health.hotBytes)) of \(size(health.hotLimitBytes)) in use\(lastTidy)", symbol: "wand.and.sparkles", tint: .accent) {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack(spacing: 12) {
+          ADESettingsIconTile(symbol: "wand.and.sparkles", size: 36)
+          Text(status)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
           Button(tidying ? "Tidying…" : "Tidy now") {
             Task { await tidyNow() }
           }
-          .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.accent)
+          .buttonStyle(ADEKitButtonStyle())
           .disabled(tidying || model.isFixture)
           .accessibilityIdentifier("Bot.Memory.TidyNow")
         }
+        if health.hotLimitBytes > 0 {
+          ProgressView(value: min(1, max(0, Double(health.hotBytes) / Double(health.hotLimitBytes))))
+            .tint(bot.look.tintColor)
+            .accessibilityLabel("Memory in use")
+        }
+        Text(tidyNote ?? "\(size(health.hotBytes)) of \(size(health.hotLimitBytes)) in use\(lastTidy)")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
+      .adeKitCard()
     }
   }
 
@@ -160,39 +179,48 @@ struct BotMemoryPage: View {
 
   private func openWorkSection(_ items: [CtoOpenWorkItem]) -> some View {
     ADESettingsSection("Open work") {
-      if !model.isFixture {
+      if !model.isFixture && (!items.isEmpty || addingOpenWork) {
         Button(addingOpenWork ? "Cancel" : "Add") {
           addingOpenWork.toggle()
           if !addingOpenWork { newOpenWorkDraft = "" }
         }
-        .font(.footnote.weight(.semibold))
-        .foregroundStyle(ADEColor.accent)
+        .buttonStyle(ADEKitButtonStyle())
       }
     } content: {
-      ADESettingsRows {
-        if addingOpenWork {
-          HStack(spacing: 10) {
-            TextField("Track an item…", text: $newOpenWorkDraft)
-              .font(.system(size: 15))
-              .submitLabel(.done)
-              .disabled(openWorkBusy)
-              .onSubmit { Task { await addOpenWorkItem() } }
-            Button(openWorkBusy ? "Saving…" : "Add") {
-              Task { await addOpenWorkItem() }
+      if items.isEmpty && !addingOpenWork {
+        ADEEmptyStateView(
+          symbol: "checklist", title: "Nothing open",
+          message: "Add a task for \(bot.name) to keep track of.", tint: bot.look.tintColor
+        ) {
+          if !model.isFixture {
+            Button { addingOpenWork = true } label: {
+              Label("Add", systemImage: "plus").frame(minHeight: 44)
             }
-            .buttonStyle(ADEKitButtonStyle())
-            .disabled(openWorkBusy || newOpenWorkDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
           }
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.vertical, 10)
         }
-        if items.isEmpty && !addingOpenWork {
-          Text("Nothing open")
-            .font(.system(size: 13.5))
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
+      } else {
+        ADESettingsRows {
+          if addingOpenWork {
+            HStack(spacing: 10) {
+              TextField("Track an item…", text: $newOpenWorkDraft, prompt: Text("Track an item…").foregroundStyle(ADEColor.textSecondary))
+                .font(.body)
+                .foregroundStyle(ADEColor.textPrimary)
+                .focused($openWorkFocused)
+                .onAppear { openWorkFocused = true }
+                .frame(minHeight: 44)
+                .submitLabel(.done)
+                .disabled(openWorkBusy)
+                .onSubmit { Task { await addOpenWorkItem() } }
+              Button(openWorkBusy ? "Saving…" : "Add") {
+                Task { await addOpenWorkItem() }
+              }
+              .buttonStyle(ADEKitButtonStyle())
+              .disabled(openWorkBusy || newOpenWorkDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 10)
+          }
           ForEach(items) { item in
             HStack(alignment: .top, spacing: 10) {
               Button {
@@ -200,22 +228,22 @@ struct BotMemoryPage: View {
               } label: {
                 Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
                   .font(.system(size: 18))
-                  .foregroundStyle(item.isDone ? ADEColor.success : ADEColor.textMuted)
-                  .frame(width: 26, height: 26)
+                  .foregroundStyle(item.isDone ? ADEColor.success : ADEColor.textSecondary)
+                  .frame(width: 36, height: 36)
               }
               .buttonStyle(.plain)
               .disabled(openWorkBusy || model.isFixture)
               VStack(alignment: .leading, spacing: 2) {
                 Text(item.displayTitle)
                   .font(.system(size: 14.5))
-                  .foregroundStyle(item.isDone ? ADEColor.textMuted : ADEColor.textPrimary)
+                  .foregroundStyle(item.isDone ? ADEColor.textSecondary : ADEColor.textPrimary)
                   .strikethrough(item.isDone)
                   .fixedSize(horizontal: false, vertical: true)
                 if let detail = item.detail, !detail.isEmpty {
                   Text(detail)
                     .font(.system(size: 12))
                     .foregroundStyle(ADEColor.textSecondary)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
               }
               Spacer(minLength: 6)
@@ -225,8 +253,8 @@ struct BotMemoryPage: View {
                 } label: {
                   Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ADEColor.textMuted)
-                    .frame(width: 28, height: 28)
+                    .foregroundStyle(ADEColor.textSecondary)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

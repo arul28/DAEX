@@ -11,6 +11,7 @@ import {
   runDeeplinkCommandAsync,
   runLinearInstall,
   runLinkCommand,
+  runLinkCommandAsync,
   runOpenCommand,
 } from "./deeplinks";
 
@@ -277,5 +278,36 @@ describe("ade open --help", () => {
 
   it("rejects unknown ade-host URLs (non-https)", () => {
     expect(() => runOpenCommand(["ade://surprise/anything"])).toThrow(CliDeeplinkUsageError);
+  });
+});
+
+describe("runLinkCommandAsync strictResolution (--machine)", () => {
+  it("propagates resolver failures and rejects unowned links when strictResolution is true", async () => {
+    await expect(
+      runLinkCommandAsync(["session", "sess-123", "--no-clipboard"], {
+        strictResolution: true,
+        resolveEnvelope: async () => {
+          throw new Error("machine unreachable");
+        },
+        resolveOwnership: async () => null,
+      }),
+    ).rejects.toThrow(/machine unreachable/);
+
+    await expect(
+      runLinkCommandAsync(["session", "sess-123", "--no-clipboard"], {
+        strictResolution: true,
+        resolveEnvelope: async () => null,
+        resolveOwnership: async () => null,
+      }),
+    ).rejects.toThrow(/Could not resolve ownership/);
+
+    // #32: --no-envelope must not bypass strict --machine ownership verification.
+    await expect(
+      runLinkCommandAsync(["session", "sess-123", "--no-envelope", "--no-clipboard"], {
+        strictResolution: true,
+        resolveEnvelope: async () => null,
+        resolveOwnership: async () => null,
+      }),
+    ).rejects.toThrow(/Could not resolve ownership/);
   });
 });

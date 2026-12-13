@@ -169,7 +169,7 @@ struct CloudSignInsCard: View {
           note("Update \(Brand.name) on \(store.syncService.machineDisplayName) to see AI provider sign-ins here.")
         } else {
           ADESettingsHairline()
-          note("Reading your sign-ins…")
+          CloudReadingRow(title: "Reading your sign-ins…")
         }
       }
     }

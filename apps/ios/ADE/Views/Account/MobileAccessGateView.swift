@@ -15,129 +15,36 @@ struct MobileAccessGateView: View {
   var credentialUnreadable: Bool = false
   let onContinue: () -> Void
 
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.duoLayout) private var duoLayout
+  @Environment(\.verticalSizeClass) private var verticalSizeClass
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @State private var presentedSheet: MobileAccessGateSheet?
   @State private var accountConnectionError: String?
   @State private var pinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
+  @State private var appeared = false
 
   var body: some View {
+    // Lift the single column above the horizon. Split panes center independently.
+    let singleColumn = duoLayout.fold == .none && verticalSizeClass != .compact
+    let spacing: CGFloat = duoLayout.isWide ? 40 : 32
     NavigationStack {
-      // One column, centered on the whole screen on every display (the
-      // Duo's fold included): the mark, its line, then the actions.
-      HubCenteredPage(maxWidth: 420) {
-        VStack(spacing: 0) {
-          Spacer(minLength: 24)
-        SignInHero(invited: syncService.pendingInviteCode != nil && !accountSignedIn)
-          .padding(.bottom, 40)
-        VStack(spacing: 14) {
-          Button {
-            accountConnectionError = nil
-            presentedSheet = .signIn
-          } label: {
-            Group {
-              if accountLoading {
-                HStack(spacing: 8) {
-                  ProgressView()
-                    .controlSize(.small)
-                  Text("Checking account…")
-                }
-              } else {
-                Text(accountSignedIn ? "View your computers" : "Sign in")
-              }
-            }
-            .frame(maxWidth: .infinity)
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .disabled(!accountConfigured || accountLoading)
-
-          if !accountConfigured && !accountLoading {
-            Text("Account sign-in is not configured on this device.")
-              .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
-              .multilineTextAlignment(.center)
-          }
-
-          // ADE requires an account, so there is no "skip this" here any
-          // more. What remains are the two cases with somewhere to go:
-          //
-          //  - an unreadable pairing credential, which is a fault to repair
-          //    rather than a step to redo, and
-          //  - a phone already paired to a computer, which has cached work
-          //    to show. Blocking that would be a brick, and the signed-out
-          //    bar nags on every screen until they sign in.
-          //
-          // A phone with neither has nothing to pass through to, exactly
-          // like the hosted web client, so the button is absent rather than
-          // disabled.
-          if credentialUnreadable || hasPairedHost {
-            Button {
-              if credentialUnreadable {
-                presentedSheet = .pairMachine
-              } else {
-                onContinue()
-              }
-            } label: {
-              Text(credentialUnreadable ? "Pair again" : "Continue to your work")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(credentialUnreadable ? ADEColor.accent : ADEColor.textSecondary)
-                .frame(minHeight: 44)
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-          }
-
-          // A pairing whose credential cannot be read is a fault, not a
-          // missing step. Without this the button re-presents the same
-          // connect sheet the user already completed, with nothing to
-          // explain why it did not take.
-          if credentialUnreadable {
-            Text(
-              """
-              This iPhone is paired with a computer, but the saved key for it \
-              can no longer be read. Pair again to restore the connection.
-              """
-            )
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-          }
-
-          if syncService.connectionState == .connecting,
-             let stage = syncService.accountConnectStageLabel {
-            Text(stage)
-              .font(.footnote.weight(.medium))
-              .foregroundStyle(ADEColor.textSecondary)
-              .multilineTextAlignment(.center)
-              .transition(.opacity)
-          }
-
-          if let accountConnectionError {
-            VStack(spacing: 8) {
-              Text(accountConnectionError)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.danger)
-                .multilineTextAlignment(.center)
-              if let fallbackHost = syncService.accountPairingPinFallbackHost {
-                Button("Pair with PIN instead") {
-                  pinPreset = .discover(fallbackHost)
-                }
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(ADEColor.accent)
-                .frame(minHeight: 44)
-                .buttonStyle(.plain)
-              }
-            }
-          }
+      HubCenteredPage(maxWidth: 420, spacing: spacing, splitWhenShort: true) {
+        SignInHero(invited: syncService.pendingInviteCode != nil && !accountSignedIn, appeared: appeared)
+      } actions: {
+        VStack(spacing: spacing) {
+          SignInCapabilities()
+            .modifier(GateEntrance(appeared: appeared, delay: 0.12))
+          accountActions
+            .modifier(GateEntrance(appeared: appeared, delay: 0.22))
         }
-        .frame(maxWidth: 360)
-          Spacer(minLength: 24)
-        }
+        .padding(.bottom, singleColumn ? 64 : 0)
       }
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .adeAtmosphericBackground(.hero)
+      .toolbar(.hidden, for: .navigationBar)
+      .onAppear { appeared = true }
       .navigationTitle("")
       .navigationBarTitleDisplayMode(.inline)
     }
@@ -210,6 +117,106 @@ struct MobileAccessGateView: View {
     }
   }
 
+  private var accountActions: some View {
+    VStack(spacing: 14) {
+      Button {
+        accountConnectionError = nil
+        presentedSheet = .signIn
+      } label: {
+        Group {
+          if accountLoading {
+            HStack(spacing: 8) {
+              ProgressView()
+                .controlSize(.small)
+              Text("Checking account…")
+            }
+          } else {
+            Text(accountSignedIn ? "View your computers" : "Sign in")
+          }
+        }
+        .font(.headline)
+        .foregroundStyle(scheme == .dark ? ADEColor.pageBackground : Color.white)
+        .frame(maxWidth: .infinity, minHeight: 52)
+      }
+      .buttonStyle(ADEKitButtonStyle(
+        prominent: true, wide: true, brand: scheme == .dark ? .white : ADEColor.accentDeep
+      ))
+      .disabled(!accountConfigured || accountLoading)
+
+      if !accountConfigured && !accountLoading {
+        Text("Account sign-in is not configured on this device.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+          .multilineTextAlignment(.center)
+      }
+
+      // Only a paired phone can continue to cached work. An unreadable
+      // credential offers repair in the same place.
+      if credentialUnreadable || hasPairedHost {
+        Button {
+          if credentialUnreadable {
+            presentedSheet = .pairMachine
+          } else {
+            onContinue()
+          }
+        } label: {
+          Text(credentialUnreadable ? "Pair again" : "Continue to your work")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(credentialUnreadable ? ADEColor.accent : ADEColor.textSecondary)
+            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+
+      // A pairing whose credential cannot be read is a fault, not a
+      // missing step. Without this the button re-presents the same
+      // connect sheet the user already completed, with nothing to
+      // explain why it did not take.
+      if credentialUnreadable {
+        Text(
+          """
+          This iPhone is paired with a computer, but the saved key for it \
+          can no longer be read. Pair again to restore the connection.
+          """
+        )
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textMuted)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+
+      if syncService.connectionState == .connecting,
+         let stage = syncService.accountConnectStageLabel {
+        Text(stage)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .multilineTextAlignment(.center)
+          .transition(.opacity)
+      }
+
+      if let accountConnectionError {
+        VStack(spacing: 8) {
+          Text(accountConnectionError)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.dangerText)
+            .multilineTextAlignment(.center)
+          if let fallbackHost = syncService.accountPairingPinFallbackHost {
+            Button("Pair with PIN instead") {
+              pinPreset = .discover(fallbackHost)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .frame(minHeight: 44)
+            .buttonStyle(.plain)
+          }
+        }
+      }
+    }
+    .frame(maxWidth: 336)
+  }
+
   private func connectToAccountMachine(_ machine: AccountMachine) {
     Task { @MainActor in
       accountConnectionError = nil
@@ -231,38 +238,119 @@ struct MobileAccessGateView: View {
   }
 }
 
-/// The sign-in hero: the real wordmark, big and centered, over one line of
-/// device-neutral copy, and (an invite link opened before sign-in) that the
-/// invite was caught. The first screen and Settings › Account signed out both
-/// show it, so the two sign-ins are one design. No explanatory paragraphs (M1).
+/// The compact variant is also used in Settings, where the panel is already visible.
 struct SignInHero: View {
   var invited: Bool
   var compact = false
+  var appeared = true
 
   var body: some View {
-    VStack(spacing: 0) {
-      Image("BrandMark")
-        .resizable()
-        .renderingMode(.original)
-        .interpolation(.high)
-        .aspectRatio(contentMode: .fit)
-        .frame(maxWidth: compact ? 200 : 220)
-        .frame(height: compact ? 96 : 108)
-        .frame(maxWidth: .infinity)
-        .accessibilityLabel(Brand.name)
-        .padding(.bottom, compact ? 20 : 24)
-      Text("Your agents, anywhere.")
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-      if invited {
-        Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
-          .font(.footnote.weight(.medium))
-          .foregroundStyle(ADEColor.accent)
-          .multilineTextAlignment(.center)
-          .padding(.top, 14)
-          .accessibilityIdentifier("access-gate-invite")
+    VStack(spacing: compact ? 16 : 26) {
+      SignInGlyph(compact: compact)
+        .modifier(GateEntrance(appeared: appeared, delay: 0))
+      VStack(spacing: 8) {
+        Text(Brand.name)
+          .font(.system(.footnote, design: .rounded, weight: .bold))
+          .tracking(3)
+          .foregroundStyle(ADEColor.accentText)
+          .accessibilityHidden(true)
+        Text("Your agents, anywhere.")
+          .font(compact ? .title3.weight(.semibold) : .title.bold())
+          .foregroundStyle(ADEColor.textPrimary)
+          .accessibilityAddTraits(.isHeader)
+        if invited {
+          Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.accentText)
+            .padding(.top, 6)
+            .accessibilityIdentifier("access-gate-invite")
+        }
       }
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
+      .modifier(GateEntrance(appeared: appeared, delay: 0.10))
+    }
+  }
+}
+
+private struct GateEntrance: ViewModifier {
+  let appeared: Bool
+  let delay: Double
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  func body(content: Content) -> some View {
+    let animate = ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase)
+    let visible = appeared || !animate
+    content
+      .opacity(visible ? 1 : 0)
+      .offset(y: visible ? 0 : 10)
+      .animation(animate ? .easeOut(duration: 0.42).delay(delay) : nil, value: appeared)
+  }
+}
+
+private struct SignInGlyph: View {
+  let compact: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    let height: CGFloat = compact ? 52 : 84
+    let radius = height * 1.8
+    ADEBrandGlyphHero(height: height)
+      .background {
+        let glow = RadialGradient(
+          colors: [ADEColor.accent.opacity(scheme == .dark ? 0.24 : 0.12), ADEColor.accent.opacity(0)],
+          center: .center, startRadius: 0, endRadius: radius
+        )
+        .frame(width: radius * 2, height: radius * 2)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        if !compact && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+          glow.phaseAnimator([false, true]) { light, bright in
+            light.opacity(bright ? 1 : 0.60)
+          } animation: { _ in .easeInOut(duration: 3.8) }
+        } else {
+          glow.opacity(0.8)
+        }
+      }
+  }
+}
+
+private struct SignInCapabilities: View {
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(alignment: .lastTextBaseline, spacing: 12) {
+        capabilities
+      }
+      .labelStyle(GateCapabilityStyle())
+      VStack(alignment: .leading, spacing: 12) {
+        capabilities
+      }
+    }
+    .frame(maxWidth: 336)
+    .font(.footnote.weight(.medium))
+    .foregroundStyle(ADEColor.textPrimary.opacity(0.82))
+    .accessibilityElement(children: .combine)
+  }
+
+  @ViewBuilder private var capabilities: some View {
+    Label("Live lanes", systemImage: "arrow.triangle.branch")
+    Label("Multi-machine", systemImage: "macbook.and.iphone")
+    Label("Cloud", systemImage: "cloud")
+  }
+
+  private struct GateCapabilityStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+      VStack(spacing: 7) {
+        configuration.icon
+          .font(.body.weight(.medium))
+          .foregroundStyle(ADEColor.accentBright)
+        configuration.title
+          .fixedSize()
+      }
+      .frame(maxWidth: .infinity)
     }
   }
 }

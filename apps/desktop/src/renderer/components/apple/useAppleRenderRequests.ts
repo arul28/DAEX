@@ -73,7 +73,7 @@ function renderFiledToast(
 }
 
 /**
- * 3D renders of the lane's device, from the Render sheet or `ade apple
+ * 3D renders of the lane's device, from the Render sheet or `daex apple
  * render`: the renderer the 3D view hands back, the sheet's open state, the
  * render itself, and the broker handshake with the device's machine.
  */
@@ -159,7 +159,7 @@ export function useAppleRenderRequests({
   }, [deviceName, duoCapable, laneId, runtimePinRef, sessionId]);
 
   /*
-   * `ade apple render`: the service asks every window with the project open.
+   * `daex apple render`: the service asks every window with the project open.
    * A live pane acks at once, so it always beats the off-screen render host
    * (`AppleRenderHost`), which waits before it claims. Bring up the 3D view if
    * the flat one is on, render, and report what was filed.
@@ -199,7 +199,7 @@ export function useAppleRenderRequests({
           requestId: event.requestId,
           pin,
           render: () => runRenderRef.current(event.request),
-          // A lost answer leaves `ade apple render` waiting out its 4 minutes:
+          // A lost answer leaves `daex apple render` waiting out its 4 minutes:
           // say so here, where the person can see it.
           onLostAnswer: (cause) => onErrorRef.current?.(cause),
         });

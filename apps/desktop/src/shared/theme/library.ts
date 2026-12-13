@@ -86,7 +86,7 @@ const ADE_CORE_FAMILIES: readonly AdeThemeFamily[] = [
         popover: "#ffffff",
         modal: "#ffffff",
         composer: "#ffffff",
-        accent: "#049068",
+        accent: "#04855F",
         accentFg: "#ffffff",
         accentBright: "#4FC49B",
         accentDeep: "#0E9A72",

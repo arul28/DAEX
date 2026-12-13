@@ -4,7 +4,7 @@ import {
   APP_STORE_CONNECT_KEYS_URL,
   checkAppStoreConnectInput,
   readAppStoreConnectKeyFile,
-  type AppStoreConnectConnectArgs,
+  type AppStoreConnectP8ConnectArgs,
 } from "../../../../shared/appStoreConnect";
 import { openExternalUrl } from "../../../lib/openExternal";
 import type { ManualP8Prefill } from "./AppleIdSignInFlow";
@@ -30,7 +30,7 @@ export function AppStoreConnectP8Form({
   submitLabel?: string;
   busyLabel?: string;
   prefill?: ManualP8Prefill | null;
-  onSubmit: (args: AppStoreConnectConnectArgs) => void;
+  onSubmit: (args: AppStoreConnectP8ConnectArgs) => void;
   onCancel?: () => void;
   showTeamName?: boolean;
 }) {
@@ -75,7 +75,7 @@ export function AppStoreConnectP8Form({
 
   const submit = useCallback(() => {
     if (busy) return;
-    const args: AppStoreConnectConnectArgs = {
+    const args: AppStoreConnectP8ConnectArgs = {
       keyId,
       issuerId,
       privateKeyPem: pem,
@@ -142,7 +142,9 @@ export function AppStoreConnectP8Form({
             }}
           />
         ) : (
-          <div className="ade-asc-dropzone" data-loaded={file ? "true" : undefined} data-dragging={dragging ? "true" : undefined}>
+          <div onClick={(event) => {
+            if (!busy && !(event.target as Element).closest("button, input")) fileInput.current?.click();
+          }} className="ade-asc-dropzone" data-loaded={file ? "true" : undefined} data-dragging={dragging ? "true" : undefined}>
             <span className="ade-asc-dropzone-left">
               {file ? (
                 <>
@@ -152,7 +154,7 @@ export function AppStoreConnectP8Form({
               ) : (
                 <>
                   <FileArrowUp size={15} style={{ flex: "none", opacity: 0.7 }} />
-                  <span>Drop <code style={{ fontFamily: "var(--font-mono)" }}>AuthKey_….p8</code> here</span>
+                  <span>Drop your .p8 file here</span>
                 </>
               )}
             </span>
@@ -177,7 +179,7 @@ export function AppStoreConnectP8Form({
                 data-testid="integration-connect-file-connect_asc_private_key"
                 onClick={() => fileInput.current?.click()}
               >
-                {file ? "Change" : "Choose .p8"}
+                {file ? "Change" : "Choose file"}
               </button>
             </span>
             <input
@@ -195,6 +197,7 @@ export function AppStoreConnectP8Form({
         )}
       </div>
 
+      <p className="ade-asc-step-sub">Find both IDs in App Store Connect → Users and Access → Integrations.</p>
       <div className="ade-asc-p8-ids">
         <div className="ade-asc-field">
           <label className="ade-asc-label" htmlFor={`asc-key-id-${variant}`}>Key ID</label>

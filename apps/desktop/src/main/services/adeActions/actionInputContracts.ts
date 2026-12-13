@@ -328,6 +328,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { preset?: \"ask\" | \"balanced\" | \"hands_off\", unattendedSpend?: boolean, machinesPerDay?: number (0-100), maxShape?: \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\", allowMacStart?: boolean, alwaysAllow?: array }",
       example: "daex cloud limits balanced",
     },
+    health: {
+      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
+      input: "object { machine: string (name, id or machine key) }",
+      example: "daex cloud health \"android vm\" --text",
+    },
     make_status: {
       description: "A create, copy or move started with background: true: {stage, message, approvalUrl (the sign-in link to open while it waits for the person), done, result, error}.",
       input: "object { requestId: string }",
@@ -1410,6 +1415,36 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Read the iOS simulator session status: which device is claimed, by which chat, and what is running.",
       input: "no input",
       example: "daex actions run ios_simulator.getStatus --json",
+    },
+    plan: {
+      description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number }",
+      example: "daex apple plan preview --ask --json",
+    },
+    getPlanPreferences: {
+      description: "Read synced Apple routing preferences (lane defaults, project defaults, and chat override precedence).",
+      input: "object { laneId?: string, chatSessionId?: string }",
+      example: "daex actions run ios_simulator.getPlanPreferences --json",
+    },
+    setPlanPreference: {
+      description: "Save a synced Apple routing preference (user-only: desktop device picker or human question card; refused to agents).",
+      input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' }",
+      example: "Desktop/Web UI only (refused to agents).",
+    },
+    clearPlanPreference: {
+      description: "Clear a synced Apple routing preference (user-only; refused to agents).",
+      input: "object { slot: string, laneId?: string }",
+      example: "Desktop/Web UI only (refused to agents).",
+    },
+    setSpendConsent: {
+      description: "Grant a capped, expiring Cloud spend consent for Apple targets (user-only; refused to agents).",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string }",
+      example: "Desktop/Web UI only (refused to agents).",
+    },
+    clearSpendConsent: {
+      description: "Revoke a saved Cloud spend consent for Apple targets (user-only; refused to agents).",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string }",
+      example: "Desktop/Web UI only (refused to agents).",
     },
     listDevices: {
       description: "List the iOS simulators available on this machine.",

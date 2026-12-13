@@ -199,4 +199,30 @@ describe("codexAppServerPool", () => {
     await settle();
     expect(host.stderrTail()).toBe("a".repeat(3_999));
   });
+
+  it("buffers early subagent child events and approval requests until the parent registers the child thread", async () => {
+    const { proc, host } = setup();
+    const chatA = chat("chat-a", ["thread-a"]);
+    const chatB = chat("chat-b", ["thread-b"]);
+    chatA.client.acceptsSubagents = () => true;
+    host.attach(chatA.client);
+    host.attach(chatB.client);
+
+    // Child thread's opening approval request arrives before chat-a registers child-1.
+    proc.say({
+      id: 901,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "child-1", command: "ls" },
+    });
+    await settle();
+    // Must NOT be immediately refused with -32001.
+    expect(proc.written.some((msg) => msg.id === 901 && msg.error?.code === -32001)).toBe(false);
+
+    // Parent thread's notification arrives and registers child-1.
+    chatA.owned.add("child-1");
+    proc.say({ method: "item/started", params: { threadId: "thread-a" } });
+    await settle();
+    expect(chatA.delivered).toContainEqual(expect.objectContaining({ id: 901, method: "item/commandExecution/requestApproval" }));
+    expect(chatB.delivered).toHaveLength(0);
+  });
 });

@@ -11,6 +11,7 @@ import {
   waitForEvent,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
+import { addBrainRunStopIntent } from "../runtime/brainUnplannedRestart";
 import { describe, expect, it, test, vi } from "vitest";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { PROJECT_SECRET_VALUE_QUESTION_ID } from "../../../shared/projectSecretRequest";
@@ -855,6 +856,76 @@ describe("createAgentChatService", () => {
       } finally {
         clock.mockRestore();
       }
+    });
+
+    it("keeps child notes behind the person’s card through an update, then sends them once in order", async () => {
+      installRealTranscriptParser();
+      const events: AgentChatEventEnvelope[] = [];
+      const onEvent = (event: AgentChatEventEnvelope) => events.push(event);
+      const first = createService({ onEvent });
+      const parent = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const child = await first.service.createSession({
+        laneId: parent.laneId, provider: "codex", model: "gpt-5.4", orchestrationParentSessionId: parent.id,
+      });
+      const sessionId = parent.id;
+      await first.service.sendMessage({ sessionId, text: "Check the deployment." }, { awaitDispatch: true });
+      void first.service.requestChatInput({
+        chatSessionId: sessionId, title: "Target", body: "Which environment?",
+        questions: [{ id: "target", header: "Target", question: "Which environment?", allowsFreeform: true }],
+      });
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.sessionId === sessionId && event.event.type === "approval_request");
+      const note = { sessionId, text: "Report one", clientSendId: "one", metadata: { agentRelay: { fromSessionId: child.id } } };
+      await expect(first.service.messageSession(note)).resolves.toMatchObject({ delivery: "queued" });
+      await expect(first.service.messageSession({ ...note, metadata: undefined, clientSendId: "person" })).rejects.toThrow(/pending/i);
+      addBrainRunStopIntent("accepted_update");
+      try {
+        first.service.forceDisposeAll();
+      } finally {
+        addBrainRunStopIntent(null);
+      }
+      await flushAllQueuedTranscriptWrites();
+      first.sessionService.end({ sessionId, status: "detached" });
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      let lowDisk = false;
+      const canPerform = vi.fn(() => ({ allowed: !lowDisk, state: lowDisk ? "exhausted" : "ok" }));
+      const restarted = createService({
+        onEvent, sessionService: first.sessionService, laneService: first.laneService, diskPressureMonitor: { canPerform },
+      }).service;
+      await expect(restarted.messageSession(note)).resolves.toMatchObject({ delivery: "queued" });
+      await restarted.messageSession({ ...note, kind: "queue", clientSendId: "two", text: "Report two" });
+      const messages = () => events.flatMap(({ sessionId: id, event }) =>
+        id === sessionId && event.type === "user_message" ? [event] : []);
+      expect(messages()).toHaveLength(1);
+      expect(events.some(({ event }) => event.type === "pending_input_resolved")).toBe(false);
+      await expect(restarted.getSessionSummary(sessionId)).resolves.toMatchObject({ awaitingInput: true });
+      await restarted.respondToInput({ sessionId, itemId: card.event.itemId, decision: "accept", answers: { target: "staging" } });
+      expect(messages()[1]).toMatchObject({ text: expect.stringContaining("staging"), metadata: { pendingInputAnswer: { itemId: card.event.itemId } } });
+      for (const [index, text] of ["Report one", "Report two"].entries()) {
+        await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+          event.sessionId === sessionId && event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === `turn-${index + 2}`);
+        canPerform.mockClear();
+        lowDisk = index === 0;
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: `turn-${index + 2}`, status: "completed" } } });
+        if (lowDisk) {
+          await vi.waitFor(() => expect(canPerform).toHaveBeenCalledWith("chat_turn"));
+          expect(messages()).toHaveLength(2);
+          lowDisk = false;
+          // The parent stays idle. No new message or turn end triggers a retry.
+          await vi.advanceTimersByTimeAsync(30_000);
+        }
+        await vi.waitFor(() => expect(messages()[index + 2]).toMatchObject({
+          text: expect.stringContaining(text), metadata: note.metadata, clientSendId: expect.stringMatching(/^child-note:/),
+        }));
+      }
+      await vi.waitFor(() => expect(readPersistedChatState(sessionId).deferredChildNotes).toBeUndefined());
+      restarted.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      const again = createService({ onEvent, sessionService: first.sessionService, laneService: first.laneService }).service;
+      await expect(again.messageSession(note)).resolves.toMatchObject({ delivery: "sent" });
+      expect(messages()).toHaveLength(4);
+      again.forceDisposeAll();
     });
 
     it("rejects normal chat sends while a pending input request is waiting", async () => {

@@ -7,6 +7,10 @@ description: "Any App Store Connect task: TestFlight, App Store releases and rev
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
+Use `"$DAEX_CLI_PATH"` wherever this guide says `daex`. For a new build, start
+with `daex apple plan ship --ask --text`. Confirm the app, team and destination
+before an upload, submission or change to tester access.
+
 ## Connecting & keys
 
 DAEX stores one or more App Store Connect team API keys (Admin role) in the
@@ -36,6 +40,11 @@ an ephemeral isolated config directory for signing/build commands). Never run ra
 `asc`, `xcrun altool` with a key, or fastlane with keys.
 
 Output and exit codes are `asc`'s own. Pass `--output json` when parsing.
+`daex asc --machine "<Mac>" apps list --output table` uses one enabled
+computer. Pass an actual machine name, never `--machine cloud` or a list.
+The receiving computer needs access to the key. For a project with multiple
+teams, check its per-project binding before any write. An issuer selects the
+ASC API key. The ten-character Developer team ID selects Xcode signing.
 
 ### Public API-key commands (work immediately with `daex asc`, no web login)
 
@@ -102,24 +111,20 @@ the Account Holder in App Store Connect on the web.
   requires **Beta App Review** (typically ~24 hours) before external testers or
   the public link can install it.
 
-## Where to compile (iOS build or archive)
+## Archive and upload
 
-Pick the first that fits, in this order:
-
-1. **This computer is a Mac** (a DAEX Cloud Mac counts): build here with `xcodebuild`.
-2. **The person has a Mac on their DAEX network**: run
-   `daex machines list --projects --text`, ask the person once which Mac to use,
-   then run the build there with `--machine "<Mac>"`. Never start a new cloud Mac
-   only to compile.
-3. **No Mac**: use DAEX's cloud release build through `daex apple` (see the
-   `daex-apple` skill and `daex help apple`). It signs with the same account key.
-   Do not name the service behind it.
-
-## Expo apps
-
-`npx expo prebuild --platform ios` writes a normal `ios/*.xcworkspace`. Build,
-archive, and upload it like any Xcode app with `xcodebuild` and `daex asc`. No
-Expo account or Expo cloud build is needed.
+- `daex apple release --dry-run` checks local setup. Use
+  `daex apple release --machine "<Mac>" --dry-run` on an enabled peer.
+  Omit `--dry-run` to archive, sign and upload. On either Mac, `--export-only`
+  skips the upload and `--team <issuer>` picks a team for just this command.
+- `daex apple release --machine cloud` is the paid cloud builder for Xcode and
+  Expo apps. It uploads the checkout, signs with the default team from the
+  account vault and uploads to TestFlight. It accepts `--team-id` for Xcode
+  signing. Use a Mac for another bound team, device-only credentials,
+  preflight or export. No cloud phone or Cloud Mac needs to start.
+- Use `--path apps/mobile` in a monorepo. Expo needs no Expo account or EAS
+  Build. Check the processed build, export compliance and tester group before
+  promising access. TestFlight upload and App Review submission are separate.
 
 ## Deep workflows
 

@@ -333,7 +333,11 @@ the reason, the note or the machine. One per outcome every four hours: at most
 (`APPLE_DEVICE_ANALYTICS_OUTCOMES`, `ANDROID_DEVICE_ANALYTICS_OUTCOMES`): a
 runtime installed or removed, a Duo fold, a lease, an extra device, and for
 Expo `expo_go_preview`, `expo_dev_build_preview` and `starter_scaffolded`
-(`agentTurnProductAnalytics.ts`). Never a project, app, bundle id, path or
+(`agentTurnProductAnalytics.ts`), `expo_sent_to_phone` (the person put a
+running preview on their phone: DAEX Mobile's Open on this iPhone or the
+desktop's Send to my iPhone; `iosSimulatorService.ts`), and AppDrop `appdrop_shared` (a link
+published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
+`share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
 SDK. One event per outcome per installation per UTC day, under the existing
 `ade_feature_used` budget.
 
@@ -433,6 +437,14 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+- `canary_fleet_update` (`mode: "manual"`, `renderer_route`): `completed`,
+  `canary_failed`, `canary_timeout` or `cancelled` when a canary-first
+  "Update all" (two or more other machines, from Settings or this computer's
+  install dialog) ends, one-hour dedupe per outcome. A stopped rollout
+  (`canary_failed` / `canary_timeout`) also sends one scrubbed Sentry warning
+  fingerprinted `machine-updates / canary-stopped / <outcome>`, with the
+  outcome and the untouched-machine count as tags; never a machine name,
+  version, path or reason.
 - `brain_kickstart_restart` (`mode: "automatic"`, `desktop`): `completed`
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
@@ -475,7 +487,11 @@ Desktop events also carry common properties `platform`, `shell_version`
 (`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
 `layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
 `layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
-with stable fingerprints `["auto_update", step, reason]`.
+with stable fingerprints `["auto_update", step, reason]`. Remote update
+liveness-probe timeouts against an unresponsive desktop bridge log
+`brain.desktop_bridge_unresponsive` (warn) and capture a scrubbed Sentry
+warning with stable fingerprint `["desktop_bridge_unresponsive_on_remote_update"]`
+(tags `area`, `method`, `platform`; zero paths or PII).
 Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
@@ -512,9 +528,16 @@ account (so retries dedupe):
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
   `platform` when they apply. `layer_offer_set` and `layer_offer_cleared` count
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
-  `clear-layer-offer`, or `pin-release` with `layerOffer`), one per changed
-  ring pin. One event per action, key and minute; never versions in free
-  text, URLs, emails or notes.
+  `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
+  one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
+  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  auto_brake`) when the Traffic Cop auto-brake revokes a version on one
+  platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
+  staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event
+  per action, key and minute; never versions in free text, URLs, emails or
+  notes. The auto-brake is also a Sentry warning
+  (`updates.auto_brake_triggered`: track, platform, version, failing and total
+  machine and account counts) and auto-promotion a log line (`updates.auto_promoted`).
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).

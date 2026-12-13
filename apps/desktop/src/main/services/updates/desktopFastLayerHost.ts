@@ -93,6 +93,47 @@ export function createDesktopFastLayerHost(deps: {
 
   // A renderer-only layer applied in place is what the windows show until relaunch.
   let appliedInPlace: { version: string; layerId: string; appliedAt: number } | null = null;
+  // The booted layer's apply time never changes during this launch, so a
+  // time the state file recorded is read once per layer, not on every snapshot.
+  let bootedAppliedAt: { layerId: string; appliedAt: number } | null = null;
+  let warnedUnreadableFor: string | null = null;
+
+  /**
+   * When the booted layer was applied: the activation the store recorded, or,
+   * for a state file written before it recorded one, the last state write
+   * while that layer was current. The layer folder's own times say when it
+   * was staged (often hours before the person applied it), so they are only
+   * the last resort, and never cached: the next read may reach the state file.
+   */
+  const readBootedAppliedAt = (handle: DaexBootHandle): number | null => {
+    const layerId = handle.layerId;
+    if (!layerId) return null;
+    if (bootedAppliedAt?.layerId === layerId) return bootedAppliedAt.appliedAt;
+    try {
+      const state = handle.store.readState();
+      let recorded: number | null = null;
+      if (state.activated) {
+        if (state.activated.layerId === layerId) recorded = state.activated.atMs;
+      } else if (state.current === layerId) {
+        recorded = Math.trunc(state.updatedAtMs);
+      }
+      if (recorded !== null) {
+        bootedAppliedAt = { layerId, appliedAt: recorded };
+        return recorded;
+      }
+    } catch (error) {
+      if (warnedUnreadableFor !== layerId) {
+        warnedUnreadableFor = layerId;
+        deps.logger.warn("autoUpdate.fast_layer_applied_at_unreadable", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    try {
+      return Math.trunc(fs.statSync(path.join(handle.store.componentDir, layerId)).mtimeMs);
+    } catch {
+      // No folder either: the time is unknown, which the status line omits.
+      return null;
+    }
+  };
 
   return {
     countdownMs: 5_000,
@@ -100,13 +141,7 @@ export function createDesktopFastLayerHost(deps: {
       if (appliedInPlace) return { version: appliedInPlace.version, appliedAt: appliedInPlace.appliedAt };
       const handle = deps.bootHandle;
       if (!handle || handle.isBuiltin || !handle.layerId) return null;
-      let appliedAt: number | null = null;
-      try {
-        appliedAt = fs.statSync(path.join(handle.store.componentDir, handle.layerId)).mtimeMs;
-      } catch {
-        appliedAt = null;
-      }
-      return { version: handle.effectiveVersion, appliedAt };
+      return { version: handle.effectiveVersion, appliedAt: readBootedAppliedAt(handle) };
     },
     checkAndStage: async (ctx) => {
       const brain = activeBrainLayer();

@@ -1293,6 +1293,8 @@ import type {
   XcodeDerivedDataArgs,
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
+  AppleExpoPreviewServer,
+  AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
   AppleDeviceDeleteInstalledArgs,
@@ -4582,10 +4584,8 @@ function collectPtyDataSubscriptionIds(): string[] {
 }
 
 function syncPtyDataSubscriptions(settleBindingKey?: string | null): Promise<void> {
-  // Until the active path opts into filtering, main-process delivery is
-  // intentionally unrestricted. A pinned view must not narrow that legacy
-  // stream merely by mounting; its own filter still applies in preload.
-  if (!ptyDataSubscriptionsConfigured) return Promise.resolve();
+  // Main defaults to `ptyDataIds: []` (opt-in per visible terminal), so any
+  // active or pinned terminal registration must always push the current set.
   return ipcRenderer.invoke(IPC.ptyDataSubscriptions, {
     ptyIds: collectPtyDataSubscriptionIds(),
     ...(settleBindingKey ? { settleBindingKey } : {}),
@@ -12377,6 +12377,21 @@ const adeBridge = {
     ): Promise<XcodeDerivedDataDeleteResult> =>
       callIosSimulatorMutation(pin, "derivedDataDelete", args, IPC.iosSimulatorDerivedDataDelete),
 
+    /** The lane's running Expo previews (no link), on the lane's machine. */
+    expoPreviewStatus: (
+      args: { laneId: string },
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ servers: AppleExpoPreviewServer[] }> =>
+      callIosSimulatorActionOr(pin, "expoPreviewStatus", { args }, async () => ({ servers: [] })),
+    /** "Send to my iPhone": publish the lane's running preview for the person's phone. The result never carries the link. */
+    expoSendToPhone: (
+      args: { laneId: string; previewId?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<AppleExpoSendToPhoneResult> =>
+      callIosSimulatorActionOr(pin, "expoSendToPhone", { args }, async () => {
+        throw new Error(IOS_SIMULATOR_NEEDS_RUNTIME_MESSAGE);
+      }),
+
     /**
      * One decoded frame from the running stream.
      *
@@ -12489,6 +12504,22 @@ const adeBridge = {
       callIosSimulatorActionOr<{ ok: boolean }>(pin, "renderComplete", { args }, () => ipcRenderer.invoke(IPC.iosSimulatorRenderComplete, args)),
     getDuoModel: (pin?: OpenProjectBinding | null): Promise<AppleDuoModelResult> =>
       callIosSimulatorActionOr<AppleDuoModelResult>(pin, "getDuoModel", {}, () => ipcRenderer.invoke(IPC.iosSimulatorGetDuoModel)),
+    clearSpendConsent: (
+      args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+      pin: OpenProjectBinding,
+    ): Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }> =>
+      callPinnedRuntimeAction(pin, "ios_simulator", "clearSpendConsent", { args: { ...args, writer: "plan-ask-card" } }),
+    setPlanPreference: (
+      args: {
+        slot: string;
+        value: string;
+        laneId?: string | null;
+        label?: string | null;
+        writer?: "device-picker" | "question-card" | "plan-ask-card";
+      },
+      pin?: OpenProjectBinding | null,
+    ): Promise<unknown> =>
+      callIosSimulatorActionOr(pin, "setPlanPreference", { args }, async () => null),
     /**
      * The helper's own scroll gesture, by viewport direction.
      *
@@ -16127,7 +16158,7 @@ const adeBridge = {
     setWhere: (where: WhereScope | null): Promise<AppStoreConnectStatus> => callAppStoreConnect("setWhere", { where }),
     setDefaultTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("setDefaultTeam", { teamId }),
     removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
-    setProjectTeam: (args: { projectKey: string; teamId: string | null }): Promise<AppStoreConnectStatus> =>
+    setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }): Promise<AppStoreConnectStatus> =>
       callAppStoreConnect("setProjectTeam", { ...args }),
     appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
       callAppStoreConnect("appleIdStart", { ...args }),
@@ -17399,7 +17430,8 @@ const adeBridge = {
       callPinnedOrBoundRuntimeActionOr(pin,
         "linear_issue_tracker",
         "createComment",
-        { argsList: [args.issueId, args.body] },
+        // The person writes in the issue itself: the GitHub-sync guard is for agents.
+        { argsList: [args.issueId, args.body, { allowPublic: true }] },
         () => ipcRenderer.invoke(IPC.ctoCreateLinearIssueComment, args),
       ),
     getLinearIssue: async (
@@ -17706,7 +17738,7 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
-  updateQuitAndInstall: (options?: { resumeChats?: boolean }): Promise<boolean> =>
+  updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateQuitAndInstall, options),
   updateCancelAutoApply: (): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateCancelAutoApply),

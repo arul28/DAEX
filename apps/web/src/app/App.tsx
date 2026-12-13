@@ -6,17 +6,24 @@ import { pageTransition } from "../lib/motion";
 import { MarketingAnalyticsBridge } from "../components/MarketingAnalyticsBridge";
 import { InstallDialogProvider } from "../components/install/InstallDialogProvider";
 
-export function App() {
+/** The site inside a router: the browser's (`App`) or the prerender's (`entry-server.tsx`). */
+export function AppContent() {
   return (
     <MotionConfig reducedMotion="user" transition={pageTransition}>
-      <BrowserRouter>
-        <MarketingAnalyticsBridge />
-        <InstallDialogProvider>
-          <SiteLayout>
-            <SiteRoutes />
-          </SiteLayout>
-        </InstallDialogProvider>
-      </BrowserRouter>
+      <MarketingAnalyticsBridge />
+      <InstallDialogProvider>
+        <SiteLayout>
+          <SiteRoutes />
+        </SiteLayout>
+      </InstallDialogProvider>
     </MotionConfig>
+  );
+}
+
+export function App() {
+  return (
+    <BrowserRouter>
+      <AppContent />
+    </BrowserRouter>
   );
 }

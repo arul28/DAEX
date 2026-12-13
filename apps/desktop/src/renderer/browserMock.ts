@@ -7,6 +7,7 @@ import { browserMockProviderContextInventory } from "./browserMockProviderContex
 import type { GetProviderContextInventoryArgs } from "../shared/types/providerContext";
 import type { TerminalShellSettings } from "../shared/types/terminalShells";
 import type { ProjectHealthIssue } from "../shared/types/projectHealth";
+import type { ProviderLoginStatus } from "../shared/types";
 import {
   ATTENTION_DEVICE_CUSTOM_NAME_MAX,
   cleanAttentionDeviceCustomName,
@@ -1399,16 +1400,6 @@ const BROWSER_MOCK_FILM_HIDDEN_CHAT = "demo-chat-checkout";
 if (BROWSER_MOCK_FILM) startManualDemoClock();
 
 /**
- * The demo's times are written when it is built. Move every timestamp in it
- * forward by the time since then, so "9m ago" stays 9 minutes ago on any day
- * and a working chat never looks stalled.
- */
-/**
- * The demo machine has one saved custom provider, DeepSeek V4.1 Flash from
- * OpenCode Go running in the Claude Code harness, so the model picker's Custom
- * tab shows what the feature is. Written before the app reads its preferences.
- */
-/**
  * `?mockTheme=light` (or `dark`, or any theme id): the preview opens in that
  * theme on every load, so a capture of a light state survives a reload.
  * Written before the app reads its preferences.
@@ -1429,6 +1420,11 @@ if (typeof window !== "undefined") {
   }
 }
 
+/**
+ * The demo machine has one saved custom provider, DeepSeek V4.1 Flash from
+ * OpenCode Go running in the Claude Code harness, so the model picker's Custom
+ * tab shows what the feature is. Written before the app reads its preferences.
+ */
 if (BROWSER_MOCK_DEMO && typeof window !== "undefined") {
   try {
     const key = "ade.userPreferences.v1";
@@ -1534,7 +1530,7 @@ const now = new Date().toISOString();
  * the real store synthesizes on read. Mutable so the mock's create/rename/
  * remove handlers round-trip in the preview instead of looking broken.
  */
-const mockLogins = new Map<string, import("../shared/types").ProviderLoginStatus>();
+const mockLogins = new Map<string, ProviderLoginStatus>();
 
 const mockProviderInstances: Array<{
   id: string;
@@ -1557,11 +1553,11 @@ const mockProviderInstances: Array<{
   {
     id: "claude",
     provider: "claude",
-    label: "ada.lovelace@example.com",
+    label: "Work account",
     configHome: "/mock/.claude",
     isDefault: true,
     createdAt: new Date(0).toISOString(),
-    account: { email: "ada.lovelace@example.com", plan: "Claude Max 20x" },
+    account: { email: "Work account", plan: "Claude Max 20x" },
     signedIn: true,
   },
   // A second Claude sign-in: the preview needs one to show the states that
@@ -4224,10 +4220,74 @@ function browserMockPendingInputMode(): "slow" | "fail" | null {
 
 browserMockPendingInputMode();
 
+/**
+ * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=preview|ship` makes
+ * the blocking card the Apple plan card (`daex apple plan … --ask`), so its
+ * cloud-credit confirmation and two-team titles can be checked by eye.
+ */
+function browserMockApplePlanCardEvent(sessionId: string, at: string): any | null {
+  const variant = browserMockOverride("adeApplePlanCard", "ade.mock.applePlanCard");
+  if (variant !== "preview" && variant !== "ship") return null;
+  const option = (id: string, label: string, subtitle: string, credits: boolean, recommended = false) => ({
+    id, label, subtitle, costKind: credits ? "credits" : "free", costBadge: credits ? "5 credits/min" : "Free",
+    recommended, requiresSpendConsent: credits,
+  });
+  const card = variant === "ship"
+    ? {
+        v: 1, planId: "ap_mock_ship", intent: "ship", question: "Which team and Mac or cloud builder should upload this app?",
+        options: [
+          option("release-local-mac:team:A1", "Upload with Acme Studio on MacBook Air · Free", "Builds, signs and uploads to TestFlight with Acme Studio.", false, true),
+          option("release-local-mac:team:B2", "Upload with Side Project LLC on MacBook Air · Free", "Builds, signs and uploads to TestFlight with Side Project LLC.", false),
+        ],
+        canRemember: true, rememberScopeLabel: "Remember for this lane", defaultSpendCapMinutes: 60,
+      }
+    : {
+        v: 1, planId: "ap_mock_preview", intent: "preview", question: "Where should I run the iPhone Simulator?",
+        notice: "Studio Mac is offline.",
+        options: [
+          option("cloud-iphone", "DAEX Cloud iPhone · Uses credits", "Runs in the cloud · 5 credits/min", true, true),
+          option("peer-mac:mbp", "Sam's MacBook Pro · Free", "Online on your local network", false),
+        ],
+        canRemember: true, rememberScopeLabel: "Remember for this lane", defaultSpendCapMinutes: 60,
+      };
+  return {
+    sessionId,
+    timestamp: at,
+    sequence: 990_001,
+    event: {
+      type: "approval_request",
+      itemId: "mock-question-blocking",
+      description: card.question,
+      turnId: "mock-question-turn",
+      detail: {
+        request: {
+          requestId: "mock-question-blocking",
+          itemId: "mock-question-blocking",
+          source: "ade",
+          kind: "structured_question",
+          title: card.question,
+          description: card.question,
+          blocking: true,
+          allowsFreeform: false,
+          canProceedWithoutAnswer: false,
+          turnId: "mock-question-turn",
+          providerMetadata: { applePlanChoice: card },
+          questions: [{
+            id: "apple_plan_option", header: "Apple target", question: card.question, allowsFreeform: false,
+            options: card.options.map((o) => ({ label: o.label, value: o.id, description: o.subtitle })),
+          }],
+        },
+      },
+    },
+  };
+}
+
 function browserMockQuestionEvents(sessionId: string): any[] {
   const previewMode = browserMockPendingInputMode();
   if (sessionId !== BROWSER_MOCK_QUESTION_SESSION_ID && !previewMode) return [];
   const at = new Date(Date.now() - 60_000).toISOString();
+  const applePlanCard = browserMockApplePlanCardEvent(sessionId, at);
+  if (applePlanCard) return [applePlanCard];
   const events: any[] = [
     // The turn's own diff row. Scoped to the turn the transcript actually ends
     // on, so the preview shows the "N files changed" summary where a real one
@@ -7036,11 +7096,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   const BROWSER_MOCK_USAGE_SNAPSHOT: any = {
     accounts: [
       {
-        id: "claude:ada.lovelace@example.com",
+        id: "claude:demo",
         instanceId: "claude",
         label: "Default",
         provider: "claude",
-        email: "ada.lovelace@example.com",
+        email: "Work account",
         plan: "Claude Max 20x",
         ...(BROWSER_MOCK_LIMIT_RESETS
           ? {
@@ -7091,7 +7151,23 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { id: "cursor:dev@example.com", label: "Default", provider: "cursor", email: "dev@example.com", plan: "Cursor Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "copilot:acme-labs", label: "acme-labs", provider: "copilot", plan: "Copilot Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "opencode:dev@example.com", label: "Default", provider: "opencode", email: "dev@example.com", plan: "OpenCode Go", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
-      { id: "antigravity:local", label: "Default", provider: "antigravity", email: "dev@example.com", plan: "Antigravity Starter Quota", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
+      {
+        id: "antigravity:ada.lovelace@example.com",
+        label: "Default",
+        provider: "antigravity",
+        email: "ada.lovelace@example.com",
+        machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }],
+        url: usageProviderAccountUrl("antigravity"),
+      },
+      {
+        id: "antigravity:elsewhere:jo.martin@example.com",
+        provider: "antigravity",
+        email: "jo.martin@example.com",
+        machines: [{ machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() }],
+        readingFrom: { machineKey: "win-desktop", label: "windows", checkedAt: new Date(Date.now() - 22 * 60_000).toISOString() },
+        notSignedInHere: true,
+        url: usageProviderAccountUrl("antigravity"),
+      },
       {
         id: "codex:dev@example.com",
         instanceId: "codex",
@@ -7124,7 +7200,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "five_hour",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: 12,
         resetsAt: browserMockResetAt(4 * 3_600_000 + 5 * 60_000),
         resetsInMs: 4 * 3_600_000 + 5 * 60_000,
@@ -7142,7 +7218,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "weekly",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: BROWSER_MOCK_LIMIT_RESETS ? 100 : 55,
         resetsAt: browserMockResetAt(2 * 86_400_000 + 11 * 3_600_000),
         resetsInMs: 2 * 86_400_000 + 11 * 3_600_000,
@@ -7161,7 +7237,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "weekly_oauth_apps",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: 93,
         resetsAt: browserMockResetAt(2 * 86_400_000 + 11 * 3_600_000),
         resetsInMs: 2 * 86_400_000 + 11 * 3_600_000,
@@ -7188,12 +7264,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { provider: "cursor", windowType: "monthly", accountId: "cursor:dev@example.com", percentUsed: 38, resetsAt: browserMockResetAt(17 * 86_400_000), resetsInMs: 17 * 86_400_000 },
       { provider: "copilot", windowType: "monthly", accountId: "copilot:acme-labs", percentUsed: 97, resetsAt: browserMockResetAt(9 * 86_400_000), resetsInMs: 9 * 86_400_000 },
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
-      // Antigravity meters Gemini and Claude/GPT separately: four windows, each
-      // named by its bucket (`UsageWindow.label`), as the real reader returns.
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:local", percentUsed: 91, resetsAt: browserMockResetAt(1 * 86_400_000 + 4 * 3_600_000), resetsInMs: 1 * 86_400_000 + 4 * 3_600_000 },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:local", percentUsed: 3, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000 },
-      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:local", percentUsed: 58, resetsAt: browserMockResetAt(6 * 86_400_000 + 14 * 3_600_000), resetsInMs: 6 * 86_400_000 + 14 * 3_600_000 },
-      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:local", percentUsed: 16, resetsAt: browserMockResetAt(2 * 3_600_000 + 36 * 60_000), resetsInMs: 2 * 3_600_000 + 36 * 60_000 },
+      // Antigravity meters Gemini and Claude/GPT separately: four windows per
+      // account, matching the real reader's `antigravity:<email>` attribution.
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 21, resetsAt: browserMockResetAt(6 * 86_400_000 + 4 * 3_600_000), resetsInMs: 6 * 86_400_000 + 4 * 3_600_000, pacing: browserMockPacing(21, 18, 148) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 6, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000, pacing: browserMockPacing(6, 30, 3.5) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(7 * 86_400_000), resetsInMs: 7 * 86_400_000, pacing: browserMockPacing(0, 5, 168) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:ada.lovelace@example.com", percentUsed: 0, resetsAt: browserMockResetAt(5 * 3_600_000), resetsInMs: 5 * 3_600_000, pacing: browserMockPacing(0, 5, 5) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 91, resetsAt: browserMockResetAt(5 * 3_600_000 + 43 * 60_000), resetsInMs: 5 * 3_600_000 + 43 * 60_000, pacing: browserMockPacing(91, 95, 5.7) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 0, resetsAt: browserMockResetAt(4 * 3_600_000 + 54 * 60_000), resetsInMs: 4 * 3_600_000 + 54 * 60_000, pacing: browserMockPacing(0, 2, 4.9) },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:elsewhere:jo.martin@example.com", percentUsed: 100, resetsAt: browserMockResetAt(5 * 86_400_000 + 15 * 3_600_000), resetsInMs: 5 * 86_400_000 + 15 * 3_600_000, pacing: browserMockPacing(100, 22, 135) },
     ],
     pacing: browserMockPacing(48, 42, 151),
     providerStatus: {
@@ -7202,7 +7282,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastSuccessAt: now,
         source: "oauth",
         updatedAt: now,
-        accountEmail: "ada.lovelace@example.com",
+        accountEmail: "Work account",
         accountPlan: "Claude Max 20x",
         accountUrl: usageProviderAccountUrl("claude"),
       },
@@ -7220,8 +7300,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastSuccessAt: now,
         source: "cli",
         updatedAt: now,
-        accountEmail: "dev@example.com",
-        accountPlan: "Antigravity Starter Quota",
+        accountEmail: "ada.lovelace@example.com",
         accountUrl: usageProviderAccountUrl("antigravity"),
       },
     },
@@ -7836,7 +7915,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               provider: "claude",
               modelCount: 6,
               accounts: [
-                { instanceId: "claude", label: "Default", email: "ada.lovelace@example.com", plan: "Claude Max 20x", isDefault: true },
+                { instanceId: "claude", label: "Default", email: "Work account", plan: "Claude Max 20x", isDefault: true },
                 { instanceId: "claude-work", label: "Work", email: "jo.martin@example.com", plan: "Claude Pro", isDefault: false },
               ],
             },
@@ -11917,9 +11996,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       xcodeRunFirstLaunch: resolvedArg(null as any),
       derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args) as any,
       derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args) as any,
+      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview.
+      expoPreviewStatus: resolvedArg({
+        servers: [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
+      } as any),
+      expoSendToPhone: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        return { ready: true, reason: null, previewId: "4242-8081", message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true } as any;
+      },
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
+      setPlanPreference: resolvedArg(null as any),
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
       attachRenderProof: resolvedArg({ proofArtifactId: null } as any),
@@ -13238,7 +13326,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           }
           return current;
         },
-        setProjectTeam: async (args: { projectKey: string; teamId: string | null }) => {
+        setProjectTeam: async (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => {
           const nextBindings = { ...(current.projectTeams ?? {}) };
           if (!args.teamId) delete nextBindings[args.projectKey];
           else nextBindings[args.projectKey] = args.teamId;

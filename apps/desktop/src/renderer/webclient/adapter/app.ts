@@ -31,6 +31,10 @@ export function createAppNamespace(infra: AdapterInfra): AdeNamespace<"app"> {
     async ping() {
       return "pong";
     },
+    dropAccountOwnedReads() {
+      // The hosted web adapter holds no desktop preload read caches; keep this
+      // a synchronous no-op so account-switch cache sweeps never hit the fallback proxy.
+    },
     async getInfo(): Promise<AppInfo> {
       return {
         appVersion: "web",
@@ -322,7 +326,7 @@ export const webUpdateMethods = {
     // A browser installs nothing and cannot see what a machine is running.
     return { ...UNKNOWN_UPDATE_IMPACT, connectedPhones: [] };
   },
-  async updateQuitAndInstall(_options?: { resumeChats?: boolean }) {
+  async updateQuitAndInstall(_options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) {
     return false;
   },
   async updateCancelAutoApply() {

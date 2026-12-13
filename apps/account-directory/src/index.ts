@@ -64,6 +64,7 @@ import { runComposioCronCleanup } from "./composio/store";
 import { handleLatestReleasesRequest, isLatestReleasesRequest, type LatestReleasesEnv } from "./latestReleases";
 import { daexUpdatesOptions } from "./daexUpdatesHost";
 import { handleUpdatesRequest, isUpdatesRequest, type UpdatesEnv } from "./updates/manifestEndpoint";
+import { runUpdateRolloutCron } from "./updates/rolloutGuard";
 import { handleClientMinimumRequest, isClientMinimumRequest } from "./clientMinimum";
 import { handleAccountSelfDeleteRequest, isAccountSelfDeleteRequest } from "./accountSelfDelete";
 import { runGithubAppCron } from "./githubApp/grants";
@@ -338,6 +339,15 @@ export default Sentry.withSentry(sentryOptions, {
         // campaigns the owner turned on (all start off). One read of the
         // switches when none is on or due; nothing on other ticks.
         settle("lifecycle_emails", () => runLifecycleEmails(env, event.scheduledTime)),
+        // Traffic Cop (`updates/rolloutGuard.ts`): minute 3 of every ten, one
+        // auto-brake + auto-promotion pass per (app, track) whose policy has a
+        // switch on (one indexed read when none does); minute 23 prunes update
+        // health check-ins past 30 days (500 a tick).
+        settle("update_rollouts", () => runUpdateRolloutCron(
+          env.DB,
+          event.scheduledTime,
+          daexUpdatesOptions(env, { waitUntil: (promise) => ctx.waitUntil(promise) }),
+        )),
         // Sponsored cards (`cloud/gravity.ts`): minutes 23 and 53 delete where
         // people watched from (IP, user agent, device) and reply answers a day
         // old, for every account. Nothing on other ticks.

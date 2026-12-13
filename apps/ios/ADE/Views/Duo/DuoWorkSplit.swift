@@ -545,6 +545,7 @@ struct DuoWorkBoard<Card: View>: View {
 enum DuoWorkPreviewState {
   static var sessionId: String?
   static var tab: DuoToolTab?
+  static var showsGrid = false
   static var pr: DuoWorkPrPreview?
   /// The fixture chat's lane tools, so the pane's tools show without a machine.
   static var laneTools: WorkLaneToolsPreview?
@@ -588,7 +589,12 @@ enum DuoWorkPreviews {
     case "duo-work-empty": preset = .empty
     case "duo-work-new": preset = .compose
     case "duo-work-board": preset = .board
+    case "duo-work-grid": preset = .grid
     case "duo-work-tools": preset = .tools
+    case "duo-work-git": preset = .git
+    case "duo-work-files": preset = .files
+    case "duo-work-proof": preset = .proof
+    case "duo-work-browser": preset = .browser
     case "duo-work-info": preset = .info
     case "duo-work-pr": preset = .pr
     case "duo-work-collapsed": preset = .collapsed
@@ -609,7 +615,12 @@ private enum DuoWorkPreviewPreset {
   case empty
   case compose
   case board
+  case grid
   case tools
+  case git
+  case files
+  case proof
+  case browser
   case info
   case pr
   case collapsed
@@ -659,6 +670,7 @@ private struct DuoWorkPreviewHost: View {
     // The second row of the first lane, so its selected highlight is on screen.
     DuoWorkPreviewState.sessionId = "wl-primary-running"
     DuoWorkPreviewState.tab = nil
+    DuoWorkPreviewState.showsGrid = false
     DuoWorkPreviewState.compose = false
     DuoWorkPreviewState.collapsed = false
     DuoWorkPreviewState.plain = false
@@ -695,8 +707,18 @@ private struct DuoWorkPreviewHost: View {
     case .board:
       DuoWorkPreviewState.sessionId = nil
       UserDefaults.standard.set(DuoWorkViewMode.board.rawValue, forKey: "ade.work.duo.viewMode")
+    case .grid:
+      DuoWorkPreviewState.showsGrid = true
     case .tools:
       DuoWorkPreviewState.tab = .simulator
+    case .git:
+      DuoWorkPreviewState.tab = .git
+    case .files:
+      DuoWorkPreviewState.tab = .files
+    case .proof:
+      DuoWorkPreviewState.tab = .proof
+    case .browser:
+      DuoWorkPreviewState.tab = .browser
     case .info:
       DuoWorkPreviewState.tab = .chatInfo
     case .pr:

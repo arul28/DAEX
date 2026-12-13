@@ -1,5 +1,5 @@
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { recheckSignedOutLogins } from "../usage/usageTrackingService";
+import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
 
@@ -15,12 +15,17 @@ export function getMachineProviderLoginRunner(): ProviderLoginRunner {
   runner = createProviderLoginRunner({
     getInstance: (id) => getMachineProviderInstanceStore().get(id),
     loginCommand: (id) => getMachineProviderInstanceStore().loginCommand(id),
-    verify: async (instance) => {
+    verify: async (instance, exitCode) => {
       const store = getMachineProviderInstanceStore();
       // Read the saved login now (it may carry a stale signed-out mark), then
       // the config home's identity, which is what `signedIn` is built from.
       await recheckSignedOutLogins({ provider: instance.provider, instanceId: instance.id, afterLogin: true }).catch(() => []);
       await store.refreshAccounts(instance.provider);
+      // A refused Codex login still has an email on disk. Only a successful
+      // sign-in may clear its mark before the next model or quota read.
+      if (instance.provider === "codex" && exitCode === 0 && store.get(instance.id)?.loginBroken) {
+        reportProviderAccountAuthRestored("codex", instance.id);
+      }
       const verified = store.get(instance.id);
       // A new login may be another account: every cached answer about this
       // provider's sign-in is stale now.

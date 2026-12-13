@@ -80,7 +80,7 @@ export type IosSimulatorShutdownResult = {
 export type IosSimulatorStatus = {
   /**
    * Set when the active session belongs to an agent on another machine
-   * (`ade apple … --machine`), so this machine's panel can say who is driving.
+   * (`daex apple … --machine`), so this machine's panel can say who is driving.
    */
   remoteHolder?: { machineName: string | null } | null;
   /**
@@ -133,7 +133,7 @@ export type IosSimulatorStatus = {
    *
    * Carried on status so an agent in a lane can learn what it may do with the
    * device from the tool it already calls, instead of reading source or
-   * guessing verb names. Same names on `ade apple`, on the action bus, and
+   * guessing verb names. Same names on `daex apple`, on the action bus, and
    * through `apple.invoke`.
    */
   capabilities?: readonly string[];
@@ -154,13 +154,15 @@ export type IosSimulatorStatusArgs = {
  * added to one of those and not the others is how `deviceStart` shipped
  * reachable from the desktop and unnamed everywhere else.
  *
- * The names are the SERVICE method names, which is also what `ade apple`
+ * The names are the SERVICE method names, which is also what `daex apple`
  * forwards for any subcommand it does not spell out. Add here first.
  */
 export const APPLE_AGENT_ACTIONS = [
   /* Discovery. `getStatus` is the one-shot answer: platform, helper, lane
      device, stream, recording, and this list. */
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
   "listLaunchTargets",
   "claim",
@@ -213,6 +215,8 @@ export const APPLE_AGENT_ACTIONS = [
 
   /* Tests, on the lane's own device, with DerivedData in the lane's cache. */
   "runTests",
+  /* Signed App Store / TestFlight release on this Mac (or a peer Mac via --machine). */
+  "release",
 
   /* Expo: the app in Expo Go with Fast Refresh (a compiled build when it has
      native code Expo Go lacks), its Metro, and the offline starters an agent
@@ -308,6 +312,18 @@ export const APPLE_AGENT_ACTIONS = [
   "openDevice",
   "closeDevice",
   "getDeviceSession",
+
+  /* Physical iPhone (`devicectl`), Expo Go App Store SDK compat, ephemeral Metro tunnel, and AppDrop share. */
+  "listPhysicalDevices",
+  "runOnPhysicalDevice",
+  "expoCheckPhysicalCompat",
+  "expoTunnelStart",
+  "expoTunnelStop",
+  "shareApp",
+  "shareDryRun",
+  "shareRevoke",
+  "shareCrashes",
+  "shareCrashesDownload",
 ] as const;
 
 export type AppleAgentAction = (typeof APPLE_AGENT_ACTIONS)[number];
@@ -338,6 +354,11 @@ export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
   "expo_go_preview",
   "expo_dev_build_preview",
   "starter_scaffolded",
+  /* The person put a running preview on their phone ("Open on this iPhone" / "Send to my iPhone"). */
+  "expo_sent_to_phone",
+  /* AppDrop: a share link was published or updated, or a link was deleted on AppDrop by `share revoke`. */
+  "appdrop_shared",
+  "appdrop_revoked",
 ] as const;
 export type AppleDeviceAnalyticsOutcome = (typeof APPLE_DEVICE_ANALYTICS_OUTCOMES)[number];
 
@@ -352,6 +373,13 @@ export const APPLE_USER_ONLY_ACTIONS = [
   "xcodeRunFirstLaunch",
   /* Files a 3D render the pane drew; agents render through `requestRender`. */
   "attachRenderProof",
+  /* Synced Apple routing preferences & spend consents: human-only (card or picker). */
+  "setPlanPreference",
+  "clearPlanPreference",
+  "setSpendConsent",
+  "clearSpendConsent",
+  /* Publishes the lane's running Expo preview for the person's phone (desktop "Send to my iPhone"). */
+  "expoSendToPhone",
 ] as const;
 
 /** The live recording, as `getStatus` reports it. */
@@ -449,7 +477,7 @@ export type IosSimulatorLaunchArgs = {
   build?: boolean;
   mode?: IosSimulatorLaunchMode;
   /**
-   * `false` opens Simulator.app in the foreground (`ade apple launch
+   * `false` opens Simulator.app in the foreground (`daex apple launch
    * --foreground`). Unset or true leaves it closed: the device runs inside ADE.
    */
   keepSimulatorInBackground?: boolean | null;
@@ -547,6 +575,12 @@ export type AppleExpoPreviewArgs = {
   install?: boolean | null;
   force?: boolean | null;
   openDrawer?: boolean | null;
+  /**
+   * Also publish this Metro on DAEX's relay so a phone can open it (DAEX
+   * Mobile's one-tap Expo Go). Off by default: a simulator preview stays on
+   * this computer and nothing is reachable from the internet.
+   */
+  physicalPreview?: boolean | null;
   agentCaller?: boolean | null;
 };
 
@@ -558,7 +592,23 @@ export type AppleExpoPreviewServer = {
   /** `http://127.0.0.1:<port>` */
   url: string;
   startedAt: string;
+  /** Metro lists Expo Go among its runtimes; false means only a development build can open it. */
+  supportsExpoGo?: boolean;
 };
+
+/** One running preview, as the phone and the desktop name it when asking for it (not secret). */
+export function expoPreviewId(server: { pid: number; port: number }): string {
+  return `${server.pid}-${server.port}`;
+}
+
+/** The lane's most recently started Metro: the one a phone request means. */
+export function newestExpoServer<T extends { startedAt: string }>(servers: readonly T[]): T | null {
+  let newest: T | null = null;
+  for (const server of servers) {
+    if (!newest || server.startedAt > newest.startedAt) newest = server;
+  }
+  return newest;
+}
 
 export type AppleExpoPreviewResult = {
   route: AppleExpoPreviewRoute;
@@ -591,6 +641,23 @@ export type AppleExpoPreviewResult = {
   /** Why the route came out as it did, in plain words. */
   reasons: string[];
   timingsMs: Record<string, number>;
+};
+
+/**
+ * `expoSendToPhone`: the lane's running preview, asked for on the person's
+ * phone. Never carries the link; DAEX Mobile fetches it when the person opens it.
+ */
+export type AppleExpoSendToPhoneResult = {
+  ready: boolean;
+  /** Why it was not sent; null when `ready`. */
+  reason: "not-running" | "needs-dev-build" | "unavailable" | "stopped" | null;
+  /** The preview this answer is about (`expoPreviewId`); null when none runs. */
+  previewId: string | null;
+  /** One plain sentence for the person; null when `ready`. */
+  message: string | null;
+  projectName: string | null;
+  sdkMajor: number | null;
+  compatibleWithAppStoreExpoGo: boolean | null;
 };
 
 export type AppleExpoPreviewStatusArgs = {
@@ -637,6 +704,98 @@ export type AppleScaffoldStarterResult = {
   elapsedMs: number;
 };
 
+export type AppleLocalReleaseArgs = {
+  laneId?: string | null;
+  projectRoot?: string | null;
+  /** Subdirectory inside projectRoot (e.g. `apps/mobile` or `apps/ios`). */
+  path?: string | null;
+  /** Explicit Xcode scheme name. */
+  scheme?: string | null;
+  /** Explicit `.xcworkspace` path (relative to project/app dir or inside projectRoot). */
+  workspace?: string | null;
+  /** Explicit `.xcodeproj` path (relative to project/app dir or inside projectRoot). */
+  project?: string | null;
+  /** Build configuration (default: `"Release"`). */
+  configuration?: string | null;
+  /** Override or verify the bundle identifier (`PRODUCT_BUNDLE_IDENTIFIER`). */
+  bundleId?: string | null;
+  /** Apple Development Team ID (`DEVELOPMENT_TEAM`). */
+  teamId?: string | null;
+  /** App Store Connect team selector (team name, Key ID, or Issuer ID; `--team`). */
+  team?: string | null;
+  /** Optional explicit build number (`CURRENT_PROJECT_VERSION`). */
+  buildNumber?: string | null;
+  /** Install JS dependencies when `node_modules` is missing. */
+  install?: boolean;
+  /** Produce a signed `.ipa` locally without uploading to App Store Connect. */
+  exportOnly?: boolean;
+  /** Upload to App Store Connect / TestFlight (default true unless `exportOnly` or `dryRun`). */
+  testflight?: boolean;
+  /** Inspect project, validate signing/team/options, and return the release plan without running xcodebuild or uploading. */
+  dryRun?: boolean;
+  /** Optional output directory for exported `.ipa` when `--export-only` is set. */
+  outDir?: string | null;
+  /** Clean before archiving. */
+  clean?: boolean;
+};
+
+export type AppleLocalReleasePlan = {
+  appDir: string;
+  needsJsInstall: boolean;
+  needsPrebuild: boolean;
+  needsPodInstall: boolean;
+  archiveArgs: string[];
+  exportMethod: "app-store-connect";
+  exportDestination: "upload" | "export";
+  /** Null in a dry run when App Store Connect is not connected (the `appStoreConnect` check says why). */
+  teamKeyId: string | null;
+  teamIssuerId: string | null;
+  teamName: string | null;
+};
+
+/** One line of `daex apple release --dry-run`'s preflight checklist. */
+export type AppleReleasePreflightCheck = {
+  id:
+    | "xcode"
+    | "appStoreConnect"
+    | "project"
+    | "cocoapods"
+    | "scheme"
+    | "bundleId"
+    | "version"
+    | "developmentTeam"
+    | "infoPlist"
+    | "appIcon"
+    | "exportCompliance";
+  label: string;
+  /** `fail` stops a real release; `warn` does not, but App Store Connect or review may ask; `skip` could not be checked. */
+  status: "pass" | "warn" | "fail" | "skip";
+  detail: string;
+};
+
+export type AppleLocalReleaseResult = {
+  ok: boolean;
+  /** `--dry-run` only: every preflight check, in order, including the ones after a failure. */
+  checks?: AppleReleasePreflightCheck[];
+  appName: string | null;
+  bundleId: string | null;
+  version: string | null;
+  buildNumber: string | null;
+  scheme: string | null;
+  configuration: string;
+  /** `unknown` only in a dry run that found no project. */
+  projectKind: "expo" | "xcode" | "unknown";
+  containerPath: string | null;
+  ipaPath?: string | null;
+  uploaded: boolean;
+  dryRun?: boolean;
+  exportOnly?: boolean;
+  warnings: string[];
+  nextSteps: string[];
+  elapsedMs: number;
+  plan?: AppleLocalReleasePlan;
+};
+
 export type IosSimulatorScreenshotArgs = {
   deviceUdid?: string | null;
   projectRoot?: string | null;
@@ -649,7 +808,7 @@ export type IosSimulatorScreenshotArgs = {
    *
    * A screenshot nobody can see is not evidence. Recordings have filed
    * themselves since round 3; a still had to be promoted by a second command
-   * (`ade apple proof`) that agents forgot and the rail's Screenshot button
+   * (`daex apple proof`) that agents forgot and the rail's Screenshot button
    * never ran at all — it wrote a PNG into a cache directory and told nobody.
    * Internal callers that already produce their own artifact — the proof
    * bundle's `screen.png`, the inspector's hit-test still — pass `false`.
@@ -1165,7 +1324,7 @@ export type IosSimulatorEventPayload =
   | AppleDevicePostureEvent
   | AppleRenderRequestEvent;
 
-/** What `ade apple render` asks a desktop window to render of the lane's device. */
+/** What `daex apple render` asks a desktop window to render of the lane's device. */
 export const APPLE_RENDER_ANGLE_IDS = ["front", "three-quarter-left", "three-quarter-right", "current"] as const;
 export type AppleRenderAngleId = (typeof APPLE_RENDER_ANGLE_IDS)[number];
 export const APPLE_RENDER_LIGHTINGS = ["transparent", "studio", "dusk"] as const;
@@ -1671,7 +1830,7 @@ export type IosSimulatorForegroundApp = {
  * `device` rows come from `log stream` on the simulator. `ade` rows are what
  * ADE itself did, interleaved in the same order, so a human reading the log
  * can see that the dark-mode switch happened between two app log lines. An
- * `ade` row carries the `ade ios-sim` command that reproduces it.
+ * `ade` row carries the `daex ios-sim` command that reproduces it.
  */
 export type IosSimulatorLogRow = {
   id: number;
@@ -1788,7 +1947,7 @@ export type IosSimulatorElementActionKind = "tap" | "fill" | "wait" | "assert";
  * The CLI prints the same sentence for coordinate taps, drags and typing.
  */
 export const IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON =
-  "Apple device actions do not compare the screen; run `ade apple find` or `ade apple screenshot` to check";
+  "Apple device actions do not compare the screen; run `daex apple find` or `daex apple screenshot` to check";
 
 export type IosSimulatorElementActionResult = {
   ok: boolean;
@@ -2100,7 +2259,7 @@ export type AppleInstalledRuntime = {
 /* ------------------------------------------------------------------------- *
  * Simulator runtimes: what is installed, what this Xcode expects, and the one
  * download that may be running. Read by the picker's Runtimes section and by
- * `ade apple runtimes`; every call runs on the machine that owns the lane.
+ * `daex apple runtimes`; every call runs on the machine that owns the lane.
  * ------------------------------------------------------------------------- */
 
 /** A simulator that lives on a runtime, so removing the runtime affects it. */
@@ -2431,6 +2590,12 @@ export type AppleRunTestsResult = {
   testsSkipped?: number | null;
   /** The failing test names and the last lines that matter. */
   summary: string;
+  /**
+   * Why the run did not pass, in one line, when it did not: xcodebuild's own
+   * error (`… isn't a member of the specified test plan or scheme`), or "no
+   * test ran" when the run finished with zero tests. Absent from an older brain.
+   */
+  reason?: string | null;
   /** One entry per failing test (XCTest and Swift Testing), in log order. Absent from an older brain. */
   failures?: AppleTestFailure[];
   durationMs: number;
@@ -2450,7 +2615,7 @@ export type AppleTestFailure = {
 };
 
 /**
- * `windowLayout` (`ade apple window`): the front app's window on an iPad in
+ * `windowLayout` (`daex apple window`): the front app's window on an iPad in
  * windowed mode (iPadOS 26+). `size` drags the window's resize grabber;
  * the others are the window's own Move & Resize / Fill & Arrange menu (a long
  * press on its green Zoom button). Every action is checked against the
@@ -2523,7 +2688,7 @@ export type AppleWindowLayoutResult = {
 };
 
 /**
- * `installApp` (`ade apple install --device <udid|name>`): put the lane's app
+ * `installApp` (`daex apple install --device <udid|name>`): put the lane's app
  * on one of its devices, usually an extra, without touching the lane device's
  * session, stream or claim. Builds into the lane's DerivedData (incremental,
  * so a build the lane already has is reused), or with `build: false` installs
@@ -2599,7 +2764,7 @@ export type AppleDeviceListArgs = {
 /**
  * `deviceStart`: attach (or create) if the lane has no device, boot it if it
  * is shut down, wait for `bootstatus`, then open the live view — one call for
- * the picker's Start/Open/Create actions and for `ade apple start`.
+ * the picker's Start/Open/Create actions and for `daex apple start`.
  *
  * `udid` names an installed simulator to attach when the lane owns nothing.
  * `create` makes a new device for the lane instead (see `AppleDeviceCreateArgs`;
@@ -2969,7 +3134,7 @@ export type AppleDeviceStartResult = IosSimulatorStreamStatus & {
  * `down` reveals what is below, like a page-down — which on a touch screen is
  * a finger swiping UP. The sign flip lives in the service so no caller has to
  * hold both models in its head; the helper's own `scroll` speaks in content
- * movement, and `ade apple scroll down` has to mean what a person says.
+ * movement, and `daex apple scroll down` has to mean what a person says.
  */
 export const APPLE_SCROLL_DIRECTIONS = ["up", "down", "left", "right"] as const;
 export type AppleScrollDirection = (typeof APPLE_SCROLL_DIRECTIONS)[number];

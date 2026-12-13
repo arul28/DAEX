@@ -69,6 +69,7 @@ type OwnRun = { filePath: string; pid: number; startedAt: string };
 export type BrainRestartCauseRun = { startedAtMs: number; nextStartedAtMs: number };
 
 type Holder = {
+  stoppingForUpdate?: boolean;
   own: OwnRun | null;
   /** This brain's run after `markBrainRunStoppedCleanly`, for `addBrainRunStopIntent`. */
   stopped: OwnRun | null;
@@ -178,6 +179,7 @@ export function recordBrainRunStart(args: {
   nowMs?: number;
 }): BrainUnplannedRestart | null {
   const state = holder();
+  state.stoppingForUpdate = false;
   const nowMs = args.nowMs ?? Date.now();
   const startedAt = new Date(nowMs).toISOString();
   const keys = brainRunEndpointKeys(args.socketPath);
@@ -304,6 +306,8 @@ export function markBrainRunStoppedCleanly(by?: string): void {
  * recorded even when this one never happens. Never throws.
  */
 export function addBrainRunStopIntent(intent: BrainStopIntent | null): void {
+  // The chat teardown runs even if this brain could not write a run record.
+  holder().stoppingForUpdate = intent === "accepted_update";
   const stopped = holder().stopped;
   if (!intent || !stopped) return;
   try {
@@ -339,6 +343,11 @@ export function markBrainRunStoppedBy(pid: number, by: string, runtimeDir: strin
       // Best effort, as for the restart-loop record.
     }
   }
+}
+
+/** This stop, not the restart that brought the current process up. */
+export function brainStoppingForUpdate(): boolean {
+  return holder().stoppingForUpdate === true;
 }
 
 /** The unplanned restart this brain started after, or null. A copy. */

@@ -21,6 +21,7 @@ import type {
   LinearUploadResult,
   LinearIssueRelationKind,
   LinearIssueOrdering,
+  LinearIssueGithubSync,
   NormalizedLinearIssue,
 } from "../../../shared/types";
 import type { LinearIssueImagesResult } from "./linearImages";
@@ -168,6 +169,10 @@ export type IssueTracker = {
   updateIssue(issueId: string, patch: IssueTrackerIssueUpdate): Promise<NormalizedLinearIssue | null>;
   createComment(issueId: string, body: string): Promise<IssueTrackerWorkpadResult>;
   updateComment(commentId: string, body: string): Promise<void>;
+  /** GitHub issues the issue syncs with (Linear `syncedWith`): a comment on it posts to each. */
+  fetchIssueGithubSync(issueId: string): Promise<LinearIssueGithubSync[]>;
+  /** GitHub issues a comment's issue syncs with: an edit to it reaches each. */
+  fetchCommentGithubSync(commentId: string): Promise<LinearIssueGithubSync[]>;
   addLabel(issueId: string, labelName: string): Promise<void>;
   addIssueLabel(issueId: string, labelId: string): Promise<void>;
   removeIssueLabel(issueId: string, labelId: string): Promise<void>;

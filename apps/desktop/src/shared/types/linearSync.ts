@@ -207,8 +207,18 @@ export type LinearIssuePullRequest = {
   updatedAt: string | null;
 };
 
+/** A GitHub issue a Linear issue syncs with (Linear `syncedWith`): its comments post there too. */
+export type LinearIssueGithubSync = {
+  /** "owner/name"; null when Linear did not say which repository. */
+  repo: string | null;
+  number: number | null;
+  url: string | null;
+};
+
 export type NormalizedLinearIssue = {
   id: string;
+  /** GitHub issues this issue syncs with. Only on a detail read (`fetchIssueById`). */
+  githubSync?: LinearIssueGithubSync[];
   /** Linear's issue number within its team (`issue.number`). */
   number?: number | null;
   /** Pull requests linked to the issue in Linear. Absent on reads that did not ask for attachments. */

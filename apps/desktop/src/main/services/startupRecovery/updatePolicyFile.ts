@@ -178,7 +178,9 @@ export function recordMachineWentBack(args: {
   // 1. ade-state.json (`wentBackFrom` + `automaticInstall: false`)
   try {
     const state = readGlobalStateForUpdate(globalStatePath);
-    const automaticInstall = state.autoUpdatePreferences?.automaticInstall === true;
+    const automaticInstall =
+      (state.autoUpdatePreferences?.automaticInstall ?? DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall)
+      || state.wentBackFrom?.pausedAutomaticInstall === true;
     captureBeforeWrite(globalStatePath);
     writeGlobalState(globalStatePath, {
       ...state,

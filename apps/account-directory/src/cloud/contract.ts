@@ -285,7 +285,7 @@ export const CLOUD_PATHS = {
   accountLedgerEntries: "/account/ledger/entries",
   /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
-   * `{ device?, attach?, providers?, needs? }` starts the account's phone or
+   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
    * `attach` it never starts one and answers 409 `phone_not_running`);
    * `providers` lists the `CloudPhoneProvider`s the client can drive (none
@@ -5145,6 +5145,16 @@ export type CloudPhoneState = {
    * from an older server.
    */
   chatUse?: CloudPhoneChatUse;
+  /**
+   * Authoritative total Cloud iPhone usage today (UTC) across ALL sessions of
+   * this account (never truncated to `CLOUD_PHONE_RECENT_SHOWN`).
+   * `committedSeconds` adds remaining allotted time of all currently live slots
+   * and pending start reservations so daily spend caps cannot be exceeded by
+   * extensions or concurrent starts. `slotRemainingSeconds` is the remaining
+   * allotted time of the requested slot's live phone (so reattaching to an
+   * already-committed slot does not double-count itself). Absent from an older server.
+   */
+  usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
 };
 
 /**

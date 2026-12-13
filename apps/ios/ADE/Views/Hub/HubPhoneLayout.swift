@@ -58,6 +58,12 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
     .hubReadsSoftwareKeyboard($keyboardUp)
     .onGeometryChange(for: HubStatusBandGeometry.self) { proxy in
       let reading = hubStatusBandReading(proxy)
+      // A call or recording can leave too little room even for the shared
+      // capsule. Move the whole row below the clock before targets overlap.
+      if let width = reading.width, width < HubHeaderTier.minimumInlineBand {
+        let detail = "Full row for 40 pt buttons. " + reading.detail.replacingOccurrences(of: "Compact: ", with: "")
+        return HubStatusBandGeometry(band: nil, detail: detail)
+      }
       return HubStatusBandGeometry(
         band: reading.width.map { CGSize(width: $0, height: proxy.safeAreaInsets.top) },
         detail: reading.detail

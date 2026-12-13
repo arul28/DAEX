@@ -15,6 +15,7 @@ import SwiftUI
 /// open) and centers it; pass `nil` for a page that fills the width, such as a
 /// grid. `showsBarTitle: false` keeps the title for VoiceOver and the back
 /// button but draws nothing in the bar, for a page whose hero shows the name.
+/// Pass `backdrop: nil` for the plain page colour.
 struct ADESettingsPage<Content: View>: View {
   let title: String
   var subtitle: String?
@@ -22,6 +23,7 @@ struct ADESettingsPage<Content: View>: View {
   var onScrolled: (() -> Void)? = nil
   var maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth
   var showsBarTitle: Bool = true
+  var backdrop: ADEBackdropStyle? = .subtle
   @ViewBuilder var content: () -> Content
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -43,7 +45,13 @@ struct ADESettingsPage<Content: View>: View {
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .background {
+      if let backdrop {
+        ADEAtmosphericBackdrop(style: backdrop)
+      } else {
+        ADEColor.pageBackground.ignoresSafeArea()
+      }
+    }
     .adeSettingsPageTitle(title, showsBarTitle: showsBarTitle)
   }
 
@@ -111,6 +119,7 @@ extension ADESettingsPage {
     onScrolled: (() -> Void)? = nil,
     maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth,
     showsBarTitle: Bool = true,
+    backdrop: ADEBackdropStyle? = .subtle,
     @ViewBuilder content: @escaping () -> Content
   ) {
     self.init(
@@ -120,6 +129,7 @@ extension ADESettingsPage {
       onScrolled: onScrolled,
       maxWidth: maxWidth,
       showsBarTitle: showsBarTitle,
+      backdrop: backdrop,
       content: content
     )
   }
@@ -294,11 +304,14 @@ struct ADESettingsRows<Content: View>: View {
 
 /// The rule between two rows of one card, inset to the rows' text.
 struct ADESettingsHairline: View {
+  @Environment(\.pixelLength) private var pixel
+
   var body: some View {
     Rectangle()
-      .fill(ADEKit.rule)
-      .frame(height: 0.75)
+      .fill(ADEKit.edge)
+      .frame(height: pixel)
       .padding(.leading, ADEKit.inset)
+      .accessibilityHidden(true)
   }
 }
 
@@ -401,7 +414,16 @@ struct ADESettingsLoadingRow: View {
   var title = "Loading…"
 
   var body: some View {
-    ADESettingsRow(title: title) { ProgressView() }
+    HStack(spacing: 12) {
+      ADELoadingIndicator(compact: true)
+      Text(title)
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
   }
 }
 
@@ -673,7 +695,7 @@ extension View {
       // stop at the Duo's edge bar.
       .duoInsetGroupedMargins(16)
       .scrollContentBackground(.hidden)
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .adeAtmosphericBackground(.subtle)
       .listSectionSpacing(22)
       .environment(\.defaultMinListRowHeight, 48)
   }
@@ -989,5 +1011,173 @@ struct ADESettingsCallout: View {
     .background(tone.color.opacity(0.08), in: shape)
     .overlay(shape.strokeBorder(tone.color.opacity(0.28), lineWidth: 0.75))
     .accessibilityElement(children: .combine)
+  }
+}
+
+// MARK: - Shared settings rows and states
+
+/// Defer expensive row content until it approaches the viewport. Each ID
+/// represents one child, including its separator. No card: the caller puts
+/// this inside its own card or padding.
+struct ADEDividedLazyRows<Item, ID: Hashable, Row: View>: View {
+  let items: [Item]
+  let id: KeyPath<Item, ID>
+  @ViewBuilder var row: (Item) -> Row
+
+  var body: some View {
+    let firstID = items.first?[keyPath: id]
+    LazyVStack(alignment: .leading, spacing: 0) {
+      ForEach(items, id: id) { item in
+        VStack(alignment: .leading, spacing: 0) {
+          if item[keyPath: id] != firstID { ADESettingsHairline() }
+          row(item)
+        }
+      }
+    }
+  }
+}
+
+/// `ADEDividedLazyRows` in the standard settings card.
+struct SettingsLazyRows<Item, ID: Hashable, Row: View>: View {
+  let items: [Item]
+  let id: KeyPath<Item, ID>
+  @ViewBuilder var row: (Item) -> Row
+
+  var body: some View {
+    ADEDividedLazyRows(items: items, id: id, row: row)
+      .adeKitCard(padding: nil)
+  }
+}
+
+/// The app catalogue and model list use the same search control.
+struct SettingsConnectionSearchField: View {
+  let placeholder: String
+  @Binding var text: String
+  let clearLabel: String
+
+  var body: some View {
+    HStack(spacing: 9) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: 15))
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityHidden(true)
+      TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(ADEColor.textSecondary))
+        .font(.system(size: 16))
+        .foregroundStyle(ADEColor.textPrimary)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.search)
+      if !text.isEmpty {
+        Button { text = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(clearLabel)
+        .padding(.trailing, -ADEKit.inset)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .frame(minHeight: 44)
+    .background(ADEKit.track, in: Capsule(style: .continuous))
+  }
+}
+
+/// Settings rows that line up with the 36pt app and provider marks.
+struct SettingsIconRow<Control: View>: View {
+  let title: String
+  var hint: String?
+  let symbol: String
+  var tint: ADESettingsTint = .slate
+  var titleFont: Font = .subheadline.weight(.medium)
+  var titleColor: Color = ADEColor.textPrimary
+  var hintFont: Font = .footnote
+  @ViewBuilder var control: () -> Control
+
+  var body: some View {
+    HStack(spacing: 12) {
+      ADESettingsIconTile(symbol: symbol, tint: tint, size: 36)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+          .font(titleFont)
+          .foregroundStyle(titleColor)
+          .lineLimit(2)
+        if let hint, !hint.isEmpty {
+          Text(hint)
+            .font(hintFont)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      control().layoutPriority(1)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+  }
+}
+
+extension SettingsIconRow where Control == EmptyView {
+  init(
+    _ title: String, hint: String? = nil, symbol: String, tint: ADESettingsTint = .slate,
+    titleColor: Color = ADEColor.textPrimary, hintFont: Font = .footnote
+  ) {
+    self.init(title: title, hint: hint, symbol: symbol, tint: tint, titleColor: titleColor, hintFont: hintFont) {
+      EmptyView()
+    }
+  }
+}
+
+extension ADEKitTone {
+  var textColor: Color {
+    switch self {
+    case .neutral: return ADEColor.textSecondary
+    case .ok: return ADEColor.successText
+    case .warn: return ADEColor.warningText
+    case .crit: return ADEColor.dangerText
+    case .accent: return ADEColor.accentText
+    }
+  }
+}
+
+struct SettingsConnectionPill: View {
+  let text: String
+  let tone: ADEKitTone
+
+  var body: some View {
+    HStack(spacing: 5) {
+      if tone == .ok {
+        Image(systemName: "checkmark").accessibilityHidden(true)
+      }
+      Text(text)
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(tone.textColor)
+    .padding(.horizontal, 9)
+    .padding(.vertical, 4)
+    .background(tone.color.opacity(0.10), in: Capsule())
+  }
+}
+
+/// A failed read can be retried without replaying sign-in or a write.
+struct SettingsReadErrorCard: View {
+  let title: String
+  let message: String
+  var retryTitle = "Retry"
+  let retry: () -> Void
+
+  var body: some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.triangle", title: title, message: message, tint: ADEColor.warning
+    ) {
+      Button(retryTitle, action: retry)
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+        .frame(maxWidth: 220)
+    }
   }
 }

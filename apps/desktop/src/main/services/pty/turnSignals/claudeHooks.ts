@@ -105,7 +105,9 @@ export function parseInlineClaudeSettings(value: string | undefined): Record<str
  * ADE does not rewrite; that launch keeps the screen heuristics.
  */
 export function withClaudeTurnHookArgs(args: readonly string[], settings: { hooks: Record<string, unknown[]> }): string[] | null {
-  for (let index = 0; index < args.length; index += 1) {
+  // Claude reads only the last `--settings` flag when multiple are present, so
+  // scan backwards and merge into the one Claude will actually honor.
+  for (let index = args.length - 1; index >= 0; index -= 1) {
     const arg = args[index]!;
     if (arg === "--settings") {
       const existing = parseInlineClaudeSettings(args[index + 1]);

@@ -344,6 +344,10 @@
   font-weight: 600;
   color: var(--color-fg);
 }
+.ade-gen-mup-manual {
+  flex: none;
+  white-space: nowrap;
+}
 .ade-gen-mup-row[data-offline="true"] .ade-gen-mup-name {
   color: var(--kit-text-3);
 }

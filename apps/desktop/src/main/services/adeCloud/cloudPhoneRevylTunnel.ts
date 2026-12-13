@@ -21,6 +21,7 @@ const ACTIVITY_INTERVAL_MS = 60_000;
 const HEARTBEAT_FAILURES_BEFORE_FATAL = 5;
 const REATTACH_FAILURES_BEFORE_FATAL = 3;
 const MAX_RETRIES = 8;
+const GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 
 type RelayEnvelope = {
   kind: string;
@@ -115,7 +116,13 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
   private ws?: WebSocket;
   private relay?: CloudPhoneRevylTunnelAccess;
   private attached = false;
+  private attaching = false;
+  private attachDispatched = false;
+  private inFlightAttach: Promise<unknown> | null = null;
+  private heartbeatInFlight = false;
+  private activityInFlight = false;
   private skipWorkerStop = false;
+  private connectGen = 0;
   private reconnect?: ReturnType<typeof setTimeout>;
   private connectTimeout?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -180,15 +187,24 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
     this.heartbeatTimer = undefined;
     this.activityTimer = undefined;
     const relayId = this.relay?.relayId ?? null;
-    const wasAttached = this.attached && !this.skipWorkerStop;
+    const shouldStopWorker = (this.attached || this.attaching || this.attachDispatched) && !this.skipWorkerStop;
     this.attached = false;
     this.disconnect();
     this.state = "closed";
     this.handshake.reject(error);
     this.onStop?.();
     // Clean teardown: detach from session worker and revoke relay without blocking synchronous stop().
-    if (wasAttached) {
-      void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+    // When an attach call is still in flight, also serialize a post-settlement `tunnelStop` behind it (#17).
+    const pendingAttach = this.inFlightAttach;
+    if (shouldStopWorker) {
+      const sendStop = () => void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+      if (pendingAttach) {
+        void pendingAttach.then(() => undefined, () => undefined).then(() => {
+          if (!this.skipWorkerStop) sendStop();
+        });
+      } else {
+        sendStop();
+      }
     }
     if (relayId) {
       void this.ops.revokeRelay(relayId).catch(() => {});
@@ -205,7 +221,9 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
   }
 
   private disconnect(): void {
+    this.connectGen += 1;
     clearTimeout(this.connectTimeout);
+    this.connectTimeout = undefined;
     clearInterval(this.drain);
     this.drain = undefined;
     const ws = this.ws;
@@ -230,7 +248,24 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       this.relay = relay;
       await this.connectRelay(relay);
       if (this.abort.signal.aborted) return;
-      await this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+      this.attaching = true;
+      this.attachDispatched = true;
+      let attachSettledWithAbort = false;
+      const attachPromise = this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+      this.inFlightAttach = attachPromise;
+      try {
+        await attachPromise;
+      } catch (attachErr) {
+        if (this.abort.signal.aborted) attachSettledWithAbort = true;
+        throw attachErr;
+      } finally {
+        this.attaching = false;
+        if (this.inFlightAttach === attachPromise) this.inFlightAttach = null;
+        // Compensate ANY uncertain dispatched attach (whether it resolved late OR rejected/aborted after dispatch) (#17).
+        if ((this.abort.signal.aborted || attachSettledWithAbort) && !this.skipWorkerStop) {
+          void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+        }
+      }
       if (this.abort.signal.aborted) return;
       this.attached = true;
       this.phonePort = this.localPort;
@@ -250,6 +285,9 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
         reject(new Error("The cloud iPhone tunnel stopped."));
         return;
       }
+      // Close any prior socket and bump generation so stale sockets can never schedule duplicate retries.
+      this.disconnect();
+      const gen = ++this.connectGen;
       const headers: Record<string, string> = {
         Authorization: `Bearer ${relay.connectToken}`,
         "User-Agent": "daex-cloud-phone-relay",
@@ -258,46 +296,57 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       const ws = this.createWebSocket(relay.connectUrl, headers);
       this.ws = ws;
       let settled = false;
+      let opened = false;
+      const closeQuietly = () => {
+        ws.removeAllListeners();
+        ws.on("error", () => {});
+        try { ws.close(); } catch { try { ws.terminate(); } catch { /* ignore */ } }
+        if (this.ws === ws) this.ws = undefined;
+      };
       const failConnect = (err: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(this.connectTimeout);
+        this.connectTimeout = undefined;
+        closeQuietly();
         reject(err);
       };
       this.connectTimeout = setTimeout(() => {
-        try { ws.terminate(); } catch { /* ignore */ }
         failConnect(new Error("The cloud iPhone tunnel timed out connecting."));
       }, this.connectTimeoutMs);
       this.connectTimeout.unref();
 
       ws.once("open", () => {
-        if (this.abort.signal.aborted || this.ws !== ws) {
-          try { ws.close(); } catch { /* ignore */ }
+        if (this.abort.signal.aborted || gen !== this.connectGen || this.ws !== ws) {
           failConnect(new Error("The cloud iPhone tunnel stopped."));
           return;
         }
+        opened = true;
         settled = true;
         clearTimeout(this.connectTimeout);
+        this.connectTimeout = undefined;
         resolve();
       });
 
       ws.on("message", (raw: RawData) => {
-        if (this.ws !== ws) return;
+        if (gen !== this.connectGen || this.ws !== ws) return;
         this.onMessage(raw);
       });
 
       ws.on("error", () => {
-        if (!settled) {
+        if (!opened) {
           failConnect(new Error("The cloud iPhone tunnel relay connection failed."));
         }
       });
 
       ws.on("close", (code: number) => {
-        if (!settled) {
+        // A socket that never finished opening must only reject the connect promise;
+        // `reconnectNow` owns retry scheduling so error-then-close cannot spawn duplicate loops.
+        if (!opened) {
           failConnect(new Error("The cloud iPhone tunnel relay closed before opening."));
           return;
         }
-        if (this.ws === ws) {
+        if (gen === this.connectGen && this.ws === ws) {
           this.dropped(code === 1012);
         }
       });
@@ -305,6 +354,8 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
   }
 
   private dropped(fastReconnect = false): void {
+    clearTimeout(this.reconnect);
+    this.reconnect = undefined;
     this.disconnect();
     if (this.abort.signal.aborted) return;
     const wasOpen = this.state === "open";
@@ -318,7 +369,10 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
     const delay = fastReconnect
       ? Math.min(250, this.reconnectBaseMs)
       : Math.min(30_000, this.reconnectBaseMs * 2 ** (this.failures - 1));
-    this.reconnect = setTimeout(() => void this.reconnectNow(), delay);
+    this.reconnect = setTimeout(() => {
+      this.reconnect = undefined;
+      void this.reconnectNow();
+    }, delay);
     this.reconnect.unref();
   }
 
@@ -331,7 +385,9 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       this.openedAt = Date.now();
       this.handshake.resolve(this.localPort);
     } catch {
-      this.dropped();
+      if (!this.abort.signal.aborted && !this.reconnect) {
+        this.dropped();
+      }
     }
   }
 
@@ -347,11 +403,12 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
   }
 
   private async runHeartbeat(): Promise<void> {
-    if (this.abort.signal.aborted || !this.relay) return;
+    if (this.abort.signal.aborted || !this.relay || this.heartbeatInFlight) return;
+    this.heartbeatInFlight = true;
     try {
       const status = await this.ops.heartbeatRelay(this.relay.relayId, this.abort.signal);
       if (this.abort.signal.aborted) return;
-      if (status.gone) {
+      if (status.gone || !status.active) {
         this.stop(new Error("The cloud iPhone tunnel relay expired."));
         return;
       }
@@ -362,13 +419,16 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       if (this.heartbeatFailures >= HEARTBEAT_FAILURES_BEFORE_FATAL) {
         this.stop(new Error("The cloud iPhone tunnel relay became unreachable."));
       }
+    } finally {
+      this.heartbeatInFlight = false;
     }
   }
 
   private async runActivity(): Promise<void> {
-    if (this.abort.signal.aborted || !this.activitySupported || !this.relay) return;
+    if (this.abort.signal.aborted || !this.activitySupported || !this.relay || this.activityInFlight) return;
+    this.activityInFlight = true;
     const moved = this.bytesUp + this.bytesDown;
-    const carriedTraffic = moved !== this.reportedBytes;
+    const carriedTraffic = moved > this.reportedBytes;
     try {
       const status = await this.ops.tunnelActivity(
         { tunnel_id: this.tunnelId, carried_traffic: carriedTraffic },
@@ -379,7 +439,6 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
         this.activitySupported = false;
         return;
       }
-      this.reportedBytes = moved;
       if (status.tunnel_id && status.tunnel_id !== this.tunnelId) {
         if (!status.active) return;
         this.skipWorkerStop = true;
@@ -387,12 +446,18 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
         return;
       }
       if (status.active) {
+        // Monotonically advance traffic accounting only when the worker explicitly acknowledged active: true (#18).
+        this.reportedBytes = Math.max(this.reportedBytes, moved);
         this.reattachFailures = 0;
         return;
       }
-      // The worker lost the tunnel: re-attach cleanly without tearing down the relay.
+      // The worker confirmed detachment: re-attach cleanly without tearing down the relay (serialized by activityInFlight).
+      this.attaching = true;
+      this.attachDispatched = true;
+      const reattachPromise = this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+      this.inFlightAttach = reattachPromise;
       try {
-        await this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+        await reattachPromise;
         this.reattachFailures = 0;
       } catch {
         if (this.abort.signal.aborted) return;
@@ -400,9 +465,18 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
         if (this.reattachFailures >= REATTACH_FAILURES_BEFORE_FATAL) {
           this.stop(new Error("The cloud iPhone tunnel could not be re-attached."));
         }
+        return;
+      } finally {
+        this.attaching = false;
+        if (this.inFlightAttach === reattachPromise) this.inFlightAttach = null;
+        if (this.abort.signal.aborted && !this.skipWorkerStop) {
+          void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+        }
       }
     } catch {
-      // Transient error checking activity: try again on the next tick.
+      // Transient error checking activity: leave `reportedBytes` unchanged and retry on the next tick.
+    } finally {
+      this.activityInFlight = false;
     }
   }
 
@@ -501,6 +575,9 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       if (!opened && this.connections.get(streamId) === entry) {
         this.connections.delete(streamId);
         this.sendEnvelope({ kind: "stream.error", stream_id: streamId, message: "tunnel destination unavailable" });
+      } else {
+        // Mark established socket errors as abnormal so `close` emits code 1011 rather than clean EOF 1000.
+        entry.aborted = true;
       }
       socket.destroy();
     });
@@ -526,7 +603,15 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       entry.remoteClosed = true;
       entry.socket.removeAllListeners("data");
       if (env.kind === "ws.close" && (env.close_code === undefined || env.close_code === 1000)) {
-        entry.socket.end(() => entry.socket.destroy());
+        const drainTimer = setTimeout(() => {
+          entry.socket.destroy();
+        }, GRACEFUL_CLOSE_TIMEOUT_MS);
+        drainTimer.unref();
+        entry.socket.once("close", () => clearTimeout(drainTimer));
+        entry.socket.end(() => {
+          clearTimeout(drainTimer);
+          entry.socket.destroy();
+        });
       } else {
         entry.socket.destroy();
       }

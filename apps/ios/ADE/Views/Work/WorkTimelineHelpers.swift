@@ -6768,10 +6768,18 @@ func workContextWindowFallback(modelId: String?, model: String) -> Int? {
   return nil
 }
 
-func formattedTokenCount(_ value: Int) -> String {
+private let workTokenCountFormatterLock = NSLock()
+// Serialized by `workTokenCountFormatterLock`.
+private nonisolated(unsafe) let workTokenCountFormatter: NumberFormatter = {
   let formatter = NumberFormatter()
   formatter.numberStyle = .decimal
-  return formatter.string(from: NSNumber(value: value)) ?? String(value)
+  return formatter
+}()
+
+func formattedTokenCount(_ value: Int) -> String {
+  workTokenCountFormatterLock.lock()
+  defer { workTokenCountFormatterLock.unlock() }
+  return workTokenCountFormatter.string(from: NSNumber(value: value)) ?? String(value)
 }
 
 func formattedDuration(milliseconds: Int) -> String {

@@ -84,6 +84,8 @@ const FORWARDABLE_METHODS: ReadonlySet<string> = new Set([
   "personalChats.call",
   // DAEX Scouts: a scout's ask and reads, on the scout's home (`botHostRouter.ts`).
   "bots.call",
+  // Which brain answers there and since when (`daex cloud health`): no paths, no project.
+  "machine.bootIdentity",
 ]);
 
 /** Methods that run in a project on the target and need one resolved. */

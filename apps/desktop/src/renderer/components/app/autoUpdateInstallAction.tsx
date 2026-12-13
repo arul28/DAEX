@@ -2,18 +2,28 @@ import { ArrowsClockwise } from "@phosphor-icons/react";
 import { useInRouterContext } from "react-router-dom";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
-import type { AutoUpdateSnapshot, UpdateInstallImpact } from "../../../shared/types";
+import type { AutoUpdateSnapshot, UpdateImpact, UpdateInstallImpact } from "../../../shared/types";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
 import { rendererRuntimeTarget } from "../../lib/platform";
 import { checkboxConfirmDialog, confirmDialog, type ConfirmDialogChoices } from "../ui/dialog/confirm";
 import {
+  cancelCanaryRollout,
+  hasActiveCanaryRollout,
+  isMachineInCanaryRollout,
   listOutdatedConnectedMachines,
+  machineUpdatesNow,
   readMachinesUpdateImpact,
   runMachineUpdates,
+  settleCanaryRollout,
+  subscribeMachineUpdates,
 } from "../remoteTargets/machineUpdates";
+import { isStoppedByCanary } from "../remoteTargets/canaryFleetUpdate";
+import type { MachineUpdateAttempt } from "../remoteTargets/machineUpdateStatus";
 import {
+  counted,
+  hasNoActiveWork,
   MachineUpdateRow,
   PhonesLine,
   remoteMachineRowModel,
@@ -31,6 +41,8 @@ import { updateRestartAction, type UpdateRestartAction } from "./updateRestartAc
 import { BRAND } from "../../../shared/brand";
 
 const UPDATING_MACHINES_TOAST_ID = "ade-update-other-machines";
+/** Past this long updating other machines, the dialog's "unsaved edits may be lost" is checked again. */
+const CONSENT_STALE_AFTER_MS = 15_000;
 /** One "Update" box per other machine, keyed by its id. */
 const updateMachineKey = (id: string) => `updateMachine:${id}`;
 
@@ -40,29 +52,87 @@ type MachineToUpdate = MachineWithImpact & MachineUpdateTarget;
 let installInFlight: Promise<boolean> | null = null;
 
 /**
- * Other machines go first, because this computer's relaunch ends the run.
- * Resolves false when one did not take the update and the person chose not to
- * restart here either.
+ * The updating toast follows the canary: "Updating <canary> first", then
+ * "Checking <canary> is healthy", with Cancel for the machines still waiting
+ * (the canary's own update carries on). Returns the unsubscribe.
  */
-async function updateOtherMachinesFirst(
-  machines: readonly MachineToUpdate[],
+function followCanaryInToast(machines: readonly MachineToUpdate[]): () => void {
+  const names = new Map(machines.map((machine) => [machine.id, machine.name]));
+  let shown = "";
+  let cancelled = false;
+  let hadWaiting = false;
+  const render = () => {
+    const { canaryPhases, waitingOn } = machineUpdatesNow();
+    const canaryId = Object.keys(canaryPhases).find((id) => names.has(id));
+    const phase = canaryId ? canaryPhases[canaryId] : undefined;
+    const waiting = machines.filter((machine) => canaryId && waitingOn[machine.id]?.canaryId === canaryId).length;
+    // Cancel from a machine row clears the waiting machines while the canary
+    // still runs: the same "cancelled" as the toast's own button.
+    if (canaryId && phase && waiting === 0 && hadWaiting) cancelled = true;
+    if (waiting > 0) hadWaiting = true;
+    const key = `${canaryId ?? ""}:${phase ?? ""}:${waiting}:${cancelled}`;
+    if (key === shown) return;
+    shown = key;
+    if (!canaryId || !phase) {
+      showToast({
+        id: UPDATING_MACHINES_TOAST_ID,
+        title: `Updating ${machines.map((machine) => machine.name).join(", ")}`,
+        message: "This computer restarts once they have started.",
+        tone: "info",
+        durationMs: 0,
+      });
+      return;
+    }
+    const canaryName = names.get(canaryId) ?? "the first computer";
+    const message = () => {
+      if (cancelled) return "The rest won't be updated, and this computer won't restart.";
+      if (waiting === 0) return "This computer restarts once it is back.";
+      return `${counted(waiting, "other computer waits", "other computers wait")} for it, then this computer restarts.`;
+    };
+    showToast({
+      id: UPDATING_MACHINES_TOAST_ID,
+      title: phase === "updating" ? `Updating ${canaryName} first` : `Verifying ${canaryName}'s health…`,
+      message: message(),
+      tone: "info",
+      durationMs: 0,
+      ...(waiting > 0 && !cancelled
+        ? {
+            actions: [{
+              label: "Cancel the rest",
+              keepOpen: true,
+              onClick: () => {
+                cancelled = true;
+                cancelCanaryRollout(canaryId);
+                render();
+              },
+            }],
+          }
+        : {}),
+    });
+  };
+  render();
+  const unsubscribe = subscribeMachineUpdates(render);
+  return () => {
+    unsubscribe();
+    dismissToast(UPDATING_MACHINES_TOAST_ID);
+  };
+}
+
+/** Runs the rollout with the updating toast following it. */
+async function runFollowed(machines: readonly MachineToUpdate[]) {
+  const stopFollowing = followCanaryInToast(machines);
+  try {
+    return await runMachineUpdates(machines);
+  } finally {
+    stopFollowing();
+  }
+}
+
+/** "<machine> did not update": restart here anyway? */
+async function confirmRestartAfterFailures(
+  failed: ReadonlyArray<{ machine: MachineToUpdate; attempt: MachineUpdateAttempt }>,
   action: UpdateRestartAction,
 ): Promise<boolean> {
-  showToast({
-    id: UPDATING_MACHINES_TOAST_ID,
-    title: `Updating ${machines.map((machine) => machine.name).join(", ")}`,
-    message: "This computer restarts once they have started.",
-    tone: "info",
-    durationMs: 0,
-  });
-  let results: Awaited<ReturnType<typeof runMachineUpdates<MachineToUpdate>>>;
-  try {
-    results = await runMachineUpdates(machines);
-  } finally {
-    dismissToast(UPDATING_MACHINES_TOAST_ID);
-  }
-  const failed = results.filter((result) => !result.attempt.ok);
-  if (failed.length === 0) return true;
   return await confirmDialog({
     title: failed.length === 1
       ? `${failed[0]!.machine.name} did not update`
@@ -82,8 +152,112 @@ async function updateOtherMachinesFirst(
   });
 }
 
+/**
+ * Other machines go first, because this computer's relaunch ends the run.
+ * Two or more go canary-first: if the first one does not come back healthy,
+ * the rest are left alone and this computer does not restart unless the
+ * person says so in the dialog that follows. Resolves false when this
+ * computer should not restart.
+ */
+async function updateOtherMachinesFirst(
+  machines: readonly MachineToUpdate[],
+  action: UpdateRestartAction,
+): Promise<boolean> {
+  // Already in a rollout started elsewhere (Settings "Update all"): restarting
+  // here would end it before the rest is sent or its canary is judged.
+  const busy = machines.filter((machine) => isMachineInCanaryRollout(machine.id));
+  if (busy.length > 0) {
+    showToast({
+      tone: "warning",
+      title: `${busy.map((machine) => machine.name).join(", ")} still updating`,
+      message: "Restart this computer once that update finishes.",
+      report: false,
+    });
+    return false;
+  }
+  const settled = await settleCanaryRollout(await runFollowed(machines), {
+    restartLabel: "Restart this computer only",
+    rerun: runFollowed,
+  });
+  // Cancelled while the canary ran: the person stopped the rollout, so this
+  // computer does not restart under them either.
+  if (settled.final.outcome === "cancelled") return false;
+  if (settled.choice === "restart_only") return true;
+  if (isStoppedByCanary(settled.final) && settled.choice !== "remaining") return false;
+  // The canary already said why it stopped; only the machines sent after it count here.
+  const failed = (settled.remaining ?? settled.final.results).filter((entry) => !entry.attempt.ok);
+  return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
+}
+
+/**
+ * Starts this computer's install. `unsavedWorkConfirmed` only when the person
+ * confirmed the dialog that says unsaved edits may be lost; without it the
+ * main process holds the apply for unsaved files and dictation.
+ */
+async function startInstall(
+  snapshot: AutoUpdateSnapshot,
+  options: { resumeChats: boolean; unsavedWorkConfirmed?: boolean },
+  onAccepted?: () => void,
+): Promise<boolean> {
+  const { resumeChats } = options;
+  onAccepted?.();
+  let started = false;
+  try {
+    started = await window.ade.updateQuitAndInstall({ resumeChats, unsavedWorkConfirmed: options.unsavedWorkConfirmed });
+  } catch {
+    // The main process logs updater failures.
+  }
+  captureUpdatePromptDecision(snapshot, started ? "accepted" : "deferred", { resumeChats });
+  return started;
+}
+
+/** An install that did not start for a reason other than unsaved work. */
+function showCouldNotUpdateToast(): void {
+  showToast({ tone: "warning", title: "Couldn't update", message: "Try again in a moment." });
+}
+
+/**
+ * The toast for unsaved files or dictation, which a reload and an unconfirmed
+ * apply wait for. False when neither is the case (or the read failed).
+ */
+async function showHeldForWorkToast(knownImpact?: UpdateImpact | null): Promise<boolean> {
+  const impact = knownImpact !== undefined
+    ? knownImpact
+    : await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
+  const unsaved = impact?.unsavedEditors ?? 0;
+  if (unsaved === 0 && !impact?.voiceDictationActive) return false;
+  showToast({
+    tone: "warning",
+    title: unsaved > 0 ? `Save ${counted(unsaved, "file", "files")} first` : "Stop dictation first",
+    message: unsaved > 0 ? "Updating now would discard unsaved edits." : "Updating now would cut dictation off.",
+  });
+  return true;
+}
+
+/**
+ * Renderer-only layer: one click, no dialog. The window reloads in place while
+ * chats, terminals and the background service keep running. A reload would
+ * discard unsaved edits and cut dictation off, so those say why it waits
+ * instead (the main process holds the reload for them too).
+ */
+async function runReloadFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
+  const impact = await Promise.resolve()
+    .then(() => window.ade.updateGetInstallImpact())
+    .catch(() => null);
+  if (await showHeldForWorkToast(impact)) {
+    captureUpdatePromptDecision(snapshot, "deferred");
+    return false;
+  }
+  const started = await startInstall(snapshot, { resumeChats: true }, onAccepted);
+  // Main refuses a reload it holds: say why, or at least that it did not run.
+  if (!started && !(await showHeldForWorkToast())) showCouldNotUpdateToast();
+  return started;
+}
+
 async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
   const action = updateRestartAction(snapshot);
+  if (action.via === "reload") return await runReloadFlow(snapshot, onAccepted);
+  const fastLayer = action.via === "apply";
   const [impact, machines, colorKey] = await Promise.all([
     Promise.resolve()
       .then(() => window.ade.updateGetInstallImpact())
@@ -94,6 +268,16 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
     readThisComputerColorKey(),
   ]);
   const { connectedPhones, ...local } = impact;
+  // A fast layer with nothing to interrupt here and no other machine to offer
+  // applies on the click: the dialog would only ask "are you sure?". Work
+  // that starts meanwhile is still covered: main holds the apply for unsaved
+  // files and dictation, and chats follow the continue setting.
+  const idle = hasNoActiveWork(local);
+  if (fastLayer && !action.switchTo && idle && machines.length === 0) {
+    const started = await startInstall(snapshot, { resumeChats: local.continueAfterRestart !== false }, onAccepted);
+    if (!started && !(await showHeldForWorkToast())) showCouldNotUpdateToast();
+    return started;
+  }
   // No choice here: the resume follows this computer's "Continue chats after
   // restarts", and on the launch that lands the update each chat is checked
   // against the same rule a crash or reboot uses (setting, open question).
@@ -117,8 +301,10 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
   const answer = await checkboxConfirmDialog({
     title: action.switchTo
       ? `${action.label}?`
-      : `${action.label} to ${snapshot.version?.trim().replace(/^v/i, "") || "the latest version"}?`,
-    message: `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
+      : `${fastLayer ? "Apply update" : action.label} to ${action.version ?? "the latest version"}?`,
+    message: fastLayer
+      ? `${BRAND.NAME} closes and reopens in ~3 seconds right where you left off. Unsaved edits may be lost.`
+      : `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
     icon: <ArrowsClockwise size={16} weight="bold" />,
     tone: "accent",
     size: "md",
@@ -148,7 +334,7 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
         ))}
       </div>
     ),
-    confirmLabel: action.label,
+    confirmLabel: fastLayer && !action.switchTo && !idle ? "Apply anyway (~3 s)" : action.label,
     cancelLabel: "Not now",
     // No visible Return hint: beside the long action name it pushed the
     // button onto its own line. Return still confirms (the button has focus).
@@ -159,21 +345,43 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
   }
 
   const chosen = machines.filter((machine) => answer.checked[updateMachineKey(machine.id)] === true);
+  let unsavedWorkConfirmed = true;
+  let resumeAfter = resumeChats;
   if (chosen.length > 0) {
+    const startedAt = Date.now();
     const proceed = await updateOtherMachinesFirst(chosen, action);
     if (!proceed) {
       captureUpdatePromptDecision(snapshot, "deferred");
       return false;
     }
+    // A canary wait can take minutes, and the yes above covered the edits open
+    // then. Look again: new unsaved work or dictation stops the restart here
+    // (a full install would not hold for it) and the toast says why.
+    if (Date.now() - startedAt > CONSENT_STALE_AFTER_MS) {
+      // The old yes has expired either way: main checks a fast layer again
+      // itself, and still applies a clean one.
+      unsavedWorkConfirmed = false;
+      const fresh = await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
+      if (fresh && await showHeldForWorkToast(fresh)) {
+        captureUpdatePromptDecision(snapshot, "deferred");
+        return false;
+      }
+      // Only an answered read changes the chat decision; an explicit "off" always wins.
+      if (fresh?.checked) resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
+      else if (fresh?.continueAfterRestart === false) resumeAfter = false;
+    }
   }
-  onAccepted?.();
-  let started = false;
-  try {
-    started = await window.ade.updateQuitAndInstall({ resumeChats });
-  } catch {
-    // The main process logs updater failures.
+  // A rollout started elsewhere (Settings "Update all") is still out: a
+  // restart here would end its wait and leave the rest unsent.
+  if (hasActiveCanaryRollout()) {
+    showToast({ tone: "warning", title: "Other computers are still updating", message: "Restart this computer once that update finishes.", report: false });
+    captureUpdatePromptDecision(snapshot, "deferred");
+    return false;
   }
-  captureUpdatePromptDecision(snapshot, started ? "accepted" : "deferred", { resumeChats });
+  const started = await startInstall(snapshot, { resumeChats: resumeAfter, unsavedWorkConfirmed }, onAccepted);
+  if (!started && !unsavedWorkConfirmed && await showHeldForWorkToast()) return false;
+  // Not held for unsaved work: some other reason.
+  if (!started) showCouldNotUpdateToast();
   return started;
 }
 
@@ -205,8 +413,11 @@ function ChangeContinueSettingLinkInRouter({ onOpen }: { onOpen: () => void }) {
 
 /**
  * Shared confirmation and install action for every manual update affordance.
- * Resolves true once the install has started; false when the person said no,
- * or it could not start. Never rejects.
+ * A renderer-only layer reloads on the click; a fast layer applies on the
+ * click when nothing here would be interrupted and no other machine is
+ * offered; everything else asks in the install dialog first. Resolves true
+ * once the install has started; false when the person said no, or it could
+ * not start. Never rejects.
  */
 export function requestDownloadedUpdateInstall(
   snapshot: AutoUpdateSnapshot,

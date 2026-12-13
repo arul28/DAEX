@@ -252,9 +252,6 @@ private struct WorkSessionRowRenderSignature: Equatable {
   /// enum that crosses that boundary safely where a `Color` would not.
   let statusTone: ActivityTone?
   let showsElapsed: Bool
-  /// Drives the recede rule. Non-prominent rows render at 70% so the few rows
-  /// that want a human stand out with no banner at all.
-  let isProminent: Bool
   let model: String?
   let isSubagent: Bool
   /// Spawned BY the CTO. Held separately from `isSubagent` because it REPLACES
@@ -377,9 +374,6 @@ private struct WorkSessionRowRenderSignature: Equatable {
       ? (row.status?.activityReportUpdatedAt ?? chatSummary?.currentTurnStartedAt ?? self.activityTimestamp)
       : nil
     self.showsElapsed = row.status?.showsElapsed ?? false
-    // Settled resolves to a nil presentation, so it is not prominent and recedes.
-    // That is the intent, not an oversight: the timestamp owns its slot.
-    self.isProminent = row.status?.prominent ?? false
     self.statusTone = row.status?.tone
     self.model = chatSummary?.model
     self.providerStack = workModelHandoffProviderSequence(
@@ -517,22 +511,17 @@ struct WorkSessionRow: View, Equatable {
 
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.workRowBody)
-    if compact {
-      compactBody
-    } else {
-      // The Duo's sessions column and its board draw the phone's card: the
-      // lane on top, then the title and the latest word. Only the padding and
-      // the selection fill widen for the column (`sessionCardSurface`).
-      //
-      // The Dynamic Type branch lives in a leaf rather than in this view because
-      // `WorkSessionRow` is rendered through `.equatable()`: an environment
-      // dependency read here can be short-circuited by the equality check, while
-      // a child that reads it owns the dependency itself and always re-evaluates.
-      WorkSessionRowLayoutSwitch(
-        standard: { standardBody },
-        accessible: { accessibleBody }
-      )
-    }
+    // Read Dynamic Type below the equatable row, including in nested lists.
+    WorkSessionRowLayoutSwitch(
+      standard: {
+        if compact {
+          compactBody
+        } else {
+          standardBody
+        }
+      },
+      accessible: { accessibleBody }
+    )
   }
 
   private var compactProviderLogo: some View {
@@ -565,7 +554,7 @@ struct WorkSessionRow: View, Equatable {
     }
     .padding(.horizontal, 4)
     .padding(.vertical, 8)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     // No surface of its own: rows sit flush on the page, like the standard
     // row. The only fill is the transient open-transition highlight.
     .background(surfaceFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -587,7 +576,19 @@ struct WorkSessionRow: View, Equatable {
     compactProviderLogo
     lineageMark(font: .caption2)
     compactTitle
-    if let badge = capsuleBadge {
+    // A quiet row in a Workstream Group can come from any lane: name it, so
+    // two chats with one title in two lanes stay apart.
+    if showsLaneIdentity {
+      Text(renderSignature.laneName)
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(laneTint.opacity(0.85))
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .layoutPriority(-2)
+    }
+    // Settled rows sit under a Settled header that already says it, so a
+    // "Done" capsule on each one repeats the section (desktop draws none).
+    if let badge = capsuleBadge, !isSettled {
       WorkSessionStatusCapsule(badge: badge)
     }
     subagentMarkView
@@ -650,7 +651,12 @@ struct WorkSessionRow: View, Equatable {
           lineOne
         }
         lineTwo
-        lineThree
+        if showsPreviewLine {
+          lineThree
+        } else if isArchived || failedExitCode != nil || (boardCard && showsLaneIdentity && pullRequest != nil) {
+          // Keep real metadata, left-aligned, even when there's no preview.
+          HStack(spacing: 6) { supplementaryLabels }
+        }
         launchRailLine
       }
     }
@@ -781,6 +787,10 @@ struct WorkSessionRow: View, Equatable {
     }
   }
 
+  private var showsPreviewLine: Bool {
+    renderSignature.previewText != nil || isPendingSyncCreation
+  }
+
   private var lineTwo: some View {
     HStack(alignment: .firstTextBaseline, spacing: 6) {
       titleView(lineLimit: boardCard ? 2 : 1)
@@ -794,6 +804,10 @@ struct WorkSessionRow: View, Equatable {
           .fixedSize()
       }
 
+      if !showsPreviewLine {
+        trailingProviderMark
+          .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
+      }
       if !showsLineOne {
         lineOneTrailingSlot
       }
@@ -810,45 +824,46 @@ struct WorkSessionRow: View, Equatable {
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
           .frame(maxWidth: .infinity, alignment: .leading)
-      } else {
-        Spacer()
       }
+      supplementaryLabels
+      trailingProviderMark
+    }
+  }
 
-      if !isPendingSyncCreation, isArchived {
-        // Neutral, not amber. Archived is true but not actionable, and amber is
-        // spent exclusively on "your move" — an amber chip here would compete
-        // with the one status word that is allowed to claim a human.
-        Text("Archived")
-          .font(.caption2.monospaced().weight(.medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize()
-          .adeMatchedGeometry(id: isSelectedTransitionSource ? "work-status-\(session.id)" : nil, in: transitionNamespace)
-      }
+  @ViewBuilder
+  private var supplementaryLabels: some View {
+    if !isPendingSyncCreation, isArchived {
+      // Neutral, not amber. Archived is true but not actionable, and amber is
+      // spent exclusively on "your move" — an amber chip here would compete
+      // with the one status word that is allowed to claim a human.
+      Text("Archived")
+        .font(.caption2.monospaced().weight(.medium))
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize()
+        .adeMatchedGeometry(id: isSelectedTransitionSource ? "work-status-\(session.id)" : nil, in: transitionNamespace)
+    }
 
-      if let exitCode = failedExitCode {
-        Text("Exit \(exitCode)")
-          .font(.caption2.monospaced().weight(.medium))
-          .foregroundStyle(ADEColor.danger)
-          .fixedSize()
-      }
+    if let exitCode = failedExitCode {
+      Text("Exit \(exitCode)")
+        .font(.caption2.monospaced().weight(.medium))
+        .foregroundStyle(ADEColor.danger)
+        .fixedSize()
+    }
 
-      // Only when nothing else claims this line: a board column is too narrow
-      // for the PR beside Pending sync, ARCHIVED or an EXIT code.
-      if boardCard, showsLaneIdentity, !isPendingSyncCreation, !isArchived,
-         failedExitCode == nil, let pullRequest {
-        WorkLanePrIndicator(tag: pullRequest)
-          .fixedSize()
-      }
+    // Only when nothing else claims this line: a board column is too narrow
+    // for the PR beside Pending sync, ARCHIVED or an EXIT code.
+    if boardCard, showsLaneIdentity, !isPendingSyncCreation, !isArchived,
+       failedExitCode == nil, let pullRequest {
+      WorkLanePrIndicator(tag: pullRequest)
+        .fixedSize()
+    }
+  }
 
-      // The branded mark, and only the mark. The provider's NAME used to sit on
-      // this same line next to it, restating in words what the logo already says
-      // — and between them, the model label and the lane chip, they left the
-      // preview truncating mid-word.
-      providerMark(size: 18)
+  private var trailingProviderMark: some View {
+    providerMark(size: 18)
       .opacity(0.75)
       .fixedSize()
       .adeMatchedGeometry(id: isSelectedTransitionSource ? "work-icon-\(session.id)" : nil, in: transitionNamespace)
-    }
   }
 
   /// At accessibility sizes every element wants the full width, so competing for
@@ -860,7 +875,10 @@ struct WorkSessionRow: View, Equatable {
   private var accessibleBody: some View {
     sessionCardSurface {
       VStack(alignment: .leading, spacing: 6) {
-        statusSlot(wraps: true)
+        HStack(spacing: 8) {
+          trailingProviderMark
+          statusSlot(wraps: true)
+        }
 
         titleView(lineLimit: 2)
 
@@ -879,7 +897,7 @@ struct WorkSessionRow: View, Equatable {
           WorkSessionToolUseMarks(uses: renderSignature.toolUse, limit: 5)
         }
 
-        if showsLaneIdentity {
+        if showsLaneIdentity && !compact {
           laneChip
           laneGitState
           if let pullRequest {
@@ -889,6 +907,11 @@ struct WorkSessionRow: View, Equatable {
       }
     }
   }
+
+  /// The card's own horizontal padding. Section headers, lane cluster
+  /// headings and group trailing counts read it too, so a header's text and
+  /// its rows' text share one left edge and one right edge.
+  static func cardHorizontalPadding(wide: Bool) -> CGFloat { wide ? 10 : 4 }
 
   /// Interaction owns the surface. Background, border and shadow are reserved
   /// for selection and press; state never spends them — and at rest there is
@@ -902,9 +925,9 @@ struct WorkSessionRow: View, Equatable {
   /// Status now lives in exactly one place: the right-anchored slot on line 1.
   private func sessionCardSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     content()
-      .padding(.horizontal, duoRow ? 10 : 4)
+      .padding(.horizontal, Self.cardHorizontalPadding(wide: duoRow))
       .padding(.vertical, duoRow ? 11 : 10)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .background(surfaceFill, in: RoundedRectangle(cornerRadius: duoRow ? 14 : 12, style: .continuous))
       .contentShape(Rectangle())
       .overlay {
@@ -928,9 +951,6 @@ struct WorkSessionRow: View, Equatable {
           "title": chatSummary?.title ?? session.title
         ]
       )
-      // Last modifier, so it dims the finished card whole. Settled resolves to a
-      // nil status presentation and therefore recedes — intended, not an
-      // oversight: filed work should sit back.
       .opacity(shouldRecede ? 0.7 : 1)
   }
 
@@ -938,9 +958,9 @@ struct WorkSessionRow: View, Equatable {
     isSelectedTransitionSource ? ADEColor.accent.opacity(duoRow ? 0.14 : 0.12) : .clear
   }
 
-  /// Non-prominent states recede to 70%, which is how the few rows that want a
-  /// human stand out with no banner anywhere on screen.
-  private var shouldRecede: Bool { !renderSignature.isProminent }
+  /// Only filed rows with a timestamp alone recede. A usage limit can own
+  /// the status slot even when its underlying session is idle.
+  private var shouldRecede: Bool { renderSignature.statusLabel == nil }
 
   /// The lane, stated once and only where nothing above the row states it.
   ///
@@ -1107,7 +1127,7 @@ struct WorkSessionRow: View, Equatable {
     }
   }
 
-    /// The italic line-3 preview. Same reason as `titleView`: one place decides
+  /// The italic line-3 preview. Same reason as `titleView`: one place decides
   /// whether the preview linkifies, so the two bodies cannot drift on it.
   @ViewBuilder
   private func previewView(lineLimit: Int) -> some View {
@@ -1194,6 +1214,8 @@ struct WorkSessionRow: View, Equatable {
     // history is said here, on every layout.
     if renderSignature.providerStack.count > 1 {
       parts.append("handed off: \(renderSignature.providerStack.map(providerLabel).joined(separator: " → "))")
+    } else if let provider = renderSignature.provider, !provider.isEmpty {
+      parts.append(providerLabel(provider))
     }
     if let goal = renderSignature.activeGoal {
       parts.append(workSessionActiveGoalTitle(goal))
@@ -1257,7 +1279,7 @@ private struct WorkSessionRowLayoutSwitch<Standard: View, Accessible: View>: Vie
   }
 
   var body: some View {
-    if dynamicTypeSize >= .accessibility1 {
+    if dynamicTypeSize.isAccessibilitySize {
       accessible()
     } else {
       standard()

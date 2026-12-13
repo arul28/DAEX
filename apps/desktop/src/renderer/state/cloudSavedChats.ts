@@ -33,6 +33,7 @@ import type { TerminalSessionSummary } from "../../shared/types/sessions";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { savedCopyHistoryCursor, savedCopyPartOf } from "../components/chat/chatHistoryWindow";
 import { personErrorText } from "../lib/format";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRegistry";
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
@@ -155,6 +156,11 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
   for (const { pinKey, location } of next) locations.set(locationKey(pinKey, location.chatId), location);
 }
 
+/** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
+export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
+  locations.set(locationKey(pinKey, location.chatId), location);
+}
+
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
 export function savedChatLocation(
   pin: OpenProjectBinding | null | undefined,
@@ -175,6 +181,13 @@ export function savedChatLocation(
  */
 const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
+
+registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
+  locations.clear();
+  answeredSavedCopies.clear();
+  queuedChatPicks.clear();
+  sentChatPicks.clear();
+});
 
 function noteSavedCopyAnswered(location: SavedChatLocation): void {
   answeredSavedCopies.delete(location.chatId);

@@ -168,6 +168,15 @@ export function createAppleDeviceNamespace(
     xcodeRunFirstLaunch: (async (args?: unknown) => invoke("xcodeRunFirstLaunch", args ?? {}, false)) as never,
     derivedDataList: (async (args?: unknown) => invoke("derivedDataList", args ?? {}, true)) as never,
     derivedDataDelete: (async (args?: unknown) => invoke("derivedDataDelete", args ?? {}, false)) as never,
+    expoPreviewStatus: (async (args?: unknown) => invoke("expoPreviewStatus", args ?? {}, true)) as never,
+    // Its own wire action, not the passthrough: it touches no simulator, so an
+    // agent holding the lane's device must not block the person's request.
+    expoSendToPhone: (async (args?: unknown) => call(
+      "apple.sendPreviewToPhone",
+      { laneId: laneOf(args), previewId: (args as { previewId?: unknown } | undefined)?.previewId ?? null },
+      unavailable(NO_HOST),
+      false,
+    )) as never,
 
     recordList: (async (args?: unknown) => call(
       "apple.recordList",
@@ -286,6 +295,8 @@ export function createAppleDeviceNamespace(
     setPosture: (async (args?: unknown) => invoke("setPosture", args ?? {}, false)) as never,
     getPosture: (async (args?: unknown) => invoke("getPosture", args ?? {}, true)) as never,
     getDuoModel: (async () => invoke("getDuoModel", {}, true)) as never,
+    clearSpendConsent: (args) => call("apple.clearSpendConsent", args, { cleared: false }, false),
+    setPlanPreference: (async (args?: unknown) => call("apple.setPlanPreference", args ?? {}, null, false)) as never,
     duoAppStoreScreenshots: (async (args?: unknown) => invoke("duoAppStoreScreenshots", args ?? {}, false)) as never,
     addDuoSkill: (async (args?: unknown) => invoke("addDuoSkill", args ?? {}, false)) as never,
     attachRenderProof: (async (args?: unknown) => invoke("attachRenderProof", args ?? {}, false)) as never,

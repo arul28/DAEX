@@ -97,16 +97,21 @@ enum WorkSideChatTextPart: Equatable {
 /// Where code sits in a reply (fenced blocks and inline spans), as UTF-16
 /// offsets, so a tag the side chat quotes or explains is never taken for a
 /// send. Mirrors `codeRanges` in `shared/sideChat.ts`.
+private let workSideChatFenceRegex = try? NSRegularExpression(
+  pattern: "(^|\\n)(```|~~~)[^\\n]*\\n[\\s\\S]*?(?:\\n\\2[^\\n]*(?=\\n|$)|$)"
+)
+private let workSideChatInlineCodeRegex = try? NSRegularExpression(pattern: "`[^`\\n]+`")
+
 private func workSideChatCodeRanges(_ text: String) -> [Range<Int>] {
   let ns = text as NSString
   var ranges: [Range<Int>] = []
   let full = NSRange(location: 0, length: ns.length)
-  if let fence = try? NSRegularExpression(pattern: "(^|\\n)(```|~~~)[^\\n]*\\n[\\s\\S]*?(?:\\n\\2[^\\n]*(?=\\n|$)|$)") {
+  if let fence = workSideChatFenceRegex {
     for match in fence.matches(in: text, range: full) {
       ranges.append(match.range.location..<(match.range.location + match.range.length))
     }
   }
-  if let inline = try? NSRegularExpression(pattern: "`[^`\\n]+`") {
+  if let inline = workSideChatInlineCodeRegex {
     for match in inline.matches(in: text, range: full) where !ranges.contains(where: { $0.contains(match.range.location) }) {
       ranges.append(match.range.location..<(match.range.location + match.range.length))
     }

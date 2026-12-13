@@ -7,8 +7,17 @@ description: "Expo / React Native apps: make a new Expo (or SwiftUI) app offline
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
-`daex expo <verb>` is the same as `daex apple <verb>` in Expo's words, so the
-**daex-apple** skill covers the simulator itself (screenshots, taps, proof).
+Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
+folder first. `daex expo plan` is an alias. Keep the returned machine, lane
+and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
+(exit 3) is not a refusal: the card stays open, so run the same command again
+to read the answer (see **daex-apple**). See **daex-apple** for simulator
+controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+
+For "send it to a friend", the install link (AppDrop) works for anyone with an
+iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
+previews and install links run in a lane. The starter has a placeholder icon
+and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
 
 ## Make a new app
 
@@ -25,6 +34,14 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - The starter sets `ios.bundleIdentifier` (`com.example.<name>`;
   `--bundle-id-prefix` changes the prefix). Existing files stay as they are.
 - New Project in the DAEX app stays an empty folder. Make the app from chat.
+- A starter outside the project (`/tmp/x/my-app`) previews on your lane's
+  simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
+  A fresh starter has no `node_modules`, so the first preview needs
+  `--install` (the plan adds it). A folder outside the lane runs only on this
+  Mac's simulator; to share it, release it or use another machine, open it as
+  its own project (`daex projects add <folder>`).
+- `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
+  `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 
 ## Run it: Expo Go with Fast Refresh
 
@@ -48,39 +65,51 @@ the app's own text: `daex apple wait-for-element --text "<text>" --timeout-ms 20
 (the first bundle of a run takes about 5 seconds).
 
 **Do not run it again after an edit.** Save the file: Fast Refresh shows the
-change in one or two seconds. Then check the screen with `daex apple
-find-element --text "<text>"` or `daex apple screenshot --no-proof --out
-/abs/shot.png`.
+change in one or two seconds. Then check the new text with `daex apple
+wait-for-element --text "<new text>" --exact --timeout-ms 5000` (`--exact`
+needs the whole text, so the old screen cannot pass) or `daex apple screenshot
+--no-proof --out /abs/shot.png`. Both work on the DAEX Cloud iPhone too.
 
 - `daex expo status --text` lists the lane's Metro servers.
 - `daex expo stop --text` stops them. A lane's Metro also stops when the lane
   is archived or deleted, and when DAEX quits.
 - `--open-drawer` shows the device to the person.
 
-## Preview on the DAEX Cloud iPhone
+## One tap on a physical iPhone
 
-On Windows, Linux or a Mac without Xcode, install the project's dependencies
-and run `daex expo preview --machine cloud --text`. Use `--path apps/mobile`
-in a monorepo. A chat that chose `daex devices use ios@cloud` can omit
-`--machine cloud`.
+Run `daex apple plan my-iphone --ask` or check `daex apple expo-compat --path apps/mobile`.
+A phone can install only the App Store Expo Go SDK. If the project lags it,
+explain both versions and offer `expo-upgrade`, a development build on a paired
+iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
+working on the simulator does not establish compatibility on a phone.
 
-Expo Go and Fast Refresh use the phone's `tunnel` ability on Free and paid
-plans. If a running phone lacks that ability, finish your work there, run
-`daex apple stop --machine cloud`, and retry the preview. The first preview
-uploads Expo Go. Further previews on the same phone reuse that install.
+After approval, `daex expo preview --phone` publishes a temporary Metro relay.
+Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
+this also previews on the simulator. On Windows and Linux the CLI starts
+Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
+and Metro. Close the relay with `daex apple expo-tunnel-stop`.
+While a preview runs, the person can publish the link themselves: **Open on
+this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
+You never get that link. On a Mac, leave a plain preview running instead of
+adding `--phone` when the person only might want it on their phone.
 
-Use `daex expo status --machine cloud` to see Metro and its tunnel.
-`daex expo stop --machine cloud` closes both. Use
-`daex apple stop --machine cloud` when done with the phone. Metro traffic
-leaves the phone's idle stop timer in effect (read live timers and credit rates
-from `daex apple status --text` and `daex cloud status --text`). Use the
-phone's controls while previewing. A phone used only by an agent can also stop
-shortly after its turn ends. Rerun preview if a reconnect changes the phone
-port.
+## Preview on the DAEX Cloud iPhone or another Mac
 
-When the project requires custom native code or its own iOS build, preview
-gives the `daex apple launch --machine cloud --configuration Release` command
-for a compiled build on a supported plan.
+Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
+plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
+iPhone — it handles Mac ranking, offline fallbacks, and spend consent
+automatically.
+
+- **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` runs Expo Go
+  and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
+  locally first. Omit Mac-only `--install` on cloud. Check `daex expo status
+  --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
+  phone with `daex apple stop --machine cloud` when done. For custom native code,
+  `plan` routes to `daex apple launch --machine cloud --configuration Release`
+  (paid plan). See **daex-apple** (`references/cloud-iphone.md`) for live rates,
+  timers, and tunnels.
+- **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
+  that Mac's simulator (add `--install` the first time).
 
 ## When Expo Go cannot run the app
 
@@ -106,34 +135,21 @@ says why. Use `--build` to always compile and `--expo-go` to never compile.
 | `needs_cocoapods` | Ask the person to install CocoaPods (`brew install cocoapods`). Do not install it yourself. |
 | `build_failed` | Read the log the answer names (`expo-xcodebuild.log`). |
 
-## Other machines
-
-- **A simulator on another Mac:** add `--machine "<Mac>"`. DAEX syncs your
-  code to that Mac first, and Metro runs there beside the simulator. Add
-  `--install` the first time, because `node_modules` does not sync.
-- **The DAEX Cloud iPhone:** add `--machine cloud` or choose `ios@cloud`.
-  Metro runs on the machine running DAEX. For projects with custom native
-  code, use `daex apple launch --machine cloud --configuration Release`.
-
 ## Expo's own skills
 
 The first preview copies Expo's open-source agent skills (`expo-router`,
 `expo-ui`, `expo-upgrade` and more, from github.com/expo/skills, MIT) into
 the project's `.daex/skills/`. Git ignores them through `.git/info/exclude`.
 Use them for Expo APIs. `daex expo skills --text` updates them.
+Name an app with `daex expo skills apps/mobile --text` or `--path`.
 
 ## Release to TestFlight or the App Store (no Expo account)
 
-- **On a Mac (this Mac, or another Mac with `--machine "<Mac>"`):**
-  1. Run `npx expo prebuild --platform ios` (Node 22.13 or later) to write `ios/`.
-  2. Archive and upload `ios/*.xcworkspace` with Xcode and `daex asc` (see
-     **daex-asc**; when `daex asc` is unavailable, use the `asc-xcode-build`
-     and `asc-release-flow` skills).
-- **With no Mac (paid plan):** run `daex apple release --machine cloud` to
-  archive, sign with the account's App Store Connect key, and upload straight
-  to TestFlight (see **daex-apple**).
-
-EAS Build is not needed for either path.
+Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` to pick the right build host
+and App Store Connect team. Confirm before upload. Use `daex apple release`
+on a Mac, add `--machine "<Mac>"` for a peer or use
+`daex apple release --machine cloud` on a paid plan with the default team.
+See **daex-asc** for tester groups and submission.
 
 ## Optional: Expo's hosted services
 

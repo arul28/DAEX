@@ -2312,4 +2312,43 @@ describe("uploadChatAttachment", () => {
     for (const resolve of resolvers) resolve();
     service.dispose();
   });
+
+  it("disconnects immediately to idle when a host pushes goingAway(sleep) without slow-link penalty or redial", async () => {
+    const t = target("sleep-host", 1_700_000_000);
+    const registry = {
+      list: vi.fn(() => [t]),
+      get: vi.fn((id: string) => (id === t.id ? t : null)),
+    } as unknown as RemoteTargetRegistry;
+    type GoingAwayHandler = (targetId: string, goingAway: { reason: "sleep" | "quit" | "drain" | "cloud_rest"; startedAt: number } | null) => void;
+    const goingAwayHandlers: GoingAwayHandler[] = [];
+    const pool = {
+      ...poolConnectStateStubs(),
+      onHostStorageWait: vi.fn(() => () => {}),
+      onHostUpdatingChange: vi.fn(() => () => {}),
+      onHostGoingAwayChange: vi.fn((cb: GoingAwayHandler) => {
+        goingAwayHandlers.push(cb);
+        return () => {};
+      }),
+      onEntryConnected: vi.fn(() => () => {}),
+      onDialFailed: vi.fn(() => () => {}),
+      onEntryEvicted: vi.fn(() => () => {}),
+      connect: vi.fn(async (entry: RemoteRuntimeTarget) => connectResult(entry)),
+      disconnect: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as RemoteConnectionPool;
+    const service = new RemoteConnectionService(registry, pool, {}, pairedStoreStub());
+    await service.connect(t.id, { explicit: true });
+    expect(service.snapshot().connections[0]?.state).toBe("connected");
+
+    for (const handler of goingAwayHandlers) {
+      handler(t.id, { reason: "sleep", startedAt: Date.now() });
+    }
+    const status = service.snapshot().connections[0];
+    expect(pool.disconnect).toHaveBeenCalledWith(t.id);
+    expect(status?.state).toBe("idle");
+    expect(status?.recovery ?? null).toBeNull();
+    expect(status?.hostGoingAway?.reason).toBe("sleep");
+    expect(status?.slowLink?.active ?? false).toBe(false);
+    service.dispose();
+  });
 });

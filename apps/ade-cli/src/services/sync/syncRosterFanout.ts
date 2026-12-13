@@ -88,6 +88,10 @@ export type SyncRosterPeerState = {
   rosterBaseline: Map<string, RosterProjectDigest>;
   /** A partial first snapshot holds this peer's deltas until this time. */
   rosterHoldUntilMs?: number;
+  /** Optional focused project id; while set, steady-state deltas suppress preview/timestamp churn for other projects while still delivering turn-state/attention changes. */
+  rosterFocusProjectId?: string | null;
+  /** Monotonic build sequence last sent to this peer (prevents an older concurrent build from rewinding newer state). */
+  rosterLastBuildSeq?: number;
 };
 
 /** Chats per project in a partial first snapshot (the rest follow). */
@@ -240,6 +244,8 @@ export type RosterProjectDigest = {
   head: string;
   chats: Map<string, string>;
   order: string;
+  /** Coarse turn-state/attention digest (no preview or lastActivityAt) so Activity, widgets, and Live Activity stay live across non-focused projects. */
+  activity: string;
 };
 
 // Roster resume. A snapshot's seq is the start of an epoch drawn from a
@@ -303,10 +309,21 @@ function digestRosterProject(project: SyncRosterProject): RosterProjectDigest {
 
 function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDigest {
   const chats = new Map<string, string>();
-  for (const chat of project.chats) chats.set(chat.id, sha1(JSON.stringify(chat)));
+  const chatActivityParts: string[] = [];
+  for (const chat of project.chats) {
+    chats.set(chat.id, sha1(JSON.stringify(chat)));
+    chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
+  }
+  chatActivityParts.sort();
   const head = sha1(JSON.stringify(rosterProjectHead(project)));
   const order = sha1(project.chats.map((chat) => chat.id).join("\n"));
-  return { digest: sha1(`${head}|${order}|${[...chats.values()].join("|")}`), head, chats, order };
+  const activity = sha1([
+    String(project.booted ? 1 : 0),
+    String(project.runningCount ?? 0),
+    String(project.attentionCount ?? 0),
+    ...chatActivityParts,
+  ].join("|"));
+  return { digest: sha1(`${head}|${order}|${[...chats.values()].join("|")}`), head, chats, order, activity };
 }
 
 /**
@@ -357,8 +374,14 @@ function takeRosterResume(sinceSeq: unknown, identity: string | null): Map<strin
   return entry.baseline;
 }
 
+function normalizeRosterFocusProjectId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function createSyncRosterPeerState(): SyncRosterPeerState {
-  return { rosterSubscribed: false, rosterSeq: 0, rosterBaseline: new Map() };
+  return { rosterSubscribed: false, rosterSeq: 0, rosterBaseline: new Map(), rosterFocusProjectId: null, rosterLastBuildSeq: 0 };
 }
 
 /**
@@ -411,6 +434,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
   // A flush that fired while another was building: it may carry a change the
   // in-flight build already missed, so one more flush runs when it ends.
   let flushRequestedInFlight = false;
+  let nextBuildSeq = 0;
   // The last roster built, so a page request right after a flush or a
   // subscribe does not build it again.
   let lastBuild: { atMs: number; projects: SyncRosterProject[] } | null = null;
@@ -536,13 +560,28 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
    * resumed subscribe must answer, so the client knows the feed is live);
    * otherwise a peer with nothing changed gets no send and keeps its seq.
    */
-  function sendDelta(peer: P, projects: SyncRosterProject[], digests: Map<string, RosterProjectDigest>, always: boolean): void {
+  function sendDelta(
+    peer: P,
+    projects: SyncRosterProject[],
+    digests: Map<string, RosterProjectDigest>,
+    always: boolean,
+    buildSeq: number,
+  ): void {
+    const focusProjectId = peer.rosterFocusProjectId ?? null;
     const changed: SyncRosterProject[] = [];
     const patched: SyncRosterProjectPatch[] = [];
     const patches = args.acceptsChatPatches?.(peer) === true;
+    const nextBaseline = focusProjectId ? new Map(peer.rosterBaseline) : digests;
     for (const project of projects) {
       const base = peer.rosterBaseline.get(project.projectId);
       const next = digests.get(project.projectId)!;
+      if (focusProjectId && project.projectId !== focusProjectId) {
+        // Non-focused project: suppress preview / lastActivityAt churn while
+        // still pushing turn-state, attention, or new-project transitions so
+        // Activity, widgets, and Live Activity stay live across the fleet.
+        if (base != null && base.activity === next.activity) continue;
+      }
+      if (focusProjectId) nextBaseline.set(project.projectId, next);
       if (base?.digest === next.digest) continue;
       const patch = patches && base ? rosterProjectPatch(project, base, next) : null;
       if (patch) patched.push(patch);
@@ -550,7 +589,10 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     }
     const removed: string[] = [];
     for (const projectId of peer.rosterBaseline.keys()) {
-      if (!digests.has(projectId)) removed.push(projectId);
+      if (!digests.has(projectId)) {
+        removed.push(projectId);
+        if (focusProjectId) nextBaseline.delete(projectId);
+      }
     }
     if (changed.length === 0 && patched.length === 0 && removed.length === 0 && !always) {
       // Nothing changed for this peer: skip the send WITHOUT advancing its
@@ -560,6 +602,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     if ((peer.rosterSeq + 1) % ROSTER_SEQ_EPOCH_SPAN === 0) {
       // The epoch's span is used up; a new epoch starts with a snapshot.
       sendSnapshot(peer, projects, null, digests);
+      peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
       return;
     }
     const previousSeq = peer.rosterSeq;
@@ -578,8 +621,9 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
       return;
     }
     peer.rosterSeq = seq;
-    peer.rosterBaseline = digests;
-    rememberRosterResume(previousSeq, seq, resumeIdentity(peer), digests);
+    peer.rosterBaseline = nextBaseline;
+    peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
+    rememberRosterResume(previousSeq, seq, resumeIdentity(peer), nextBaseline);
   }
 
   async function flush(): Promise<void> {
@@ -596,6 +640,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     }
     flushInFlight = true;
     try {
+      const buildSeq = ++nextBuildSeq;
       const projects = await buildProjects();
       if (projects == null) return;
       const subscribersNow = args.subscribers();
@@ -605,13 +650,15 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
       for (const peer of subscribersNow) {
         // The rest of a partial first snapshot waits until its hold ends.
         if ((peer.rosterHoldUntilMs ?? 0) > nowMs) continue;
+        if ((peer.rosterLastBuildSeq ?? 0) > buildSeq) continue;
         const view = viewFor(peer, views);
         if (peer.rosterBaseline.size === 0) {
           // No baseline (fresh subscribe / prior drop) → full snapshot.
           sendSnapshot(peer, view.projects, null, view.digests);
+          peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
           continue;
         }
-        sendDelta(peer, view.projects, view.digests, false);
+        sendDelta(peer, view.projects, view.digests, false, buildSeq);
       }
     } finally {
       flushInFlight = false;
@@ -635,29 +682,58 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
      * A `sinceSeq` this brain still holds for the same client resumes with a
      * delta; anything else gets a full snapshot.
      */
-    async subscribe(peer: P, requestId: string | null | undefined, sinceSeq?: unknown): Promise<void> {
+    async subscribe(
+      peer: P,
+      requestId: string | null | undefined,
+      sinceSeq?: unknown,
+      focusProjectId?: unknown,
+    ): Promise<void> {
       if (!args.provider) return;
+      const nextFocusProjectId = normalizeRosterFocusProjectId(focusProjectId);
+      // Same-socket in-place resume: tolerate an in-flight delta ahead of the
+      // client's `sinceSeq` in the same epoch because TCP delivers the prior
+      // delta to the client before this reply arrives.
+      const inPlaceResume = peer.rosterSubscribed
+        && typeof sinceSeq === "number"
+        && Number.isSafeInteger(sinceSeq)
+        && sinceSeq <= peer.rosterSeq
+        && Math.floor(sinceSeq / ROSTER_SEQ_EPOCH_SPAN) === Math.floor(peer.rosterSeq / ROSTER_SEQ_EPOCH_SPAN)
+        && peer.rosterBaseline.size > 0;
       peer.rosterSubscribed = true;
-      peer.rosterBaseline = new Map();
+      peer.rosterFocusProjectId = nextFocusProjectId;
+      if (!inPlaceResume) {
+        peer.rosterBaseline = new Map();
+      }
       ensureSafetyPoll();
       // A seq another live socket still extends cannot be resumed here: both
       // would write the same next seq with different baselines.
-      const seqInUse = args.subscribers().some((other) => other !== peer && other.rosterSeq === sinceSeq);
-      const resumeBaseline = seqInUse ? null : takeRosterResume(sinceSeq, resumeIdentity(peer));
+      const resumeBaseline = inPlaceResume
+        ? null
+        : (args.subscribers().some((other) => other !== peer && other.rosterSeq === sinceSeq)
+            ? null
+            : takeRosterResume(sinceSeq, resumeIdentity(peer)));
+      const buildSeq = ++nextBuildSeq;
       const projects = await buildProjects();
-      if (projects == null) return;
+      if (projects == null || !peer.rosterSubscribed) return;
       const views = rosterViews(projects);
+      if (inPlaceResume && peer.rosterBaseline.size > 0) {
+        if ((peer.rosterLastBuildSeq ?? 0) > buildSeq) return;
+        const view = viewFor(peer, views);
+        sendDelta(peer, view.projects, view.digests, true, buildSeq);
+        return;
+      }
       if (resumeBaseline && resumeBaseline.size > 0) {
         const view = viewFor(peer, views);
         peer.rosterSeq = sinceSeq as number;
         peer.rosterBaseline = resumeBaseline;
-        sendDelta(peer, view.projects, view.digests, true);
+        sendDelta(peer, view.projects, view.digests, true, buildSeq);
         return;
       }
       if (args.acceptsChatPages?.(peer) === true) {
         // Head rows only, and complete as they are: older chats come by page.
         const view = views.paged();
         sendSnapshot(peer, view.projects, requestId ?? null, view.digests);
+        peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
         return;
       }
       const { digests } = views.full();
@@ -668,6 +744,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
         const priority = projects.map((project) => priorityRosterProject(project));
         const partial = priority.some((project, index) => project !== projects[index]);
         sendSnapshot(peer, priority, requestId ?? null, partial ? digestRosterProjects(priority) : digests, partial);
+        peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
         if (partial) {
           peer.rosterHoldUntilMs = Date.now() + ROSTER_PRIORITY_REST_DELAY_MS;
           const timer = setTimeout(() => markDirty(), ROSTER_PRIORITY_REST_DELAY_MS + 20);
@@ -676,6 +753,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
         return;
       }
       sendSnapshot(peer, projects, requestId ?? null, digests);
+      peer.rosterLastBuildSeq = Math.max(peer.rosterLastBuildSeq ?? 0, buildSeq);
     },
     /**
      * `roster_chats_request`: older chats of one project, or chats by id. Reads
@@ -690,6 +768,8 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     unsubscribe(peer: P): void {
       peer.rosterSubscribed = false;
       peer.rosterBaseline = new Map();
+      peer.rosterFocusProjectId = null;
+      peer.rosterLastBuildSeq = 0;
       if (args.subscribers().length === 0) {
         stopSafetyPoll();
         clearFlushTimers();

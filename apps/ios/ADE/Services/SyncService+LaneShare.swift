@@ -380,6 +380,9 @@ final class LaneSharePresenter: ObservableObject {
 
   @Published private(set) var target: LaneShareTarget?
   @Published private(set) var hosts: [UUID] = []
+  /// One model per open target so form edits survive rotation / Duo fold
+  /// switches between trailing column and sheet presentation.
+  private(set) var model: LaneShareSheetModel?
   private var presenter: UUID?
   /// The newest request; a menu request still waiting yields to a newer one.
   private var request = UUID()
@@ -390,6 +393,9 @@ final class LaneSharePresenter: ObservableObject {
     request = id
     let show = { [self] in
       presenter = hosts.last
+      if self.target?.id != target.id || self.model == nil {
+        self.model = LaneShareSheetModel(target: target, sync: SyncMenuSafePublisher.shared.service)
+      }
       self.target = target
     }
     guard fromMenu else { return show() }
@@ -405,6 +411,7 @@ final class LaneSharePresenter: ObservableObject {
   func close() {
     request = UUID()
     target = nil
+    model = nil
     presenter = nil
   }
 
@@ -420,36 +427,70 @@ final class LaneSharePresenter: ObservableObject {
 }
 
 private struct LaneShareSheetHost: ViewModifier {
+  var allowsColumn = true
   @ObservedObject private var presenter = LaneSharePresenter.shared
+  @Environment(\.duoLayout) private var duo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var id = UUID()
 
+  private var motion: Animation? {
+    reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
+  }
+
   func body(content: Content) -> some View {
-    content
-      // A pane on the right where the window is wide (iPad, the Duo's inner
-      // screen) and a sheet from the bottom where it is not (a phone, the
-      // Duo's outer screen). The inspector switches between the two by size
-      // class, so folding or unfolding the Duo keeps the sheet open.
-      .inspector(isPresented: Binding(
-        get: { presenter.target(for: id) != nil },
-        set: { if !$0 { presenter.close() } }
-      )) {
-        if let target = presenter.target(for: id) {
-          LaneShareSheet(target: target, onClose: { presenter.close() })
-            .id(target.id)
-            .inspectorColumnWidth(min: 340, ideal: 390, max: 460)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+    let target = presenter.target(for: id)
+    // On wide landscape displays (iPad landscape, Duo open/book) at the root
+    // host (when no sibling column already yielded the edge bar), present as a
+    // trailing column; inside inset sheets or compact/portrait layouts, use a
+    // sheet. Avoids SwiftUI `.inspector(isPresented:)` which reserves an empty
+    // 360pt/half-screen column on iOS 27.2 iPhone Duo even when dismissed.
+    let asColumn = allowsColumn && duo.isWide && duo.isLandscape && !duo.edgeBarYielded
+    let showsColumn = asColumn && target != nil
+    let book: CGRect? = {
+      if showsColumn, case .sideBySide(let rect) = duo.fold { return rect }
+      return nil
+    }()
+
+    HStack(spacing: 0) {
+      content
+        .transformEnvironment(\.duoLayout) { layout in
+          if showsColumn { layout.edgeBarYielded = true }
         }
+        .frame(width: book?.minX)
+      if showsColumn, let target {
+        DuoSeam(axis: .vertical, foldRect: book)
+          .ignoresSafeArea(.container, edges: .vertical)
+        LaneShareSheet(target: target, model: presenter.model, onClose: { presenter.close() })
+          .id(target.id)
+          .frame(minWidth: 0, maxWidth: .infinity)
+          .frame(width: book == nil ? 390 : nil)
+          .transition(.move(edge: .trailing))
       }
-      .onAppear { presenter.attach(id) }
-      .onDisappear { presenter.detach(id) }
+    }
+    .animation(asColumn && duo.fold == .none ? motion : nil, value: target?.id)
+    .sheet(item: Binding(
+      get: { asColumn ? nil : presenter.target(for: id) },
+      set: { next in
+        // Only treat a `nil` write as a user dismiss when we are actually in
+        // sheet mode; flipping `asColumn` to true during rotation/Duo fold
+        // dismisses the sheet to promote it to the trailing column.
+        if next == nil, !asColumn { presenter.close() }
+      }
+    )) { sheetTarget in
+      LaneShareSheet(target: sheetTarget, model: presenter.model, onClose: { presenter.close() })
+        .id(sheetTarget.id)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+    .onAppear { presenter.attach(id) }
+    .onDisappear { presenter.detach(id) }
   }
 }
 
 extension View {
   /// Presents a lane's share sheet when this is the frontmost host.
-  func laneShareSheetHost() -> some View {
-    modifier(LaneShareSheetHost())
+  func laneShareSheetHost(allowsColumn: Bool = true) -> some View {
+    modifier(LaneShareSheetHost(allowsColumn: allowsColumn))
   }
 }
 

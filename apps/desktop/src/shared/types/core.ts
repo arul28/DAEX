@@ -465,7 +465,7 @@ export type AutoUpdatePreferences = {
 };
 
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
-  automaticInstall: false,
+  automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
 
@@ -473,6 +473,8 @@ export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
   /** Older brains may omit these fields; their updates use the existing in-app flow. */
   installMode?: "automatic" | "manual";
+  /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
+  automaticInstall?: boolean;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;
@@ -751,6 +753,11 @@ export type AppNavigationTarget =
       /** From a link: the account project (`ap_…`), with or without the pair. */
       accountProjectId?: string | null;
       /**
+       * From a link with no pair: the computer that holds a chat no project
+       * owns (a personal or scout chat). Used like the pair's machine.
+       */
+      accountMachineKey?: string | null;
+      /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
        * list shows it. Never a pair or a wake.
@@ -884,9 +891,13 @@ export type AppNavigationTarget =
       /** With `savedCopy`: the chat to open from its saved copy once the tab is open. */
       sessionId?: string | null;
       laneId?: string | null;
+      event?: number | null;
+      offset?: number | null;
       savedCopy?: boolean;
       /** With `savedCopy`: the chat's repository (`host/owner/name`), so a tab already showing it opens the chat in place. */
       projectKey?: string | null;
+      /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
+      accountMachineKey?: string | null;
     }
   | {
       kind: "files-external";

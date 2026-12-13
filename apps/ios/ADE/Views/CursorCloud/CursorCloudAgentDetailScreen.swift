@@ -7,15 +7,19 @@ import UIKit
 struct CursorCloudAgentDetailScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   let entry: CursorCloudFleetEntry
+
+  private enum ArtifactState {
+    case loading, loaded([CursorCloudArtifactSummary]), failed(String)
+  }
 
   @State private var busy = false
   @State private var message: String?
   @State private var successMessage: String?
-  @State private var artifacts: [CursorCloudArtifactSummary] = []
-  @State private var artifactsLoaded = false
+  @State private var artifactState: ArtifactState = .loading
+  @State private var artifactAttempt = 0
   @State private var latestRun: CursorCloudRunSummary?
   @State private var liveUrlCopied = false
 
@@ -52,49 +56,53 @@ struct CursorCloudAgentDetailScreen: View {
       VStack(alignment: .leading, spacing: 16) {
         header
         factsCard
-        liveUpdatesCard
         let summary = entry.agent.summary
         if !summary.isEmpty && summary != entry.agent.name {
           VStack(alignment: .leading, spacing: 6) {
             sectionLabel("Summary")
             Text(summary)
-              .font(.subheadline)
-              .foregroundStyle(.primary.opacity(0.85))
+              .font(.body)
+              .lineSpacing(4)
+              .foregroundStyle(ADEColor.textPrimary)
+              .textSelection(.enabled)
           }
           .adeKitCard()
         }
+        liveUpdatesCard
         artifactsCard
         if let message {
           Text(message)
-            .font(.caption)
-            .foregroundStyle(.red)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.dangerText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(ADEColor.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         if let successMessage {
           Text(successMessage)
-            .font(.caption)
-            .foregroundStyle(.green)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.successText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(ADEColor.success.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
       }
       .padding(16)
-      .padding(.bottom, 96)
+      .padding(.bottom, 32)
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
     }
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle, accent: CursorCloudBrand.primary)
     .navigationTitle(entry.agent.name.isEmpty ? "Cloud agent" : entry.agent.name)
     .navigationBarTitleDisplayMode(.inline)
     .safeAreaInset(edge: .bottom) { actionBar }
+    .task(id: "\(entry.agent.agentId)-\(artifactAttempt)") { await loadArtifacts() }
     .task(id: entry.agent.agentId) {
-      await loadDetails()
+      await loadLatestRun()
       // Cursor's relay tells the host about terminal status changes. iOS does
       // not receive the desktop-only IPC push, so keep an open detail fresh
-      // with a short, cancellable run-status refresh. Artifacts remain cached
-      // for this detail view and are loaded only once.
+      // with a short, cancellable run-status refresh independent of artifacts.
       while !Task.isCancelled {
         do {
           try await Task.sleep(nanoseconds: 8_000_000_000)
@@ -109,28 +117,33 @@ struct CursorCloudAgentDetailScreen: View {
   // MARK: Sections
 
   private var header: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 10) {
-        CursorCloudMark(size: 18)
+        CursorCloudMark(size: 20)
+          .accessibilityHidden(true)
         CursorCloudStatusChip(status: displayStatus)
-        Spacer()
+        Spacer(minLength: 0)
         if let age = cursorCloudRelativeAge(entry.agent.lastActivityDate) {
           Text(age)
             .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(ADEColor.textSecondary)
         }
       }
       Text(entry.agent.name.isEmpty ? String(entry.agent.agentId.prefix(14)) : entry.agent.name)
-        .font(.title3.weight(.semibold))
+        .font(.title2.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .accessibilityAddTraits(.isHeader)
     }
+    .adeKitCard(padding: 18)
   }
 
   private var factsCard: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      if let branch = displayBranch {
-        factRow("Branch", branch)
-      } else if let repo = entry.agent.repos?.first {
+    VStack(alignment: .leading, spacing: 12) {
+      if let repo = entry.agent.repos?.first, !repo.isEmpty {
         factRow("Repo", repo)
+      }
+      if let branch = displayBranch, !branch.isEmpty {
+        factRow("Branch", branch, monospaced: true)
       }
       if let model = displayModelId { factRow("Model", model) }
       if let lane = entry.ownership.laneName {
@@ -140,19 +153,15 @@ struct CursorCloudAgentDetailScreen: View {
       }
       if let issue = entry.ownership.linearIssueId { factRow("Linear", issue) }
       if let prUrl = displayPrUrl, let url = URL(string: prUrl) {
-        HStack(alignment: .top) {
-          Text("PULL REQUEST")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: 72, alignment: .leading)
-          Link("Open pull request", destination: url)
-            .font(.caption)
-            .foregroundStyle(CursorCloudBrand.primaryBright)
-          Spacer(minLength: 0)
+        Divider()
+        Link(destination: url) {
+          Label("Open pull request", systemImage: "arrow.up.right")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
         }
       }
     }
-    .adeKitCard()
+    .adeKitCard(padding: 16)
   }
 
   @ViewBuilder
@@ -160,21 +169,27 @@ struct CursorCloudAgentDetailScreen: View {
     if let liveUrl = entry.agent.webUrl, !liveUrl.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
         sectionLabel("Live updates")
-        HStack(spacing: 8) {
+        let layout = typeSize.isAccessibilitySize
+          ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+          : AnyLayout(HStackLayout(spacing: 8))
+        layout {
           Text(liveUrl)
-            .font(.caption2.monospaced())
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
+            .font(.footnote.monospaced())
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            .truncationMode(.middle)
             .textSelection(.enabled)
-          Spacer(minLength: 0)
+          if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
           Button {
             UIPasteboard.general.string = liveUrl
             liveUrlCopied = true
           } label: {
             Label(liveUrlCopied ? "Copied" : "Copy", systemImage: liveUrlCopied ? "checkmark" : "doc.on.doc")
-              .font(.caption2)
+              .font(.caption.weight(.semibold))
           }
           .buttonStyle(.bordered)
+          .tint(ADEColor.accentText)
+          .fixedSize()
         }
       }
       .adeKitCard()
@@ -183,26 +198,41 @@ struct CursorCloudAgentDetailScreen: View {
 
   @ViewBuilder
   private var artifactsCard: some View {
-    if artifactsLoaded {
-      VStack(alignment: .leading, spacing: 8) {
+    switch artifactState {
+    case .loading:
+      ADELoadingStateView(title: "Loading artifacts")
+    case .failed(let reason):
+      ADEEmptyStateView(
+        symbol: "doc.badge.ellipsis", title: "Couldn’t load artifacts",
+        message: reason, tint: ADEColor.warning
+      ) {
+        Button("Retry") { artifactAttempt += 1 }
+          .buttonStyle(ADEKitButtonStyle())
+      }
+    case .loaded(let artifacts):
+      VStack(alignment: .leading, spacing: 12) {
         sectionLabel("Artifacts / diff")
         if artifacts.isEmpty {
           Text("No artifacts reported by Cursor yet.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
         } else {
           ForEach(artifacts) { artifact in
             HStack(spacing: 8) {
               Image(systemName: "doc.text")
-                .foregroundStyle(CursorCloudBrand.primaryBright)
+                .foregroundStyle(ADEColor.accentText)
+                .accessibilityHidden(true)
               Text(artifact.path)
-                .font(.caption.monospaced())
-                .lineLimit(1)
+                .font(.footnote.monospaced())
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
               Spacer(minLength: 0)
               if let size = artifact.sizeBytes {
                 Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                  .font(.caption2.monospacedDigit())
-                  .foregroundStyle(.secondary)
+                  .font(.caption.monospacedDigit())
+                  .foregroundStyle(ADEColor.textSecondary)
               }
             }
           }
@@ -212,108 +242,130 @@ struct CursorCloudAgentDetailScreen: View {
     }
   }
 
-  private func factRow(_ label: String, _ value: String) -> some View {
-    HStack(alignment: .top) {
-      Text(label.uppercased())
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(.secondary)
-        .frame(width: 72, alignment: .leading)
+  private func factRow(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+    let stacked = typeSize.isAccessibilitySize
+    let layout = stacked
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+    return layout {
+      Text(label)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(width: stacked ? nil : 72, alignment: .leading)
       Text(value)
-        .font(.caption)
+        .font(monospaced ? .footnote.monospaced() : .subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
-      Spacer(minLength: 0)
     }
   }
 
   private func sectionLabel(_ text: String) -> some View {
-    Text(text.uppercased())
-      .font(.caption2.weight(.semibold))
-      .foregroundStyle(.secondary)
+    Text(text)
+      .font(.headline)
+      .foregroundStyle(ADEColor.textPrimary)
+      .accessibilityAddTraits(.isHeader)
   }
 
   // MARK: Actions
 
   private var actionBar: some View {
-    HStack(spacing: 8) {
-      if entry.agent.isArchived {
-        Button {
-          Task { await unarchive() }
-        } label: {
-          Label("Unarchive", systemImage: "archivebox")
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(CursorCloudBrand.primary)
-        .disabled(busy)
-      } else {
-        Button {
-          Task { await openInAde() }
-        } label: {
-          Text("Open in \(Brand.name)")
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(CursorCloudBrand.primary)
-        .disabled(busy)
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        primaryAction
+        secondaryActions
       }
-      if hasActiveRun {
-        Button(role: .destructive) {
-          Task { await stop() }
-        } label: {
-          Label("Stop", systemImage: "stop.fill")
-        }
-        .buttonStyle(.bordered)
-        .disabled(busy)
-      }
-      if displayStatus == "finished" && !entry.agent.isArchived {
-        Button {
-          Task { await pull() }
-        } label: {
-          Label("Pull into lane", systemImage: "arrow.down.to.line")
-        }
-        .buttonStyle(.bordered)
-        .disabled(busy)
-      }
-      if let webUrl = entry.agent.webUrl.flatMap(URL.init(string:)) {
-        Link(destination: webUrl) {
-          Image(systemName: "arrow.up.forward.square")
-        }
-        .buttonStyle(.bordered)
-        .accessibilityLabel("Open on cursor.com")
+      VStack(spacing: 8) {
+        primaryAction
+        HStack(spacing: 8) { secondaryActions }
       }
     }
-    .padding(.horizontal, 12)
+    .padding(.horizontal, 16)
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
     .padding(.vertical, 10)
-    .background(ADEColor.pageBackground)
+    .background(.ultraThinMaterial)
+  }
+
+  private var primaryAction: some View {
+    Button {
+      Task {
+        if entry.agent.isArchived { await unarchive() } else { await openInAde() }
+      }
+    } label: {
+      HStack(spacing: 6) {
+        if entry.agent.isArchived {
+          Label("Unarchive", systemImage: "archivebox")
+        } else {
+          Text("Open in \(Brand.name)")
+        }
+      }
+      .font(.subheadline.weight(.semibold))
+      .frame(maxWidth: .infinity, minHeight: 32)
+    }
+    .buttonStyle(.borderedProminent)
+    .tint(ADEColor.accentDeep)
+    .disabled(busy)
+  }
+
+  @ViewBuilder
+  private var secondaryActions: some View {
+    if hasActiveRun {
+      Button(role: .destructive) {
+        Task { await stop() }
+      } label: {
+        Label("Stop", systemImage: "stop.fill")
+          .frame(minHeight: 32)
+      }
+      .buttonStyle(.bordered)
+      .tint(ADEColor.dangerText)
+      .disabled(busy)
+    }
+    if displayStatus == "finished" && !entry.agent.isArchived {
+      Button {
+        Task { await pull() }
+      } label: {
+        Label("Pull into lane", systemImage: "arrow.down.to.line")
+          .frame(minHeight: 32)
+      }
+      .buttonStyle(.bordered)
+      .tint(ADEColor.accentText)
+      .disabled(busy)
+    }
+    if let webUrl = entry.agent.webUrl.flatMap(URL.init(string:)) {
+      Link(destination: webUrl) {
+        Image(systemName: "arrow.up.forward.square")
+          .frame(minHeight: 32)
+      }
+      .buttonStyle(.bordered)
+      .tint(ADEColor.textPrimary)
+      .accessibilityLabel("Open on cursor.com")
+    }
   }
 
   // MARK: Host calls
 
-  private func loadDetails() async {
-    async let runLoad = loadLatestRun()
-    await loadArtifacts()
-    await runLoad
-  }
-
-  @discardableResult
-  private func loadLatestRun() async -> CursorCloudRunSummary? {
+  private func loadLatestRun() async {
     do {
-      latestRun = try await syncService.fetchCursorCloudRuns(agentId: entry.agent.agentId).items.first
+      let result = try await syncService.fetchCursorCloudRuns(agentId: entry.agent.agentId)
+      guard !Task.isCancelled else { return }
+      latestRun = result.items.first
     } catch {
-      // The fleet row is still useful when an older host does not advertise
-      // listCursorCloudRuns or when Cursor is temporarily unavailable.
+      // Keep the fleet status on older hosts and during transient failures.
     }
-    return latestRun
   }
 
   private func loadArtifacts() async {
-    guard !artifactsLoaded else { return }
+    if case .loaded = artifactState { return }
+    artifactState = .loading
     do {
-      artifacts = try await syncService.fetchCursorCloudArtifacts(agentId: entry.agent.agentId)
+      let result = try await syncService.fetchCursorCloudArtifacts(agentId: entry.agent.agentId)
+      guard !Task.isCancelled else { return }
+      artifactState = .loaded(result)
     } catch {
-      // Artifact reads are optional; summary and live chat remain useful.
+      guard !Task.isCancelled else { return }
+      artifactState = .failed(SyncUserFacingError.message(for: error))
     }
-    artifactsLoaded = true
   }
 
   private func unarchive() async {

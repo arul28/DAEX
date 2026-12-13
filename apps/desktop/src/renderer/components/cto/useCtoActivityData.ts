@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useGatedReadEffect } from "../app/pageReadGate";
 import type {
   AgentChatSessionSummary,
   ComputerUseArtifactView,
@@ -189,11 +190,12 @@ export function useCtoActivityData({
   const loadRef = useRef(load);
   loadRef.current = load;
 
-  // First read, and again whenever the Library is opened for the first time.
-  useEffect(() => {
-    if (!visible || !ctoSessionId || !pinKey) return;
+  // First read, and again whenever the Library is opened or the page returns
+  // after PARKED_FRESH_MS (skips IPC on quick switches).
+  useGatedReadEffect(() => {
+    if (!ctoSessionId || !pinKey) return;
     void loadRef.current();
-  }, [ctoSessionId, libraryOpen, pinKey, visible]);
+  }, [ctoSessionId, libraryOpen, pinKey], visible, Boolean(ctoSessionId && pinKey));
 
   // Event-driven refresh: the CTO's own events and its children's, debounced.
   useEffect(() => {

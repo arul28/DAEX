@@ -42,7 +42,8 @@ https://ade-app.dev/open?type=pr&repo=<owner>/<repo>&number=<n>
 
 Lane, session, commit and artifact links also carry a portable **envelope**
 (`repo`, `branch`, `pr`, `linear`); chat, lane and PR links carry **ownership**
-(`accountMachineKey` + `projectId`).
+(`accountMachineKey` + `projectId`; a chat outside any project carries
+`accountMachineKey` alone).
 
 ## Source file map
 
@@ -70,7 +71,9 @@ Lane, session, commit and artifact links also carry a portable **envelope**
   `renderer/lib/otherMachineNavigation.ts`, `renderer/lib/linkOwnership.ts`,
   `renderer/components/terminals/pendingSessionAnchors.ts`.
 - `apps/ade-cli/src/commands/deeplinks.ts` — `daex open`, `daex link`,
-  `daex linear install`.
+  `daex linear install`; `apps/ade-cli/src/cliChatLocate.ts`
+  (`linkOwnershipForMatches`) and `services/projects/localLinkOwnership.ts` —
+  where a `daex link session` link opens.
 - `apps/web/src/app/pages/OpenPage.tsx`, `apps/web/api/open.ts` (OG rewrite),
   `apps/web/vercel.json`, `apps/web/api/device.ts`.
 - iOS: `App/DeepLinkRouter.swift`, `Views/Lanes/LaneDeeplinkHelpers.swift`
@@ -122,7 +125,8 @@ Lane, session, commit and artifact links also carry a portable **envelope**
 
 ## Ownership
 
-Chat, lane and PR links carry `accountMachineKey` and `projectId` together.
+Chat, lane and PR links carry `accountMachineKey` and `projectId` together
+(a session link may carry the key alone, below).
 
 - **Stamped by** Activity items, DAEX MCP results, `daex chat inbox`, `daex link`
   (brain action `get_link_ownership`, only when the current project holds the
@@ -136,6 +140,19 @@ Chat, lane and PR links carry `accountMachineKey` and `projectId` together.
   (`webclient/shell/ownedLinkResolution.ts`; iOS waits up to 10 minutes for the
   account and offers to wake a sleeping Mac, see
   [iOS companion](../sync-and-multi-device/ios-companion.md#waking-a-sleeping-mac)).
+- **A chat outside any project** (a personal or scout chat): its session link
+  carries `accountMachineKey` alone, never beside a pair. `parseDeeplink`
+  accepts the lone key only on session links (lane and PR links still refuse a
+  half pair); desktop opens the chat on that computer as it would the pair's
+  machine, the `/open` page keeps it (and `accountProjectId`), and the phone
+  has always read it so (Activity and push links).
+- **`daex link session`** asks the account where the chat lives
+  (`linkOwnershipForMatches`): one place in a project → that computer and
+  project (plus its account project); one place outside a project → the
+  computer alone; copies of one account project on several computers → that
+  `accountProjectId` alone, and the app picks the copy; anything else → no
+  ownership, so the link opens where it is clicked. The same place answered
+  twice counts once.
 - An owner inferred from local snapshots is used only for links from outside the
   app, never a cold-launch restore.
 

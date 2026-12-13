@@ -269,7 +269,7 @@ struct WorkToolsHeaderButton: View {
   let onOpen: () -> Void
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var glow = false
+  @Environment(\.scenePhase) private var scenePhase
 
   private var isTucked: Bool { livePillStore.isTuckedInHeader }
   private var isLive: Bool { livePillStore.snapshot.hasVisualStream }
@@ -314,17 +314,13 @@ struct WorkToolsHeaderButton: View {
           )
           if hasAnyActive {
             ZStack {
-              if isTucked && !reduceMotion {
+              if isTucked && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
                 Circle()
                   .fill(dotColor.opacity(0.45))
                   .frame(width: 14, height: 14)
-                  .scaleEffect(glow ? 1.3 : 0.8)
-                  .opacity(glow ? 0.15 : 0.75)
-                  .onAppear {
-                    withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
-                      glow = true
-                    }
-                  }
+                  .phaseAnimator([false, true]) { mark, glowing in
+                    mark.scaleEffect(glowing ? 1.3 : 0.8).opacity(glowing ? 0.15 : 0.75)
+                  } animation: { _ in .easeInOut(duration: 1.3) }
               }
               Circle()
                 .fill(dotColor)
@@ -380,7 +376,7 @@ struct WorkChatHeaderMenu: View, Equatable {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
+            Text("\(model.chatInfoCount) item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {
@@ -418,7 +414,7 @@ struct WorkChatHeaderMenu: View, Equatable {
       ZStack(alignment: .topTrailing) {
         WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
         if model.chatInfoCount > 0 {
-          Text("\(min(model.chatInfoCount, 99))")
+          Text(model.chatInfoCount > 99 ? "99+" : "\(model.chatInfoCount)")
             .font(.system(size: 9, weight: .bold).monospacedDigit())
             .foregroundStyle(.black)
             .padding(.horizontal, 4)
@@ -461,7 +457,7 @@ struct WorkChatRailButtons: View {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
+            Text("\(model.chatInfoCount) item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {
@@ -719,43 +715,47 @@ struct WorkChatMessageBubble: View, Equatable {
       || model.hasPrefix("openai/gpt-")
   }
 
-  /// Flat stand-in for the desktop bubble gradient: each branch below is that
-  /// gradient's midpoint stop, which is the colour a small mobile bubble reads
-  /// as anyway. Kept in step with `CHAT_USER_BUBBLE_GRADIENT_*` in
+  @Environment(\.colorScheme) private var colorScheme
+
+  /// Preserve the provider hue (including personal accents in scout chats),
+  /// kept in step with `CHAT_USER_BUBBLE_GRADIENT_*` in
   /// `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts`.
   private var userBubbleFill: Color {
+    let base: Color
     if let accentHexOverride, let hex = ctoNormalizedHex(accentHexOverride) {
-      return workMixColors(ctoColor(hex: hex), Color.black, 0.28)
-    }
-    // Claude and Codex shipped looking right, so they keep the original stops,
-    // which mix toward a fixed violet.
-    if ADEColor.chatAccentKeepsOriginalBubble(accent) {
-      return isCodexChat
+      base = workMixColors(ctoColor(hex: hex), Color.black, 0.28)
+    } else if ADEColor.chatAccentKeepsOriginalBubble(accent) {
+      // Claude and Codex shipped looking right, so they keep the original stops,
+      // which mix toward a fixed violet.
+      base = isCodexChat
         ? workMixColors(accent, workViolet, 0.44)
         : workMixColors(accent, workViolet, 0.36)
+    } else if ADEColor.isDeepChatAccent(accent) {
+      // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
+      // toward violet turned two different runtimes into the same purple, and
+      // deepening them would sink the bubble into the transcript background.
+      base = workMixColors(accent, Color.white, 0.14)
+    } else {
+      // Everything else shades from its own accent, so a per-provider colour is
+      // actually visible as that colour.
+      base = accent
     }
-    // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
-    // toward violet turned two different runtimes into the same purple, and
-    // deepening them would sink the bubble into the transcript background.
-    if ADEColor.isDeepChatAccent(accent) {
-      return workMixColors(accent, Color.white, 0.14)
-    }
-    // Everything else shades from its own accent, so a per-provider colour is
-    // actually visible as that colour.
-    return accent
+    return colorScheme == .light ? workEnsureWhiteTextContrast(base) : base
   }
 
-  private var userBubbleBorder: Color {
-    if let accentHexOverride, let hex = ctoNormalizedHex(accentHexOverride) {
-      return workMixColors(ctoColor(hex: hex), Color.white, 0.14).opacity(0.45)
-    }
-    // accent at ~26% over a faint white edge — matches the desktop bubble's
-    // `--chat-user-border-accent-mix`.
-    return workMixColors(accent, Color.white, 0.14).opacity(0.45)
+  // The horizontal shade stays continuous through joined transcript cells.
+  // Keep the brightest end dark enough for white text on pale provider fills.
+  private var bubbleGradient: LinearGradient {
+    let fill = userBubbleFill
+    let brightness = ADEColor.chatAccentLuminance(fill)
+    let shade = max(0, 1 - 0.39 / max(brightness, 0.01))
+    return LinearGradient(
+      colors: [fill.mix(with: .black, by: shade), fill.mix(with: .black, by: shade + 0.10)],
+      startPoint: .leading, endPoint: .trailing
+    )
   }
 
   private var workViolet: Color { Color(red: 0x7c / 255.0, green: 0x3a / 255.0, blue: 0xed / 255.0) }
-  private var workDeepViolet: Color { Color(red: 0x4c / 255.0, green: 0x1d / 255.0, blue: 0x95 / 255.0) }
 
   @Environment(\.workReplyJump) private var replyJump
 
@@ -915,20 +915,19 @@ struct WorkChatMessageBubble: View, Equatable {
             }
           }
           .padding(.horizontal, 16)
-          .padding(.top, segment?.isFirst == false ? 0 : 8)
-          .padding(.bottom, isLastPiece ? 8 : 0)
+          .padding(.top, segment?.isFirst == false ? 0 : 10)
+          .padding(.bottom, isLastPiece ? 10 : 0)
           // Every piece spans the full bubble width, so a short last
           // paragraph does not leave a ragged edge.
           .frame(maxWidth: segment == nil ? nil : .infinity, alignment: .leading)
           .background(alignment: .top) {
             // Through the row margins at a join (see `WorkUserBubbleShape`).
-            shape.fill(userBubbleFill)
+            shape.fill(bubbleGradient)
               .padding(.top, -shape.extensionAbove)
               .padding(.bottom, -shape.extensionBelow)
           }
           .overlay {
-            WorkUserBubbleOutline(segment: segment)
-              .stroke(userBubbleBorder, lineWidth: 0.8)
+            WorkUserBubbleRim(segment: segment)
               .padding(.top, -shape.extensionAbove)
               .padding(.bottom, -shape.extensionBelow)
           }
@@ -1283,6 +1282,27 @@ struct WorkUserBubbleShape: Shape {
   }
 }
 
+/// Read appearance below the equatable message. Only the two outer ends
+/// catch the light, leaving each internal join the same colour on both sides.
+private struct WorkUserBubbleRim: View {
+  @Environment(\.colorScheme) private var scheme
+  let segment: WorkUserBubbleSegment?
+
+  var body: some View {
+    let edge = Color.white.opacity(scheme == .dark ? 0.14 : 0.08)
+    let top = Color.white.opacity(scheme == .dark ? 0.42 : 0.32)
+    let bottom = Color.black.opacity(scheme == .dark ? 0.10 : 0.22)
+    let rim = LinearGradient(
+      colors: [segment?.isFirst == false ? edge : top, edge, segment?.isLast == false ? edge : bottom],
+      startPoint: .top, endPoint: .bottom
+    )
+    WorkUserBubbleOutline(segment: segment)
+      .stroke(rim, lineWidth: 0.8)
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+}
+
 /// The border of a user bubble. A piece of a split message leaves its join
 /// edges open, so no line crosses the bubble between two pieces.
 struct WorkUserBubbleOutline: Shape {
@@ -1334,7 +1354,14 @@ func workUserTextLooksLikeMarkdown(_ text: String) -> Bool {
   let full = NSRange(location: 0, length: ns.length)
   if workUserMarkdownHeadingLine.firstMatch(in: text, range: full) != nil { return true }
   if workUserMarkdownFenceLine.firstMatch(in: text, range: full) != nil { return true }
-  return workUserMarkdownListLine.numberOfMatches(in: text, range: full) >= 3
+  var listMatches = 0
+  workUserMarkdownListLine.enumerateMatches(in: text, range: full) { _, _, stop in
+    listMatches += 1
+    if listMatches >= 3 {
+      stop.pointee = true
+    }
+  }
+  return listMatches >= 3
 }
 
 struct WorkChipMessageText: View {
@@ -1554,6 +1581,37 @@ func workMixColors(_ base: Color, _ other: Color, _ fraction: Double) -> Color {
     UIColor(other).resolvedColor(with: traits),
     fraction
   ))
+}
+
+/// Deepens light-mode user bubble fills just enough to guarantee >= 4.5:1 WCAG
+/// contrast against white foreground text without altering dark-mode fills.
+func workEnsureWhiteTextContrast(_ color: Color, minimumRatio: Double = 4.5) -> Color {
+  let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
+  func relativeLuminance(_ uiColor: UIColor) -> Double {
+    var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+    uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+    func linear(_ c: CGFloat) -> Double {
+      let v = Double(max(0, min(1, c)))
+      return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+  }
+  func contrastAgainstWhite(_ uiColor: UIColor) -> Double {
+    1.05 / (relativeLuminance(uiColor) + 0.05)
+  }
+  if contrastAgainstWhite(resolved) >= minimumRatio { return Color(resolved) }
+  var lo = 0.0
+  var hi = 0.72
+  for _ in 0..<8 {
+    let mid = (lo + hi) * 0.5
+    let candidate = workBlendColors(resolved, .black, mid)
+    if contrastAgainstWhite(candidate) >= minimumRatio {
+      hi = mid
+    } else {
+      lo = mid
+    }
+  }
+  return Color(workBlendColors(resolved, .black, hi))
 }
 
 /// `workMixColors` on two resolved colours; `fraction` is the weight of `other`.
@@ -2196,9 +2254,14 @@ struct WorkTurnEndMarkerView: View {
 
   @ViewBuilder
   private var runtimeGlyph: some View {
-    if let asset = providerAssetName(marker.provider) {
-      ADEProviderMark(assetName: asset, size: 11)
-        .opacity(0.9)
+    if !marker.provider.isEmpty {
+      WorkProviderBareLogo(
+        provider: marker.provider,
+        fallbackSymbol: providerIcon(marker.provider),
+        tint: providerTint(marker.provider),
+        size: 11
+      )
+      .opacity(0.9)
     } else {
       Circle()
         .fill(ADEColor.chatSurfaceAccent(modelId: marker.modelId, provider: marker.provider).opacity(0.75))
@@ -2397,7 +2460,8 @@ struct WorkChatGoalChip: View {
   var onMarkOutcome: ((String) -> Void)? = nil
 
   @State private var sheetPresented = false
-  @State private var pulse = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   /// Tall enough to open on every control the sheet offers (and the goal's
   /// last-check line), so Clear is never below the fold.
@@ -2426,13 +2490,14 @@ struct WorkChatGoalChip: View {
         Text("Goal")
           .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
-        Circle()
-          .fill(dotColor)
-          .frame(width: 5, height: 5)
-          .opacity(!goal.paused && pulse ? 0.35 : 1)
-          .animation(goal.paused ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
-          .onAppear { pulse = true }
-          .accessibilityHidden(true)
+        let dot = Circle().fill(dotColor).frame(width: 5, height: 5).accessibilityHidden(true)
+        if !goal.paused && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+          dot.phaseAnimator([false, true]) { mark, dimmed in
+            mark.opacity(dimmed ? 0.35 : 1)
+          } animation: { _ in .easeInOut(duration: 0.9) }
+        } else {
+          dot
+        }
       }
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
@@ -3342,13 +3407,15 @@ struct WorkBotMessageRow: View {
   }
 }
 
+private let workCtoStallNudgeFooter = try? NSRegularExpression(
+  pattern: #"\r?\n\r?\nFix what is not the person's call by steering the chat[\s\S]*$"#,
+  options: [.caseInsensitive]
+)
+
 /// Strips internal scout-instruction footer from a `cto_stall_nudge` before
 /// displaying it to the person (desktop `stripCtoStallNudgeInstructions`).
 func workStripCtoStallNudgeInstructions(_ text: String) -> String {
-  let pattern = #"\r?\n\r?\nFix what is not the person's call by steering the chat[\s\S]*$"#
-  guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-    return text
-  }
+  guard let regex = workCtoStallNudgeFooter else { return text }
   let range = NSRange(text.startIndex..<text.endIndex, in: text)
   let cleaned = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3360,6 +3427,7 @@ func workStripCtoStallNudgeInstructions(_ text: String) -> String {
 /// a tap opens the words the agent read (desktop `FoldedMessageRow`, source
 /// `ade`).
 struct WorkAdeMessageRow: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let reason: String
   /// The host's line (`metadata.hostContinuation.label`); nil from an older host.
   var hostLabel: String? = nil
@@ -3377,7 +3445,7 @@ struct WorkAdeMessageRow: View {
     let accessibilitySummary = displayOutcome.map { "\(label) · \($0)" } ?? label
     VStack(alignment: .leading, spacing: 6) {
       Button {
-        withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isExpanded.toggle() }
       } label: {
         HStack(spacing: 6) {
           Image(systemName: "info.circle")

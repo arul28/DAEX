@@ -15,7 +15,7 @@ import {
   type IntegrationConnectRequestCard,
 } from "../../../shared/integrationConnect";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
@@ -376,8 +376,19 @@ export function IntegrationConnectComposer({
   const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
   const [values, setValues] = useState<Record<string, string>>({});
   const [appleSigningIn, setAppleSigningIn] = useState(false);
+  const [cancellingApple, setCancellingApple] = useState(false);
   const [appleCancelSignal, setAppleCancelSignal] = useState(0);
   const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
+  const appleCancelGenRef = useRef(0);
+  const handleAppleCancelStarted = useCallback((promise: Promise<unknown>) => {
+    const gen = ++appleCancelGenRef.current;
+    setCancellingApple(true);
+    void promise.finally(() => {
+      if (appleCancelGenRef.current === gen) {
+        setCancellingApple(false);
+      }
+    });
+  }, []);
   const files = useConnectFileFields({ fields: method.fields, setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
@@ -409,11 +420,31 @@ export function IntegrationConnectComposer({
     onConnect(integrationConnectAnswers(method.id, answers));
   }, [canConnect, device, method, oauth, onConnect, values]);
 
+  const switchMethod = useCallback((nextMethodId: ConnectMethodId) => {
+    if (nextMethodId === method.id) return;
+    if (method.id === "apple_id") {
+      setAppleCancelSignal((n) => n + 1);
+      setAppleSigningIn(false);
+    }
+    setMethodId(nextMethodId);
+  }, [method.id]);
+
+  // Reset appleSigningIn whenever the Apple ID method is not mounted.
+  useEffect(() => {
+    if (method.id !== "apple_id" && appleSigningIn) {
+      setAppleSigningIn(false);
+    }
+  }, [appleSigningIn, method.id]);
+
   const cancelSignIn = useCallback(() => {
     oauth.cancel();
     device.cancel();
-    setAppleCancelSignal((n) => n + 1);
-  }, [device, oauth]);
+    if (method.id === "apple_id") {
+      setAppleCancelSignal((n) => n + 1);
+    } else {
+      setAppleSigningIn(false);
+    }
+  }, [device, method.id, oauth]);
 
   // A sign-in the host then refused ("still not connected") ends here: the
   // card is usable again, with the host's reason under it.
@@ -441,7 +472,8 @@ export function IntegrationConnectComposer({
 
   const shownError = files.fileError ?? oauth.error ?? device.error ?? error;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  // The person reads "Your agent", never which model provider runs it.
+  const asker = "Your agent";
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
   const waitingCode = device.state.phase === "waiting" ? device.state : null;
 
@@ -463,7 +495,7 @@ export function IntegrationConnectComposer({
         <img className="ade-icc-banner-art" src={brand.art} alt="" draggable={false} />
         <div className="ade-icc-banner-shade" aria-hidden />
         <span className="ade-icc-logo"><SolidLogo spec={{ ...brand.logo, size: 25 }} straight /></span>
-        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to connect" title={spec.label} />
+        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to connect" title={spec.label} neutral />
         <span className="ade-icc-banner-tools">
           {card.current ? <span className="ade-icc-chip" data-testid="integration-connect-current">{card.current}</span> : null}
           {card.savedNote ? (
@@ -486,6 +518,7 @@ export function IntegrationConnectComposer({
 
         {card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">
+            {!canAppleIdHere && <p className="ade-asc-trust">Sign in with Apple ID on your computer, or use an existing key here.</p>}
             {methods.length > 1 ? (
               <div className="ade-icc-asc-bar">
                 <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
@@ -499,7 +532,7 @@ export function IntegrationConnectComposer({
                       disabled={responding}
                       title={candidate.hint}
                       data-testid={`integration-connect-method-${candidate.id}`}
-                      onClick={() => setMethodId(candidate.id)}
+                      onClick={() => switchMethod(candidate.id)}
                     >
                       {candidate.label}
                     </button>
@@ -514,18 +547,19 @@ export function IntegrationConnectComposer({
                 disabled={responding}
                 cancelSignal={appleCancelSignal}
                 onSigningInChange={setAppleSigningIn}
+                onCancelStarted={handleAppleCancelStarted}
                 onConnected={() => signedInWith("apple_id")}
                 onSwitchToManual={(prefill) => {
                   if (prefill) setP8Prefill(prefill);
-                  setMethodId("p8_key");
+                  switchMethod("p8_key");
                 }}
               />
             ) : (
               <AppStoreConnectP8Form
                 variant="card"
-                busy={responding}
+                busy={responding || cancellingApple}
                 submitLabel="Connect"
-                busyLabel={spec.checkingLabel ?? "Verifying with Apple…"}
+                busyLabel={cancellingApple ? "Stopping Apple sign-in…" : (spec.checkingLabel ?? "Verifying with Apple…")}
                 prefill={p8Prefill}
                 onSubmit={(args) => {
                   onConnect(integrationConnectAnswers("p8_key", {

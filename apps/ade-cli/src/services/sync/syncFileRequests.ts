@@ -38,6 +38,7 @@ export function syncFileRequestWorkspaceId(payload: SyncFileRequest): string | n
     case "listTreeChildren":
     case "refreshGitDecorations":
     case "readFile":
+    case "readHarnessArtifact":
     case "readFileRange":
     case "gitBlame":
     case "writeText":

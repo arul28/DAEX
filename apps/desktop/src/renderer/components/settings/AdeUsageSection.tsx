@@ -10,6 +10,8 @@
  * how you incurred it, then the limits that decide whether you can keep going.
  */
 import React from "react";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { setBounded } from "../../../shared/boundedMap";
 import { ArrowClockwise, ArrowSquareOut, CaretRight } from "@phosphor-icons/react";
 import type {
   AdeTurnUsageSummaryRow,
@@ -50,6 +52,8 @@ import { SettingsColumn } from "./primitives";
 import "../usage/usageSurfaces.css";
 import { Banner } from "../ui/notice";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { usePageKeydown } from "../app/usePageKeydown";
 import { BRAND } from "../../../shared/brand";
 import { UsageMonthCard } from "../usage/UsageMonthCard";
 import { useRecentStats } from "../projects/ProjectWelcomeHome";
@@ -91,7 +95,12 @@ const EMPTY_MACHINES: readonly AdeUsageMachineContribution[] = [];
  * carry stale numbers across an app restart — the persisted snapshot in the
  * main process is the only cache that can, and it is version-stamped.
  */
+const MAX_USAGE_STATS_CACHE_ENTRIES = 48;
 const usageStatsCache = new Map<string, AdeUsageStats>();
+
+registerAccountOwnedCache("usage: settings usage stats cache", () => {
+  usageStatsCache.clear();
+});
 
 function statsCacheKey(scope: string, sourceScope: AdeUsageScope, preset: AdeUsageRangePreset): string {
   return `${scope}:${sourceScope}:${preset}`;
@@ -604,11 +613,13 @@ function MachineList({ machines }: { machines: readonly AdeUsageMachineContribut
   const machineName = useUsageMachineName();
   // The clock lives here, not on the page, so ageing one relative timestamp
   // re-renders only these rows — never the 365-column chart above them.
+  const pageShown = useProjectPageShown();
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   React.useEffect(() => {
+    if (!pageShown) return undefined;
     const timer = window.setInterval(() => setNowMs(Date.now()), MACHINE_FRESHNESS_TICK_MS);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [pageShown]);
   if (machines.length === 0) return null;
   return (
     <dl className="m-0 flex flex-col">
@@ -903,7 +914,7 @@ export function AdeUsageSection() {
         });
         if (!result) throw new Error("Stats are unavailable.");
         if (loadSeqRef.current === loadSeq) {
-          usageStatsCache.set(key, result);
+          setBounded(usageStatsCache, key, result, MAX_USAGE_STATS_CACHE_ENTRIES);
           setStats(result);
         }
       } catch (err) {
@@ -1008,18 +1019,14 @@ export function AdeUsageSection() {
 
   // C and T switch the metric, the way the segmented control does, unless a
   // field or a dialog has the keyboard.
-  React.useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || detailModel) return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("input, textarea, select, [contenteditable='true'], [role='dialog']")) return;
-      const key = event.key.toLowerCase();
-      if (key === "c") setMetric("cost");
-      else if (key === "t") setMetric("tokens");
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [detailModel]);
+  usePageKeydown((event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey || detailModel) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea, select, [contenteditable='true'], [role='dialog']")) return;
+    const key = event.key.toLowerCase();
+    if (key === "c") setMetric("cost");
+    else if (key === "t") setMetric("tokens");
+  }, { enabled: !detailModel });
 
   const knownModels = React.useMemo(
     () => Array.from(new Set((stats?.models ?? []).map((model) => model.model))).sort(),

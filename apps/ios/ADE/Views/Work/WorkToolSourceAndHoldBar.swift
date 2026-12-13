@@ -25,6 +25,10 @@ struct WorkDeviceSourceBar: View {
   /// Optional device model label (e.g. "iPhone 17 Pro") shown ahead of the machine name.
   var deviceLabel: String? = nil
   var remoteDevices: [WorkRemoteWorkDevice] = []
+  /// Authoritative target resolved by `workDrawerResolveTarget`, so the pill
+  /// reflects auto-routed remote/cloud streams and leaves selection empty when
+  /// `.unsupportedLocal` (allowing the user to pick even a single Mac/Cloud option).
+  var resolvedTarget: WorkDrawerTargetResolution? = nil
   var accentColor: Color = ADEColor.accent
   /// Called after an idle source switch succeeds (or view-only pick) so the tool/stage updates in place.
   var onSwitchSource: ((WorkToolMachineOption) -> Void)? = nil
@@ -55,6 +59,29 @@ struct WorkDeviceSourceBar: View {
     if let pending = sessionState.pendingKeyByKind[kind],
        let match = options.first(where: { $0.key.lowercased() == pending.lowercased() }) {
       return match
+    }
+    if let resolvedTarget {
+      switch resolvedTarget {
+      case .cloudIphone:
+        return options.first(where: \.isCloudIphone)
+      case .unsupportedLocal:
+        return nil
+      case .pendingRemote(let machineKey, let machineName):
+        return options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.key.caseInsensitiveCompare(machineKey) == .orderedSame })
+          ?? options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.name.caseInsensitiveCompare(machineName) == .orderedSame })
+      case .lane(let targetLane, let machineName, let isRemote):
+        if !isRemote {
+          return options.first(where: \.isChat)
+        }
+        if let byLane = options.first(where: { $0.remoteLaneId == targetLane }) {
+          return byLane
+        }
+        if let parsed = workParseRemoteLaneId(targetLane),
+           let byKey = options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.key.caseInsensitiveCompare(parsed.machineKey) == .orderedSame }) {
+          return byKey
+        }
+        return options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.name.caseInsensitiveCompare(machineName) == .orderedSame })
+      }
     }
     if let chosen = chosenChoice,
        let match = options.first(where: { $0.key.lowercased() == chosen.machineKey.lowercased() }) {
@@ -374,6 +401,20 @@ struct LiveStageSourceSwitcherRow: View {
     if stage.session?.kind == .cloudIphone {
       return options.first(where: \.isCloudIphone)
     }
+    // Match the ACTUAL active viewer laneId first (so a remote Mac Studio
+    // simulator shows Mac Studio checked even before an explicit preference is saved).
+    if !laneId.isEmpty,
+       let byLane = options.first(where: { $0.remoteLaneId == laneId }) {
+      return byLane
+    }
+    if let parsed = workParseRemoteLaneId(laneId),
+       let byMachine = options.first(where: { $0.key.lowercased() == parsed.machineKey.lowercased() }) {
+      return byMachine
+    }
+    if let chatLaneId = stage.session?.sourceContext?.chatLaneId, laneId == chatLaneId,
+       let chatOpt = options.first(where: \.isChat) {
+      return chatOpt
+    }
     if let chosen = chosenChoice,
        let match = options.first(where: { $0.key.lowercased() == chosen.machineKey.lowercased() }) {
       return match
@@ -382,33 +423,43 @@ struct LiveStageSourceSwitcherRow: View {
   }
 
   var body: some View {
-    if !embeddedInDrawer, options.count > 1, let sessionId {
-      ADEMenu {
-        Section(isAgentActive ? "Ask the agent to use" : "Switch \(kind.noun) source") {
-          ForEach(options) { option in
-            let selected = option.key.lowercased() == activeOption?.key.lowercased()
-            Button {
-              pick(option, sessionId: sessionId)
-            } label: {
-              Label(
-                option.online ? option.name : "\(option.name) · offline",
-                systemImage: selected ? "checkmark" : option.symbolName
-              )
+    if !embeddedInDrawer, let sessionId, !options.isEmpty {
+      if options.count > 1 {
+        ADEMenu {
+          Section(isAgentActive ? "Ask the agent to use" : "Switch \(kind.noun) source") {
+            ForEach(options) { option in
+              let selected = option.key.lowercased() == activeOption?.key.lowercased()
+              Button {
+                pick(option, sessionId: sessionId)
+              } label: {
+                Label(
+                  option.online ? option.name : "\(option.name) · offline",
+                  systemImage: selected ? "checkmark" : option.symbolName
+                )
+              }
+              .disabled(switching && !selected)
             }
-            .disabled(switching && !selected)
           }
+        } label: {
+          LiveStageMenuRowLabel(
+            title: "Source",
+            systemImage: activeOption?.symbolName ?? "arrow.triangle.2.circlepath",
+            detail: currentLabel ?? activeOption?.name ?? "Switch",
+            tint: activeOption?.isCloudIphone == true ? ADEColor.accent : .white
+          )
         }
-      } label: {
+        .accessibilityIdentifier("LiveStage.SourceSwitcher")
+        .task(id: sessionId) {
+          await sourcesStore.loadIfNeeded(sessionId: sessionId, using: syncService)
+        }
+      } else if let sole = activeOption {
         LiveStageMenuRowLabel(
           title: "Source",
-          systemImage: activeOption?.symbolName ?? "arrow.triangle.2.circlepath",
-          detail: currentLabel ?? activeOption?.name ?? "Switch",
-          tint: activeOption?.isCloudIphone == true ? ADEColor.accent : .white
+          systemImage: sole.symbolName,
+          detail: currentLabel ?? sole.name,
+          tint: .white.opacity(0.8)
         )
-      }
-      .accessibilityIdentifier("LiveStage.SourceSwitcher")
-      .task(id: sessionId) {
-        await sourcesStore.loadIfNeeded(sessionId: sessionId, using: syncService)
+        .accessibilityIdentifier("LiveStage.SourceInfo")
       }
     }
   }
@@ -421,12 +472,20 @@ struct LiveStageSourceSwitcherRow: View {
       stage.session?.sourceContext?.onAskAgent?(option.askAgentSentence(for: kind))
       return
     }
+    let expectedSessionId = stage.session?.id
+    let defaultLaneId = stage.session?.sourceContext?.chatLaneId ?? laneId
     switching = true
     Task {
       defer { switching = false }
       let result = await sourcesStore.setSource(sessionId: sessionId, kind: kind, option: option, using: syncService)
       if result.ok {
-        stage.switchDeviceSource(kind: kind, to: option, defaultLaneId: stage.session?.sourceContext?.chatLaneId ?? laneId, chatSessionId: sessionId)
+        stage.switchDeviceSource(
+          kind: kind,
+          to: option,
+          defaultLaneId: defaultLaneId,
+          chatSessionId: sessionId,
+          expectedSessionId: expectedSessionId
+        )
       }
     }
   }

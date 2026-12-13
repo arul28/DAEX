@@ -18,9 +18,11 @@ import type {
 import { providerActionMessage } from "../providerErrorMessage";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
+import { isAdeAvailable } from "../../../../lib/adeAvailability";
 
 function bridge() {
-  return window.ade?.apiCredentials ?? null;
+  const api = window.ade?.apiCredentials ?? null;
+  return isAdeAvailable(api) && isAdeAvailable(api?.list) ? api : null;
 }
 
 /**
@@ -48,6 +50,9 @@ export type ApiCredentialsState = {
 
 export function useApiCredentials(providers: readonly string[]): ApiCredentialsState {
   const pin = useApiCredentialsPin();
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [credentials, setCredentials] = useState<ApiCredentialSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [bridgeMissing, setBridgeMissing] = useState(false);
@@ -74,7 +79,7 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
       return;
     }
     try {
-      const rows = await api.list({}, pin);
+      const rows = await api.list({}, pinRef.current);
       if (!aliveRef.current) return;
       setCredentials(rows.filter((row) => wanted.has(row.provider)));
       setError(null);
@@ -84,7 +89,7 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
     } finally {
       if (aliveRef.current) setLoading(false);
     }
-  }, [pin, wanted]);
+  }, [pinKey, wanted]);
 
   useEffect(() => {
     setLoading(true);

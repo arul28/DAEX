@@ -12,10 +12,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import {
   CloudPhoneError,
   CloudPhoneGoneError,
+  STOREKIT_RESERVED_PATTERN,
+  STOREKIT_UUID_PATTERN,
   envValues,
+  readVerifiedStoreKitFile,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
@@ -25,6 +29,7 @@ import {
   type CloudPhoneRead,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
+  type VerifiedStoreKitFile,
 } from "./cloudPhoneDriver";
 import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry } from "./cloudPhonePack";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
@@ -105,24 +110,67 @@ const JOB_TOOLS = new Set(["app_run", "tests_run", "app_control"]);
 /** The tools whose job is a build: one at a time per phone, and a new one cancels the one still running (`buildSlots`). */
 const BUILD_JOB_TOOLS = new Set(["app_run", "tests_run"]);
 const STILL_RUNNING = /\bjob_status again\b|\bor job_cancel\b/i;
-const TERMINAL_JOB_TEXT = /\b(?:job\s+(?:already\s+)?(?:finished|completed|done|ended|cancelled|canceled|failed|not found)|no such job)\b/i;
+const TERMINAL_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:finished|completed|done|ended|cancelled|canceled|failed|not found)|no such job)\b/i;
+const FAILED_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:cancelled|canceled|failed|not found)|no such job)\b/i;
 const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded", "failed", "error", "cancelled", "canceled"]);
+const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
+
+/**
+ * Shared terminal-state classifier used by `answerOf` and `isNomacJobStillRunning` (#28).
+ * Restricts textual job-state interpretation strictly to `job_status` responses (`isJobStatus = true`)
+ * so ordinary application stdout (e.g. `History: last job failed`) is preserved verbatim without false failures.
+ */
+function classifyNomacJobBody(
+  body: Record<string, unknown> | null,
+  rawText: string,
+  isJobStatus = false,
+): { terminalState: string | null; failed: boolean } {
+  const result = body?.result as { isError?: unknown; status?: unknown; state?: unknown } | undefined;
+  const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
+  // Normalize both `status` and `state` at every supported level (`body`, `result`, `job`) (#28).
+  const states = [
+    body?.state,
+    body?.status,
+    result?.state,
+    result?.status,
+    jobRecord?.state,
+    jobRecord?.status,
+  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
+  const terminalState = states.find((s) => TERMINAL_JOB_STATES.has(s)) ?? null;
+  const structuredFailed = states.some((s) => FAILED_JOB_STATES.has(s));
+  let textFailed = false;
+  if (isJobStatus) {
+    const tailLines = rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
+    textFailed = tailLines.some((line) => FAILED_JOB_TEXT.test(line));
+  }
+  return {
+    terminalState,
+    failed: result?.isError === true || structuredFailed || textFailed,
+  };
+}
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
 
 // NoMac incremental manifest sync limits (matching `@nomac/cli` `phone-sync.mjs`).
 const SYNC_PAGE_ENTRIES = 1_000;
 const SYNC_PAGE_BYTES = 192 * 1024;
+const SYNC_ENVELOPE_OVERHEAD_BYTES = 512;
+const SYNC_MIN_PAGE_BYTES = 16 * 1024;
 const SYNC_MAX_PAGES = 256;
 const SYNC_INLINE_CHUNK = 256 * 1024;
 const SYNC_INLINE_MAX = 8 * 1024 * 1024;
 const FINISHED_JOBS_CAP = 256;
 
-function pageManifestEntries(entries: readonly NomacManifestEntry[]): NomacManifestEntry[][] {
+export function pageManifestEntries(
+  entries: readonly NomacManifestEntry[],
+  maxPageBytes = SYNC_PAGE_BYTES,
+): NomacManifestEntry[][] {
+  const budget = Math.max(4_096, maxPageBytes - SYNC_ENVELOPE_OVERHEAD_BYTES);
   const out: NomacManifestEntry[][] = [[]];
   let bytes = 0;
   for (const entry of entries) {
-    const size = JSON.stringify(entry).length + 1;
-    if (out.at(-1)!.length >= SYNC_PAGE_ENTRIES || (bytes + size > SYNC_PAGE_BYTES && out.at(-1)!.length > 0)) {
+    // Measure actual serialized UTF-8 bytes rather than UTF-16 code units.
+    const size = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+    if (out.at(-1)!.length >= SYNC_PAGE_ENTRIES || (bytes + size > budget && out.at(-1)!.length > 0)) {
       out.push([]);
       bytes = 0;
     }
@@ -140,19 +188,14 @@ function pageManifestEntries(entries: readonly NomacManifestEntry[]): NomacManif
  */
 export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneToolAnswer): boolean {
   if (answer.status !== 200 || !answer.body?.result || result.failed) return false;
-  const bodyState = typeof answer.body.state === "string" ? answer.body.state.toLowerCase() : "";
-  const resultRecord = answer.body.result as Record<string, unknown>;
-  const resultStatus = typeof resultRecord.status === "string" ? resultRecord.status.toLowerCase() : "";
-  const jobRecord = answer.body.job as Record<string, unknown> | undefined;
-  const jobState = typeof jobRecord?.state === "string" ? jobRecord.state.toLowerCase() : "";
-  if (TERMINAL_JOB_STATES.has(bodyState) || TERMINAL_JOB_STATES.has(resultStatus) || TERMINAL_JOB_STATES.has(jobState)) {
+  const classified = classifyNomacJobBody(answer.body, result.text, true);
+  if (classified.terminalState || classified.failed) {
     return false;
   }
   // Inspect only the tail directive lines (last 6 non-empty lines) so build log output mentioning "job_cancel" can't false-positive.
   const tailLines = result.text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
-  const tail = tailLines.join("\n");
-  if (TERMINAL_JOB_TEXT.test(tail)) return false;
-  return STILL_RUNNING.test(tail);
+  if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
+  return STILL_RUNNING.test(tailLines.join("\n"));
 }
 
 type NomacAnswer = { status: number; body: Record<string, unknown> | null };
@@ -199,7 +242,7 @@ function readOf(answer: NomacAnswer): CloudPhoneRead {
 
 /**
  * NoMac's hints name its own tools ("use ui_look with screenshot"), which an
- * agent here cannot call: each becomes the `ade apple` command that does it.
+ * agent here cannot call: each becomes the `daex apple` command that does it.
  * Most specific first.
  */
 const NOMAC_TOOL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -224,17 +267,19 @@ function withAdeToolNames(text: string): string {
   return out;
 }
 
-function answerOf(body: Record<string, unknown> | null): CloudPhoneToolAnswer {
-  const result = body?.result as { content?: unknown; isError?: unknown } | undefined;
+function answerOf(body: Record<string, unknown> | null, isJobStatus = false): CloudPhoneToolAnswer {
+  const result = body?.result as { content?: unknown; isError?: unknown; status?: unknown } | undefined;
   const content = Array.isArray(result?.content) ? result.content as Array<Record<string, unknown>> : [];
-  const text = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
+  const rawText = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
   const images = content.flatMap((block) => block.type === "image" && typeof block.data === "string"
     ? [{ mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/jpeg", data: block.data }]
     : []);
   const notice = body?.stop_notice as { message?: unknown } | null | undefined;
+  const { terminalState, failed } = classifyNomacJobBody(body, rawText, isJobStatus);
+  const text = rawText || (failed && terminalState ? `The cloud iPhone job ${terminalState}.` : "");
   return {
     text,
-    failed: result?.isError === true,
+    failed,
     links: [...new Set(text.match(FILE_LINK) ?? [])],
     images,
     stopNotice: typeof notice?.message === "string" ? notice.message : null,
@@ -243,16 +288,91 @@ function answerOf(body: Record<string, unknown> | null): CloudPhoneToolAnswer {
 
 /** The bundle id an install answer names, when it names one. */
 function bundleIdOf(text: string): string | null {
-  const named = /bundle(?:\s*id)?\s*[:=]?\s*([A-Za-z][\w-]*(?:\.[\w-]+)+)/i.exec(text)?.[1];
-  if (named) return named;
-  // NoMac's own wording elsewhere: "installed dev.example.App." (app_run).
-  const installed = /\binstalled\s+([A-Za-z][\w-]*(?:\.[\w-]+){2,})/i.exec(text)?.[1];
-  if (installed) return installed.replace(/\.$/, "");
-  return /\(([A-Za-z][\w-]*(?:\.[\w-]+){2,})\)/.exec(text)?.[1] ?? null;
+  // A bundle's file name (`Demo.app`, `ExpoGo-2.32.10.app`) or a version (`v1.2.3`) is never its id, and
+  // "bundle" inside a word (`com.bundlekit`) never names one. An id may end in `.app` (`com.example.app`).
+  const id = (candidate: string | undefined): string | null => {
+    const found = candidate?.replace(/\.$/, "");
+    const parts = found?.split(".") ?? [];
+    const fileName = /\.app$/i.test(found ?? "") && parts.length === 2;
+    return found && !fileName && parts.every((part) => /[A-Za-z]/.test(part)) ? found : null;
+  };
+  return id(/(?<![\w.-])bundle(?:[\s_-]*id)?\b\s*[:=]?\s*([A-Za-z][\w-]*(?:\.[\w-]+)+)/i.exec(text)?.[1])
+    // NoMac's own wording elsewhere: "installed dev.example.App." (app_run), or the id in parentheses.
+    ?? id(/\binstalled\s+([A-Za-z][\w-]*(?:\.[\w-]+){2,})/i.exec(text)?.[1])
+    ?? id(/\(([A-Za-z][\w-]*(?:\.[\w-]+){2,})\)/.exec(text)?.[1]);
+}
+
+/** The folder an app unpacks into on the phone: one per app content, never shared with another build. */
+function nomacAppFolder(sha256: string): string {
+  const digest = sha256.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw new CloudPhoneError("The app has no valid checksum.", "pack_failed");
+  return `app-${digest.slice(0, 32)}`;
+}
+
+/**
+ * The folder names the phone may unpack `folder` into: the name as asked, or NoMac's own
+ * `upload_<first 32 hex of sha-256(name)>` (seen live 2026-12-12). Both are bound to the
+ * name asked for, so to this app's contents: never another build's folder.
+ */
+function nomacUnpackFolders(folder: string): Set<string> {
+  return new Set([folder, `upload_${createHash("sha256").update(folder).digest("hex").slice(0, 32)}`]);
+}
+
+/**
+ * The `.app` the phone found in an unpacked app archive, as the absolute path to install: accepted only
+ * as the archive's one top-level bundle, by its own name, directly inside the root this fetch answered,
+ * and only when that root is an absolute POSIX path ending in this archive's own folder
+ * (`nomacUnpackFolders`). `.` parts and `./` are dropped; `..`, a backslash (the phone is a Mac, so it
+ * is never a separator there) or any other place is refused, so no other build's leftovers are installed.
+ */
+function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string): string {
+  const { root, app } = placed;
+  const partsOf = (value: string): string[] => value.split("/").filter((part) => part && part !== ".");
+  if (!app || !partsOf(app).length) throw new CloudPhoneError("The cloud iPhone couldn't find the app in what was uploaded.", "fetch_failed");
+  const elsewhere = () => new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
+  const rootParts = partsOf(root);
+  if (!root.startsWith("/") || /\\/.test(root) || /\\/.test(app) || rootParts.includes("..")) throw elsewhere();
+  if (!nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")) throw elsewhere();
+  const parts = app.startsWith("/") ? partsOf(app) : [...rootParts, ...partsOf(app)];
+  if (parts.includes("..") || parts.length !== rootParts.length + 1 || !rootParts.every((part, index) => parts[index] === part)) throw elsewhere();
+  const last = parts[parts.length - 1]!;
+  // A Mac may answer a name decomposed (NFD) that this machine spelled composed: the same name.
+  if (!/\.app$/i.test(last) || last.normalize("NFC") !== bundleName.normalize("NFC")) {
+    throw new CloudPhoneError(`The cloud iPhone found ${last} instead of ${bundleName}, so it wasn't installed.`, "fetch_failed");
+  }
+  return `/${parts.join("/")}`;
 }
 
 /** That folder in the phone's unpacked copy. */
 const onPhone = (uploadedRoot: string, sub: string | undefined): string => (sub ? `${uploadedRoot}/${sub.replace(/\\/g, "/")}` : uploadedRoot);
+
+/**
+ * Packs a single verified in-memory file into a deterministic POSIX ustar `.tar.gz`
+ * archive without spawning `tar` or re-reading from disk (zero TOCTOU, full Windows parity).
+ */
+function packSingleFileTarGz(filename: string, bytes: Buffer): Buffer {
+  const nameBytes = Buffer.from(filename, "utf8");
+  if (nameBytes.length === 0 || nameBytes.length > 99 || filename.includes("/") || filename.includes("\\") || filename.includes("\0")) {
+    throw new CloudPhoneError("StoreKit filename is not valid for upload.", "bad_request");
+  }
+  const header = Buffer.alloc(512, 0);
+  nameBytes.copy(header, 0);
+  header.write("0000644\0", 100, "ascii");
+  header.write("0000000\0", 108, "ascii");
+  header.write("0000000\0", 116, "ascii");
+  header.write(`${bytes.length.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+  header.write("00000000000\0", 136, "ascii");
+  header.fill(0x20, 148, 156);
+  header.write("0", 156, "ascii");
+  header.write("ustar\0", 257, "ascii");
+  header.write("00", 263, "ascii");
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  const pad = (512 - (bytes.length % 512)) % 512;
+  const tar = Buffer.concat([header, bytes, Buffer.alloc(pad + 1024, 0)]);
+  return gzipSync(tar);
+}
 
 export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDriver {
   const { fetcher } = ctx;
@@ -476,13 +596,22 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const by = Date.now() + TOOL_WAIT_MS;
       let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
       if (isGone(answer)) throw new CloudPhoneGoneError();
-      if (answer.status === 200) ctx.touched(phone);
+      const commandAccepted = answer.status === 200;
+      if (commandAccepted) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
-      if (isGone(answer)) throw new CloudPhoneGoneError();
+      // Once the initial POST /tools/<name> was accepted (200), ANY subsequent phone-loss or stopping response
+      // (including `/calls/<id>` returning `phone_stopping`) must NOT trigger replay via CloudPhoneGoneError (#27).
+      if (commandAccepted && (isPhoneStoppingAnswer(answer) || isGone(answer))) {
+        throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the command was running.`, "phone_ended");
+      }
+      if (!commandAccepted && isGone(answer)) throw new CloudPhoneGoneError();
       if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
       let result = answerOf(answer.body);
-      // A long build answers with a job; job_status waits up to 40 s a call.
-      job = JOB_TOOLS.has(name) ? JOB_PATTERN.exec(result.text)?.[1] ?? null : null;
+      const initialClassified = classifyNomacJobBody(answer.body, result.text);
+      // Never follow a job_id hint after a terminal failure/completion has already been established (#28).
+      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name)
+        ? JOB_PATTERN.exec(result.text)?.[1] ?? null
+        : null;
       // One deadline from the call's start (`by` is that start plus the call's wait).
       const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
       const startedAt = Date.now();
@@ -529,13 +658,26 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         // Cancelled while that read waited: its answer is the cancel's, not the build's.
         if (slot?.cancelling) await slot.cancelling;
         if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
-        if (isGone(next)) throw new CloudPhoneGoneError();
+        // Once a command was accepted and assigned a job ID, NEVER throw CloudPhoneGoneError on ANY
+        // subsequent phone-loss/stopping/404/409/410 response so `withPhone` never replays an already-accepted
+        // side-effecting command on a fresh phone (#27).
+        if (isPhoneStoppingAnswer(next)) {
+          markJobFinished(phone, currentJob);
+          job = null;
+          if (slot && slot.job === currentJob) slot.job = null;
+          throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the job was running.`, "phone_ended");
+        }
+        if (next.status === 404 || next.status === 410) {
+          markJobFinished(phone, currentJob);
+          job = null;
+          if (slot && slot.job === currentJob) slot.job = null;
+          throw failureOf(next, doing);
+        }
         if (next.status !== 200 || !next.body?.result) {
-          if (next.status === 404 || next.status === 410) markJobFinished(phone, currentJob);
           throw failureOf(next, doing);
         }
         ctx.touched(phone);
-        result = answerOf(next.body);
+        result = answerOf(next.body, true);
         if (isNomacJobStillRunning(next, result)) {
           if (slot) report(result.text);
         } else {
@@ -629,38 +771,55 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       return null;
     });
     if (!plan) return null;
-    const book = pageManifestEntries(plan.entries);
-    if (book.length > SYNC_MAX_PAGES) return null;
-    const syncId = `daex-${randomBytes(16).toString("hex")}`;
-    const answered: string[][] = new Array(book.length);
-    let unsupported = false;
-    let nextPage = 0;
-    const worker = async () => {
-      while (nextPage < book.length && !unsupported) {
-        const page = nextPage++;
-        const pageEntries = book[page]!;
-        const answer = await nomac(phone, "POST", "/sync", {
-          op: "manifest",
-          sync: syncId,
-          project: plan.projectId,
-          page,
-          pages: book.length,
-          entries: pageEntries,
-        });
-        // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
-        if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
-          unsupported = true;
-          return;
+    let pageByteLimit = SYNC_PAGE_BYTES;
+    let syncId = "";
+    let answered: string[][] = [];
+    let synced = false;
+    while (!synced) {
+      const book = pageManifestEntries(plan.entries, pageByteLimit);
+      if (book.length > SYNC_MAX_PAGES) return null;
+      syncId = `daex-${randomBytes(16).toString("hex")}`;
+      answered = new Array<string[]>(book.length);
+      let unsupported = false;
+      let payloadTooLarge = false;
+      let nextPage = 0;
+      const worker = async () => {
+        while (nextPage < book.length && !unsupported && !payloadTooLarge) {
+          const page = nextPage++;
+          const pageEntries = book[page]!;
+          const answer = await nomac(phone, "POST", "/sync", {
+            op: "manifest",
+            sync: syncId,
+            project: plan.projectId,
+            page,
+            pages: book.length,
+            entries: pageEntries,
+          });
+          // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
+          if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
+            unsupported = true;
+            return;
+          }
+          if (answer.status === 413) {
+            payloadTooLarge = true;
+            return;
+          }
+          if (isGone(answer)) throw new CloudPhoneGoneError();
+          if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
+          const listed = new Set(pageEntries.map((entry) => entry.path));
+          const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
+          answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
         }
-        if (isGone(answer)) throw new CloudPhoneGoneError();
-        if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
-        const listed = new Set(pageEntries.map((entry) => entry.path));
-        const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
-        answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
+      };
+      await Promise.all(Array.from({ length: Math.min(4, book.length) }, worker));
+      if (unsupported) return null;
+      if (payloadTooLarge) {
+        if (pageByteLimit <= SYNC_MIN_PAGE_BYTES) return null;
+        pageByteLimit = Math.max(SYNC_MIN_PAGE_BYTES, Math.floor(pageByteLimit / 2));
+        continue;
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, book.length) }, worker));
-    if (unsupported) return null;
+      synced = true;
+    }
     const missing = answered.flat();
     let archive: unknown;
     if (missing.length > 0) {
@@ -668,11 +827,29 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       try {
         if (subset.size <= SYNC_INLINE_MAX) {
           const data = await fs.promises.readFile(subset.file);
-          for (let offset = 0; offset < data.length; offset += SYNC_INLINE_CHUNK) {
-            const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
-            if (isGone(put)) throw new CloudPhoneGoneError();
-            if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
-          }
+          const offsets: number[] = [];
+          for (let offset = 0; offset < data.length; offset += SYNC_INLINE_CHUNK) offsets.push(offset);
+          let nextChunk = 0;
+          let goneError: CloudPhoneGoneError | null = null;
+          let firstError: unknown = null;
+          const uploadWorker = async () => {
+            while (nextChunk < offsets.length && !goneError && !firstError) {
+              const offset = offsets[nextChunk++]!;
+              try {
+                const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
+                if (isGone(put)) throw new CloudPhoneGoneError();
+                if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
+              } catch (error) {
+                if (error instanceof CloudPhoneGoneError) goneError ??= error;
+                else firstError ??= error;
+                return;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, uploadWorker));
+          // Always prioritize CloudPhoneGoneError deterministically so fresh-phone recovery is never masked by a concurrent 5xx.
+          if (goneError) throw goneError;
+          if (firstError) throw firstError;
           archive = { blob: subset.sha256 };
         } else {
           const link = await nomac(phone, "POST", "/sync/upload", { size: subset.size, sha256: subset.sha256 });
@@ -743,13 +920,72 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const body = response.body;
       if (isGone(response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, `Unpacking ${what}`);
-      if (body?.state === "failed") throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body.error ?? "unknown")}.`, "fetch_failed");
-      if (body?.state !== "running" && typeof body?.root === "string") {
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
         return { root: body.root, app: typeof body.app === "string" ? body.app : null };
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`, "fetch_failed");
       }
       await sleep(CALL_POLL_MS);
     }
     throw new CloudPhoneError(`Unpacking ${what} took over 10 minutes.`, "fetch_timeout");
+  }
+
+  /** Uploads a verified `.storekit` file into its own content-addressed folder on NoMac and returns its POSIX path. */
+  async function uploadStoreKitFile(phone: CloudPhoneHeld, file: VerifiedStoreKitFile): Promise<string> {
+    // Use a fixed safe archive member name so long filenames (up to 120 chars on Revyl) or spaces
+    // never collide with POSIX ustar's 100-byte name field or shell tokenization on NoMac.
+    const memberName = "config.storekit";
+    const archive = packSingleFileTarGz(memberName, file.bytes);
+    const archiveSha = createHash("sha256").update(archive).digest("hex");
+    const folder = `storekit-${archiveSha.slice(0, 32)}`;
+    const link = await nomac(phone, "POST", "/sync/upload", { size: archive.length, sha256: archiveSha });
+    if (isGone(link)) throw new CloudPhoneGoneError();
+    const uploadUrl = link.body?.upload_url;
+    if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) {
+      throw failureOf(link, "Uploading the StoreKit configuration");
+    }
+    const put = await fetcher(uploadUrl, {
+      method: "PUT",
+      headers: { "content-length": String(archive.length) },
+      body: new Uint8Array(archive),
+      signal: AbortSignal.timeout(120_000),
+      redirect: "error",
+    });
+    if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit configuration failed (${put.status}).`, "upload_failed");
+    const key = `ade-fetch-${createHash("sha256").update(`${archiveSha}\0${folder}`).digest("hex").slice(0, 32)}`;
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key);
+      const body = response.body;
+      if (isGone(response)) throw new CloudPhoneGoneError();
+      if (response.status !== 200) throw failureOf(response, "Unpacking the StoreKit configuration");
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
+        const rawRoot = body.root;
+        const rootParts = rawRoot.split("/").filter((part) => part && part !== ".");
+        if (
+          !rawRoot.startsWith("/")
+          || rawRoot.includes("\0")
+          || /\\/.test(rawRoot)
+          || rootParts.includes("..")
+          || !nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")
+        ) {
+          throw new CloudPhoneError("The cloud iPhone returned an invalid path for the StoreKit configuration.", "fetch_failed");
+        }
+        return `/${rootParts.join("/")}/${memberName}`;
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(
+          `Unpacking the StoreKit configuration failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`,
+          "fetch_failed",
+        );
+      }
+      await sleep(CALL_POLL_MS);
+    }
+    throw new CloudPhoneError("Unpacking the StoreKit configuration timed out.", "fetch_timeout");
   }
 
   /**
@@ -841,10 +1077,27 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async install(phone, input) {
-      const placed = await uploadPacked(phone, await input.app.pack(), "app", "the app");
-      if (!placed.app) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
-      const answer = await tool(phone, "app_control", { action: "install", app: placed.app }, "Installing the app");
-      return { answer, bundleId: bundleIdOf(answer.text) };
+      // Its own folder, named by the app's contents: a reused `app` folder could still hold an earlier
+      // build's files (the phone writes only what changed), and its search for a .app could install
+      // that one instead. By contents, not by the archive (whose gzip header carries the time), so the
+      // same app unpacks into the same folder again instead of a new copy each time. Read before and
+      // right after the pack: an app rebuilt in between gets a folder of its archive's own instead.
+      const before = await input.app.digest();
+      const packed = await input.app.pack();
+      const after = before ? await input.app.packedTarDigest() : null;
+      const folder = nomacAppFolder(before && before === after ? before : packed.sha256);
+      // A call stopped meanwhile (an Expo preview closed) sends nothing more: checked before each step.
+      input.app.stillWanted?.();
+      const placed = await uploadPacked(phone, packed, folder, "the app");
+      const app = placedAppBundle(placed, folder, input.app.bundleName);
+      input.app.stillWanted?.();
+      const answer = await tool(phone, "app_control", { action: "install", app }, "Installing the app");
+      const installedId = bundleIdOf(answer.text);
+      const expectedId = input.app.bundleId;
+      if (!answer.failed && installedId && expectedId && installedId.toLowerCase() !== expectedId.toLowerCase()) {
+        throw new CloudPhoneError(`The cloud iPhone installed ${installedId} instead of ${expectedId}.`, "fetch_failed");
+      }
+      return { answer, bundleId: expectedId ?? installedId };
     },
 
     async control(phone, input) {
@@ -933,9 +1186,32 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return answer;
       }
       // This phone's launch of an installed app takes launch arguments and no env values: said, never dropped quietly.
-      // Its build sets them, and every later launch of the app keeps them (`ade apple launch --env`).
+      // Its build sets them, and every later launch of the app keeps them (`daex apple launch --env`).
       if (input.env) {
         return textAnswer(`This cloud iPhone sets env values with a build: ${BRAND.CLI} apple launch --env KEY=VALUE builds and starts the app with them, and its later launches keep them. A launch of an installed app takes launch arguments (after --).`, true);
+      }
+      if (input.action === "storekit") {
+        const rawValue = (input.value ?? "").trim();
+        if (!rawValue || STOREKIT_RESERVED_PATTERN.test(rawValue)) {
+          return tool(phone, "app_control", {
+            action: "storekit",
+            ...(rawValue ? { value: rawValue.toLowerCase() } : {}),
+            ...(input.app ? { app: input.app } : {}),
+          }, "The phone's storekit");
+        }
+        if (STOREKIT_UUID_PATTERN.test(rawValue)) {
+          return textAnswer("Pass a local .storekit file path on this cloud iPhone.", true);
+        }
+        const verified = input.storekitFile ?? await readVerifiedStoreKitFile(rawValue, input.root);
+        if ("error" in verified) {
+          return textAnswer(verified.error, true);
+        }
+        const remotePath = await uploadStoreKitFile(phone, verified);
+        return tool(phone, "app_control", {
+          action: "storekit",
+          value: remotePath,
+          ...(input.app ? { app: input.app } : {}),
+        }, "The phone's storekit");
       }
       // The tokens (one argument each) quoted as its launch reads them back; an older brain sends only `value`, joined.
       const value = input.args?.length ? input.args.map(launchWord).join(" ") : input.value;

@@ -93,7 +93,12 @@ import {
   takeSavedSeedPending,
 } from "./crossMachineLaneMemory";
 import { connectionPhase, isSameLiveConnection, REMOTE_FAST_REDIAL_WINDOW_MS } from "../../shared/remoteConnectionPhase";
-import { MACHINE_READ_TIMEOUT_MS, machineReadTimeoutForConnection } from "./machineReadTimeout";
+import {
+  HEAVY_MACHINE_READ_TIMEOUT_MS,
+  MACHINE_READ_TIMEOUT_MS,
+  machineReadTimeoutForConnection,
+  type RemoteReadTier,
+} from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
@@ -113,11 +118,29 @@ import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
+/**
+ * Resolve the account machine key for any connection targetId — including the
+ * active remote tab's own binding, which is intentionally excluded from
+ * `crossMachineLanesByMachineId`.
+ */
+export function accountMachineKeyForTargetId(targetId: string | null | undefined): string | null {
+  if (!targetId) return null;
+  const conn = runtime.connections.find((candidate) => candidate.target.id === targetId);
+  const fromConn = conn?.target.pairedMachine?.machineKey?.trim();
+  if (fromConn) return fromConn;
+  const fromWebMap = readWebAccountMachineKeys().get(targetId)?.trim();
+  if (fromWebMap) return fromWebMap;
+  const fromCloudMap = cloudConnectionMachineKey(targetId)?.trim();
+  if (fromCloudMap) return fromCloudMap;
+  const fromSlice = rootAppStoreApi.getState().crossMachineLanesByMachineId?.[targetId]?.accountMachineKey?.trim();
+  return fromSlice || null;
+}
+
 /** Coalescing window for burst-y event sources (lane lifecycle, session churn). */
 const REFRESH_COALESCE_MS = 400;
-/** A machine that stops answering must never stall the sidebar: its read times out, longer on a slow link. */
-function machineReadTimeoutMs(targetId: string): number {
-  return machineReadTimeoutForConnection(runtime.connections.find((candidate) => candidate.target.id === targetId));
+/** A machine that stops answering must never stall the sidebar: its read times out by tier (`light` vs `heavy`). */
+function machineReadTimeoutMs(targetId: string, tier: RemoteReadTier = "light"): number {
+  return machineReadTimeoutForConnection(runtime.connections.find((candidate) => candidate.target.id === targetId), tier);
 }
 /**
  * Failed reads in a row before Work says a machine's chats could not load. The
@@ -2189,12 +2212,13 @@ async function readMachine(
     return;
   }
   if (machineCallsInFlight.has(machineId)) return;
-  const readTimeoutMs = machineReadTimeoutMs(targetId);
+  const lightReadTimeoutMs = machineReadTimeoutMs(targetId, "light");
+  const heavyReadTimeoutMs = machineReadTimeoutMs(targetId, "heavy");
   const track = <T,>(promise: Promise<T>): Promise<T> => trackMachineCall(machineId, promise);
   const readLanes = (includeStatus: boolean) =>
     withTimeout(
       track(listLanes({ includeArchived: false, includeStatus }, binding)),
-      readTimeoutMs,
+      includeStatus ? heavyReadTimeoutMs : lightReadTimeoutMs,
       `lane.list on ${machineName}`,
     );
   const decodeLanes = (result: unknown, includeStatus: boolean): LaneSummary[] => {
@@ -2228,7 +2252,7 @@ async function readMachine(
     try {
       const response = await withTimeout(
         track(listPrs(binding)),
-        readTimeoutMs,
+        heavyReadTimeoutMs,
         `pr.listAll on ${machineName}`,
       );
       return decodeForeignPrs(response);
@@ -2244,7 +2268,7 @@ async function readMachine(
     const lanesDue = statusDue || shouldReadLanes(machineId);
     const readSessionList = () => withTimeout(
       track(listSessions(foreignSessionListArgs(machineId), binding)),
-      readTimeoutMs,
+      lightReadTimeoutMs,
       `session.list on ${machineName}`,
     );
     // While this machine's event feed is healthy, a cadence tick reads only
@@ -2293,10 +2317,17 @@ async function readMachine(
     // behind an 8s PR timeout, and stall every other machine's cadence with it.
     const prResult = duePrs ?? (lanes && !lanesDue ? await readPrs() : null);
     if (generation !== runtime.generation) return;
+    const connForKey = runtime.connections.find((candidate) => candidate.target.id === targetId) ?? null;
+    const accountMachineKey =
+      connForKey?.target.pairedMachine?.machineKey?.trim()
+      || (connForKey ? cloudConnectionMachineKey(connForKey.target.id) : null)
+      || savedChatsMachineKey(machineId)
+      || null;
     store.mergeCrossMachineLanes({
       machineId,
       machineName,
       targetId,
+      ...(accountMachineKey ? { accountMachineKey } : {}),
       projectId,
       binding,
       // Confirm reachable, never resurrect. Reachability is owned by the
@@ -2325,10 +2356,17 @@ async function readMachine(
     // is gone there) is a live machine with an error, which Work shows, not an
     // offline one it hides.
     const message = error instanceof Error ? error.message : String(error);
+    const connForKey = runtime.connections.find((candidate) => candidate.target.id === targetId) ?? null;
+    const accountMachineKey =
+      connForKey?.target.pairedMachine?.machineKey?.trim()
+      || (connForKey ? cloudConnectionMachineKey(connForKey.target.id) : null)
+      || savedChatsMachineKey(machineId)
+      || null;
     store.mergeCrossMachineLanes({
       machineId,
       machineName,
       targetId,
+      ...(accountMachineKey ? { accountMachineKey } : {}),
       projectId,
       ...(isMachineEligibleNow(machineId) ? { online: true } : {}),
       error: message,
@@ -2388,7 +2426,7 @@ async function readThisMachine(
         { includeArchived: false, includeStatus },
         binding,
       ),
-      MACHINE_READ_TIMEOUT_MS,
+      includeStatus ? HEAVY_MACHINE_READ_TIMEOUT_MS : MACHINE_READ_TIMEOUT_MS,
       "lane.list on This computer",
     );
     return includeStatus ? lanes : withPreservedLaneStatus(slotId, lanes);
@@ -2403,7 +2441,7 @@ async function readThisMachine(
     try {
       return await withTimeout(
         window.ade.prs.listAll(binding),
-        MACHINE_READ_TIMEOUT_MS,
+        HEAVY_MACHINE_READ_TIMEOUT_MS,
         "pr.listAll on This Mac",
       );
     } catch {
@@ -3266,7 +3304,7 @@ const WOKEN_CONNECT_RETRY_MAX_MS = 5 * 60_000;
 const wokenConnectRetries = new Map<string, { failures: number; nextAtMs: number }>();
 
 /** In-flight background connects for awake CLI-created cloud lanes not yet paired in `runtime.connections`. */
-const backgroundUnpairedCloudConnects = new Set<string>();
+const backgroundUnpairedCloudConnects = new Map<string, number>();
 /** Unpaired cloud lanes the user explicitly declined / disconnected. */
 const declinedUnpairedCloudConnects = new Set<string>();
 /** Exponential backoff for failed background connects to unpaired running cloud lanes. */
@@ -3380,10 +3418,22 @@ function connectUnpairedRunningCloudLanes(): void {
       continue;
     }
     const gen = unpairedCloudConnectGen;
-    backgroundUnpairedCloudConnects.add(flightKey);
+    backgroundUnpairedCloudConnects.set(flightKey, gen);
+    let succeeded = false;
+    const clearInFlight = () => {
+      if (backgroundUnpairedCloudConnects.get(flightKey) === gen) {
+        backgroundUnpairedCloudConnects.delete(flightKey);
+      }
+    };
     const failed = () => {
-      backgroundUnpairedCloudConnects.delete(flightKey);
-      if (gen !== unpairedCloudConnectGen) return;
+      clearInFlight();
+      if (gen !== unpairedCloudConnectGen) {
+        // A scope reset happened while this connect was in flight. The new scope
+        // may have skipped this machine while it was tracked in flight, so
+        // reschedule eligible machines for the active scope now.
+        if (runtime.refCount > 0) connectUnpairedRunningCloudLanes();
+        return;
+      }
       const failures = (unpairedCloudConnectRetries.get(flightKey)?.failures ?? 0) + 1;
       const waitMs = Math.min(WOKEN_CONNECT_RETRY_MIN_MS * 2 ** (failures - 1), WOKEN_CONNECT_RETRY_MAX_MS);
       unpairedCloudConnectRetries.set(flightKey, { failures, nextAtMs: Date.now() + waitMs });
@@ -3391,10 +3441,18 @@ function connectUnpairedRunningCloudLanes(): void {
     };
     void connect(machineKey, { background: true })
       .then((result) => {
-        if (gen !== unpairedCloudConnectGen) return;
         if (result?.ok) {
-          unpairedCloudConnectRetries.delete(flightKey);
-        } else if (result?.reason === "declined") {
+          succeeded = true;
+          if (gen === unpairedCloudConnectGen) {
+            unpairedCloudConnectRetries.delete(flightKey);
+          }
+          return;
+        }
+        if (gen !== unpairedCloudConnectGen) {
+          failed();
+          return;
+        }
+        if (result?.reason === "declined") {
           declinedUnpairedCloudConnects.add(flightKey);
           unpairedCloudConnectRetries.delete(flightKey);
         } else {
@@ -3405,7 +3463,13 @@ function connectUnpairedRunningCloudLanes(): void {
         failed();
         console.warn("[cloud] background-connecting an awake cloud lane computer failed", error);
       })
-      .finally(() => backgroundUnpairedCloudConnects.delete(flightKey));
+      .finally(() => {
+        clearInFlight();
+        if (!succeeded && gen !== unpairedCloudConnectGen && runtime.refCount > 0) {
+          // Ensure any remaining eligible machines in the new scope are re-evaluated.
+          scheduleUnpairedCloudConnectRetry();
+        }
+      });
   }
 }
 

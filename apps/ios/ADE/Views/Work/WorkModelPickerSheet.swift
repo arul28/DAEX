@@ -174,7 +174,7 @@ struct WorkModelPickerSheet: View {
   /// persists, so both can change under a live cache. `.onChange` below re-scopes
   /// from the raw copy. Write both only through `setHostGroups` so they cannot drift.
   @State private var rawCatalogGroups: [WorkModelCatalogGroup]?
-  @State private var scopedCatalogGroups: [WorkModelCatalogGroup]?
+  @State private var scoped = PickerCatalog(groups: [], freeGroups: [])
   @State private var isLoadingCatalog = false
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
@@ -196,8 +196,6 @@ struct WorkModelPickerSheet: View {
   @State private var claudeLoginError: String?
   @State private var piLoginBusy = false
   @State private var piLoginError: String?
-  /// The scoped catalog's free models by source, cached with it.
-  @State private var scopedFreeGroups: [WorkFreeModelGroup] = []
   /// The chat machine's free-models answer; nil = someone is signed in there.
   @State private var freeStatus: WorkFreeModelsStatus?
   /// The person tapped a rail entry, so a late status never moves them.
@@ -211,17 +209,43 @@ struct WorkModelPickerSheet: View {
   /// is dropped.
   @State private var freeModelsHostKey: String?
 
-  private var catalog: [WorkModelCatalogGroup] {
-    scopedCatalogGroups ?? []
+  /// Rebuild the search order and ID lookup only when the scoped catalogs change.
+  /// The main machine wins exact-ID duplicates from a separate Free machine.
+  private struct PickerCatalog {
+    let groups: [WorkModelCatalogGroup]
+    let freeGroups: [WorkFreeModelGroup]
+    private(set) var models: [WorkModelOption] = []
+    private var indices: [String: Int] = [:]
+
+    init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
+      self.groups = groups
+      self.freeGroups = freeGroups
+      for group in groups {
+        for provider in group.providers { append(provider.models) }
+      }
+      for group in freeGroups { append(group.models) }
+    }
+
+    private mutating func append(_ options: [WorkModelOption]) {
+      for model in options where indices[model.id] == nil {
+        indices[model.id] = models.count
+        models.append(model)
+      }
+    }
+
+    subscript(id: String) -> WorkModelOption? {
+      indices[id].map { models[$0] }
+    }
   }
+
+  private var catalog: [WorkModelCatalogGroup] { scoped.groups }
+  private var scopedFreeGroups: [WorkFreeModelGroup] { scoped.freeGroups }
 
   /// The only writer of the catalog pair.
   @MainActor
   private func setHostGroups(_ groups: [WorkModelCatalogGroup]) {
     rawCatalogGroups = groups
-    let scoped = scopedCatalog(groups)
-    scopedCatalogGroups = scoped
-    scopedFreeGroups = freeGroups(scopedMain: scoped)
+    rescopeCatalog()
   }
 
   /// Another machine's list: back to unloaded, so the new machine's loader
@@ -230,8 +254,7 @@ struct WorkModelPickerSheet: View {
   @MainActor
   private func resetHostGroupsForNewMachine() {
     rawCatalogGroups = nil
-    scopedCatalogGroups = nil
-    scopedFreeGroups = freeGroups(scopedMain: [])
+    rescopeCatalog()
     selectedProviderTabKey = nil
     machineCatalogError = nil
   }
@@ -239,10 +262,8 @@ struct WorkModelPickerSheet: View {
   /// Re-scope in place when a scoping input changes without the host catalog changing.
   @MainActor
   private func rescopeCatalog() {
-    if let rawCatalogGroups {
-      scopedCatalogGroups = scopedCatalog(rawCatalogGroups)
-    }
-    scopedFreeGroups = freeGroups(scopedMain: catalog)
+    let groups = rawCatalogGroups.map { scopedCatalog($0) } ?? []
+    scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
   /// The Free page lists the free machine's models only. Until that machine
@@ -352,32 +373,6 @@ struct WorkModelPickerSheet: View {
       ?? scopedFreeGroups.first?.source
   }
 
-  private var flattenedModels: [WorkModelOption] {
-    var seen = Set<String>()
-    var out: [WorkModelOption] = []
-    for group in catalog {
-      for provider in group.providers {
-        for model in provider.models where seen.insert(model.id).inserted {
-          out.append(model)
-        }
-      }
-    }
-    // Another machine's free models: search and the current-model bar find them too.
-    for group in scopedFreeGroups {
-      for model in group.models where seen.insert(model.id).inserted {
-        out.append(model)
-      }
-    }
-    return out
-  }
-
-  private var modelById: [String: WorkModelOption] {
-    // Belt-and-braces: `flattenedModels` owns exact-id uniqueness, so no duplicate
-    // reaches here today. `Dictionary(uniqueKeysWithValues:)` would *trap* rather
-    // than misbehave if that ever changed, so prefer the total constructor.
-    Dictionary(flattenedModels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  }
-
   /// Rail entries, in the desktop rail's order: Free first (so free models are
   /// the first thing a person sees), then Custom, Favorites and Recents, then
   /// one row per provider with models in the active catalog.
@@ -480,7 +475,6 @@ struct WorkModelPickerSheet: View {
                 isSearching: isSearching,
                 searchText: searchText,
                 models: visibleModels,
-                groupedRows: groupedRows,
                 providerTabs: providerTabs,
                 selectedProviderTabKey: selectedProviderTabKey,
                 selectedModelId: selectedModelId,
@@ -530,7 +524,9 @@ struct WorkModelPickerSheet: View {
           currentModelBar
         }
       }
-      .adeScreenBackground()
+      .frame(maxWidth: 680)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+      .adeAtmosphericBackground(.sheet)
       .toolbar(.hidden, for: .navigationBar)
     }
     .presentationDetents([.large])
@@ -701,15 +697,15 @@ struct WorkModelPickerSheet: View {
   private var visibleModels: [WorkModelOption] {
     let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let pool: [WorkModelOption]
-    if isSearching {
-      pool = flattenedModels
+    if !needle.isEmpty {
+      pool = scoped.models
     } else {
       switch effectiveSelection {
       case .favorites:
-        let lookup = modelById
+        let lookup = scoped
         pool = picker.favorites.compactMap { lookup[$0] }
       case .recents:
-        let lookup = modelById
+        let lookup = scoped
         pool = picker.recents.compactMap { lookup[$0] }
       case .providerGroup(let key, _):
         let group = catalog.first(where: { $0.key == key })
@@ -729,25 +725,6 @@ struct WorkModelPickerSheet: View {
         model.id.lowercased().contains(needle) ||
         model.tagline.lowercased().contains(needle) ||
         workFreeModelMatchesSearch(model.id, needle: needle)
-    }
-  }
-
-  /// For provider sections we split models by sub-provider (Anthropic vs
-  /// OpenAI vs Google inside OpenCode, etc.) so the rendered list mirrors the
-  /// desktop "sub-header per provider" layout. Search results collapse to a
-  /// single flat list to match the desktop's search-active mode.
-  private var groupedRows: [ModelPickerRowGroup] {
-    if isSearching {
-      return [ModelPickerRowGroup(id: "_search", title: nil, models: visibleModels)]
-    }
-    switch effectiveSelection {
-    case .favorites, .recents:
-      return [ModelPickerRowGroup(id: "_root", title: nil, models: visibleModels)]
-    case .providerGroup, .free:
-      return [ModelPickerRowGroup(id: "_root", title: nil, models: visibleModels)]
-    case .custom:
-      // The Custom pane renders presets, not model rows.
-      return []
     }
   }
 
@@ -812,13 +789,16 @@ struct WorkModelPickerSheet: View {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass")
           .font(.subheadline)
-          .foregroundStyle(ADEColor.textMuted)
-        TextField("Search models…", text: $searchText)
-          .textFieldStyle(.plain)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textPrimary)
-          .autocorrectionDisabled()
-          .textInputAutocapitalization(.never)
+          .foregroundStyle(ADEColor.textSecondary)
+        TextField(
+          "Search models…", text: $searchText,
+          prompt: Text("Search models…").foregroundStyle(ADEColor.textSecondary)
+        )
+        .textFieldStyle(.plain)
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
         if !searchText.isEmpty {
           Button {
             searchText = ""
@@ -832,8 +812,8 @@ struct WorkModelPickerSheet: View {
         }
       }
       .padding(.horizontal, 12)
-      .frame(height: 36)
-      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .frame(minHeight: 44)
+      .adeKitCard(padding: nil)
 
       Button {
         dismiss()
@@ -844,15 +824,16 @@ struct WorkModelPickerSheet: View {
       .accessibilityLabel("Close")
     }
     .padding(.horizontal, 14)
-    .padding(.top, 12)
-    .padding(.bottom, 8)
+    .padding(.top, 18)
+    .padding(.bottom, 12)
   }
 
   @ViewBuilder
   private var currentModelBar: some View {
+    let model = selectedModel
     ModelPickerCurrentModelBar(
-      model: selectedModel,
-      provider: selectedModel.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
+      model: model,
+      provider: model.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
       reasoningEffort: selectedReasoningEffort,
       fastModeEnabled: selectedCodexFastMode,
       messageActions: messageActions
@@ -863,16 +844,9 @@ struct WorkModelPickerSheet: View {
 
   @ViewBuilder
   private var loadingState: some View {
-    VStack(spacing: 12) {
-      Spacer(minLength: 24)
-      ProgressView()
-        .tint(ADEColor.accent)
-      Text(cloudCatalog == nil ? "Loading models from the paired machine…" : "Loading \(Brand.cloudName)’s models…")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-      Spacer(minLength: 24)
-    }
-    .frame(maxWidth: .infinity)
+    ADELoadingStateView(
+      title: cloudCatalog == nil ? "Loading models from the paired machine…" : "Loading \(Brand.cloudName)’s models…"
+    )
   }
 
   private func cloudCatalogErrorState(_ message: String) -> some View {
@@ -880,50 +854,32 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogErrorState(title: String, message: String) -> some View {
-    VStack(spacing: 12) {
-      Spacer(minLength: 24)
-      Image(systemName: "exclamationmark.icloud")
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textMuted)
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(message)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 28)
-      Button("Retry") {
-        Task { await loadLiveCatalog() }
+    ScrollView {
+      ADEEmptyStateView(symbol: "exclamationmark.icloud", title: title, message: message, tint: ADEColor.warning) {
+        Button("Retry") {
+          Task { await loadLiveCatalog() }
+        }
+        .buttonStyle(ADEKitButtonStyle())
       }
-      .buttonStyle(.bordered)
-      .tint(ADEColor.accent)
-      Spacer(minLength: 24)
+      .padding(16)
     }
-    .frame(maxWidth: .infinity)
+    .defaultScrollAnchor(.center, for: .alignment)
   }
 
   @ViewBuilder
   private var catalogEmptyState: some View {
     let piSelected = providerFamilyKey(currentProvider) == "pi"
-    VStack(spacing: 12) {
-      Spacer(minLength: 24)
-      Image(systemName: piSelected ? "terminal.fill" : "tray")
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(piSelected ? providerTint("pi") : ADEColor.textMuted)
-      Text(piSelected ? "No Pi models are available yet." : "No models are currently available.")
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(piSelected
-        ? "Use Pi’s native /login or configure a Pi provider on the paired machine, then reopen the picker."
-        : "Connect a provider on the paired machine or load a local model provider, then reopen the picker.")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 28)
-      Spacer(minLength: 24)
+    ScrollView {
+      ADEEmptyStateView(
+        symbol: piSelected ? "terminal.fill" : "tray",
+        title: piSelected ? "No Pi models are available yet." : "No models are currently available.",
+        message: piSelected
+          ? "Use Pi’s native /login or configure a Pi provider on the paired machine, then reopen the picker."
+          : "Connect a provider on the paired machine or load a local model provider, then reopen the picker."
+      )
+      .padding(16)
     }
-    .frame(maxWidth: .infinity)
+    .defaultScrollAnchor(.center, for: .alignment)
   }
 
   /// The machine's saved Custom harnesses, drawn like model rows. Selecting one
@@ -934,34 +890,22 @@ struct WorkModelPickerSheet: View {
   private var customHarnessPane: some View {
     let presets = visibleHarnessPresets
     ScrollView {
-      LazyVStack(alignment: .leading, spacing: 6) {
-        if presets.isEmpty {
-          VStack(spacing: 8) {
-            WorkCustomToolMark(size: 22)
-              .opacity(0.85)
-            Text(isSearching ? "No custom harnesses match." : "No custom harnesses on this machine.")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Text("Create one on the paired machine in Settings → Custom providers.")
-              .font(.footnote)
-              .foregroundStyle(ADEColor.textSecondary)
-              .multilineTextAlignment(.center)
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.top, 28)
-          .padding(.horizontal, 24)
-        } else {
-          ADESettingsRows {
-            ForEach(presets) { preset in
-              customHarnessRow(preset)
-            }
-          }
+      if presets.isEmpty {
+        ADEEmptyStateView(
+          symbol: "slider.horizontal.3",
+          title: isSearching ? "No custom harnesses match." : "No custom harnesses on this machine.",
+          message: isSearching ? "Try a different name." : "Create one on the paired machine in Settings → Custom providers."
+        )
+        .padding(12)
+      } else {
+        ADEDividedLazyRows(items: presets, id: \.id) { preset in
+          customHarnessRow(preset)
         }
+        .adeKitCard(padding: nil)
+        .padding(12)
       }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, alignment: .leading)
     }
+    .defaultScrollAnchor(presets.isEmpty ? .center : .top, for: .alignment)
   }
 
   @ViewBuilder
@@ -990,12 +934,12 @@ struct WorkModelPickerSheet: View {
         if !preset.bound {
           Text("Set up on the machine")
             .font(.caption2)
-            .foregroundStyle(ADEColor.warning)
+            .foregroundStyle(ADEColor.warningText)
             .lineLimit(1)
         } else if isSelected {
           Image(systemName: "checkmark")
             .font(.caption.weight(.bold))
-            .foregroundStyle(ADEColor.accent)
+            .foregroundStyle(ADEColor.accentText)
         } else {
           Image(systemName: "chevron.right")
             .font(.caption2.weight(.semibold))
@@ -1018,7 +962,9 @@ struct WorkModelPickerSheet: View {
   }
 
   private var selectedModel: WorkModelOption? {
-    modelById.first(where: { workModelIdsEquivalent($0.key, selectedModelId) })?.value
+    let lookup = scoped
+    let id = selectedModelId
+    return lookup[id] ?? lookup.models.first { workModelIdsEquivalent($0.id, id) }
   }
 
   // MARK: Behavior
@@ -1137,9 +1083,9 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   /// Groups whose models the host reads from the provider itself
-  /// (`AgentChatModelCatalogRefreshProvider`); Claude and Codex always list.
+  /// (`AgentChatModelCatalogRefreshProvider`).
   static let refreshableGroupKeys = [
-    "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
+    "codex", "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 
@@ -1466,7 +1412,7 @@ struct ModelPickerRail: View {
     case .favorites:
       Image(systemName: isActive ? "star.fill" : "star")
         .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(isActive ? ADEColor.warning : ADEColor.textSecondary)
+        .foregroundStyle(isActive ? ADEColor.warningText : ADEColor.textSecondary)
     case .recents:
       Image(systemName: isActive ? "clock.fill" : "clock")
         .font(.system(size: 16, weight: .medium))
@@ -1474,7 +1420,7 @@ struct ModelPickerRail: View {
     case .free:
       Image(systemName: isActive ? "gift.fill" : "gift")
         .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(isActive ? ADEColor.success : ADEColor.textSecondary)
+        .foregroundStyle(isActive ? ADEColor.successText : ADEColor.textSecondary)
     case .providerGroup(let key, _):
       WorkProviderBareLogo(
         provider: workRailLogoProvider(for: key),
@@ -1502,18 +1448,11 @@ struct ModelPickerRail: View {
 
 // MARK: - Content pane
 
-struct ModelPickerRowGroup: Identifiable {
-  let id: String
-  let title: String?
-  let models: [WorkModelOption]
-}
-
 struct ModelPickerContentPane: View {
   let selection: ModelPickerRailSelection
   let isSearching: Bool
   let searchText: String
   let models: [WorkModelOption]
-  let groupedRows: [ModelPickerRowGroup]
   let providerTabs: [WorkModelProvider]
   let selectedProviderTabKey: String?
   let selectedModelId: String
@@ -1548,8 +1487,6 @@ struct ModelPickerContentPane: View {
   /// Locked rows look unavailable (a chat that reports to its parent), not only locked.
   var freeModelsLockDimmed = false
 
-  private var favoritesSet: Set<String> { Set(favorites) }
-
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
     return nil
@@ -1569,25 +1506,23 @@ struct ModelPickerContentPane: View {
 
   private var showsClaudeLoginAction: Bool {
     guard onClaudeLogin != nil else { return false }
-    let rows = groupedRows.flatMap(\.models)
     if case .providerGroup(let key, _) = selection {
       // The row's runtime group decides which sign-in fixes it. A Claude login
       // cannot make an OpenCode-routed row available, even when the model's
       // maker is Anthropic — and the brand rewrite made those rows report
       // "claude" as their provider.
       guard providerFamilyKey(key) == "claude" else { return false }
-      return rows.contains { !$0.isAvailable }
+      return models.contains { !$0.isAvailable }
     }
-    return rows.contains { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }
+    return models.contains { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }
   }
 
   private var showsPiLoginAction: Bool {
     guard onPiLogin != nil else { return false }
-    let rows = groupedRows.flatMap(\.models)
     if case .providerGroup(let key, _) = selection, key == "pi" {
-      return rows.contains { !$0.isAvailable }
+      return models.contains { !$0.isAvailable }
     }
-    return rows.contains {
+    return models.contains {
       !$0.isAvailable && (providerFamilyKey($0.provider) == "pi" || $0.id.lowercased().hasPrefix("pi/"))
     }
   }
@@ -1603,66 +1538,61 @@ struct ModelPickerContentPane: View {
         piLoginBanner
       }
       Divider().overlay(ADEKit.rule)
-      if groupedRows.allSatisfy({ $0.models.isEmpty }) {
+      if models.isEmpty {
         emptyState
       } else {
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 14) {
-            ForEach(groupedRows) { group in
-              VStack(alignment: .leading, spacing: 7) {
-                if let title = group.title {
-                  ADEEyebrow(title)
-                    .padding(.horizontal, 4)
-                }
-                // One kit panel per group: rows with hairlines, not a card each.
-                ADESettingsRows {
-                ForEach(group.models) { model in
-                  ModelPickerListRow(
-                    model: model,
-                    style: rowStyle,
-                    catalogGroupKey: catalogGroupKey,
-                    isSelected: workModelIdsEquivalent(model.id, selectedModelId),
-                    isFavorite: favoritesSet.contains(model.id),
-                    isBusy: isBusy,
-                    selectedReasoningEffort: selectedReasoningEffort,
-                    selectedCodexFastMode: selectedCodexFastMode,
-                fastModeAllowed: fastModeAllowed,
-                    onSelect: { onSelect(model) },
-                    onSelectReasoning: { effort in onSelectReasoning(model, effort) },
-                    onToggleFastMode: { enabled in onToggleFastMode(model, enabled) },
-                    selectedCopilotContextTier: selectedCopilotContextTier,
-                    selectedCopilotAutoTier: selectedCopilotAutoTier,
-                    copilotAutoTierPending: copilotAutoTierPending,
-                    onToggleCopilotContext: { tier in onToggleCopilotContext(model, tier) },
-                    onSelectCopilotAutoTier: { tier in onSelectCopilotAutoTier(model, tier) },
-                    onToggleFavorite: { onToggleFavorite(model.id) },
-                    onClaudeLogin: onClaudeLogin,
-                    isClaudeLoginBusy: isClaudeLoginBusy,
-                    onPiLogin: onPiLogin,
-                    isPiLoginBusy: isPiLoginBusy,
-                    lockLine: freeModelsLockLine(model),
-                    lockDimmed: freeModelsLockDimmed
-                  )
-                }
-                }
-              }
-            }
-          }
-          .padding(.horizontal, 10)
-          .padding(.vertical, 10)
-        }
+        modelList
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  private var modelList: some View {
+    let favoriteIds = Set(favorites)
+    return ScrollView {
+      // Keep each row a direct lazy child, even for a full-catalog search.
+      ADEDividedLazyRows(items: models, id: \.id) { model in
+        ModelPickerListRow(
+          model: model,
+          style: rowStyle,
+          catalogGroupKey: catalogGroupKey,
+          isSelected: workModelIdsEquivalent(model.id, selectedModelId),
+          isFavorite: favoriteIds.contains(model.id),
+          isBusy: isBusy,
+          selectedReasoningEffort: selectedReasoningEffort,
+          selectedCodexFastMode: selectedCodexFastMode,
+          fastModeAllowed: fastModeAllowed,
+          onSelect: { onSelect(model) },
+          onSelectReasoning: { effort in onSelectReasoning(model, effort) },
+          onToggleFastMode: { enabled in onToggleFastMode(model, enabled) },
+          selectedCopilotContextTier: selectedCopilotContextTier,
+          selectedCopilotAutoTier: selectedCopilotAutoTier,
+          copilotAutoTierPending: copilotAutoTierPending,
+          onToggleCopilotContext: { tier in onToggleCopilotContext(model, tier) },
+          onSelectCopilotAutoTier: { tier in onSelectCopilotAutoTier(model, tier) },
+          onToggleFavorite: { onToggleFavorite(model.id) },
+          onClaudeLogin: onClaudeLogin,
+          isClaudeLoginBusy: isClaudeLoginBusy,
+          onPiLogin: onPiLogin,
+          isPiLoginBusy: isPiLoginBusy,
+          lockLine: freeModelsLockLine(model),
+          lockDimmed: freeModelsLockDimmed
+        )
+      }
+      .adeKitCard(padding: nil)
+      .padding(12)
+    }
+    .id(isSearching)
   }
 
   @ViewBuilder
   private var providerTabStrip: some View {
     if providerTabs.count > 1 {
       ScrollView(.horizontal, showsIndicators: false) {
+        let activeKey = activeProviderTabKey
         HStack(spacing: 2) {
           ForEach(providerTabs) { provider in
-            let selected = provider.key == activeProviderTabKey
+            let selected = provider.key == activeKey
             Button {
               onSelectProviderTab(provider.key)
             } label: {
@@ -1671,7 +1601,7 @@ struct ModelPickerContentPane: View {
                 .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
-                .frame(minHeight: 28)
+                .frame(minHeight: 32)
                 .background {
                   if selected {
                     ADEKitSegmentThumb()
@@ -1745,7 +1675,7 @@ struct ModelPickerContentPane: View {
       if let claudeLoginError, !claudeLoginError.isEmpty {
         Text(claudeLoginError)
           .font(.caption)
-          .foregroundStyle(ADEColor.danger)
+          .foregroundStyle(ADEColor.dangerText)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -1798,7 +1728,7 @@ struct ModelPickerContentPane: View {
       if let piLoginError, !piLoginError.isEmpty {
         Text(piLoginError)
           .font(.caption)
-          .foregroundStyle(ADEColor.danger)
+          .foregroundStyle(ADEColor.dangerText)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -1809,27 +1739,27 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var header: some View {
-    ZStack {
-      HStack(spacing: 7) {
-        headerLeadingIcon
-        Text(headerTitle)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-      }
-
+    HStack(spacing: 8) {
+      headerLeadingIcon
+        .frame(width: 20)
+      Text(headerTitle)
+        .font(.headline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(1)
+        .accessibilityAddTraits(.isHeader)
+      Spacer(minLength: 4)
       if !models.isEmpty {
-        HStack {
-          Spacer()
-          Text("\(models.count)")
-            .font(.adeMono(11))
-            .foregroundStyle(ADEColor.textMuted)
-        }
+        Text("\(models.count)")
+          .font(.adeMono(12, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 8)
+          .frame(minHeight: 22)
+          .background(ADEKit.track, in: Capsule())
+          .fixedSize()
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.top, 10)
-    .padding(.bottom, 8)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 12)
   }
 
   @ViewBuilder
@@ -1843,7 +1773,7 @@ struct ModelPickerContentPane: View {
       case .favorites:
         Image(systemName: "star.fill")
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.warning)
+          .foregroundStyle(ADEColor.warningText)
       case .recents:
         Image(systemName: "clock.fill")
           .font(.subheadline.weight(.semibold))
@@ -1851,7 +1781,7 @@ struct ModelPickerContentPane: View {
       case .free:
         Image(systemName: "gift.fill")
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.success)
+          .foregroundStyle(ADEColor.successText)
       case .providerGroup(let key, _):
         WorkProviderBareLogo(
           provider: workRailLogoProvider(for: key),
@@ -1897,22 +1827,12 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var plainEmptyState: some View {
-    VStack(spacing: 8) {
-      Spacer(minLength: 24)
-      Image(systemName: emptyImage)
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textMuted)
-      Text(emptyTitle)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(emptyHint)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 24)
-      Spacer(minLength: 24)
+    ScrollView {
+      ADEEmptyStateView(symbol: emptyImage, title: emptyTitle, message: emptyHint)
+        .padding(12)
     }
-    .frame(maxWidth: .infinity)
+    .defaultScrollAnchor(.center, for: .alignment)
+    .scrollBounceBehavior(.basedOnSize)
   }
 
   private var emptyImage: String {
@@ -1940,7 +1860,7 @@ struct ModelPickerContentPane: View {
 
   private var emptyHint: String {
     if isSearching {
-      return "Try a different name, family, or model id."
+      return "Try a different name, family, or model ID."
     }
     switch selection {
     case .favorites:
@@ -1961,6 +1881,34 @@ struct ModelPickerContentPane: View {
 }
 
 // MARK: - Row
+
+/// The Free tag uses the text contrast token. Sponsored models keep the
+/// shared long and short labels, including the full VoiceOver description.
+@MainActor @ViewBuilder
+private func modelPickerName<Name: View>(
+  badge: WorkFreeModelBadge?, @ViewBuilder name: () -> Name
+) -> some View {
+  if let badge, badge == .adSupported {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 6) {
+        name()
+        WorkFreeModelBadgeTag(badge: badge)
+      }
+      HStack(spacing: 6) {
+        name()
+        WorkFreeModelBadgeTag(badge: badge, short: true)
+      }
+    }
+  } else {
+    HStack(spacing: 6) {
+      name()
+      if let badge {
+        ADEKitTag(text: badge.label, color: ADEColor.successText, keepsCase: true)
+          .accessibilityLabel(badge.label)
+      }
+    }
+  }
+}
 
 enum ModelPickerRowStyle {
   case compact
@@ -2060,16 +2008,9 @@ struct ModelPickerListRow: View {
       Button {
         onSelect()
       } label: {
-        Group {
-          switch style {
-          case .compact:
-            compactHeaderRow
-          case .detailed:
-            detailedHeaderRow
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
+        headerRow
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .disabled(isBusy || !model.isAvailable)
@@ -2131,73 +2072,40 @@ struct ModelPickerListRow: View {
   }
 
   @ViewBuilder
-  private var compactHeaderRow: some View {
-    HStack(alignment: .center, spacing: 8) {
-      favoriteButton
+  private var headerRow: some View {
+    let compact = style == .compact
+    let logo = rowLogoProvider
+    let badge = workFreeModelEntry(modelId: model.id)?.badge
+    let newer = workModelNewerVersionName(model.id)
+    let caption = modelCaption
+    HStack(spacing: compact ? 8 : 9) {
+      if compact { favoriteButton }
       WorkProviderBareLogo(
-        provider: rowLogoProvider,
-        fallbackSymbol: providerIcon(rowLogoProvider),
-        tint: providerTint(rowLogoProvider),
-        size: 18
+        provider: logo,
+        fallbackSymbol: providerIcon(logo),
+        tint: providerTint(logo),
+        size: compact ? 18 : 20
       )
-      VStack(alignment: .leading, spacing: 1) {
-        WorkModelNameWithFreeBadge(modelId: model.id) {
+      VStack(alignment: .leading, spacing: 3) {
+        modelPickerName(badge: badge) {
           Text(model.displayName)
             .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
             .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
             .lineLimit(1)
-          if newerVersionName != nil {
-            previousVersionTag
-          }
+          if newer != nil { previousVersionTag }
         }
-        if let modelCaption {
-          Text(modelCaption)
+        if let caption {
+          Text(caption)
             .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
+            .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
         }
-        if let lockLine {
-          lockLineView(lockLine)
-        }
+        if let lockLine { lockLineView(lockLine) }
       }
-      Spacer(minLength: 4)
+      Spacer(minLength: compact ? 4 : 6)
+      if !compact { favoriteButton }
     }
-    .accessibilityLabel(modelAccessibilityLabel)
-  }
-
-  @ViewBuilder
-  private var detailedHeaderRow: some View {
-    HStack(alignment: .center, spacing: 9) {
-      WorkProviderBareLogo(
-        provider: rowLogoProvider,
-        fallbackSymbol: providerIcon(rowLogoProvider),
-        tint: providerTint(rowLogoProvider),
-        size: 20
-      )
-      VStack(alignment: .leading, spacing: 1) {
-        WorkModelNameWithFreeBadge(modelId: model.id) {
-          Text(model.displayName)
-            .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
-            .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
-            .lineLimit(1)
-          if newerVersionName != nil {
-            previousVersionTag
-          }
-        }
-        if let modelCaption {
-          Text(modelCaption)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-        }
-        if let lockLine {
-          lockLineView(lockLine)
-        }
-      }
-      Spacer(minLength: 6)
-      favoriteButton
-    }
-    .accessibilityLabel(modelAccessibilityLabel)
+    .accessibilityLabel(modelAccessibilityLabel(badge: badge, newerVersionName: newer, modelCaption: caption))
   }
 
   private func lockLineView(_ line: String) -> some View {
@@ -2212,11 +2120,6 @@ struct ModelPickerListRow: View {
     .foregroundStyle(ADEColor.textSecondary)
   }
 
-  /// An older version of a model the provider has replaced (ADE-300).
-  private var newerVersionName: String? {
-    workModelNewerVersionName(model.id)
-  }
-
   /// The quiet tag beside an older version's name.
   private var previousVersionTag: some View {
     ADEKitTag(text: "Previous", tone: .neutral, keepsCase: true)
@@ -2224,15 +2127,12 @@ struct ModelPickerListRow: View {
       .accessibilityHidden(true)
   }
 
-  /// A free model's badge, wherever the row shows.
-  private var freeEntry: WorkFreeModelEntry? {
-    workFreeModelEntry(modelId: model.id)
-  }
-
-  private var modelAccessibilityLabel: String {
+  private func modelAccessibilityLabel(
+    badge: WorkFreeModelBadge?, newerVersionName: String?, modelCaption: String?
+  ) -> String {
     [
       model.displayName,
-      freeEntry?.badge.label,
+      badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },
       modelCaption,
       lockLine,
@@ -2298,7 +2198,7 @@ struct ModelPickerListRow: View {
     } label: {
       Image(systemName: isFavorite ? "star.fill" : "star")
         .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(isFavorite ? ADEColor.warning : ADEColor.textMuted.opacity(0.7))
+        .foregroundStyle(isFavorite ? ADEColor.warningText : ADEColor.textMuted)
         .frame(width: 30, height: 30)
         .contentShape(Rectangle())
     }
@@ -2311,8 +2211,9 @@ struct ModelPickerListRow: View {
     let normalizedCurrent = selectedReasoningEffort
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
+    let dense = tiers.count >= 5
     ScrollView(.horizontal, showsIndicators: false) {
-      HStack(spacing: 2) {
+      HStack(spacing: dense ? 1 : 2) {
         ForEach(tiers, id: \.self) { tier in
           let normalized = tier.lowercased()
           let isActiveTier = normalized == normalizedCurrent
@@ -2321,11 +2222,11 @@ struct ModelPickerListRow: View {
             onSelectReasoning(normalized)
           } label: {
             Text(reasoningLabel(for: tier))
-              .font(.system(size: 12.5, weight: isActiveTier ? .semibold : .medium))
-              .foregroundStyle(isActiveTier ? ADEColor.textPrimary : ADEColor.textSecondary)
+              .font(.system(size: dense ? 11.5 : 12.5, weight: isActiveTier ? .semibold : .medium))
+              .foregroundStyle(isActiveTier ? ADEColor.accentText : ADEColor.textSecondary)
               .lineLimit(1)
-              .padding(.horizontal, 11)
-              .frame(minHeight: 28)
+              .padding(.horizontal, dense ? 8 : 11)
+              .frame(minHeight: 32)
               .background {
                 if isActiveTier {
                   ADEKitSegmentThumb()
@@ -2341,6 +2242,8 @@ struct ModelPickerListRow: View {
       }
       .adeKitSegmentTrack()
     }
+    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
   }
 
   @ViewBuilder
@@ -2359,11 +2262,11 @@ struct ModelPickerListRow: View {
             } label: {
               Text(option.label)
                 .font(.system(size: 12.5, weight: isActiveTier ? .semibold : .medium))
-                .foregroundStyle(isActiveTier ? ADEColor.textPrimary : ADEColor.textSecondary)
+                .foregroundStyle(isActiveTier ? ADEColor.accentText : ADEColor.textSecondary)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .frame(minHeight: 28)
+                .frame(minHeight: 32)
                 .background(isActiveTier ? ADEColor.accent.opacity(0.14) : Color.clear, in: Capsule())
                 .opacity(option.enabled ? 1 : 0.4)
             }
@@ -2407,7 +2310,7 @@ struct ModelPickerListRow: View {
             longContextWindow: model.longContextWindow
           ))
             .font(.system(size: 12.5, weight: isActiveTier ? .semibold : .medium))
-            .foregroundStyle(isActiveTier ? ADEColor.textPrimary : ADEColor.textSecondary)
+            .foregroundStyle(isActiveTier ? ADEColor.accentText : ADEColor.textSecondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(isActiveTier ? ADEColor.accent.opacity(0.14) : Color.clear, in: Capsule())
@@ -2447,7 +2350,7 @@ struct ModelPickerListRow: View {
         HStack(spacing: 6) {
           Image(systemName: "infinity")
             .font(.caption.weight(.bold))
-            .foregroundStyle(isPersistentActive ? ADEColor.warning : ADEColor.textMuted)
+            .foregroundStyle(isPersistentActive ? ADEColor.warningText : ADEColor.textSecondary)
           Text("Persistent")
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
@@ -2474,10 +2377,10 @@ struct ModelPickerListRow: View {
       HStack(spacing: 7) {
         Image(systemName: "bolt.fill")
           .font(.caption.weight(.bold))
-          .foregroundStyle(selectedCodexFastMode ? ADEColor.warning : ADEColor.textMuted)
+          .foregroundStyle(selectedCodexFastMode ? ADEColor.warningText : ADEColor.textSecondary)
         Text("Fast mode")
           .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(ADEColor.textPrimary)
+          .foregroundStyle(selectedCodexFastMode ? ADEColor.warningText : ADEColor.textPrimary)
       }
     }
     .toggleStyle(.switch)
@@ -2495,7 +2398,7 @@ struct ModelPickerListRow: View {
     } icon: {
       Image(systemName: "person.3.fill")
         .font(.caption2.weight(.semibold))
-        .foregroundStyle(ADEColor.warning)
+        .foregroundStyle(ADEColor.warningText)
     }
     .accessibilityLabel("Ultra delegates to multiple agents and can use limits faster")
   }
@@ -2529,59 +2432,76 @@ struct ModelPickerCurrentModelBar: View {
   }
 
   private var info: some View {
-    HStack(spacing: 9) {
+    let badge = model.flatMap { workFreeModelEntry(modelId: $0.id)?.badge }
+    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts }
+    let name = VStack(alignment: .leading, spacing: 3) {
+      ADEEyebrow("Current model")
+      modelPickerName(badge: badge) {
+        Text(model?.displayName ?? "Pick a model")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+      }
+      if let caption {
+        Text(caption)
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+      }
+    }
+    return HStack(spacing: 9) {
       WorkProviderBareLogo(
         provider: logoProvider,
         fallbackSymbol: providerIcon(logoProvider),
         tint: providerTint(logoProvider),
         size: 18
       )
-
-      VStack(alignment: .leading, spacing: 2) {
-        ADEEyebrow("Current model")
-        WorkModelNameWithFreeBadge(modelId: model?.id) {
-          Text(model?.displayName ?? "Pick a model")
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) {
+          name
+          Spacer(minLength: 0)
+          statusBadges
         }
-        if let model, let modelCaption = workPiModelContextLabel(for: model) ?? model.copilotFacts {
-          Text(modelCaption)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+        VStack(alignment: .leading, spacing: 5) {
+          name
+          statusBadges
         }
       }
-
-      Spacer(minLength: 6)
-
-      HStack(spacing: 6) {
-        Text(reasoningLabel)
-          .font(.caption2.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-
-        HStack(spacing: 3) {
-          Image(systemName: "bolt.fill")
-            .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(fastModeEnabled ? ADEColor.warning : ADEColor.textMuted)
-          Text(fastModeStatusLabel)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(fastModeEnabled ? ADEColor.warning : ADEColor.textMuted)
-        }
-      }
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
       [
         "Current model \(model?.displayName ?? "none")",
-        model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts },
+        caption,
         "reasoning \(reasoningLabel)",
         fastModeAccessibilityLabel,
       ]
       .compactMap { $0 }
       .joined(separator: ", ")
     )
+  }
+
+  private var statusBadges: some View {
+    HStack(spacing: 5) {
+      Text(reasoningLabel)
+        .foregroundStyle(ADEColor.accentText)
+        .padding(.horizontal, 7)
+        .frame(minHeight: 22)
+        .background(ADEColor.accent.opacity(0.1), in: Capsule())
+
+      HStack(spacing: 3) {
+        Image(systemName: "bolt.fill")
+          .font(.system(size: 10, weight: .bold))
+        Text(fastModeStatusLabel)
+      }
+      .foregroundStyle(fastModeEnabled ? ADEColor.warningText : ADEColor.textSecondary)
+      .padding(.horizontal, 7)
+      .frame(minHeight: 22)
+      .background(fastModeEnabled ? ADEColor.warning.opacity(0.1) : ADEKit.track, in: Capsule())
+    }
+    .font(.caption2.weight(.semibold))
+    .lineLimit(1)
   }
 
   private var fastModeStatusLabel: String {

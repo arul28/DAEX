@@ -12,6 +12,7 @@
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
 import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, withoutPhoneProviderNames, type CloudPhoneNomacTunnelAccess } from "./contract";
+import { sha256Hex } from "../sinkUtils";
 import { fail } from "./http";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";
@@ -49,9 +50,29 @@ export function phoneLabelFor(userId: string, slot = CLOUD_PHONE_DEFAULT_SLOT): 
   return /^[A-Za-z0-9._:@-]{1,64}$/.test(label) ? label : null;
 }
 
+/**
+ * Bounded NoMac label for an ADE account + slot: uses `ade:<userId>` / `ade:<userId>:<slot>` when it fits
+ * NoMac's 64-char cap, and falls back to a deterministic bounded hash `ade:s:<32-hex>[:<slot>]` (<= 55 chars)
+ * so long account IDs with valid slot names stay usable.
+ */
+export async function resolvedPhoneLabelFor(userId: string, slot = CLOUD_PHONE_DEFAULT_SLOT): Promise<string | null> {
+  const direct = phoneLabelFor(userId, slot);
+  if (direct) return direct;
+  if (!userId || !CLOUD_PHONE_SLOT_PATTERN.test(slot)) return null;
+  const hash = (await sha256Hex(userId)).slice(0, 32);
+  const bounded = slot === CLOUD_PHONE_DEFAULT_SLOT ? `ade:s:${hash}` : `ade:s:${hash}:${slot}`;
+  return /^[A-Za-z0-9._:@-]{1,64}$/.test(bounded) ? bounded : null;
+}
+
+/** Whether a NoMac label uses the bounded hashed account form (`ade:s:<32-hex>...`). */
+export function isHashedPhoneLabel(label: unknown): boolean {
+  return typeof label === "string" && /^ade:s:[0-9a-f]{32}(?::[a-z0-9_-]{1,16})?$/.test(label);
+}
+
 /** Splits a NoMac label (`ade:<userId>` or `ade:<userId>:<slot>`) into its ADE account and slot. */
 export function parsePhoneLabel(label: unknown): { userId: string; slot: string } | null {
   if (typeof label !== "string" || !label.startsWith("ade:") || label.length <= 4) return null;
+  if (isHashedPhoneLabel(label)) return null;
   const rest = label.slice(4);
   const colon = rest.lastIndexOf(":");
   if (colon > 0) {
@@ -212,7 +233,10 @@ export const NOMAC_PHONE: PhoneProviderServer = {
   stopFailedEvent: "cloud.phone_stop_failed.",
   toolchain: () => ({ ...NOMAC_TOOLCHAIN }),
 
-  async start(env, { userId, label, slot, device, minutes, lastPhoneId, now }) {
+  async start(env, { userId, label, slot, device, minutes, lastPhoneId, now, idempotencyKey }) {
+    if (!label) {
+      return fail("phone_unavailable", "The DAEX Cloud iPhone can't be used with this account.", 400);
+    }
     const answer = await nomac(env, "POST", "/api/v1/simulator/sessions", {
       label,
       reuse: true,
@@ -222,8 +246,8 @@ export const NOMAC_PHONE: PhoneProviderServer = {
         idle_timeout_seconds: CLOUD_PHONE_IDLE_SECONDS,
         spend_cap_microunits: String(minutes * NOMAC_MICROS_PER_MINUTE),
       },
-      // A retry of this start reaches the same phone; a start after that phone (a stop, then start) or on another slot is a new one.
-    }, `ade-phone-${userId}-${slot}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`);
+      // A retry of this start reaches the same phone via the reservation's stable idempotency key.
+    }, idempotencyKey ?? `ade-phone-${userId}-${slot}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`);
     const session = sessionOf(answer.body?.session);
     // A success it couldn't read may have made a phone: answered as unknown (502), never as a refusal.
     if (answer.status < 400 && !session) return providerFailure("cloud.phone_start_failed", { status: 502, body: null }, userId);
@@ -231,12 +255,27 @@ export const NOMAC_PHONE: PhoneProviderServer = {
     return { session, reused: answer.body?.reused === true };
   },
 
-  async extend(env, _userId, phoneId, minutes) {
+  async extend(env, _userId, phoneId, minutes, idempotencyKey) {
     const answer = await nomac(env, "POST", `/api/v1/simulator/sessions/${encodeURIComponent(phoneId)}/extend`, {
       minutes: Math.max(1, Math.min(360, Math.round(minutes))),
-    }).catch((): NomacAnswer => ({ status: 504, body: null }));
+    }, idempotencyKey).catch((): NomacAnswer => ({ status: 504, body: null }));
     if (answer.status >= 200 && answer.status < 300) {
-      return { ok: true, session: sessionOf(answer.body?.session) };
+      // Require an explicit positive acknowledgment or validated matching live session; reject empty/false/mismatched 2xx bodies (#7).
+      if (!answer.body || answer.body.error != null || answer.body.ok === false || answer.body.success === false || answer.body.extended === false) {
+        return { ok: false, status: 502, code: "invalid_response" };
+      }
+      const parsedSession = sessionOf(answer.body.session);
+      if (parsedSession && parsedSession.id !== phoneId) {
+        return { ok: false, status: 502, code: "invalid_response" };
+      }
+      const hasPositiveAck = answer.body.ok === true
+        || answer.body.success === true
+        || answer.body.extended === true
+        || Boolean(parsedSession && LIVE_STATES.has(parsedSession.state));
+      if (!hasPositiveAck) {
+        return { ok: false, status: 502, code: "invalid_response" };
+      }
+      return { ok: true, session: parsedSession };
     }
     const { code } = errorOf(answer);
     if (code === "session_at_longest") {
@@ -319,11 +358,12 @@ export async function nomacSignatureValid(secret: string, header: string | null,
 
 /**
  * An account's deletion at NoMac: its live phones stop, and NoMac forgets what
- * it kept for the label (saved states, replays, workspace). Throws while NoMac
- * can't finish (it still saves the last phone's replay), so the deletion is
- * retried.
+ * it kept for the label (saved states, replays, workspace). Returns `"deleted"`
+ * when NoMac confirmed label deletion (2xx) or `"not_found"` (404) so callers
+ * with an in-flight start can keep a durable retry obligation until the start
+ * window expires. Throws on transient/list/stop/delete errors so deletion retries.
  */
-export async function forgetNomacLabel(env: Pick<CloudEnv, "NOMAC_API_KEY">, label: string): Promise<void> {
+export async function forgetNomacLabelDetailed(env: Pick<CloudEnv, "NOMAC_API_KEY">, label: string): Promise<"deleted" | "not_found"> {
   const listed = await nomac(env, "GET", `/api/v1/simulator/sessions?${new URLSearchParams({ label, limit: "100" }).toString()}`);
   // Unread is not "none": the deletion is tried again rather than leaving a phone or its data behind.
   if (listed.status !== 200) throw new Error(`phone_list_${errorOf(listed).code}`);
@@ -335,5 +375,11 @@ export async function forgetNomacLabel(env: Pick<CloudEnv, "NOMAC_API_KEY">, lab
   }
   // The label goes whether or not a phone is listed: its saved states, replays and workspace outlive the phones.
   const answer = await nomac(env, "DELETE", `/api/v1/simulator/labels/${encodeURIComponent(label)}`);
-  if (answer.status >= 400 && answer.status !== 404) throw new Error(`phone_label_delete_${errorOf(answer).code}`);
+  if (answer.status === 404) return "not_found";
+  if (answer.status >= 400) throw new Error(`phone_label_delete_${errorOf(answer).code}`);
+  return "deleted";
+}
+
+export async function forgetNomacLabel(env: Pick<CloudEnv, "NOMAC_API_KEY">, label: string): Promise<void> {
+  await forgetNomacLabelDetailed(env, label);
 }

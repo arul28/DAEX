@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { compareAgentEffectFingerprints } from "./agentObservation";
+import { AGENT_DOM_COLLECTOR_FUNCTION, compareAgentEffectFingerprints } from "./agentObservation";
 import {
   agentActionEffect,
   agentActionTargetForTrace,
   agentDomEffectFingerprint,
   createAgentActionEffectTracker,
+  noteAgentActionAfterInputState,
   noteAgentActionBaseline,
   agentElementLocatePayload,
   agentHasElementTarget,
@@ -181,5 +182,217 @@ describe("action effect", () => {
       .toEqual({ status: "not_checked", reason: "no observation was taken after the action" });
     expect(agentActionEffect(tracker, { action: "click", observed: true, after: snapshot() }))
       .toEqual({ status: "not_checked", reason: "DAEX could not read the page before the action" });
+  });
+
+  it("confirms redacted/isolated input changes via private before/after comparison without leaking values or digests", () => {
+    const passwordField = {
+      index: 1,
+      tagName: "input",
+      role: "textbox",
+      label: "Password",
+      value: null,
+      selector: "input#pw",
+      frame,
+    };
+    const dom = {
+      url: "https://app.test/login",
+      title: "Sign in",
+      capturedAt: "2026-09-24T00:00:00.000Z",
+      viewport: { x: 0, y: 0, width: 1280, height: 800 },
+      scroll: { x: 0, y: 0 },
+      elementCount: 1,
+      elements: [passwordField],
+      focusKey: "input|||Password|input#pw",
+      textKey: "deadbeef:7",
+    };
+
+    const tracker = createAgentActionEffectTracker({ inputProbeSalt: "salt-1" });
+    noteAgentActionBaseline(tracker, {
+      snapshot: dom,
+      inputState: { elementKey: "input|||Password|input#pw", valueDigest: "aaaabbbb11112222" },
+    });
+    expect(tracker.beforeInputState).toEqual({
+      elementKey: "input|||Password|input#pw",
+      valueDigest: "aaaabbbb11112222",
+    });
+
+    const changed = noteAgentActionAfterInputState(tracker, {
+      snapshot: dom,
+      inputState: { elementKey: "input|||Password|input#pw", valueDigest: "ccccdddd33334444" },
+    });
+    expect(changed).toBe(true);
+    // Ephemeral digest is cleared immediately after the boolean comparison.
+    expect(tracker.beforeInputState).toBeNull();
+
+    const normalizedAfter = normalizeAgentDomSnapshot(dom)!;
+    expect("inputState" in normalizedAfter).toBe(false);
+    const effect = agentActionEffect(tracker, { action: "typeText", observed: true, after: normalizedAfter });
+    expect(effect).toEqual({ status: "observed", reason: "the input value changed" });
+
+    // Unchanged digest or mismatched elementKey must NOT produce a false positive.
+    const sameTracker = createAgentActionEffectTracker({ inputProbeSalt: "salt-2" });
+    noteAgentActionBaseline(sameTracker, {
+      snapshot: dom,
+      inputState: { elementKey: "input|||Password|input#pw", valueDigest: "aaaabbbb11112222" },
+    });
+    expect(noteAgentActionAfterInputState(sameTracker, {
+      snapshot: dom,
+      inputState: { elementKey: "input|||Password|input#pw", valueDigest: "aaaabbbb11112222" },
+    })).toBe(false);
+    expect(agentActionEffect(sameTracker, { action: "typeText", observed: true, after: normalizedAfter }))
+      .toEqual({ status: "unconfirmed", reason: "nothing on screen changed" });
+
+    const mismatchTracker = createAgentActionEffectTracker({ inputProbeSalt: "salt-3" });
+    noteAgentActionBaseline(mismatchTracker, {
+      snapshot: dom,
+      inputState: { elementKey: "shadow:x-field#a>>input||||input", valueDigest: "aaaabbbb11112222" },
+    });
+    expect(noteAgentActionAfterInputState(mismatchTracker, {
+      snapshot: dom,
+      inputState: { elementKey: "shadow:x-field#b>>input||||input", valueDigest: "ccccdddd33334444" },
+    })).toBe(false);
+  });
+
+  it("evaluates the in-page collector privately for password, vault-filled, contenteditable, and shadow-DOM inputs", () => {
+    type FakeNode = {
+      nodeType: number;
+      tagName: string;
+      localName: string;
+      id?: string;
+      type?: string;
+      value?: string;
+      checked?: boolean;
+      isContentEditable?: boolean;
+      textContent: string;
+      innerText: string;
+      parentElement: FakeNode | null;
+      children: FakeNode[];
+      ownerDocument?: unknown;
+      shadowRoot?: { activeElement: FakeNode | null; querySelectorAll: () => FakeNode[]; host?: FakeNode };
+      attrs: Record<string, string>;
+      getAttribute: (name: string) => string | null;
+      hasAttribute: (name: string) => boolean;
+      matches: () => boolean;
+      closest: () => FakeNode | null;
+      getBoundingClientRect: () => { x: number; y: number; left: number; top: number; right: number; bottom: number; width: number; height: number };
+      getRootNode: () => unknown;
+      focus?: () => void;
+      select?: () => void;
+      dispatchEvent: () => boolean;
+    };
+
+    const runCollector = (activeNode: FakeNode, payload: Record<string, unknown>, extraNodes: FakeNode[] = []) => {
+      const body = { innerText: "Sign in", nodeType: 1, tagName: "BODY" };
+      const documentElement = { nodeType: 1, tagName: "HTML" };
+      const fakeDoc = {
+        readyState: "complete",
+        title: "Sign in",
+        body,
+        documentElement,
+        activeElement: activeNode,
+        querySelectorAll: (sel: string) => (sel === "*" ? extraNodes : sel.includes("input") ? [activeNode] : []),
+        querySelector: () => activeNode,
+        getElementById: () => null,
+        elementFromPoint: () => activeNode,
+      };
+      activeNode.ownerDocument = fakeDoc;
+      for (const n of extraNodes) n.ownerDocument = fakeDoc;
+      const fakeWin = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        scrollX: 0,
+        scrollY: 0,
+        getComputedStyle: () => ({ display: "block", visibility: "visible", pointerEvents: "auto", opacity: "1" }),
+      };
+      const fakeLocation = { href: "https://app.test/login" };
+      const fakeNodeCtor = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+      const fakeElementCtor = class {};
+      const fakeEventCtor = class { constructor(public type: string) {} };
+      const runner = new Function(
+        "document",
+        "window",
+        "location",
+        "Node",
+        "Element",
+        "InputEvent",
+        "Event",
+        "NodeFilter",
+        "arg",
+        `return (${AGENT_DOM_COLLECTOR_FUNCTION})(arg);`,
+      );
+      return runner(fakeDoc, fakeWin, fakeLocation, fakeNodeCtor, fakeElementCtor, fakeEventCtor, fakeEventCtor, {}, payload) as Record<string, unknown>;
+    };
+
+    const makeEl = (overrides: Partial<FakeNode> & { tagName: string; attrs?: Record<string, string> }): FakeNode => {
+      const attrs = overrides.attrs ?? {};
+      const node: FakeNode = {
+        nodeType: 1,
+        localName: overrides.tagName.toLowerCase(),
+        textContent: "",
+        innerText: "",
+        parentElement: null,
+        children: [],
+        attrs,
+        getAttribute: (name: string) => (name in attrs ? attrs[name]! : null),
+        hasAttribute: (name: string) => name in attrs,
+        matches: () => true,
+        closest: () => null,
+        getBoundingClientRect: () => ({ x: 10, y: 20, left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 }),
+        getRootNode: () => node.ownerDocument,
+        dispatchEvent: () => true,
+        ...overrides,
+      };
+      return node;
+    };
+
+    // 1. Password input: snapshot redacts value, private digest reflects transition without leaking value.
+    const typedValue = "example-passphrase";
+    const pw = makeEl({ tagName: "INPUT", id: "pw", type: "password", value: "", attrs: { "aria-label": "Password" } });
+    const salt = "ephemeral-salt-abc";
+    const beforePw = runCollector(pw, { inputProbeSalt: salt });
+    pw.value = typedValue;
+    const afterPw = runCollector(pw, { inputProbeSalt: salt });
+
+    expect(JSON.stringify(beforePw)).not.toContain(typedValue);
+    expect(JSON.stringify(afterPw)).not.toContain(typedValue);
+    const snapAfter = normalizeAgentDomSnapshot(afterPw.snapshot)!;
+    expect(snapAfter.elements[0]?.value).toBeNull();
+    expect("inputState" in snapAfter).toBe(false);
+
+    const tracker = createAgentActionEffectTracker({ inputProbeSalt: salt });
+    noteAgentActionBaseline(tracker, beforePw);
+    expect(noteAgentActionAfterInputState(tracker, afterPw)).toBe(true);
+    expect(agentActionEffect(tracker, { action: "typeText", observed: true, after: snapAfter }))
+      .toEqual({ status: "observed", reason: "the input value changed" });
+
+    // 2. Contenteditable child resolves to its editable root and detects edits.
+    const editorRoot = makeEl({ tagName: "DIV", id: "composer", isContentEditable: true, textContent: "Hello" });
+    const editorChild = makeEl({ tagName: "SPAN", isContentEditable: true, textContent: "Hello", parentElement: editorRoot });
+    const beforeCe = runCollector(editorChild, { inputProbeSalt: salt });
+    editorRoot.textContent = "Hello world";
+    const afterCe = runCollector(editorChild, { inputProbeSalt: salt });
+    const ceTracker = createAgentActionEffectTracker({ inputProbeSalt: salt });
+    noteAgentActionBaseline(ceTracker, beforeCe);
+    expect(noteAgentActionAfterInputState(ceTracker, afterCe)).toBe(true);
+
+    // 3. Sibling shadow-DOM hosts disambiguate identical inner password inputs.
+    const shadowInputA = makeEl({ tagName: "INPUT", type: "password", value: "a" });
+    const hostA = makeEl({ tagName: "X-FIELD", id: "first" });
+    const shadowRootA = { activeElement: shadowInputA, querySelectorAll: () => [], host: hostA };
+    hostA.shadowRoot = shadowRootA;
+    shadowInputA.getRootNode = () => shadowRootA;
+
+    const shadowInputB = makeEl({ tagName: "INPUT", type: "password", value: "b" });
+    const hostB = makeEl({ tagName: "X-FIELD", id: "second" });
+    const shadowRootB = { activeElement: shadowInputB, querySelectorAll: () => [], host: hostB };
+    hostB.shadowRoot = shadowRootB;
+    shadowInputB.getRootNode = () => shadowRootB;
+
+    const stateA = runCollector(hostA, { inputProbeSalt: salt });
+    const stateB = runCollector(hostB, { inputProbeSalt: salt });
+    expect((stateA.inputState as { elementKey: string }).elementKey).toContain("shadow:x-field#first>>");
+    expect((stateB.inputState as { elementKey: string }).elementKey).toContain("shadow:x-field#second>>");
+    expect((stateA.inputState as { elementKey: string }).elementKey)
+      .not.toBe((stateB.inputState as { elementKey: string }).elementKey);
   });
 });

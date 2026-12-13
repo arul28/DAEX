@@ -459,8 +459,8 @@ struct WorkProofActionThumbnail: View {
        let artifact = citations.artifactsById[artifactId] ?? citations.lookup?(artifactId),
        workArtifactIsImage(artifact) || workArtifactIsVideo(artifact) {
       media(artifact, content: citations.content[artifactId])
-        .task(id: artifactId) {
-          if citations.content[artifactId] == nil { await citations.load(artifact, .preview) }
+        .task(id: "\(artifactId)|\(artifact.uri)") {
+          await citations.load(artifact, .preview)
         }
         .fullScreenCover(isPresented: $viewerOpen) {
           WorkProofViewer(

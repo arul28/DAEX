@@ -67,12 +67,13 @@ const RETRY_WHILE_BUSY_MS = 15_000;
 const MIN_IDLE_RELEASE_INTERVAL_MS = 10 * 60_000;
 /**
  * How long a finished chat keeps its provider process once nobody is
- * connected. Long enough for a window reload or a phone reconnect to come back
- * first; short enough that 60 s after the app quits, no idle agent is left.
+ * connected. Long enough for a window reload, rapid desktop relaunch, or phone
+ * reconnect to come back first; short enough that idle 150-500 MB provider
+ * processes are reclaimed promptly once unattended.
  */
-const UNATTENDED_AGENT_IDLE_MS = 30_000;
+const UNATTENDED_AGENT_IDLE_MS = 15_000;
 /** How often the unattended release looks again while a chat still runs. */
-const UNATTENDED_AGENT_RECHECK_MS = 15_000;
+const UNATTENDED_AGENT_RECHECK_MS = 10_000;
 /** `ADE_BRAIN_IDLE_MEMORY_RELEASE=0` turns stage 2 off, for a comparison run. */
 const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
 
@@ -210,7 +211,14 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
         kept += 1;
       }
     }
-    if (released > 0) machineLogger()?.info("brain.unattended_agents_released", { released, kept });
+    if (released > 0) {
+      machineLogger()?.info("brain.unattended_agents_released", { released, kept });
+      // Provider teardown frees runtime closures/buffers after Stage 2 may
+      // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
+        releaseIdleMemory(runtimes);
+      }
+    }
     // Look again while a project can still run a chat: the pass above also
     // frees a shared provider process (an OpenCode server, an ACP agent) that
     // the released chats held, and one released at the end of its hold goes at

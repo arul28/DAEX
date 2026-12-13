@@ -15,54 +15,49 @@ struct PhoneUpdateBlockedScreen: View {
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
 
   var body: some View {
-    ZStack {
-      ADEColor.pageBackground.ignoresSafeArea()
-      ScrollView {
-        VStack(spacing: 20) {
-          Image(systemName: "arrow.down.app.fill")
-            .font(.system(size: 52, weight: .regular))
-            .foregroundStyle(ADEColor.accent)
-            .accessibilityHidden(true)
-          VStack(spacing: 10) {
-            Text("Update \(Brand.name) to keep working")
-              .font(.title2.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-              .multilineTextAlignment(.center)
-            Text("This version of \(Brand.name) is no longer supported. Your work on your computers and in \(Brand.cloudName) is saved.")
-              .font(.body)
-              .foregroundStyle(ADEColor.textSecondary)
-              .multilineTextAlignment(.center)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          HStack(spacing: 10) {
-            Text(requirement.currentLabel)
-              .foregroundStyle(ADEColor.textSecondary)
-            Image(systemName: "arrow.right")
-              .foregroundStyle(ADEColor.textMuted)
-              .accessibilityHidden(true)
-            Text(requirement.requiredLabel)
-              .foregroundStyle(ADEColor.textPrimary)
-          }
-          .font(.adeMono(14))
-          .padding(.horizontal, 14)
-          .padding(.vertical, 8)
-          .background(ADEKit.track, in: Capsule(style: .continuous))
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("You have \(requirement.currentLabel). \(Brand.name) needs \(requirement.requiredLabel).")
-          Button(requirement.buttonTitle) {
-            UIApplication.shared.open(requirement.updateURL)
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .padding(.top, 6)
+    HubCenteredPage(maxWidth: 424, spacing: 20) {
+      VStack(spacing: 20) {
+        Image(systemName: "arrow.down.app.fill")
+          .font(.system(size: 52, weight: .regular))
+          .foregroundStyle(ADEColor.accent)
+          .accessibilityHidden(true)
+        VStack(spacing: 10) {
+          Text("Update \(Brand.name) to keep working")
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .multilineTextAlignment(.center)
+          Text("This version of \(Brand.name) is no longer supported. Your work on your computers and in \(Brand.cloudName) is saved.")
+            .font(.body)
+            .foregroundStyle(ADEColor.textSecondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 40)
-        .frame(maxWidth: 480)
-        .frame(maxWidth: .infinity)
-        .containerRelativeFrame(.vertical, alignment: .center)
       }
-      .scrollBounceBehavior(.basedOnSize)
+    } actions: {
+      VStack(spacing: 20) {
+        HStack(spacing: 10) {
+          Text(requirement.currentLabel)
+            .foregroundStyle(ADEColor.textSecondary)
+          Image(systemName: "arrow.right")
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+          Text(requirement.requiredLabel)
+            .foregroundStyle(ADEColor.textPrimary)
+        }
+        .font(.adeMono(14))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(ADEKit.track, in: Capsule(style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("You have \(requirement.currentLabel). \(Brand.name) needs \(requirement.requiredLabel).")
+        Button(requirement.buttonTitle) {
+          UIApplication.shared.open(requirement.updateURL)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+        .padding(.top, 6)
+      }
     }
+    .adeAtmosphericBackground(.ambient)
     .preferredColorScheme((ADEColorSchemeChoice(rawValue: colorSchemeRaw) ?? .system).preferredColorScheme)
     .accessibilityElement(children: .contain)
     .accessibilityAddTraits(.isModal)
@@ -156,42 +151,37 @@ struct MachineVersionBlockScreen: View {
   @State private var cloudResult: (ok: Bool, message: String)?
 
   var body: some View {
-    ZStack {
-      ADEColor.pageBackground.opacity(0.97)
-        .ignoresSafeArea()
-      ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
-          Button {
-            syncService.showProjectHub()
-          } label: {
-            Label("Machines", systemImage: "chevron.left")
-              .font(.subheadline.weight(.semibold))
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(ADEColor.accent)
-          card
+    HubCenteredPage(maxWidth: 516, spacing: 18) {
+      VStack(alignment: .leading, spacing: 14) {
+        Button {
+          syncService.showProjectHub()
+        } label: {
+          Label("Machines", systemImage: "chevron.left")
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(20)
-        .frame(maxWidth: 560, alignment: .leading)
-        .frame(maxWidth: .infinity)
-      }
-    }
-    .accessibilityElement(children: .contain)
-  }
+        .buttonStyle(.plain)
+        .foregroundStyle(ADEColor.accentText)
 
-  private var card: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Image(systemName: "arrow.triangle.2.circlepath")
-        .font(.system(size: 22, weight: .semibold))
-        .foregroundStyle(ADEColor.accent)
-        .accessibilityHidden(true)
-      Text("\(block.machineName) runs an old version of \(Brand.name) (\(block.requirement.currentVersion) → \(block.requirement.targetVersion)). Update it to keep working on it. Its lanes, chats and work are saved.")
-        .font(.body)
-        .foregroundStyle(ADEColor.textPrimary)
-        .fixedSize(horizontal: false, vertical: true)
-      remedy
+        Image(systemName: "arrow.triangle.2.circlepath")
+          .font(.title.weight(.semibold))
+          .foregroundStyle(ADEColor.accent)
+          .accessibilityHidden(true)
+        Text("\(block.machineName) runs an old version of \(Brand.name) (\(block.requirement.currentVersion) → \(block.requirement.targetVersion)). Update it to keep working on it. Its lanes, chats and work are saved.")
+          .font(.body)
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    } actions: {
+      VStack(alignment: .leading, spacing: 12) {
+        remedy
+      }
+      .adeKitCard()
     }
-    .adeKitCard()
+    .adeAtmosphericBackground(.ambient)
+    .accessibilityElement(children: .contain)
   }
 
   @ViewBuilder
@@ -236,7 +226,7 @@ struct MachineVersionBlockScreen: View {
     }
     if !sending, status?.inFlight != true {
       Button("Update & restart") { updates.request([target], origin: FocusedMachineUpdateGate.updateOrigin) }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         .padding(.top, 4)
     }
   }
@@ -259,7 +249,7 @@ struct MachineVersionBlockScreen: View {
           Text(cloudUpdating ? "Starting the update…" : "Update & restart")
         }
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       .disabled(cloudUpdating)
       .padding(.top, 4)
     }

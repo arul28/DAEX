@@ -579,9 +579,21 @@ export function createPushRelayClient(args: {
         }).finally(() => clearTimeout(timeout));
         let parsed: Record<string, unknown> | null = null;
         try {
-          const value: unknown = await response.json();
-          parsed = isRecord(value) ? value : null;
-        } catch {
+          if (typeof response.text === "function") {
+            const rawText = await response.text();
+            if (rawText.trim().length > 0) {
+              const value: unknown = JSON.parse(rawText);
+              parsed = isRecord(value) ? value : null;
+            }
+          } else {
+            const value: unknown = await response.json();
+            parsed = isRecord(value) ? value : null;
+          }
+        } catch (parseError) {
+          if (deadline.signal.aborted) throw deadlineError();
+          if (response.ok) {
+            throw new PushRelayUnreachableError("invalid_response", { cause: parseError });
+          }
           parsed = null;
         }
         // A body cut off by the deadline is not an empty answer.
@@ -1355,7 +1367,10 @@ export function createPushRelayClient(args: {
       if (result.status === 409) {
         return readStaleDelete("deleteAccountSetting", result.body, decodeAccountSettingRecord);
       }
-      return result.body.deleted === true;
+      if (typeof result.body.deleted !== "boolean") {
+        throw new PushRelayUnreachableError("invalid_response");
+      }
+      return result.body.deleted;
     },
 
     /**
@@ -1398,8 +1413,12 @@ export function createPushRelayClient(args: {
       });
       if (!result.asked) return null;
       const results = decodeAccountWriteResults(result.body.results, items.length, decodeAccountVaultItem);
+      const updatedAt = typeof result.body.updatedAt === "string" ? result.body.updatedAt : null;
+      if ((result.body.results !== undefined && !results) || (!results && updatedAt === null)) {
+        throw new PushRelayUnreachableError("invalid_response");
+      }
       return {
-        updatedAt: typeof result.body.updatedAt === "string" ? result.body.updatedAt : null,
+        updatedAt,
         ...(results ? { results } : {}),
       };
     },
@@ -1535,7 +1554,10 @@ export function createPushRelayClient(args: {
       if (!result.asked) return null;
       if (result.status === 404) return false;
       if (result.status === 409) return readStaleDelete("deleteAccountVaultItem", result.body, decodeAccountVaultItem);
-      return result.body.deleted === true;
+      if (typeof result.body.deleted !== "boolean") {
+        throw new PushRelayUnreachableError("invalid_response");
+      }
+      return result.body.deleted;
     },
 
     async health(): Promise<PushRelayHealth> {

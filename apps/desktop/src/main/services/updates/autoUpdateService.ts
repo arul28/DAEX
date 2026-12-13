@@ -26,7 +26,8 @@ import {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
-import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, type GlobalState } from "../state/globalState";
+import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
+import { clearPassedWentBack, migrateAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
 import {
   classifyUpdateError,
   downloadedUpdateArchivePresent,
@@ -439,6 +440,8 @@ type CreateAutoUpdateServiceArgs = {
   forceQuit?: (args: { blockedPhase: string; blockedMs: number }) => void;
   getRuntimeActivitySummary?: () => Promise<{
     idle: boolean;
+    activeAgentTurns?: number;
+    activeAgentCliSessions?: number;
     lastRemoteInteractionAtMs?: number | null;
     nextScheduledWakeAtMs?: number | null;
   }>;
@@ -1019,6 +1022,17 @@ function applyUpdateInfo(
   };
 }
 
+/** A terminal or a private console seat by itself is not a running agent.
+ * Brains predating the separate counts must positively confirm idle. */
+export function updateHasRunningAgents(activity: {
+  idle: boolean;
+  activeAgentTurns?: number;
+  activeAgentCliSessions?: number;
+}): boolean {
+  return (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) !== 0
+    || (activity.activeAgentCliSessions ?? 0) !== 0;
+}
+
 export function createAutoUpdateService({
   logger,
   currentVersion,
@@ -1212,28 +1226,54 @@ export function createAutoUpdateService({
 
   // Past the build "Go back" left: the skip is no longer needed, and
   // automatic install comes back on if Go back is what turned it off.
-  const wentBackFrom = initialState.state.wentBackFrom;
-  if (
-    wentBackFrom
-    && typeof wentBackFrom.version === "string"
-    && compareUpdateVersions(currentVersion, wentBackFrom.version) > 0
-  ) {
-    const resume = wentBackFrom.pausedAutomaticInstall === true
-      && initialState.state.autoUpdatePreferences?.automaticInstall === false;
-    initialState.state = {
-      ...initialState.state,
-      wentBackFrom: undefined,
-      ...(resume
-        ? { autoUpdatePreferences: { ...initialState.state.autoUpdatePreferences!, automaticInstall: true } }
-        : {}),
-    };
+  const wentBackCleared = clearPassedWentBack(initialState.state, currentVersion);
+  if (wentBackCleared) {
+    initialState.state = wentBackCleared.state;
     try {
       writeGlobalState(globalStatePath, initialState.state);
-      logger.info("autoUpdate.went_back_cleared", { leftVersion: wentBackFrom.version, currentVersion, automaticInstallResumed: resume });
+      logger.info("autoUpdate.went_back_cleared", {
+        leftVersion: wentBackCleared.leftVersion,
+        currentVersion,
+        automaticInstallResumed: wentBackCleared.resumed,
+      });
     } catch (error) {
       logger.warn("autoUpdate.went_back_clear_failed", { message: formatErrorMessage(error) });
     }
   }
+
+  // One-time migration to default-ON automatic updates (per-machine).
+  // Runs once per machine (`autoUpdateDefaultOnMigratedV1`): respects an active
+  // `wentBackFrom` rollback pause (deferring enablement until a newer build
+  // passes `wentBackFrom.version`), enables `automaticInstall` for machines
+  // still on the legacy default, and preserves any subsequent user opt-out
+  // permanently across restarts and future updates.
+  // The same step the closed-app Brain runs on a machine whose desktop never opens (`autoUpdateDefaultOn.ts`).
+  const migration = migrateAutoUpdateDefaultOn(initialState.state, currentVersion);
+  if (migration) {
+    initialState.state = migration.state;
+    try {
+      // Read-modify-write via `readGlobalStateForUpdate` so a transiently
+      // locked or corrupt state file throws instead of being wiped by `{}`.
+      const liveState = readGlobalStateForUpdate(globalStatePath);
+      if (liveState.autoUpdateDefaultOnMigratedV1) {
+        initialState.state = {
+          ...initialState.state,
+          autoUpdateDefaultOnMigratedV1: true,
+          ...(liveState.autoUpdatePreferences ? { autoUpdatePreferences: liveState.autoUpdatePreferences } : {}),
+        };
+      } else {
+        const persistedState: GlobalState = { ...liveState, ...initialState.state };
+        writeGlobalStateStrict(globalStatePath, persistedState);
+        initialState.state = persistedState;
+        logger.info("autoUpdate.default_on_migrated", { ...migration.facts, manualInstallOnly });
+      }
+    } catch (error) {
+      logger.warn("autoUpdate.default_on_migration_failed", {
+        message: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+    }
+  }
+  const effectiveAutoApplyEnabled = autoApplyEnabled && !manualInstallOnly;
   let autoUpdatePreferences = normalizeAutoUpdatePreferences(
     initialState.state.autoUpdatePreferences,
   );
@@ -1305,6 +1345,7 @@ export function createAutoUpdateService({
   let snapshot: AutoUpdateSnapshot = {
     ...createEmptyAutoUpdateSnapshot(currentVersion),
     installMode: manualInstallOnly ? "manual" : "automatic",
+    automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
     downloadUrl: manualInstallOnly ? `https://github.com/${releaseRepository}/releases/latest` : null,
     recentlyInstalled: initialState.recentlyInstalled,
     lastInstallFailed: initialState.failedInstall
@@ -2675,12 +2716,21 @@ export function createAutoUpdateService({
     }
   }
 
+  const runningAgents: IdleBlocker | null = getRuntimeActivitySummary
+    ? {
+        id: "runtime_activity",
+        async check() {
+          return updateHasRunningAgents(await getRuntimeActivitySummary())
+            ? { blocked: true, reason: "runtime_busy" } : { blocked: false };
+        },
+      }
+    : null;
   const runtimeActivityBlocker: IdleBlocker | null = getRuntimeActivitySummary
     ? {
         id: "runtime_activity",
         async check() {
           const activity = await getRuntimeActivitySummary();
-          if (!activity.idle) return { blocked: true, reason: "runtime_busy" };
+          if (!activity.idle || updateHasRunningAgents(activity)) return { blocked: true, reason: "runtime_busy" };
           const remoteCheck = await createRecentInteractionBlocker({
             id: "recent_remote_interaction",
             windowMs: remoteInteractionWindowMs,
@@ -2698,6 +2748,7 @@ export function createAutoUpdateService({
       }
     : null;
   const criticalBlockersList: readonly IdleBlocker[] = criticalAutoApplyBlockers ?? [];
+  const automaticBlockers = runningAgents ? [...criticalBlockersList, runningAgents] : criticalBlockersList;
   const allIdleBlockers: IdleBlocker[] = [
     ...criticalBlockersList,
     ...(idleBlockers ?? []),
@@ -2721,7 +2772,7 @@ export function createAutoUpdateService({
     blockers: allIdleBlockers,
     onSuspendOrResume: (event) => {
       if (disposed) return;
-      const hadPendingOrReady = autoApplyEnabled
+      const hadPendingOrReady = effectiveAutoApplyEnabled
         && autoUpdatePreferences.automaticInstall
         && snapshot.status === "ready";
       clearAutoApplySchedule();
@@ -2754,7 +2805,7 @@ export function createAutoUpdateService({
   function canAutoApply(mode: "idle" | "immediate"): boolean {
     if (
       disposed
-      || !autoApplyEnabled
+      || !effectiveAutoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
@@ -2768,9 +2819,8 @@ export function createAutoUpdateService({
       : !autoUpdatePreferences.onlyWhenIdle;
   }
 
-  async function findBlockingCriticalSafety(): Promise<AutoApplyDeferOutcome | null> {
-    if (criticalBlockersList.length === 0) return null;
-    for (const blocker of criticalBlockersList) {
+  async function findBlockingCriticalSafety(blockers = automaticBlockers): Promise<AutoApplyDeferOutcome | null> {
+    for (const blocker of blockers) {
       try {
         const result = await blocker.check();
         if (result.blocked) return mapIdleBlockerToDeferOutcome(blocker.id, result.reason);
@@ -2879,7 +2929,7 @@ export function createAutoUpdateService({
   async function applyAutoUpdateAtDeadline(deadlineAt: number): Promise<void> {
     if (
       disposed
-      || !autoApplyEnabled
+      || !effectiveAutoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || snapshot.status !== "ready"
       || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -2915,7 +2965,7 @@ export function createAutoUpdateService({
       }
       if (
         disposed
-        || !autoApplyEnabled
+        || !effectiveAutoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
         || snapshot.status !== "ready"
         || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -3412,6 +3462,38 @@ export function createAutoUpdateService({
     }
   }
 
+  // A revoked layer is already quarantined on disk. A second feed check
+  // might never mention it again, so own the restart until it is safe.
+  type LayerRollback = Parameters<NonNullable<FastLayerHost["revertRunningLayer"]>>[0];
+  let pendingRollback: LayerRollback | null = null;
+  let rollbackTimer: ReturnType<typeof setTimeout> | null = null;
+  async function finishLayerRollback(rollback: LayerRollback): Promise<void> {
+    if (disposed || !fastLayer?.revertRunningLayer || pendingRollback !== rollback) return;
+    try {
+      let blocker = await findBlockingCriticalSafety();
+      if (!blocker && rollback.components.includes("desktop") && fastLayer.prepare) {
+        await fastLayer.prepare({ resumeChats: false, automatic: true });
+        blocker = await findBlockingCriticalSafety();
+      }
+      if (disposed || pendingRollback !== rollback) return;
+      if (blocker || quitAndInstallPromise) return;
+      pendingRollback = null;
+      await fastLayer.revertRunningLayer(rollback);
+    } catch (error) {
+      logger.warn("autoUpdate.fast_layer_revert_failed", {
+        error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+    } finally {
+      if (!disposed && pendingRollback === rollback && !rollbackTimer) {
+        rollbackTimer = setTimeout(() => {
+          rollbackTimer = null;
+          void finishLayerRollback(rollback);
+        }, activityCheckMs);
+        rollbackTimer.unref?.();
+      }
+    }
+  }
+
   /**
    * Asks Traffic Cop for a signed fast layer and stages it. True when a layer
    * is ready (the full `electron-updater` download is skipped); false sends the
@@ -3510,27 +3592,14 @@ export function createAutoUpdateService({
         checkFailure: null,
       });
       if (fastLayer.revertRunningLayer) {
-        if (!userInitiated && outcome.components.includes("desktop")) {
-          const critical = await findBlockingCriticalSafety();
-          if (critical) {
-            logger.warn("autoUpdate.fast_layer_revert_deferred", {
-              reason: outcome.reason,
-              outcome: critical,
-            });
-            return true;
-          }
-        }
-        try {
-          await fastLayer.revertRunningLayer({
-            components: outcome.components,
-            reason: outcome.reason,
-            userInitiated,
-          });
-        } catch (error) {
-          logger.warn("autoUpdate.fast_layer_revert_failed", {
-            error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
-          });
-        }
+        pendingRollback = {
+          components: [...new Set([...(pendingRollback?.components ?? []), ...outcome.components])],
+          reason: outcome.reason,
+          userInitiated,
+        };
+        if (rollbackTimer) clearTimeout(rollbackTimer);
+        rollbackTimer = null;
+        await finishLayerRollback(pendingRollback);
       }
       return true;
     }
@@ -3551,8 +3620,10 @@ export function createAutoUpdateService({
   }
 
   /**
-   * Applies a staged fast layer. Unsaved editors and dictation always block (a
-   * reload or relaunch would lose them); an automatic apply re-checks True Idle.
+   * Applies a staged fast layer. Unsaved editors and dictation hold it (a
+   * reload or relaunch would lose them) unless a person on this computer
+   * confirmed that loss (`unsavedWorkConfirmed`); an automatic apply
+   * re-checks True Idle.
    * A renderer-only layer reloads the windows in place; a Brain-only layer
    * restarts the Brain; a Desktop layer writes the pending install (workspace,
    * resumed chats, `automatic`) and relaunches. Any failure falls back to the
@@ -3561,7 +3632,12 @@ export function createAutoUpdateService({
   async function applyStagedFastLayer(
     staged: StagedLayerRelease,
     resumeChats: boolean,
-    options: { requestedRemotely?: boolean; closeAfterInstall?: boolean; automaticInstall?: boolean },
+    options: {
+      requestedRemotely?: boolean;
+      closeAfterInstall?: boolean;
+      automaticInstall?: boolean;
+      unsavedWorkConfirmed?: boolean;
+    },
   ): Promise<boolean> {
     if (!fastLayer) return false;
     resetAutoApplyTracking(true);
@@ -3571,7 +3647,15 @@ export function createAutoUpdateService({
       return false;
     }
     if (rolloutHalted) return false;
-    const critical = await findBlockingCriticalSafety();
+    // Unsaved edits and dictation hold every apply except one a person
+    // confirmed on this computer after being told unsaved edits may be lost
+    // (the install dialog, the app menu, the update-required screen), as a
+    // manual full update does. A remote or CLI request and the one-click
+    // apply or reload keep the hold.
+    const lossConfirmedHere = options.unsavedWorkConfirmed === true
+      && !automatic
+      && options.requestedRemotely !== true;
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3642,6 +3726,15 @@ export function createAutoUpdateService({
         patchSnapshot({ ...readySnapshot, autoApplyPending: null });
         if (options.automaticInstall) scheduleAutoApply(activityCheckMs);
         return false;
+      }
+      // Saving drafts can take seconds. The brain is still reachable until apply.
+      if (automatic) {
+        const blocker = await findBlockingCriticalSafety();
+        if (blocker) {
+          captureAutoApplyDeferred(blocker);
+          patchSnapshot({ ...readySnapshot, autoApplyPending: null });
+          return false;
+        }
       }
       stateBeforeApply = writeFastLayerPendingInstall({
         globalStatePath,
@@ -3732,6 +3825,12 @@ export function createAutoUpdateService({
        * newly opened unsaved edits or dictation are never silently wiped.
        */
       automaticInstall?: boolean;
+      /**
+       * A person on this computer confirmed that unsaved edits may be lost
+       * (the install dialog, the app menu, the update-required screen). Only
+       * a fast layer reads it; see `applyStagedFastLayer`.
+       */
+      unsavedWorkConfirmed?: boolean;
     } = {},
   ): Promise<boolean> {
     if (manualInstallOnly || cancellingTrackSwitch) return false;
@@ -3741,6 +3840,8 @@ export function createAutoUpdateService({
     if (stagedFastLayer && isFastLayerUpdateKind(snapshot.updateKind) && snapshot.status === "ready") {
       quitAndInstallPromise = applyStagedFastLayer(stagedFastLayer, resumeChats, options).finally(() => {
         quitAndInstallPromise = null;
+        // canAutoApply rejects scheduling while this transaction is in flight.
+        if (options.automaticInstall && snapshot.status === "ready") scheduleAutoApply(activityCheckMs);
       });
       return quitAndInstallPromise;
     }
@@ -3889,7 +3990,9 @@ export function createAutoUpdateService({
       }
       if (!matchesApprovedVersion()) return await abortInstall("refresh_failed", cloneSnapshot(snapshot));
       if (options.automaticInstall) {
-        const postPrepareBlocker = await findBlockingCriticalSafety();
+        // The service brain has already stopped. main checks it immediately
+        // before that stop, so only local blockers can be sampled here.
+        const postPrepareBlocker = await findBlockingCriticalSafety(criticalBlockersList);
         if (postPrepareBlocker) {
           autoApplyDeferred = true;
           logger.info("autoUpdate.auto_apply_deferred_after_prepare", { version: installVersion, outcome: postPrepareBlocker });
@@ -4226,9 +4329,20 @@ export function createAutoUpdateService({
     setPreferences(next: unknown): AutoUpdatePreferences {
       autoUpdatePreferences = normalizeAutoUpdatePreferences(next);
       const currentState = readGlobalState(globalStatePath);
+      // An explicit opt-out overrides any earlier rollback pause so a later
+      // version passing `wentBackFrom.version` never turns auto-updates back on.
+      const nextWentBackFrom =
+        !autoUpdatePreferences.automaticInstall && currentState.wentBackFrom?.pausedAutomaticInstall === true
+          ? { ...currentState.wentBackFrom, pausedAutomaticInstall: false }
+          : currentState.wentBackFrom;
       writeGlobalState(globalStatePath, {
         ...currentState,
+        ...(nextWentBackFrom ? { wentBackFrom: nextWentBackFrom } : {}),
+        autoUpdateDefaultOnMigratedV1: true,
         autoUpdatePreferences,
+      });
+      patchSnapshot({
+        automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
       });
       logger.info("autoUpdate.preferences_updated", autoUpdatePreferences);
       productAnalyticsService?.captureInternal({
@@ -4294,7 +4408,7 @@ export function createAutoUpdateService({
      */
     installOnQuitVersion(): string | null {
       if (
-        !autoApplyEnabled
+        !effectiveAutoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
         || snapshot.status !== "ready"
         || !snapshot.version
@@ -4359,6 +4473,8 @@ export function createAutoUpdateService({
           logger.flushSync?.();
         }
       }
+      if (rollbackTimer) clearTimeout(rollbackTimer);
+      pendingRollback = null;
       if (startupTimer) clearTimeout(startupTimer);
       if (periodicTimer) clearInterval(periodicTimer);
       clearQuitDeadline();

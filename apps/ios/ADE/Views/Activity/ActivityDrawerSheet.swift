@@ -20,6 +20,7 @@ struct ActivityDrawerSheet: View {
     private var syncService: SyncService { syncPublishes.service }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var initialRefreshFinished = false
     @State private var bucket: ActivityBucket = .sessions
     @ObservedObject private var duoNavigation = DuoAppNavigation.shared
     /// The row currently waking its machine, so the wait is attached to the
@@ -109,7 +110,7 @@ struct ActivityDrawerSheet: View {
                     DuoAppTabsToolbar()
                 }
             }
-            .adeScreenBackground()
+            .adeAtmosphericBackground(.sheet)
             .adeNavigationGlass()
         }
         .presentationDetents([.medium, .large])
@@ -117,6 +118,8 @@ struct ActivityDrawerSheet: View {
         .presentationContentInteraction(.scrolls)
         .task {
             await accountService.refreshAttentionSnapshot()
+            guard !Task.isCancelled else { return }
+            initialRefreshFinished = true
             await accountService.updateAttentionPresence(
                 centerVisible: true,
                 visibleItemIds: drawer.visibleItemIds
@@ -159,18 +162,18 @@ struct ActivityDrawerSheet: View {
         switch bucket {
         case .sessions:
             if drawer.sessions.isEmpty {
-                emptyState
+                emptyBucket
             } else if drawer.sessionSections.isEmpty, let filter = drawer.stateFilter {
                 // Filtered down to nothing. Distinct from "all clear": the
                 // strip above still has a lit chip, and saying so is what
                 // stops a blank pane reading as a broken feed.
-                filteredEmptyState(filter)
+                centeredContent(filteredEmptyState(filter))
             } else {
                 sessionsList
             }
         case .inbox:
             if drawer.inbox.isEmpty {
-                emptyState
+                emptyBucket
             } else {
                 inboxList
             }
@@ -307,58 +310,59 @@ struct ActivityDrawerSheet: View {
             .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 20, trailing: 16))
     }
 
-    /// Three genuinely different empty states: nothing to reach, nothing to do,
-    /// and nothing new. They used to be one grey placeholder.
-    private func filteredEmptyState(_ filter: ActivityBoardColumn) -> some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: filter.systemImage)
-                .font(.system(size: 24, weight: .regular))
-                .foregroundStyle(activityToneColor(filter.tone))
-            Text("Nothing \(filter.label.lowercased())")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-            Button("Show all states") { drawer.stateFilter = nil }
-                .buttonStyle(ADEKitButtonStyle())
-            Spacer()
+    // Only an empty bucket waits for the first read. Cached rows stay usable.
+    @ViewBuilder
+    private var emptyBucket: some View {
+        if initialRefreshFinished {
+            centeredContent(emptyState)
+        } else {
+            ADELoadingStateView(title: "Checking activity…")
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+    }
+
+    // On a medium detent or at larger type sizes the action may need to scroll.
+    private func centeredContent<Content: View>(_ card: Content) -> some View {
+        GeometryReader { proxy in
+            ScrollView {
+                card
+                    .frame(maxWidth: 480)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func filteredEmptyState(_ filter: ActivityBoardColumn) -> some View {
+        ADEEmptyStateView(
+            symbol: filter.systemImage,
+            title: "No matching sessions",
+            message: "Show all states to see sessions outside “\(filter.label)”.",
+            tint: activityToneColor(filter.tone),
+            centered: true
+        ) {
+            Button("Show all states") { drawer.stateFilter = nil }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private var emptyState: some View {
         let copy = emptyCopy
-        return VStack(spacing: 14) {
-            Spacer()
-            Image(systemName: copy.symbol)
-                .font(.system(size: 28, weight: .regular))
-                .foregroundStyle(copy.tint)
-                .accessibilityHidden(true)
-            VStack(spacing: 5) {
-                Text(copy.title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ADEColor.textPrimary)
-                Text(copy.body)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(ADEColor.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(copy.title). \(copy.body)")
+        return ADEEmptyStateView(
+            symbol: copy.symbol,
+            title: copy.title,
+            message: copy.body,
+            tint: copy.tint,
+            centered: true
+        ) {
             if drawer.source == .none {
                 Button("Try again") {
                     Task { await accountService.refreshAttentionSnapshot() }
                 }
-                .buttonStyle(ADEKitButtonStyle())
-                .frame(minHeight: 44)
+                .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
             }
-            Spacer()
-            Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 32)
-        // `.contain`, not `.combine`: combining here swallowed the "Try again"
-        // button, which is the only recovery path when the source is unreachable.
         .accessibilityElement(children: .contain)
     }
 

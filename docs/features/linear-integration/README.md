@@ -222,7 +222,10 @@ A session can carry issues without a lane (`session_linear_issues`, through
 `lane_linear_issue_links` (source `chat_attach`), never replacing the primary. At
 agent start the issues go to a context file and the agent gets
 `ADE_LINEAR_ISSUE_IDS` and `ADE_LINEAR_CONTEXT_FILE` (no Linear credentials
-needed). On PR open, session issues link to the PR.
+needed). When `ADE_LINEAR_ISSUE_IDS` is missing, a `daex linear` write that needs
+the session's issue reads `listLinearIssuesForSession` once: one attached issue
+is used, several are refused with their ids. On PR open, session issues link to
+the PR.
 
 ## Batch launch
 
@@ -274,6 +277,16 @@ redirect off that host) into `.ade/cache/linear/<issue>/` on the machine that
 runs the command; the CTO's `getLinearIssue` takes `images: true`.
 `issueCliFields.ts` resolves names; `--assignee me` is the connected user; an
 ambiguous name is an error listing matches.
+
+GitHub-synced issues: Linear mirrors comments to a synced GitHub issue (often a
+public repo). `issue` shows `github sync` (Linear `syncedWith`), and the
+`linear_issue_tracker` action's `createComment` / `updateComment`, `issues.comment`
+on a Linear issue (`daex issue comment`), and the CTO's `commentOnLinearIssue` /
+`editLinearComment` refuse on such an issue unless the caller passes
+`allowPublic: true` (`--allow-public`; `linearGithubSyncGuard.ts`). The desktop
+issue view passes it: the person writes there knowingly. DAEX's own automated
+status comments call the client directly and are not gated, and raw
+`linear graphql` is an escape hatch the guard does not parse.
 
 ## Deeplinks and attachments
 

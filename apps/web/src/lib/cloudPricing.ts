@@ -45,7 +45,7 @@ export { CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CR
 
 /** The Free plan's ad line, on the pricing page and the home page. */
 export const ADS_FREE_PLAN_SENTENCE =
-  `Free is ad-supported: a ${BRAND.CLOUD_NAME} chat on Free may show one sponsored card under a finished reply. Paid plans have no ads. Chats on your own computer never show ads.`;
+  `With ads enabled, a ${BRAND.CLOUD_NAME} chat may show a sponsored card under a finished reply. Chats on your own computer never show ads.`;
 
 /**
  * Credits an ADE Cloud iPhone minute uses: one, as `CLOUD_CREDIT_UNIT_SENTENCE`

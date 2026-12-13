@@ -56,5 +56,7 @@ export default defineConfig(({ mode }) => {
       fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts"] },
     },
     build: { sourcemap: true },
+    // The prerender (`scripts/prerender.mjs`) bundles the provider logos, which are SVG files imported from a package.
+    ssr: { noExternal: ["@lobehub/icons-static-svg"] },
   };
 });

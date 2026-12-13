@@ -35,6 +35,8 @@ import { pinKey } from "../../state/pinKey";
 import { machineScopedId, type MachineReadLoad } from "../../state/foreignMachineReads";
 import type { HistoryMachineSource } from "./useTimelineStore";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { useGatedReadEffect } from "../app/pageReadGate";
+import { usePageKeydown } from "../app/usePageKeydown";
 
 const EMPTY_HISTORY_LANES: LaneSummary[] = [];
 
@@ -161,8 +163,9 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
   const machineSourcesRef = useRef(machineSources);
   machineSourcesRef.current = machineSources;
   useEffect(() => {
+    if (!active) return;
     setMachines(machineSourcesRef.current);
-  }, [machineSignature, setMachines]);
+  }, [active, machineSignature, setMachines]);
 
   const lanes = useAppStore((s) => s.lanes ?? EMPTY_HISTORY_LANES);
   const selectedLaneId = useAppStore((s) => s.selectedLaneId);
@@ -184,12 +187,11 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
     [commitRefreshToken, rawEvents],
   );
   const laneMovedTokenRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!active) return;
+  useGatedReadEffect(() => {
     const moved = laneMovedTokenRef.current != null && laneMovedTokenRef.current !== laneMovedToken;
     laneMovedTokenRef.current = laneMovedToken;
     requestLaneStatusRead(moved ? { maxAgeMs: 0 } : undefined);
-  }, [active, laneMovedToken, requestLaneStatusRead]);
+  }, [laneMovedToken, requestLaneStatusRead], active, true);
 
   // Every lane is read through its own machine's pin, the tab's lanes too.
   // Writes (lane git actions, commit actions) stay with lanes on this tab's
@@ -197,7 +199,12 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
   // them. A lane with no routable machine is not read at all.
   const laneRouter = useMemo(() => createLaneMachineRouter(allMachineLanes), [allMachineLanes]);
   const focusRoute = focusLaneId ? laneRouter.route(focusLaneId, focusLaneMachineId) : null;
-  const commitPin = useStableBinding(focusRoute?.kind === "pinned" ? focusRoute.pin : null);
+  const liveCommitPin = useStableBinding(focusRoute?.kind === "pinned" ? focusRoute.pin : null);
+  // Hold the last resolved pin while parked so suspending `useAllMachineLanes`
+  // never flickers `CommitHistoryView`'s key or clears its commit list/scroll.
+  const parkedCommitPinRef = useRef(liveCommitPin);
+  if (active) parkedCommitPinRef.current = liveCommitPin;
+  const commitPin = active ? liveCommitPin : (parkedCommitPinRef.current ?? liveCommitPin);
   const focusLaneReadable = commitPin != null;
   const focusRemoteMachineName = focusLaneMachineId
     ? laneRouter.machine(focusLaneMachineId)?.machineName ?? "another machine"
@@ -366,10 +373,12 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
     lanesByKey: allMachineLanes.lanesByKey,
   });
 
-  useEffect(() => {
-    if (!active || surface === "commits") return;
-    void fetchEvents();
-  }, [active, surface, fetchEvents, projectStateKey]);
+  const rawEventsLengthRef = useRef(rawEvents.length);
+  rawEventsLengthRef.current = rawEvents.length;
+  useGatedReadEffect(() => {
+    if (surface === "commits") return;
+    void fetchEvents(rawEventsLengthRef.current > 0 ? { silent: true } : undefined);
+  }, [surface, fetchEvents, projectStateKey], active, surface !== "commits");
 
   // A machine that joins, returns, or comes back online is read right away;
   // the bound machine's own list is never held for it.
@@ -645,8 +654,8 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
   // operations were recorded on that lane (on the same machine).
   const operationsLaneId = commitOwnerLaneId ?? focusLaneId;
   const laneOperationsKey = operationsLaneId ? `${focusLaneMachineId ?? ""}\u0000${operationsLaneId}` : null;
-  useEffect(() => {
-    if (!active || surface !== "commits" || !selectedCommitSha || !operationsLaneId || !laneOperationsKey || !commitPin) return;
+  useGatedReadEffect(() => {
+    if (surface !== "commits" || !selectedCommitSha || !operationsLaneId || !laneOperationsKey || !commitPin) return;
     const readKey = `${laneOperationsKey}\u0000${commitRefreshToken}`;
     const reads = laneOperationsReadsRef.current;
     const startedAt = reads.get(readKey);
@@ -661,7 +670,7 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
         // The rows from the Activity feed (when loaded) still show; try again next time.
         reads.delete(readKey);
       });
-  }, [active, commitPin, commitRefreshToken, focusLaneReadable, laneOperationsKey, operationsLaneId, selectedCommitSha, surface]);
+  }, [commitPin, commitRefreshToken, focusLaneReadable, laneOperationsKey, operationsLaneId, selectedCommitSha, surface], active, Boolean(surface === "commits" && selectedCommitSha && operationsLaneId && laneOperationsKey && commitPin));
 
   const relatedEventsForCommit = useMemo(() => {
     if (!selectedCommitSha) return [];
@@ -919,16 +928,12 @@ function CommitChangesPage({
   fallback: React.ReactNode;
   onBack: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.("input, textarea, [contenteditable=true], .monaco-editor")) return;
-      onBack();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onBack]);
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.("input, textarea, [contenteditable=true], .monaco-editor")) return;
+    onBack();
+  });
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="history-commit-changes">
       <Suspense fallback={fallback}>

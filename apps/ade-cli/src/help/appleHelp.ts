@@ -7,6 +7,65 @@ const CLEANUP_MINUTES = Math.round(APPLE_DEVICE_CLEANUP_INTERVAL_MS / 60_000);
 
 /** Help for each `ade apple` subcommand, by name. */
 export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
+  plan: `${ADE_BANNER}
+  iOS Simulator & Mobile: plan
+
+  Deterministic capability & decision resolver for Apple/mobile work.
+  Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
+  app stack & capabilities, App Store Connect state, saved preferences,
+  and physical iPhone availability. Plan runs here and lists
+  remote targets. Put --machine on the action. --here selects this Mac once.
+
+    $ daex apple plan preview --ask --text
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
+    $ daex expo plan preview --ask --text
+
+  Flags:
+    --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
+    --path <dir>           Target a specific app in the workspace.
+    --project-root <dir>   Discover apps in this folder: in the lane, or the person's own app folder
+                           outside the project (never another lane or DAEX project). Its steps name it too.
+    --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
+    --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
+    --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
+    --json | --text        One or the other, not both.
+
+  No answer within the wait prints "No answer yet" and exits 3: nothing ran
+  and the card stays open for 30 minutes. Run the same command again to read
+  the person's answer. Every option that spends credits asks each time.
+
+  Run from an app folder outside the lane, the plan uses that folder; from a
+  folder it may not use, it plans the lane and says which folder it used.
+`,
+  run: `${ADE_BANNER}
+  Install a development build on your iPhone with Xcode and devicectl.
+    $ daex apple devices --physical
+    $ daex apple run --on my-iphone [--path apps/mobile]
+    $ daex apple run --on <UDID> [--machine "<Mac>"] [--team-id <Developer-team-ID>]
+  Trust the Mac, unlock the phone and enable Developer Mode. Use --project
+  or --workspace and --scheme to select an Xcode container. --install-only
+  skips launch. --no-save leaves the preferred iPhone unchanged. A saved
+  simulator choice does not change this destination.
+`,
+  "expo-init": `${ADE_BANNER}
+  Create an Expo starter offline.
+    $ daex expo init <dir> [--name "My App"] [--bundle-id-prefix com.example]
+  Install dependencies in that folder, then run daex expo plan preview.
+`,
+  "expo-skills": `${ADE_BANNER}
+  Install Expo's agent skills for this app.
+    $ daex expo skills [<dir>] [--text]
+    $ daex expo skills --path apps/mobile
+`,
+  "expo-compat": `${ADE_BANNER}
+    $ daex apple expo-compat [--path apps/mobile]
+  Check this project's SDK and native code against App Store Expo Go.
+`,
+  "expo-tunnel-start": `${ADE_BANNER}
+    $ daex apple expo-tunnel-start [--path apps/mobile] [--port <Metro-port>]
+    $ daex apple expo-tunnel-stop
+  Publish a temporary Metro relay for DAEX Mobile, or close the lane's relay.
+`,
   status: `${ADE_BANNER}
   iOS Simulator: status
 
@@ -14,7 +73,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   and the drawer's active simulator session. Start here when a simulator action
   fails or when an agent needs to know whether ${BRAND.NAME} owns a running session.
 
-    $ daex --socket apple status --text
+    $ daex apple status --text
 
   Flags:
     --text                 Compact human-readable readiness summary.
@@ -25,7 +84,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Lists available iOS simulator devices. Aliases: list, ls.
 
-    $ daex --socket apple devices --text
+    $ daex apple devices --text
+    $ daex apple devices --physical --text     Paired iPhones, USB/Wi-Fi reachability and setup hints
 
   Flags:
     --text                 Compact table.
@@ -38,7 +98,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   apps/*/*.xcodeproj projects, DerivedData, and apps already installed on the
   selected simulator. Aliases: targets, launchable, launchables.
 
-    $ daex --socket apple apps --device <udid> --text
+    $ daex apple apps --device <udid> --text
 
   Flags:
     --device, --udid <id>  Simulator device to inspect.
@@ -50,13 +110,13 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   iOS Simulator: launch
 
   Boots the simulator, resolves/builds/installs a target, launches the app, and
-  claims the ${BRAND.NAME} drawer session. Use --socket when the drawer and agents should
-  share one long-lived simulator service. Alias: open.
+  claims the ${BRAND.NAME} drawer session. The drawer and agents share the running
+  brain's simulator service. Alias: open.
 
-    $ daex --socket apple launch --target <id> --text
-    $ daex --socket apple launch --bundle-id com.example.app --no-build --text
-    $ daex --socket apple launch --configuration Release --text
-    $ daex --socket apple launch --bundle-id com.ade.ios --no-build --text -- -adePreviewScreen duo-home
+    $ daex apple launch --target <id> --text
+    $ daex apple launch --bundle-id com.example.app --no-build --text
+    $ daex apple launch --configuration Release --text
+    $ daex apple launch --bundle-id com.ade.ios --no-build --text -- -adePreviewScreen duo-home
 
   Everything after "--" is passed to the app as launch arguments (put --text
   before it). The summary names the configuration it built.
@@ -104,7 +164,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Captures a simulator screenshot and files it in the chat's proof drawer.
   Alias: promote.
 
-    $ daex --socket apple proof --caption "Settings screen after the fix" --text
+    $ daex apple proof --caption "Settings screen after the fix" --text
 
   Flags:
     --caption <text>       Artifact description; also the default title.
@@ -123,8 +183,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   another chat owns is refused with IOS_SIMULATOR_OWNED_BY_OTHER_SESSION unless
   you say you mean it. Re-attributing only the lane never trips the guard.
 
-    $ daex --socket apple claim --lane <lane-id> --text
-    $ daex --socket apple claim --lane <lane-id> --ignore-ownership --text
+    $ daex apple claim --lane <lane-id> --text
+    $ daex apple claim --lane <lane-id> --ignore-ownership --text
 
   Flags:
     --lane, --lane-id <id>   Required; defaults to $ADE_LANE_ID.
@@ -151,9 +211,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   hard reset), and so does naming the owner's own chat session id, which
   "ios-sim status" reports to anyone who asks. Ask before evicting another chat.
 
-    $ daex --socket apple shutdown --text
-    $ daex --socket apple shutdown --force --text
-    $ daex --socket apple shutdown --ignore-ownership --text
+    $ daex apple shutdown --text
+    $ daex apple shutdown --force --text
+    $ daex apple shutdown --ignore-ownership --text
 
   Flags:
     --force, -f            Release a session owned by another chat, and hard-reset
@@ -168,7 +228,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Lists every callable ios_simulator action exposed through ${BRAND.NAME}'s generic action
   bridge. Use this when a typed subcommand is missing a niche argument.
 
-    $ daex --socket apple actions --text
+    $ daex apple actions --text
     $ daex actions run ios_simulator.getStatus --text
 `,
   screenshot: `${ADE_BANNER}
@@ -180,8 +240,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   that line to show it (attaching the same file again is refused as a
   duplicate). --no-proof takes a scratch shot that files nothing.
 
-    $ daex --socket apple screenshot --out shot.png --text
-    $ daex --socket apple screenshot --no-proof --text
+    $ daex apple screenshot --out shot.png --text
+    $ daex apple screenshot --no-proof --text
 
   Flags:
     --out <path>           Where to write the PNG; must be under the build root (relative paths resolve there).
@@ -194,9 +254,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Captures screenshot + ADEInspector/accessibility elements for the current
   simulator screen. Use this before asking an agent to find the current screen
-  in SwiftUI code. Aliases: screen, elements.
+  in SwiftUI code. Aliases: look, screen, elements.
 
-    $ daex --socket apple snapshot --text
+    $ daex apple snapshot --text
 
   Flags:
     --device, --udid <id>  Simulator device.
@@ -209,7 +269,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Reads the DEBUG ADEInspector snapshot published by the launched app. This is
   lower-level than "snapshot" and does not include screenshot/accessibility fallback.
 
-    $ daex --socket apple inspector --text
+    $ daex apple inspector --text
 
   Flags:
     --device, --udid <id>  Simulator device.
@@ -220,7 +280,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Hit-tests a point and returns the best matching context item without committing
   it to the drawer composer. Aliases: hit-test, hover.
 
-    $ daex --socket apple inspect --x 120 --y 420 --screenshot --text
+    $ daex apple inspect --x 120 --y 420 --screenshot --text
 
   Flags:
     --x <n> --y <n>        Required screenshot-pixel coordinates.
@@ -235,7 +295,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Xcode running state, selected project window, setup warnings, and docs URL.
   Alias: preview-doctor.
 
-    $ daex --socket apple preview-status --source apps/ios/ADE/Views/Home.swift --line 42 --text
+    $ daex apple preview-status --source apps/ios/ADE/Views/Home.swift --line 42 --text
 
   Flags:
     --project-root <path>  ${BRAND.NAME} project root.
@@ -248,7 +308,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Lists discoverable #Preview and PreviewProvider definitions, ranked around a
   selected Swift file when supplied. Aliases: preview-list, list-previews.
 
-    $ daex --socket apple previews --source apps/ios/ADE/Views/Home.swift --text
+    $ daex apple previews --source apps/ios/ADE/Views/Home.swift --text
 
   Flags:
     --project-root <path>  ${BRAND.NAME} project root.
@@ -261,7 +321,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Resolves the best Preview Lab target for the current simulator/source context.
   Aliases: match-preview, resolve-preview.
 
-    $ daex --socket apple preview-match --source apps/ios/ADE/Views/Home.swift --line 42 --text
+    $ daex apple preview-match --source apps/ios/ADE/Views/Home.swift --line 42 --text
 
   Flags:
     --project-root <path>  ${BRAND.NAME} project root.
@@ -276,7 +336,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Opens this lane's iOS project in Xcode when needed and waits briefly for
   Xcode MCP Preview Lab readiness. Aliases: ensure-preview, preview-workspace.
 
-    $ daex --socket apple preview-ensure --text
+    $ daex apple preview-ensure --text
 
   Flags:
     --project-root <path>  ${BRAND.NAME} project root.
@@ -292,7 +352,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   This is the final command agents should run after finding or adding a preview.
   Aliases: render-preview, preview.
 
-    $ daex --socket apple preview-render --source apps/ios/ADE/Views/Home.swift --index 0 --text
+    $ daex apple preview-render --source apps/ios/ADE/Views/Home.swift --index 0 --text
 
   Flags:
     --source, --file <p>   Required Swift source file. Absolute, project-relative,
@@ -309,9 +369,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   selection. Run "select" first, or pass --source/--line explicitly.
   Aliases: current-preview, preview-open-current, open-current-preview.
 
-    $ daex --socket apple select --x 120 --y 420 --text
-    $ daex --socket apple preview-current --text
-    $ daex --socket apple preview-current --source apps/ios/ADE/Views/Home.swift --line 42 --text
+    $ daex apple select --x 120 --y 420 --text
+    $ daex apple preview-current --text
+    $ daex apple preview-current --source apps/ios/ADE/Views/Home.swift --line 42 --text
 
   Flags:
     --source, --file <p>   Optional Swift source file; defaults to last selected element.
@@ -344,8 +404,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Aliases: start-stream, stream, window-start, start-window, mirror-start,
   start-mirror, preview-start, start-preview.
 
-    $ daex --socket apple stream-start --fps 60 --text
-    $ daex --socket apple stream-start --scale-factor 0.5 --bitrate-kbps 2500 --text
+    $ daex apple stream-start --fps 60 --text
+    $ daex apple stream-start --scale-factor 0.5 --bitrate-kbps 2500 --text
 
   Flags:
     --device, --udid <id>       Simulator device.
@@ -360,7 +420,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Shows whether the live view is active, the refresh rate, simulator control
   status, and last error.
 
-    $ daex --socket apple stream-status --text
+    $ daex apple stream-status --text
 `,
   "stream-stop": `${ADE_BANNER}
   iOS Simulator: stream-stop
@@ -368,15 +428,15 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Stops the live view without necessarily releasing the simulator session.
   Aliases: stop-stream, live-stop, stop-live.
 
-    $ daex --socket apple stream-stop --text
+    $ daex apple stream-stop --text
 `,
   select: `${ADE_BANNER}
   iOS Simulator: select
 
   Hit-tests a point, emits a drawer selection event, and attaches the resulting
-  iOS context to the active chat composer. Use --socket so the drawer receives it.
+  iOS context to the active chat composer.
 
-    $ daex --socket apple select --x 120 --y 420 --text
+    $ daex apple select --x 120 --y 420 --text
 
   Flags:
     --x <n> --y <n>        Required screenshot-pixel coordinates.
@@ -388,8 +448,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Sends a tap when simulator controls are available.
 
-    $ daex --socket apple tap --x 120 --y 420 --text
-    $ daex --socket apple tap 120 420 --text
+    $ daex apple tap --x 120 --y 420 --text
+    $ daex apple tap 120 420 --text
 
   Flags:
     --x <n> --y <n>        Required point coordinates.
@@ -402,8 +462,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   starts a drag to reorder. A tap holds for no time at all. Aliases:
   longpress, press-and-hold.
 
-    $ daex --socket apple long-press 120 420 --text
-    $ daex --socket apple long-press --x 120 --y 420 --duration-ms 1500 --text
+    $ daex apple long-press 120 420 --text
+    $ daex apple long-press --x 120 --y 420 --duration-ms 1500 --text
 
   Flags:
     --x <n> --y <n>        Required point coordinates (device points).
@@ -415,8 +475,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Sends a swipe to the active launched app. "swipe" is an alias of drag.
 
-    $ daex --socket apple drag --start-x 120 --start-y 700 --end-x 120 --end-y 250 --text
-    $ daex --socket apple swipe 120 700 120 250 --duration-ms 250 --text
+    $ daex apple drag --start-x 120 --start-y 700 --end-x 120 --end-y 250 --text
+    $ daex apple swipe 120 700 120 250 --duration-ms 250 --text
 
   Flags:
     --start-x <n> --start-y <n> Required start coordinates.
@@ -469,8 +529,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   ${BRAND.NAME} shuts the device down again only when ${BRAND.NAME} booted it.
 
-    $ daex --socket apple open-device --text
-    $ daex --socket apple open-device --device <udid> --no-window --text
+    $ daex apple open-device --text
+    $ daex apple open-device --device <udid> --no-window --text
 
   Flags:
     --device, --udid <id>  Simulator device; defaults to a booted device.
@@ -491,8 +551,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   with --shutdown. Only --force goes through. --ignore-ownership does not:
   it steps around the device-session guard in your own name and nothing else.
 
-    $ daex --socket apple close-device --text
-    $ daex --socket apple close-device --shutdown --text
+    $ daex apple close-device --text
+    $ daex apple close-device --shutdown --text
 
   Flags:
     --device, --udid <id>  Simulator device.
@@ -513,7 +573,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Answers null when no device session is open. "status" reports the same record
   alongside the app session and the live view; this reads it on its own.
 
-    $ daex --socket apple device-session --text
+    $ daex apple device-session --text
 
   Flags:
     --text                 Compact human-readable record.
@@ -528,7 +588,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   simctl cannot read a location or a status bar back. Those two fields report
   what ${BRAND.NAME} last set in this process, and reset when the runtime restarts.
 
-    $ daex --socket apple settings --text
+    $ daex apple settings --text
 
   Flags:
     --device, --udid <id>  Simulator device.
@@ -538,8 +598,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Switches the device between light and dark mode. Runs "simctl ui appearance".
 
-    $ daex --socket apple appearance dark --text
-    $ daex --socket apple appearance --appearance light --text
+    $ daex apple appearance dark --text
+    $ daex apple appearance --appearance light --text
 
   Flags:
     --appearance light|dark  Appearance to set; a positional value works too.
@@ -550,7 +610,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Sets the Dynamic Type size. Runs "simctl ui content_size". Alias: text-size.
 
-    $ daex --socket apple content-size accessibility-extra-large --text
+    $ daex apple content-size accessibility-extra-large --text
 
   Flags:
     --content-size, --size <name>  Size to set; a positional value works too.
@@ -572,8 +632,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   preference written without the notification is read by nothing until the app
   relaunches.
 
-    $ daex --socket apple accessibility reduce-motion on --text
-    $ daex --socket apple a11y --option bold-text --off --text
+    $ daex apple accessibility reduce-motion on --text
+    $ daex apple a11y --option bold-text --off --text
 
   Flags:
     --option <name>        Option to set; a positional value works too. Values:
@@ -588,9 +648,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Sets or clears the simulated GPS location. Runs "simctl location".
 
-    $ daex --socket apple location 37.7749 -122.4194 --text
-    $ daex --socket apple location --latitude 37.7749 --longitude -122.4194 --text
-    $ daex --socket apple location --clear --text
+    $ daex apple location 37.7749 -122.4194 --text
+    $ daex apple location --latitude 37.7749 --longitude -122.4194 --text
+    $ daex apple location --clear --text
 
   Flags:
     --latitude, --lat <n>  Latitude, -90 to 90; a positional value works too.
@@ -607,8 +667,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   A reset takes the whole service back to its default and needs no bundle id.
   A grant or a revoke acts on one app and needs one.
 
-    $ daex --socket apple permission grant photos --bundle-id com.example.app --text
-    $ daex --socket apple privacy reset location --text
+    $ daex apple permission grant photos --bundle-id com.example.app --text
+    $ daex apple privacy reset location --text
 
   Flags:
     --action <name>        grant, revoke, or reset; a positional works too.
@@ -628,8 +688,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   body. ${BRAND.NAME} fills aps.alert in from --title and --body when the payload omits
   it. The payload file is deleted after the send.
 
-    $ daex --socket apple push --bundle-id com.example.app --title Hi --body "You have mail" --text
-    $ daex --socket apple push --bundle-id com.example.app --payload '{"aps":{"badge":3}}' --text
+    $ daex apple push --bundle-id com.example.app --title Hi --body "You have mail" --text
+    $ daex apple push --bundle-id com.example.app --payload '{"aps":{"badge":3}}' --text
 
   Flags:
     --bundle-id <id>       Required target app.
@@ -643,7 +703,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Opens a URL or a deeplink on the device. Runs "simctl openurl".
 
-    $ daex --socket apple open-url myapp://settings --text
+    $ daex apple open-url myapp://settings --text
 
   Flags:
     --url <url>            URL to open; a positional value works too.
@@ -654,7 +714,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Stops a running app on the device. Runs "simctl terminate". Alias: kill-app.
 
-    $ daex --socket apple terminate --bundle-id com.example.app --text
+    $ daex apple terminate --bundle-id com.example.app --text
 
   Flags:
     --bundle-id <id>       Required app to stop.
@@ -667,8 +727,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   "simctl launch". It does not build. Use "launch" to see a code change; use
   this to see the app from its first screen again.
 
-    $ daex --socket apple relaunch --bundle-id com.example.app --text
-    $ daex --socket apple relaunch --bundle-id com.ade.ios --text -- -adePreviewScreen duo-home
+    $ daex apple relaunch --bundle-id com.example.app --text
+    $ daex apple relaunch --bundle-id com.ade.ios --text -- -adePreviewScreen duo-home
 
   Everything after "--" is passed to the app as launch arguments.
 
@@ -687,7 +747,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   holding the device session. Name your chat with --chat-session, or take it
   anyway with --force.
 
-    $ daex --socket apple uninstall --bundle-id com.example.app --text
+    $ daex apple uninstall --bundle-id com.example.app --text
 
   Flags:
     --bundle-id <id>       Required app to remove.
@@ -701,8 +761,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Overrides or clears the status bar. Runs "simctl status_bar". Set 9:41 and
   full bars before a screenshot so the shot stays stable.
 
-    $ daex --socket apple status-bar --time 9:41 --wifi-bars 3 --battery-level 100 --text
-    $ daex --socket apple status-bar --clear --text
+    $ daex apple status-bar --time 9:41 --wifi-bars 3 --battery-level 100 --text
+    $ daex apple status-bar --clear --text
 
   Flags:
     --time <text>          Displayed time, such as 9:41.
@@ -720,7 +780,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Reports whether an app runs right now, and its pid. Reads "launchctl list"
   on the device. A shut down device answers "not running" rather than failing.
 
-    $ daex --socket apple app-state --bundle-id com.example.app --text
+    $ daex apple app-state --bundle-id com.example.app --text
 
   Flags:
     --bundle-id <id>       Required app to check.
@@ -734,7 +794,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   ${BRAND.NAME} streams "log stream" from the device and interleaves its own actions in
   the same order, so the log shows what ${BRAND.NAME} did between two app log lines.
 
-    $ daex --socket apple log-start --bundle-id com.example.app --text
+    $ daex apple log-start --bundle-id com.example.app --text
 
   The log follows one app. "log stream" reads the whole device, so a run with
   no bundle id returns every other app's rows and the system's besides.
@@ -769,7 +829,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   is the only one that can stop it. Owning the device session or the app
   session is not enough on its own.
 
-    $ daex --socket apple log-stop --text
+    $ daex apple log-stop --text
 
   Flags:
     --chat-session <id>    Caller chat session; defaults to $DAEX_CHAT_SESSION_ID.
@@ -783,8 +843,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Each page returns a cursor. Pass it back as --since to read only new rows.
   The page also reports how many rows the ring dropped since the last read.
 
-    $ daex --socket apple log --limit 100 --text
-    $ daex --socket apple log --since 412 --text
+    $ daex apple log --limit 100 --text
+    $ daex apple log --since 412 --text
 
   Flags:
     --device, --udid <id>  Simulator device.
@@ -800,8 +860,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   A query is a claim about the app, such as "the button labelled Continue".
   A coordinate tap is a guess that the layout did not move.
 
-    $ daex --socket apple find-element --label Continue --text
-    $ daex --socket apple find --role Button --index 1 --text
+    $ daex apple find-element --label Continue --text
+    $ daex apple find --role Button --index 1 --text
 
   Flags:
     --ref <ref>            Element ref from a snapshot (its ref column). Refs come
@@ -828,9 +888,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   fails loudly when the element is gone, where a coordinate tap hits whatever
   moved into that spot.
 
-    $ daex --socket apple tap-element --label Continue --text
-    $ daex --socket apple tap-element --identifier signup-submit --text
-    $ daex --socket apple tap-element --text-match Everything --hold-ms 1000 --text
+    $ daex apple tap-element --label Continue --text
+    $ daex apple tap-element --identifier signup-submit --text
+    $ daex apple tap-element --text-match Everything --hold-ms 1000 --text
 
   When several elements match, the answer says which it used and why, lists
   the others with their points, and names the --index for the next. A tab ${BRAND.NAME}
@@ -849,8 +909,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   typed: verified, not-seen (the text is not in the field: check the screen)
   or unknown (a secure field, or the field moved). Alias: fill.
 
-    $ daex --socket apple fill-element --identifier email-field --value ada@example.com --text
-    $ daex --socket apple fill --label Email "ada@example.com" --text
+    $ daex apple fill-element --identifier email-field --value ada@example.com --text
+    $ daex apple fill --label Email "ada@example.com" --text
 
   Flags:
     --value <text>         Text to type; a positional value works too.
@@ -864,8 +924,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Waits until an element appears, or disappears with --gone. Alias: wait-for.
   Use it after a tap instead of a fixed sleep.
 
-    $ daex --socket apple wait-for-element --label Welcome --timeout-ms 8000 --text
-    $ daex --socket apple wait-for --label Spinner --gone --text
+    $ daex apple wait-for-element --label Welcome --timeout-ms 8000 --text
+    $ daex apple wait-for --label Spinner --gone --text
 
   Flags:
     --timeout-ms <n>       Wait budget; defaults to 5000 and caps at 60000.
@@ -879,7 +939,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Checks that an element is on screen right now. Alias: assert. Use it as the
   last step of a flow so the result states what was proven.
 
-    $ daex --socket apple assert-visible --label "Order confirmed" --text
+    $ daex apple assert-visible --label "Order confirmed" --text
 
   Flags:
     Same element query as "find-element": --ref, --identifier, --label, --text,
@@ -896,8 +956,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   device from the one captured, and records the reason in the metadata rather
   than pairing one device's shot with another device's rows.
 
-    $ daex --socket apple proof-bundle --caption "Signup succeeds" --text
-    $ daex --socket apple proof-bundle --out .ade/tmp/proof --log-rows 200 --text
+    $ daex apple proof-bundle --caption "Signup succeeds" --text
+    $ daex apple proof-bundle --out .ade/tmp/proof --log-rows 200 --text
 
   Flags:
     --out <path>           Directory to write into; relative to the build root.
@@ -919,10 +979,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   is installed, APPLE_RUNTIME_NOT_INSTALLED when the one you named is not.
   Run "device-list --runtimes" to see what this Mac has.
 
-    $ daex --socket apple device-create --text
-    $ daex --socket apple device-create --runtime "iOS 26.3" --device-type "iPhone 17e" --text
-    $ daex --socket apple device-create --from "iPhone 17 Pro" --text
-    $ daex --socket apple device-create --extra --device-type "iPad Air 11-inch (M4)" --text
+    $ daex apple device-create --text
+    $ daex apple device-create --runtime "iOS 26.3" --device-type "iPhone 17e" --text
+    $ daex apple device-create --from "iPhone 17 Pro" --text
+    $ daex apple device-create --extra --device-type "iPad Air 11-inch (M4)" --text
 
   --extra makes a SECOND device beside the lane's own (an iPad next to an
   iPhone Duo; at most 2, APPLE_EXTRA_DEVICE_LIMIT, or DAEX_APPLE_LANE_EXTRA_DEVICES
@@ -952,8 +1012,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   (DAEX_APPLE_IDLE_POWER_OFF_MINUTES; 0 turns it off). --power-off-idle
   powers off every ${BRAND.NAME} device nothing is using now.
 
-    $ daex --socket apple device-cleanup --text
-    $ daex --socket apple device-cleanup --power-off-idle --text
+    $ daex apple device-cleanup --text
+    $ daex apple device-cleanup --power-off-idle --text
 `,
   test: `${ADE_BANNER}
   Apple device: test
@@ -963,7 +1023,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   project that keeps it), which ${BRAND.NAME}
   deletes with the lane. Parallel testing is off, and one test run goes at a
   time on this Mac (APPLE_TEST_RUN_BUSY). A failing test is a result, not an
-  error: the output says passed: false with the failures and the log path.
+  error: the output says passed: false with the failures, the log path and
+  the reason (xcodebuild's own error line), and the command exits 1. A run
+  where no test ran (an --only that matched nothing) fails the same way.
   Use this instead of running xcodebuild or "simctl create" by hand. Alias: tests.
 
   --text prints the counts (XCTest and Swift Testing added together), each
@@ -972,16 +1034,16 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   same list as failures: [{test, file, line, message}]; an XCTest name there
   (ADETests/SyncTests/testX) is what --only takes.
 
-    $ daex --socket apple test --scheme ${BRAND.NAME} --text
-    $ daex --socket apple test --target <id> --only ADETests/SyncTests --text
-    $ daex --socket apple test --scheme ${BRAND.NAME} --build-only --text
+    $ daex apple test --scheme ${BRAND.NAME} --text
+    $ daex apple test --target <id> --only ADETests/SyncTests --text
+    $ daex apple test --scheme ${BRAND.NAME} --build-only --text
 
   Flags:
     --target <id>                 Launch target id from "apps"; tests its project and scheme.
     --scheme <name>               Scheme to test.
     --project, --workspace <path> .xcodeproj or .xcworkspace, relative to the build root.
     --test-plan <name>            Test plan.
-    --only, --only-testing <ids>  Comma-separated -only-testing identifiers.
+    --only, --only-testing <ids>  Comma-separated Target/Class/test identifiers (-only-testing).
     --skip, --skip-testing <ids>  Comma-separated -skip-testing identifiers.
     --build-only                  build-for-testing, no run.
     --timeout-ms <n>              Default 30 minutes, at most 2 hours.
@@ -995,7 +1057,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   only the apps ${BRAND.NAME} put on it. An agent may attach a simulator the user named,
   but never one another lane holds (APPLE_DEVICE_NOT_LANE_OWNED).
 
-    $ daex --socket apple device-attach --simulator <udid|name> --text
+    $ daex apple device-attach --simulator <udid|name> --text
 
   Flags:
     --simulator, --device, --udid <id>  Required installed simulator.
@@ -1011,9 +1073,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   as apple.device.state events (starting → booted → streaming). Unlike
   device-attach and device-create, this boots.
 
-    $ daex --socket apple start --text
-    $ daex --socket apple start --udid <udid> --text
-    $ daex --socket apple start --runtime "iOS 26.3" --device-type "iPhone 17e" --text
+    $ daex apple start --text
+    $ daex apple start --udid <udid> --text
+    $ daex apple start --runtime "iOS 26.3" --device-type "iPhone 17e" --text
 
   Flags:
     --udid, --simulator, --device <id>  Installed simulator to attach when the lane has none.
@@ -1026,10 +1088,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Lists installed simulators and/or the one device this lane owns.
 
-    $ daex --socket apple device-list --installed --text
-    $ daex --socket apple device-list --runtimes --text
-    $ daex --socket apple device-list --disk --text
-    $ daex --socket apple device-list --text
+    $ daex apple device-list --installed --text
+    $ daex apple device-list --runtimes --text
+    $ daex apple device-list --disk --text
+    $ daex apple device-list --text
 
   Flags:
     --installed            Installed simulators for a picker. ${BRAND.NAME} never downloads one.
@@ -1047,8 +1109,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Refused while another chat is driving the device, unless you pass --force or
   --ignore-ownership. Ask before you stop a device another chat uses.
 
-    $ daex --socket apple stop --text
-    $ daex --socket apple stop --udid <udid> --text
+    $ daex apple stop --text
+    $ daex apple stop --udid <udid> --text
 
   Flags:
     --udid, --device <id>  Power off this simulator instead of the lane's.
@@ -1077,7 +1139,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Refused while another chat is driving the device, like stop.
 
-    $ daex --socket apple device-detach --text
+    $ daex apple device-detach --text
 
   Flags:
     --force, -f            Detach a device another chat is driving as well.
@@ -1099,7 +1161,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   tests or a launch, or another chat holds the lane's lease; and while another
   chat drives the lane's device, like stop.
 
-    $ daex --socket apple device-promote --device <udid|name> --text
+    $ daex apple device-promote --device <udid|name> --text
 
   Flags:
     --device, --udid <id>  The extra device to promote (udid or name).
@@ -1116,9 +1178,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   not change this; only --ignore-ownership does. To keep the simulator, use
   "device-detach".
 
-    $ daex --socket apple device-delete --text
-    $ daex --socket apple device-delete --force --text
-    $ daex --socket apple device-delete --device <udid> --text   One of the lane's extra devices
+    $ daex apple device-delete --text
+    $ daex apple device-delete --force --text
+    $ daex apple device-delete --device <udid> --text   One of the lane's extra devices
 
   Flags:
     --device, --udid <id>  One of the lane's extra devices (device-create --extra).
@@ -1141,9 +1203,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   idleCutMs. A recording stops itself after 5 minutes (stopReason "cap") or
   after 2 minutes with no input ("idle"), and is filed as proof.
 
-    $ daex --socket apple record-start --text
-    $ daex --socket apple record-start --overlays off --label "signup" --text
-    $ daex --socket apple record-start --plain --max-seconds 120 --text
+    $ daex apple record-start --text
+    $ daex apple record-start --overlays off --label "signup" --text
+    $ daex apple record-start --plain --max-seconds 120 --text
 
   Flags:
     --overlays on|off      Tap rings and typed text in the demo; default is Settings.
@@ -1159,9 +1221,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Stops the running recording. --discard is only allowed for a recording this
   chat owns that is not marked proof.
 
-    $ daex --socket apple record-stop --text
-    $ daex --socket apple record-stop --keep --text
-    $ daex --socket apple record-stop --discard --text
+    $ daex apple record-stop --text
+    $ daex apple record-stop --keep --text
+    $ daex apple record-stop --discard --text
 
   Flags:
     --keep                 Keep the file (default).
@@ -1173,7 +1235,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Lists recordings for this lane. There is no auto-delete.
 
-    $ daex --socket apple record-list --text
+    $ daex apple record-list --text
 
   Flags:
     --lane, --lane-id <id> Lane whose recordings to list.
@@ -1184,7 +1246,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Deletes a recording this chat owns that is not marked proof. Anything else
   is refused with APPLE_RECORDING_PINNED.
 
-    $ daex --socket apple record-delete --id <id> --text
+    $ daex apple record-delete --id <id> --text
 
   Flags:
     --id <id>              Recording id from record-list.
@@ -1198,8 +1260,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   which round-trips simctl. Fails with APPLE_STREAM_NOT_RUNNING when no stream
   is active; screenshot does not need one.
 
-    $ daex --socket apple frame --text
-    $ daex --socket apple frame --out shot.png --text
+    $ daex apple frame --text
+    $ daex apple frame --out shot.png --text
 
   Flags:
     --out, --out-path <p>  File path; relative to the build root.
@@ -1213,9 +1275,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   helper does not implement it — the service refuses with
   APPLE_BUTTON_UNSUPPORTED.
 
-    $ daex --socket apple button home --text
-    $ daex --socket apple button volume-up --text
-    $ daex --socket apple button app-switcher --text
+    $ daex apple button home --text
+    $ daex apple button volume-up --text
+    $ daex apple button app-switcher --text
 
   Names: home, lock, volume-up, volume-down, siri, shake, app-switcher.
 
@@ -1252,8 +1314,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Turns the device, then reads the screen to see whether it moved.
 
-    $ daex --socket apple rotate landscape-left --text
-    $ daex --socket apple rotate --orientation portrait --text
+    $ daex apple rotate landscape-left --text
+    $ daex apple rotate --orientation portrait --text
 
   Orientations: portrait, portrait-upside-down, landscape-left, landscape-right.
 
@@ -1418,12 +1480,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple tunnel status --machine cloud
     $ daex apple tunnel stop [port] --machine cloud
 
-  Use the returned loopback URL on the phone. Tunnel traffic leaves the
-  phone's two-minute idle timer in effect. A chat that chose ios@cloud can
+  Use the returned loopback URL on the phone. Read live idle limits in
+  daex apple status --machine cloud. A chat that chose ios@cloud can
   omit --machine cloud.
 `,
   extend: `${ADE_BANNER}
-  Cloud iPhone: extend the active session (up to 8 hours when credits allow)
+  Cloud iPhone: extend the active session within the current plan limits
 
     $ daex apple extend --machine cloud
     $ daex apple extend --minutes 120 --machine cloud
@@ -1443,7 +1505,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Cloud iPhone: inspect, update, or reset device accessibility settings
 
     $ daex apple a11y-settings --machine cloud
-    $ daex apple a11y-settings set --increase-contrast --bold-text --machine cloud
+    $ daex apple a11y-settings set --increase-contrast --machine cloud
     $ daex apple a11y-settings reset --machine cloud
 `,
   "device-state": `${ADE_BANNER}
@@ -1455,8 +1517,69 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple device-state userdefaults --plist <path> [--key <key>] --machine cloud
     $ daex apple device-state sqlite --db <path> --sql "SELECT * FROM items LIMIT 10" --machine cloud
 `,
+  share: `${ADE_BANNER}
+  Apple: share (AppDrop)
+
+  Expo's AppDrop ($0) takes an unsigned device IPA and returns an install
+  link. Anyone with the link can install. Running it again updates that link.
+  First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
+  Refresh every 7 days. Review warnings before publishing. Push, purchases,
+  widgets, App Groups and iCloud can fail with free signing. --cloud sends
+  source to the unsigned build runner. --forget removes only the local link.
+
+    $ daex apple share --dry-run --text          What it would build and publish; does neither
+    $ daex apple share --text                    Build and share the lane's app
+    $ daex apple share App.ipa --text            Share an .ipa you already have
+    $ daex apple share --cloud --text            Build on ${BRAND.CLOUD_NAME} (no Mac needed)
+    $ daex apple share crashes [link] --text     Testers' crash reports (--out <dir> saves them)
+    $ daex apple share revoke --text             Delete the link (--all, --forget, --dry-run)
+
+  Flags:
+    --path <dir>           The app, relative to the lane.
+    --scheme <name>        Xcode scheme; --configuration <name> too.
+    --label <text>         Build label shown on the link (default: the branch).
+    --update <link>        Update that link.  --new: a fresh link instead.
+    --clean                Clean build first.
+`,
+  release: `${ADE_BANNER}
+  Apple: release (TestFlight)
+
+  Archives, signs with the account's App Store Connect key, and uploads to
+  TestFlight. Needs a Mac: this one, --machine "<Mac>", or --machine cloud.
+
+    $ daex apple release --dry-run --text        Check project, key and plan; builds nothing
+    $ daex apple release --text                  Archive, sign and upload
+    $ daex apple release --export-only --text    Signed .ipa only, no upload
+    $ daex apple release --machine cloud --text  On ${BRAND.CLOUD_NAME}
+
+  Flags:
+    --path <dir>           The app; --scheme, --workspace | --project, --configuration.
+    --bundle-id <id>       --build-number <n>, --team-id <id>, --team <ASC team>.
+    --out-dir <dir>        Where the exported .ipa goes (--export-only).
+    --install              npm install first when node_modules is missing.
+    --clean                Clean build first.
+
+  Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
+  uploads source and requires the default ASC key on a paid plan. Cloud
+  accepts no --export-only. In cloud, --dry-run checks App Store Connect,
+  the team, the app, its bundle ID and the build number here, and builds and
+  sends nothing (a Mac dry run also reads the signing settings). On a Mac,
+  --team selects an ASC issuer. In cloud, --team is an alias for the
+  Developer team ID. --machine cloud takes only --path, --scheme,
+  --configuration, --xcode, --bundle-id, --team-id | --team, --build-number,
+  --clean, --dry-run and --testflight. Flags are checked before anything
+  else, on every OS.
+`,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
+
+    $ daex expo plan <preview|my-iphone|share|ship|test>
+    $ daex expo init <dir>
+    $ daex expo skills [<dir>]
+    $ daex expo preview --phone                  Publish a temporary relay for DAEX Mobile
+  Check apple expo-compat first. A physical iPhone needs a matching App Store
+  Expo Go SDK. Use a dev build or AppDrop if it differs. On Windows/Linux,
+  --phone runs Metro without a simulator. Keep the relay link private.
 
   Opens the lane's Expo app on its simulator. In Expo Go when the app runs
   there: the Expo Go build for the app's SDK is cached once, installed only
@@ -1486,6 +1609,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
+    --project-root <dir>   An app folder of the person's own outside the project (an agent on this
+                           computer; never another lane or DAEX project). Runs on the lane's simulator.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.
@@ -1493,7 +1618,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --open-drawer          Show the device to the user.
     --force                Take the simulator over from another chat.
 
-  Errors name their code: not_expo, several_expo_apps, deps_missing,
+  An unknown flag or a stray word stops the command (exit 2) with a
+  did-you-mean; nothing runs.
+
+  Errors name their code: not_expo, several_expo_apps, path_missing, deps_missing,
   expo_go_unavailable (Expo Go has no build for this SDK: use --build),
   needs_bundle_id (add expo.ios.bundleIdentifier to app.json), needs_cocoapods,
   build_failed (the answer names the full log).
@@ -1628,7 +1756,7 @@ export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
   "expo-preview": "expo",
   "expo-status": "expo",
   "expo-stop": "expo",
-  "expo-skills": "expo",
+  "expo-tunnel-stop": "expo-tunnel-start",
   starter: "scaffold",
   list: "devices",
   ls: "devices",
@@ -1652,6 +1780,7 @@ export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
   promote: "proof",
   screen: "snapshot",
   elements: "snapshot",
+  look: "snapshot",
   "hit-test": "inspect",
   hover: "inspect",
   "preview-doctor": "preview-status",

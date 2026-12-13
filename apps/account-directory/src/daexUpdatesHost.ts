@@ -10,6 +10,7 @@
 import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
 import { reportCloudFailure } from "./cloud/store";
+import { readPublicLatestReleases } from "./latestReleases";
 import type { UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
 
@@ -44,6 +45,14 @@ export async function daexLegacyHeartbeatTrack(
   return legacyBeta != null ? "beta" : null;
 }
 
+/** Health check-ins count only the account's own registered machines (`machines`). */
+export async function daexMachineRegistered(db: D1Database, userId: string, machineKey: string): Promise<boolean> {
+  const row = await db.prepare(
+    "select 1 as found from machines where user_id = ? and machine_key = ? limit 1",
+  ).bind(userId, machineKey).first<{ found: number }>();
+  return row != null;
+}
+
 export function daexUpdatesOptions(
   env: Pick<UpdatesEnv, "DB" | "CLERK_SECRET_KEY"> & {
     POSTHOG_PROJECT_TOKEN?: string;
@@ -57,6 +66,16 @@ export function daexUpdatesOptions(
     resolveUpstreamReleaseBaseUrl: daexUpstreamReleaseBaseUrl,
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
+    verifyMachine: (userId, machineKey) => daexMachineRegistered(env.DB, userId, machineKey),
+    resolveUpstreamVersion: async (appId, track) => {
+      if (appId !== DEFAULT_APP_ID) return null;
+      try {
+        return (await readPublicLatestReleases())[track] ?? null;
+      } catch (error) {
+        reportCloudFailure("updates.upstream_version_failed", { code: error instanceof Error ? error.name : "read_error" }, "updates");
+        return null;
+      }
+    },
     onFailure: (event, meta) => reportCloudFailure(event, meta, "updates"),
     onControlEvent: (userId: string | null, event: UpdateControlEvent, key: string, now: number) =>
       captureUpdateControl(env, waitUntil, userId, event, key, now),

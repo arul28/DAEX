@@ -117,6 +117,7 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -238,7 +239,7 @@ import {
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
-import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
+import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
@@ -1042,6 +1043,7 @@ const RUNTIME_METHODS = new Set([
   "bots.ask",
   "botsRegistry.call",
   "machineInfo.get",
+  "machine.bootIdentity",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -3549,27 +3551,62 @@ export function createMultiProjectRpcRequestHandler(
     }
   };
 
+  let cachedStaticRuntimeInfo: {
+    atMs: number;
+    envKey: string;
+    value: {
+      buildHash: string | null;
+      defaultRole: ReturnType<typeof normalizeAdeRuntimeRole>;
+      packageChannel: string | null;
+      projectRoot: string | null;
+      cliEntryPath: string | null;
+      desktopAppVersion: string | null;
+      installMode: ReturnType<typeof readDesktopUpdateInstallMode>;
+    };
+  } | null = null;
+  const RUNTIME_ENV_INFO_CACHE_MS = 2_000;
   const resolveRuntimeEnvInfo = () => {
-    const projectRoot = trimmedEnvOrNull("ADE_PROJECT_ROOT");
-    const packageChannel = trimmedEnvOrNull("ADE_PACKAGE_CHANNEL");
-    const desktopAppVersion = readInstalledDesktopAppVersion();
+    const rawBuildHash = trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH");
+    const rawRole = process.env.ADE_DEFAULT_ROLE ?? "";
+    const rawChannel = trimmedEnvOrNull("ADE_PACKAGE_CHANNEL");
+    const rawProjectRoot = trimmedEnvOrNull("ADE_PROJECT_ROOT");
+    const envKey = `${rawBuildHash ?? ""}\0${rawRole}\0${rawChannel ?? ""}\0${rawProjectRoot ?? ""}`;
+    const nowMs = Date.now();
+    let staticInfo = cachedStaticRuntimeInfo && cachedStaticRuntimeInfo.envKey === envKey && nowMs - cachedStaticRuntimeInfo.atMs < RUNTIME_ENV_INFO_CACHE_MS
+      ? cachedStaticRuntimeInfo.value
+      : null;
+    if (!staticInfo) {
+      staticInfo = {
+        buildHash: rawBuildHash ?? computeRuntimeBuildHash(),
+        defaultRole: normalizeAdeRuntimeRole(process.env.ADE_DEFAULT_ROLE),
+        packageChannel: rawChannel,
+        projectRoot: rawProjectRoot ? path.resolve(rawProjectRoot) : null,
+        // What this brain runs (its SEA `ade`, or the cli.cjs it was started
+        // with), so an `ade` from another install can tell this brain is not its
+        // own and leave it alone (lib/brainVersionSkew.ts).
+        cliEntryPath: resolveCurrentCliEntry(),
+        // The installed desktop app's version, beside this brain's own: after
+        // `ade brain update` they differ, and another device must not read the
+        // brain's version as the app's. Null on a machine with no app.
+        desktopAppVersion: readInstalledDesktopAppVersion(),
+        installMode: readDesktopUpdateInstallMode(),
+      };
+      cachedStaticRuntimeInfo = { atMs: nowMs, envKey, value: staticInfo };
+    }
+    // Mutable update facts are always read live (already async-cached internally) so `ade/initialize` and `ping` never disagree.
+    const automaticInstall = readMachineAutomaticInstall();
     return {
-      buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
-      defaultRole: normalizeAdeRuntimeRole(process.env.ADE_DEFAULT_ROLE),
-      packageChannel,
-      projectRoot: projectRoot ? path.resolve(projectRoot) : null,
-      // What this brain runs (its SEA `ade`, or the cli.cjs it was started
-      // with), so an `ade` from another install can tell this brain is not its
-      // own and leave it alone (lib/brainVersionSkew.ts).
-      cliEntryPath: resolveCurrentCliEntry(),
-      // The installed desktop app's version, beside this brain's own: after
-      // `ade brain update` they differ, and another device must not read the
-      // brain's version as the app's. Null on a machine with no app.
-      desktopAppVersion,
+      buildHash: staticInfo.buildHash,
+      defaultRole: staticInfo.defaultRole,
+      packageChannel: staticInfo.packageChannel,
+      projectRoot: staticInfo.projectRoot,
+      cliEntryPath: staticInfo.cliEntryPath,
+      desktopAppVersion: staticInfo.desktopAppVersion,
       // What kept the last update from installing, for the Machines card on
       // other computers; null when nothing did, or that version is in since.
-      lastUpdateBlock: readMachineUpdateBlock(() => desktopAppVersion),
-      ...readDesktopUpdateInstallMode(),
+      lastUpdateBlock: readMachineUpdateBlock(() => staticInfo.desktopAppVersion),
+      ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      ...staticInfo.installMode,
     };
   };
 
@@ -3860,7 +3897,11 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "ping") {
       // A freeze here is not the network: the reply says so (`hostFrozenMs`).
-      return brainPingReply(new Date().toISOString());
+      const automaticInstall = readMachineAutomaticInstall();
+      return {
+        ...brainPingReply(new Date().toISOString()),
+        ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      };
     }
 
     // Another machine's agents reach projects, `projects.list` and personal
@@ -3875,6 +3916,23 @@ export function createMultiProjectRpcRequestHandler(
         JsonRpcErrorCode.invalidRequest,
         `${method} isn't available to agents on another machine.`,
       );
+    }
+
+    // Which brain answers and since when, for `daex cloud health` / `cloud wake
+    // --wait` / `doctor --machine` on another computer. A read with nothing
+    // private in it (no paths, no project), so an agent and a paired machine's
+    // agents may ask: a brain that started before the computer woke kept its
+    // memory; one that started after booted cold.
+    if (method === "machine.bootIdentity") {
+      return {
+        version: options.serverVersion,
+        buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
+        pid: process.pid,
+        brainStartedAt: Date.now() - brainStartedAgoMs(),
+        uptimeMs: Math.max(0, Math.round(process.uptime() * 1_000)),
+        platform: process.platform,
+        readAt: Date.now(),
+      };
     }
 
     if (method === "runtime/info" || method === "machineInfo.get") {
@@ -4901,7 +4959,10 @@ export function createMultiProjectRpcRequestHandler(
     // another machine's cross-machine limits view. Same gate as the rollup:
     // percentages and reset times, no token or credential.
     if (method === "usage.getLiveQuota") {
-      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota() ?? null;
+      // `triggerDemand`: a peer looking at limits also starts this machine's
+      // on-demand reads (Antigravity); the answer names them in `pending` and
+      // never waits for them.
+      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota({ triggerDemand: true }) ?? null;
     }
 
     // Another machine spends a reset banked here: it shows this machine's
@@ -5592,6 +5653,15 @@ export function createMultiProjectRpcRequestHandler(
       const botsStateRoot = options.botsScopeRuntime?.stateRoot ?? null;
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
+      }
+      // The CLI's lookup of the folder it runs in: a folder no person added is
+      // refused, never registered (`daex projects add` is the explicit way).
+      if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          `${rootPath} is not a ${BRAND.NAME} project on this computer.`,
+          { code: PROJECT_NOT_REGISTERED_CODE, rootPath },
+        );
       }
       const requestedName = readRequestedProjectDisplayName(params);
       const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);

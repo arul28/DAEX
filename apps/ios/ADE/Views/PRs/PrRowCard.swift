@@ -1,11 +1,6 @@
 import SwiftUI
 import UIKit
 
-// The PR list row, the desktop `GitHubTabPrRow` on the flat base: the number
-// and title (two lines at most) with the author on the right, then one detail
-// line with where it merges, its lane, and its diff stat. Nothing else: no
-// @author text, no comment count, no card.
-
 // MARK: - Shared bits
 
 private func prAdaptiveColor(light: UInt32, dark: UInt32) -> Color {
@@ -193,26 +188,41 @@ struct PrLaneChip: View {
   }
 }
 
-/// An empty state as one quiet flat row.
+/// Also used in narrow detail panes, where the row can be informational.
 struct PrFlatEmptyRow: View {
   let title: String
   var message: String? = nil
+  var symbol = "tray"
+  var actionTitle: String? = nil
+  var action: (() -> Void)? = nil
 
   var body: some View {
-    VStack(spacing: 4) {
-      Text(title)
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(ADEColor.textSecondary)
-      if let message {
-        Text(message)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
-          .multilineTextAlignment(.center)
+    VStack(spacing: 10) {
+      Image(systemName: symbol)
+        .font(.title3.weight(.medium))
+        .foregroundStyle(ADEColor.accentText)
+        .frame(width: 42, height: 42)
+        .background(ADEColor.accent.opacity(0.12), in: Circle())
+        .accessibilityHidden(true)
+      VStack(spacing: 4) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        if let message {
+          Text(message)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+      }
+      .multilineTextAlignment(.center)
+      .accessibilityElement(children: .combine)
+      if let actionTitle, let action {
+        Button(actionTitle, action: action)
+          .buttonStyle(ADEKitButtonStyle(tone: .accent))
       }
     }
     .frame(maxWidth: .infinity)
-    .padding(.vertical, 20)
-    .accessibilityElement(children: .combine)
+    .padding(.vertical, 24)
   }
 }
 
@@ -233,16 +243,14 @@ struct PrRowCard: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      Image(systemName: prStateSymbol(data.state))
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(prStateColor(data.state))
-        .frame(width: 16, height: 18)
+      PrStateIcon(state: data.state, size: 22)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 4) {
-        Text("\(Text(verbatim: "#\(data.prNumber)").font(.adeMono(13, weight: .medium)).foregroundStyle(ADEColor.textMuted)) \(data.title)")
+      VStack(alignment: .leading, spacing: 6) {
+        Text("\(Text(verbatim: "#\(data.prNumber)").font(.adeMono(12, weight: .medium)).foregroundStyle(ADEColor.textSecondary)) \(data.title)")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
           .multilineTextAlignment(.leading)
           .frame(maxWidth: .infinity, alignment: .leading)
         metaLine
@@ -279,30 +287,19 @@ struct PrRowCard: View {
     if !age.isEmpty { tail.append(age) }
     if let author { tail.append(author) }
     if data.isExternal { tail.append("\(data.repoOwner)/\(data.repoName)") }
-    let source = data.laneLabel ?? (data.isTerminal ? nil : data.headBranch)
-    return HStack(spacing: 5) {
-      if let laneLabel = data.laneLabel {
-        Image(systemName: data.laneMachineName == nil ? "arrow.triangle.branch" : "desktopcomputer")
-          .font(.system(size: 9.5, weight: .semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .accessibilityHidden(true)
-        Text(laneLabel)
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-      } else if let ghost = data.detached?.laneName, !ghost.isEmpty, data.isTerminal {
-        Text("was: \(ghost)")
-          .lineLimit(1)
-          .truncationMode(.tail)
-      } else if let source, !source.isEmpty {
-        Text(source)
-          .lineLimit(1)
-          .truncationMode(.middle)
+    return HStack(spacing: 6) {
+      if data.laneLabel != nil || (data.isTerminal && data.detached?.laneName != nil) {
+        PrLaneChip(
+          laneName: data.laneLabel,
+          ghostLaneName: data.detached?.laneName,
+          machineName: data.laneMachineName
+        )
+      } else if !data.isTerminal, let branch = data.headBranch, !branch.isEmpty {
+        ADEKitChip(symbol: nil, text: branch, mono: true)
       }
       Text(tail.joined(separator: " · "))
         .lineLimit(1)
-        .fixedSize()
-        .layoutPriority(1)
+        .truncationMode(.tail)
       Spacer(minLength: 0)
       if data.needsBranchCleanup {
         Image(systemName: "arrow.triangle.branch")

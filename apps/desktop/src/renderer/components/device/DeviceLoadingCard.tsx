@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useRef } from "react";
+import { useTicker } from "../../lib/ticker";
 import type { Icon } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { Button } from "../ui/Button";
@@ -23,13 +24,9 @@ const ELAPSED_AFTER_MS = 5_000;
  * exactly the waits worth reporting.
  */
 function useElapsedMs(): number {
-  const [elapsedMs, setElapsedMs] = useState(0);
-  useEffect(() => {
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => setElapsedMs(Date.now() - startedAt), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return elapsedMs;
+  const startedAtRef = useRef(Date.now());
+  const now = useTicker(1_000, true);
+  return Math.max(0, now - startedAtRef.current);
 }
 
 /**

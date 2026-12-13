@@ -11,7 +11,7 @@ struct CloudPlansCard: View {
   let account: CloudPhoneAccount
   /// The catalog's sizes: a plan's hours show as time on each.
   var tiers: [CloudPhoneTier] = []
-  /// A plan that just landed ("You're on Plus"): its card is marked New and glows.
+  /// A plan that just landed ("You're on Plus"): the gold edge marks the new plan.
   var newPlanId: String? = nil
   /// The account server's own read wins over the page's: a yes or no lands there first.
   @ObservedObject private var accountStore = AccountCloudStore.shared
@@ -33,17 +33,8 @@ struct CloudPlansCard: View {
     return out
   }
 
-  /// Only what's different from the hero's "Renews Dec 13".
-  private var statusLine: String? {
-    guard let billing = account.billing else { return nil }
-    if billing.cancelAtPeriodEnd == true { return "Your plan ends \(cloudDate(billing.periodEnd)). You're on Free after that." }
-    if let next = billing.nextPlanId, next != account.currentPlanId { return "You move to \(cloudPlanLabel(next)) on \(cloudDate(billing.periodEnd))." }
-    if billing.notice == "past_due" { return "Your last payment failed." }
-    return nil
-  }
-
   var body: some View {
-    ADEKitCard(title: "Plans", symbol: "square.stack.3d.up", hint: statusLine) {
+    ADEKitCard(title: "Plans", symbol: "square.stack.3d.up") {
       VStack(alignment: .leading, spacing: 12) {
         // Two plans a row on a phone, all four side by side on an iPad.
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8, alignment: .top)], alignment: .leading, spacing: 8) {
@@ -107,8 +98,9 @@ struct CloudPlansCard: View {
         .foregroundStyle(CloudBrandColor.mark)
         .frame(width: 26, height: 26)
         .background(CloudBrandColor.violet.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      (Text(lead).fontWeight(.semibold).foregroundColor(ADEColor.textSecondary) + Text(" \(rest)").foregroundColor(ADEColor.textMuted))
+      Text("\(Text(lead).fontWeight(.semibold).foregroundColor(ADEColor.textSecondary)) \(rest)")
         .font(.system(size: 12))
+        .foregroundStyle(ADEColor.textMuted)
         .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.horizontal, 12)
@@ -177,8 +169,7 @@ struct CloudPlansCard: View {
       }
     }
     .clipShape(shape)
-    .overlay(shape.strokeBorder(current || isNew ? CloudBrandColor.lamp.opacity(0.6) : ADEKit.edge, lineWidth: current || isNew ? 1 : 0.75))
-    .shadow(color: isNew ? CloudBrandColor.lamp.opacity(0.45) : (current ? CloudBrandColor.violet.opacity(0.3) : .clear), radius: isNew ? 14 : 10, y: current ? 6 : 0)
+    .overlay(shape.strokeBorder(current || isNew ? CloudBrandColor.lamp.opacity(0.7) : ADEKit.edge, lineWidth: isNew ? 1.5 : 0.75))
     .accessibilityElement(children: .combine)
     .accessibilityLabel(accessibilityLabel(column, current: current, isNew: isNew))
   }
@@ -465,6 +456,7 @@ struct CloudFreeModelsCard: View {
             .padding(.bottom, 12)
         }
       }
+      .adeKitCard(padding: nil)
     }
   }
 

@@ -93,8 +93,12 @@ import { ArrowLeft, CaretRight, MagnifyingGlass } from "@phosphor-icons/react";
 import { cn } from "../../ui/cn";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../../app/projectSidebar/ProjectSidebarSlot";
+import { useGatedReadEffect } from "../../app/pageReadGate";
+import { usePageKeydown } from "../../app/usePageKeydown";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
+import { isReadStillOwned } from "../../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../../state/accountScopedStorage";
 
 /**
  * Below this pane width the embedded workbench shows ONE surface at a time.
@@ -274,12 +278,18 @@ function FilesWorkbenchOnCopy({
   // The Files API with this machine already bound to it. Identity changes only
   // when the machine does, so every callback and effect below can depend on it
   // honestly — see `pinnedFilesApi.ts` for why a ref could not.
+  const machinePinKey = machinePin?.key ?? null;
+  const machinePinRef = useRef(machinePin);
+  machinePinRef.current = machinePin;
   const projectBinding = machinePin ?? boundProjectBinding;
   // The account answers these files (an ADE Cloud lane whose computer is at
   // rest): they are what GitHub has, read-only, and a failure to read them is
   // the account's sentence (connect GitHub, push the branch), not a bug.
   const accountAnswered = isAccountAnsweredPin(projectBinding);
-  const files = useMemo(() => createPinnedFilesApi(projectBinding), [projectBinding]);
+  const projectBindingKey = projectBinding.key;
+  const projectBindingRef = useRef(projectBinding);
+  projectBindingRef.current = projectBinding;
+  const files = useMemo(() => createPinnedFilesApi(projectBindingRef.current), [projectBindingKey]);
   const projectRootPath = machinePin?.rootPath ?? boundProjectRootPath;
   const isRemoteProject = projectBinding?.kind === "remote";
   const projectCacheKey = filesProjectCacheKey(projectBinding, projectRootPath);
@@ -292,6 +302,7 @@ function FilesWorkbenchOnCopy({
   const initialWorkspaceId = defaultFilesWorkspaceId(cachedWorkspaces, globalLaneId);
   const [workspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
   const [workspacesLoaded, setWorkspacesLoaded] = useState<boolean>(cachedWorkspaces.length > 0);
+  const [workspacesLoadError, setWorkspacesLoadError] = useState<string | null>(null);
   const [workspacesListedCacheKey, setWorkspacesListedCacheKey] = useState<string | null>(null);
   // Bumped by unscoped host change hints to re-list workspaces; throttled to
   // FULL_REFRESH_MIN_INTERVAL_MS by the watcher effect below.
@@ -492,7 +503,16 @@ function FilesWorkbenchOnCopy({
     [groupsState.groups],
   );
   const openCount = allOpenTabs.length;
-  const openWorkspaceIds = useMemo(() => new Set(allOpenTabs.map((t) => t.workspaceId)), [allOpenTabs]);
+  // Canonical sorted key of watched workspace IDs so tab open/close/pin/reorder
+  // within already-watched workspaces never tears down and recreates OS watchers.
+  const watchedWorkspaceIdsKey = useMemo(() => {
+    const ids = new Set<string>();
+    if (workspaceId) ids.add(workspaceId);
+    for (const tab of allOpenTabs) {
+      if (tab.workspaceId) ids.add(tab.workspaceId);
+    }
+    return [...ids].sort().join("\0");
+  }, [allOpenTabs, workspaceId]);
   const resolveTabContext = useCallback(
     (tab: EditorTab) => {
       const ws = workspaces.find((candidate) => candidate.id === tab.workspaceId);
@@ -804,8 +824,9 @@ function FilesWorkbenchOnCopy({
    * entry behind for the life of the process.
    */
   useEffect(() => {
-    if (!machinePin) return undefined;
-    const pinnedCacheKey = filesProjectCacheKey(machinePin, machinePin.rootPath);
+    const currentPin = machinePinRef.current;
+    if (!machinePinKey || !currentPin) return undefined;
+    const pinnedCacheKey = filesProjectCacheKey(currentPin, currentPin.rootPath);
     return () => {
       // Deferred as ordering insurance. `useFilesTree` is called above this
       // effect, so its `unpinCachedTree` cleanup already runs first and a
@@ -815,7 +836,7 @@ function FilesWorkbenchOnCopy({
       // every cleanup in the commit and cannot be broken by a reorder.
       queueMicrotask(() => releaseFilesProjectCaches(pinnedCacheKey));
     };
-  }, [machinePin]);
+  }, [machinePinKey]);
 
   // Liveness for the pinned machine, read from the same cross-machine slices
   // the Work sidebar uses. A machine that has gone away keeps its chip and says
@@ -894,18 +915,29 @@ function FilesWorkbenchOnCopy({
   }, [dirtyTabIds.size, machinePin, projectCacheKey]);
 
   /* ---- Workspace resolution ---- */
+  const stopWorkspaceRetryRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!active) return;
+    if (!active) stopWorkspaceRetryRef.current?.();
+  }, [active]);
+  useGatedReadEffect((read) => {
     // An offline pinned machine cannot answer, and retrying only replaces the
     // honest "it's offline" chip with a generic timeout error. Stop there.
-    if (machinePin && !pinnedMachineOnline) return;
+    if (machinePinKey && !pinnedMachineOnline) return undefined;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopRetry = () => {
+      if (!retryTimer) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      read.stillShown();
+    };
+    stopWorkspaceRetryRef.current = stopRetry;
     let retryIndex = 0;
     const projectChanged = workspacesProjectRootRef.current !== projectRootPath;
     const cacheKeyChanged = workspacesCacheKeyRef.current !== projectCacheKey;
     workspacesProjectRootRef.current = projectRootPath;
     workspacesCacheKeyRef.current = projectCacheKey;
+    setWorkspacesLoadError(null);
     if (cacheKeyChanged) {
       const cachedForProject = readCachedWorkspaces(projectCacheKey).filter((workspace) => workspace.kind !== "external");
       setWorkspaces((prev) => (
@@ -916,6 +948,7 @@ function FilesWorkbenchOnCopy({
     }
 
     const listWorkspaces = async (): Promise<void> => {
+      if (cancelled || !read.stillShown()) return;
       try {
         const ws = await files.listWorkspaces();
         if (cancelled) return;
@@ -924,25 +957,34 @@ function FilesWorkbenchOnCopy({
           writeCachedWorkspaces(projectCacheKey, merged);
           return merged;
         });
+        setWorkspacesLoadError(null);
         setWorkspacesLoaded(true);
         setWorkspacesListedCacheKey(projectCacheKey);
-      } catch {
-        if (cancelled) return;
+      } catch (err) {
+        if (cancelled || !read.stillShown()) return;
+        if (retryIndex < WORKSPACE_LIST_RETRY_DELAYS_MS.length) {
+          const delay = WORKSPACE_LIST_RETRY_DELAYS_MS[retryIndex]!;
+          retryIndex += 1;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            void listWorkspaces();
+          }, delay);
+          return;
+        }
+        // Exhausted bounded retries: stop polling and surface an explicit error
+        // with a Retry button instead of a false empty state.
+        setWorkspacesLoadError(formatFilesError(err));
         setWorkspacesLoaded(true);
-        const delay = WORKSPACE_LIST_RETRY_DELAYS_MS[
-          Math.min(retryIndex, WORKSPACE_LIST_RETRY_DELAYS_MS.length - 1)
-        ];
-        retryIndex += 1;
-        retryTimer = setTimeout(() => void listWorkspaces(), delay);
       }
     };
 
     void listWorkspaces();
     return () => {
       cancelled = true;
+      if (stopWorkspaceRetryRef.current === stopRetry) stopWorkspaceRetryRef.current = null;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [active, files, machinePin, pinnedMachineOnline, projectCacheKey, projectRootPath, workspacesRefreshToken]);
+  }, [files, machinePinKey, pinnedMachineOnline, projectCacheKey, projectRootPath, workspacesRefreshToken], active, !(machinePinKey && !pinnedMachineOnline));
 
   // Resolve the explorer workspace from the global lane on mount + lane changes.
   useEffect(() => {
@@ -974,7 +1016,7 @@ function FilesWorkbenchOnCopy({
   // global-lane effect so its selection wins in the same commit.
   useEffect(() => {
     if (!pendingLaneTarget) return;
-    if ((machinePin?.key ?? null) !== pendingLaneTarget.pinKey) return;
+    if (machinePinKey !== pendingLaneTarget.pinKey) return;
     if (workspacesListedCacheKey !== projectCacheKey) return;
     const target = workspaces.find((candidate) => candidate.kind !== "primary" && candidate.laneId === pendingLaneTarget.laneId)
       ?? workspaces.find((candidate) => candidate.laneId === pendingLaneTarget.laneId)
@@ -986,19 +1028,19 @@ function FilesWorkbenchOnCopy({
     } else {
       setError("That lane's workspace is not available on its machine.");
     }
-  }, [machinePin, pendingLaneTarget, projectCacheKey, workspaces, workspacesListedCacheKey]);
+  }, [machinePinKey, pendingLaneTarget, projectCacheKey, workspaces, workspacesListedCacheKey]);
 
   /* ---- Editor model lifetime ---- */
 
-  // Monaco models outlive individual tabs; drop them all when this workbench
-  // goes away. Editor lifetime, deliberately not part of the tree hook.
+  // Monaco models outlive individual tabs; keep them alive while this project
+  // surface is parked (so switching projects preserves open editors, scroll,
+  // cursor, folding, and dirty text) and dispose them on real unmount.
   useEffect(() => {
-    if (!active) return;
     const registry = registryRef.current;
     return () => {
       registry.disposeAll();
     };
-  }, [active]);
+  }, []);
 
   /* ---- File watching: refresh the tree on disk changes (debounced) ---- */
   useEffect(() => {
@@ -1160,7 +1202,7 @@ function FilesWorkbenchOnCopy({
           );
           if (matchingTabs.length > 0) {
             for (const tab of matchingTabs) {
-              invalidateFileContent(tab.workspaceId, tab.path);
+              invalidateFileContent(files, tab.workspaceId, tab.path);
             }
             const cleanTabs = matchingTabs.filter((tab) => !dirtyTabIdsRef.current.has(tab.id));
             if (cleanTabs.length > 0) {
@@ -1184,8 +1226,8 @@ function FilesWorkbenchOnCopy({
         const openTabOld = ev.oldPath
           ? allOpenTabsRef.current.find((tab) => tab.workspaceId === ev.workspaceId && tab.path === ev.oldPath)
           : undefined;
-        invalidateFileContent(ev.workspaceId, ev.path);
-        if (ev.oldPath) invalidateFileContent(ev.workspaceId, ev.oldPath);
+        invalidateFileContent(files, ev.workspaceId, ev.path);
+        if (ev.oldPath) invalidateFileContent(files, ev.workspaceId, ev.oldPath);
         if (openTab && !dirtyTabIdsRef.current.has(openTab.id)) {
           setReloadTokensByTabId((prev) => ({ ...prev, [openTab.id]: (prev[openTab.id] ?? 0) + 1 }));
         }
@@ -1203,7 +1245,7 @@ function FilesWorkbenchOnCopy({
       }
       scheduleFlush();
     });
-    const watchedIds = new Set([workspaceId, ...openWorkspaceIds]);
+    const watchedIds = watchedWorkspaceIdsKey ? watchedWorkspaceIdsKey.split("\0") : [];
     for (const watchedId of watchedIds) {
       void files.watchChanges({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
     }
@@ -1216,7 +1258,7 @@ function FilesWorkbenchOnCopy({
         void files.stopWatching({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
       }
     };
-  }, [active, files, openWorkspaceIds, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, workspaceId]);
+  }, [active, files, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
 
   /* ---- Open file ---- */
   const revalidateOpenedFile = useCallback(
@@ -1225,6 +1267,8 @@ function FilesWorkbenchOnCopy({
       // behind them — this runs before the read so a dirty tab costs nothing.
       const tabId = editorTabId(revalidateWorkspaceId, path);
       if (dirtyTabIdsRef.current.has(tabId)) return;
+      const readStamp = accountReadStamp();
+      const copyKey = files.pin?.key ?? null;
       let fresh: FileContent;
       try {
         fresh = await files.readFile({ workspaceId: revalidateWorkspaceId, path });
@@ -1233,8 +1277,9 @@ function FilesWorkbenchOnCopy({
         // the cache with a failure. The next explicit read surfaces the error.
         return;
       }
+      if (!isReadStillOwned(copyKey, readStamp)) return;
       if (sameFileContent(painted, fresh)) return;
-      primeFileContent(revalidateWorkspaceId, path, fresh);
+      primeFileContent(files, revalidateWorkspaceId, path, fresh);
       if (dirtyTabIdsRef.current.has(tabId)) return; // Dirtied while we waited.
       setReloadTokensByTabId((prev) => ({ ...prev, [tabId]: (prev[tabId] ?? 0) + 1 }));
     },
@@ -1256,10 +1301,13 @@ function FilesWorkbenchOnCopy({
         // The viewer reads the same LRU through useFileContent, so a cached
         // payload makes opening a recently visited file a zero round-trip
         // action instead of re-reading bytes we already hold.
-        const cached = getCachedFileContent(workspaceId, path);
+        const readStamp = accountReadStamp();
+        const copyKey = files.pin?.key ?? null;
+        const cached = getCachedFileContent(files, workspaceId, path);
         const content = cached ?? await files.readFile({ workspaceId, path });
+        if (!cached && !isReadStillOwned(copyKey, readStamp)) return;
         if (workspaceIdRef.current !== workspaceId) return;
-        primeFileContent(workspaceId, path, content);
+        primeFileContent(files, workspaceId, path, content);
         // Painting from the LRU costs zero round trips, but nothing invalidates
         // it on the web client (no host watcher over the relay) and the desktop
         // watcher only runs while the tab is active. Re-read in the background
@@ -1764,20 +1812,15 @@ function FilesWorkbenchOnCopy({
   );
 
   // Files-scoped keybindings: ⌘P / ⌘⇧F both open the unified in-depth search.
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const isP = mod && !e.shiftKey && (e.key === "p" || e.key === "P");
-      const isShiftF = mod && e.shiftKey && (e.key === "f" || e.key === "F");
-      if (isP || isShiftF) {
-        e.preventDefault();
-        setOverlay({ kind: "search" });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [active]);
+  usePageKeydown((e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    const isP = mod && !e.shiftKey && (e.key === "p" || e.key === "P");
+    const isShiftF = mod && e.shiftKey && (e.key === "f" || e.key === "F");
+    if (isP || isShiftF) {
+      e.preventDefault();
+      setOverlay({ kind: "search" });
+    }
+  }, { enabled: active });
 
   const handleNativeDragOver = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
@@ -1810,10 +1853,27 @@ function FilesWorkbenchOnCopy({
     const settledEmpty = workspacesLoaded && workspaces.length === 0;
     return (
       <div
-        className="flex h-full items-center justify-center text-sm"
+        className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-sm"
         style={{ color: COLORS.textMuted, background: "color-mix(in srgb, var(--color-card) 76%, var(--color-accent) 18%)" }}
       >
-        {settledEmpty ? "No files workspace for this project." : "Loading files workspace…"}
+        {workspacesLoadError ? (
+          <>
+            <span>Couldn't load workspaces: {workspacesLoadError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspacesLoadError(null);
+                setWorkspacesLoaded(false);
+                setWorkspacesRefreshToken((token) => token + 1);
+              }}
+              className="rounded-md border border-border/60 bg-bg/60 px-3 py-1 text-xs font-medium text-fg hover:bg-bg"
+            >
+              Retry
+            </button>
+          </>
+        ) : (
+          settledEmpty ? "No files workspace for this project." : "Loading files workspace…"
+        )}
       </div>
     );
   }
@@ -1883,6 +1943,26 @@ function FilesWorkbenchOnCopy({
           otherMachines={otherMachineLanes.groups}
           onPickOtherMachineLane={pickOtherMachineLane}
         />
+      ) : null}
+      {workspacesLoadError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px]"
+          style={{ borderColor: COLORS.border, color: COLORS.textMuted }}
+        >
+          <span className="min-w-0 truncate" title={workspacesLoadError}>
+            Couldn&apos;t refresh workspaces: {workspacesLoadError}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspacesLoadError(null);
+              setWorkspacesRefreshToken((token) => token + 1);
+            }}
+            className="shrink-0 rounded border border-border/60 bg-bg/60 px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-bg"
+          >
+            Retry
+          </button>
+        </div>
       ) : null}
       <div className="min-h-0 flex-1">
         <FilesExplorer

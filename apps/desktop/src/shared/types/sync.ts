@@ -245,6 +245,8 @@ export type SyncPeerMetadata = {
   startedAgoMs?: number;
   /** Host only: what kept its last update from installing (Windows). */
   lastUpdateBlock?: SyncHostUpdateBlock;
+  /** Host only: whether automatic update installation is enabled on this machine. Absent on older hosts. */
+  automaticInstall?: boolean;
   /**
    * `"roster"` marks a light socket that carries only the machine-wide roster,
    * cross-project chats and routed commands. Hosts never replicate CRDT
@@ -1077,6 +1079,12 @@ export type SyncFeatureFlags = {
    */
   prsStackLayeredBypass?: true;
   /**
+   * The host honors `roster_subscribe.focusProjectId` and same-socket in-place
+   * `sinceSeq` focus updates so clients only send focus switches to hosts that
+   * support them without risking an accidental full snapshot.
+   */
+  rosterFocusV1?: true;
+  /**
    * The host serves `macDesktop.takeControl` and its siblings, so the hosted
    * web client may take the lane's input lease over the sync socket. Advertised
    * only when the control commands are registered, exactly like
@@ -1343,6 +1351,8 @@ export type SyncMobileProjectSummary = {
    */
   repoOwner?: string | null;
   repoName?: string | null;
+  /** Host-derived account scope for other hosted Git origins. */
+  repoScopeKey?: string;
   defaultBaseRef: string | null;
   lastOpenedAt: string | null;
   iconDataUrl?: string | null;
@@ -1649,6 +1659,13 @@ export type SyncRosterProjectPatch = {
 export type SyncRosterSubscribePayload = {
   /** Last seq the client holds; lets the host send a delta instead of a snapshot. */
   sinceSeq?: number | null;
+  /**
+   * Optional project id the client is currently viewing. While set, steady-state
+   * `roster_delta` updates are scoped to this project while other projects'
+   * baselines stay untouched; clearing it via `roster_subscribe { sinceSeq, focusProjectId: null }`
+   * catches up every other project in one delta. Older hosts ignore this field.
+   */
+  focusProjectId?: string | null;
 };
 
 export type SyncRosterUnsubscribePayload = Record<string, never>;
@@ -2004,6 +2021,20 @@ export type SyncHostUpdating = {
   platform?: string | null;
 };
 
+/** Why a host announced it is going away (before its link drops or goes silent). */
+export type SyncHostGoingAwayReason = "sleep" | "quit" | "drain" | "cloud_rest";
+
+/**
+ * The host knows it is about to sleep, quit, drain, or rest on DAEX Cloud.
+ * Pushed on `host_health` (and `hello_ok.hostHealth`) so desktops, web clients,
+ * and phones react in one RTT instead of waiting 22-30 s on a silent link.
+ */
+export type SyncHostGoingAway = {
+  reason: SyncHostGoingAwayReason;
+  /** How long ago the host began going away, by the host's clock. */
+  startedAgoMs: number;
+};
+
 export type SyncHostHealth = {
   /** The latest freeze of 5 s or more in the last 5 minutes. */
   lastStall?: SyncHostStall | null;
@@ -2011,6 +2042,8 @@ export type SyncHostHealth = {
   storageWait?: SyncHostStorageWait | null;
   /** An update install in progress; null or absent when none. */
   updating?: SyncHostUpdating | null;
+  /** The host is going away (sleep, quit, drain, cloud rest); null or absent when awake/running. */
+  goingAway?: SyncHostGoingAway | null;
 };
 
 type SyncHelloErrorHost = {
@@ -2287,7 +2320,7 @@ export type SyncFileRequest =
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
   | { action: "readFile"; args: { workspaceId: string; path: string } }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number } }
-  | { action: "readHarnessArtifact"; args: { path: string } }
+  | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
   | { action: "writeText"; args: { workspaceId: string; path: string; text: string } }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
@@ -3161,6 +3194,7 @@ export type SyncRemoteCommandAction =
   | "usage.getQuotaSnapshot"
   | "usage.getUsageRollup"
   | "usage.refreshQuota"
+  | "usage.noteQuotaDemand"
   | "usage.consumeResetCredit"
   | "usage.getCostBreakdown"
   | "usage.getModelDetail"
@@ -3804,6 +3838,8 @@ export type SyncRemoteCommandAction =
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.
   | "apple.status"
+  | "apple.previewLink"
+  | "apple.sendPreviewToPhone"
   | "automations.webhookList"
   | "automations.webhookListDeliveries"
   | "automations.webhookGetDelivery"
@@ -3816,6 +3852,8 @@ export type SyncRemoteCommandAction =
   | "apple.streamTicket"
   | "apple.input"
   | "apple.invoke"
+  | "apple.setPlanPreference"
+  | "apple.clearSpendConsent"
   | "apple.deviceList"
   | "apple.deviceCreate"
   | "apple.deviceAttach"

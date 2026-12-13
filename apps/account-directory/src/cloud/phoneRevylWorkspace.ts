@@ -56,7 +56,7 @@ async function revylFetch(
   key: string,
   method: string,
   path: string,
-  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean; idempotencyKey?: string } = {},
 ): Promise<Response> {
   const query = init.query && Object.keys(init.query).length ? `?${new URLSearchParams(init.query).toString()}` : "";
   return await fetch(`${REVYL_API_BASE}${path}${query}`, {
@@ -66,10 +66,11 @@ async function revylFetch(
       accept: "application/json",
       "user-agent": USER_AGENT,
       ...(init.substituteGatewayStatus ? { [REVYL_GATEWAY_SUBSTITUTION_HEADER]: "true" } : {}),
+      ...(init.idempotencyKey ? { "idempotency-key": init.idempotencyKey } : {}),
       ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
     },
     ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-    signal: AbortSignal.timeout(init.timeoutMs ?? REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(Math.max(1, init.timeoutMs ?? REQUEST_TIMEOUT_MS)),
     redirect: "manual",
   });
 }
@@ -154,12 +155,19 @@ export async function workspaceOf(env: CloudEnv, userId: string, now: number): P
   return { user_id: userId, external_id: externalId, app_id: null };
 }
 
-/** A session credential for the workspace: from memory while it lasts, else minted. */
-async function workspaceKey(env: CloudEnv, workspace: WorkspaceRow, fresh = false): Promise<string | null> {
+/** A session credential for the workspace: from memory while it lasts, else minted (bounded by optional deadlineMs). */
+async function workspaceKey(env: CloudEnv, workspace: WorkspaceRow, fresh = false, deadlineMs?: number): Promise<string | null> {
   const cached = sessionKeys.get(workspace.external_id);
   if (!fresh && cached && cached.expiresAt - Date.now() > SESSION_MARGIN_MS) return cached.secret;
   sessionKeys.delete(workspace.external_id);
-  const answer = await partner(env, "POST", `/partner/connections/${encodeURIComponent(workspace.external_id)}/session-credentials`, { ttl_seconds: SESSION_TTL_SECONDS });
+  const timeoutMs = deadlineMs !== undefined ? Math.max(0, deadlineMs - Date.now()) : undefined;
+  if (timeoutMs !== undefined && timeoutMs <= 0) return null;
+  const key = env.REVYL_PARTNER_API_KEY?.trim();
+  if (!key) return null;
+  const answer = await answerOf(await revylFetch(key, "POST", `/partner/connections/${encodeURIComponent(workspace.external_id)}/session-credentials`, {
+    body: { ttl_seconds: SESSION_TTL_SECONDS },
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  })).catch((error: unknown) => unreachable("POST", "/partner/connections/session-credentials", error));
   const credential = answer.body?.credential as { secret?: unknown; expires_at?: unknown } | undefined;
   if (answer.status !== 201 || typeof credential?.secret !== "string") {
     reportCloudFailure("cloud.phone_revyl_credential_failed", { userId: workspace.user_id, status: answer.status, code: revylErrorOf(answer).code }, "cloud-phone");
@@ -172,21 +180,32 @@ async function workspaceKey(env: CloudEnv, workspace: WorkspaceRow, fresh = fals
   return credential.secret;
 }
 
-/** One call in the account's workspace; a credential Revyl stopped taking is minted again once. */
+/** One call in the account's workspace; a credential Revyl stopped taking is minted again once (respecting optional deadlineMs). */
 export async function workspaceCall(
   env: CloudEnv,
   workspace: WorkspaceRow,
   method: string,
   path: string,
-  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; deadlineMs?: number; substituteGatewayStatus?: boolean; idempotencyKey?: string } = {},
 ): Promise<Response> {
-  let key = await workspaceKey(env, workspace);
-  if (!key) return new Response(null, { status: 503 });
-  let response = await revylFetch(key, method, path, init);
+  const effectiveTimeout = (): number | undefined => {
+    const rem = init.deadlineMs !== undefined ? Math.max(0, init.deadlineMs - Date.now()) : undefined;
+    if (rem === undefined) return init.timeoutMs;
+    if (init.timeoutMs === undefined) return rem;
+    return Math.min(init.timeoutMs, rem);
+  };
+  let key = await workspaceKey(env, workspace, false, init.deadlineMs);
+  if (!key) return new Response(null, { status: init.deadlineMs !== undefined && Date.now() >= init.deadlineMs ? 504 : 503 });
+  const firstTimeout = effectiveTimeout();
+  if (firstTimeout !== undefined && firstTimeout <= 0) return new Response(null, { status: 504 });
+  let response = await revylFetch(key, method, path, { ...init, ...(firstTimeout !== undefined ? { timeoutMs: firstTimeout } : {}) });
   if (response.status === 401) {
-    key = await workspaceKey(env, workspace, true);
-    if (!key) return new Response(null, { status: 503 });
-    response = await revylFetch(key, method, path, init);
+    if (init.deadlineMs !== undefined && Date.now() >= init.deadlineMs) return new Response(null, { status: 504 });
+    key = await workspaceKey(env, workspace, true, init.deadlineMs);
+    if (!key) return new Response(null, { status: init.deadlineMs !== undefined && Date.now() >= init.deadlineMs ? 504 : 503 });
+    const retryTimeout = effectiveTimeout();
+    if (retryTimeout !== undefined && retryTimeout <= 0) return new Response(null, { status: 504 });
+    response = await revylFetch(key, method, path, { ...init, ...(retryTimeout !== undefined ? { timeoutMs: retryTimeout } : {}) });
   }
   return response;
 }
@@ -196,7 +215,7 @@ export async function workspaceJson(
   workspace: WorkspaceRow,
   method: string,
   path: string,
-  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; deadlineMs?: number; substituteGatewayStatus?: boolean; idempotencyKey?: string } = {},
 ): Promise<RevylAnswer> {
   try {
     return await answerOf(await workspaceCall(env, workspace, method, path, init));
@@ -206,9 +225,12 @@ export async function workspaceJson(
 }
 
 /** The workspace's app that builds go to, made on the first build. */
-export async function workspaceApp(env: CloudEnv, workspace: WorkspaceRow, now: number): Promise<string | Response> {
+export async function workspaceApp(env: CloudEnv, workspace: WorkspaceRow, now: number, options: { deadlineMs?: number } = {}): Promise<string | Response> {
   if (workspace.app_id) return workspace.app_id;
-  const made = await workspaceJson(env, workspace, "POST", "/apps/", { body: { name: "ADE builds", platform: "iOS" } });
+  if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+    return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+  }
+  const made = await workspaceJson(env, workspace, "POST", "/apps/", { body: { name: "ADE builds", platform: "iOS" }, deadlineMs: options.deadlineMs });
   // Made already (a first build racing another, or a row made again): Revyl names it.
   const existing = made.status === 409 && typeof made.body?.existing_app_id === "string" ? made.body.existing_app_id : null;
   const id = existing ?? (made.status < 300 && typeof made.body?.id === "string" ? made.body.id : null);
