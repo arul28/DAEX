@@ -623,6 +623,10 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(bucket.group.icon)
     hasher.combine(bucket.group.color)
     hasher.combine(bucket.members.map(\.id))
+    // Edit and dissolve act on these, and a chat a filter hides can change
+    // group without changing anything on screen.
+    hasher.combine(bucket.allMemberIds)
+    hasher.combine(bucket.groupIds)
     // A chat settling moves it from its lane cluster to the settled tail
     // without changing membership, so the split is part of the signature.
     hasher.combine(bucket.snoozedMembers.map(\.id))

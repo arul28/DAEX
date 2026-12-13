@@ -14827,13 +14827,17 @@ final class SyncService: ObservableObject {
       var scopeError: Error?
       for groupId in rawGroupIds {
         do {
-          _ = try await sendCommand(
+          let result = try await sendCommand(
             action: action,
             args: args(groupId),
             targetProjectId: scope.projectId,
             targetProjectRootPath: scope.rootPath
           )
-          applied = true
+          // A host answers `updated: 0` for an id it does not hold; only a
+          // count above zero (or an older host that sends none) applied.
+          if ((result as? [String: Any])?["updated"] as? Int ?? 1) > 0 {
+            applied = true
+          }
         } catch {
           // Logged even when another raw id applies on this computer: a host
           // answers `updated: 0` for an id it does not hold, so a throw is real.
@@ -32025,6 +32029,9 @@ extension SyncService {
         attentionRequestedAt: session.attentionRequestedAt,
         attentionMessage: session.attentionMessage,
         lastTurnFailedAt: session.lastTurnFailedAt,
+        // Carried so a fresher local row keeps its group: the roster merge
+        // reads a nil here as "left the group".
+        workGroup: session.workGroup,
         exitCode: session.exitCode,
         settleOverride: session.settleOverride,
         snoozedUntil: session.snoozedUntil,
