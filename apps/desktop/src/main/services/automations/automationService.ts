@@ -41,6 +41,7 @@ import type {
   AutomationIngressStatus,
   AutomationWebhookGatewayStatus,
   AutomationManualTriggerRequest,
+  AutomationRunRequester,
   AutomationRule,
   AutomationRuleOrigin,
   AutomationRuleScope,
@@ -107,6 +108,8 @@ import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
 import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandboxDefaults";
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
+import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -120,10 +123,11 @@ import {
 } from "../../../shared/automationLimits";
 import { SessionTurnAbandonedError } from "../chat/sessionTurnLimits";
 import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInputAnswers";
-import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
+import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
@@ -134,6 +138,7 @@ const AUTOMATION_DEFAULT_PERMISSION_MODE = "full-auto" as const;
 
 type CronTask = {
   cronExpression: string;
+  timezone: string | null;
   stop: () => void;
 };
 
@@ -142,18 +147,38 @@ type CronScheduler = {
   schedule: (
     expression: string,
     callback: (scheduledAt?: Date | string) => void,
+    options?: { timezone?: string },
   ) => { stop: () => void };
 };
 
 /** node-cron as the scheduler, loaded at the first validate or schedule. */
 const lazyCronScheduler: CronScheduler = {
   validate: (expression) => loadNodeCron().validate(expression),
-  schedule: (expression, callback) => loadNodeCron().schedule(expression, callback),
+  schedule: (expression, callback, options) =>
+    options?.timezone
+      ? loadNodeCron().schedule(expression, callback, { timezone: options.timezone })
+      : loadNodeCron().schedule(expression, callback),
 };
 
-function scheduledMinuteSlot(date: Date): string {
+function normalizeValidScheduleTimeZone(timezone: string | null | undefined): string | null {
+  const trimmed = typeof timezone === "string" ? timezone.trim() : "";
+  if (!trimmed) return null;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function scheduledSlotForCron(date: Date, cronExpression: string): string {
   const slot = new Date(date);
-  slot.setUTCSeconds(0, 0);
+  const fields = cronExpression.trim().split(/\s+/);
+  if (fields.length >= 6) {
+    slot.setUTCMilliseconds(0);
+  } else {
+    slot.setUTCSeconds(0, 0);
+  }
   return slot.toISOString();
 }
 
@@ -395,6 +420,11 @@ export type TriggerContext = {
   /** Set on a test run. A safe test holds back outward steps; both kinds mark notifications "[Test]". */
   test?: AutomationTestRunInfo;
   /**
+   * An agent, not a person, asked for this Run now or test: the runaway
+   * guards treat it as unattended (`automationRunawayGuard.ts`).
+   */
+  agentCaller?: { chatSessionId: string | null } | null;
+  /**
    * Custom webhook request. Its fields read at the top of the placeholder
    * namespace: `{{trigger.body.*}}`, `{{trigger.headers.*}}`,
    * `{{trigger.query.*}}`, `{{trigger.method}}`.
@@ -473,7 +503,10 @@ export type AutomationActionOutcome = {
   handoffSessionId?: string;
   /** False for a failure a retry cannot fix, such as a turn someone stopped. */
   retryable?: false;
-  /** The step's chat continues on another machine, so the step was held, not done. */
+  /**
+   * The step's chat continues on another machine, or is moving there, and the
+   * step did not run (a run limit gets the attempt back).
+   */
   heldForMovedChat?: true;
 };
 
@@ -684,6 +717,11 @@ const TOOL_FAMILY_ALLOWED_TOOLS: Record<AutomationToolFamily, string[]> = {
  */
 /** ADE actions that start an agent CLI's turn: an automation step running one waits for it to end. */
 const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pty.create", "pty.sendToSession"]);
+/** `chat` actions whose `text` can go on to a chat that moved to another machine. */
+const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
+
+/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
 
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
@@ -937,9 +975,18 @@ export function scopeAutomationAdeActionArgs(
   resolvedArgs: unknown,
   ruleId: string,
   action?: string,
+  /** The chat this run made or works in, when it has one yet. */
+  runChatSessionId?: string | null,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
-  if (domain === "chat") {
+  if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
+    // A step that starts a rule is an agent asking, whatever its args say: a
+    // forged `{ by: "person" }` would skip the runaway guards and limits.
+    const requestedBy: AutomationRunRequester = { by: "agent", chatSessionId: runChatSessionId?.trim() || null };
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.requestedBy = requestedBy;
+    }
+  } else if (domain === "chat") {
     for (const candidate of candidates) {
       // An unattended rule is never the person and has no chat of its own: a
       // move it starts is an agent's move of an unrelated chat, so it waits
@@ -953,6 +1000,8 @@ export function scopeAutomationAdeActionArgs(
       // A send wait's prompt provenance is the host's to derive; an
       // unattended rule has no agent identity, so it gets none.
       if (isRecord(candidate)) delete candidate.sendMetadata;
+      // A rule's Run now of a chat's schedule is an agent's, never the person's.
+      if (action === "runScheduledWorkNow" && isRecord(candidate)) candidate.requestedBy = "agent";
       if (isRecord(candidate) && isRecord(candidate.metadata)) {
         stripHostAuthoredMessageProvenance(candidate.metadata);
       }
@@ -1145,23 +1194,99 @@ function parseCronPart(field: string, value: number, min: number, max: number): 
   });
 }
 
-function computeNextScheduleAt(cronExpr: string, from = new Date()): string | null {
+const WEEKDAY_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: string | null): string | null {
   const expr = cronExpr.trim();
   if (!expr || !loadNodeCron().validate(expr)) return null;
   const fields = expr.split(/\s+/);
-  if (fields.length !== 5) return null;
-  const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
+  if (fields.length !== 5 && fields.length !== 6) return null;
+  const hasSeconds = fields.length === 6;
+  const [second, minute, hour, dayOfMonth, month, dayOfWeek] = hasSeconds
+    ? fields
+    : ["0", ...fields];
+  const zone = normalizeValidScheduleTimeZone(timezone);
+  const formatter = zone
+    ? new Intl.DateTimeFormat("en-US", {
+        timeZone: zone,
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+        weekday: "short",
+        hourCycle: "h23",
+      })
+    : null;
   const cursor = new Date(from.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-  for (let i = 0; i < 60 * 24 * 366; i += 1) {
-    const matches =
-      parseCronPart(minute, cursor.getMinutes(), 0, 59) &&
-      parseCronPart(hour, cursor.getHours(), 0, 23) &&
-      parseCronPart(dayOfMonth, cursor.getDate(), 1, 31) &&
-      parseCronPart(month, cursor.getMonth() + 1, 1, 12) &&
-      parseCronPart(dayOfWeek, cursor.getDay(), 0, 7);
-    if (matches) return cursor.toISOString();
+  if (hasSeconds) {
+    cursor.setMilliseconds(0);
+    cursor.setSeconds(cursor.getSeconds() + 1);
+  } else {
+    cursor.setSeconds(0, 0);
+    cursor.setMinutes(cursor.getMinutes() + 1);
+  }
+  const maxDeadlineMs = from.getTime() + 366 * 24 * 60 * 60 * 1_000;
+  const maxIterations = 60 * 24 * 366;
+  for (let i = 0; i < maxIterations && cursor.getTime() <= maxDeadlineMs; i += 1) {
+    let curMinute: number;
+    let curHour: number;
+    let curDay: number;
+    let curMonth: number;
+    let curWeekday: number;
+    if (formatter) {
+      const parts = formatter.formatToParts(cursor);
+      curMinute = Number(parts.find((p) => p.type === "minute")?.value ?? -1);
+      curHour = Number(parts.find((p) => p.type === "hour")?.value ?? -1) % 24;
+      curDay = Number(parts.find((p) => p.type === "day")?.value ?? -1);
+      curMonth = Number(parts.find((p) => p.type === "month")?.value ?? -1);
+      curWeekday = WEEKDAY_TO_INDEX[parts.find((p) => p.type === "weekday")?.value ?? ""] ?? -1;
+    } else {
+      curMinute = cursor.getMinutes();
+      curHour = cursor.getHours();
+      curDay = cursor.getDate();
+      curMonth = cursor.getMonth() + 1;
+      curWeekday = cursor.getDay();
+    }
+    const dayMatches =
+      parseCronPart(month!, curMonth, 1, 12) &&
+      parseCronPart(dayOfMonth!, curDay, 1, 31) &&
+      parseCronPart(dayOfWeek!, curWeekday, 0, 7);
+    if (!dayMatches) {
+      // Coarse day jump: land at local 22:00 (safe across +1h DST spring-forward
+      // and fractional-hour offsets) so sparse yearly schedules finish in ~1k steps.
+      const jumpMinutes = curHour <= 21
+        ? (22 - curHour) * 60 - curMinute
+        : Math.max(1, 60 - curMinute);
+      cursor.setSeconds(0, 0);
+      cursor.setTime(cursor.getTime() + jumpMinutes * 60_000);
+      continue;
+    }
+    if (!parseCronPart(hour!, curHour, 0, 23)) {
+      const jumpMinutes = Math.max(1, 60 - curMinute);
+      cursor.setSeconds(0, 0);
+      cursor.setTime(cursor.getTime() + jumpMinutes * 60_000);
+      continue;
+    }
+    if (parseCronPart(minute!, curMinute, 0, 59)) {
+      if (!hasSeconds) return cursor.toISOString();
+      const startSec = cursor.getSeconds();
+      for (let sec = startSec; sec <= 59; sec += 1) {
+        if (parseCronPart(second!, sec, 0, 59)) {
+          cursor.setSeconds(sec, 0);
+          return cursor.toISOString();
+        }
+      }
+    }
+    cursor.setSeconds(0, 0);
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
   return null;
@@ -2740,7 +2865,7 @@ export function createAutomationService({
     cronExpression: string;
     firedAt: Date;
   }): { occurrenceKey: string; scheduledSlot: string } | null => {
-    const scheduledSlot = scheduledMinuteSlot(args.firedAt);
+    const scheduledSlot = scheduledSlotForCron(args.firedAt, args.cronExpression);
     const occurrenceKey = scheduleOccurrenceKey({
       projectId,
       automationId: args.rule.id,
@@ -3307,6 +3432,7 @@ export function createAutomationService({
       cwd: args.cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
       windowsVerbatimArguments: process.platform === "win32",
     });
@@ -3471,11 +3597,32 @@ export function createAutomationService({
     }
   };
 
+  /** The chat that started a chat, from its saved session row; null when unknown. */
+  const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
+  const parentSessionOf = (sessionId: string): string | null => {
+    try {
+      const row = db.get<{ resume_metadata_json: string | null }>(
+        `select resume_metadata_json from terminal_sessions where id = ? limit 1`,
+        [sessionId],
+      );
+      return spawnParentOfStoredMetadata(row?.resume_metadata_json);
+    } catch (error) {
+      if (parentLookupWarnThrottle.take("parent_session")) {
+        logger.warn("automations.parent_session_lookup_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return null;
+    }
+  };
+
   // ── Runaway guards (`automationRunawayGuard.ts`) ──
   const {
     recordRunOrigin,
     openRunFootprint,
     noteRunFootprint,
+    closeRunFootprint,
     selfCausedReason,
     checkEventRunCeiling,
     recordEventRunSlot,
@@ -3489,7 +3636,68 @@ export function createAutomationService({
     recordHandoffOrigin,
     ruleCreatedSession,
     readOwnActorLogins: readOwnActorLogins ?? null,
+    parentSessionOf,
   });
+
+  /** Who asked, as the guards read it: null for a person, else the asking agent's chat. */
+  const agentCallerOf = (requestedBy: AutomationRunRequester | null | undefined): TriggerContext["agentCaller"] => {
+    if (requestedBy?.by === "person") return null;
+    const chatSessionId = requestedBy?.by === "agent" ? trimToNull(requestedBy.chatSessionId ?? null) : null;
+    return { chatSessionId };
+  };
+
+  /**
+   * Throws when an agent asking from `chatSessionId` may not start this rule
+   * (a webhook replay, a cloud-homed Run now): the same own-chat check as its
+   * Run now here.
+   */
+  const assertAgentMayStart = (args: { ruleId: string; requestedBy?: AutomationRunRequester | null }): void => {
+    const agentCaller = agentCallerOf(args.requestedBy);
+    if (!agentCaller) return;
+    const rule = findRule(args.ruleId.trim());
+    if (!rule) return;
+    const reason = selfCausedReason(rule, { triggerType: "manual", agentCaller });
+    if (reason) throw new AdeExpectedError(agentRefusalMessage(rule, reason), "user");
+  };
+
+  /** Why an agent's start of `rule` was turned away, in words for the agent to relay. */
+  const agentRefusalMessage = (rule: AutomationRule, reason: string): string => {
+    const tail = `${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`;
+    if (reason === "own-chat") return `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${tail}`;
+    if (reason === "own-lane" || reason === "own-branch") {
+      return `'${rule.name}' cannot be started on a lane or branch its own run made. ${tail}`;
+    }
+    if (reason === "queue-full") {
+      return `'${rule.name}' already has a run going and more waiting. ${BRAND.NAME} dropped this request instead of queueing it; try again after they finish.`;
+    }
+    if (reason === "busy") return `'${rule.name}' is still running. ${BRAND.NAME} skipped this request; try again after it finishes.`;
+    return `${BRAND.NAME} held back this run of '${rule.name}' (${reason}) so an automation cannot keep restarting itself; ask the person to press Run now.`;
+  };
+
+  /**
+   * Why an agent may not start this rule now, or null: the asking chat is one
+   * of the rule's own (a chat a run of it made or worked in, or one under
+   * those), or the rule is at an event ceiling. A person is never refused.
+   */
+  const agentStartRefusal = (rule: AutomationRule, trigger: TriggerContext): string | null => {
+    if (!trigger.agentCaller) return null;
+    const selfCaused = selfCausedReason(rule, trigger);
+    if (selfCaused) {
+      logger.warn("automations.trigger.suppressed", {
+        automationId: rule.id,
+        triggerType: trigger.triggerType,
+        reason: selfCaused,
+        agentCaller: true,
+      });
+      return agentRefusalMessage(rule, selfCaused);
+    }
+    const ceiling = checkEventRunCeiling(rule, trigger);
+    if (ceiling) {
+      recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      return ceiling.message;
+    }
+    return null;
+  };
 
   /** When a ceiling or brake last left a row in run history, per rule and reason: once an hour is enough to be seen. */
   const suppressedRunNoticeAt = new Map<string, number>();
@@ -3718,6 +3926,92 @@ export function createAutomationService({
       ? "This automation requires a lane when triggered manually. Pass laneId / --lane."
       : "This automation requires the trigger payload to include a laneId.";
 
+  /**
+   * An `ade-action` step whose chat continues on another machine, or is being
+   * moved there. A message goes on to the chat there, or, while the move is
+   * being sent, waits in the brain's outbox and is delivered wherever the chat
+   * ends up. Anything else did not run, and the step fails saying so: one that
+   * read as skipped left the run "succeeded" with nothing done, and nothing
+   * ran it again.
+   */
+  const movedChatStepOutcome = (
+    error: unknown,
+    domain: string,
+    actionName: string,
+    resolvedArgs: unknown,
+    runId: string,
+    stepIndex: number,
+  ): Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable"> => {
+    const refusal = error instanceof Error ? error.message : String(error);
+    const args = isRecord(resolvedArgs) ? resolvedArgs : null;
+    const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+    const text = typeof args?.text === "string" ? args.text.trim() : "";
+    const passOn = agentChatServiceRef?.passMessageToMovedChat;
+    if (domain === "chat" && MOVED_CHAT_MESSAGE_ACTIONS.has(actionName) && sessionId && text && passOn) {
+      // A passed-on message lands after the chat's turn there: one meant to
+      // stop that turn and take its place can't be honored, so it says so.
+      if (args?.kind === "interrupt-replace") {
+        // While the move is still being sent it may yet fail and the step run here.
+        if (isChatMoveInFlightError(error)) return { status: "failed", output: `${refusal} This step did not run.`, heldForMovedChat: true };
+        return {
+          status: "failed",
+          output: `${refusal} A message that stops the chat's turn can't be passed on to that machine, so this step did not run.`,
+          retryable: false,
+          heldForMovedChat: true,
+        };
+      }
+      // Files stay on this computer: a message that names them is not passed
+      // on without them.
+      const files = [args?.attachments, args?.contextAttachments].some((value) => Array.isArray(value) && value.length > 0);
+      // While the move is still being sent it may yet fail and the step run
+      // here: that case takes the retryable outcome below.
+      if (files && isChatMoveInFlightError(error)) {
+        return { status: "failed", output: `${refusal} This step did not run.`, heldForMovedChat: true };
+      }
+      if (files) {
+        return {
+          status: "failed",
+          output: `${refusal} Its files can't travel to that machine, so ${BRAND.NAME} didn't pass the message on.`,
+          retryable: false,
+          heldForMovedChat: true,
+        };
+      }
+      // Named by the run and the step, so this step's every try lands once
+      // and two steps that send the same words both land.
+      const passed = passOn({ sessionId, reason: "automation_message", text, forwardId: `${runId}.${stepIndex}` });
+      if (passed === "forwarded") {
+        return { status: "succeeded", output: `This chat continues on another machine. ${BRAND.NAME} passed the message on to it there.` };
+      }
+      if (passed === "queued") {
+        return { status: "succeeded", output: `This chat is moving to another machine. ${BRAND.NAME} delivers the message once the move ends.` };
+      }
+      if (passed === "unsaved") {
+        // Tried again by a step with retries.
+        return {
+          status: "failed",
+          output: `${refusal} ${BRAND.NAME} couldn't save the message to pass on, so this step did not run.`,
+          heldForMovedChat: true,
+        };
+      }
+      if (passed === "not_moved") {
+        return { status: "failed", output: "This chat came back to this computer while the step ran.", heldForMovedChat: true };
+      }
+      return {
+        status: "failed",
+        output: `${refusal} ${BRAND.NAME} couldn't pass the message on there, so it is left on the chat here.`,
+        retryable: false,
+        heldForMovedChat: true,
+      };
+    }
+    // A move being sent ends soon: a step with retries tries again.
+    return {
+      status: "failed",
+      output: `${refusal} This step did not run.`,
+      heldForMovedChat: true,
+      ...(isChatMoveInFlightError(error) ? {} : { retryable: false as const }),
+    };
+  };
+
   const dispatchAdeAction = async (
     config: RunAdeActionConfig,
     trigger: TriggerContext,
@@ -3725,8 +4019,11 @@ export function createAutomationService({
      * what `scopeAutomationAdeActionArgs` hands the domain in place of a chat. */
     ruleId: string,
     /** The step's stop-after limit, for a step that waits on a CLI's turn. */
-    limits?: AutomationAgentLimits | null,
-  ): Promise<Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat">> => {
+    limits: AutomationAgentLimits,
+    /** The run and step, so a message passed on to a moved chat lands once however often the step is tried. */
+    runId: string,
+    stepIndex: number,
+  ): Promise<Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable">> => {
     if (!adeActionRegistryRef) {
       return { status: "failed", output: `${BRAND.NAME} action registry is not available in this process.` };
     }
@@ -3780,7 +4077,12 @@ export function createAutomationService({
     }
 
     try {
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName);
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
+      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
+        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
+        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
+      }
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
@@ -3810,9 +4112,9 @@ export function createAutomationService({
       }
       return { status: "succeeded", output };
     } catch (error) {
-      // The chat continues on another machine: the step is held, and the run
-      // history says why. It never counts as the one job a one-shot rule did.
-      if (isMovedAwayChatError(error)) return { status: "skipped", output: error.message, heldForMovedChat: true };
+      if (isHeldForChatMove(error)) {
+        return movedChatStepOutcome(error, domain, actionName, resolvedArgs, runId, stepIndex);
+      }
       return {
         status: "failed",
         output: error instanceof Error ? error.message : String(error),
@@ -3825,6 +4127,8 @@ export function createAutomationService({
     action: AutomationAction,
     trigger: TriggerContext,
     runId: string,
+    /** The step's place in the run: with the run, it names the step's every try. */
+    stepIndex: number,
   ): Promise<AutomationActionOutcome> => {
     const raw = (action.condition ?? "").trim();
     if (raw === "false") return { status: "skipped", output: "Condition evaluated false." };
@@ -3941,7 +4245,7 @@ export function createAutomationService({
       if (!config) {
         return { status: "failed", output: "ade-action action is missing adeAction config." };
       }
-      return await dispatchAdeAction(config, trigger, rule.id, action);
+      return await dispatchAdeAction(config, trigger, rule.id, action, runId, stepIndex);
     }
     if (action.type === "handoff") {
       // Same call the ADE action registry allowlists as `chat.handoffSession`;
@@ -4223,6 +4527,7 @@ export function createAutomationService({
     let handoffSessionId: string | null = null;
     let heldForMovedChat = false;
     let completedActionBeforeOrAfterHold = false;
+    let failedOtherThanMovedChat = false;
     try {
       recordEventRunSlot(rule, trigger);
       // On ADE Cloud the run's lane comes first, alone on its own computer;
@@ -4244,13 +4549,15 @@ export function createAutomationService({
         if (aborting && action.alwaysRun !== true) continue;
         const actionId = insertAction(run.id, index, action.type);
         let lastOutput: string | null = null;
+        let stepHeldForMovedChat = false;
         try {
           const maxRetry = Number.isFinite(action.retry) ? Math.max(0, Math.min(5, Math.floor(action.retry ?? 0))) : 0;
           for (let attempt = 0; attempt <= maxRetry; attempt += 1) {
             try {
-              const result = await runLegacyAction(rule, action, trigger, run.id);
+              const result = await runLegacyAction(rule, action, trigger, run.id, index);
               lastOutput = result.output ?? null;
               if (result.handoffSessionId) handoffSessionId = result.handoffSessionId;
+              stepHeldForMovedChat = result.heldForMovedChat === true;
               if (result.heldForMovedChat) heldForMovedChat = true;
               if (result.status === "succeeded") completedActionBeforeOrAfterHold = true;
               if (result.status === "failed") {
@@ -4273,6 +4580,7 @@ export function createAutomationService({
           updateRun(run.id, { actions_completed: completed });
           runStatus = "failed";
           runError = runError ?? message;
+          if (!stepHeldForMovedChat) failedOtherThanMovedChat = true;
           if (!action.continueOnFailure) aborting = true;
         }
       }
@@ -4297,10 +4605,10 @@ export function createAutomationService({
         ...(handoffSessionId ? { handoffSessionId } : {}),
       });
       if (budget) {
-        if (heldForMovedChat && runStatus === "succeeded" && !completedActionBeforeOrAfterHold) {
-          // A step was held (moved chat) before any step ran: return the
-          // attempt to `maxRuns` so a one-shot rule is not retired without
-          // having executed.
+        if (heldForMovedChat && !failedOtherThanMovedChat && !completedActionBeforeOrAfterHold) {
+          // No step ran, only because a chat moved to another machine: the
+          // run reads failed, and the attempt goes back to `maxRuns` so a
+          // one-shot rule is not retired without having executed.
           logger.info("automations.rule_budget.released_for_moved_chat", { automationId: rule.id, runId: run.id });
           budget.release();
         } else {
@@ -5188,6 +5496,13 @@ export function createAutomationService({
     const trigger = await testRuns.buildTestTrigger(rule, request.event, mode);
     const { problems } = testRuns.problemsAndWarnings(rule, trigger, mode);
     if (problems.length) throw new Error(problems.join(" "));
+    // A test an agent starts is held to the same bounds as its Run now.
+    trigger.agentCaller = agentCallerOf(request.requestedBy);
+    const refusal = agentStartRefusal(rule, trigger);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+    // Take the ceiling slot before the first await, so concurrent requests
+    // cannot all pass the check; the run's own record reuses this slot.
+    const releaseSlot = recordEventRunSlot(rule, trigger);
     try {
       if (mode === "safe") await testRuns.createSafeTestLane(rule, trigger);
       const ruleForTest = mode === "safe" ? safeTestRule(rule) : rule;
@@ -5218,8 +5533,9 @@ export function createAutomationService({
       return await Promise.race([started, finished]);
     } catch (error) {
       // The run never started (no row), so History has no Clean up for a lane
-      // the test already made: remove it here.
+      // the test already made: remove it here, and give back its slot.
       if (!trigger.run?.id) {
+        releaseSlot();
         for (const lane of trigger.test?.lanes ?? []) {
           await laneService.delete({ laneId: lane.id, deleteBranch: true, force: true }).catch(() => undefined);
         }
@@ -5291,6 +5607,9 @@ export function createAutomationService({
     const ceiling = checkEventRunCeiling(rule, trigger);
     if (ceiling) {
       recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      // An agent's Run now that lost a race for the last slot gets the real
+      // reason, not the "changed before it could run" a null answer becomes.
+      if (trigger.triggerType === "manual") throw new AdeExpectedError(ceiling.message, "user");
       return null;
     }
     const executionKind = resolveExecutionKind(rule);
@@ -5323,7 +5642,7 @@ export function createAutomationService({
     } finally {
       // A no-op once either path settled; a refund when nothing ran at all.
       budget.release();
-      if (footprint) footprint.endedAt = Date.now();
+      if (footprint) closeRunFootprint(rule.id, footprint);
     }
   };
 
@@ -5346,7 +5665,8 @@ export function createAutomationService({
     } = {},
   ): Promise<AutomationRun | null> => {
     const { claimStart, onSuppressed, ...runOptions } = options;
-    if (!runOptions.dryRun && trigger.triggerType !== "manual") {
+    // A person's Run now skips these; an agent's is an unattended trigger.
+    if (!runOptions.dryRun && (trigger.triggerType !== "manual" || trigger.agentCaller)) {
       const pending = runDepthByAutomationId.get(rule.id) ?? 0;
       // A schedule fire while the last one is still going (or waiting) is
       // skipped, not queued: a run slower than its cron would otherwise build
@@ -5787,10 +6107,14 @@ export function createAutomationService({
           if (cronExpr) logger.warn("automations.schedule.invalid_cron", { automationId: rule.id, cron: cronExpr });
           return;
         }
+        const timezone = normalizeValidScheduleTimeZone(trigger.timezone);
+        if (trigger.timezone?.trim() && !timezone) {
+          logger.warn("automations.schedule.invalid_timezone", { automationId: rule.id, timezone: trigger.timezone });
+        }
         const key = `${rule.id}:${index}`;
         desired.add(key);
         const existingTask = scheduleTasks.get(key);
-        if (existingTask?.cronExpression === cronExpr) return;
+        if (existingTask?.cronExpression === cronExpr && existingTask.timezone === timezone) return;
         if (existingTask) {
           try {
             existingTask.stop();
@@ -5800,61 +6124,66 @@ export function createAutomationService({
           scheduleTasks.delete(key);
         }
         const automationId = rule.id;
-        const task = cronScheduler.schedule(cronExpr, (scheduledAt) => {
-          const currentRule = findRule(automationId);
-          const currentTrigger = currentRule?.triggers[index];
-          if (
-            !currentRule
-            || !currentRule.enabled
-            || currentTrigger?.type !== "schedule"
-            || (currentTrigger.cron ?? "").trim() !== cronExpr
-          ) {
-            return;
-          }
-          const firedAt = scheduledAt instanceof Date && Number.isFinite(scheduledAt.getTime())
-            ? scheduledAt
-            : new Date();
-          let claim: ReturnType<typeof claimScheduledOccurrence>;
-          try {
-            claim = claimScheduledOccurrence({
-              rule: currentRule,
-              triggerIndex: index,
-              cronExpression: cronExpr,
-              firedAt,
-            });
-          } catch (error) {
-            logger.warn("automations.schedule.claim_failed", {
-              automationId,
-              triggerIndex: index,
-              cron: cronExpr,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            return;
-          }
-          if (!claim) {
-            logger.info("automations.schedule.duplicate_suppressed", {
-              automationId,
-              triggerIndex: index,
-              cron: cronExpr,
-              scheduledSlot: scheduledMinuteSlot(firedAt),
-            });
-            return;
-          }
-          void runRule(currentRule, {
-            triggerType: "schedule",
-            scheduledAt: claim.scheduledSlot,
-            reason: automationId,
-            scheduleTriggerIndex: index,
-            scheduleCronExpression: cronExpr,
-          }).then((run) => {
-            if (!run) return;
-            db.run(
-              "update automation_schedule_occurrences set run_id = ? where occurrence_key = ?",
-              [run.id, claim.occurrenceKey],
-            );
-          }).catch(() => {});
-        });
-        scheduleTasks.set(key, { cronExpression: cronExpr, stop: () => task.stop() });
+        const task = cronScheduler.schedule(
+          cronExpr,
+          (scheduledAt) => {
+            const currentRule = findRule(automationId);
+            const currentTrigger = currentRule?.triggers[index];
+            if (
+              !currentRule
+              || !currentRule.enabled
+              || currentTrigger?.type !== "schedule"
+              || (currentTrigger.cron ?? "").trim() !== cronExpr
+              || normalizeValidScheduleTimeZone(currentTrigger.timezone) !== timezone
+            ) {
+              return;
+            }
+            const firedAt = scheduledAt instanceof Date && Number.isFinite(scheduledAt.getTime())
+              ? scheduledAt
+              : new Date();
+            let claim: ReturnType<typeof claimScheduledOccurrence>;
+            try {
+              claim = claimScheduledOccurrence({
+                rule: currentRule,
+                triggerIndex: index,
+                cronExpression: cronExpr,
+                firedAt,
+              });
+            } catch (error) {
+              logger.warn("automations.schedule.claim_failed", {
+                automationId,
+                triggerIndex: index,
+                cron: cronExpr,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return;
+            }
+            if (!claim) {
+              logger.info("automations.schedule.duplicate_suppressed", {
+                automationId,
+                triggerIndex: index,
+                cron: cronExpr,
+                scheduledSlot: scheduledSlotForCron(firedAt, cronExpr),
+              });
+              return;
+            }
+            void runRule(currentRule, {
+              triggerType: "schedule",
+              scheduledAt: claim.scheduledSlot,
+              reason: automationId,
+              scheduleTriggerIndex: index,
+              scheduleCronExpression: cronExpr,
+            }).then((run) => {
+              if (!run) return;
+              db.run(
+                "update automation_schedule_occurrences set run_id = ? where occurrence_key = ?",
+                [run.id, claim.occurrenceKey],
+              );
+            }).catch(() => {});
+          },
+          timezone ? { timezone } : undefined,
+        );
+        scheduleTasks.set(key, { cronExpression: cronExpr, timezone, stop: () => task.stop() });
       });
     }
     for (const [key, task] of scheduleTasks.entries()) {
@@ -6381,7 +6710,7 @@ export function createAutomationService({
           lastRunAt: runRow?.started_at ?? null,
           nextRunAt: (() => {
             const scheduleTrigger = rule.triggers.find((trigger) => trigger.type === "schedule" && trigger.cron);
-            return scheduleTrigger?.cron ? computeNextScheduleAt(scheduleTrigger.cron) : null;
+            return scheduleTrigger?.cron ? computeNextScheduleAt(scheduleTrigger.cron, new Date(), scheduleTrigger.timezone) : null;
           })(),
           lastRunStatus: runRow ? normalizeRunStatus(runRow.status, "failed") : null,
           running: (runningRow?.cnt ?? 0) > 0,
@@ -6545,29 +6874,83 @@ export function createAutomationService({
       return this.list();
     },
 
+    deleteRulesBoundToChat(chatSessionId: string): { deleted: number; ok: boolean } {
+      const target = chatSessionId.trim();
+      if (!target) return { deleted: 0, ok: true };
+      const localIds = new Set((projectConfigService.get().local.automations ?? []).map((rule) => rule.id));
+      const matching = listRules().filter(
+        (rule) => localIds.has(rule.id) && rule.execution?.session?.chatSessionId?.trim() === target,
+      );
+      let deleted = 0;
+      let ok = true;
+      for (const rule of matching) {
+        try {
+          this.deleteRule({ id: rule.id });
+          deleted += 1;
+        } catch (error) {
+          ok = false;
+          logger.warn("automations.delete_bound_chat_rule_failed", {
+            automationId: rule.id,
+            chatSessionId: target,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      return { deleted, ok };
+    },
+
     async triggerManually(args: AutomationManualTriggerRequest): Promise<AutomationRun> {
       const id = args.id.trim();
       if (!id) throw new Error("Automation id is required");
       const rule = findRule(id);
       if (!rule) throw new Error(`Automation not found: ${id}`);
-      // Run now for a rule homed on ADE Cloud: the server starts it on its own computer.
-      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) return await cloudHome.runNow(rule);
+      // Run now for a rule homed on ADE Cloud: the server starts it on its own
+      // computer. An agent still may not start it from the rule's own chats.
+      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) {
+        // The same own-chat check and hourly/daily ceilings as a local Run now,
+        // reserved before the await. The cloud API takes no requester, so the
+        // slot is counted here.
+        const cloudTrigger: TriggerContext = { triggerType: "manual", agentCaller: agentCallerOf(args.requestedBy) };
+        const refusal = agentStartRefusal(rule, cloudTrigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+        const releaseSlot = recordEventRunSlot(rule, cloudTrigger);
+        try {
+          return await cloudHome.runNow(rule);
+        } catch (error) {
+          releaseSlot();
+          throw error;
+        }
+      }
       if (!ruleRunsHere(rule) && !args.dryRun) throw new Error(notHomeMessage(rule));
       const laneId = typeof args.laneId === "string" && args.laneId.trim().length ? args.laneId.trim() : undefined;
       if (automationRunNeedsLane(rule) && !laneId) {
         throw new Error(missingTriggerLaneMessage({ triggerType: "manual" }));
       }
-      const run = await runRule(rule, {
+      const trigger: TriggerContext = {
         triggerType: "manual",
         laneId,
         reason: id,
         scheduledAt: nowIso(),
         reviewProfileOverride: args.reviewProfileOverride ?? null,
         verboseTrace: Boolean(args.verboseTrace),
-      }, { dryRun: Boolean(args.dryRun) });
+        agentCaller: agentCallerOf(args.requestedBy),
+      };
+      if (!args.dryRun) {
+        const refusal = agentStartRefusal(rule, trigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      // A guard that turns an agent's request away says why, not "changed".
+      let suppressedReason: string | null = null;
+      const run = await runRule(rule, trigger, {
+        dryRun: Boolean(args.dryRun),
+        onSuppressed: (reason) => { suppressedReason = reason; },
+      });
+      if (!run && suppressedReason) throw new AdeExpectedError(agentRefusalMessage(rule, suppressedReason), "user");
       if (!run) throw new Error(`Automation '${id}' changed before it could run.`);
       return run;
     },
+
+    assertAgentMayStart,
 
     /** What a test of the rule will do, with this event's values. Changes nothing. */
     planTest(args: AutomationTestRequest): Promise<AutomationTestPlan> {

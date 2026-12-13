@@ -31,7 +31,7 @@ Main process (`apps/desktop/src/main/services/externalSessions/`):
 | `adeConfigHomes.ts` | DAEX-owned config homes under `<ADE_HOME>/provider-homes/` that hold CLI sessions. |
 | `events/` | Provider store → DAEX chat events, with byte-window paging, for preview and import. |
 | `externalSessionDetail.ts` | Preview detail and the local file watch. |
-| `importedSessionStore.ts` | Durable import log, `<ADE_HOME>/external-sessions/imported.json`. |
+| `importedSessionStore.ts` | Durable import log, `<ADE_HOME>/external-sessions/imported.json`, written under `state/syncFileLock.ts` (the cross-process lock the brain's grant and external-chat stores share). |
 | `liveChatProviderRefs.ts` | Every provider pointer a DAEX chat holds, so a session DAEX runs never lists as importable. |
 | `providerSessionHandles.ts`, `claudeLiveSessions.ts` | Which live process holds a session file; Claude's live-session registry. |
 | `claudeSessionTransplant.ts` | Non-destructive Claude transcript copy into another cwd. |

@@ -102,6 +102,8 @@ export function resolvePushRelayStateFile(secretsDir: string): string {
 }
 /** UNNotificationCategory id iOS binds Approve/Deny actions to. */
 export const APPROVAL_NOTIFICATION_CATEGORY = "ADE_APPROVAL";
+/** A lane share request's push: Approve (at the asked access) / Deny on the lock screen (`ADEAppDelegate`). */
+export const LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY = "ADE_LANE_SHARE_REQUEST";
 
 /**
  * Does a tracked CLI exit code describe a user-chosen stop rather than a
@@ -337,6 +339,8 @@ type PendingAlert = {
   itemId?: string | null;
   /** UNNotificationCategory identifier binding actionable buttons on iOS. */
   category?: string | null;
+  /** APNs collapse id: the same notice from two computers shows once. */
+  collapseId?: string | null;
   /**
    * No account Activity item carries this alert (it changes no run state), so
    * it is delivered even when the same flush published Activity.
@@ -2005,6 +2009,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
           sessionId: alert.sessionId ?? null,
           itemId: alert.itemId ?? null,
           category: alert.category ?? null,
+          ...(alert.collapseId ? { collapseId: alert.collapseId } : {}),
           badge: badgeCount,
         });
         alertAttempts.push({
@@ -2965,6 +2970,12 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       title: string;
       body: string | null;
       deepLink?: string | null;
+      /** Rides the payload so an actionable notification can act without opening the app. */
+      itemId?: string | null;
+      /** A registered iOS notification category (inline buttons), e.g. a lane share request's Approve/Deny. */
+      category?: string | null;
+      /** APNs collapse id, for a notice more than one computer may send. */
+      collapseId?: string | null;
     }): void {
       const sessionId = notice.sessionId?.trim() || null;
       if (disposed || (!sessionId && !notice.deepLink)) return;
@@ -2975,8 +2986,11 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
         deepLink: notice.deepLink ?? `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://session/${sessionId}`,
         threadId: sessionId,
         phase: "terminal",
-        interruptionLevel: "active",
+        interruptionLevel: notice.category ? "time-sensitive" : "active",
         standalone: true,
+        ...(notice.itemId ? { itemId: notice.itemId } : {}),
+        ...(notice.category ? { category: notice.category } : {}),
+        ...(notice.collapseId ? { collapseId: notice.collapseId } : {}),
       });
       scheduleFlush(true, false);
     },

@@ -375,7 +375,8 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     if (candidates.length === 0) return true;
     try {
       // Exit 0: at least one is ignored. Exit 1: none is. Anything else: no answer.
-      const result = await runGit(["check-ignore", "--quiet", "--", ...candidates], { cwd: worktree, timeoutMs: 10_000 });
+      // `--no-index` ensures tracked-but-gitignored files are still refused.
+      const result = await runGit(["check-ignore", "--quiet", "--no-index", "--", ...candidates], { cwd: worktree, timeoutMs: 10_000 });
       return result.exitCode !== 1;
     } catch (error) {
       deps.logger.warn("sync_host.lane_share_check_ignore_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -523,12 +524,21 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     const summaryOf = async () => (chat && sessionId ? await chat.getSessionSummary(sessionId).catch(() => null) : null);
     const modelExists = async (provider: string | null | undefined, modelId: string): Promise<boolean> => {
       if (!chat) return false;
+      const matches = (models: unknown): boolean => Array.isArray(models) && models.some((model) => {
+        const record = model as { id?: unknown; modelId?: unknown };
+        return record.id === modelId || record.modelId === modelId;
+      });
       try {
-        const models = await chat.getAvailableModels({ provider: (provider ?? undefined) as AgentChatProvider | undefined });
-        return Array.isArray(models) && models.some((model) => {
-          const record = model as { id?: unknown; modelId?: unknown };
-          return record.id === modelId || record.modelId === modelId;
-        });
+        const targetProvider = (provider ?? undefined) as AgentChatProvider | undefined;
+        const models = await chat.getAvailableModels({ provider: targetProvider });
+        if (matches(models)) return true;
+        // Dynamic providers (OpenCode, Pi, Copilot, etc.) can return an empty passive catalog
+        // on cache miss; refresh the catalog once before refusing an owner-allowed model.
+        if (Array.isArray(models) && models.length === 0 && targetProvider) {
+          const refreshed = await chat.getAvailableModels({ provider: targetProvider, activateRuntime: true });
+          return matches(refreshed);
+        }
+        return false;
       } catch {
         return false;
       }
@@ -652,17 +662,22 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
         const locked = laneShareCheckLocks(rights, gateArgs, null);
         if (locked) return { ok: false, refusal: locked };
         // A missing model or mode would start the CLI on its own default.
-        const started: Record<string, unknown> = { ...gateArgs, ...laneShareNewSessionChoices(rights, gateArgs) };
+        const choices = laneShareNewSessionChoices(rights, gateArgs);
+        if (!(await modelExists(provider, choices.modelId))) {
+          return laneShareRefuse("The model the owner allowed is not available on this computer now.", "lane_share_model_unavailable");
+        }
+        const started: Record<string, unknown> = { ...gateArgs, ...choices };
         if (typeof gateArgs.initialInput === "string" && gateArgs.initialInput.trim()) {
           // First: a host that takes no typed line says so under any rights.
           const unavailable = laneShareCliTypingRefusal();
           if (unavailable) return { ok: false, refusal: unavailable };
           if (!rights.run.typeInCliSessions) return laneShareRefuse("Your access to this shared lane does not include typing in a CLI.", "lane_share_right_missing");
-          // No line a CLI reads as a command (`/`, `!`, and `#` for Claude's memory line).
-          for (const line of gateArgs.initialInput.split(/\r\n|\r|\n/)) {
-            const plain = laneSharePlainTextRefusal(line, ["#"]);
-            if (plain) return { ok: false, refusal: plain };
-          }
+          // Same rule as a typed line: one plain line, no control characters (Ctrl-C, ESC, ...),
+          // bounded length, and no leading command character (`/`, `!`, `#`).
+          const normalizedInitial = gateArgs.initialInput.replace(/(?:\r\n|\r|\n)$/, "");
+          const typed = laneShareTypedLineRefusal(`${normalizedInitial}\n`);
+          if (typed) return { ok: false, refusal: typed };
+          started.initialInput = normalizedInitial;
           const claimed = claimLaneShareMessage(role);
           if ("refusal" in claimed) return { ok: false, refusal: claimed.refusal };
           return { ok: true, args: started, claim: claimed.claim };

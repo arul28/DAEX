@@ -247,9 +247,12 @@ export function useRemoteWorkReach(use: AgentChatRemoteWorkUse, active: boolean)
     if (takeBackTargetId) {
       setRequest((current) => (current.nonce === nonce ? { nonce, takeBackTargetId: null } : current));
     }
+    // Initial mount (`!clicked`) uses a background connect so viewing a chat or
+    // tool never wakes a sleeping DAEX Cloud computer; clicking Retry/Connect wakes explicitly.
+    const explicitConnect = clicked || Boolean(takeBackTargetId);
     void connectRemoteWorkMachine(machineKey, takeBackTargetId
       ? () => takeBackRemoteWorkLink(machineKey, takeBackTargetId)
-      : () => window.ade.machines.connect(machineKey))
+      : () => window.ade.machines.connect(machineKey, explicitConnect ? undefined : { background: true }))
       .then((result) => {
         if (cancelled) return;
         if (result.ok) setClicked(false);

@@ -32,8 +32,8 @@ export type AdeFreeOpenCodeProviderBlock = {
 
 /**
  * OpenCode's `ade-free` provider for one chat. Every ADE Free Model is
- * listed, with ADE's window guesses so OpenCode compacts in time, and text
- * input only (OpenCode's default would offer images).
+ * listed, with ADE's window guesses so OpenCode compacts in time, and the
+ * inputs Gravity reads (text, images, PDFs).
  *
  * OpenCode 2.x keys (`package`, `settings`), as `addCustomProviders` writes
  * them: in ADE's `providers` config, the pinned 2.0.29 binary refuses a
@@ -50,7 +50,7 @@ export function adeFreeOpenCodeProviderBlock(endpoint: AdeFreeProviderEndpoint):
       limit: { context: model.contextWindow, output: model.maxOutputTokens },
       capabilities: {
         tools: model.capabilities.tools,
-        input: model.capabilities.vision ? ["text", "image"] : ["text"],
+        input: ["text", ...(model.capabilities.vision ? ["image"] : []), ...model.mediaInput],
         output: ["text"],
       },
     }])),

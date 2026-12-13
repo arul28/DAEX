@@ -1,8 +1,12 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { getErrorMessage } from "../../../../desktop/src/main/services/shared/utils";
-import { postToPublicHttps, publicHttpsUrlProblem } from "../../../../desktop/src/main/services/net/publicHttpsPost";
-import type { RemoteMcpConnectionSummary } from "../../../../desktop/src/shared/types/remoteMcp";
-import { MCP_EVENT_NAMES, mcpHubCovers, mcpHubHead, mcpHubPositionAt, onMcpEvent, type McpEventName, type McpHubPosition } from "./remoteMcpEventHub";
+import {
+  isRemoteMcpWebhookAuthMode,
+  type RemoteMcpConnectionSummary,
+  type RemoteMcpConnectionWebhook,
+  type RemoteMcpWebhookAuthMode,
+} from "../../../../desktop/src/shared/types/remoteMcp";
+import { mcpHubCovers, mcpHubHead, mcpHubPositionAt, onMcpEvent, type McpEventName, type McpHubPosition } from "./remoteMcpEventHub";
 import {
   EVENTS_ERROR,
   McpEventsError,
@@ -17,12 +21,26 @@ import {
   isRecord,
   parseFilter,
   type EventFilter,
-  type FollowLane,
   type MachineRead,
   type McpOccurrence,
   type ReadHereArgs,
 } from "./remoteMcpEventCatalog";
-import { REMOTE_MCP_VAULT_KIND, REMOTE_MCP_VAULT_SCOPE, type RemoteMcpVault } from "./remoteMcpStore";
+import { type RemoteMcpVault } from "./remoteMcpStore";
+import {
+  controlMessageId,
+  createSubscriptionStore,
+  deliveryHeaders,
+  isValidBearerSecret,
+  postWebhook,
+  secretBytes,
+  webhookUrlProblem,
+  type McpWebhookFailure,
+  type StoredCallback,
+  type StoredSubscription,
+  type WebhookAnswer,
+} from "./remoteMcpEventWebhookStore";
+
+export type { StoredCallback, StoredSubscription } from "./remoteMcpEventWebhookStore";
 
 /**
  * ADE MCP Events webhooks (`events/subscribe`). A subscription is kept in the
@@ -41,9 +59,6 @@ const MIN_TTL_MS = 60_000;
 const MAX_TTL_MS = 24 * 60 * 60_000;
 const MAX_SUBSCRIPTIONS_PER_CONNECTION = 100;
 const SECRET_GRACE_MS = 5 * 60_000;
-/** The whole POST, not only a silent socket: a slow endpoint can't hold the others. */
-const POST_TIMEOUT_MS = 10_000;
-const MAX_RESPONSE_READ_BYTES = 8 * 1024;
 const VERIFICATIONS_PER_HOST_PER_MINUTE = 10;
 /** A failed endpoint check answers again from memory this long, so retrying a bad URL sends nothing. */
 const VERIFICATION_FAILURE_MEMORY_MS = 60_000;
@@ -52,9 +67,6 @@ const RETRY_DELAYS_MS = [0, 30_000, 60_000, 2 * 60_000, 4 * 60_000];
 const DELIVERIES_PER_PASS = 20;
 /** Subscriptions sent to at once: one slow endpoint holds only its own. */
 const PARALLEL_DELIVERIES = 4;
-const SUBSCRIPTION_KEY_PREFIX = "event-sub:";
-/** A connection's callback address for its follows: one per connection. */
-const CALLBACK_KEY_PREFIX = "event-callback:";
 /** A turn's reply reaches its transcript file within about 100 ms of the turn's end; a webhook waits this long for it. */
 const REPLY_SETTLE_MS = 600;
 /** An expired subscription its own machine never came back to remove: any machine removes it after this. */
@@ -63,262 +75,8 @@ const ORPHAN_AFTER_MS = 24 * 60 * 60_000;
 export const FOLLOW_FAILING_END_MS = 14 * 24 * 60 * 60_000;
 /** A failing address's `lastFailureAt` moves at most once a day: one vault write a day, never one per delivery. */
 const FAILURE_STAMP_EVERY_MS = 24 * 60 * 60_000;
-/** A follow with an address has no time limit: it lives until it ends for a reason. */
-const NO_EXPIRY = Number.MAX_SAFE_INTEGER;
 /** Hub events each connection's follows sent from this machine, so two overlapping follows send one once. */
 const FOLLOW_SENT_MEMORY = 500;
-
-// ── Webhook transport ────────────────────────────────────────────────────────
-
-type McpWebhookFailure = "connection_refused" | "timeout" | "tls_error" | "http_4xx" | "http_5xx" | "challenge_failed";
-
-type WebhookAnswer = { status: number; body?: string; failure?: McpWebhookFailure; privateAddress?: boolean };
-
-/** A public https URL, or why it can't be one. */
-function webhookUrlProblem(value: unknown, field = "`delivery.url`"): string | null {
-  if (typeof value !== "string" || !value.trim()) return `${field} is required.`;
-  switch (publicHttpsUrlProblem(value)) {
-    case "invalid": return `${field} isn't a valid URL.`;
-    case "not_https": return `${field} must use https.`;
-    case "credentials": return `${field} can't carry a user name or password.`;
-    case "private": return `${field} must be a public address, not this computer or a private network.`;
-    default: return null;
-  }
-}
-
-/** One POST, with the answer read (at most 8 KiB) only when asked. */
-async function postWebhook(url: string, headers: Record<string, string>, body: string, readBody: boolean): Promise<WebhookAnswer> {
-  const answer = await postToPublicHttps(url, headers, body, {
-    timeoutMs: POST_TIMEOUT_MS,
-    ...(readBody ? { maxBodyBytes: MAX_RESPONSE_READ_BYTES } : {}),
-  });
-  const failure: McpWebhookFailure | undefined = answer.error === "timeout" || answer.error === "tls_error"
-    ? answer.error
-    : answer.error ? "connection_refused"
-    : answer.status >= 500 ? "http_5xx"
-    : answer.status >= 300 ? "http_4xx"
-    : undefined;
-  return {
-    status: answer.status,
-    ...(answer.body !== undefined ? { body: answer.body } : {}),
-    ...(failure ? { failure } : {}),
-    ...(answer.error === "private_address" ? { privateAddress: true } : {}),
-  };
-}
-
-function secretBytes(secret: string): Buffer | null {
-  if (!/^whsec_[A-Za-z0-9+/]+=*$/.test(secret)) return null;
-  const bytes = Buffer.from(secret.slice("whsec_".length), "base64");
-  return bytes.length >= 24 && bytes.length <= 64 ? bytes : null;
-}
-
-/** Standard Webhooks headers; a second secret during rotation adds a second signature. */
-function signedHeaders(args: { secrets: string[]; webhookId: string; subscriptionId: string; body: string }): Record<string, string> {
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signatures = args.secrets.flatMap((secret) => {
-    const key = secretBytes(secret);
-    return key ? [`v1,${createHmac("sha256", key).update(`${args.webhookId}.${timestamp}.${args.body}`).digest("base64")}`] : [];
-  });
-  return {
-    "content-type": "application/json",
-    "user-agent": "DAEX MCP events",
-    "webhook-id": args.webhookId,
-    "webhook-timestamp": String(timestamp),
-    "webhook-signature": signatures.join(" "),
-    "x-mcp-subscription-id": args.subscriptionId,
-  };
-}
-
-const controlMessageId = (type: string): string => `msg_${type}_${randomBytes(12).toString("base64url")}`;
-
-// ── Subscriptions (account vault) ────────────────────────────────────────────
-
-/**
- * `v: 1` is an `events/subscribe` subscription. `v: 2` is a follow
- * (remoteMcpFollow.ts): several event names, and no address of its own, since
- * it goes to its connection's callback; an older DAEX skips it.
- */
-export type StoredSubscription = {
-  v: 1 | 2;
-  id: string;
-  /** The ADE MCP connection that subscribed: the principal. */
-  connectionId: string;
-  name: McpEventName;
-  /** The event names it covers: `[name]` for a subscription, a follow's several (`name` is the first). */
-  names: McpEventName[];
-  /** Set when read from a `v: 2` record; the vault keeps only `v`. */
-  follow?: true;
-  /** A chat follow's lane, when the follow call could see the chat: its PR events come too. */
-  lane?: FollowLane;
-  arguments: Record<string, unknown>;
-  /** A follow's is its connection's callback, filled in when read; empty without one. */
-  url: string;
-  secret: string;
-  previousSecret?: string;
-  previousSecretUntil?: number;
-  createdAt: number;
-  /** Events since then: what a machine delivers first. */
-  startAt: number;
-  refreshBefore: number;
-  /** The client's last cursor, for a machine starting this subscription after a restart. */
-  cursor: string | null;
-  /** `arguments.machine` resolved: only that machine delivers. */
-  machineKey: string | null;
-  /** The machine that took the subscribe: it removes it once expired or revoked. */
-  servedBy: string;
-};
-
-const isEventName = (value: unknown): value is McpEventName => (MCP_EVENT_NAMES as readonly string[]).includes(String(value));
-
-function parseSubscription(raw: string | null): StoredSubscription | null {
-  if (!raw) return null;
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) || (value.v !== 1 && value.v !== 2) || typeof value.id !== "string" || typeof value.connectionId !== "string") return null;
-    if (typeof value.refreshBefore !== "number" || !isEventName(value.name)) return null;
-    if (value.v === 1) {
-      return typeof value.url === "string" && typeof value.secret === "string"
-        ? { ...(value as unknown as StoredSubscription), names: [value.name], follow: undefined }
-        : null;
-    }
-    // A follow from a newer DAEX may name events this one doesn't have: it keeps the ones it knows.
-    const names = Array.isArray(value.names) ? value.names.filter(isEventName) : [];
-    const lane = isRecord(value.lane) && typeof value.lane.laneId === "string" && typeof value.lane.project === "string"
-      ? { laneId: value.lane.laneId, project: value.lane.project }
-      : undefined;
-    return names.length ? { ...(value as unknown as StoredSubscription), names, follow: true, lane, url: "", secret: "" } : null;
-  } catch {
-    return null;
-  }
-}
-
-/** The address a connection's follows go to, and its signing secret. */
-export type StoredCallback = {
-  v: 1;
-  connectionId: string;
-  url: string;
-  secret: string;
-  previousSecret?: string;
-  previousSecretUntil?: number;
-  savedAt: number;
-  /** The machine that saved it: it ends the follows when every delivery failed for 14 days. */
-  savedBy: string;
-  /** Since when every delivery to it failed; absent while one gets through. */
-  failingSince?: number;
-  /** The latest failure since `failingSince`, moved at most once a day. */
-  lastFailureAt?: number;
-};
-
-function parseCallback(raw: string | null): StoredCallback | null {
-  if (!raw) return null;
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) || value.v !== 1 || typeof value.connectionId !== "string") return null;
-    return typeof value.url === "string" && typeof value.secret === "string" ? value as unknown as StoredCallback : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Reads one kind of record in the vault, parsing a row again only when it changed. */
-function createRecordReader<T>(vault: RemoteMcpVault, prefix: string, parse: (raw: string | null) => T | null, keyOf: (value: T) => string) {
-  let cache = new Map<string, { updatedAt: string; value: T | null }>();
-  return (): T[] => {
-    const next = new Map<string, { updatedAt: string; value: T | null }>();
-    const out: T[] = [];
-    for (const row of vault.list(REMOTE_MCP_VAULT_SCOPE)) {
-      if (row.kind !== REMOTE_MCP_VAULT_KIND || !row.key.startsWith(prefix) || row.deleted || !row.readable) continue;
-      const cached = cache.get(row.key);
-      const value = cached && cached.updatedAt === row.updatedAt
-        ? cached.value
-        : parse(vault.get(REMOTE_MCP_VAULT_SCOPE, REMOTE_MCP_VAULT_KIND, row.key));
-      // The key names the record; a value claiming another id is not trusted.
-      const trusted = value && keyOf(value) === row.key ? value : null;
-      next.set(row.key, { updatedAt: row.updatedAt, value: trusted });
-      if (trusted) out.push(trusted);
-    }
-    cache = next;
-    return out;
-  };
-}
-
-function createSubscriptionStore(vault: RemoteMcpVault, warn: (event: string, data: Record<string, unknown>) => void) {
-  const keyOf = (id: string) => `${SUBSCRIPTION_KEY_PREFIX}${id}`;
-  const callbackKey = (connectionId: string) => `${CALLBACK_KEY_PREFIX}${connectionId}`;
-  const readSubscriptions = createRecordReader(vault, SUBSCRIPTION_KEY_PREFIX, parseSubscription, (value) => keyOf(value.id));
-  const readCallbacks = createRecordReader(vault, CALLBACK_KEY_PREFIX, parseCallback, (value) => callbackKey(value.connectionId));
-  const set = (key: string, value: unknown, what: string): void => {
-    if (!vault.set(REMOTE_MCP_VAULT_SCOPE, REMOTE_MCP_VAULT_KIND, key, JSON.stringify(value))) {
-      throw new Error(`DAEX couldn't save the ${what} to your account vault. Try again shortly.`);
-    }
-  };
-  const removeKey = (key: string, id: string): void => {
-    try {
-      if (!vault.remove(REMOTE_MCP_VAULT_SCOPE, REMOTE_MCP_VAULT_KIND, key)) {
-        warn("remote_mcp.events_unsubscribe_failed", { id, error: "refused" });
-      }
-    } catch (error) {
-      warn("remote_mcp.events_unsubscribe_failed", { id, error: getErrorMessage(error) });
-    }
-  };
-  return {
-    /**
-     * Every subscription and follow. A follow carries its connection's
-     * callback as its address and has no time limit while it has one; a
-     * follow without one is read by poll and lives while its app polls.
-     */
-    list(): StoredSubscription[] {
-      const callbacks = new Map(readCallbacks().map((callback) => [callback.connectionId, callback]));
-      return readSubscriptions().map((subscription) => {
-        if (!subscription.follow) return subscription;
-        const callback = callbacks.get(subscription.connectionId);
-        return callback
-          ? {
-            ...subscription,
-            url: callback.url,
-            secret: callback.secret,
-            ...(callback.previousSecret ? { previousSecret: callback.previousSecret, previousSecretUntil: callback.previousSecretUntil ?? 0 } : {}),
-            refreshBefore: NO_EXPIRY,
-          }
-          : subscription;
-      });
-    },
-    /** Follows as stored: no address filled in, their own time limit. */
-    storedFollows(connectionId?: string): StoredSubscription[] {
-      return readSubscriptions().filter((entry) => entry.follow && (!connectionId || entry.connectionId === connectionId));
-    },
-    save(subscription: StoredSubscription): void {
-      // A follow is stored without the callback it is read with, and `v: 2` alone marks it.
-      set(keyOf(subscription.id), subscription.follow
-        ? { ...subscription, follow: undefined, url: "", secret: "", previousSecret: undefined, previousSecretUntil: undefined }
-        : subscription, "subscription");
-    },
-    callbacks: readCallbacks,
-    callback(connectionId: string): StoredCallback | null {
-      return readCallbacks().find((callback) => callback.connectionId === connectionId) ?? null;
-    },
-    saveCallback(callback: StoredCallback): void {
-      set(callbackKey(callback.connectionId), callback, "callback address");
-    },
-    removeCallback(connectionId: string): void {
-      removeKey(callbackKey(connectionId), `callback:${connectionId}`);
-    },
-    /** Best effort (expiry, revocation): a failure is logged, and the next run tries again. */
-    remove(id: string): void {
-      removeKey(keyOf(id), id);
-    },
-    /** An app's unsubscribe: it hears of a failure, so it can try again, never a removal that didn't happen. */
-    removeOrThrow(id: string): void {
-      let removed = false;
-      try {
-        removed = vault.remove(REMOTE_MCP_VAULT_SCOPE, REMOTE_MCP_VAULT_KIND, keyOf(id));
-      } catch (error) {
-        warn("remote_mcp.events_unsubscribe_failed", { id, error: getErrorMessage(error) });
-      }
-      if (!removed) throw new Error("DAEX couldn't remove the subscription from your account vault. Try again shortly.");
-    },
-  };
-}
 
 // ── Subscribe and deliver ────────────────────────────────────────────────────
 
@@ -387,7 +145,7 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
     rememberCapped(verificationsByHost, host, [...recent, now()]);
     const challenge = randomBytes(24).toString("base64url");
     const body = JSON.stringify({ type: "verification", challenge });
-    const answer = await postWebhook(url, signedHeaders({ secrets: [secret], webhookId: controlMessageId("verification"), subscriptionId, body }), body, true);
+    const answer = await postWebhook(url, deliveryHeaders({ secrets: [secret], webhookId: controlMessageId("verification"), subscriptionId, body }), body, true);
     if (answer.privateAddress) throw invalid("The URL resolves to a private address. Use a public https URL.");
     if (answer.failure || answer.status < 200 || answer.status >= 300) {
       throw new McpEventsError(EVENTS_ERROR.callbackEndpoint, "The webhook endpoint didn't accept DAEX's check.", { reason: answer.failure ?? "http_4xx" });
@@ -566,8 +324,9 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
   /** True when the app took it (a 2xx answer). */
   const sendControl = async (subscription: StoredSubscription, body: Record<string, unknown>): Promise<boolean> => {
     const text = JSON.stringify(body);
-    const answer = await postWebhook(subscription.url, signedHeaders({
+    const answer = await postWebhook(subscription.url, deliveryHeaders({
       secrets: secretsOf(subscription),
+      authMode: subscription.authMode,
       webhookId: controlMessageId(String(body.type)),
       subscriptionId: subscription.id,
       body: text,
@@ -652,18 +411,28 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
   const addressMoved = (subscription: StoredSubscription): boolean => {
     if (!subscription.follow) return false;
     const current = store.callback(subscription.connectionId);
-    return !current || current.url !== subscription.url || current.secret !== subscription.secret;
+    return !current
+      || current.url !== subscription.url
+      || current.secret !== subscription.secret
+      || (current.authMode ?? "standard_webhooks") !== (subscription.authMode ?? "standard_webhooks");
   };
 
   /** True when the event is finished with: delivered, refused for good, or out of tries. */
   const attempt = async (subscription: StoredSubscription, state: DeliveryState, pending: Pending): Promise<boolean> => {
-    const answer = await postWebhook(subscription.url, signedHeaders({
-      secrets: secretsOf(subscription),
-      // The draft bridge: the body's per-subscription `eventId`, reused on every retry.
-      webhookId: pending.eventId,
-      subscriptionId: subscription.id,
-      body: pending.body,
-    }), pending.body, false);
+    let answer: WebhookAnswer;
+    try {
+      answer = await postWebhook(subscription.url, deliveryHeaders({
+        secrets: secretsOf(subscription),
+        authMode: subscription.authMode,
+        // The draft bridge: the body's per-subscription `eventId`, reused on every retry.
+        webhookId: pending.eventId,
+        subscriptionId: subscription.id,
+        body: pending.body,
+      }), pending.body, false);
+    } catch (error) {
+      warn("remote_mcp.events_post_error", { subscriptionId: subscription.id, error: getErrorMessage(error) });
+      answer = { status: 0, failure: "connection_refused" };
+    }
     if (answer.status >= 200 && answer.status < 300) {
       noteFollowSent(subscription, pending.hubEventId);
       state.lastDeliveryAt = now();
@@ -948,15 +717,16 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
     if (!secretBytes(secret)) throw invalid("`secret` must be `whsec_` and the base64 of 24 to 64 random bytes. Leave it out and DAEX makes one.");
     const url = String(rawUrl).trim();
     const existing = store.callback(connection.id);
-    if (existing?.url === url && existing.secret === secret) return;
+    if (existing?.url === url && existing.secret === secret && (existing.authMode ?? "standard_webhooks") === "standard_webhooks") return;
     await verifyOnce(`${connection.id}\n${url}\n${secret}`, `follow_${connection.id}`, url, secret);
     const at = now();
-    const rotated = existing?.url === url;
+    const rotated = existing?.url === url && (existing.authMode ?? "standard_webhooks") === "standard_webhooks";
     store.saveCallback({
       v: 1,
       connectionId: connection.id,
       url,
       secret,
+      authMode: "standard_webhooks",
       // The same address with a new secret: both sign for a few minutes, so a delivery under way still checks.
       ...(rotated && existing ? { previousSecret: existing.secret, previousSecretUntil: at + SECRET_GRACE_MS } : {}),
       savedAt: at,
@@ -965,6 +735,101 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
     deps.syncSoon();
     noticeSubscriptions();
     kick();
+  };
+
+  /** Public summary of a connection's saved push webhook (no secret). */
+  const callbackSummary = (connectionId: string): RemoteMcpConnectionWebhook | null => {
+    const callback = store.callback(connectionId);
+    if (!callback) return null;
+    let host = callback.url;
+    try {
+      host = new URL(callback.url).host;
+    } catch {
+      // keep raw string
+    }
+    const authMode: RemoteMcpWebhookAuthMode = callback.authMode ?? "standard_webhooks";
+    return {
+      url: callback.url,
+      host,
+      authMode,
+      hasSecret: Boolean(callback.secret),
+      failingSince: callback.failingSince !== undefined ? new Date(callback.failingSince).toISOString() : null,
+    };
+  };
+
+  /**
+   * Owner-configured push webhook from Settings or `daex mcp webhook`.
+   * Accepts Standard Webhooks (`whsec_…`), a Bearer secret, or a plain
+   * capability URL (no custom verification challenge required since the owner
+   * explicitly entered the URL). Pass null/empty `url` to remove it.
+   */
+  const setOwnerCallback = (
+    connectionId: string,
+    input: { url?: string | null; secret?: string | null; authMode?: RemoteMcpWebhookAuthMode | null },
+  ): RemoteMcpConnectionWebhook | null => {
+    const rawUrl = typeof input.url === "string" ? input.url.trim() : "";
+    if (!rawUrl) {
+      store.removeCallbackOrThrow(connectionId);
+      deps.syncSoon();
+      noticeSubscriptions();
+      kick();
+      return null;
+    }
+    const problem = webhookUrlProblem(rawUrl, "Webhook URL");
+    if (problem) throw new Error(problem);
+    const existing = store.callback(connectionId);
+    const providedSecret = typeof input.secret === "string" ? input.secret.trim() : null;
+    // Empty/omitted secret when updating the same URL keeps the saved secret unless authMode is explicitly "none".
+    const existingSecret = existing?.url === rawUrl ? existing.secret : "";
+    const secret = input.authMode === "none" ? "" : (providedSecret ?? existingSecret);
+    if (secret.length > 2_048) throw new Error("Webhook secret is too long.");
+    let authMode: RemoteMcpWebhookAuthMode;
+    if (isRemoteMcpWebhookAuthMode(input.authMode)) {
+      authMode = input.authMode;
+    } else if (!secret) {
+      authMode = "none";
+    } else if (secretBytes(secret)) {
+      authMode = "standard_webhooks";
+    } else {
+      authMode = "bearer";
+    }
+    if (authMode === "standard_webhooks" && !secretBytes(secret)) {
+      throw new Error("Standard Webhooks signing requires a `whsec_…` secret (24–64 base64 bytes). Use Bearer auth for any other key.");
+    }
+    if (authMode === "bearer") {
+      if (!secret) throw new Error("Enter the Bearer token/secret, or choose No header.");
+      if (!isValidBearerSecret(secret)) {
+        throw new Error("Webhook Bearer token must contain printable ASCII characters with no spaces or line breaks.");
+      }
+    }
+    const at = now();
+    const sameStandard = existing !== null
+      && authMode === "standard_webhooks"
+      && existing.url === rawUrl
+      && (existing.authMode ?? "standard_webhooks") === "standard_webhooks";
+    const rotated = sameStandard && existing.secret !== secret;
+    const keepGrace = sameStandard
+      && !rotated
+      && Boolean(existing.previousSecret)
+      && (existing.previousSecretUntil ?? 0) > at;
+    store.saveCallback({
+      v: 1,
+      connectionId,
+      url: rawUrl,
+      secret,
+      authMode,
+      ...(rotated
+        ? { previousSecret: existing.secret, previousSecretUntil: at + SECRET_GRACE_MS }
+        : keepGrace
+          ? { previousSecret: existing.previousSecret, previousSecretUntil: existing.previousSecretUntil }
+          : {}),
+      savedAt: at,
+      savedBy: selfKey(),
+    });
+    deps.syncSoon();
+    noticeSubscriptions();
+    kick();
+    return callbackSummary(connectionId);
   };
 
   return {
@@ -1005,7 +870,9 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
         noticeSubscriptions();
       },
       callback: (connectionId: string): StoredCallback | null => store.callback(connectionId),
+      callbackSummary,
       setCallback,
+      setOwnerCallback,
       /** Puts a connection's address back as it was (`null`: none), after a follow that changed it failed to save. */
       restoreCallback(connectionId: string, previous: StoredCallback | null): void {
         try {

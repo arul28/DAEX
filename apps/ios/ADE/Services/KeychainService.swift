@@ -92,13 +92,15 @@ final class KeychainService {
     return "\(tokenAccount).\(trimmed)"
   }
 
-  /// Returns whether the Keychain stored the value. `accessible` applies when
-  /// the item is new.
+  /// Returns whether the Keychain stored the value. `accessible` defaults to
+  /// `AfterFirstUnlockThisDeviceOnly` (matching `DpopKeyService`) so paired
+  /// secrets and device identity never migrate across hardware via backups, and
+  /// updates existing items in place when tightening accessibility.
   @discardableResult
   private func saveString(
     _ value: String,
     account: String,
-    accessible: CFString = kSecAttrAccessibleAfterFirstUnlock
+    accessible: CFString = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
   ) -> Bool {
     let cacheKey = self.cacheKey(account)
     // After the write, so a read racing it cannot cache the old value.
@@ -109,13 +111,22 @@ final class KeychainService {
       kSecAttrService as String: service,
       kSecAttrAccount as String: account,
     ]
-    let updateFields: [String: Any] = [kSecValueData as String: data]
+    let updateFields: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: accessible,
+    ]
     let updateStatus = backend.update(query, fields: updateFields)
     if updateStatus == errSecItemNotFound {
       var addQuery = query
       addQuery[kSecAttrAccessible as String] = accessible
       addQuery[kSecValueData as String] = data
       return backend.add(addQuery) == errSecSuccess
+    }
+    if updateStatus == errSecParam || updateStatus == errSecDuplicateItem {
+      // Never delete an existing secret when an in-place accessibility class
+      // update is rejected: fall back to updating the value data so the saved
+      // credential is preserved rather than erased on add failure.
+      return backend.update(query, fields: [kSecValueData as String: data]) == errSecSuccess
     }
     return updateStatus == errSecSuccess
   }

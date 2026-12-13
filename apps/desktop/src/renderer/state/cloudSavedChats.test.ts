@@ -83,17 +83,16 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
       : []);
   });
 
-  it("wakes the computer and repeats a settings change whose answer was lost, never a message the queue can't take", async () => {
+  it("does not wake the computer for a metadata-only updateSession whose link died, nor double-send a message the queue can't take", async () => {
     const woken = { ...PIN, key: "env-cloud:woken" } as OpenProjectBinding;
-    const updateSession = vi.fn(async (_args: unknown, pin?: OpenProjectBinding | null) => {
-      if (pin !== woken) throw DEAD_LINK;
-      return {};
-    });
+    const wakeForSend = vi.fn(async () => woken);
+    const updateSession = vi.fn(async () => { throw DEAD_LINK; });
     const send = vi.fn(async () => { throw DEAD_LINK; });
     const api = withSavedChatReads({ updateSession, send } as unknown as AgentChatApi, {} as never, () => true, {
-      pinFor: async () => null, reached: () => {}, wakeForSend: async () => woken, queueSend: async () => "unsupported",
+      pinFor: async () => null, reached: () => {}, wakeForSend, queueSend: async () => "unsupported",
     });
-    await expect(api.updateSession({ sessionId: "chat-1" }, PIN)).resolves.toEqual({});
+    await expect(api.updateSession({ sessionId: "chat-1" }, PIN)).rejects.toBe(DEAD_LINK);
+    expect(wakeForSend).not.toHaveBeenCalled();
     await expect(api.send(ARGS, PIN)).rejects.toBe(DEAD_LINK);
     expect(send).toHaveBeenCalledTimes(1);
   });

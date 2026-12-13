@@ -90,8 +90,9 @@ export function sideChatReadOnlySettings(provider: AgentChatProvider): Partial<A
     case "pi":
       return { permissionMode: "plan" };
     case "kimi":
-      // Kimi's plan mode refuses Write and Edit itself; the ACP fence in
-      // `presentAcpPermissionRequest` refuses leaving it.
+    case "antigravity":
+      // Kimi and Antigravity plan modes refuse edits themselves; the ACP fence
+      // in `presentAcpPermissionRequest` refuses leaving read-only mode.
       return { acpPermissionMode: "plan" };
     default:
       return {};

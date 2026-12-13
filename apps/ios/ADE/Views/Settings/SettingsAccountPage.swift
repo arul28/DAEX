@@ -38,6 +38,9 @@ struct SettingsAccountPage: View {
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
   @State private var referral: CloudPhoneReferral?
+  @State private var inviteExpanded = false
+  /// The latest referral read: an older read that answers late can't undo a newer one.
+  @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
   @State private var connectionRoutes: SettingsConnectionRoutes?
   @State private var refreshingRoutes = false
@@ -47,19 +50,61 @@ struct SettingsAccountPage: View {
   /// account was made, while it has no referrer, and only with ADE Cloud.
   @ViewBuilder
   private var inviteSection: some View {
-    if let referral, referral.offersCodeBox, syncService.cloudAvailable, syncService.cloudSupported {
+    // A referral read (from the account server, or the computer) means DAEX Cloud is on for the account.
+    if let referral, referral.offersCodeBox {
       let words = CloudBalanceWords(cloudStore.account)
-      ADESettingsSection(
-        "Invite",
-        hint: "Were you invited? You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")",
-        symbol: "gift",
-        tint: .pink
-      ) {
-        // The box keeps its "Invite added" line; the section is gone on the next visit.
-        CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
-        .adeKitCard()
+      DisclosureGroup(isExpanded: $inviteExpanded) {
+        VStack(alignment: .leading, spacing: 10) {
+          Text("You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
+        }
+        .padding(.top, 8)
+      } label: {
+        Label("Were you invited?", systemImage: "gift")
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+      }
+      .tint(ADEColor.accent)
+      .adeKitCard()
+      // A deep link still opens straight into the form, even if it arrived before the referral read.
+      .onChange(of: syncService.openedInviteCode, initial: true) { _, code in
+        if code != nil { inviteExpanded = true }
+      }
+    } else if let referral, let opened = syncService.openedInviteCode {
+      // An invite link opened on an account that can't take one: say why, not nothing.
+      ADESettingsSection("Invite", symbol: "gift", tint: .pink) {
+        Text(Self.inviteUnavailableText(referral))
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+          .adeKitCard()
+      }
+      .onDisappear {
+        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
       }
     }
+  }
+
+  private func readReferral() async {
+    referralRead += 1
+    let read = referralRead
+    let latest = await syncService.readCloudReferral()
+    if read == referralRead { referral = latest }
+  }
+
+  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
+  static func inviteUnavailableText(_ referral: CloudPhoneReferral) -> String {
+    if referral.hasReferrer {
+      switch referral.referredState {
+      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
+      case "refused": return "This account has an invite, but it can't give credits on this account."
+      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+      }
+    }
+    return "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."
   }
 
   var body: some View {
@@ -101,9 +146,15 @@ struct SettingsAccountPage: View {
     } message: {
       Text("Your devices and computers stop using this GitHub sign-in. Computers with their own GitHub CLI sign-in or token keep using it.")
     }
-    // The invite box is part of ADE Cloud: no read, and no box, without access.
-    .task(id: syncService.cloudAvailable && syncService.cloudSupported) {
-      referral = await syncService.readCloudReferral()
+    // The invite box is part of DAEX Cloud: read from the account server when
+    // signed in, else through the computer; no answer, no box.
+    .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
+      await readReferral()
+    }
+    // The invite held at sign-in was just entered: the box this page offers is spent.
+    .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+      guard outcome != nil else { return }
+      Task { await readReferral() }
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
       let machineKey = syncService.focusedMachineKey
@@ -142,16 +193,31 @@ struct SettingsAccountPage: View {
   // MARK: Who you are
 
   private func heroSection(_ identity: AccountIdentity) -> some View {
-    ADESettingsRows {
-      SettingsGeneralLeadRow(
-        title: identity.displayName,
-        subtitle: identity.email == identity.displayName ? nil : identity.email
-      ) {
-        AccountAvatar(identity: identity)
-      } trailing: {
-        ADEKitTag(text: identity.providerLabel)
+    VStack(spacing: 12) {
+      SettingsProfileAvatar(identity: identity, diameter: 68)
+        .background {
+          Circle().fill(ADEColor.accent.opacity(0.10)).padding(-7)
+        }
+        .padding(.vertical, 6)
+      VStack(spacing: 3) {
+        Text(identity.displayName)
+          .font(.title2.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        if let email = identity.email, email != identity.displayName {
+          Text(email)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
       }
+      SettingsProfilePill(symbol: "key.fill", text: identity.providerLabel)
     }
+    .multilineTextAlignment(.center)
+    .fixedSize(horizontal: false, vertical: true)
+    .frame(maxWidth: .infinity)
+    .padding(20)
+    .background(SettingsProfileWash(center: .top))
+    .adeKitCard(padding: nil)
+    .accessibilityElement(children: .combine)
   }
 
   // MARK: Your computers
@@ -163,9 +229,14 @@ struct SettingsAccountPage: View {
 
   private var computersSection: some View {
     let machines = accountMachines
+    // Keep live connections first, even when the directory lists an idle computer first.
+    let live = machines.filter(\.isLive)
+    let online = machines.filter { !$0.isLive && $0.online && !$0.isAsleep }
+    let preview = (live + online).prefix(2)
+    let manage = machines.count > preview.count && machines.count > 1
+      ? "Manage all \(machines.count) computers" : "Manage connections"
     return ADESettingsSection(
       "Your computers",
-      hint: "Every computer signed in to this account. Open one to see how it connects and what's signed in on it.",
       symbol: "desktopcomputer",
       tint: .blue
     ) {
@@ -173,17 +244,17 @@ struct SettingsAccountPage: View {
         if machines.isEmpty {
           switch account.machinesState {
           case .idle, .loading:
-            HStack { ProgressView().controlSize(.small) }
-              .frame(maxWidth: .infinity, minHeight: 48)
+            ADESettingsLoadingRow(title: "Loading computers…")
           case .unconfigured:
             ADESettingsRow("This build has no account directory", hint: "Pair a computer with a code from Machines.")
           case .unreachable(let message):
             ADESettingsRow("Couldn't load your computers", hint: message)
           case .loaded:
-            ADESettingsRow("No computers yet", hint: "Sign in to \(Brand.name) on a computer and it shows here.")
+            // No row saying there is nothing: the DAEX Cloud row and Manage connections below are what to do.
+            EmptyView()
           }
         }
-        ForEach(machines) { machine in
+        ForEach(preview) { machine in
           // `SettingsMachineListRow`, not a row inside one `NavigationLink`:
           // SwiftUI gives a button nested in another button's label no taps
           // of its own, so Connect and Retry needed a long press here while
@@ -200,11 +271,11 @@ struct SettingsAccountPage: View {
         }
         // ADE Cloud is one machine: one row here, never a row per lane computer.
         SettingsCloudMachineRow(inSection: false)
-        // The desktop's "Manage connections".
         ADESettingsPageLink(title: SettingsRoute.machines.title, destination: machinesPage) { _, pushes in
-          ADESettingsRow(title: "Manage connections", symbol: SettingsRoute.machines.symbol, tint: SettingsRoute.machines.tint) {
+          ADESettingsRow(title: manage) {
             if pushes { ADESettingsChevron() }
           }
+          .machineIcon(SettingsRoute.machines.symbol, tint: SettingsRoute.machines.tint)
         }
       }
     }
@@ -282,18 +353,6 @@ struct SettingsAccountPage: View {
     // The route's own glyph and tone, so the section reads as the page it is on.
     ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: SettingsRoute.account.tint) {
       ADESettingsRows {
-        ADESettingsRow(
-          title: "Email",
-          hint: "Signed in with \(identity.providerLabel)",
-          symbol: "at",
-          sizesControlFirst: false
-        ) {
-          Text(identity.email ?? "Your \(Brand.name) account")
-            .font(.system(size: 14))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
         if !identity.userId.isEmpty {
           ADESettingsRow(title: "Account ID", symbol: "person.text.rectangle", sizesControlFirst: false) {
             HStack(spacing: 8) {
@@ -341,7 +400,6 @@ struct SettingsAccountPage: View {
   private var leavingSection: some View {
     ADESettingsSection(
       "Leaving",
-      hint: "Signing out frees this \(UIDevice.current.model) alone. Deleting the account cannot be undone.",
       symbol: "rectangle.portrait.and.arrow.right",
       tint: .red
     ) {
@@ -366,7 +424,7 @@ struct SettingsAccountPage: View {
         } label: {
           ADESettingsRow(
             title: "Delete account",
-            hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
+            hint: "Can't be undone. Projects on your computers stay.",
             symbol: "trash",
             titleColor: ADEColor.danger,
             tint: .red
@@ -393,12 +451,23 @@ struct SettingsAccountPage: View {
     default:
       ADESettingsSection(
         "GitHub",
-        hint: "Pull requests and repositories on every device, with no computer on. \(Brand.name) renews the sign-in for you.",
         symbol: "arrow.triangle.pull",
         tint: .slate
       ) {
         ADESettingsRows {
           githubAccountRow
+          if github.cloudLaunchReadyAfterConnect,
+             github.state.isConnected,
+             let cloudAccount = cloudStore.account,
+             cloudFreeGithubHoldLine(cloudAccount) == nil {
+            SettingsInlineNotice(
+              message: "GitHub connected — your free cloud computer is ready.",
+              tone: .ok,
+              actionTitle: "Start free cloud computer",
+              action: { github.requestHubCloudLaunch() },
+              dismiss: { github.dismissCloudLaunchReady() }
+            )
+          }
           if let githubRevokeURL, github.state == .notConnected {
             SettingsInlineNotice(
               message: "GitHub is disconnected from \(Brand.name). To also remove \(Brand.name)'s access on GitHub, revoke it there.",
@@ -444,8 +513,8 @@ struct SettingsAccountPage: View {
       )
     default:
       githubConnectRow(
-        title: "Not connected",
-        hint: "Connect GitHub to see pull requests from this phone.",
+        title: "See pull requests from this phone",
+        hint: nil,
         symbol: "link",
         tint: .slate
       )
@@ -454,7 +523,7 @@ struct SettingsAccountPage: View {
 
   /// A GitHub state with Connect GitHub under its text. Beside the text, the
   /// wide button cut the title and hint to "…" on a small phone.
-  private func githubConnectRow(title: String, hint: String, symbol: String, tint: ADESettingsTint) -> some View {
+  private func githubConnectRow(title: String, hint: String?, symbol: String, tint: ADESettingsTint) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       ADESettingsRow(title, hint: hint, symbol: symbol, tint: tint)
       githubConnectButton
@@ -508,42 +577,82 @@ struct SettingsAccountPage: View {
     }
   }
 
-  /// Signed out: the desktop's sign-in card. The empty avatar, what an
-  /// account gives you, and one wide Sign in, centred in one panel.
+  /// Signed out: the same sign-in as the app's first screen
+  /// (`MobileAccessGateView`): the wordmark, its one line, and one wide Sign
+  /// in that opens the same sign-in sheet. Not a second design of its own.
   private var signedOutPanel: some View {
-    VStack(spacing: 14) {
-      Image(systemName: "person.fill")
-        .font(.system(size: 30, weight: .medium))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(width: 72, height: 72)
-        .background(ADEKit.track, in: Circle())
-        .overlay(Circle().strokeBorder(ADEKit.rule, lineWidth: 1))
-        .accessibilityHidden(true)
-      VStack(spacing: 6) {
-        Text("Sign in to \(Brand.name)")
-          .font(.system(size: 19, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(account.isConfigured
-          ? "Sign in to reach your machines from any network and keep your settings on every device."
-          : "Account sign-in isn't available in this build. Pair a computer with a code instead.")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+    VStack(spacing: 0) {
+      SignInHero(invited: syncService.pendingInviteCode != nil && account.isConfigured, compact: true)
       if account.isConfigured {
         Button("Sign in", action: onSignIn)
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .padding(.top, 4)
-        Text("Sign in to use \(Brand.name) Relay.")
-          .font(.system(size: 12))
+          .frame(maxWidth: 360)
+          .padding(.top, 32)
+      } else {
+        Text("Account sign-in isn't available in this build. Pair a computer with a code instead.")
+          .font(.footnote)
           .foregroundStyle(ADEColor.textMuted)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 24)
       }
     }
     .padding(.horizontal, 22)
-    .padding(.vertical, 26)
+    .padding(.vertical, 40)
     .frame(maxWidth: .infinity)
-    .adeKitCard(padding: nil)
+  }
+}
+
+private struct SettingsProfileWash: View {
+  let center: UnitPoint
+
+  var body: some View {
+    EllipticalGradient(
+      colors: [ADEColor.accent.opacity(0.22), ADEColor.accent.opacity(0.07), ADEColor.accent.opacity(0)],
+      center: center, endRadiusFraction: 0.96
+    )
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
+private struct SettingsProfileAvatar: View {
+  let identity: AccountIdentity
+  let diameter: CGFloat
+
+  var body: some View {
+    // AccountAvatar renders both the photo and the initials at 44pt.
+    AccountAvatar(identity: identity)
+      .scaleEffect(diameter / 44)
+      .frame(width: diameter, height: diameter)
+      .padding(3)
+      .overlay {
+        Circle().strokeBorder(
+          LinearGradient(
+            colors: [ADEColor.accent, identity.accent.opacity(0.45)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+          ), lineWidth: 1.5
+        )
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+private struct SettingsProfilePill: View {
+  let symbol: String
+  let text: String
+
+  var body: some View {
+    HStack(spacing: 5) {
+      Image(systemName: symbol).imageScale(.small).accessibilityHidden(true)
+      Text(text)
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(ADEColor.accentText)
+    .padding(.horizontal, 9)
+    .padding(.vertical, 4)
+    .background(ADEColor.accent.opacity(0.12), in: Capsule())
+    .overlay(Capsule().strokeBorder(ADEColor.accent.opacity(0.22), lineWidth: 0.75))
   }
 }
 
@@ -552,6 +661,7 @@ struct SettingsAccountPage: View {
 /// instead of pushing.
 struct SettingsAccountHeaderLink<Destination: View>: View {
   let identity: AccountIdentity
+  let plan: String?
   @ViewBuilder var destination: () -> Destination
 
   var body: some View {
@@ -561,29 +671,46 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
   }
 
   private func label(pushes: Bool) -> some View {
-    HStack(spacing: 12) {
-      AccountAvatar(identity: identity)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(identity.displayName)
-          .font(.system(size: 16, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-        if let email = identity.email {
+    let status = SettingsProfilePill(symbol: plan == nil ? "checkmark" : "cloud.fill", text: plan ?? "Signed in")
+    let email = identity.email == identity.displayName ? nil : identity.email
+    let name = Text(identity.displayName)
+      .font(.headline)
+      .foregroundStyle(ADEColor.textPrimary)
+    return HStack(spacing: 12) {
+      SettingsProfileAvatar(identity: identity, diameter: 44)
+      VStack(alignment: .leading, spacing: 4) {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) {
+            name
+            status
+          }
+          .fixedSize()
+          VStack(alignment: .leading, spacing: 5) {
+            name
+            status
+          }
+        }
+        if let email {
           Text(email)
-            .font(.system(size: 12.5))
+            .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
             .truncationMode(.middle)
         }
       }
-      Spacer(minLength: 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
       if pushes {
         ADESettingsChevron()
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
-    .accessibilityElement(children: .combine)
+    .padding(14)
+    .background {
+      SettingsProfileWash(center: UnitPoint(x: 0.16, y: 0))
+        .clipShape(RoundedRectangle(cornerRadius: pushes ? ADEKit.radius : 9, style: .continuous))
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel([identity.displayName, email].compactMap { $0 }.joined(separator: ", "))
+    .accessibilityValue(plan.map { "\($0) plan" } ?? "Signed in")
     .accessibilityHint("Opens Account.")
   }
 }

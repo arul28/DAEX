@@ -22,6 +22,9 @@ struct NoMacViewerWebView: UIViewRepresentable {
   var onProcessEnded: (() -> Void)?
   /// The page's own status line, every few seconds; empty when it has none.
   var onStatus: ((String) -> Void)?
+  /// Fires (throttled to ~1 s) whenever the person touches the interactive web
+  /// view so callers can stamp `personAt` for Cloud iPhone idle tracking.
+  var onInteraction: (() -> Void)? = nil
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -32,6 +35,11 @@ struct NoMacViewerWebView: UIViewRepresentable {
       navigationDelegate: context.coordinator
     )
     webView.isUserInteractionEnabled = interactive
+    let recognizer = NoMacTouchObserverGestureRecognizer { [weak coordinator = context.coordinator] in
+      coordinator?.noteInteraction()
+    }
+    recognizer.delegate = context.coordinator
+    webView.addGestureRecognizer(recognizer)
     webView.load(URLRequest(url: url))
     if onStatus != nil { context.coordinator.readStatus(of: webView) }
     return webView
@@ -60,15 +68,31 @@ struct NoMacViewerWebView: UIViewRepresentable {
   }
 
   @MainActor
-  final class Coordinator: NSObject, WKNavigationDelegate {
+  final class Coordinator: NSObject, WKNavigationDelegate, UIGestureRecognizerDelegate {
     var view: NoMacViewerWebView
     var statusTask: Task<Void, Never>?
     /// The last picture of the page before, over the new page until that one draws.
     private var picture: UIView?
     private var pictureTask: Task<Void, Never>?
+    private var lastInteractionAt: TimeInterval = 0
 
     init(_ view: NoMacViewerWebView) {
       self.view = view
+    }
+
+    func noteInteraction() {
+      guard view.interactive, let onInteraction = view.onInteraction else { return }
+      let now = CACurrentMediaTime()
+      guard now - lastInteractionAt >= 1.0 else { return }
+      lastInteractionAt = now
+      onInteraction()
+    }
+
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+      true
     }
 
     func webView(
@@ -176,5 +200,24 @@ struct NoMacViewerWebView: UIViewRepresentable {
       dropPicture()
       view.onLoadError(error)
     }
+  }
+}
+
+/// Passive touch observer attached to `NoMacViewerWebView` so user taps/drags
+/// stamp `personAt` without cancelling, delaying, or intercepting touches.
+private final class NoMacTouchObserverGestureRecognizer: UIGestureRecognizer {
+  private let onTouch: () -> Void
+
+  init(onTouch: @escaping () -> Void) {
+    self.onTouch = onTouch
+    super.init(target: nil, action: nil)
+    cancelsTouchesInView = false
+    delaysTouchesBegan = false
+    delaysTouchesEnded = false
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    onTouch()
+    state = .failed
   }
 }

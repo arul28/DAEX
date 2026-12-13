@@ -450,6 +450,7 @@ export function decodeCrossMachineDestinationPreflightResult(
     ...(record.gitBundleSupport === true ? { gitBundleSupport: true } : {}),
     ...(record.batchMoveSupport === 1 ? { batchMoveSupport: 1 } : {}),
     ...(record.cliMoveSupport === 1 ? { cliMoveSupport: 1 } : {}),
+    ...(record.heldMessageSupport === 1 ? { heldMessageSupport: 1 } : {}),
   };
 }
 
@@ -490,6 +491,14 @@ export function decodeAcceptCrossMachineHandoffResult(
       : {}),
     ...(record.cli != null ? { cli: decodeCrossMachineCliArrival(record.cli) } : {}),
     ...(record.childReportForwardingSupported === true ? { childReportForwardingSupported: true } : {}),
+    // Absent on older destinations, which start no PR watch: the source then
+    // keeps its watches and says so.
+    ...(Array.isArray(record.prWatchIds)
+      ? { prWatchIds: requireStringList(record.prWatchIds, "Destination PR watch ids") }
+      : {}),
+    ...(Array.isArray(record.heldMessageIds)
+      ? { heldMessageIds: requireStringList(record.heldMessageIds, "Destination queued message ids") }
+      : {}),
   };
 }
 

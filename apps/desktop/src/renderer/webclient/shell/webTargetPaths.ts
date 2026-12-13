@@ -62,6 +62,9 @@ export function targetToWebPath(target: DeeplinkTarget): string {
     case "lane-share":
       params.set("grant", target.grantId);
       return withQuery("/shared", params);
+    case "lane-share-link":
+      params.set("link", target.token);
+      return withQuery("/shared", params);
     case "bot":
       // The Scouts page's route for one scout (account data: no machine needed).
       return botRoutePath(target.botId);

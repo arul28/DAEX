@@ -96,6 +96,7 @@ Folder names keep `ade` (`docs/features/ade-cloud/`, `docs/features/ade-mcp/`,
 |---|---|---|
 | `apps/ios/**` | `docs/features/sync-and-multi-device/ios-companion.md` + `docs/features/apple-device/README.md` + `docs/features/ade-cloud/README.md` for DAEX Cloud screens | — |
 | `apps/desktop/src/main/services/ios/**`, `apps/desktop/src/renderer/components/apple/**`, `apps/desktop/native/ADESimHelper/**` | `docs/features/apple-device/README.md` + skill `daex-apple` | `ade-perf-work` |
+| `apps/desktop/src/main/services/expo/**`, `apps/desktop/src/main/services/projects/templates/**` (keywords: Expo, Metro, Expo Go, `daex expo`) | `docs/features/apple-device/README.md` + skill `daex-expo` | `ade-perf-work` |
 | `apps/web/**` | `apps/web/README.md` + `docs/ARCHITECTURE.md` (§2.5 Web app) | — |
 | `apps/desktop/src/renderer/webclient/**` | `docs/features/web-client/README.md` + `docs/ARCHITECTURE.md` (§1.1, §2.4) | `ade-perf-boot` |
 | `apps/account-directory/**` | `docs/features/ade-cloud/README.md` + `apps/account-directory/README.md` | — |

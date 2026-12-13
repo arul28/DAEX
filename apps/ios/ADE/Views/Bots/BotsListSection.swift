@@ -197,7 +197,7 @@ struct BotsListSection: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @ObservedObject var store: BotsStore
-  let searchText: String
+  @Binding var searchText: String
   /// The scout a wide display's detail column shows.
   var isSelected: (String) -> Bool = { _ in false }
   let onNewScout: () -> Void
@@ -211,12 +211,12 @@ struct BotsListSection: View {
     return store.bots.filter { needle.isEmpty || $0.name.lowercased().contains(needle) || ($0.project?.name.lowercased().contains(needle) ?? false) }
   }
 
-  private var ordered: [BotSummary] {
+  private func ordered(_ matches: [BotSummary]) -> [BotSummary] {
     // Each date is read once, not per comparison.
     func at(_ text: String?) -> Date? { text.flatMap(BotRegistry.parseISODate) }
     let pins = Dictionary(store.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
     typealias Keyed = (bot: BotSummary, part: Int, key: Double)
-    let keyed: [Keyed] = visible.map { bot in
+    let keyed: [Keyed] = matches.map { bot in
       if bot.status?.needsYou == true {
         // The longest waiting first.
         return (bot, 0, (at(bot.status?.needsYouSince) ?? .distantFuture).timeIntervalSince1970)
@@ -277,6 +277,7 @@ struct BotsListSection: View {
   }
 
   var body: some View {
+    let matches = visible
     // Each part is list rows (no stack around them), so every row has its
     // own menu and swipe.
     Group {
@@ -307,8 +308,13 @@ struct BotsListSection: View {
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else if store.bots.isEmpty, let error = store.lastError {
         // A failed read is not an empty list: say so and offer the read again.
-        HStack(spacing: 13) {
-          VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .top, spacing: 10) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(ADEColor.warning)
+            .frame(width: 32, height: 32)
+            .background(ADEColor.warning.opacity(0.12), in: Circle())
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 4) {
             Text("Couldn't load \(Brand.botsNoun)")
               .font(.system(.subheadline, design: .rounded).weight(.semibold))
               .foregroundStyle(ADEColor.textPrimary)
@@ -319,13 +325,28 @@ struct BotsListSection: View {
           }
           Spacer(minLength: 8)
           Button("Retry") { Task { await store.reload() } }
-            .font(.subheadline.weight(.semibold))
+            .buttonStyle(ADEKitButtonStyle(tone: .warn))
+            .fixedSize()
             .disabled(store.loading)
         }
         .padding(.horizontal, ADEKit.inset)
         .padding(.vertical, 11)
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
-      } else if visible.isEmpty {
+      } else if matches.isEmpty, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        HStack(spacing: 10) {
+          Text("No matching \(Brand.botsNoun)")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 8)
+          Button("Clear search") { searchText = "" }
+            .buttonStyle(ADEKitButtonStyle(tone: .accent))
+            .fixedSize()
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 10)
+        .botsListRow()
+      } else if store.bots.isEmpty {
         Button(action: onNewScout) {
           HStack(spacing: 13) {
             ZStack {
@@ -333,15 +354,13 @@ struct BotsListSection: View {
               BotsGlyph(size: 24)
             }
             VStack(alignment: .leading, spacing: 3) {
-              Text(searchText.isEmpty ? "Make a \(Brand.botNoun)" : "No matching \(Brand.botsNoun)")
+              Text("Make a \(Brand.botNoun)")
                 .font(.system(.subheadline, design: .rounded).weight(.semibold))
                 .foregroundStyle(ADEColor.textPrimary)
-              if searchText.isEmpty {
-                Text("A \(Brand.botNoun) keeps one chat going and does a job you give it.")
-                  .font(.caption)
-                  .foregroundStyle(ADEColor.textSecondary)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
+              Text("A \(Brand.botNoun) keeps one chat going and does a job you give it.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
           }
@@ -350,10 +369,9 @@ struct BotsListSection: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(ADEKitRowButtonStyle())
-        .disabled(!searchText.isEmpty)
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else {
-        ForEach(Array(ordered.enumerated()), id: \.element.id) { index, bot in
+        ForEach(Array(ordered(matches).enumerated()), id: \.element.id) { index, bot in
           row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
         }
       }
@@ -495,8 +513,8 @@ extension View {
         Button("Keep it", role: .cancel) {}
       } message: { target in
         Text(target.kind == .cto
-          ? "It leaves every computer and this project's CTO is not made again. Its chat and memory stay in the project's own files."
-          : "Its chat, memory and routines go for good, on every computer.")
+          ? "Its chat, memory, routines and local triggers go for good on every computer. You can set up a new \(Brand.botNoun) for this project anytime."
+          : "Its chat, memory, routines and local triggers go for good, on every computer.")
       }
       .alert(
         "Couldn't delete",

@@ -68,7 +68,7 @@ extension SyncService {
     guard let instance = cloudLaneInstance(fleetKey: fleetKey, laneId: laneId, origin: origin) else {
       return .refused(cloudLaneComputerNotFound(laneName))
     }
-    let outcome = await connectLaunchedCloudComputer(instanceId: instance.id, chatId: nil, origin: origin, wake: true)
+    let outcome = await connectLaunchedCloudComputer(instanceId: instance.id, chatId: nil, origin: origin, wake: true, wakeReason: .userMessage)
     switch outcome {
     case .ready:
       let key = fleetKey ?? instance.machineKey.map { cloudFleetKey(accountMachineKey: $0) }

@@ -46,7 +46,12 @@ export async function wakeThroughTransition(
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<string> {
   const deadline = now() + WAKE_RETRY_DEADLINE_MS;
-  const options = start?.adProof || start?.cause ? { ...(start.adProof ? { adProof: start.adProof } : {}), ...(start.cause ? { cause: start.cause } : {}) } : undefined;
+  const options = start?.adProof || start?.cause
+    ? {
+        ...(start.adProof ? { adProof: start.adProof } : {}),
+        ...(start.cause ? { cause: start.cause } : {}),
+      }
+    : undefined;
   let slowFollowups = 0;
   for (;;) {
     try {

@@ -35,6 +35,7 @@ import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger, type CloudWakeAdProof } from "./cloudProvider";
 import type { CloudVault } from "./cloudAccess";
 import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
+import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { cloudSleepPolicyOf } from "../../../shared/cloudMachineOfInstance";
 import { BRAND } from "../../../shared/brand";
@@ -88,8 +89,12 @@ export async function enableCloudSleep(
     if (instance.status !== "running" && !options.wakeIfNeeded) return { state: "not_running" };
     const wakeUrl = instance.publicPorts.find((port) => port.port === CLOUD_WAKE_PORT)?.url
       ?? (await client.addPublicPort(instanceId, { port: CLOUD_WAKE_PORT, label: CLOUD_WAKE_PORT_LABEL })).url;
-    // Exec wakes a sleeping box, which is what `wakeIfNeeded` asks for.
-    const handed = await client.exec(instanceId, handOverWakeUrlCommand(instanceId, wakeUrl), { timeoutMs: 60_000 });
+    // Pass `onlyIfRunning: true` when `wakeIfNeeded` is not set so a box that
+    // slept after the status read is never woken just to configure auto-sleep.
+    const handed = await client.exec(instanceId, handOverWakeUrlCommand(instanceId, wakeUrl), {
+      timeoutMs: 60_000,
+      onlyIfRunning: !options.wakeIfNeeded,
+    });
     if (handed.exitCode !== 0) return { state: "failed", error: `the computer answered with exit ${handed.exitCode}.` };
     let keepsAwake = false;
     try {
@@ -156,6 +161,7 @@ export async function wakeCloudMachineForUse(
   options: {
     logger?: CloudLogger;
     now?: () => number;
+    reason?: CloudWakeReason;
     adProof?: CloudWakeAdProof | null;
     cause?: "machine_call";
     /** Told as the start request goes out, with whether it starts a Mac (`isCloudMacId`). */
@@ -204,6 +210,7 @@ export async function wakeCloudMachineForUse(
   } catch (error) {
     options.logger?.warn?.("cloud.wake_on_starting_failed", { error: getErrorMessage(error) });
   }
+  const reason: CloudWakeReason = options.reason ?? (options.adProof ? "user_message" : options.cause === "machine_call" ? "agent_work" : "user_command");
   try {
     await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause });
   } catch (error) {
@@ -220,7 +227,7 @@ export async function wakeCloudMachineForUse(
     return { state: "woken", instanceId: instance.id, wakeMs: now() - started };
   }
   if (instance.status === "running") return { state: "awake", instanceId: instance.id };
-  options.logger?.info?.("cloud.machine_woken_for_use", { instanceId: instance.id, wakeMs: now() - started });
+  options.logger?.info?.("cloud.machine_woken_for_use", { instanceId: instance.id, reason, wakeMs: now() - started });
   return { state: "woken", instanceId: instance.id, wakeMs: now() - started };
 }
 

@@ -53,7 +53,7 @@ export function cloudPhoneCallerChat(args: unknown): string | null {
 /** Why a phone ended, as a chat reads it. */
 function endSentence(reason: string | null, idleMinutes: number): string {
   if (reason === "idle") return `nothing used it for ${idleMinutes} minutes`;
-  if (reason === "time_limit") return `it reached its ${CLOUD_PHONE_MAX_MINUTES / 60}-hour limit`;
+  if (reason === "time_limit") return "it reached its session time limit";
   if (reason === "spend_cap" || reason === "minutes_used") return "this period's credits ran out";
   if (reason === "stopped") return "it was stopped";
   return reason ? `it ended (${reason})` : "it ended";

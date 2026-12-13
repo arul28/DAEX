@@ -244,14 +244,16 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
    * never started for it, and any other computer runs the check there.
    * `instance`: the computer as just read (undefined: read it here).
    */
-  const workStateWith = async (api: CloudApiClient, instanceId: string, instance?: CloudInstance | null): Promise<CloudLaneWorkState> => {
+  const workStateWith = async (api: CloudApiClient, instanceId: string, instance?: CloudInstance | null, options?: { wake?: boolean }): Promise<CloudLaneWorkState> => {
     const read = instance !== undefined ? instance : await readComputer(api, instanceId).catch(() => null);
     // Not read (the read failed, or it is gone): unknown, with no machine call, which could start it.
     if (!read) return { unpushed: null, unpushedLanes: [], message: CLOUD_WORK_UNREAD_MESSAGE };
-    const resting = await cloudRestingWorkState(read, read?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, (machineKey) => api.laneBackups(null, machineKey), (error) => {
-      forwardSignalToSentry("web.cloud_lane_work_backups_read_failed", { message: errorText(error) }, "cloud_lane_work_backups_read_failed", "info");
-    });
-    if (resting) return resting;
+    if (!options?.wake) {
+      const resting = await cloudRestingWorkState(read, read?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, (machineKey) => api.laneBackups(null, machineKey), (error) => {
+        forwardSignalToSentry("web.cloud_lane_work_backups_read_failed", { message: errorText(error) }, "cloud_lane_work_backups_read_failed", "info");
+      });
+      if (resting) return resting;
+    }
     const ran = await runPushWork(api, instanceId, true);
     if (!ran.tally) return { unpushed: null, unpushedLanes: [], message: ran.error ?? `${BRAND.NAME} couldn't read this computer's work.` };
     // An older computer answers counts without the lane list: it can't say, so the caller warns.
@@ -298,7 +300,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
   };
 
   return {
-    workState: async (instanceId: string): Promise<CloudLaneWorkState> => await workStateWith(need(), instanceId),
+    workState: async (instanceId: string, options?: { wake?: boolean }): Promise<CloudLaneWorkState> => await workStateWith(need(), instanceId, undefined, options),
 
     /** `cloud.pushAllWork`: every lane's work on the computer, committed and pushed. It wakes a resting computer. */
     pushAllWork: async (instanceId: string): Promise<CloudMachineActionResult> => {
@@ -419,7 +421,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
     agentWork: async (instanceId: string): Promise<"idle" | "busy" | "unknown"> => {
       const api = need();
       if ((await api.computer(instanceId)).status !== "running") return "idle";
-      const read = await api.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, KEEP_AWAKE_TIMEOUT_MS).catch(() => null);
+      const read = await api.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, KEEP_AWAKE_TIMEOUT_MS, { onlyIfRunning: true }).catch(() => null);
       return read ? agentWorkOf(read.stdout) : "unknown";
     },
   };
@@ -617,7 +619,7 @@ export function createWebCloudResizes(deps: {
       if (wasAwake) {
         // Stops what still runs and writes the saved chat copy, so the chats read the same while it restarts.
         // A save that fails goes on: the person chose to restart now.
-        const ran = await api.exec(job.instanceId, prepareStopCommand(growOnly ? { gb: job.diskGb ?? 0, jobId: job.jobId } : null), PREPARE_STOP_TIMEOUT_MS).catch(() => null);
+        const ran = await api.exec(job.instanceId, prepareStopCommand(growOnly ? { gb: job.diskGb ?? 0, jobId: job.jobId } : null), PREPARE_STOP_TIMEOUT_MS, { onlyIfRunning: true }).catch(() => null);
         setStage(record, "save", ran?.exitCode === 0 ? "done" : "warning", ran?.exitCode === 0 ? null : CLOUD_LANE_SAVE_WARNING_DETAIL);
       } else {
         setStage(record, "save", "done", "Asleep, nothing running");
@@ -635,7 +637,7 @@ export function createWebCloudResizes(deps: {
       } catch (error) {
         // The save left a grow note that would read the next restart as a disk grow.
         if (growOnly && wasAwake) {
-          await api.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000).catch(() => null);
+          await api.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
         }
         throw error;
       }

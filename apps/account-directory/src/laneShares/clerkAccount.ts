@@ -27,6 +27,28 @@ export type ClerkAccount = {
 
 export const normalizeEmail = (value: string): string => value.trim().toLowerCase();
 
+/** Parses verified emails and display name from a Clerk user object (Backend API or webhook payload). */
+export function parseClerkUserData(data: unknown): ClerkAccount | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const user = data as Record<string, unknown>;
+  if (!Array.isArray(user.email_addresses)) return null;
+  const verifiedEmails: string[] = [];
+  for (const entry of user.email_addresses as unknown[]) {
+    const address = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
+    const verification = address?.verification && typeof address.verification === "object"
+      ? address.verification as Record<string, unknown>
+      : null;
+    if (typeof address?.email_address === "string" && verification?.status === "verified") {
+      verifiedEmails.push(normalizeEmail(address.email_address));
+    }
+  }
+  const name = [user.first_name, user.last_name]
+    .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+    .join(" ");
+  const displayName = name || (typeof user.username === "string" && user.username.trim() ? user.username : null);
+  return { verifiedEmails, displayName };
+}
+
 export async function clerkAccount(env: ClerkAccountEnv, userId: string): Promise<ClerkAccount | null> {
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   if (!secretKey) return null;
@@ -37,20 +59,8 @@ export async function clerkAccount(env: ClerkAccountEnv, userId: string): Promis
     });
     if (!response.ok) return null;
     const user = await response.json() as Record<string, unknown>;
-    if (user.id !== userId || !Array.isArray(user.email_addresses)) return null;
-    const verifiedEmails: string[] = [];
-    for (const entry of user.email_addresses as unknown[]) {
-      const address = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
-      const verification = address?.verification && typeof address.verification === "object"
-        ? address.verification as Record<string, unknown>
-        : null;
-      if (typeof address?.email_address === "string" && verification?.status === "verified") {
-        verifiedEmails.push(normalizeEmail(address.email_address));
-      }
-    }
-    const name = [user.first_name, user.last_name].filter((part): part is string => typeof part === "string" && part.trim() !== "").join(" ");
-    const displayName = name || (typeof user.username === "string" && user.username.trim() ? user.username : null);
-    return { verifiedEmails, displayName };
+    if (user.id !== userId) return null;
+    return parseClerkUserData(user);
   } catch {
     return null;
   }

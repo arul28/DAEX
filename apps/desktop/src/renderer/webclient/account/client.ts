@@ -8,7 +8,7 @@ import {
 } from "../../../../../account-directory/src/cloud/billingPaths";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "../../../../../account-directory/src/latestReleasesContract";
 import { ACCOUNT_DELETE_PATH } from "../../../../../account-directory/src/clientMinimumContract";
-import { validVersionOn } from "../../../shared/latestByTrack";
+import { parseLatestReleasesPayload } from "../../../shared/latestByTrack";
 import { captureError } from "../../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 // Loaded on the first read, so the signed-out page does not pay for it.
@@ -1720,21 +1720,28 @@ export class BrowserAccountClient {
             redirect: "error",
             signal: controller.signal,
           });
+          if (response.status === 410 || response.headers.get("x-daex-update-revoked") === "1") {
+            const blocked: LatestReleasesResponse = { stable: null, beta: null, blocked: { stable: true, beta: true } };
+            this.latestReleases = { value: blocked, atMs: Date.now() };
+            return blocked;
+          }
+          if (response.status === 503 && response.headers.get("x-daex-update-halted") === "1") {
+            const blocked: LatestReleasesResponse = { stable: null, beta: null, blocked: { stable: true, beta: true } };
+            this.latestReleases = { value: blocked, atMs: Date.now() };
+            return blocked;
+          }
           if (!response.ok) {
             forwardSignalToSentry("web.latest_releases_read_failed", { status: response.status }, "latest_releases_read_failed", "info");
             return this.latestReleases?.value ?? empty;
           }
-          const body = await response.json().catch(() => null) as Record<string, unknown> | null;
-          if (!body || typeof body !== "object") {
+          const body = await response.json().catch(() => null);
+          const parsed = parseLatestReleasesPayload(body, this.latestReleases?.value ?? null);
+          if (!parsed) {
             forwardSignalToSentry("web.latest_releases_read_failed", { status: response.status, reason: "unreadable" }, "latest_releases_read_failed", "info");
+            return this.latestReleases?.value ?? empty;
           }
-          const read = (raw: unknown) => (typeof raw === "string" ? raw : null);
-          const value: LatestReleasesResponse = {
-            stable: validVersionOn("stable", read(body?.stable)) ?? this.latestReleases?.value.stable ?? null,
-            beta: validVersionOn("beta", read(body?.beta)) ?? this.latestReleases?.value.beta ?? null,
-          };
-          this.latestReleases = { value, atMs: Date.now() };
-          return value;
+          this.latestReleases = { value: parsed, atMs: Date.now() };
+          return parsed;
         } finally {
           clearTimeout(timer);
         }

@@ -1055,6 +1055,8 @@ export type BuiltInBrowserObservation = {
   relativePath: string | null;
   /** Why there is no image, when there is none: "Browser screenshot is unavailable for tab …". */
   screenshotUnavailable?: string;
+  /** The screenshot's `warning`: the image may not show the page, and what to run instead. */
+  screenshotWarning?: string;
   /**
    * For the agent, when the page is narrow because the person's pane is: why a
    * site may be in its mobile layout, and the command for a desktop one.
@@ -1093,7 +1095,8 @@ export type BuiltInBrowserDispatchKeyArgs = BuiltInBrowserAgentActionArgs & Buil
   key: string;
 };
 
-export type BuiltInBrowserScrollArgs = BuiltInBrowserAgentActionArgs & {
+export type BuiltInBrowserScrollArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
+  /** Without an element target: the viewport point the wheel lands on (CSS px); the page origin when absent. */
   x?: number | null;
   y?: number | null;
   deltaX?: number | null;
@@ -1239,6 +1242,8 @@ export type BuiltInBrowserScreenshot = {
   width: number;
   height: number;
   dataUrl: string;
+  /** Why the image may not show the page, with what to run instead (a blank capture of a hidden tab). */
+  warning?: string;
 };
 
 /**

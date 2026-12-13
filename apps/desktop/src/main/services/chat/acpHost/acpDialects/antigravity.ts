@@ -24,10 +24,13 @@
  * - Google credential variables are removed and only the recorded method's
  *   are put back (`antigravityCredentialEnv`).
  *
- * ## Verified (2026-11-11, agy 1.5.6, Windows x64; re-checked 2026-11-28 on 1.5.19)
+ * ## Verified (2026-11-11, agy 1.5.6; re-checked 1.5.19/1.5.20; 1.5.27 on 2026-12-09)
  *
  * `fixtures/antigravity.initialize.json` holds the captured `initialize`
- * (1.5.20, 2026-11-29; the same as 1.5.6 and 1.5.19 apart from the version).
+ * (1.5.27, 2026-12-09, Windows x64): adds `promptCapabilities.audio: true`
+ * (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
+ * in default single-process mode (1.5.26), and `_meta.antigravity.autoReview`
+ * (1.5.25).
  *
  * 1.5.20 (checked 2026-11-29 without a sign-in: `initialize`, `--help`, and
  * `session/resume` and `session/load` of an unknown id): `session/load` and
@@ -51,12 +54,14 @@
  *    agent-platform. `authenticate` opens the OS browser by itself and waits
  *    on a `localhost` listener without printing the link, so ADE does not use
  *    it for the Google account.
- * 2. `sessionCapabilities`: resume, close, load, list, additionalDirectories.
- *    With `session/close`, chats in one lane share one process.
- * 3. No `mcpCapabilities`: MCP servers reach it over stdio only (1.5.19: a
- *    stdio server's tool ran; output over about 10 KB is cut to a note that
- *    names the file holding all of it). DAEX's web servers go in the lane's
- *    `.agents/mcp_config.json` instead (`mcp/antigravityWorkspaceMcp.ts`).
+ * 2. `sessionCapabilities`: resume, close, load, list, additionalDirectories,
+ *    fork (1.5.23+). With `session/close`, chats in one lane share one process.
+ * 3. `mcpCapabilities`: `{ http: true }` (1.5.26+ in default single-process
+ *    mode, with per-session header isolation; SSE still bridges over stdio via
+ *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through
+ *    `call_mcp_tool` by default; DAEX passes `_meta.antigravity.eagerMcpServers`
+ *    for its own internal lease servers (`daex-cto`). Terminals still use
+ *    `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
  * 4. Session modes `default`, `accept-edits`, `plan`, and `auto` (1.5.4+,
  *    not for Gemini Enterprise accounts). There is no full-access mode: a
  *    Full access chat runs in `default` and ADE answers each request. A new
@@ -69,10 +74,12 @@
  *
  * 7. Config options `model` (Gemini, Claude and GPT-OSS models on the
  *    account), `thought_level` (1.5.19: low, medium, high, xhigh) and `mode`.
- *    `thought_level` lists the current model's levels and is absent for a
- *    model with none (Claude, GPT-OSS). `session/new` also lists every full
- *    id under `models` (`gemini-3.8-flash-low`), which is where each model's
- *    levels come from (`antigravityModelEfforts`).
+ *    `thought_level` lists the current model's levels; it is absent for a
+ *    model with none (an Orchestrator). Claude used to take none, but 1.5.27's
+ *    Opus 5.5 and Sonnet 5.5 take low, medium and high. `session/new` also
+ *    lists every full id under `models` (`gemini-3.8-flash-low`,
+ *    `claude-opus-5-5-high`), which is where each model's levels come from
+ *    (`antigravityModelEfforts`).
  * 8. `_meta.antigravity.systemPrompt.append` reaches the model (1.5.6).
  * 9. The prompt result carries `usage`; `inputTokens` leaves out the cached
  *    tokens (`antigravityUsage`; 1.5.19 the same). Since 1.5.8 `usage_update`
@@ -131,11 +138,12 @@ export const ANTIGRAVITY_CONFIG_OPTION_IDS = ["mode", "model", "thought_level"] 
 
 /**
  * Each model's effort levels, from the full ids `session/new` lists under
- * `models.availableModels`: `gemini-3.8-flash` takes the levels whose
- * `gemini-3.8-flash-<level>` is listed, and a model with none listed (Claude,
- * GPT-OSS) takes no effort. That matters: `agy --effort` on such a model makes
- * agy drop the model and run the account's default (1.5.6 and 1.5.19). Empty
- * when the field is missing, so the caller keeps what it knew.
+ * `models.availableModels`: `gemini-4-neon` takes the levels whose
+ * `gemini-4-neon-<level>` is listed, Claude Opus 5.5 takes low/medium/high,
+ * and a model with none listed (an Orchestrator) takes no effort. That
+ * matters: `agy --effort` on such a model makes agy drop the model and run the
+ * account's default (1.5.6 and 1.5.19). Empty when the field is missing, so
+ * the caller keeps what it knew.
  */
 export function antigravityModelEfforts(models: readonly string[], availableModels: unknown): Map<string, string[]> {
   const fullIds = new Set<string>();
@@ -346,6 +354,41 @@ function antigravityAskQuestions(toolName: string, args: unknown): AcpAsyncQuest
   return questions.length ? questions.slice(0, ASK_QUESTION_LIMIT) : null;
 }
 
+function plainMetaRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Antigravity 1.5.25+ attaches `autoReview` metadata under `_meta.antigravity`
+ * (on either the `session/request_permission` params or its `toolCall`) when
+ * `auto` or `accept-edits` mode escalates a call to the user.
+ */
+function extractAntigravityPermissionDecisionReason(pending: {
+  meta?: Readonly<Record<string, unknown>>;
+  toolCall: { _meta?: unknown };
+}): { reason: string } | null {
+  const candidates = [
+    plainMetaRecord(plainMetaRecord(pending.meta?.antigravity)?.autoReview),
+    plainMetaRecord(plainMetaRecord(plainMetaRecord(pending.toolCall._meta)?.antigravity)?.autoReview),
+    plainMetaRecord(pending.meta?.autoReview),
+    plainMetaRecord(plainMetaRecord(pending.toolCall._meta)?.autoReview),
+  ];
+  const autoReview = candidates.find((entry): entry is Record<string, unknown> => entry !== null);
+  if (!autoReview) return null;
+  const pick = (key: string): string | null => {
+    const value = autoReview[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const explicit = pick("reason") ?? pick("message") ?? pick("details") ?? pick("detail");
+  if (explicit) return { reason: explicit.slice(0, 300) };
+  const trigger = pick("trigger") ?? pick("permissionTrigger") ?? pick("triggerKind");
+  if (!trigger) return null;
+  const readable = trigger.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return readable ? { reason: `Escalated from Auto (${readable})` } : null;
+}
+
 export const antigravityDialect = defineAcpDialect({
   providerId: "antigravity",
   displayName: "Antigravity",
@@ -360,7 +403,12 @@ export const antigravityDialect = defineAcpDialect({
   // `default`, which asks: never a broader posture than the user picked.
   // Plan is the exception: `default` lets edits through once approved, so a
   // refused Plan stops the chat instead of falling back.
-  modeSetupRequired: (nativeMode) => nativeMode === "plan",
+  // Plan is required because `default` lets edits through once approved; on a
+  // resumed/loaded session, `default` is also required because the stored
+  // session may have previously run in `auto` or `accept-edits`, so failing
+  // to downgrade back to `default` must never fail open.
+  modeSetupRequired: (nativeMode, context) =>
+    nativeMode === "plan" || (nativeMode === "default" && context?.entryMode !== "new"),
   nativeModeValue: (mode) => {
     switch (mode) {
       case "plan":
@@ -376,13 +424,22 @@ export const antigravityDialect = defineAcpDialect({
   hostAnswersFullAccess: true,
   // `_meta.antigravity.systemPrompt.append` (advertised in `initialize`).
   systemPromptMeta: (append) => ({ antigravity: { systemPrompt: { append } } }),
+  // 1.5.26+ loads client MCP servers lazily via `call_mcp_tool` by default.
+  // Keep DAEX's own internal lease servers (such as `daex-cto` for scouts)
+  // eager so their tools are immediately visible while user/registry MCP
+  // servers benefit from lazy loading.
+  eagerMcpServersMeta: (serverNames) => ({ antigravity: { eagerMcpServers: [...serverNames] } }),
+  // 1.5.25+ attaches `_meta.antigravity.autoReview` on `session/request_permission`
+  // when `auto` or `accept-edits` mode escalates a tool call to the user.
+  permissionDecisionReason: extractAntigravityPermissionDecisionReason,
   // A quota or API error arrives as `end_turn`; the session log says it failed.
   turnOutcome: watchAntigravityTurnOutcome,
   // Edit paths, a new file's text and command output (antigravitySessionUpdates.ts).
   normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
-  // A PDF sent as a resource (link or blob) never reaches the model; its
-  // `read_file` reads one from a path (verified with a PDF, 1.5.6).
-  readsBinaryAttachments: true,
+  // 1.5.27 added media prompts and advertises `promptCapabilities.audio`; it
+  // reads video and PDF resource blobs (audio has its own block). Before it a
+  // resource never reached the model (1.5.6), so older builds get path hints.
+  embeddedMediaKinds: (capabilities) => (capabilities.audio === true ? ["video", "pdf"] : []),
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,
@@ -486,5 +543,15 @@ export const antigravityDialect = defineAcpDialect({
   reasoningEffortOption: {
     configId: "thought_level",
     toAgentValue: (effort) => (effort === "none" ? null : effort),
+  },
+  // `thought_level` describes only the model currently selected. `session/new`
+  // also names every model's full ids (`claude-opus-5-5-high`), so each
+  // model's own levels are known before it is selected: Claude Opus 5.5 and
+  // Sonnet 5.5 take low/medium/high, Gemini 4 Carbon stops at high, an
+  // Orchestrator takes none (1.5.27). Without this, only the current model had
+  // an effort picker in DAEX.
+  modelEfforts: ({ models, sessionModels }) => {
+    const availableModels = plainMetaRecord(sessionModels)?.availableModels;
+    return antigravityModelEfforts(models, availableModels);
   },
 });

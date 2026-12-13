@@ -28,6 +28,7 @@ import {
 import { LaneShareGuestChatPane } from "./LaneShareGuestChatPane";
 import { laneShareGuestModelLabel, laneShareMessagesLeftText } from "./laneShareGuestModel";
 import { LaneShareGuestMoveCard, LaneShareGuestMoveOut } from "./LaneShareGuestMove";
+import { LaneShareAskForMore, LaneShareGuestWake, LaneShareGuestWelcome } from "./LaneShareGuestExtras";
 
 /**
  * A shared lane opened by its guest: a header (lane, owner, connection),
@@ -425,6 +426,7 @@ export function LaneShareGuestView({
           />
         </div>
         <LaneShareState label={label.text} tone={label.tone} />
+        {stopped ? null : <LaneShareAskForMore entry={entry} rights={rights} ownerLabel={ownerLabel} />}
         {selected ? (
           <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => onSelectSession(null)}>All sessions</button>
         ) : null}
@@ -474,6 +476,7 @@ export function LaneShareGuestView({
       ) : waiting ? (
         <div className="flex shrink-0 items-center gap-2 px-4 pt-2 text-[12px] text-fg/60">
           <span className="min-w-0 flex-1">{waiting.message}</span>
+          {waiting.kind === "host_offline" ? <LaneShareGuestWake grantId={grantId} ownerLabel={ownerLabel} /> : null}
           <button type="button" className="kit-btn" data-size="sm" onClick={() => laneShareGuestConnection(grantId)?.reconnect()}>
             <ArrowsClockwise size={13} />
             Try now
@@ -508,8 +511,9 @@ export function LaneShareGuestView({
           />
         ) : (
           <div className="h-full overflow-y-auto px-4 py-3">
+            {stopped ? null : <div className="mb-3 max-w-[640px] empty:hidden"><LaneShareGuestWelcome entry={entry} rights={rights} ownerLabel={ownerLabel} laneName={laneName ?? "this lane"} /></div>}
             {connected && sessions.length === 0 ? <div className="text-[12px] text-fg/55">Nothing you can see on this lane yet.</div> : null}
-            {!connected && !stopped ? <div className="text-[12px] text-fg/50">Waiting for the owner's computer…</div> : null}
+            {!connected && !stopped && !waiting ? <div className="text-[12px] text-fg/50">Waiting for the owner's computer…</div> : null}
             {moveCard ? <div className="mb-3 max-w-[640px] empty:hidden">{moveCard}</div> : null}
             {(canStartChat || canStartCli) && !starting ? (
               <div className="mb-2 flex items-center gap-2">

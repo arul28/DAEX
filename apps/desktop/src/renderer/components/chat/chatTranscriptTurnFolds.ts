@@ -6,6 +6,7 @@ import {
   type TurnFold,
   type TurnFoldRow,
 } from "../../../shared/chatTurnFold";
+import { isRestartInterruptedNotice } from "../../../shared/chatAutoResume";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
 
 export function groupedEnvelopeTurnId(row: ChatTranscriptGroupedEnvelope): string | null {
@@ -34,6 +35,9 @@ export function describeTurnFoldRow(row: ChatTranscriptGroupedEnvelope): TurnFol
   if (event.type === "background_job_group") described.liveKeys = event.memberKeys;
   // The prose lets the fold spot an earlier row that repeats the answer.
   if (event.type === "text") described.text = event.text;
+  // The restart notice is the turn's one statement of why it stopped; the fold
+  // keeps it visible and drops its own "Stopped after …" beside it.
+  if (event.type === "system_notice" && isRestartInterruptedNotice(event.message)) described.restartNotice = true;
   if (isTrivialTurnFoldEvent(event)) described.trivial = true;
   return described;
 }
@@ -57,6 +61,8 @@ export function sameTurnFolds(left: readonly TurnFold[], right: readonly TurnFol
       || a.answerKey !== b.answerKey
       || a.spanStartIndex !== b.spanStartIndex
       || a.answerIndex !== b.answerIndex
+      || a.spanEndIndex !== b.spanEndIndex
+      || a.restartNotice !== b.restartNotice
       || a.subagentCount !== b.subagentCount
       || a.hiddenKeys.size !== b.hiddenKeys.size
       || a.keptKeys.length !== b.keptKeys.length
@@ -97,7 +103,8 @@ export function deriveChatTranscriptTurnFolds(
 /**
  * Background jobs in a fold's span (hidden and kept alike, like the subagent
  * count), and how many of them failed. A job's status is read now, not at turn
- * end, so a job that fails after the turn still counts as failed.
+ * end, so a job that fails after the turn still counts as failed. The answer
+ * row never counts; an interrupted turn's span reaches past it.
  */
 function countTurnFoldJobs(
   rows: readonly ChatTranscriptGroupedEnvelope[],
@@ -105,7 +112,8 @@ function countTurnFoldJobs(
 ): { jobCount: number; failedJobCount: number } {
   let jobCount = 0;
   let failedJobCount = 0;
-  for (let index = fold.spanStartIndex; index < fold.answerIndex; index += 1) {
+  for (let index = fold.spanStartIndex; index < fold.spanEndIndex; index += 1) {
+    if (index === fold.answerIndex) continue;
     const event = rows[index]?.event;
     if (event?.type === "background_job_line") {
       jobCount += 1;
@@ -132,6 +140,7 @@ function turnFoldRowFor(
     && reused.timestamp === timestamp
     && reused.event.turnEndKey === fold.turnEndKey
     && reused.event.status === fold.status
+    && (reused.event.restartNotice === true) === fold.restartNotice
     && reused.event.hiddenCount === fold.hiddenKeys.size
     && reused.event.subagentCount === fold.subagentCount
     && (reused.event.jobCount ?? 0) === jobs.jobCount
@@ -150,6 +159,7 @@ function turnFoldRowFor(
       status: fold.status,
       hiddenCount: fold.hiddenKeys.size,
       subagentCount: fold.subagentCount,
+      ...(fold.restartNotice ? { restartNotice: true as const } : {}),
       jobCount: jobs.jobCount,
       failedJobCount: jobs.failedJobCount,
     },
@@ -187,8 +197,10 @@ export function applyChatTranscriptTurnFolds(
       openFold = open ? fold : null;
       nextFold += 1;
     }
-    if (active && index >= active.answerIndex) active = null;
-    if (openFold && index >= openFold.answerIndex) openFold = null;
+    // `spanEndIndex`, not `answerIndex`: an interrupted fold also hides the
+    // work it left after its answer.
+    if (active && index >= active.spanEndIndex) active = null;
+    if (openFold && index >= openFold.spanEndIndex) openFold = null;
     if (active?.hiddenKeys.has(row.key)) continue;
     if (openFold?.duplicateAnswerKeys.has(row.key)) continue;
     out.push(row);

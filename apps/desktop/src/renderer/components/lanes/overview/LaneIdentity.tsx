@@ -29,7 +29,7 @@ import { providerDisplayName } from "./laneHistoryModel";
 import { laneStatusItems, type LaneStatusItem, type LaneStatusTone } from "./laneOverviewModel";
 import { cssZoomOf } from "../../../lib/webZoom";
 import { LaneEmojiGlyph } from "../LaneEmojiGlyph";
-import { LaneShareMark } from "../../laneShare/LaneShareMark";
+import { LaneShareHeaderButton } from "../../laneShare/LaneShareHeaderButton";
 
 function Sep() {
   return <span aria-hidden className="text-muted-fg/35">·</span>;
@@ -223,9 +223,10 @@ export function LaneIdentity({
             <h1 className="m-0 truncate text-[16px] font-semibold leading-[24px] tracking-[-0.01em] text-fg" title={laneDisplayName(lane)}>
               {laneDisplayName(lane)}
             </h1>
-            <LaneShareMark laneId={lane.id} laneName={lane.name} pin={pin} size={14} />
           </div>
           <div className="-mr-1.5 flex shrink-0 items-center gap-0.5" data-testid="lane-identity-actions">
+            {/* Share: every lane but the main checkout (the button hides itself there). */}
+            <span className="mr-1 inline-flex"><LaneShareHeaderButton pin={pin} laneId={lane.id} laneName={laneDisplayName(lane)} variant="lane" /></span>
             {onStartChat ? (
               <WorkToolChromeButton label="New chat in this lane" onClick={onStartChat} testId="lane-new-chat">
                 <NotePencil size={16} />

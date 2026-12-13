@@ -381,6 +381,23 @@ export async function writeFileAtomicAsync(
 }
 
 /**
+ * Moves a file that reads but no longer parses to `<file>.corrupt-<ms>` beside
+ * it, so the caller can write a fresh one and nothing is deleted. Written by
+ * atomic rename, such a file is damaged for good (a power loss without fsync,
+ * a disk fault), not half-written by another process. The new path, or null
+ * when it could not be moved.
+ */
+export function setAsideCorruptFile(filePath: string, nowMs: number = Date.now()): string | null {
+  const aside = `${filePath}.corrupt-${nowMs}`;
+  try {
+    fs.renameSync(filePath, aside);
+    return aside;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Create `filePath` with `data` only if it does not exist, never exposing a
  * partial file: the bytes go to a sibling temp file, and a hard link puts it in
  * place (EEXIST when the name is taken). A filesystem without hard links (FAT,

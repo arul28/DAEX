@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { CaretRight } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 
 export type ChatActionsDrawerSection = {
@@ -26,32 +27,33 @@ export function ChatActionsFooterRow({
   icon,
   label,
   status,
-  trailing,
   title,
   testId,
+  disabled = false,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
   status: ReactNode;
-  /** After the status (a chevron). */
-  trailing?: ReactNode;
   title: string;
   testId: string;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       data-testid={testId}
       title={title}
-      className="group flex h-[30px] w-full min-w-0 items-center gap-2 px-4 text-left font-sans text-[11px] leading-4 outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05]"
+      className="group flex h-[30px] w-full min-w-0 items-center gap-2 px-4 text-left font-sans text-[11px] leading-4 outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
     >
       {icon}
       <span className="min-w-0 flex-1 truncate text-fg/75">{label}</span>
-      <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70">{status}</span>
-      {trailing}
+      <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70 group-disabled:group-hover:text-fg/45">{status}</span>
+      {/* Every row opens something: one chevron in one place, so the rows line up. */}
+      <CaretRight size={10} weight="bold" className="shrink-0 text-fg/30 group-hover:text-fg/60 group-disabled:group-hover:text-fg/30" aria-hidden />
     </button>
   );
 }
@@ -241,7 +243,10 @@ export function ChatActionsDrawerPanel({
         </div>
       </div>
       {footer ? (
-        <div data-testid="chat-actions-drawer-footer" className="shrink-0 border-t border-fg/[0.06] empty:hidden">
+        <div
+          data-testid="chat-actions-drawer-footer"
+          className="max-h-[50%] shrink-0 overflow-y-auto overscroll-contain border-t border-fg/[0.06] empty:hidden"
+        >
           {footer}
         </div>
       ) : null}

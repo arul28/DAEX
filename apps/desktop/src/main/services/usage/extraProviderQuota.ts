@@ -20,7 +20,9 @@ import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
 import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
+import { openReadOnlyDatabase, loadNodeSqlite } from "../projects/readOnlySqlite";
+import { pathKey } from "../shared/pathCompare";
+import { assertStorageAnswering } from "../state/unansweringRoots";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -60,6 +62,8 @@ const COPILOT_USER_URL = "https://api.github.com/user";
 const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const OPENCODE_CONSOLE_GO_STATUS_URL = "https://opencode.ai/console/api/go/status";
+const OPENCODE_CONSOLE_REFRESH_URL = "https://opencode.ai/console/auth/device/token";
+const OPENCODE_CONSOLE_CLIENT_ID = "opencode-cli";
 const FACTORY_SESSIONS_URL = "https://api.factory.ai/api/v0/sessions";
 
 type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -68,11 +72,35 @@ type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
  * The OpenCode CLI's own console login, kept in `opencode.db`: the session
  * token that reads the Go subscription meters, the workspace it is scoped to,
  * and the account email for display.
+ *
+ * The CLI's access token lives three days. When it has expired, `id` and
+ * `refreshToken` let the quota poll renew it through OpenCode's own device-token
+ * endpoint (the same refresh the CLI does on its next run) and write the
+ * rotated pair back to the row it came from. Without that, OpenCode usage
+ * vanished from the panel until the person happened to run `opencode` again.
  */
 export type OpenCodeConsoleAccount = {
+  /** The `account` row id, for the write-back after a refresh. */
+  id?: string;
   accessToken: string;
+  refreshToken?: string | null;
+  /** True when `accessToken` is past its expiry; the poll renews it first. */
+  expired?: boolean;
   orgId: string | null;
   email: string | null;
+  /**
+   * The login came from OpenCode 2.0's `credential` table instead of the 1.x
+   * `account` table. `id` names that row, and a refresh writes back into its
+   * JSON `value` rather than into columns.
+   */
+  credential?: boolean;
+  /**
+   * The token is a pasted OpenCode Zen key (not an opencode.ai login), so it
+   * reads Zen's usage endpoint instead of the console meters.
+   */
+  zenKey?: boolean;
+  /** The credential row OpenCode marks active: the login the CLI is on. */
+  active?: boolean;
 };
 
 export type ExtraQuotaIo = {
@@ -87,6 +115,7 @@ export type ExtraQuotaIo = {
   readFactoryApiKey?: () => string | null;
   readCursorApiKey?: () => string | null;
   readOpenCodeConsoleAccount?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeZenKey?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -102,6 +131,7 @@ type ResolvedIo = {
   readGhToken: (force: boolean) => Promise<string | null>;
   readFactoryApiKey: () => string | null;
   readOpenCodeConsoleAccount: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeZenKey: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -119,6 +149,7 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     readFactoryApiKey: io.readFactoryApiKey ?? (() => readStoredApiKey("droid")),
     readCursorApiKey: io.readCursorApiKey ?? (() => readStoredApiKey("cursor")),
     readOpenCodeConsoleAccount: io.readOpenCodeConsoleAccount ?? readOpenCodeConsoleAccountFromDisk,
+    readOpenCodeZenKey: io.readOpenCodeZenKey ?? readOpenCodeZenKeyFromDisk,
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
   };
 }
@@ -302,21 +333,55 @@ export async function readCursorSessionToken(dbPath: string): Promise<{ token: s
 }
 
 /**
- * The OpenCode CLI's console account, read from the `account` table of its
- * `opencode.db`.
+ * The OpenCode CLI's console login, read from its `opencode.db`.
  *
  * `auth.json` holds provider credentials (an Anthropic or OpenAI OAuth login),
  * never the OpenCode subscription itself. The Go plan is the console session:
- * `account.access_token` + `account_state.active_org_id` are what OpenCode sends
- * to `opencode.ai/console/api/go/status`. A token past its own `token_expiry` is
- * skipped rather than refreshed — ADE does not own the login, and OpenCode will
- * refresh it on its next run. Only the three fields the request and display need
- * are read; the token is never logged. An `opencode.db` that is missing,
- * locked, or shaped differently reads as no account (never an error).
+ * the access token plus the active workspace are what OpenCode sends to
+ * `opencode.ai/console/api/go/status`. Two tables can hold that session: the
+ * 1.x `account` table (`access_token` + `account_state.active_org_id`) and, in
+ * OpenCode 2.0, a `credential` row (`integration_id = 'opencode'`) whose JSON
+ * `value` carries `access`, `refresh`, `expires` and `metadata.orgID`. A 2.0
+ * store leaves `account` without a session token, so reading only that table
+ * made a sign-in made from DAEX's own panel look like "not signed in" and
+ * erased OpenCode from the panel. Both are read here; a usable token wins over
+ * an expired one, and the `credential` login represents the live 2.0 session.
+ *
+ * An expired access token comes back with `expired: true` and its refresh
+ * token, so `pollOpenCodeQuota` can renew it the way the CLI would. A pasted
+ * Zen key in `credential` comes back with `zenKey: true` (Zen meters, not the
+ * console). Only the fields the request, refresh and display need are read;
+ * the tokens are never logged. An `opencode.db` that is missing, locked, or
+ * shaped differently reads as no account (never an error).
  */
 export async function readOpenCodeConsoleAccountFromDisk(
   dbPath: string,
   nowMs: number,
+): Promise<OpenCodeConsoleAccount | null> {
+  return readOpenCodeStore(dbPath, nowMs, (account, credentials) =>
+    pickOpenCodeLogin(account, credentials));
+}
+
+/**
+ * The pasted Zen key in a store, when one is saved. The poll falls back to it
+ * after a console login's refresh is definitively rejected: the Go login is
+ * gone, but the key can still read its own meters.
+ */
+export async function readOpenCodeZenKeyFromDisk(
+  dbPath: string,
+  nowMs: number,
+): Promise<OpenCodeConsoleAccount | null> {
+  return readOpenCodeStore(dbPath, nowMs, (_account, credentials) =>
+    credentials.find((row) => row.zenKey) ?? null);
+}
+
+async function readOpenCodeStore(
+  dbPath: string,
+  nowMs: number,
+  pick: (
+    account: OpenCodeConsoleAccount | null,
+    credentials: OpenCodeConsoleAccount[],
+  ) => OpenCodeConsoleAccount | null,
 ): Promise<OpenCodeConsoleAccount | null> {
   try {
     await access(dbPath);
@@ -328,27 +393,16 @@ export async function readOpenCodeConsoleAccountFromDisk(
     db = openReadOnlyDatabase(dbPath);
     // A running OpenCode may hold the write lock; answer at once rather than wait.
     db.exec("PRAGMA busy_timeout = 0");
-    // Same rule `readOpenCodePlanEmail` uses: the active account first, else the
-    // most recently updated one, so a multi-account install reads the login
-    // OpenCode is actually on.
-    const account = db.prepare(`
-      SELECT a.access_token AS accessToken, a.token_expiry AS tokenExpiry, a.email AS email
-        FROM account a
-        LEFT JOIN account_state s ON s.active_account_id = a.id
-       ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
-       LIMIT 1
-    `).get() as { accessToken?: unknown; tokenExpiry?: unknown; email?: unknown } | undefined;
-    const accessToken = sqliteText(account?.accessToken ?? null);
-    if (!accessToken) return null;
-    const expiry = finiteNumberOrNull(account?.tokenExpiry);
-    if (expiry != null && expiry <= nowMs + 60_000) return null;
-    const state = db.prepare("SELECT active_org_id AS orgId FROM account_state LIMIT 1")
-      .get() as { orgId?: unknown } | undefined;
-    return {
-      accessToken,
-      orgId: sqliteText(state?.orgId ?? null),
-      email: sqliteText(account?.email ?? null),
-    };
+    const account = readOpenCodeAccountRow(db, nowMs);
+    const credentials = readOpenCodeCredentialRows(db, nowMs);
+    const picked = pick(account, credentials);
+    if (!picked) return null;
+    // A 2.0 console login keeps its email on the credential's metadata when it
+    // has one, and on the `account` row when it does not. A pasted Zen key is
+    // a different login: naming it after the console account would merge two
+    // accounts' usage, so it stays unnamed without its own email.
+    if (!picked.email && !picked.zenKey) picked.email = account?.email ?? readOpenCodeAccountEmail(db);
+    return picked;
   } catch {
     return null;
   } finally {
@@ -358,6 +412,157 @@ export async function readOpenCodeConsoleAccountFromDisk(
       // Closing a read-only handle cannot lose anything.
     }
   }
+}
+
+/**
+ * The 1.x `account` login: the active account first, else the most recently
+ * updated one, so a multi-account install reads the login OpenCode is on.
+ */
+function readOpenCodeAccountRow(db: DatabaseSync, nowMs: number): OpenCodeConsoleAccount | null {
+  try {
+    const account = db.prepare(`
+        SELECT a.id AS id, a.access_token AS accessToken, a.refresh_token AS refreshToken,
+               a.token_expiry AS tokenExpiry, a.email AS email
+          FROM account a
+          LEFT JOIN account_state s ON s.active_account_id = a.id
+         ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
+         LIMIT 1
+      `).get() as {
+      id?: unknown;
+      accessToken?: unknown;
+      refreshToken?: unknown;
+      tokenExpiry?: unknown;
+      email?: unknown;
+    } | undefined;
+    const accessToken = sqliteText(account?.accessToken ?? null);
+    if (!accessToken) return null;
+    const id = sqliteText(account?.id ?? null);
+    const refreshToken = sqliteText(account?.refreshToken ?? null);
+    const expiry = finiteNumberOrNull(account?.tokenExpiry);
+    const expired = expiry != null && expiry <= nowMs + 60_000;
+    const state = db.prepare("SELECT active_org_id AS orgId FROM account_state LIMIT 1")
+      .get() as { orgId?: unknown } | undefined;
+    return {
+      ...(id ? { id } : {}),
+      accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(expired ? { expired: true } : {}),
+      orgId: sqliteText(state?.orgId ?? null),
+      email: sqliteText(account?.email ?? null),
+    };
+  } catch {
+    // No `account` table (a 2.0 store can drop it): the credential row answers.
+    return null;
+  }
+}
+
+/**
+ * The email OpenCode has saved for the account row, even when that row holds no
+ * session token. A 2.0 store signs in through `credential` and can leave the
+ * email here with nothing else.
+ */
+function readOpenCodeAccountEmail(db: DatabaseSync): string | null {
+  try {
+    const account = db.prepare(`
+      SELECT a.email AS email
+        FROM account a
+        LEFT JOIN account_state s ON s.active_account_id = a.id
+       ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
+       LIMIT 1
+    `).get() as { email?: unknown } | undefined;
+    return sqliteText(account?.email ?? null);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The OpenCode 2.0 `credential` logins, active row first, then the newest. ADE's
+ * own OpenCode panel signs in there (`integration_id = 'opencode'`, an oauth
+ * login) and a pasted Zen key can sit beside it (`opencode-go`, `type: key`), so
+ * both kinds come back and the caller picks. Values are parsed one row at a
+ * time: a damaged row is skipped instead of hiding the valid login next to it.
+ * A 1.x store has no such table and answers an empty list.
+ */
+function readOpenCodeCredentialRows(db: DatabaseSync, nowMs: number): OpenCodeConsoleAccount[] {
+  let rows: Array<{ id?: unknown; active?: unknown; value?: unknown }>;
+  try {
+    rows = db.prepare(`
+      SELECT id AS id, active AS active, value AS value
+        FROM credential
+       WHERE integration_id IN ('opencode', 'opencode-go')
+       ORDER BY (active = 1) DESC, (integration_id = 'opencode') DESC, time_updated DESC
+       LIMIT 10
+    `).all() as typeof rows;
+  } catch {
+    return [];
+  }
+  const logins: OpenCodeConsoleAccount[] = [];
+  for (const row of rows) {
+    let value: unknown;
+    try {
+      value = JSON.parse(sqliteText(row.value ?? null) ?? "");
+    } catch {
+      continue;
+    }
+    const record = asRecord(value);
+    if (!record) continue;
+    // An oauth login keeps its session token in `access`; a pasted Zen key in
+    // `key`, and that token reads Zen's meters rather than the console's.
+    const oauth = stringField(record, "type") === "oauth";
+    const accessToken = stringField(record, oauth ? "access" : "key");
+    if (!accessToken) continue;
+    const id = sqliteText(row.id ?? null);
+    const refreshToken = oauth ? stringField(record, "refresh") : null;
+    const expiry = oauth ? finiteNumberOrNull(record.expires) : null;
+    const expired = expiry != null && expiry <= nowMs + 60_000;
+    const metadata = asRecord(record.metadata);
+    logins.push({
+      ...(id ? { id } : {}),
+      accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(expired ? { expired: true } : {}),
+      orgId: stringField(metadata, "orgID"),
+      email: stringField(metadata, "email"),
+      credential: true,
+      ...(oauth ? {} : { zenKey: true }),
+      ...(row.active === 1 || row.active === true ? { active: true } : {}),
+    });
+  }
+  return logins;
+}
+
+/**
+ * Which login a store is on. The credential row OpenCode marks active is the
+ * login its CLI is using, so it answers first whatever kind it is: a pasted Zen
+ * key and a console login are different logins' meters, and an inactive one
+ * must never stand in for the active one. With no active row, the console
+ * session wins (the 2.0 `credential` login before the 1.x `account` one, since
+ * OpenCode refreshes the former); an expired console login that can renew is
+ * still tried before a pasted Zen key, and one that cannot renew no longer
+ * hides a working key.
+ */
+function pickOpenCodeLogin(
+  account: OpenCodeConsoleAccount | null,
+  credentials: OpenCodeConsoleAccount[],
+): OpenCodeConsoleAccount | null {
+  const consoleCredential = credentials.find((row) => !row.zenKey) ?? null;
+  const zenKey = credentials.find((row) => row.zenKey) ?? null;
+  const active = credentials.find((row) => row.active) ?? null;
+  if (active) {
+    if (active.zenKey || !active.expired || active.refreshToken) return active;
+    // The active 2.0 login is dead and cannot renew; a 1.x login can still answer.
+    if (account && !account.expired) return account;
+    return active;
+  }
+  const consoleRows = [consoleCredential, account].filter(
+    (row): row is OpenCodeConsoleAccount => row != null,
+  );
+  const live = consoleRows.find((row) => !row.expired);
+  if (live) return live;
+  const refreshable = consoleRows.find((row) => row.refreshToken);
+  if (refreshable) return refreshable;
+  return zenKey ?? consoleRows[0] ?? null;
 }
 
 function rejectedGrokToken(token: string): boolean {
@@ -447,7 +652,7 @@ function factoryApiKey(io: ResolvedIo): string | null {
 
 type HttpJson =
   | { ok: true; body: unknown }
-  | { ok: false; errorKind: UsageProviderErrorKind; detail: string; message?: string };
+  | { ok: false; errorKind: UsageProviderErrorKind; detail: string; message?: string; status?: number };
 
 /** The reason a provider gave for refusing, when its 403 body names one. */
 async function refusalMessage(response: Response): Promise<string | undefined> {
@@ -467,20 +672,22 @@ async function fetchJson(
   fetchImpl: QuotaFetch,
   url: string,
   headers: Record<string, string>,
+  init: { method?: string; body?: string } = {},
 ): Promise<HttpJson> {
   try {
     const response = await fetchImpl(url, {
+      ...init,
       headers,
       credentials: "omit",
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
-    if (response.status === 401) return { ok: false, errorKind: "auth", detail: "401" };
+    if (response.status === 401) return { ok: false, errorKind: "auth", detail: "401", status: 401 };
     if (response.status === 403) {
       const message = await refusalMessage(response);
-      return { ok: false, errorKind: "auth", detail: "403", ...(message ? { message } : {}) };
+      return { ok: false, errorKind: "auth", detail: "403", status: 403, ...(message ? { message } : {}) };
     }
-    if (response.status === 429) return { ok: false, errorKind: "rate_limited", detail: "429" };
-    if (!response.ok) return { ok: false, errorKind: "unavailable", detail: String(response.status) };
+    if (response.status === 429) return { ok: false, errorKind: "rate_limited", detail: "429", status: 429 };
+    if (!response.ok) return { ok: false, errorKind: "unavailable", detail: String(response.status), status: response.status };
     try {
       return { ok: true, body: await response.json() };
     } catch {
@@ -745,6 +952,226 @@ export async function pollGrokQuota(
   return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
+type OpenCodeConsoleTokens = {
+  accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
+};
+
+type OpenCodeRefreshOutcome =
+  | { kind: "ok"; account: OpenCodeConsoleAccount }
+  | { kind: "invalid_grant" }
+  | { kind: "unavailable"; failure: Extract<HttpJson, { ok: false }> };
+
+/**
+ * The last rotated pair per database, kept in memory until the row takes it.
+ * A write-back that loses a lock race is retried on the next poll with this
+ * pair; without it the stored refresh token would already be rotated away.
+ */
+type OpenCodeRotatedPair = OpenCodeConsoleTokens & {
+  usedRefreshToken: string;
+  expiresAtMs: number;
+};
+const openCodeRotatedPairs = new Map<string, OpenCodeRotatedPair>();
+/** One refresh per database and login table at a time; a second poll awaits the first. */
+const openCodeRefreshes = new Map<string, Promise<OpenCodeRefreshOutcome>>();
+
+/** The refresh bookkeeping key: one login per database and table. */
+function openCodeStoreKey(dbPath: string, account: OpenCodeConsoleAccount): string {
+  return `${pathKey(dbPath)}:${account.credential ? "credential" : "account"}`;
+}
+
+/** Whether two reads name the same stored login, not just the same database. */
+function sameOpenCodeLogin(left: OpenCodeConsoleAccount, right: OpenCodeConsoleAccount): boolean {
+  return Boolean(left.credential) === Boolean(right.credential) && Boolean(left.zenKey) === Boolean(right.zenKey);
+}
+
+/**
+ * Renew the OpenCode console login with its own device-token endpoint, the
+ * same refresh the CLI runs on its next start. The endpoint rotates the
+ * refresh token, so the caller writes both back to the row it read them from;
+ * an in-memory-only refresh would break the CLI's stored login.
+ *
+ * A 400/401/403 is the endpoint saying the refresh token is gone (another
+ * process already used it, or the login was revoked); a timeout, network
+ * failure, 429 or 5xx is an outage and must not be shown as a sign-out.
+ */
+async function refreshOpenCodeConsoleTokens(
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl">,
+): Promise<{ kind: "ok"; tokens: OpenCodeConsoleTokens } | { kind: "invalid_grant" } | { kind: "unavailable"; failure: Extract<HttpJson, { ok: false }> }> {
+  const refreshToken = account.refreshToken?.trim();
+  if (!refreshToken) return { kind: "invalid_grant" };
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+    client_id: OPENCODE_CONSOLE_CLIENT_ID,
+  }).toString();
+  const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_REFRESH_URL, {
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  }, { method: "POST", body });
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      return { kind: "invalid_grant" };
+    }
+    return { kind: "unavailable", failure: response };
+  }
+  const payload = asRecord(response.body);
+  const accessToken = stringField(payload, "access_token");
+  const nextRefresh = stringField(payload, "refresh_token");
+  const expiresIn = finiteNumberOrNull(payload?.expires_in);
+  if (!accessToken || !nextRefresh || expiresIn == null || expiresIn <= 0) {
+    return { kind: "unavailable", failure: { ok: false, errorKind: "invalid_response", detail: "unreadable" } };
+  }
+  return { kind: "ok", tokens: { accessToken, refreshToken: nextRefresh, expiresInSeconds: expiresIn } };
+}
+
+/**
+ * Write a refreshed console token pair back to the row it came from, only
+ * while that row still holds the refresh token the refresh used. A different
+ * token means the CLI refreshed first: its pair is newer, so this write does
+ * nothing. The 1.x `account` row takes columns; a 2.0 `credential` row takes
+ * the same three fields inside its JSON `value`, leaving the rest of the login
+ * (`type`, `metadata`, `methodID`) alone. A locked or read-only database leaves
+ * the row alone; the rotated pair stays in memory for the next poll to retry.
+ * Best effort, never throws.
+ */
+function persistOpenCodeConsoleTokens(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  usedRefreshToken: string,
+  tokens: OpenCodeConsoleTokens,
+  expiresAtMs: number,
+  nowMs: number,
+): boolean {
+  const id = account.id?.trim();
+  if (!id) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    assertStorageAnswering(dbPath);
+    const { DatabaseSync } = loadNodeSqlite();
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 250");
+    if (account.credential) {
+      const result = db.prepare(`
+        UPDATE credential
+           SET value = json_set(value, '$.access', ?, '$.refresh', ?, '$.expires', ?),
+               time_updated = ?
+         WHERE id = ? AND json_extract(value, '$.refresh') = ?
+      `).run(
+        tokens.accessToken,
+        tokens.refreshToken,
+        expiresAtMs,
+        nowMs,
+        id,
+        usedRefreshToken,
+      );
+      return Number(result.changes) > 0;
+    }
+    const result = db.prepare(`
+      UPDATE account
+         SET access_token = ?, refresh_token = ?, token_expiry = ?, time_updated = ?
+       WHERE id = ? AND refresh_token = ?
+    `).run(
+      tokens.accessToken,
+      tokens.refreshToken,
+      expiresAtMs,
+      nowMs,
+      id,
+      usedRefreshToken,
+    );
+    return Number(result.changes) > 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // A failed close cannot lose the token pair; the next poll retries it.
+    }
+  }
+}
+
+/**
+ * Renew one database's expired console login, once at a time. Re-reads the
+ * row under the lock first (the CLI or another poll may have refreshed it),
+ * reuses a rotated pair whose write-back failed, and treats a losing race as
+ * a reason to read the winner's pair rather than as a dead login.
+ */
+async function refreshOpenCodeConsoleAccount(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
+): Promise<OpenCodeRefreshOutcome> {
+  const key = openCodeStoreKey(dbPath, account);
+  const running = openCodeRefreshes.get(key);
+  if (running) return running;
+  const run = (async (): Promise<OpenCodeRefreshOutcome> => {
+    const latest = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
+    // A login that replaced ours and still works answers this poll as it is.
+    // It is never a write target, so a different row family is safe here.
+    if (latest && !latest.expired) return { kind: "ok", account: latest };
+    // A store can hold a 1.x `account` login and a 2.0 `credential` login; the
+    // re-read may answer with whichever now wins. Only trust a dead row when it
+    // is the same login family, or the write-back would target the wrong table.
+    const sameLogin = latest != null && sameOpenCodeLogin(latest, account);
+    const current = latest?.expired && sameLogin ? latest : account;
+    const rotated = openCodeRotatedPairs.get(key);
+    if (rotated && current.refreshToken?.trim() === rotated.usedRefreshToken) {
+      if (rotated.expiresAtMs > resolved.nowMs) {
+        // The row still holds the token we already rotated; retry the write
+        // and keep using the pair instead of consuming the old token again.
+        persistOpenCodeConsoleTokens(dbPath, current, rotated.usedRefreshToken, rotated, rotated.expiresAtMs, resolved.nowMs);
+        return { kind: "ok", account: { ...current, accessToken: rotated.accessToken, refreshToken: rotated.refreshToken, expired: false } };
+      }
+      // The in-memory pair has also expired; refresh with its newer token but
+      // keep the database's older token as the compare-and-swap anchor.
+      return await refreshAndRecord(dbPath, { ...current, refreshToken: rotated.refreshToken }, resolved, rotated.usedRefreshToken);
+    }
+    return await refreshAndRecord(dbPath, current, resolved);
+  })().finally(() => {
+    if (openCodeRefreshes.get(key) === run) openCodeRefreshes.delete(key);
+  });
+  openCodeRefreshes.set(key, run);
+  return run;
+}
+
+async function refreshAndRecord(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
+  casRefreshToken = account.refreshToken?.trim() ?? "",
+): Promise<OpenCodeRefreshOutcome> {
+  const outcome = await refreshOpenCodeConsoleTokens(account, resolved);
+  if (outcome.kind === "ok") {
+    const expiresAtMs = resolved.nowMs + outcome.tokens.expiresInSeconds * 1000;
+    openCodeRotatedPairs.set(openCodeStoreKey(dbPath, account), {
+      ...outcome.tokens,
+      usedRefreshToken: casRefreshToken,
+      expiresAtMs,
+    });
+    if (casRefreshToken) persistOpenCodeConsoleTokens(dbPath, account, casRefreshToken, outcome.tokens, expiresAtMs, resolved.nowMs);
+    return {
+      kind: "ok",
+      account: {
+        ...account,
+        accessToken: outcome.tokens.accessToken,
+        refreshToken: outcome.tokens.refreshToken,
+        expired: false,
+      },
+    };
+  }
+  if (outcome.kind === "invalid_grant") {
+    // A lost race means another process already rotated the token: use the
+    // login now stored if it works, instead of reporting the login dead. No
+    // write happens on this path, so a different family is fine.
+    const after = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
+    if (after && !after.expired) return { kind: "ok", account: after };
+  }
+  return outcome;
+}
+
 export async function pollOpenCodeQuota(
   _context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
@@ -772,26 +1199,83 @@ export async function pollOpenCodeQuota(
     return freshResult("opencode", parseOpenCodeGoUsage(response.body, resolved.nowMs), {}, "usage response had no windows");
   }
   // No API key. The Go plan rides on the OpenCode CLI's own console login, so
-  // read that account out of `opencode.db` and use the console meters.
+  // read that login out of `opencode.db` and use the console meters. OpenCode
+  // 2.0 keeps it in `credential`, and a pasted Zen key there reads Zen instead.
+  let lastFailure: UsageProviderPollResult | null = null;
   for (const dbPath of openCodeConsoleDbPaths(resolved)) {
-    const account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
+    let account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
     if (!account) continue;
+    if (account.expired && !account.zenKey) {
+      const outcome = await refreshOpenCodeConsoleAccount(dbPath, account, resolved);
+      if (outcome.kind === "invalid_grant") {
+        // The console login is gone for good. A Zen key saved in the same
+        // store still has meters of its own; otherwise say the login expired
+        // instead of hiding OpenCode as if it were signed out, and keep
+        // looking at later stores.
+        const zenKey = await resolved.readOpenCodeZenKey(dbPath, resolved.nowMs).catch(() => null);
+        if (zenKey) {
+          account = zenKey;
+        } else {
+          lastFailure = {
+            windows: [],
+            errors: ["opencode: console session expired"],
+            errorKind: "auth",
+            source: "http",
+            authMessage: "OpenCode's console session expired; run `opencode` once to renew it.",
+          };
+          continue;
+        }
+      } else if (outcome.kind === "unavailable") {
+        // A timeout or outage is retryable, not a sign-out.
+        lastFailure = httpFailure("opencode", outcome.failure);
+        continue;
+      } else {
+        account = outcome.account;
+      }
+    }
+    if (account.zenKey) {
+      // Re-checked after the refresh: the CLI can switch the active login from
+      // the console session to a pasted Zen key while this poll is running, and
+      // that key must read Zen's meters, not the console's. Its saved email
+      // names the row and keeps two Zen logins apart.
+      const response = await fetchJson(resolved.fetchImpl, OPENCODE_USAGE_URL, {
+        Authorization: `Bearer ${account.accessToken}`,
+        Accept: "application/json",
+      });
+      if (!response.ok) {
+        lastFailure = httpFailure("opencode", response);
+        continue;
+      }
+      return freshResult(
+        "opencode",
+        parseOpenCodeGoUsage(response.body, resolved.nowMs, account.email),
+        { email: account.email },
+        "usage response had no windows",
+      );
+    }
     const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
       Authorization: `Bearer ${account.accessToken}`,
       Accept: "application/json",
       ...(account.orgId ? { "x-org-id": account.orgId } : {}),
     });
-    if (!response.ok) return httpFailure("opencode", response);
+    if (!response.ok) {
+      lastFailure = httpFailure("opencode", response);
+      continue;
+    }
     const windows = parseOpenCodeConsoleGoStatus(response.body, resolved.nowMs, account.email);
     // A console account without a Go plan answers `access: null`: a signed-in
     // machine that simply has no subscription, so no row rather than an error.
     // A 200 that is malformed instead — no `access` key at all — is a bad
     // response, not a sign-out, so it falls through to `freshResult` and the
     // coordinator keeps the last unexpired windows instead of clearing them.
-    if (windows.length === 0 && asRecord(response.body)?.access === null) return notSignedIn();
+    if (windows.length === 0 && asRecord(response.body)?.access === null) {
+      // A later store with no plan does not prove an earlier failure is gone.
+      lastFailure ??= notSignedIn();
+      continue;
+    }
     return freshResult("opencode", windows, { email: account.email }, "usage response had no windows");
   }
-  return notSignedIn();
+  return lastFailure ?? notSignedIn();
 }
 
 /** Returns one completed Droid session's provider-recorded Factory credits. */

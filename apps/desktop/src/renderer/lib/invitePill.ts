@@ -3,7 +3,7 @@ import { cloudReferralOf, type CloudAccountState } from "../../shared/adeCloud";
 import { createNudgeSchedule, type NudgeCounts } from "./nudgePill";
 
 /**
- * The desktop "Invite friends, get free cloud hours" pill and the invite
+ * The desktop "Invite friends, get free cloud credits" pill and the invite
  * analytics. The sidebar nudges' shared schedule (`nudgePill.ts`) with its
  * own numbers and one more condition:
  * - it shows only after the person has used ADE Cloud (a computer exists, or
@@ -107,6 +107,41 @@ export function recordInvitePillMessageSent(): void {
   // Checked first so ordinary chatting doesn't rewrite localStorage and notify on every send.
   if (!INVITE_PILL_SCHEDULE.countsMessages(current())) return;
   updateInvitePill(INVITE_PILL_SCHEDULE.messageSent);
+}
+
+/**
+ * The invite window (`InviteFriendsDialogHost`): the sidebar pill and the header
+ * cloud meter open it in place, so a click lands on the link to copy instead of
+ * somewhere down the long DAEX Cloud settings page. The value is where it was
+ * opened from, for analytics; null when closed.
+ */
+export type InviteDialogSource = "pill" | "header";
+let inviteDialogSource: InviteDialogSource | null = null;
+const inviteDialogListeners = new Set<() => void>();
+
+function setInviteDialog(next: InviteDialogSource | null): void {
+  if (inviteDialogSource === next) return;
+  inviteDialogSource = next;
+  for (const listener of inviteDialogListeners) listener();
+}
+
+export function openInviteDialog(source: InviteDialogSource): void {
+  setInviteDialog(source);
+}
+
+export function closeInviteDialog(): void {
+  setInviteDialog(null);
+}
+
+export function useInviteDialogSource(): InviteDialogSource | null {
+  return useSyncExternalStore(
+    (listener) => {
+      inviteDialogListeners.add(listener);
+      return () => inviteDialogListeners.delete(listener);
+    },
+    () => inviteDialogSource,
+    () => null,
+  );
 }
 
 export type InviteAnalyticsFact = {

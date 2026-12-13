@@ -94,11 +94,15 @@ extension SyncService {
       : machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)
   }
 
-  /// Whether the machine can list its shares for this phone. An ADE Cloud
-  /// computer's lanes can't be shared yet, so we never query it.
+  /// Whether the machine can list its shares for this phone. A cloud
+  /// computer's lanes can be shared too (guests get in while it is awake).
   func supportsLaneShareList(on machine: ProjectCopyMachine) -> Bool {
-    guard !isCloudFleetKey(machine.isFocused ? focusedMachineKey : machine.id) else { return false }
-    return laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+    laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+  }
+
+  /// Whether the machine has share links and requests (a newer host).
+  func supportsLaneShareLinks(on machine: ProjectCopyMachine) -> Bool {
+    laneShareDescriptor("laneShare.links", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether this phone may share lanes of the machine: it answers the
@@ -215,6 +219,44 @@ extension SyncService {
     let result = try await sendLaneShareCommand("laneShare.revoke", args: ["grantId": grantId], on: machine, as: LaneShareRevokeResult.self)
     ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
     return result
+  }
+
+  /// The lane's knock link and its open one-time links.
+  func laneShareLinks(laneId: String, on machine: ProjectCopyMachine) async throws -> LaneShareLinks {
+    try await sendLaneShareCommand("laneShare.links", args: ["laneId": laneId], on: machine, as: LaneShareLinks.self)
+  }
+
+  /// Makes (or resets) the knock link, or makes a one-time link whose address is shown only now.
+  func createLaneShareLink(laneId: String, kind: String, role: LaneShareRole, reset: Bool = false, on machine: ProjectCopyMachine) async throws -> LaneShareCreateLinkResult {
+    var args: [String: Any] = ["laneId": laneId, "kind": kind, "preset": role.preset.rawValue]
+    if reset { args["reset"] = true }
+    return try await sendLaneShareCommand("laneShare.createLink", args: args, on: machine, as: LaneShareCreateLinkResult.self)
+  }
+
+  /// Turns a link off: whoever has it can no longer use it.
+  func revokeLaneShareLink(linkId: String, on machine: ProjectCopyMachine) async throws {
+    _ = try await sendLaneShareCommand("laneShare.revokeLink", args: ["linkId": linkId], on: machine, as: LaneShareIgnored.self)
+  }
+
+  /// The machine's open requests (every lane of the project).
+  func laneShareRequests(on machine: ProjectCopyMachine) async throws -> [LaneShareRequest] {
+    try await sendLaneShareCommand("laneShare.listRequests", args: [:], on: machine, as: LaneShareRequestsResult.self).requests
+  }
+
+  /// Lets the person in (a join with the role picked here), gives the upgrade, or wakes the computer.
+  /// Returns a wake's outcome (`woken`, `awake`, `refused`, `not_cloud`), nil for a join or an upgrade.
+  @discardableResult
+  func approveLaneShareRequest(_ requestId: String, role: LaneShareRole?, on machine: ProjectCopyMachine) async throws -> String? {
+    var args: [String: Any] = ["requestId": requestId]
+    if let role { args["preset"] = role.preset.rawValue }
+    let result = try await sendLaneShareCommand("laneShare.approveRequest", args: args, on: machine, as: LaneShareApproveOutcome.self)
+    ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
+    return result.wake
+  }
+
+  /// Says no. They can ask again the next day.
+  func denyLaneShareRequest(_ requestId: String, on machine: ProjectCopyMachine) async throws {
+    _ = try await sendLaneShareCommand("laneShare.denyRequest", args: ["requestId": requestId], on: machine, as: LaneShareIgnored.self)
   }
 
   /// Sends a pending invite again (a new 24 h window, the same rights).
@@ -338,6 +380,9 @@ final class LaneSharePresenter: ObservableObject {
 
   @Published private(set) var target: LaneShareTarget?
   @Published private(set) var hosts: [UUID] = []
+  /// One model per open target so form edits survive rotation / Duo fold
+  /// switches between trailing column and sheet presentation.
+  private(set) var model: LaneShareSheetModel?
   private var presenter: UUID?
   /// The newest request; a menu request still waiting yields to a newer one.
   private var request = UUID()
@@ -348,6 +393,9 @@ final class LaneSharePresenter: ObservableObject {
     request = id
     let show = { [self] in
       presenter = hosts.last
+      if self.target?.id != target.id || self.model == nil {
+        self.model = LaneShareSheetModel(target: target, sync: SyncMenuSafePublisher.shared.service)
+      }
       self.target = target
     }
     guard fromMenu else { return show() }
@@ -363,6 +411,7 @@ final class LaneSharePresenter: ObservableObject {
   func close() {
     request = UUID()
     target = nil
+    model = nil
     presenter = nil
   }
 
@@ -378,25 +427,79 @@ final class LaneSharePresenter: ObservableObject {
 }
 
 private struct LaneShareSheetHost: ViewModifier {
+  var allowsColumn = true
   @ObservedObject private var presenter = LaneSharePresenter.shared
+  @Environment(\.duoLayout) private var duo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var id = UUID()
 
+  private var motion: Animation? {
+    reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
+  }
+
   func body(content: Content) -> some View {
-    content
-      .sheet(item: Binding(
-        get: { presenter.target(for: id) },
-        set: { if $0 == nil { presenter.close() } }
-      )) { target in
-        LaneShareSheet(target: target)
+    let target = presenter.target(for: id)
+    // On wide landscape displays (iPad landscape, Duo open/book) at the root
+    // host (when no sibling column already yielded the edge bar), present as a
+    // trailing column; inside inset sheets or compact/portrait layouts, use a
+    // sheet. Avoids SwiftUI `.inspector(isPresented:)` which reserves an empty
+    // 360pt/half-screen column on iOS 27.2 iPhone Duo even when dismissed.
+    let asColumn = allowsColumn && duo.isWide && duo.isLandscape && !duo.edgeBarYielded
+    let showsColumn = asColumn && target != nil
+    let book: CGRect? = {
+      if showsColumn, case .sideBySide(let rect) = duo.fold { return rect }
+      return nil
+    }()
+
+    HStack(spacing: 0) {
+      content
+        .transformEnvironment(\.duoLayout) { layout in
+          if showsColumn { layout.edgeBarYielded = true }
+        }
+        .frame(width: book?.minX)
+      if showsColumn, let target {
+        DuoSeam(axis: .vertical, foldRect: book)
+          .ignoresSafeArea(.container, edges: .vertical)
+        LaneShareSheet(target: target, model: presenter.model, onClose: { presenter.close() })
+          .id(target.id)
+          .frame(minWidth: 0, maxWidth: .infinity)
+          .frame(width: book == nil ? 390 : nil)
+          .transition(.move(edge: .trailing))
       }
-      .onAppear { presenter.attach(id) }
-      .onDisappear { presenter.detach(id) }
+    }
+    .animation(asColumn && duo.fold == .none ? motion : nil, value: target?.id)
+    .sheet(item: Binding(
+      get: { asColumn ? nil : presenter.target(for: id) },
+      set: { next in
+        // Only treat a `nil` write as a user dismiss when we are actually in
+        // sheet mode; flipping `asColumn` to true during rotation/Duo fold
+        // dismisses the sheet to promote it to the trailing column.
+        if next == nil, !asColumn { presenter.close() }
+      }
+    )) { sheetTarget in
+      LaneShareSheet(target: sheetTarget, model: presenter.model, onClose: { presenter.close() })
+        .id(sheetTarget.id)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+    .onAppear { presenter.attach(id) }
+    .onDisappear { presenter.detach(id) }
   }
 }
 
 extension View {
   /// Presents a lane's share sheet when this is the frontmost host.
-  func laneShareSheetHost() -> some View {
-    modifier(LaneShareSheetHost())
+  func laneShareSheetHost(allowsColumn: Bool = true) -> some View {
+    modifier(LaneShareSheetHost(allowsColumn: allowsColumn))
   }
+}
+
+/// A command answer whose body the phone does not read.
+/// `laneShare.approveRequest`'s answer, as far as the phone reads it.
+struct LaneShareApproveOutcome: Decodable {
+  let wake: String?
+}
+
+struct LaneShareIgnored: Decodable {
+  init(from decoder: Decoder) throws {}
 }

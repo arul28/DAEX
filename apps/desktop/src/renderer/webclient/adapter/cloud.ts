@@ -1,4 +1,4 @@
-import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl } from "../../../shared/adeCloud";
+import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl, readCloudInviteRedeemResult, readCloudInviteRefusalReason, type CloudInviteRedeemOutcome } from "../../../shared/adeCloud";
 import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -33,9 +33,8 @@ import { BRAND } from "../../../shared/brand";
 import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { personActiveWithin } from "../../state/sponsoredPresence";
 
-/** The desktop's own limit (`PERSON_ACTIVE_WITHIN_S`), and the longer one while a framed page has the focus. */
-const PERSON_ACTIVE_MS = 3 * 60_000;
-const PERSON_IN_FRAME_MS = 30 * 60_000;
+/** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
+const PERSON_ACTIVE_MS = 150_000;
 
 /**
  * A cloud Mac's page is another site's: its input never reaches this window,
@@ -62,8 +61,7 @@ function lookForFrameInput(): void {
 /** Whether a person is at this window: the web's answer to the desktop's "still watching" check. */
 function personIsHere(): boolean {
   lookForFrameInput();
-  const within = inFrame() ? PERSON_IN_FRAME_MS : PERSON_ACTIVE_MS;
-  return document.hasFocus() && (personActiveWithin(within) || Date.now() - frameInputAt <= within);
+  return document.hasFocus() && (personActiveWithin(PERSON_ACTIVE_MS) || Date.now() - frameInputAt <= PERSON_ACTIVE_MS);
 }
 
 /**
@@ -568,6 +566,23 @@ export function createWebCloudNamespace(
         return null;
       }
     },
+    // Enter a friend's invite: an account call, so the web app needs no computer for it (the desktop's `redeemInvite`).
+    redeemInvite: async (code: string): Promise<CloudInviteRedeemOutcome> => {
+      const api = webAccountCloudApi(accountClient);
+      if (!api) throw new Error("Sign in to enter an invite.");
+      let answer: unknown;
+      try {
+        answer = await api.redeemInvite(code);
+      } catch (error) {
+        const reason = error instanceof CloudApiError && error.code === "invite_refused" ? readCloudInviteRefusalReason(error.reason) : null;
+        if (!reason || !(error instanceof CloudApiError)) throw error;
+        return { ok: false, reason, message: error.message };
+      }
+      // The desktop's check (`cloudServerProvider.redeemInvite`): an answer that isn't an accept is no answer.
+      const result = readCloudInviteRedeemResult(answer);
+      if (!result) throw new Error("The account server sent an answer this app can't read.");
+      return { ok: true, rewarded: result.rewarded, referral: result.referral };
+    },
     // The account server runs the code on that computer; no machine connection needed.
     sendLaunchSignInCode: async ({ instanceId, jobId, code }) => {
       const api = webAccountCloudApi(accountClient);
@@ -593,7 +608,7 @@ export function createWebCloudNamespace(
       };
       switch (method) {
         case "workState":
-          return await life.workState(needInstance());
+          return await life.workState(needInstance(), { wake: record.wake === true });
         case "deleteLane":
           return await life.deleteLane({
             instanceId: needInstance(),

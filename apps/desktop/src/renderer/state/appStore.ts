@@ -1648,11 +1648,17 @@ function persistStarPillPrefs(prefs: StarPillPrefs): void {
   }
 }
 
+function isOriginMigrationPending(): boolean {
+  return typeof window !== "undefined" && Boolean(window.ade?.app?.originMigrationPending);
+}
+
 function readInitialUserPreferences(): PersistedUserPreferences {
   const unified = readUnifiedUserPreferences();
   if (unified) return withDueScheduledLook(unified);
   const legacy = readLegacyUserPreferences();
-  persistUserPreferences(legacy);
+  if (!isOriginMigrationPending()) {
+    persistUserPreferences(legacy);
+  }
   return withDueScheduledLook(legacy);
 }
 
@@ -1686,8 +1692,10 @@ function withDueScheduledLook(prefs: PersistedUserPreferences): PersistedUserPre
     const due = dueSlot(readAppearanceSchedule(), Date.now());
     if (!due) return prefs;
     const next = withScheduledLook(prefs, due.slot.look, readSystemColorScheme());
-    persistUserPreferencesFrom(next);
-    markSlotApplied(due);
+    if (!isOriginMigrationPending()) {
+      persistUserPreferencesFrom(next);
+      markSlotApplied(due);
+    }
     return next;
   } catch (error) {
     captureError(error, { tags: { area: "appearance-schedule.launch" }, handled: true });
@@ -1830,6 +1838,8 @@ export type CrossMachineMachineLanes = {
   machineName: string;
   /** Remote-runtime target id used to address the machine. */
   targetId: string | null;
+  /** Account-directory machine key when known (for explicit deeplink ownership matching). */
+  accountMachineKey?: string | null;
   /** The machine's own project id for the repo the active tab is showing. */
   projectId: string | null;
   /** Complete call-routing target for this checkout, even without a project tab. */
@@ -2135,6 +2145,7 @@ export type AppState = {
     machineId: string;
     machineName: string;
     targetId?: string | null;
+    accountMachineKey?: string | null;
     projectId?: string | null;
     binding?: OpenProjectBinding | null;
     online?: boolean;
@@ -3258,10 +3269,13 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const priorFailedReads = reconnected ? 0 : previous?.failedReads ?? 0;
       const computerGone = entry.computerGone !== undefined ? entry.computerGone : previous?.computerGone === true;
       const heldStamps = previous ? unpublishedSyncStamps.get(machineId) : undefined;
+      const accountMachineKey =
+        entry.accountMachineKey !== undefined ? entry.accountMachineKey : previous?.accountMachineKey ?? null;
       const next: CrossMachineMachineLanes = {
         machineId,
         machineName: entry.machineName.trim() || previous?.machineName || machineId,
         targetId: entry.targetId !== undefined ? entry.targetId : previous?.targetId ?? null,
+        ...(accountMachineKey ? { accountMachineKey } : {}),
         projectId: entry.projectId !== undefined ? entry.projectId : previous?.projectId ?? null,
         binding,
         online,
@@ -3462,7 +3476,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       if (!change) return {};
       // Persist the painted base mode so the next launch paints it before the
       // OS is asked; the choice itself (`themeId`) does not change.
-      if (change.theme !== prev.theme) persistUserPreferencesFrom({ ...prev, theme: change.theme });
+      if (change.theme !== prev.theme && !isOriginMigrationPending()) {
+        persistUserPreferencesFrom({ ...prev, theme: change.theme });
+      }
       return change;
     }),
   setCodeBlockCopyButtonPosition: (position) =>
@@ -3505,7 +3521,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       // This is an auto-size, so it never sets userOverrodeChatFontSize.
       const target = normalizeChatFontSizePx(isLargeScreen ? 16 : DEFAULT_CHAT_FONT_SIZE_PX);
       if (target === prev.chatFontSizePx) return {};
-      persistUserPreferencesFrom({ ...prev, chatFontSizePx: target });
+      if (!isOriginMigrationPending()) {
+        persistUserPreferencesFrom({ ...prev, chatFontSizePx: target });
+      }
       return { chatFontSizePx: target };
     }),
   setChatUserMinimapEnabled: (enabled) =>

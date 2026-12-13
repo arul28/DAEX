@@ -4,6 +4,7 @@
 
 import type { DeeplinkEnvelope, DeeplinkOwnership } from "../deeplinks";
 import type { AppPackageChannel } from "../packageChannel";
+import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { UpdateTrack } from "../updateTrack";
 import type { AttentionItem } from "./attention";
 import type { ExternalSessionProvider } from "./externalSessions";
@@ -310,6 +311,13 @@ export type RecentlyInstalledUpdate = {
    * asked for it, so this machine skips the after-update "What's new".
    */
   requestedRemotely?: boolean;
+  /**
+   * True when the update was applied automatically (True Idle auto-apply,
+   * Install-on-Quit, or closed-app quiet Brain update). Stays quiet on launch
+   * instead of auto-opening What's New, showing a dismissible top-bar pill for
+   * 24 hours so the user can open What's New on demand.
+   */
+  automatic?: boolean;
   releaseNotesUrl: string | null;
   githubReleaseUrl: string | null;
   /**
@@ -457,7 +465,7 @@ export type AutoUpdatePreferences = {
 };
 
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
-  automaticInstall: false,
+  automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
 
@@ -465,6 +473,8 @@ export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
   /** Older brains may omit these fields; their updates use the existing in-app flow. */
   installMode?: "automatic" | "manual";
+  /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
+  automaticInstall?: boolean;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;
@@ -519,7 +529,26 @@ export type AutoUpdateSnapshot = {
    * no update feed (dev, Alpha) and on older snapshots.
    */
   latestByTrack?: AutoUpdateLatestByTrack;
+  /**
+   * What the downloading or ready update is: a signed renderer-only layer
+   * (applies with a window reload), a fast layer (Brain + Desktop code, a
+   * ~3 s relaunch), or a full app update. Absent on older snapshots = full.
+   */
+  updateKind?: AutoUpdateKind;
+  /** Bytes this update downloads (a fast layer is a few MB; null when unknown). */
+  downloadBytes?: number | null;
+  /** The signed fast layer this app runs now, for the Settings status line. */
+  activeFastLayer?: { version: string; appliedAt: number | null } | null;
 };
+
+export type AutoUpdateKind = "layer_renderer_only" | "layer_fast" | "full";
+
+/** True for a signed fast layer (renderer-only or fast), false for a full update or none. */
+export function isFastLayerUpdateKind(
+  kind: AutoUpdateKind | null | undefined,
+): kind is Exclude<AutoUpdateKind, "full"> {
+  return kind === "layer_renderer_only" || kind === "layer_fast";
+}
 
 export type AutoUpdateLatestByTrack = { stable: string | null; beta: string | null };
 
@@ -527,6 +556,18 @@ export type AutoUpdateTrackState = {
   selected: UpdateTrack;
   running: UpdateTrack;
   switching: UpdateTrack | null;
+  /** True when signed in and governed by the account-wide track (`PUT /updates/track`). */
+  accountManaged?: boolean;
+  /** Rollout ring reported by Traffic Cop (`founder`, `friends`, `default`, …). */
+  ring?: string | null;
+  /** Set when Traffic Cop paused rollouts for this track/ring (`503` / `policy.halted`). */
+  rolloutHalted?: { reason: string | null } | null;
+  /**
+   * Set when the account switched Beta → Stable while a local database's
+   * `DB_COMPAT_LEVEL` is still higher than Stable: holds safely on the current
+   * build until Stable catches up instead of erroring or downgrading unsafely.
+   */
+  compatHold?: { target: UpdateTrack; reason: string } | null;
 };
 
 /** Whether this computer may move to `target`, and if not, why (one sentence). */
@@ -612,6 +653,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   busyWithoutDetail?: boolean;
   /** Unsaved Monaco editor buffers open in desktop windows on this machine. */
   unsavedEditors?: number;
+  /** Voice dictation is recording in a desktop window on this machine. */
+  voiceDictationActive?: boolean;
 };
 
 /**
@@ -709,6 +752,11 @@ export type AppNavigationTarget =
       ownership?: DeeplinkOwnership | null;
       /** From a link: the account project (`ap_…`), with or without the pair. */
       accountProjectId?: string | null;
+      /**
+       * From a link with no pair: the computer that holds a chat no project
+       * owns (a personal or scout chat). Used like the pair's machine.
+       */
+      accountMachineKey?: string | null;
       /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
@@ -843,9 +891,13 @@ export type AppNavigationTarget =
       /** With `savedCopy`: the chat to open from its saved copy once the tab is open. */
       sessionId?: string | null;
       laneId?: string | null;
+      event?: number | null;
+      offset?: number | null;
       savedCopy?: boolean;
       /** With `savedCopy`: the chat's repository (`host/owner/name`), so a tab already showing it opens the chat in place. */
       projectKey?: string | null;
+      /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
+      accountMachineKey?: string | null;
     }
   | {
       kind: "files-external";
@@ -1036,9 +1088,16 @@ export type ProjectFindForRepoResult = {
   remote?: { targetId: string; projectId: string; machineName: string };
 } | null;
 
+export type { ProjectStarterTemplate };
+
 export type CreateProjectInput = {
   name: string;
   parentDir: string;
+  /**
+   * Absent means `blank`, which is all an older client ever asks for and all
+   * an older machine ever makes (it ignores the field).
+   */
+  template?: ProjectStarterTemplate;
 };
 
 export type CreateProjectResult = {

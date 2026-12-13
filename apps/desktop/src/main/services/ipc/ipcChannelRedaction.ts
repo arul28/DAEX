@@ -43,15 +43,21 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
   [IPC.providerInstancesLoginSubmitCode]: new Set(["code"]),
   [IPC.aiCliLoginSubmitCode]: new Set(["code"]),
   [IPC.cloudLaunchSignInCode]: new Set(["code"]),
+  [IPC.cloudSignInClaudeCode]: new Set(["code"]),
   // Both key-store channels carry the raw provider credential as `key`.
   // These entries are the ONLY thing redacting it: the generic guard below
   // does not treat a bare `key` as a secret, because it is the ordinary word
   // for a lookup key on channels that carry nothing sensitive.
   [IPC.aiStoreApiKey]: new Set(["key"]),
   [IPC.aiSetOpencodeProviderKey]: new Set(["key"]),
+  [IPC.cloudSignInSaveKey]: new Set(["key"]),
+  // MCP registry secrets carry the raw secret under `value`.
+  [IPC.mcpRegistrySetSecret]: new Set(["value"]),
   // Passwords & Secrets: a saved value travels inside `args` (`saveSecret`'s
   // value, `importSecrets`' entries). The trace keeps only the action name.
   [IPC.passwordsCall]: new Set(["args"]),
+  // App Store Connect: `connect` carries the .p8 private key inside `args`.
+  [IPC.appStoreConnectCall]: new Set(["args"]),
   // An answer can be a secret: the private secret card and every `isSecret`
   // question send their value here, under a generic word.
   [IPC.agentChatRespondToInput]: new Set(["answers", "responseText"]),
@@ -76,8 +82,13 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
  *
  * Lives here rather than in `registerIpc` so the contract has a test.
  */
-const SECRET_SUBSTRINGS = ["token", "secret", "password", "authorization"] as const;
-const SECRET_EXACT = ["apikey", "api_key", "pairingpin", "pairing_pin"] as const;
+const SECRET_SUBSTRINGS = ["token", "secret", "password", "authorization", "privatekey", "private_key"] as const;
+const SECRET_EXACT = ["apikey", "api_key", "pairingpin", "pairing_pin", "pin"] as const;
+
+/** Channels whose positional arguments are themselves raw secrets (e.g. a bare PIN string). */
+const IPC_REDACT_ALL_ARGS_CHANNELS: ReadonlySet<string> = new Set([
+  IPC.syncSetPin,
+]);
 
 export function shouldRedactIpcKey(key: string | undefined): boolean {
   if (!key) return false;
@@ -87,6 +98,9 @@ export function shouldRedactIpcKey(key: string | undefined): boolean {
 }
 
 export function redactIpcArgsForChannel(channel: string, args: unknown[]): unknown[] {
+  if (IPC_REDACT_ALL_ARGS_CHANNELS.has(channel)) {
+    return args.map(() => "[redacted]");
+  }
   const redactKeys = ipcChannelRedactionMap[channel];
   if (!redactKeys || redactKeys.size === 0) return args;
   return args.map((arg) => {
@@ -98,4 +112,144 @@ export function redactIpcArgsForChannel(channel: string, args: unknown[]): unkno
     }
     return out;
   });
+}
+
+const WEBHOOK_URL_RESULT_CHANNELS: ReadonlySet<string> = new Set([
+  IPC.automationsWebhookCreateEndpoint,
+  IPC.automationsWebhookGetEndpoint,
+  IPC.automationsWebhookRotateEndpoint,
+  IPC.automationsWebhookList,
+]);
+
+/**
+ * Channel-aware result redaction: strips secrets, credentials, PII, and signed
+ * URLs from IPC invoke results before they land in trace logs.
+ */
+export function redactIpcResultForChannel(channel: string, result: unknown): unknown {
+  if (channel === IPC.passwordsReveal) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    const record = result as Record<string, unknown>;
+    return "value" in record ? { ...record, value: "[redacted]" } : record;
+  }
+  if (channel === IPC.syncGetPin) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    const record = result as Record<string, unknown>;
+    return "pin" in record ? { ...record, pin: "[redacted]" } : record;
+  }
+  if (channel === IPC.transcriptionTranscribe) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    return {
+      ...(result as Record<string, unknown>),
+      raw: "[redacted]",
+      cleaned: "[redacted]",
+    };
+  }
+  // A lane share ticket opens one guest connection; it is never logged.
+  if (channel === IPC.laneShareGuestConnect) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    return { ...(result as Record<string, unknown>), ticket: "[redacted]" };
+  }
+  // A webhook URL carries its secret token: whoever has it can ring it.
+  if (WEBHOOK_URL_RESULT_CHANNELS.has(channel)) {
+    const hideUrl = (entry: unknown) => entry && typeof entry === "object" && !Array.isArray(entry) && "url" in entry
+      ? { ...(entry as Record<string, unknown>), url: "[redacted]" }
+      : entry;
+    return Array.isArray(result) ? result.map(hideUrl) : hideUrl(result);
+  }
+  // A signed media URL carries its own short-lived authorization: a trace
+  // that keeps it hands a private attachment to anyone who reads the log.
+  if (channel === IPC.prsResolveMedia) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return "src" in record ? { ...record, src: "[redacted]" } : record;
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (channel === IPC.accountStartLogin) {
+    return {
+      ...record,
+      sessionId: "[redacted]",
+      authorizeUrl: "[redacted]",
+    };
+  }
+  if (
+    channel === IPC.accountStatus
+    || channel === IPC.accountCancelLogin
+    || channel === IPC.accountSignOut
+    || channel === IPC.accountDelete
+  ) {
+    return {
+      ...record,
+      userId: "[redacted]",
+      email: "[redacted]",
+      name: "[redacted]",
+      imageUrl: "[redacted]",
+    };
+  }
+  if (channel === IPC.accountPollLogin) {
+    const authStatus = record.authStatus;
+    return {
+      ...record,
+      authStatus: authStatus && typeof authStatus === "object" && !Array.isArray(authStatus)
+        ? {
+            ...(authStatus as Record<string, unknown>),
+            userId: "[redacted]",
+            email: "[redacted]",
+            name: "[redacted]",
+            imageUrl: "[redacted]",
+          }
+        : authStatus,
+    };
+  }
+  if (channel === IPC.accountListMachines) {
+    return {
+      ...record,
+      machines: Array.isArray(record.machines)
+        ? record.machines.map((machine) => (
+            machine && typeof machine === "object" && !Array.isArray(machine)
+              ? {
+                  ...(machine as Record<string, unknown>),
+                  machineKey: "[redacted]",
+                  deviceId: "[redacted]",
+                  name: "[redacted]",
+                  reachableEndpoints: "[redacted]",
+                }
+              : machine
+          ))
+        : record.machines,
+    };
+  }
+  if (channel === IPC.accountPairMachine || channel === IPC.accountRenameMachine) {
+    return {
+      ...record,
+      targetId: "[redacted]",
+      machineKey: "[redacted]",
+      deviceId: "[redacted]",
+      name: "[redacted]",
+      customName: "[redacted]",
+    };
+  }
+  if (channel === IPC.attentionRenameDevice) {
+    return { ...record, customName: "[redacted]" };
+  }
+  if (channel === IPC.accountGetLocalMachineIdentity) {
+    return {
+      ...record,
+      machineKey: "[redacted]",
+      deviceId: "[redacted]",
+    };
+  }
+  if (
+    channel === IPC.accountRemoveMachine
+    || channel === IPC.accountWipeMachine
+    || channel === IPC.accountForgetMachine
+    || channel === IPC.accountUnforgetMachine
+    || channel === IPC.accountRemoveThisComputer
+  ) {
+    return {
+      ...record,
+      machineKey: "[redacted]",
+    };
+  }
+  return result;
 }

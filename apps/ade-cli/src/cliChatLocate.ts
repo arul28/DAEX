@@ -6,6 +6,7 @@ import { FREE_TEXT_VALUE_FLAGS } from "./cliMachineTargeting";
 import {
   CHAT_FALLBACK_VERBS,
   CLI_COMMAND_ALIASES,
+  CliUsageError,
   VALUE_CARRIER_FLAGS,
   asString,
   connectMachineRuntimeDaemon,
@@ -21,6 +22,9 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { isBotId } from "../../desktop/src/shared/types/bots";
+import { parseForeignCallerSessionId } from "../../desktop/src/shared/runtimeClientNames";
+import type { DeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
+import type { DeeplinkOwnershipHint } from "./commands/deeplinks";
 
 /* ──────────────────────────────────────────────────────────────────────────
    WHERE A CHAT LIVES — a chat id given without `--machine`.
@@ -117,6 +121,81 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
     id = readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args);
   }
   return id && /^[A-Za-z0-9_-]{8,128}$/.test(id) ? id : null;
+}
+
+/**
+ * A chat command given another machine's chat as this machine names it,
+ * `remote:<device>:<chat>` (what `$ADE_PARENT_CHAT_SESSION_ID` holds in a
+ * subagent started from another computer): the bare chat id, sent to that
+ * device with `--machine`, the same as typing both. Left as it was, no chat
+ * here has that id and the report went nowhere. A `remote:<device>:terminal`
+ * caller is a terminal, which takes no message: refused, naming why.
+ */
+export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
+  const target = chatTargetArgument(parsed);
+  if (!target?.value.startsWith("remote:")) return parsed;
+  const raw = target.value;
+  const foreign = parseForeignCallerSessionId(raw);
+  if (!foreign) {
+    throw new CliUsageError(`"${raw}" is not a chat id. A chat on another machine is remote:<machine>:<chat id>, or pass the chat id with --machine <name>.`);
+  }
+  if (!foreign.chatSessionId) {
+    throw new CliUsageError(`${raw} is a terminal on machine ${foreign.peerDeviceId}, not a chat, so it can't take a message.`);
+  }
+  if (parsed.options.allMachines) throw new CliUsageError(`${raw} names its machine; drop --all-machines.`);
+  const machine = parsed.options.machine?.trim();
+  if (machine && machine !== foreign.peerDeviceId) {
+    throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}, but --machine names ${machine}. Drop one.`);
+  }
+  // Only the argument that names the chat: a message text equal to the id
+  // stays the message.
+  const command = [...parsed.command];
+  command[target.index] = `${target.prefix}${foreign.chatSessionId}`;
+  return { command, options: { ...parsed.options, machine: foreign.peerDeviceId } };
+}
+
+/**
+ * Where a chat command's session id is in `parsed.command`, found the way
+ * `buildChatPlan` reads it (the subcommand, then `--session`/`--session-id`,
+ * else the first standalone positional) but by index: `prefix` is
+ * `--session=` for that form, else empty.
+ */
+function chatTargetArgument(parsed: ParsedCli): { index: number; value: string; prefix: string } | null {
+  const typed = parsed.command[0]?.toLowerCase() ?? "";
+  if ((CLI_COMMAND_ALIASES[typed] ?? typed) !== "chat") return null;
+  const rest = parsed.command.slice(1).map((token, at) => ({ token, index: at + 1 }));
+  // `firstPositional`: the subcommand.
+  const subAt = rest.findIndex(({ token }) => token !== "--" && !token.startsWith("-"));
+  if (subAt < 0 || !CHAT_ID_SUBCOMMANDS.has(rest[subAt]!.token.toLowerCase())) return null;
+  rest.splice(subAt, 1);
+  // `readValue(["--session", "--session-id"])`.
+  const names = ["--session", "--session-id"];
+  const flagAt = rest.findIndex(({ token }) => names.some((name) => token === name || token.startsWith(`${name}=`)));
+  if (flagAt >= 0) {
+    const flag = rest[flagAt]!;
+    if (flag.token.includes("=")) {
+      const eq = flag.token.indexOf("=");
+      return { index: flag.index, value: flag.token.slice(eq + 1), prefix: flag.token.slice(0, eq + 1) };
+    }
+    const value = rest[flagAt + 1];
+    return value ? { index: value.index, value: value.token, prefix: "" } : null;
+  }
+  // `firstStandalonePositional`.
+  let skipValue = false;
+  for (const entry of rest) {
+    if (entry.token === "--") return null;
+    if (skipValue) {
+      skipValue = false;
+      continue;
+    }
+    if (entry.token.startsWith("-")) {
+      const flagName = entry.token.includes("=") ? entry.token.slice(0, entry.token.indexOf("=")) : entry.token;
+      skipValue = !entry.token.includes("=") && VALUE_CARRIER_FLAGS.has(flagName);
+      continue;
+    }
+    return { index: entry.index, value: entry.token, prefix: "" };
+  }
+  return null;
 }
 
 type CacheEntry = { machineKey: string; machineName: string; at: number };
@@ -537,4 +616,58 @@ export function formatChatLocate(value: unknown): string {
     { fullColumns: ["next"] },
   );
   return `${table}\n${matches.length > 1 ? "\nThis id is on more than one machine; pass --machine <name>.\n" : ""}${unasked ? `${unasked}\n` : ""}`;
+}
+
+/** One place a chat lives, as a link tells places apart: its computer and its scope there. */
+function linkPlaceKey(match: ChatLocation, machineKey: string | null): string {
+  const where = machineKey ?? (match.isThisMachine ? "here" : match.machineName);
+  if (match.scope.kind === "project") return `${where}|project:${match.scope.projectId}`;
+  if (match.scope.kind === "bots") return `${where}|bots:${match.scope.botId ?? ""}`;
+  return `${where}|personal`;
+}
+
+/**
+ * Where a link to a chat the account found opens:
+ * - one place in a project: that computer and project (and its account project);
+ * - one place outside any project (a personal or scout chat): its computer
+ *   alone, which the app routes to;
+ * - copies in one account project on several computers: that account project,
+ *   whose copy the app picks;
+ * - else (not found, or really in two places) nothing, and the link opens
+ *   wherever it is clicked.
+ * The same place answered twice (this brain and a remembered copy) is one place.
+ */
+export function linkOwnershipForMatches(
+  matches: readonly ChatLocation[],
+  deps: {
+    localMachineKey: () => string | null;
+    accountProjectIdForCopy: (machineKey: string, projectId: string) => string | null;
+    localLinkOwnership: (projectRoot: string) => DeeplinkOwnership | null;
+  },
+): DeeplinkOwnership | DeeplinkOwnershipHint | null {
+  const machineKeyOf = (match: ChatLocation): string | null => (match.isThisMachine ? deps.localMachineKey() : match.machineKey);
+  const places = new Map<string, ChatLocation>();
+  for (const match of matches) {
+    const key = linkPlaceKey(match, machineKeyOf(match));
+    if (!places.has(key)) places.set(key, match);
+  }
+  const unique = [...places.values()];
+  if (unique.length === 1) {
+    const match = unique[0]!;
+    if (match.scope.kind !== "project") {
+      const accountMachineKey = machineKeyOf(match);
+      return accountMachineKey ? { kind: "machine", accountMachineKey } : null;
+    }
+    if (match.isThisMachine) return match.scope.rootPath ? deps.localLinkOwnership(match.scope.rootPath) : null;
+    if (!match.machineKey) return null;
+    const accountProjectId = deps.accountProjectIdForCopy(match.machineKey, match.scope.projectId);
+    return { accountMachineKey: match.machineKey, projectId: match.scope.projectId, ...(accountProjectId ? { accountProjectId } : {}) };
+  }
+  // Copies on several computers: one account project names them all.
+  const accountProjects = new Set(unique.map((match) => {
+    const machineKey = machineKeyOf(match);
+    return match.scope.kind === "project" && machineKey ? deps.accountProjectIdForCopy(machineKey, match.scope.projectId) : null;
+  }));
+  const [only] = [...accountProjects];
+  return accountProjects.size === 1 && only ? { kind: "account-project", accountProjectId: only } : null;
 }

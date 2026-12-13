@@ -180,6 +180,14 @@ actor ChatThreadEngine {
     // One consumer, so store writes land in the order the engine issued them.
     self.persistTask = Task.detached(priority: .utility) {
       for await op in stream {
+        if Task.isCancelled {
+          // Always resume any queued flush barrier so callers awaiting
+          // `flushPersistence()` never hang when a purge cancels writes.
+          if case .barrier(let continuation) = op {
+            continuation.resume()
+          }
+          continue
+        }
         switch op {
         case .barrier(let continuation):
           if let store { await store.flush() }

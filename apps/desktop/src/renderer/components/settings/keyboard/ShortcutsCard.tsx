@@ -26,6 +26,7 @@ import { SharedSettingsButton } from "../where/SharedSettingsButton";
 import { BindingCaps, KeyCaps } from "./keyboardParts";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
 
 /**
@@ -181,7 +182,15 @@ export function ShortcutsCard({
     commit(id, mode, binding);
   };
 
+  const pageShown = useProjectPageShown();
   useEffect(() => {
+    if (!pageShown) {
+      if (recording) {
+        setRecording(null);
+        setHeld([]);
+      }
+      return undefined;
+    }
     if (!recording) return undefined;
     const endCapture = beginKeyCapture();
     // The native menu would otherwise take ⌘W or ⌘N before this page sees
@@ -241,7 +250,7 @@ export function ShortcutsCard({
       void menu?.(false)?.catch?.(() => {});
     };
     // One capture session per recording target; platform and web never change.
-  }, [recording, platform, web]);
+  }, [pageShown, recording, platform, web]);
 
   const startRecording = (id: string, mode: Recording["mode"]) => {
     setPending(null);

@@ -76,6 +76,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { requirePin } from "../../state/repositoryScope";
 import { onAccountScopeChange } from "../../state/accountScopedStorage";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 type TokenType = "classic" | "fine-grained" | "unknown";
@@ -173,11 +174,12 @@ export function GitHubSection() {
       });
   }, []);
 
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     let cancelled = false;
     readStatus();
     Promise.resolve()
-      .then(() => window.ade.projectConfig.get(requirePin(pin)))
+      .then(() => window.ade.projectConfig.get(requirePin(pinRef.current)))
       .then((snapshot) => {
         if (cancelled) return;
         setTranscriptGistsEnabled(snapshot.effective.github?.prTranscriptGists?.enabled === true);
@@ -187,7 +189,7 @@ export function GitHubSection() {
     return () => {
       cancelled = true;
     };
-  }, [pin, readStatus]);
+  }, [pinKey, readStatus]);
 
   useEffect(() => {
     if (connectMode.loaded) void readStatus();
@@ -197,7 +199,9 @@ export function GitHubSection() {
   // is saved elsewhere), so read the status again when ADE comes back to the
   // front and when any surface reports a change. The reads are cached in the
   // main process for 30 seconds, so this costs little.
+  const pageShown = useProjectPageShown();
   useEffect(() => {
+    if (!pageShown) return undefined;
     const reload = () => { void readStatus(); };
     const onVisibility = () => {
       if (document.visibilityState === "visible") reload();
@@ -212,7 +216,7 @@ export function GitHubSection() {
       offStatus();
       offAccount();
     };
-  }, [pin?.key, readStatus]);
+  }, [pageShown, pin?.key, readStatus]);
 
   const handleSaveToken = () => {
     const token = githubTokenDraft.trim();

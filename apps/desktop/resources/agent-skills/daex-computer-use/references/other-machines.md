@@ -120,14 +120,7 @@ drive a device; other agents hand it work.
 
 ## DAEX Cloud iPhone
 
-`ios@cloud` is an iPhone in the cloud that runs for the DAEX account, so it works
-from any machine. `daex devices` lists it only when the account has it.
-
-```bash
-daex devices use ios@cloud       # this chat's iPhone, then the usual daex apple …
-daex apple status --text         # access, the minutes the credits have left, capabilities
-```
-
-`launch` and `test` build Xcode projects from your checkout there; for Expo,
-React Native or Flutter, `daex apple install --app <Simulator .app>`. It spends
-the account's credits, one a minute (`daex cloud status`). daex-apple has the rest.
+For any iOS/iPadOS work across local Macs, peer Macs, or the DAEX Cloud iPhone
+(`ios@cloud`), start with `daex apple plan preview --ask --text` so DAEX picks
+a free Mac when available and asks cleanly before spending credits. See
+**daex-apple** (`references/cloud-iphone.md`) and **daex-expo** for details.

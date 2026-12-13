@@ -1,0 +1,1022 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import Module from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
+
+import { pathIsWithinRoot } from "../../../../shared/pathContainment";
+import {
+  createLayerStore,
+  writeFileAtomicDurableSync,
+  type LayerStore,
+} from "./layerStore";
+import { normalizeSafeLayerRelativePath } from "./layerVerifier";
+import {
+  DEFAULT_LAYER_STRIKE_THRESHOLD,
+  LAYER_LAUNCH_MARKER_FILENAME,
+  LAYER_MARKER_SCHEMA_VERSION,
+  type LayerComponent,
+  type LayerEventSink,
+  type LayerLaunchMarker,
+  type LayerPublicKeySet,
+  type LayerRuntimeEnv,
+  type LayerTelemetryEvent,
+  type VerifiedLayerReader,
+} from "./types";
+
+/**
+ * Pure Node built-ins boot shim for signed JS layers.
+ *
+ * Security & reliability invariants:
+ * - Zero Electron or DAEX-specific imports; platform hooks (`relaunchAndExit`,
+ *   `getOsBootTimeMs`, `crashReferee`, `externalRescue`) are injected.
+ * - Loads verified JS bytes strictly from memory via `Module._compile(buf.toString("utf8"), filename)`
+ *   with `m.paths` locked ONLY to the shell's `app.asar/node_modules` (and
+ *   `app.asar.unpacked/node_modules`), never searching `~/.daex/node_modules`
+ *   or `~/node_modules` or `NODE_PATH`.
+ * - Relative `require("./...")` inside a layer resolves exclusively through the
+ *   signed `VerifiedLayerReader` (eliminating TOCTOU and symlink attacks).
+ * - Owns 2-strike pre-window JS layer health via one unified launch marker keyed
+ *   by `${shellVersion}#${layerId ?? "builtin"}`. No native crash dump is
+ *   required for JS layer strikes; OS reboots and `cleanQuit` are ignored.
+ * - Never falls back to built-in inside the same process after compiling a layer
+ *   throws: records a strike and invokes `relaunchAndExit()`.
+ */
+
+export type BootRuntimeHooks = {
+  stopService?: () => Promise<{ ok: boolean; message?: string }>;
+  onMarkHealthy?: () => void;
+  onCleanQuit?: () => void;
+};
+
+export type DaexBootHandle = {
+  readonly component: LayerComponent;
+  readonly layerId: string | null;
+  readonly layerSeq: number | null;
+  readonly effectiveVersion: string;
+  readonly shellVersion: string;
+  readonly isBuiltin: boolean;
+  readonly markerKey: string;
+  readonly fallbackFrom: string | null;
+  readonly fallbackReason: string | null;
+  readonly store: LayerStore;
+  markHealthy: () => void;
+  reportCleanQuit: () => void;
+  getVerifiedReader: (layerName?: string) => VerifiedLayerReader | null;
+  /**
+   * Reader the `daex-ui://` protocol serves renderer assets from: a verified
+   * renderer-only layer swapped in at runtime, else the boot layer's reader.
+   */
+  getRendererReader: () => VerifiedLayerReader | null;
+  /** Swaps renderer assets to another verified layer reader (renderer-only fast update). */
+  setRendererReader: (reader: VerifiedLayerReader | null) => void;
+  setRuntimeHooks: (hooks: BootRuntimeHooks) => void;
+  getRuntimeHooks: () => BootRuntimeHooks;
+  /** Attached by the Desktop boot-shim adapter (`bootShimEntry.ts`) for unified crash referee ownership. */
+  crashReferee: unknown;
+  /** Attached by the Desktop boot-shim adapter (`bootShimEntry.ts`) for external rescue rollback. */
+  externalRescue: unknown;
+  /** Immutable `layer-exec.cjs` path for routing worker forks through signature verification. */
+  layerExecPath?: string | null;
+  /** Immutable built-in worker directories (outside any writable layer dir) for fallback execution. */
+  builtinWorkerDirs?: readonly string[];
+  /** Resolved `<adeHome>/layers` root directory so forked workers use the parent's store even under filtered env. */
+  layersRootDir?: string;
+  /**
+   * Populated when Step 1 just quarantined the prior launch's layer before
+   * `beginUnifiedCrashReferee` ran, so the crash referee can still inspect
+   * native dumps for that failed launch and escalate matching crashes across 2+
+   * layers to shell rollback.
+   */
+  readonly priorQuarantinedBoot: {
+    layerId: string;
+    startedAtMs: number;
+    osBootTimeMs: number;
+    pid: number;
+  } | null;
+  /**
+   * Handles a native crash recorded on the active boot key.
+   * Quarantines a non-built-in layer first; returns `{ escalateToShellRollback: true }`
+   * only for built-in crashes or matching crash signatures across 2+ distinct layers.
+   */
+  evaluateNativeCrashEscalation: (args: {
+    layerId: string | null;
+    crashSignature?: string | null;
+  }) => {
+    quarantinedLayerId: string | null;
+    escalateToShellRollback: boolean;
+    reason: string;
+  };
+  drainBootEvents: () => LayerTelemetryEvent[];
+};
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __daexBoot: DaexBootHandle | undefined;
+}
+
+export function bootMarkerKey(shellVersion: string, layerId: string | null): string {
+  return `${shellVersion.trim()}#${layerId ?? "builtin"}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseLaunchMarker(raw: string): LayerLaunchMarker | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || parsed.schema !== LAYER_MARKER_SCHEMA_VERSION) return null;
+  const key = typeof parsed.key === "string" && parsed.key.trim() ? parsed.key.trim() : null;
+  const shellVersion = typeof parsed.shellVersion === "string" && parsed.shellVersion.trim()
+    ? parsed.shellVersion.trim()
+    : null;
+  const effectiveVersion = typeof parsed.effectiveVersion === "string" && parsed.effectiveVersion.trim()
+    ? parsed.effectiveVersion.trim()
+    : null;
+  const layerId = typeof parsed.layerId === "string" && parsed.layerId.trim()
+    ? parsed.layerId.trim()
+    : parsed.layerId === null
+      ? null
+      : null;
+  if (!key || !shellVersion || !effectiveVersion) return null;
+  if (typeof parsed.startedAtMs !== "number" || !Number.isFinite(parsed.startedAtMs)) return null;
+  if (typeof parsed.osBootTimeMs !== "number" || !Number.isFinite(parsed.osBootTimeMs)) return null;
+  if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+  if (typeof parsed.healthy !== "boolean" || typeof parsed.cleanQuit !== "boolean") return null;
+  return {
+    schema: LAYER_MARKER_SCHEMA_VERSION,
+    key,
+    layerId,
+    shellVersion,
+    effectiveVersion,
+    startedAtMs: parsed.startedAtMs,
+    osBootTimeMs: parsed.osBootTimeMs,
+    pid: parsed.pid,
+    healthy: parsed.healthy,
+    healthyAtMs: typeof parsed.healthyAtMs === "number" && Number.isFinite(parsed.healthyAtMs)
+      ? parsed.healthyAtMs
+      : null,
+    cleanQuit: parsed.cleanQuit,
+    ...(typeof parsed.launchId === "string" && parsed.launchId.trim()
+      ? { launchId: parsed.launchId.trim() }
+      : {}),
+    strikeRecorded: parsed.strikeRecorded === true,
+  };
+}
+
+export function readLayerLaunchMarker(markerPath: string): LayerLaunchMarker | null {
+  try {
+    return parseLaunchMarker(fs.readFileSync(markerPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function defaultOsBootTimeMs(nowMs: () => number): number {
+  const now = nowMs();
+  const uptime = os.uptime();
+  if (!Number.isFinite(now) || !Number.isFinite(uptime) || uptime < 0) return 0;
+  return Math.floor(now - uptime * 1000);
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+function stripShebangAndBom(content: string): string {
+  let code = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  if (code.startsWith("#!")) {
+    const nl = code.indexOf("\n");
+    code = nl === -1 ? "" : code.slice(nl);
+  }
+  return code;
+}
+
+type NodeModuleInternals = {
+  _findPath?: (request: string, paths: string[], isMain: boolean) => string | false;
+  isBuiltin?: (specifier: string) => boolean;
+  builtinModules?: string[];
+  registerHooks?: (hooks: {
+    resolve?: (
+      specifier: string,
+      context: { parentURL?: string },
+      nextResolve: (specifier: string, context?: { parentURL?: string }) => unknown,
+    ) => unknown;
+  }) => { deregister?: () => void };
+};
+
+const moduleInternals = Module as unknown as NodeModuleInternals;
+const LAYER_VM_SENTINEL = "__daex_verified_layer__";
+const dynamicImportLockedPathsByToken = new Map<string, readonly string[]>();
+let dynamicImportHookInstalled = false;
+
+function ensureLockedDynamicImportHook(): void {
+  if (dynamicImportHookInstalled) return;
+  if (typeof moduleInternals.registerHooks !== "function") return;
+  dynamicImportHookInstalled = true;
+  moduleInternals.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const parentUrl = context?.parentURL;
+      if (!parentUrl || !parentUrl.includes(`/${LAYER_VM_SENTINEL}/`)) {
+        return nextResolve(specifier, context);
+      }
+      const marker = `/${LAYER_VM_SENTINEL}/`;
+      const markerIdx = parentUrl.indexOf(marker);
+      const afterMarker = parentUrl.slice(markerIdx + marker.length);
+      const token = afterMarker.split("/")[0] ?? "";
+      const lockedPaths = dynamicImportLockedPathsByToken.get(token);
+      if (!lockedPaths) {
+        return nextResolve(specifier, context);
+      }
+      if (specifier === "electron" || isNodeBuiltinSpecifier(specifier)) {
+        return nextResolve(specifier, context);
+      }
+      if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+        const err = new Error(`Refused relative dynamic import outside VerifiedLayerReader: '${specifier}'`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      if (isAbsoluteOrDriveSpecifier(specifier)) {
+        if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
+          return { url: pathToFileURL(specifier).href, shortCircuit: true };
+        }
+        const err = new Error(`Refused absolute dynamic import outside locked shell node_modules: '${specifier}'`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
+      if (!resolvedExternal) {
+        const err = new Error(`Cannot dynamically import '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
+    },
+  });
+}
+
+function isAbsoluteOrDriveSpecifier(specifier: string): boolean {
+  return (
+    path.isAbsolute(specifier)
+    || /^[A-Za-z]:/.test(specifier)
+    || specifier.startsWith("\\\\")
+    || specifier.startsWith("//")
+    || specifier.toLowerCase().startsWith("file:")
+  );
+}
+
+function isNodeBuiltinSpecifier(specifier: string): boolean {
+  if (specifier.startsWith("node:")) return true;
+  if (typeof moduleInternals.isBuiltin === "function") {
+    return moduleInternals.isBuiltin(specifier);
+  }
+  return Array.isArray(moduleInternals.builtinModules) && moduleInternals.builtinModules.includes(specifier);
+}
+
+function canonicalizePathBestEffort(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  try {
+    return (fs.realpathSync.native ?? fs.realpathSync)(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathInsideAllowedRoots(
+  candidate: string,
+  allowedRoots: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (candidate.toLowerCase().startsWith("file:") || /^[A-Za-z]:(?![\\/])/.test(candidate)) {
+    return false;
+  }
+  const resolvedCandidate = canonicalizePathBestEffort(candidate);
+  for (const root of allowedRoots) {
+    const resolvedRoot = canonicalizePathBestEffort(root);
+    if (pathIsWithinRoot(resolvedRoot, resolvedCandidate, platform)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveRelativeInReader(
+  reader: VerifiedLayerReader,
+  fromRelPath: string,
+  specifier: string,
+): string | null {
+  const fromDir = path.posix.dirname(fromRelPath);
+  const joined = path.posix.normalize(path.posix.join(fromDir === "." ? "" : fromDir, specifier));
+  const candidates = [
+    joined,
+    `${joined}.cjs`,
+    `${joined}.js`,
+    `${joined}.json`,
+    `${joined}/index.cjs`,
+    `${joined}/index.js`,
+  ];
+  for (const candidate of candidates) {
+    const safe = normalizeSafeLayerRelativePath(candidate);
+    if (safe && reader.hasFile(safe)) return safe;
+  }
+  return null;
+}
+
+function resolveLockedExternalModule(
+  specifier: string,
+  allowedNodeModulesPaths: readonly string[],
+): string | null {
+  if (allowedNodeModulesPaths.length === 0) return null;
+  if (typeof moduleInternals._findPath === "function") {
+    // `_findPath` searches ONLY the exact directories in `allowedNodeModulesPaths`
+    // without walking up ancestor directories (`~/node_modules`, `~/.daex/node_modules`)
+    // and without consulting `NODE_PATH`.
+    const found = moduleInternals._findPath(specifier, [...allowedNodeModulesPaths], false);
+    if (typeof found === "string" && found.length > 0 && isPathInsideAllowedRoots(found, allowedNodeModulesPaths)) {
+      return found;
+    }
+    return null;
+  }
+  // Fallback if Node ever removes `_findPath`: use createRequire with strict root containment.
+  for (const root of allowedNodeModulesPaths) {
+    try {
+      const anchor = path.join(root, "__daex_layer_resolve__.cjs");
+      const resolved = Module.createRequire(anchor).resolve(specifier, { paths: [root] });
+      if (isPathInsideAllowedRoots(resolved, [root])) {
+        return resolved;
+      }
+    } catch {
+      // Try next allowed root.
+    }
+  }
+  return null;
+}
+
+export type LoadVerifiedModuleOptions = {
+  reader: VerifiedLayerReader;
+  entryRelPath: string;
+  /** Strictly locked `node_modules` directories (ONLY shell `app.asar/node_modules` & `.unpacked/node_modules`). */
+  allowedNodeModulesPaths: readonly string[];
+  /** Optional base filename root for stack traces; defaults to `reader.dir`. */
+  virtualBaseDir?: string;
+  /** Injectable host require for built-ins/electron/locked externals (defaults to `Module.createRequire`). */
+  hostRequire?: NodeRequire;
+};
+
+/**
+ * Loads and executes a signed JS module strictly from verified memory `Buffer`s
+ * returned by `VerifiedLayerReader`:
+ * - Explicitly locks `m.paths` to `allowedNodeModulesPaths` ONLY.
+ * - Routes relative `require("./...")` through `VerifiedLayerReader` (zero TOCTOU).
+ * - Resolves bare package specifiers strictly inside `allowedNodeModulesPaths`
+ *   so planted `~/.daex/node_modules` or `~/node_modules` packages are NEVER loaded.
+ */
+export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions): {
+  exports: unknown;
+  module: NodeModule;
+} {
+  const lockedPaths = options.allowedNodeModulesPaths
+    .map((p) => path.resolve(p))
+    .filter((p) => p.length > 0);
+  const virtualBase = options.virtualBaseDir ?? options.reader.dir;
+  const hostRequire = options.hostRequire ?? Module.createRequire(path.join(virtualBase, "__daex_host__.cjs"));
+  const moduleCache = new Map<string, NodeModule>();
+  const layerToken = crypto.randomBytes(8).toString("hex");
+  dynamicImportLockedPathsByToken.set(layerToken, lockedPaths);
+  ensureLockedDynamicImportHook();
+
+  const loadRel = (relPath: string, parentModule: NodeModule | undefined): NodeModule => {
+    const safeRel = normalizeSafeLayerRelativePath(relPath);
+    if (!safeRel) {
+      throw new Error(`Refused unsafe layer module path: ${relPath}`);
+    }
+    const cached = moduleCache.get(safeRel);
+    if (cached) return cached;
+
+    const verifiedBuf = options.reader.readFile(safeRel);
+    const virtualFilename = path.join(virtualBase, ...safeRel.split("/"));
+    const mod = new Module(virtualFilename, parentModule as Module | undefined);
+    mod.filename = virtualFilename;
+    // CRITICAL SECURITY REQUIREMENT: pin `m.paths` strictly to shell `app.asar/node_modules`.
+    mod.paths = [...lockedPaths];
+
+    if (safeRel.endsWith(".json")) {
+      mod.exports = JSON.parse(verifiedBuf.toString("utf8"));
+      mod.loaded = true;
+      moduleCache.set(safeRel, mod);
+      return mod;
+    }
+
+    const lockedRequire = ((specifier: string): unknown => {
+      if (typeof specifier !== "string" || specifier.length === 0) {
+        throw new Error("Module specifier must be a non-empty string.");
+      }
+      // Relative requires stay strictly inside the signed verified reader.
+      if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+        const resolvedRel = resolveRelativeInReader(options.reader, safeRel, specifier);
+        if (!resolvedRel) {
+          const err = new Error(`Cannot find verified layer module '${specifier}' from '${safeRel}'`) as NodeJS.ErrnoException;
+          err.code = "MODULE_NOT_FOUND";
+          throw err;
+        }
+        return loadRel(resolvedRel, mod).exports;
+      }
+      // Built-in Node modules and Electron runtime module.
+      if (specifier === "electron" || isNodeBuiltinSpecifier(specifier)) {
+        return hostRequire(specifier);
+      }
+      // Refuse absolute, UNC, file: URL, or Windows-drive requires from inside a layer unless inside locked roots.
+      if (isAbsoluteOrDriveSpecifier(specifier)) {
+        if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
+          return hostRequire(specifier);
+        }
+        const err = new Error(`Refused absolute module require outside shell node_modules: '${specifier}'`) as NodeJS.ErrnoException;
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      // Bare external packages MUST resolve strictly inside `allowedNodeModulesPaths`.
+      const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
+      if (!resolvedExternal) {
+        const err = new Error(`Cannot find module '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      return hostRequire(resolvedExternal);
+    }) as NodeRequire;
+
+    const resolveFn = ((request: string): string => {
+      if (request.startsWith("./") || request.startsWith("../") || request === "." || request === "..") {
+        const resolvedRel = resolveRelativeInReader(options.reader, safeRel, request);
+        if (!resolvedRel) {
+          const err = new Error(`Cannot resolve verified layer module '${request}'`) as NodeJS.ErrnoException;
+          err.code = "MODULE_NOT_FOUND";
+          throw err;
+        }
+        return path.join(virtualBase, ...resolvedRel.split("/"));
+      }
+      if (request === "electron" || isNodeBuiltinSpecifier(request)) {
+        return request;
+      }
+      if (isAbsoluteOrDriveSpecifier(request)) {
+        if (isPathInsideAllowedRoots(request, lockedPaths)) {
+          return hostRequire.resolve(request);
+        }
+        const err = new Error(`Refused absolute module resolve outside shell node_modules: '${request}'`) as NodeJS.ErrnoException;
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      const resolvedExternal = resolveLockedExternalModule(request, lockedPaths);
+      if (!resolvedExternal) {
+        const err = new Error(`Cannot resolve module '${request}' within locked shell node_modules`) as NodeJS.ErrnoException;
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      return resolvedExternal;
+    }) as NodeRequire["resolve"];
+    resolveFn.paths = () => [...lockedPaths];
+    lockedRequire.resolve = resolveFn;
+
+    lockedRequire.cache = hostRequire.cache;
+    lockedRequire.extensions = hostRequire.extensions;
+    lockedRequire.main = mod;
+
+    mod.require = lockedRequire;
+    moduleCache.set(safeRel, mod);
+
+    // Compile strictly via `vm.runInThisContext(Module.wrap(...))` and pass our
+    // exact `lockedRequire` directly — `Module.prototype._compile` constructs a
+    // fresh `makeRequireFunction(mod)` whose `require.resolve` bypasses
+    // `mod.require.resolve` and hits the filesystem directly.
+    // Anchor the VM script filename under a virtual sentinel path paired with
+    // `USE_MAIN_CONTEXT_DEFAULT_LOADER` + our scoped `Module.registerHooks`
+    // resolver so dynamic `import("node:stream")` and shell-locked packages work
+    // without `--experimental-vm-modules` while planted `~/node_modules` or
+    // `<layerDir>/node_modules` packages are strictly refused.
+    const wrappedSource = Module.wrap(stripShebangAndBom(verifiedBuf.toString("utf8")));
+    const vmRoot = path.parse(lockedPaths[0] ?? virtualBase).root;
+    const vmCompileFilename = path.join(vmRoot, LAYER_VM_SENTINEL, layerToken, ...safeRel.split("/"));
+    const defaultLoader = (vm as unknown as { constants?: { USE_MAIN_CONTEXT_DEFAULT_LOADER?: unknown } })
+      .constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+    try {
+      const vmOptions: Record<string, unknown> = {
+        filename: vmCompileFilename,
+        lineOffset: 0,
+        displayErrors: true,
+      };
+      if (defaultLoader !== undefined) {
+        vmOptions.importModuleDynamically = defaultLoader;
+      }
+      const compiledWrapper = vm.runInThisContext(
+        wrappedSource,
+        vmOptions as vm.RunningScriptOptions,
+      ) as (
+        exports: unknown,
+        require: NodeRequire,
+        module: NodeModule,
+        __filename: string,
+        __dirname: string,
+      ) => void;
+      compiledWrapper.call(
+        mod.exports,
+        mod.exports,
+        lockedRequire,
+        mod,
+        virtualFilename,
+        path.dirname(virtualFilename),
+      );
+      mod.loaded = true;
+    } catch (error) {
+      moduleCache.delete(safeRel);
+      throw error;
+    }
+    return mod;
+  };
+
+  const entryModule = loadRel(options.entryRelPath, undefined);
+  return { exports: entryModule.exports, module: entryModule };
+}
+
+export type RunBootShimOptions = {
+  component?: LayerComponent;
+  layersRootDir: string;
+  keySet: LayerPublicKeySet | null | undefined;
+  runtimeEnv: LayerRuntimeEnv;
+  /** Default relative entry inside a verified layer (e.g. `"main.cjs"` or `"cli.cjs"`). */
+  defaultEntryRelPath: string;
+  /** Strictly locked `node_modules` directories (ONLY shell `app.asar/node_modules` & `.unpacked/node_modules`). */
+  allowedNodeModulesPaths: readonly string[];
+  /** Loader invoked when running the immutable built-in bundle. */
+  loadBuiltin: () => unknown;
+  /**
+   * Called when a verified layer throws during `_compile` or pre-healthy
+   * `uncaughtException`. MUST relaunch and exit (`app.relaunch(); app.exit(1)`)
+   * rather than falling back in the same process!
+   */
+  relaunchAndExit: (info: { layerId: string; strikes: number; quarantined: boolean; error: unknown }) => void;
+  strikeThreshold?: number;
+  pid?: number;
+  isPidAlive?: (pid: number) => boolean;
+  nowMs?: () => number;
+  getOsBootTimeMs?: () => number;
+  hostRequire?: NodeRequire;
+  onEvent?: LayerEventSink;
+  /** Set `globalThis.__daexBoot` (default true). Tests can disable to isolate global state. */
+  attachGlobal?: boolean;
+  /** Install pre-healthy `process.on("uncaughtException")` guard (default true). */
+  registerUncaughtGuard?: boolean;
+  /** Immutable `layer-exec.cjs` path for routing worker forks through signature verification. */
+  layerExecPath?: string | null;
+  /** Immutable built-in worker directories (outside any writable layer dir) for fallback execution. */
+  builtinWorkerDirs?: readonly string[];
+};
+
+export type RunBootShimResult = {
+  handle: DaexBootHandle;
+  relaunched: boolean;
+  exports: unknown;
+};
+
+/**
+ * Executes the pre-window boot shim lifecycle:
+ * 1. Evaluates the previous unified launch marker for pre-window JS layer failures
+ *    (2-strike quarantine -> fallback to `previousGood` -> `builtin`).
+ * 2. Resolves the active verified layer (fail-closed when keys are empty).
+ * 3. Writes the new unified launch marker (`healthy: false, cleanQuit: false`).
+ * 4. Exposes `globalThis.__daexBoot`.
+ * 5. Loads either the verified layer from memory (with locked `m.paths` and
+ *    relaunch-on-error) or the immutable built-in bundle.
+ */
+export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
+  const component: LayerComponent = options.component ?? "desktop";
+  const nowMs = options.nowMs ?? Date.now;
+  const getOsBootTimeMs = options.getOsBootTimeMs ?? (() => defaultOsBootTimeMs(nowMs));
+  const pid = options.pid ?? process.pid;
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const strikeThreshold = Math.max(1, Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
+
+  const bootEvents: LayerTelemetryEvent[] = [];
+  const emitEvent: LayerEventSink = (event) => {
+    bootEvents.push(event);
+    options.onEvent?.(event);
+  };
+
+  const store = createLayerStore({
+    layersRootDir: options.layersRootDir,
+    component,
+    nowMs,
+    onEvent: emitEvent,
+  });
+
+  // Replay any early pre-window telemetry events (e.g. compile-time quarantine
+  // / relaunch) persisted by the previous launch before it exited.
+  const pendingEventsPath = path.join(store.componentDir, ".pending-boot-events.json");
+  try {
+    const rawPending = fs.readFileSync(pendingEventsPath, "utf8");
+    const parsedPending = JSON.parse(rawPending) as unknown;
+    if (Array.isArray(parsedPending)) {
+      for (const item of parsedPending) {
+        if (isPlainObject(item) && typeof item.kind === "string" && typeof item.reason === "string") {
+          bootEvents.push(item as LayerTelemetryEvent);
+        }
+      }
+    }
+    try {
+      fs.unlinkSync(pendingEventsPath);
+    } catch {
+      // Best-effort cleanup.
+    }
+  } catch {
+    // No pending events file or unreadable.
+  }
+
+  const markerPath = path.join(store.componentDir, LAYER_LAUNCH_MARKER_FILENAME);
+  const currentOsBootTimeMs = getOsBootTimeMs();
+
+  // Step 1: Evaluate prior launch marker for pre-window JS layer crash (no native dump required!).
+  // Guard against secondary launches (double-click, deeplink) while a primary instance is still
+  // alive: if `priorMarker.pid` is another still-running process on the same OS boot, do NOT
+  // record a false strike and do NOT overwrite or clobber the primary's launch marker.
+  let priorBootFallbackFrom: string | null = null;
+  let priorBootFallbackReason: string | null = null;
+  let priorQuarantinedBoot: DaexBootHandle["priorQuarantinedBoot"] = null;
+  const priorMarker = readLayerLaunchMarker(markerPath);
+  const priorProcessStillAlive = Boolean(
+    priorMarker
+    && priorMarker.pid !== pid
+    && Number.isFinite(currentOsBootTimeMs)
+    && priorMarker.startedAtMs >= currentOsBootTimeMs
+    && isPidAlive(priorMarker.pid),
+  );
+  const ownsLaunchMarker = !priorProcessStillAlive;
+  let skipLayerIdDueToStrikeFailure: string | null = null;
+  if (
+    ownsLaunchMarker
+    && priorMarker
+    && priorMarker.layerId !== null
+    && priorMarker.shellVersion === options.runtimeEnv.shellVersion
+    && !priorMarker.healthy
+    && !priorMarker.cleanQuit
+    && !priorMarker.strikeRecorded
+    && Number.isFinite(currentOsBootTimeMs)
+    && priorMarker.startedAtMs >= currentOsBootTimeMs
+  ) {
+    try {
+      const strikeOutcome = store.recordStrike(priorMarker.layerId, "pre_window_boot_failure", {
+        strikeThreshold,
+        launchId: priorMarker.launchId ?? null,
+      });
+      if (strikeOutcome.quarantined) {
+        priorBootFallbackFrom = priorMarker.layerId;
+        priorBootFallbackReason = "pre_window_boot_failure";
+        priorQuarantinedBoot = {
+          layerId: priorMarker.layerId,
+          startedAtMs: priorMarker.startedAtMs,
+          osBootTimeMs: priorMarker.osBootTimeMs,
+          pid: priorMarker.pid,
+        };
+        emitEvent({
+          kind: "layer_boot_fallback",
+          component,
+          layerId: priorMarker.layerId,
+          reason: "pre_window_boot_failure",
+          strikes: strikeOutcome.strikes,
+          fallbackTarget: strikeOutcome.nextCurrent ? "previous_good" : "builtin",
+        });
+      }
+    } catch {
+      // If state.json is temporarily locked or unwritable, never abort boot
+      // selection — skip the failing layer for this launch so recovery falls
+      // back cleanly to builtin instead of crash-looping.
+      skipLayerIdDueToStrikeFailure = priorMarker.layerId;
+      priorBootFallbackFrom = priorMarker.layerId;
+      priorBootFallbackReason = "strike_persist_failed";
+      emitEvent({
+        kind: "layer_boot_fallback",
+        component,
+        layerId: priorMarker.layerId,
+        reason: "strike_persist_failed",
+        fallbackTarget: "builtin",
+      });
+    }
+  }
+
+  // Step 2: Resolve active verified layer (fails closed to builtin when keys empty or verification fails).
+  const rawResolved = store.resolveActive({
+    keySet: options.keySet,
+    runtimeEnv: options.runtimeEnv,
+  });
+  const resolved = skipLayerIdDueToStrikeFailure
+    && rawResolved.kind === "layer"
+    && rawResolved.layerId === skipLayerIdDueToStrikeFailure
+    ? {
+        kind: "builtin" as const,
+        reason: "strike_persist_failed",
+        fallbackFrom: skipLayerIdDueToStrikeFailure,
+      }
+    : rawResolved;
+
+  const activeLayerId = resolved.kind === "layer" ? resolved.layerId : null;
+  const activeLayerSeq = resolved.kind === "layer" ? resolved.manifest.seq : null;
+  const activeLayerMinSeq = resolved.kind === "layer" ? resolved.manifest.minSeq : undefined;
+  const effectiveVersion = resolved.kind === "layer"
+    ? resolved.manifest.version
+    : options.runtimeEnv.shellVersion;
+  const verifiedReader = resolved.kind === "layer" ? resolved.reader : null;
+  const markerKey = bootMarkerKey(options.runtimeEnv.shellVersion, activeLayerId);
+
+  // Step 3: Write unified launch marker atomically before loading any JS bundle
+  // (skipped when another live instance already owns the launch marker).
+  let currentMarker: LayerLaunchMarker = {
+    schema: LAYER_MARKER_SCHEMA_VERSION,
+    key: markerKey,
+    layerId: activeLayerId,
+    shellVersion: options.runtimeEnv.shellVersion,
+    effectiveVersion,
+    startedAtMs: nowMs(),
+    osBootTimeMs: Number.isFinite(currentOsBootTimeMs) ? currentOsBootTimeMs : 0,
+    pid,
+    healthy: false,
+    healthyAtMs: null,
+    cleanQuit: false,
+    launchId: crypto.randomBytes(8).toString("hex"),
+    strikeRecorded: false,
+  };
+  if (ownsLaunchMarker) {
+    try {
+      writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+    } catch {
+      // Non-fatal: failing to persist a marker must never brick launch.
+    }
+  }
+
+  let runtimeHooks: BootRuntimeHooks = {};
+  let isHealthy = false;
+  let floorPersisted = false;
+  let relaunchTriggered = false;
+  let earlyUncaughtListener: ((error: Error) => void) | null = null;
+
+  const detachEarlyUncaughtListener = (): void => {
+    if (earlyUncaughtListener) {
+      process.removeListener("uncaughtException", earlyUncaughtListener);
+      earlyUncaughtListener = null;
+    }
+  };
+
+  const triggerLayerFailureRelaunch = (error: unknown, reason: string): void => {
+    if (relaunchTriggered || !activeLayerId) return;
+    relaunchTriggered = true;
+    detachEarlyUncaughtListener();
+    let strikes = 1;
+    let quarantined = false;
+    let nextCurrent: string | null = null;
+    let strikeSaved = false;
+    try {
+      const outcome = store.recordStrike(activeLayerId, reason, {
+        strikeThreshold,
+        launchId: currentMarker.launchId ?? null,
+      });
+      strikes = outcome.strikes;
+      quarantined = outcome.quarantined;
+      nextCurrent = outcome.nextCurrent;
+      strikeSaved = outcome.persisted;
+    } catch {
+      // Preserve the original entry error and still relaunch; leave
+      // `strikeRecorded: false` on the marker so the next launch's Step 1
+      // records the strike (or skips the layer if persistence is still failing).
+    }
+    if (strikeSaved) {
+      currentMarker = {
+        ...currentMarker,
+        strikeRecorded: true,
+      };
+      if (ownsLaunchMarker) {
+        try {
+          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+        } catch {
+          // Safe: `lastLaunchId` in `state.json` deduplicates if Step 1 replays this marker.
+        }
+      }
+    }
+    emitEvent({
+      kind: "shim_relaunch",
+      component,
+      layerId: activeLayerId,
+      reason,
+      strikes,
+      fallbackTarget: quarantined
+        ? (nextCurrent ? "previous_good" : "builtin")
+        : null,
+    });
+    // Persist pending telemetry events (including compile-time quarantines)
+    // across relaunch so the recovered launch's `main.ts` delivers them to
+    // Sentry and PostHog.
+    if (bootEvents.length > 0) {
+      try {
+        writeFileAtomicDurableSync(pendingEventsPath, `${JSON.stringify(bootEvents.slice(-32))}\n`);
+      } catch {
+        // Best-effort telemetry persistence before exit.
+      }
+    }
+    // NEVER fall back in the same process: ipcMain.handle and protocol.registerSchemesAsPrivileged are single-shot!
+    options.relaunchAndExit({
+      layerId: activeLayerId,
+      strikes,
+      quarantined,
+      error,
+    });
+  };
+
+  let rendererReaderOverride: VerifiedLayerReader | null = null;
+  const handle: DaexBootHandle = {
+    component,
+    layerId: activeLayerId,
+    layerSeq: activeLayerSeq,
+    effectiveVersion,
+    shellVersion: options.runtimeEnv.shellVersion,
+    isBuiltin: activeLayerId === null,
+    markerKey,
+    fallbackFrom: priorBootFallbackFrom ?? resolved.fallbackFrom ?? null,
+    fallbackReason: priorBootFallbackReason ?? (resolved.kind === "builtin" ? resolved.reason : null),
+    store,
+    crashReferee: null,
+    externalRescue: null,
+    layerExecPath: options.layerExecPath ?? null,
+    builtinWorkerDirs: options.builtinWorkerDirs ?? [],
+    layersRootDir: options.layersRootDir,
+    priorQuarantinedBoot,
+    markHealthy(): void {
+      const firstHealthyCall = !isHealthy;
+      if (firstHealthyCall) {
+        isHealthy = true;
+        detachEarlyUncaughtListener();
+        currentMarker = {
+          ...currentMarker,
+          healthy: true,
+          healthyAtMs: nowMs(),
+        };
+        if (ownsLaunchMarker) {
+          try {
+            writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+          } catch {
+            // Best-effort marker update.
+          }
+        }
+      }
+      // Track floor persistence separately so a transient lock contention on
+      // the first healthy signal can be retried cleanly on subsequent calls.
+      if (!floorPersisted && activeLayerId !== null && activeLayerSeq !== null) {
+        try {
+          store.markHealthy(activeLayerId, activeLayerSeq, activeLayerMinSeq);
+          floorPersisted = true;
+        } catch {
+          // Will retry if markHealthy() is called again.
+        }
+      }
+      if (firstHealthyCall) {
+        try {
+          runtimeHooks.onMarkHealthy?.();
+        } catch {
+          // Hook errors must not crash healthy boot.
+        }
+      }
+    },
+    reportCleanQuit(): void {
+      detachEarlyUncaughtListener();
+      if (currentMarker.cleanQuit) return;
+      currentMarker = {
+        ...currentMarker,
+        cleanQuit: true,
+      };
+      if (ownsLaunchMarker) {
+        try {
+          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+        } catch {
+          // Best-effort clean-quit mark.
+        }
+      }
+      try {
+        runtimeHooks.onCleanQuit?.();
+      } catch {
+        // Best-effort hook.
+      }
+    },
+    getVerifiedReader(layerName?: string): VerifiedLayerReader | null {
+      if (layerName && layerName !== component) return null;
+      return verifiedReader;
+    },
+    getRendererReader(): VerifiedLayerReader | null {
+      return rendererReaderOverride ?? verifiedReader;
+    },
+    setRendererReader(reader: VerifiedLayerReader | null): void {
+      rendererReaderOverride = reader;
+    },
+    setRuntimeHooks(hooks: BootRuntimeHooks): void {
+      runtimeHooks = { ...runtimeHooks, ...hooks };
+    },
+    getRuntimeHooks(): BootRuntimeHooks {
+      return runtimeHooks;
+    },
+    evaluateNativeCrashEscalation({ layerId, crashSignature }) {
+      // Built-in shell crash always escalates to externalCrashRescue shell rollback.
+      if (!layerId) {
+        return {
+          quarantinedLayerId: null,
+          escalateToShellRollback: true,
+          reason: "builtin_native_crash",
+        };
+      }
+      // Non-built-in layer: quarantine the layer FIRST in a single locked
+      // transaction and read the committed crash-signature count from that
+      // exact state (no second lock acquisition that could time out).
+      const saved = store.quarantine(layerId, "native_crash", { crashSignature });
+      // If quarantine could not be persisted (e.g. corrupt primary + backup
+      // state), never suppress shell rollback under the false claim that the
+      // layer was quarantined.
+      if (!saved.quarantined[layerId]) {
+        return {
+          quarantinedLayerId: null,
+          escalateToShellRollback: true,
+          reason: "layer_quarantine_not_persisted",
+        };
+      }
+      const normalizedSig = crashSignature?.trim();
+      if (normalizedSig) {
+        const distinctLayerCount = saved.nativeCrashSignatures[normalizedSig]?.length ?? 0;
+        if (distinctLayerCount >= 2) {
+          return {
+            quarantinedLayerId: layerId,
+            escalateToShellRollback: true,
+            reason: "matching_native_crash_across_layers",
+          };
+        }
+      }
+      return {
+        quarantinedLayerId: layerId,
+        escalateToShellRollback: false,
+        reason: "layer_quarantined_first",
+      };
+    },
+    drainBootEvents(): LayerTelemetryEvent[] {
+      return bootEvents.splice(0);
+    },
+  };
+
+  if (options.attachGlobal !== false) {
+    globalThis.__daexBoot = handle;
+  }
+
+  // Step 4: Load built-in bundle or verified layer from memory.
+  if (resolved.kind === "builtin") {
+    return {
+      handle,
+      relaunched: false,
+      exports: options.loadBuiltin(),
+    };
+  }
+
+  if (options.registerUncaughtGuard !== false) {
+    earlyUncaughtListener = (error: Error) => {
+      if (!isHealthy) {
+        triggerLayerFailureRelaunch(error, "pre_healthy_uncaught_exception");
+      }
+    };
+    process.prependListener("uncaughtException", earlyUncaughtListener);
+  }
+
+  try {
+    const entryRelPath = resolved.manifest.entry ?? options.defaultEntryRelPath;
+    const loaded = loadVerifiedModuleFromReader({
+      reader: resolved.reader,
+      entryRelPath,
+      allowedNodeModulesPaths: options.allowedNodeModulesPaths,
+      virtualBaseDir: resolved.dir,
+      hostRequire: options.hostRequire,
+    });
+    return {
+      handle,
+      relaunched: false,
+      exports: loaded.exports,
+    };
+  } catch (error) {
+    triggerLayerFailureRelaunch(error, "layer_compile_error");
+    return {
+      handle,
+      relaunched: true,
+      exports: undefined,
+    };
+  }
+}

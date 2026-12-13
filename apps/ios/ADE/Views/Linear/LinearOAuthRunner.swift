@@ -44,7 +44,10 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
       return .failed(SyncUserFacingError.message(for: error))
     }
 
-    guard let authorizeUrl = URL(string: session.authorizeUrl) else {
+    guard let authorizeUrl = URL(string: session.authorizeUrl),
+          authorizeUrl.scheme?.lowercased() == "https",
+          let host = authorizeUrl.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !host.isEmpty else {
       return .failed("Linear returned an invalid sign-in link.")
     }
 
@@ -67,11 +70,13 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     do {
-      let status = try await sync.completeLinearMobileOAuth(
-        sessionId: session.sessionId,
-        code: code,
-        state: state
-      )
+      let status = try await retryTransientSignInTransport(host: sync) {
+        try await sync.completeLinearMobileOAuth(
+          sessionId: session.sessionId,
+          code: code,
+          state: state
+        )
+      }
       // A failed exchange can still come back `connected: true` when a prior
       // token survives (the desktop preserves it rather than wiping the UI) —
       // but with the failure reason in `message`. Treat any non-empty message
@@ -91,7 +96,8 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
   }
 
   private func presentWebAuth(url: URL) async throws -> URL {
-    try await withCheckedThrowingContinuation { continuation in
+    defer { self.webSession = nil }
+    return try await withCheckedThrowingContinuation { continuation in
       // The completion and a failed `start()` can both end this wait, so
       // whichever comes second must not resume it again.
       let once = WebAuthResumeOnce(continuation)

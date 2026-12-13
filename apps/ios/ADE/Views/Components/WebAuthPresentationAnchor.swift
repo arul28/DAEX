@@ -6,8 +6,85 @@ import UIKit
 @MainActor
 func adeWebAuthPresentationAnchor() -> ASPresentationAnchor {
   let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-  let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-  return scene?.keyWindow ?? scene?.windows.first ?? ASPresentationAnchor()
+  let activeScene = scenes.first { $0.activationState == .foregroundActive }
+    ?? scenes.first { $0.activationState == .foregroundInactive }
+    ?? scenes.first
+  if let window = activeScene?.keyWindow ?? activeScene?.windows.first(where: { !$0.isHidden }) ?? activeScene?.windows.first {
+    return window
+  }
+  return scenes.compactMap(\.keyWindow).first
+    ?? scenes.flatMap(\.windows).first(where: { !$0.isHidden })
+    ?? ASPresentationAnchor()
+}
+
+/// Runs native Sign in with Apple using DAEX's scene-aware presentation anchor
+/// (`adeWebAuthPresentationAnchor`) and retains the `ASAuthorizationController`
+/// strongly until completion. ClerkKit's built-in `SignInWithAppleHelper` uses
+/// deprecated `UIApplication.shared.windows` (which can fall back to an
+/// unattached `ASPresentationAnchor()` in multi-scene SwiftUI apps and fail
+/// immediately with `ASAuthorizationError.unknown` / code 1000).
+@MainActor
+final class NativeAppleSignInCoordinator: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+  private static var activeCoordinator: NativeAppleSignInCoordinator?
+
+  private var controller: ASAuthorizationController?
+  private var resumeOnce: WebAuthResumeOnce<ASAuthorizationAppleIDCredential, Error>?
+
+  static func requestCredential(
+    requestedScopes: [ASAuthorization.Scope] = [.email, .fullName]
+  ) async throws -> ASAuthorizationAppleIDCredential {
+    let coordinator = NativeAppleSignInCoordinator()
+    activeCoordinator = coordinator
+    defer {
+      if activeCoordinator === coordinator {
+        activeCoordinator = nil
+      }
+    }
+    return try await coordinator.start(requestedScopes: requestedScopes)
+  }
+
+  private func start(requestedScopes: [ASAuthorization.Scope]) async throws -> ASAuthorizationAppleIDCredential {
+    try await withCheckedThrowingContinuation { continuation in
+      let once = WebAuthResumeOnce(continuation)
+      self.resumeOnce = once
+      let provider = ASAuthorizationAppleIDProvider()
+      let request = provider.createRequest()
+      request.requestedScopes = requestedScopes
+      let controller = ASAuthorizationController(authorizationRequests: [request])
+      controller.delegate = self
+      controller.presentationContextProvider = self
+      self.controller = controller
+      controller.performRequests()
+    }
+  }
+
+  nonisolated func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+    MainActor.assumeIsolated { adeWebAuthPresentationAnchor() }
+  }
+
+  nonisolated func authorizationController(
+    controller: ASAuthorizationController,
+    didCompleteWithAuthorization authorization: ASAuthorization
+  ) {
+    Task { @MainActor in
+      self.controller = nil
+      guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential else {
+        self.resumeOnce?.resume(with: .failure(AccountError.message("Unable to get your Apple ID credential.")))
+        return
+      }
+      self.resumeOnce?.resume(with: .success(credential))
+    }
+  }
+
+  nonisolated func authorizationController(
+    controller: ASAuthorizationController,
+    didCompleteWithError error: Error
+  ) {
+    Task { @MainActor in
+      self.controller = nil
+      self.resumeOnce?.resume(with: .failure(error))
+    }
+  }
 }
 
 /// Resumes a web sign-in sheet's continuation once. The sheet's completion

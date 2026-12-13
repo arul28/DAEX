@@ -20,6 +20,7 @@ struct ActivityDrawerSheet: View {
     private var syncService: SyncService { syncPublishes.service }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var initialRefreshFinished = false
     @State private var bucket: ActivityBucket = .sessions
     @ObservedObject private var duoNavigation = DuoAppNavigation.shared
     /// The row currently waking its machine, so the wait is attached to the
@@ -109,7 +110,7 @@ struct ActivityDrawerSheet: View {
                     DuoAppTabsToolbar()
                 }
             }
-            .adeScreenBackground()
+            .adeAtmosphericBackground(.sheet)
             .adeNavigationGlass()
         }
         .presentationDetents([.medium, .large])
@@ -117,6 +118,8 @@ struct ActivityDrawerSheet: View {
         .presentationContentInteraction(.scrolls)
         .task {
             await accountService.refreshAttentionSnapshot()
+            guard !Task.isCancelled else { return }
+            initialRefreshFinished = true
             await accountService.updateAttentionPresence(
                 centerVisible: true,
                 visibleItemIds: drawer.visibleItemIds
@@ -159,18 +162,18 @@ struct ActivityDrawerSheet: View {
         switch bucket {
         case .sessions:
             if drawer.sessions.isEmpty {
-                emptyState
+                emptyBucket
             } else if drawer.sessionSections.isEmpty, let filter = drawer.stateFilter {
                 // Filtered down to nothing. Distinct from "all clear": the
                 // strip above still has a lit chip, and saying so is what
                 // stops a blank pane reading as a broken feed.
-                filteredEmptyState(filter)
+                centeredContent(filteredEmptyState(filter))
             } else {
                 sessionsList
             }
         case .inbox:
             if drawer.inbox.isEmpty {
-                emptyState
+                emptyBucket
             } else {
                 inboxList
             }
@@ -307,58 +310,59 @@ struct ActivityDrawerSheet: View {
             .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 20, trailing: 16))
     }
 
-    /// Three genuinely different empty states: nothing to reach, nothing to do,
-    /// and nothing new. They used to be one grey placeholder.
-    private func filteredEmptyState(_ filter: ActivityBoardColumn) -> some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: filter.systemImage)
-                .font(.system(size: 24, weight: .regular))
-                .foregroundStyle(activityToneColor(filter.tone))
-            Text("Nothing \(filter.label.lowercased())")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-            Button("Show all states") { drawer.stateFilter = nil }
-                .buttonStyle(ADEKitButtonStyle())
-            Spacer()
+    // Only an empty bucket waits for the first read. Cached rows stay usable.
+    @ViewBuilder
+    private var emptyBucket: some View {
+        if initialRefreshFinished {
+            centeredContent(emptyState)
+        } else {
+            ADELoadingStateView(title: "Checking activity…")
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+    }
+
+    // On a medium detent or at larger type sizes the action may need to scroll.
+    private func centeredContent<Content: View>(_ card: Content) -> some View {
+        GeometryReader { proxy in
+            ScrollView {
+                card
+                    .frame(maxWidth: 480)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func filteredEmptyState(_ filter: ActivityBoardColumn) -> some View {
+        ADEEmptyStateView(
+            symbol: filter.systemImage,
+            title: "No matching sessions",
+            message: "Show all states to see sessions outside “\(filter.label)”.",
+            tint: activityToneColor(filter.tone),
+            centered: true
+        ) {
+            Button("Show all states") { drawer.stateFilter = nil }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private var emptyState: some View {
         let copy = emptyCopy
-        return VStack(spacing: 14) {
-            Spacer()
-            Image(systemName: copy.symbol)
-                .font(.system(size: 28, weight: .regular))
-                .foregroundStyle(copy.tint)
-                .accessibilityHidden(true)
-            VStack(spacing: 5) {
-                Text(copy.title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ADEColor.textPrimary)
-                Text(copy.body)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(ADEColor.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(copy.title). \(copy.body)")
+        return ADEEmptyStateView(
+            symbol: copy.symbol,
+            title: copy.title,
+            message: copy.body,
+            tint: copy.tint,
+            centered: true
+        ) {
             if drawer.source == .none {
                 Button("Try again") {
                     Task { await accountService.refreshAttentionSnapshot() }
                 }
-                .buttonStyle(ADEKitButtonStyle())
-                .frame(minHeight: 44)
+                .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
             }
-            Spacer()
-            Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 32)
-        // `.contain`, not `.combine`: combining here swallowed the "Try again"
-        // button, which is the only recovery path when the source is unreachable.
         .accessibilityElement(children: .contain)
     }
 
@@ -414,9 +418,37 @@ struct ActivityDrawerSheet: View {
             handOff(url)
             return
         }
-        // A deleted DAEX Cloud computer can never pair: its chat opens from
-        // the account's saved copy, as the desktop's Activity does.
-        if openFromSavedCopyIfComputerDeleted(row, machineKey: machineKey) { return }
+        // A deleted or resting DAEX Cloud computer opens from the account's
+        // saved copy without waking the computer.
+        if openFromSavedCopyIfCloudRestingOrDeleted(row, machineKey: machineKey) { return }
+        if syncService.isCloudMachineResting(accountMachineKey: machineKey) {
+            guard let sessionId = row.sessionId else {
+                // Non-chat activity (PR, lane) on a resting cloud box routes via DeepLinkRouter's
+                // resting-cloud / GitHub Direct path without trying to wake the box.
+                drawer.markSeen(row.id)
+                handOff(url)
+                return
+            }
+            connectingRowId = row.id
+            Task { @MainActor in
+                let read = await syncService.cloudSavedChatLookup(machineKey: machineKey, chatId: sessionId)
+                connectingRowId = nil
+                if let saved = read.copy, let laneId = saved.laneId {
+                    drawer.markSeen(row.id)
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.18)) {
+                        KeptCloudLane.openChat(saved, laneId: laneId, sync: syncService)
+                    }
+                    return
+                }
+                if read.computerDeleted == true {
+                    goneRowId = row.id
+                    return
+                }
+                connectFailureRowId = row.id
+            }
+            return
+        }
 
         connectingRowId = row.id
         Task { @MainActor in
@@ -424,7 +456,7 @@ struct ActivityDrawerSheet: View {
             connectingRowId = nil
             guard reached else {
                 // The saved chats may have come in while it tried.
-                if openFromSavedCopyIfComputerDeleted(row, machineKey: machineKey) { return }
+                if openFromSavedCopyIfCloudRestingOrDeleted(row, machineKey: machineKey) { return }
                 // Leave the sheet up: the row is still the best place to try
                 // again, and a dismissed sheet would strand the reader on a
                 // screen that never changed.
@@ -436,22 +468,23 @@ struct ActivityDrawerSheet: View {
         }
     }
 
-    /// True when the account names the row's DAEX Cloud computer deleted, the
-    /// server's own answer on its saved chats (a live computer with the same
-    /// machine key wins there, so a moved lane never reads as deleted). The
-    /// row's chat then opens from its saved copy in Work, where a message
-    /// continues it on a new computer; with no saved copy the row says the
-    /// computer is gone, with no retry that could never reach it.
-    private func openFromSavedCopyIfComputerDeleted(_ row: ActivityRowPresentation, machineKey: String) -> Bool {
+    /// True when the row's DAEX Cloud computer is deleted or resting (asleep /
+    /// stopped) and its saved chat copy can open directly without waking it.
+    private func openFromSavedCopyIfCloudRestingOrDeleted(_ row: ActivityRowPresentation, machineKey: String) -> Bool {
         let machineRows = syncService.cloudSavedChats.filter {
             $0.machineKey.caseInsensitiveCompare(machineKey) == .orderedSame
         }
-        guard machineRows.contains(where: { $0.computer?.isDeleted == true }) else { return false }
+        let isDeleted = machineRows.contains(where: { $0.computer?.isDeleted == true })
+        let isResting = syncService.isCloudMachineResting(accountMachineKey: machineKey)
+        guard isDeleted || isResting else { return false }
         guard let sessionId = row.sessionId,
               let saved = machineRows.first(where: { $0.chatId == sessionId }),
               let laneId = saved.laneId else {
-            goneRowId = row.id
-            return true
+            if isDeleted {
+                goneRowId = row.id
+                return true
+            }
+            return false
         }
         drawer.markSeen(row.id)
         dismiss()

@@ -8,7 +8,11 @@ import type { PasswordService } from "./services/passwords/passwordService";
 import { resolveCloudUpdateTrack } from "./services/runtime/updateTrackStore";
 import { registerProviderLoginRuntime } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
-import { assertLocalProjectDataAvailable, recordLocalProjectDatabaseIdentity } from "./services/projects/projectRegistry";
+import {
+  assertLocalProjectDataAvailable,
+  listMachineProjectsForReaders,
+  recordLocalProjectDatabaseIdentity,
+} from "./services/projects/projectRegistry";
 import { assertProjectRootReadable } from "./services/projects/projectRootAccess";
 import {
   reportProjectRootNotAnswering,
@@ -128,7 +132,10 @@ import { createDiskPressureMonitor } from "../../desktop/src/main/services/stora
 import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
-import { registerRemoteWorkShellCheck } from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
+import {
+  registerRemoteWorkShellCheck,
+  withRemoteWorkLaneResolvers,
+} from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
 import { isRemoteWorkScratchTerminal } from "../../desktop/src/main/services/remoteWork/remoteWorkScratch";
 import { createStorageInsightsService } from "../../desktop/src/main/services/storage/storageInsightsService";
 import {
@@ -202,7 +209,7 @@ import { getSharedModelPickerStore } from "./services/modelPickerStore";
 import { createAutomationIngressService, createKvIngressCursorStore } from "../../desktop/src/main/services/automations/automationIngressService";
 import { createLinearAccessTokenGetter, createLinearIngressService } from "../../desktop/src/main/services/automations/linearIngressService";
 import { createLinearAgentRuntime, type LinearAgentRuntime } from "../../desktop/src/main/services/cto/linearAgentRuntime";
-import { localLinkOwnership } from "./services/projects/localLinkOwnership";
+import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects/localLinkOwnership";
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
@@ -237,6 +244,7 @@ import { isProviderInstanceProvider } from "../../desktop/src/shared/types/provi
 import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
 import { getSharedTurnUsageLedger } from "../../desktop/src/main/services/usage/turnUsageLedger";
+import { createTurnUsageSessionDirectory } from "../../desktop/src/main/services/usage/turnUsageSessionDirectory";
 import {
   attachSharedUsageResearchUploader,
   createUsageResearchUploader,
@@ -297,6 +305,10 @@ import {
   createIosSimulatorService,
   type IosSimulatorService,
 } from "../../desktop/src/main/services/ios/iosSimulatorService";
+import { readAppStoreConnectCredentialHere } from "../../desktop/src/main/services/appStoreConnect/ascProcess";
+import { APPDROP_VAULT_KIND } from "../../desktop/src/main/services/apple/appDropShareProvider";
+import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services/adeActions/registry";
+import { getSharedExpoMetroTunnelHost } from "./services/sync/expoMetroTunnelHost";
 import {
   createAppControlService,
   type AppControlService,
@@ -378,9 +390,11 @@ import {
   brainLogPath,
   installedAdeHomes,
   isAdoptableAdeHome,
+  resolveBotsStateRoot,
   resolveMachineAdeDir,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
+  resolvePersonalChatsStateRoot,
   resolveReachableMachineDesktopBridgeSocketPath,
 } from "./services/projects/machineLayout";
 import { migrateProjectAdeDirAtOpen } from "./services/projects/adeDirMigrationGuards";
@@ -424,7 +438,8 @@ import type { AccountVaultStore } from "./services/account/accountVaultStore";
 import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
-import { getSharedPushPublisherService, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { LANE_SHARE_PRESET_LABELS } from "../../desktop/src/shared/laneShareRights";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
 import type { PrEventPayload } from "../../desktop/src/shared/types/prs";
@@ -435,9 +450,11 @@ import {
   cloudPhoneHolder,
   noteCloudPhoneChatTurn,
   watchCloudPhoneHolder,
+  appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
+  stopCloudExpoForLane,
 } from "../../desktop/src/main/services/adeActions/registry";
 import { createSessionToolUseRecord, hostDesktopKind, type SessionToolUseRecord } from "../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { withRestingCopySources } from "./services/bots/botRestingCopySources";
@@ -493,7 +510,9 @@ import {
 import { skillShelfView } from "../../desktop/src/main/services/cto/skillShelf";
 import type { BotHostPort } from "../../desktop/src/main/services/chat/botHostPort";
 import type { BotId } from "../../desktop/src/shared/types/bots";
-import { ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, ctoCopyRefForScope } from "../../desktop/src/shared/botRegistry";
+import { purgeBotVaultCopy } from "./services/bots/botScope";
+import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "../../desktop/src/shared/ctoAccountCopy";
 import { projectCtoBotId, runProjectSkillMigration, writeProjectCtoRows } from "./services/bots/botMigration";
 import { settleCtoHome } from "../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { githubRepoIdentityFromOrigin } from "../../desktop/src/shared/accountProject";
@@ -612,6 +631,7 @@ export type AdeRuntimeSyncOptions = {
   localDeviceIdPath?: string;
   phonePairingStateDir?: string;
   projectCatalogProvider?: Parameters<typeof createSyncService>[0]["projectCatalogProvider"];
+  otherLaneShareServices?: Parameters<typeof createSyncService>[0]["otherLaneShareServices"];
   onRemoteFileWrite?: Parameters<typeof createSyncService>[0]["onRemoteFileWrite"];
   onRemoteUse?: Parameters<typeof createSyncService>[0]["onRemoteUse"];
   rosterProvider?: Parameters<typeof createSyncService>[0]["rosterProvider"];
@@ -2637,6 +2657,10 @@ export async function createAdeRuntime(args: {
       const own = deviceKey ? accountSettingsStore?.get(ACCOUNT_SCOPE_ALL, deviceKey) : undefined;
       return own ?? accountSettingsStore?.get(ACCOUNT_SCOPE_ALL, key);
     };
+    // Late-bound chat session lookup. agentChatService is created after
+    // iosSimulatorService & appControlService below, so closures read this
+    // holder at call time (including plan-mode checks for cloud unsigned .ipa).
+    const agentChatServiceHolder: { current: ReturnType<typeof createAgentChatService> | null } = { current: null };
     const iosSimulatorService = chatOnlyRuntime
       ? null
       : createIosSimulatorService({
@@ -2700,17 +2724,79 @@ export async function createAdeRuntime(args: {
             }
             : event,
         }),
+        readAppStoreConnectCredential: ({ teamSelector, projectKeys }) => readAppStoreConnectCredentialHere({
+          vault: accountVaultStore && accountAuthService.getStatus().signedIn === true ? accountVaultStore : null,
+          device: {
+            getSync: (key) => new EncryptedFileCredentialStore({
+              secretsDir: resolveMachineAdeLayout().secretsDir,
+              credentialChangePollIntervalMs: null,
+            }).getSync(key),
+          },
+          teamSelector,
+          projectKeys,
+          warn: (event, data) => logger.warn(event, data),
+        }),
         // Lane-device cleanup and idle power-off for this project.
         backgroundMaintenance: true,
+        appDropVault: accountVaultStore
+          ? {
+            get: (key) => accountVaultStore.get(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key) ?? null,
+            set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key, value),
+          }
+          : null,
+        // Where a manage key goes when the account vault can't take it: this
+        // computer's encrypted store, never the share's output.
+        appDropDeviceVault: (() => {
+          let store: EncryptedFileCredentialStore | null = null;
+          const open = () => (store ??= new EncryptedFileCredentialStore({
+            secretsDir: resolveMachineAdeLayout().secretsDir,
+            credentialChangePollIntervalMs: null,
+          }));
+          return {
+            // An unreadable store is an error, never "no saved link": that would make a duplicate public link.
+            get: async (key: string) => {
+              const read = await open().getWithReadState(key);
+              if (read.state === "unreadable") throw new Error("this computer's encrypted DAEX store could not be read");
+              return read.value;
+            },
+            set: (key: string, value: string) => open().set(key, value),
+          };
+        })(),
+        getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
+        cloudUnsignedIpa: async ({ laneId, ...buildArgs }) => {
+          const laneResolvers = withRemoteWorkLaneResolvers(projectRoot, {
+            resolveLaneWorktreePath: (id) => laneService.getLaneWorktreePath(id),
+          });
+          let trustedRoot = projectRoot;
+          if (laneId) {
+            const resolved = await laneResolvers.resolveLaneWorktreePath(laneId);
+            if (!resolved) {
+              throw new Error(`Lane not found for cloud unsigned .ipa build: ${laneId}`);
+            }
+            trustedRoot = resolved;
+          }
+          return buildCloudUnsignedIpaForRuntime(
+            {
+              projectRoot: trustedRoot,
+              logger,
+              accountAuthService,
+              accountVaultStore,
+              accountSettingsStore,
+              agentChatService: agentChatServiceHolder.current,
+            },
+            buildArgs,
+          );
+        },
+        expoTunnelBridge: getSharedExpoMetroTunnelHost(),
       });
     teardown.push(() => iosSimulatorService?.dispose());
-    if (iosSimulatorService) {
-      // An archived or deleted lane lets go of its Apple device session here;
-      // the device itself goes in `releaseLaneAppleDevice`.
-      laneTeardownDeps.iosSimulatorService = {
-        stopForLane: (laneId: string) => iosSimulatorService.stopForLane(laneId),
-      };
-    }
+    // An archived or deleted lane lets go of its local and cloud previews.
+    // The local device itself goes in `releaseLaneAppleDevice`.
+    laneTeardownDeps.iosSimulatorService = {
+      stopForLane: async (laneId) => {
+        await Promise.all([iosSimulatorService?.stopForLane(laneId), stopCloudExpoForLane(laneId)]);
+      },
+    };
     /**
      * Brain-side video forwarder for remote viewers.
      *
@@ -2744,11 +2830,6 @@ export async function createAdeRuntime(args: {
         appleStreamRelay.dispose();
       });
     }
-    // Late-bound chat session lookup. agentChatService is created after
-    // appControlService below, so we capture a holder that the resolveLaneId
-    // closure reads at call time. The chat session store lives in agentChatService
-    // (getSessionSummary), not in sessionService (which holds terminal sessions).
-    const agentChatServiceHolder: { current: ReturnType<typeof createAgentChatService> | null } = { current: null };
     // `built_in_browser` is hosted by the desktop's Electron main process (the
     // browser pane owns a WebContentsView). The runtime daemon proxies calls
     // through `<adeHome>/sock/desktop-bridge.sock`; if no desktop is running,
@@ -4238,7 +4319,7 @@ export async function createAdeRuntime(args: {
         })
       : null;
     if (ctoAccountCopy && chatServiceForCtoCopy) {
-      // Its chat and memory stay in the project's files, but a CTO the person deleted runs nothing.
+      // A CTO the person deleted runs nothing and its local state is purged below.
       const ctoDeleted = (): string | null => (projectScoutId && readScoutsLink()?.registry.isDeleted(projectScoutId)
         ? `You deleted this project's CTO. Add a ${BRAND.BOT_NOUN} in ${BRAND.BOTS_TAB_LABEL} to have a new one.`
         : null);
@@ -4253,6 +4334,7 @@ export async function createAdeRuntime(args: {
         dropCarriedTail: () => ctoAccountCopy.dropCarriedTail(),
         applyCarriedRoutines: () => ctoAccountCopy.applyCarriedRoutines(),
         save: (reason) => ctoAccountCopy.save(reason),
+        homeIsHereNow: () => ctoAccountCopy.homeIsHereNow(),
       });
       teardown.push(() => ctoAccountCopy.dispose());
     }
@@ -4312,10 +4394,34 @@ export async function createAdeRuntime(args: {
           const keys = scoutProjectScope?.startsWith("repo:") && accountAuthService.getStatus().userId
             ? repositoryKeysOnThisComputer(scoutProjectScope, accountAuthService.getStatus().userId ?? null)
             : null;
+          const projectCtoScopes = (repoKeys: { read: readonly string[] } | null | undefined): string[] => {
+            if (repoKeys?.read.length) return [...repoKeys.read];
+            return scoutProjectScope ? [scoutProjectScope] : [];
+          };
+          const hasExistingCto = async (): Promise<boolean> => {
+            if ((await chatForScouts.listBotSessions(null)).length > 0) return true;
+            const ctoDir = path.join(paths.adeDir, "cto");
+            for (const name of ["MEMORY.md", "RULES.md", "story.json", "open-work.json", "preferences.json", "archive.db"]) {
+              if (fs.existsSync(path.join(ctoDir, name))) return true;
+            }
+            try {
+              const skillsDir = path.join(ctoDir, "skills");
+              if (fs.existsSync(skillsDir) && fs.readdirSync(skillsDir).some((entry) => !entry.startsWith("."))) return true;
+            } catch (error) {
+              logger.warn("bots.migration_skills_dir_read_failed", { error: error instanceof Error ? error.message : String(error) });
+            }
+            if (accountVaultStore) {
+              for (const scope of projectCtoScopes(keys)) {
+                if (accountVaultStore.get(scope, CTO_ACCOUNT_COPY_VAULT_KIND, CTO_ACCOUNT_COPY_VAULT_KEY)) return true;
+              }
+            }
+            return false;
+          };
           const rows = await writeProjectCtoRows({
             keys,
             // Only GitHub addresses are ever looked up: another host has nothing to wait for.
             waitForAddresses: waitForAddresses && githubRepoIdentityFromOrigin(scoutProjectOrigin) !== null,
+            hasExistingCto,
             registry: link.registry,
             project: { projectId: scoutRegistryProjectId, displayName: project.displayName, origin: scoutProjectOrigin, deviceId: scoutDeviceId },
             identity: () => {
@@ -4329,7 +4435,11 @@ export async function createAdeRuntime(args: {
           });
           accountUnread = rows.outcome === "unavailable" && rows.reason === "account_unread";
           if (accountUnread || (rows.outcome === "unavailable" && rows.reason === "addresses_unknown")) return;
-          if (rows.outcome === "deleted") return;
+          if (rows.outcome === "deleted" || hasProjectCtoTombstone()) {
+            await purgeDeletedProjectCto();
+            return;
+          }
+          if (rows.outcome === "uncreated") return;
           if (keys?.aliasesKnown && keys.read.length > 1 && accountSettingsStore && rows.outcome !== "unavailable") {
             settleCtoHome(accountSettingsStore, keys);
           }
@@ -4349,16 +4459,96 @@ export async function createAdeRuntime(args: {
             logger,
           });
         };
+        let ctoPurged = false;
+        const resolvedProjectCtoScopes = (): string[] => {
+          const read = ctoRepoKeys()?.read;
+          return read?.length ? [...read] : scoutProjectScope ? [scoutProjectScope] : [];
+        };
+        const hasProjectCtoTombstone = (): boolean => {
+          const ids = new Set<BotId>([
+            ...(projectScoutId ? [projectScoutId] : []),
+            ...resolvedProjectCtoScopes().map(ctoBotIdFor),
+          ]);
+          for (const id of ids) {
+            if (link.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey("deleted", id)) !== undefined) return true;
+          }
+          return false;
+        };
+        const purgeDeletedProjectCto = async (): Promise<void> => {
+          if (ctoPurged || ctoClosed || !hasProjectCtoTombstone()) return;
+          ctoPurged = true;
+          let complete = true;
+          try {
+            if (projectScoutId) botServices?.remove(projectScoutId);
+            ctoBrainNoteRef.current = null;
+            brain.stop();
+            // Detach and await account copy disposal before deleting `.ade/cto/`
+            // or vault entries so an in-flight shutdown save cannot reopen
+            // `archive.db` or re-upload the deleted copy.
+            ctoAccountCopyRef.current = null;
+            await ctoAccountCopy?.dispose();
+            if (await chatForScouts.isCtoThreadBusy(null)) {
+              const session = (await chatForScouts.listBotSessions(null))[0];
+              if (session) {
+                await chatForScouts.interrupt({ sessionId: session.sessionId }).catch((error: unknown) => {
+                  logger.warn("bots.project_cto_purge_stop_failed", {
+                    botId: projectScoutId,
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }
+            }
+            const chats = await chatForScouts.deleteProjectCtoChats();
+            try {
+              db.run("delete from cto_identity_state where project_id = ?", [projectId]);
+            } catch (error) {
+              complete = false;
+              logger.warn("bots.project_cto_purge_db_failed", { error: error instanceof Error ? error.message : String(error) });
+            }
+            // Close the SQLite archive handle before removing `.ade/cto/` (required on Windows).
+            ctoMemoryService.close();
+            await fs.promises
+              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+              .catch((error: unknown) => {
+                complete = false;
+                logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });
+              });
+            if (accountVaultStore) {
+              for (const scope of resolvedProjectCtoScopes()) {
+                const vaultResult = await purgeBotVaultCopy(accountVaultStore, ctoCopyRefForScope(scope), logger);
+                if (!vaultResult.ok) complete = false;
+              }
+            }
+            if (!complete) {
+              ctoPurged = false;
+            } else {
+              logger.info("bots.project_cto_purged", { botId: projectScoutId, chats });
+            }
+          } catch (error) {
+            ctoPurged = false;
+            logger.warn("bots.project_cto_purge_failed", { botId: projectScoutId, error: error instanceof Error ? error.message : String(error) });
+          }
+        };
         // One run at a time: two would each make the CTO's missing rows.
         let accountUnread = false;
         let carrying: Promise<void> = Promise.resolve();
         const startCarryOver = (waitForAddresses: boolean): void => {
-          carrying = carrying.then(() => carryOver(waitForAddresses)).catch((error: unknown) => {
+          carrying = carrying.then(async () => {
+            if (hasProjectCtoTombstone()) {
+              await purgeDeletedProjectCto();
+              return;
+            }
+            await carryOver(waitForAddresses);
+          }).catch((error: unknown) => {
             logger.warn("bots.project_migration_failed", { error: error instanceof Error ? error.message : String(error) });
           });
         };
         startCarryOver(true);
         teardown.push(link.registry.onChange(() => {
+          if (hasProjectCtoTombstone()) {
+            startCarryOver(false);
+            return;
+          }
           followScoutId();
           mirrorLook();
           if (accountUnread) startCarryOver(true);
@@ -4541,7 +4731,7 @@ export async function createAdeRuntime(args: {
           if (!prServiceRef) throw new Error("this project has no GitHub connection here");
           return await prServiceRef.linkToLane({ laneId, prUrlOrNumber });
         },
-        fetchStartBranch: (fetchArgs) => fetchLaneStartBranch({ ...fetchArgs, laneService, gitService }),
+        fetchStartBranch: (fetchArgs) => fetchLaneStartBranch({ ...fetchArgs, laneService, gitService, logger }),
         resolveChatCreate: (create) => resolveChatCreateModel(agentChatService, create),
         planEnvironment: (requestedTemplateId) => {
           const effective = projectConfigService.getEffective();
@@ -5313,6 +5503,26 @@ export async function createAdeRuntime(args: {
         dependencies: {
           captureInternalAnalytics: (input) => productAnalyticsService.captureInternal(input),
           turnUsageLedger,
+          // The top chats name chats from every project this computer
+          // lists, plus its scouts' and personal chats' own databases.
+          turnUsageSessionDirectory: createTurnUsageSessionDirectory({
+            logger,
+            listProjects: () => {
+              const layout = resolveMachineAdeLayout();
+              // The homes come first: the first entry for a root wins.
+              return [
+                { projectId: null, rootPath: resolveBotsStateRoot(layout), name: BRAND.BOTS_NAME, kind: "scouts" as const },
+                { projectId: null, rootPath: resolvePersonalChatsStateRoot(layout), name: "Personal chats", kind: "personal" as const },
+                ...listMachineProjectsForReaders(layout).map((record) => ({
+                  projectId: record.projectId,
+                  rootPath: record.rootPath,
+                  name: record.displayName,
+                  kind: "project" as const,
+                })),
+              ];
+            },
+          }),
+          accountProjectIdForCopy: (machineKey, linkProjectId) => accountProjectIdForCopy(machineKey, linkProjectId),
           modelRouter,
           // Provider quota is machine-wide, so balance unions every live chat
           // service on this machine, not only this project's. A host with no
@@ -5535,6 +5745,7 @@ export async function createAdeRuntime(args: {
     let externalSessionsService: ReturnType<typeof createExternalSessionsService> | null = null;
     if (syncRuntimeOptions?.enabled && agentChatService) {
       const { createSyncService } = await import("./services/sync/syncService");
+      const appStoreConnectRuntime = { logger, accountVaultStore, accountAuthService, productAnalyticsService };
       syncService = createSyncService({
         db,
         sessionToolUse,
@@ -5606,6 +5817,9 @@ export async function createAdeRuntime(args: {
         linearOAuthService,
         getLinearIssueTracker: () => headlessLinearServices.linearIssueTracker,
         getJiraService: () => jiraServiceRef,
+        // Settings › App Store Connect on the phone and the web client: the account's key, never sent back.
+        // One runtime object, so every command reuses one service, and its changes are counted.
+        getAppStoreConnectService: () => appStoreConnectServiceFor(appStoreConnectRuntime),
         getExternalSessionsService: () => externalSessionsService,
         workToolsStateService,
         builtInBrowserService: builtInBrowserBridge,
@@ -5645,9 +5859,34 @@ export async function createAdeRuntime(args: {
         hostDiscoveryEnabled: syncRuntimeOptions.hostDiscoveryEnabled ?? true,
         forceHostRole: syncRuntimeOptions.forceHostRole ?? false,
         projectCatalogProvider: syncRuntimeOptions.projectCatalogProvider,
+        otherLaneShareServices: syncRuntimeOptions.otherLaneShareServices,
         onRemoteFileWrite: syncRuntimeOptions.onRemoteFileWrite,
         onRemoteUse: syncRuntimeOptions.onRemoteUse,
         onLaneShareEvent: (event) => pushEvent("runtime", { type: "lane_share_event", event }),
+        // A request for a lane of this machine: the phone's push with Approve/Deny.
+        // Names come from the account directory (Clerk), never the requester's note.
+        notifyLaneShareRequest: (request) => {
+          const who = request.requesterLabel?.trim() || request.requesterGithubLogin?.trim() || "Someone";
+          const lane = request.laneLabel?.trim() || "a lane";
+          // The phone's Approve gives the asked role, so the push names it.
+          const role = (request.wantedPreset && LANE_SHARE_PRESET_LABELS[request.wantedPreset]) || null;
+          const title = request.kind === "wake"
+            ? `${who} asks you to wake your cloud computer`
+            : request.kind === "upgrade"
+              ? `${who} asks for ${role ?? "more access"}`
+              : `${who} asks to join ${lane}`;
+          pushPublisherForPtySignals?.handleSessionNotice({
+            sessionId: null,
+            dedupeKey: `lane-share-request:${request.id}`,
+            title,
+            body: request.kind === "join" ? (role ? `Approve gives ${role} access.` : "Approve or deny it.") : lane,
+            deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://lane-share-request/${request.id}`,
+            itemId: request.id,
+            category: LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY,
+            // Every computer with the lane's project announces a wake ask: one notification.
+            collapseId: `lane-share-request:${request.id}`,
+          });
+        },
         rosterProvider: syncRuntimeOptions.rosterProvider,
         foreignChatProvider: syncRuntimeOptions.foreignChatProvider,
         personalChatScope: syncRuntimeOptions.personalChatScope,

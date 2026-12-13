@@ -205,9 +205,14 @@ function reportTreeKill(ptyId: string, status: number | null, stderr: string, er
  * cannot be stale. `sync` is for shutdown only: elsewhere a blocking taskkill
  * would stall every other PTY this host serves.
  */
-function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: boolean } = {}): void {
+function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: boolean } = {}): Promise<void> {
   const pty = ptys.get(ptyId);
-  if (!pty) return;
+  if (!pty) {
+    // Always acknowledge dispose even if the PTY already exited before the
+    // message arrived, so the parent never stalls waiting for `disposed`.
+    send({ type: "disposed", ptyId });
+    return Promise.resolve();
+  }
   const existingState = flow.get(ptyId);
   if (existingState) flushBufferedOutput(ptyId, existingState);
   resumeForExit(ptyId, pty);
@@ -215,7 +220,7 @@ function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: b
   flow.delete(ptyId);
   if (process.platform !== "win32" || !(pty.pid > 0)) {
     killPtyAfterTree(ptyId, pty, signal);
-    return;
+    return Promise.resolve();
   }
   const invocation = windowsTaskkillInvocation(pty.pid, { force: true });
   const options = { windowsHide: true, timeout: WINDOWS_TREE_KILL_TIMEOUT_MS };
@@ -223,19 +228,34 @@ function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: b
     const result = spawnSync(invocation.command, invocation.args, options);
     reportTreeKill(ptyId, result.status, processOutputToString(result.stderr), result.error);
     killPtyAfterTree(ptyId, pty, signal);
-    return;
+    return Promise.resolve();
   }
-  execFile(invocation.command, invocation.args, options, (error, _stdout, stderr) => {
-    reportTreeKill(ptyId, error ? null : 0, processOutputToString(stderr), error);
-    killPtyAfterTree(ptyId, pty, signal);
+  return new Promise<void>((resolve) => {
+    execFile(invocation.command, invocation.args, options, (error, _stdout, stderr) => {
+      reportTreeKill(ptyId, error ? null : 0, processOutputToString(stderr), error);
+      killPtyAfterTree(ptyId, pty, signal);
+      resolve();
+    });
   });
 }
 
-/** Shutdown: the process exits next, so the cleanup must finish first. */
-function disposeAll(signal?: string): void {
+/** Emergency synchronous shutdown (fatal errors): runs inline before immediate exit. */
+function disposeAllSync(signal?: string): void {
   for (const ptyId of [...ptys.keys()]) {
-    disposePty(ptyId, signal, { sync: true });
+    void disposePty(ptyId, signal, { sync: true });
   }
+}
+
+/** Graceful shutdown: kill Windows PTY process trees in parallel rather than serially. */
+let shutdownInFlight: Promise<void> | null = null;
+function shutdownGracefully(signal: string): void {
+  if (shutdownInFlight) return;
+  const ids = [...ptys.keys()];
+  shutdownInFlight = Promise.all(
+    ids.map((ptyId) => disposePty(ptyId, signal, { sync: false })),
+  ).then(() => {
+    process.exit(0);
+  });
 }
 
 function handleMessage(message: HostMessage): void {
@@ -359,7 +379,7 @@ function handleMessage(message: HostMessage): void {
         }
       }
     } else if (message.type === "dispose") {
-      disposePty(message.ptyId, message.signal);
+      void disposePty(message.ptyId, message.signal);
     }
   } catch (error) {
     send({
@@ -374,28 +394,25 @@ function handleMessage(message: HostMessage): void {
 process.on("message", (message) => handleMessage(message as HostMessage));
 
 process.once("disconnect", () => {
-  disposeAll("SIGHUP");
-  process.exit(0);
+  shutdownGracefully("SIGHUP");
 });
 
 process.once("SIGTERM", () => {
-  disposeAll("SIGTERM");
-  process.exit(0);
+  shutdownGracefully("SIGTERM");
 });
 
 process.once("SIGINT", () => {
-  disposeAll("SIGINT");
-  process.exit(0);
+  shutdownGracefully("SIGINT");
 });
 
 process.on("uncaughtException", (error) => {
   send({ type: "fatal", error: errorPayload(error) });
-  disposeAll("SIGHUP");
+  disposeAllSync("SIGHUP");
   process.exit(1);
 });
 
 process.on("unhandledRejection", (reason) => {
   send({ type: "fatal", error: errorPayload(reason) });
-  disposeAll("SIGHUP");
+  disposeAllSync("SIGHUP");
   process.exit(1);
 });

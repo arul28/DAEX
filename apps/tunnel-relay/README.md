@@ -49,7 +49,10 @@ different trust model and lifecycle. It uses Durable Objects with SQLite storage
    wrapping — the sync protocol, including its chunked/binary frames, is
    untouched.
 5. Multiple phones per machine work simultaneously (each is its own
-   phone/pipe pair). Max 16 concurrent tunnels per machine (close `4503`).
+   phone/pipe pair). Max 16 concurrent owner tunnels per machine (`MAX_TUNNELS_PER_MACHINE`,
+   close `4503`) plus an isolated pool of max 8 concurrent lane-share guest
+   tunnels (`MAX_GUEST_TUNNELS_PER_MACHINE`) so guests can never crowd out the
+   owner's own devices.
 
 ## Auth
 
@@ -65,6 +68,12 @@ Same claim + HMAC design as `apps/push-relay`:
 - **Client** `/connect/:machineKey` — no Worker-level auth beyond `machineKey`
   unguessability. This is only transport admission; ADE authorizes the socket
   after it reaches the host.
+- **Lane-share guest** `/connect/g1.<token>` — AES-256-GCM sealed admission
+  token minted by `ade-account-directory` with shared
+  `GUEST_RELAY_ADMISSION_SECRET` (`src/guestToken.ts`, kept identical to
+  `apps/account-directory/src/laneShares/guestRelayToken.ts`). Verified at the
+  Worker edge before touching the DO, rewritten to `/connect/:machineKey` with
+  `waitMs`/`kind`/`path` stripped, and isolated into the guest tunnel quota.
 - **Prewarm** `GET /prewarm/:machineKey` — same stance as `/connect`. Returns
   `{ok:true, control:<bool>}` saying whether a host control socket is currently
   registered. Reaching the object is the point: a client that expects to connect
@@ -176,9 +185,11 @@ computer holding the pending sign-in.
   control socket); a machine still listed on an account it has left refuses.
   When the machine object refuses **before** the brain could see the request
   (`503 offline`: no control socket or the send failed; `404 ade_mcp_off`: off
-  there; `404` with `not_member`: not on this account), it marks the answer with
+  there; `404` with `not_member`: not on this account), or when the brain
+  refuses pre-auth because its account vault could not sync (`503` with
+  `vault_unavailable`), it marks the answer with
   the internal `x-ade-mcp-undelivered` header (`offline`, `ade_mcp_off`,
-  `not_member`) and the Worker tries the next machine. A machine that leaves an
+  `not_member`, `vault_unavailable`) and the Worker tries the next machine. A machine that leaves an
   account with ADE MCP off says `reason: "off"`; it leaves with `moved` for
   anything else, and joining a different account later tells the one it was
   off on that it moved (the machine object keeps `mcpAccountLeftOff` for that). The

@@ -61,6 +61,7 @@ import {
   machinesBehindOnTheirTrack,
   machineUpdateTargetVersion,
   isSshOnlyDiscovered,
+  isVersionSkewWarning,
   machineMatchesSavedTarget,
   type MachineSection,
 } from "./remoteMachineModel";
@@ -72,7 +73,7 @@ import {
 } from "../../../shared/machinePresence";
 import { SavedMachineRow } from "./SavedMachineRow";
 import { MachinesBehindBanner } from "./MachinesBehindBanner";
-import { isMachineUpdateBusy, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
+import { isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
 import { DiscoveredMachineRow } from "./DiscoveredMachineRow";
 import { AccountMachineRow } from "./AccountMachineRow";
 import { useOptionalWebWorkspace } from "../../webclient/workspace/WebWorkspaceContext";
@@ -739,6 +740,7 @@ export function RemoteTargetList({
             hostStartedAt: result.hostStartedAt ?? null,
             hostUpdateBlock: result.hostUpdateBlock ?? null,
             updateInstallMode: result.updateInstallMode,
+            automaticInstall: result.automaticInstall,
             downloadUrl: result.downloadUrl,
             route: result.route,
             capabilities: result.capabilities,
@@ -1397,13 +1399,14 @@ export function RemoteTargetList({
               // A cloud computer updates itself; its card shows that line instead.
               : row.connected && !extras.selfUpdating
                 ? machineUpdateTargetVersion(
-                    { version: row.version, canUpdate: row.status?.capabilities?.remoteUpdate !== false },
+                    { version: row.version, track: row.track, canUpdate: row.status?.capabilities?.remoteUpdate !== false },
                     knownVersions,
                   )
                 : null
           }
           manualDownloadUrl={machineUpdateIsManual(row.status ?? {}, updateAttempt) ? row.status?.downloadUrl ?? updateAttempt?.downloadUrl ?? null : undefined}
           updatePhase={updatePhase}
+          canaryLine={machineCanaryLine(machineUpdates, row.target.id)}
           power={pairAgainMachine?.power ?? null}
           updating={machineUpdates.updatingIds.has(row.target.id) || updateStatus?.inFlight === true}
           checkingUpdate={machineUpdates.checkingIds.has(row.target.id)}
@@ -1536,8 +1539,13 @@ export function RemoteTargetList({
                   name: row.target.name,
                   version: row.version,
                   versionLabel: row.versionLabel,
+                  track: row.track,
                   updateInstallMode: row.status?.updateInstallMode,
+                  automaticInstall: row.status?.automaticInstall,
                   canUpdate: row.status?.capabilities?.remoteUpdate !== false,
+                  // The canary's timeout follows its platform; a warned machine is not picked first.
+                  arch: row.status?.arch ?? row.target.lastSeenArch ?? null,
+                  hasCompatibilityWarning: (row.status?.compatibilityWarnings ?? []).some((warning) => !isVersionSkewWarning(warning)),
                 }]
               : []),
           knownVersions,

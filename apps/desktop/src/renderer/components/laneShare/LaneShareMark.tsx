@@ -36,6 +36,7 @@ export const LaneShareMark = React.memo(function LaneShareMark({
       data-pending={summary.pending > 0 || undefined}
       onClick={(event) => {
         event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
         const first = (shares ?? []).find((share) => share.laneId === laneId && isLiveLaneShare(share));
         openLaneShareSheet({
           listKey: key,
@@ -44,6 +45,7 @@ export const LaneShareMark = React.memo(function LaneShareMark({
           pin: listPin,
           machineName: pin?.kind === "remote" ? pin.runtimeName : null,
           grantId: first?.grantId ?? null,
+          anchor: { x: rect.left, y: rect.bottom },
         });
       }}
     >

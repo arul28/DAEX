@@ -26,6 +26,7 @@ import { installIpcErrorCapture } from "./ipcCapture";
 import { sentryMachineContext, sentryProcessTags, startNodeSentryDiagnostics } from "./machineContext";
 import { hasPriorTelemetryOptOut } from "./priorOptOut";
 import { reportsAsPackagedRelease } from "./releaseBuild";
+import { effectiveAppVersion, isLayerApplied, shellAppVersion } from "../services/updates/effectiveAppVersion";
 
 let started = false;
 
@@ -54,11 +55,15 @@ export function initMainSentry(options: {
   if (!shouldEnableSentry({ env: process.env, packaged, priorOptOut: hasPriorTelemetryOptOut() })) return false;
   started = true;
   const hooks = createSentryEventHooks();
-  const releaseChannel = resolveReleaseChannel({ env: process.env, packaged, version: app.getVersion() });
+  // The effective version: a signed fast layer's version when one runs, else
+  // the shell's. `shell_version` + `layer_applied` tell the two apart.
+  const shellVersion = shellAppVersion(app.getVersion());
+  const runningVersion = effectiveAppVersion(app.getVersion());
+  const releaseChannel = resolveReleaseChannel({ env: process.env, packaged, version: runningVersion });
   Sentry.init({
     dsn: resolveSentryDsn("desktop", process.env),
-    release: sentryReleaseName(app.getVersion()),
-    environment: resolveSentryEnvironment({ env: process.env, packaged, version: app.getVersion() }),
+    release: sentryReleaseName(runningVersion),
+    environment: resolveSentryEnvironment({ env: process.env, packaged, version: runningVersion }),
     dist: sentryDist(process.platform, process.arch),
     // Classic IPC: no custom protocol scheme, and only ADE's own preload
     // carries the bridge (see `src/preload/preload.ts`).
@@ -83,7 +88,11 @@ export function initMainSentry(options: {
     beforeSendLog: hooks.beforeSendLog,
   });
   connectSentry(Sentry);
-  Sentry.setTags(sentryProcessTags({ processName: "main", surface: "desktop", releaseChannel }));
+  Sentry.setTags({
+    ...sentryProcessTags({ processName: "main", surface: "desktop", releaseChannel }),
+    shell_version: shellVersion,
+    layer_applied: String(isLayerApplied()),
+  });
   Sentry.setContext("machine", { ...sentryMachineContext(), locale: app.getLocale?.() ?? null });
   startNodeSentryDiagnostics();
   registerDesktopSentryDiagnostics();

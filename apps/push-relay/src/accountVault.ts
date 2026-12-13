@@ -50,6 +50,7 @@ import {
   json,
   parseAccountScopeKey,
   parseSinceParam,
+  readJsonBodyWithinLimit,
   requiredString,
   staleWriteThreshold,
   writeClock,
@@ -67,7 +68,12 @@ type VaultEnv = AttentionRelayEnv & { VAULT_ENCRYPTION_KEY?: string };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const VAULT_AAD = encoder.encode("ade.account.vault.v1");
+const VAULT_AAD_V1 = encoder.encode("ade.account.vault.v1");
+const MAX_VAULT_BODY_BYTES = 256 * 1024;
+
+function vaultItemAadV2(userId: string, scope: string, kind: string, key: string): Uint8Array<ArrayBuffer> {
+  return encoder.encode(`ade.account.vault.v2\n${userId}\n${scope}\n${kind}\n${key}`) as Uint8Array<ArrayBuffer>;
+}
 
 let cachedVaultKey: { raw: string; key: CryptoKey } | null = null;
 
@@ -105,23 +111,24 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-/** `v1.<iv>.<ciphertext+tag>`, both base64. */
-async function sealValue(key: CryptoKey, value: string): Promise<string> {
+/** `v2.<iv>.<ciphertext+tag>`, both base64, bound to tenant + item key via AES-GCM AAD. */
+async function sealValue(key: CryptoKey, value: string, aad: Uint8Array<ArrayBuffer>): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const sealed = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: VAULT_AAD },
+    { name: "AES-GCM", iv, additionalData: aad },
     key,
     encoder.encode(value) as Uint8Array<ArrayBuffer>,
   );
-  return `v1.${toBase64(iv)}.${toBase64(new Uint8Array(sealed))}`;
+  return `v2.${toBase64(iv)}.${toBase64(new Uint8Array(sealed))}`;
 }
 
-async function openValue(key: CryptoKey, stored: string): Promise<string | null> {
+async function openValue(key: CryptoKey, stored: string, aadV2: Uint8Array<ArrayBuffer>): Promise<string | null> {
   const parts = stored.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return null;
+  if (parts.length !== 3 || (parts[0] !== "v1" && parts[0] !== "v2")) return null;
+  const additionalData = parts[0] === "v2" ? aadV2 : VAULT_AAD_V1;
   try {
     const opened = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: fromBase64(parts[1]!), additionalData: VAULT_AAD },
+      { name: "AES-GCM", iv: fromBase64(parts[1]!), additionalData },
       key,
       fromBase64(parts[2]!),
     );
@@ -163,6 +170,8 @@ const MAX_VALUE_CHARS = 6_000;
  */
 const MAX_VALUE_CHARS_BY_KIND: ReadonlyMap<string, number> = new Map([
   ["provider_login", 16_000],
+  // Integration payloads (e.g., multi-team App Store Connect keys + project bindings).
+  ["integration", 64_000],
   // The CTO's account copy: its notes, open work, routines and last turns,
   // gzipped (`shared/ctoAccountCopy.ts`). One per repository.
   ["cto_copy", 48_000],
@@ -384,7 +393,7 @@ function accountNamed(value: string | null): AccountVaultRow["account"] {
  * answer. A row that is not for the caller has no value. An app that does not
  * know the where hears a removal, so it never reads the empty value as damaged.
  */
-async function rowToVaultItem(key: CryptoKey, row: VaultRowRecord, caller: VaultCaller): Promise<AccountVaultRow> {
+async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecord, caller: VaultCaller): Promise<AccountVaultRow> {
   const where = storedWhere(row.where_scope);
   const withheld = !row.deleted && where !== null && !whereAllowsMachine(where, caller.machineKey, caller.cloud);
   const item = {
@@ -397,11 +406,12 @@ async function rowToVaultItem(key: CryptoKey, row: VaultRowRecord, caller: Vault
     ...(caller.knowsWhere && where ? { where, whereAt: row.where_at ?? row.updated_at } : {}),
   };
   if (row.deleted || (withheld && !caller.knowsWhere)) return { ...item, value: null, deleted: true };
+  const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
   if (withheld) {
-    const account = row.item_kind === "provider_login" ? accountNamed(await openValue(key, row.ciphertext)) : undefined;
+    const account = row.item_kind === "provider_login" ? accountNamed(await openValue(key, row.ciphertext, aad)) : undefined;
     return { ...item, value: null, withheld: true, ...(account ? { account } : {}) };
   }
-  return { ...item, value: await openValue(key, row.ciphertext) };
+  return { ...item, value: await openValue(key, row.ciphertext, aad) };
 }
 
 async function readVaultRow(
@@ -451,7 +461,7 @@ async function handleRead(
     keyColumns: VAULT_KEY_COLUMNS,
     cursor,
   });
-  const items = await Promise.all(paged.page.map((row) => rowToVaultItem(key, row, caller)));
+  const items = await Promise.all(paged.page.map((row) => rowToVaultItem(key, userId, row, caller)));
   return json({
     ok: true,
     items,
@@ -476,7 +486,7 @@ async function handleItemRead(env: VaultEnv, userId: string, url: URL, caller: V
   const key = await vaultKey(env);
   if (!key) return vaultUnavailable();
   const row = await readVaultRow(env, userId, { scope, kind, key: itemKey });
-  return json({ ok: true, item: row ? await rowToVaultItem(key, row, caller) : null });
+  return json({ ok: true, item: row ? await rowToVaultItem(key, userId, row, caller) : null });
 }
 
 /**
@@ -537,23 +547,43 @@ function vaultWriteStatement(
 ): D1PreparedStatement {
   // A write that names a where sets it. Every other write keeps the row's, but
   // a sign-in that comes back after a removal starts without one.
+  // For `all/integration/appstore_teams`, atomically inherit the current
+  // server-side `where_scope` of `all/integration/appstore` whenever `write.where`
+  // is omitted, so a stale client adding a team can never insert an unrestricted
+  // companion row while the primary key is restricted to specific computers.
+  const isAscCompanion = write.scope === "all" && write.kind === "integration" && write.key === "appstore_teams";
+  const inheritPrimaryWhere = isAscCompanion && write.where === undefined;
   const where = write.where ? JSON.stringify(write.where) : null;
   const whereAt = where ? updatedAt : null;
+  const primaryWhereScopeSql =
+    "(select where_scope from account_vault_items where user_id = ? and scope_key = 'all' and item_kind = 'integration' and item_key = 'appstore' and deleted = 0)";
+  const primaryWhereAtSql =
+    "(select where_at from account_vault_items where user_id = ? and scope_key = 'all' and item_kind = 'integration' and item_key = 'appstore' and deleted = 0)";
+  const insertWhereValuesSql = inheritPrimaryWhere
+    ? `${primaryWhereScopeSql}, ${primaryWhereAtSql}`
+    : "?, ?";
+  const insertWhereBindings = inheritPrimaryWhere ? [userId, userId] : [where, whereAt];
   const setWhere = write.where === undefined
-    ? `,
+    ? (inheritPrimaryWhere
+      ? `,
+        where_scope = coalesce(${primaryWhereScopeSql}, case when account_vault_items.deleted = 1 then null else account_vault_items.where_scope end),
+        where_at = coalesce(${primaryWhereAtSql}, case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end)`
+      : `,
         where_scope = case when account_vault_items.deleted = 1 then null else account_vault_items.where_scope end,
-        where_at = case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end`
+        where_at = case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end`)
     : ", where_scope = ?, where_at = ?";
-  const setWhereBindings = write.where === undefined ? [] : [where, whereAt];
+  const setWhereBindings = write.where === undefined
+    ? (inheritPrimaryWhere ? [userId, userId] : [])
+    : [where, whereAt];
   if (write.ifRevision === VAULT_REVISION_ABSENT) {
     return env.DB.prepare(`
       insert into account_vault_items(
         user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted,
         where_scope, where_at
       )
-      values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      values (?, ?, ?, ?, ?, ?, ?, ?, 0, ${insertWhereValuesSql})
       on conflict(user_id, scope_key, item_kind, item_key) do nothing
-    `).bind(userId, write.scope, write.kind, write.key, sealedValue, updatedAt, writerDeviceId, write.refreshOwner, where, whereAt);
+    `).bind(userId, write.scope, write.kind, write.key, sealedValue, updatedAt, writerDeviceId, write.refreshOwner, ...insertWhereBindings);
   }
   if (write.ifRevision !== null) {
     return env.DB.prepare(`
@@ -581,7 +611,7 @@ function vaultWriteStatement(
       user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted,
       where_scope, where_at
     )
-    values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    values (?, ?, ?, ?, ?, ?, ?, ?, 0, ${insertWhereValuesSql})
     on conflict(user_id, scope_key, item_kind, item_key) do update set
       ciphertext = excluded.ciphertext,
       updated_at = ${NEXT_UPDATED_AT},
@@ -598,8 +628,7 @@ function vaultWriteStatement(
     updatedAt,
     writerDeviceId,
     write.refreshOwner,
-    where,
-    whereAt,
+    ...insertWhereBindings,
     updatedAt,
     updatedAt,
     ...setWhereBindings,
@@ -616,12 +645,14 @@ async function handleWrite(
 ): Promise<Response> {
   const key = await vaultKey(env);
   if (!key) return vaultUnavailable();
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "invalid json" }, { status: 400 });
+  const parsedBody = await readJsonBodyWithinLimit(request, MAX_VAULT_BODY_BYTES);
+  if (!parsedBody.ok) {
+    return json(
+      { ok: false, error: parsedBody.status === 413 ? "payload too large" : "invalid json" },
+      { status: parsedBody.status },
+    );
   }
+  const body = parsedBody.value;
   if (!isRecord(body) || !Array.isArray(body.items)) {
     return json({ ok: false, error: "items array required" }, { status: 400 });
   }
@@ -674,7 +705,10 @@ async function handleWrite(
 
   const updatedAt = new Date(clock.nowMs).toISOString();
   const sealedWrites = await Promise.all(
-    parsed.map(async (write) => ({ write, sealed: await sealValue(key, write.value) })),
+    parsed.map(async (write) => ({
+      write,
+      sealed: await sealValue(key, write.value, vaultItemAadV2(userId, write.scope, write.kind, write.key)),
+    })),
   );
   // Each check is its statement's own `where`: atomic per row, so a write
   // racing another machine's cannot slip between a read and a write.
@@ -687,7 +721,7 @@ async function handleWrite(
 
   const { results, written } = await accountWriteResults(verdicts, outcomes, async (write): Promise<AccountVaultRow | null> => {
     const row = await readVaultRow(env, userId, write);
-    return row ? await rowToVaultItem(key, row, caller) : null;
+    return row ? await rowToVaultItem(key, userId, row, caller) : null;
   });
   return json({ ok: true, written, updatedAt: written > 0 ? updatedAt : null, results });
 }
@@ -758,7 +792,7 @@ async function handleDelete(
       const sealKey = await vaultKey(env);
       if (!sealKey) return vaultUnavailable();
       return json(
-        { ok: false, error: "a newer value exists", code: "stale", current: await rowToVaultItem(sealKey, row, caller) },
+        { ok: false, error: "a newer value exists", code: "stale", current: await rowToVaultItem(sealKey, userId, row, caller) },
         { status: 409 },
       );
     }
@@ -832,12 +866,14 @@ function nextWhereFor(current: WhereScope | null, change: WhereChange): WhereSco
  * owner's renewal.
  */
 async function handleWhereWrite(request: Request, env: VaultEnv, userId: string): Promise<Response> {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "invalid json" }, { status: 400 });
+  const parsedBody = await readJsonBodyWithinLimit(request, MAX_VAULT_BODY_BYTES);
+  if (!parsedBody.ok) {
+    return json(
+      { ok: false, error: parsedBody.status === 413 ? "payload too large" : "invalid json" },
+      { status: parsedBody.status },
+    );
   }
+  const body = parsedBody.value;
   if (!isRecord(body) || !Array.isArray(body.items) || !body.items.length || body.items.length > MAX_WHERE_ITEMS) {
     return json({ ok: false, error: "items array required" }, { status: 400 });
   }
@@ -848,10 +884,12 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const scope = isRecord(value) ? parseAccountScopeKey(value.scope) : null;
     const kind = isRecord(value) ? requiredString(value.kind, 32) : null;
     const key = isRecord(value) ? parseItemKey(value.key) : null;
-    // Provider sign-ins and MCP server secrets (`secret` under `mcp/`) support per-computer sync scope.
+    // Provider sign-ins, integrations (e.g., App Store Connect), and MCP server
+    // secrets (`secret` under `mcp/`) support per-computer sync scope.
     const isProviderLogin = kind === "provider_login";
+    const isIntegration = kind === "integration";
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");
-    if (!scope || !key || (!isProviderLogin && !isMcpSecret)) {
+    if (!scope || !key || (!isProviderLogin && !isIntegration && !isMcpSecret)) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
     }
     if (change.kind === "end" && !isProviderLogin) {
@@ -1007,12 +1045,14 @@ export async function handleDirectoryLinearLeasePublish(
   if ("response" in provenance) return provenance.response;
   const clerkUserId = requiredString(decodePathSegment(parts[2]), 256);
   if (!clerkUserId) return json({ ok: false, error: "invalid account" }, { status: 400 });
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "invalid json" }, { status: 400 });
+  const parsedBody = await readJsonBodyWithinLimit(request, MAX_VAULT_BODY_BYTES);
+  if (!parsedBody.ok) {
+    return json(
+      { ok: false, error: parsedBody.status === 413 ? "payload too large" : "invalid json" },
+      { status: parsedBody.status },
+    );
   }
+  const body = parsedBody.value;
   if (!isRecord(body)) return json({ ok: false, error: "invalid body" }, { status: 400 });
   const scope = parseAccountScopeKey(typeof body.scope === "string" ? body.scope : null);
   const refreshOwner = requiredString(body.refreshOwner, 128);
@@ -1027,13 +1067,14 @@ export async function handleDirectoryLinearLeasePublish(
   const accountKeys = await accountKeysFor(env, clerkUserId);
   if (accountKeys.length === 0) return json({ ok: false, error: "account sign-in is not configured" }, { status: 503 });
 
-  const sealed = await sealValue(key, value);
   const now = new Date().toISOString();
   let written = 0;
   for (const accountKey of accountKeys) {
     const row = await readVaultRow(env, accountKey, { scope, ...LINEAR_LEASE_ITEM });
     if (!row || row.deleted) continue;
-    if (linearOAuthRefreshTokenOf(await openValue(key, row.ciphertext)) !== spent) continue;
+    const aad = vaultItemAadV2(accountKey, scope, LINEAR_LEASE_ITEM.kind, LINEAR_LEASE_ITEM.key);
+    if (linearOAuthRefreshTokenOf(await openValue(key, row.ciphertext, aad)) !== spent) continue;
+    const sealed = await sealValue(key, value, aad);
     // The row's own revision guards the gap between this read and the write.
     const result = await env.DB.prepare(`
       update account_vault_items

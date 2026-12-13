@@ -1,0 +1,165 @@
+import { CLOUD_LANE_MACHINE } from "../../../../desktop/src/shared/cloudLaneLaunch";
+import {
+  isCloudLaneSubcommand,
+  redactedCommandForLog,
+  splitCommandLine,
+} from "./remoteMcpCommandPolicy";
+
+/**
+ * Pure `daex` CLI argument inspection and rewriting helpers for ADE MCP:
+ * command logging, legacy `ade` forwarding, machine-agnostic turn-1 skill/help
+ * detection, and hoisting `--machine <target>` into MCP machine routing.
+ */
+
+export const TOOL_NAME = "daex";
+export const LEGACY_TOOL_NAME = "ade";
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function extractDaexWords(input: Record<string, unknown>): string[] | null {
+  if (Array.isArray(input.args)) {
+    const words: string[] = [];
+    for (const item of input.args) {
+      if (typeof item !== "string") return null;
+      words.push(item);
+    }
+    return words;
+  }
+  if (input.args === undefined && typeof input.command === "string") {
+    return splitCommandLine(input.command);
+  }
+  return null;
+}
+
+function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: string } {
+  const start = words[0] === "daex" || words[0] === "ade" ? 1 : 0;
+  return { cmd: words[start] ?? "", sub: words[start + 1] ?? "" };
+}
+
+/**
+ * Built-in `daex` CLI commands that read DAEX's own bundled help or skills and
+ * return the same answer from any machine (no `machine` required on turn 1).
+ */
+export function isMachineAgnosticDaexCall(input: Record<string, unknown>): boolean {
+  if (nonEmptyString(input.project)) return false;
+  const words = extractDaexWords(input);
+  if (!words || words.length === 0) return false;
+  const { cmd, sub } = commandAndSubcommand(words);
+  if (cmd === "help" || cmd === "version") return true;
+  if ((cmd === "skill" || cmd === "skills") && (sub === "list" || sub === "show" || sub === "--help" || sub === "-h")) {
+    return true;
+  }
+  return false;
+}
+
+/** Flags whose following argv token is a free-text value (never treat that value as `--machine`). */
+const VALUE_FLAGS_SKIP: ReadonlySet<string> = new Set([
+  "--prompt",
+  "--message",
+  "--note",
+  "--title",
+  "--reason",
+  "--body",
+  "--query",
+  "--question",
+  "--summary",
+  "--description",
+  "--value",
+  "--content",
+  "--input-json",
+  "--input",
+  "--answer",
+  "--caption",
+  "--heading",
+  "-m",
+]);
+
+/** Flags that depend on CLI-side `--machine` targeting (decline hoisting when any is present). */
+const DEPENDENT_MACHINE_FLAGS: ReadonlySet<string> = new Set([
+  "--all-machines",
+  "--machine-project",
+  "--project",
+  "--clone",
+  "--no-wake",
+]);
+
+/**
+ * Extracts a single `--machine <target>` (or `--machine=<target>`) flag from the
+ * `daex` tool's args/command so it routes through MCP's normal `machine` forwarding
+ * (same token + policy checks) instead of bouncing for a wasted round trip.
+ * Leaves `--machine cloud` on cloud-lane commands untouched.
+ */
+export function hoistCliMachineFlag(input: Record<string, unknown>): { machine: string; rest: Record<string, unknown> } | null {
+  const words = extractDaexWords(input);
+  if (!words || words.length === 0) return null;
+  const { cmd, sub } = commandAndSubcommand(words);
+  const textTakesValue = (cmd === "chat" || cmd === "chats") && (sub === "send" || sub === "create" || sub === "ask" || sub === "note");
+  let foundMachine: string | null = null;
+  const stripped: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    if (word === "--") {
+      stripped.push(...words.slice(index));
+      break;
+    }
+    if ((VALUE_FLAGS_SKIP.has(word) || (textTakesValue && word === "--text")) && index + 1 < words.length) {
+      stripped.push(word, words[index + 1]!);
+      index += 1;
+      continue;
+    }
+    const flagName = word.startsWith("--") && word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+    if (DEPENDENT_MACHINE_FLAGS.has(flagName)) {
+      return null;
+    }
+    let machineValue: string | null = null;
+    if (word === "--machine") {
+      const next = words[index + 1];
+      if (!next || next.startsWith("-")) return null;
+      machineValue = next;
+      index += 1;
+    } else if (word.startsWith("--machine=")) {
+      const value = word.slice("--machine=".length);
+      if (!value) return null;
+      machineValue = value;
+    }
+    if (machineValue !== null) {
+      if (foundMachine !== null) return null;
+      if (machineValue === CLOUD_LANE_MACHINE && isCloudLaneSubcommand(cmd, sub)) return null;
+      foundMachine = machineValue;
+      continue;
+    }
+    stripped.push(word);
+  }
+  if (!foundMachine) return null;
+  const { command: _command, ...withoutCommand } = input;
+  return { machine: foundMachine, rest: { ...withoutCommand, args: stripped } };
+}
+
+/** The `daex` tool's command for this computer's log; a typed tool's is logged where it runs. */
+export function commandForLog(name: string, input: Record<string, unknown>): string {
+  if (name !== TOOL_NAME) return "";
+  const words = Array.isArray(input.args)
+    ? input.args
+    : typeof input.command === "string" ? splitCommandLine(input.command) : null;
+  return Array.isArray(words) ? redactedCommandForLog(words.filter((word): word is string => typeof word === "string")) : "";
+}
+
+/**
+ * The run tool as another machine is sent it. Released machines know only
+ * the tool `ade` and strip only a leading `ade` from the command, and brains
+ * are not behind the client minimum version, so a forwarded run-tool call
+ * goes out as `ade` with a leading `daex` sent as `ade`. New machines map
+ * `ade` to `daex`. Keep until the `ade` alias is dropped.
+ */
+export function forwardedCall(name: string, input: Record<string, unknown>): { name: string; arguments: Record<string, unknown> } {
+  if (name !== TOOL_NAME) return { name, arguments: input };
+  let args = input;
+  if (Array.isArray(input.args)) {
+    if (input.args[0] === "daex") args = { ...input, args: ["ade", ...input.args.slice(1)] };
+  } else if (typeof input.command === "string" && /^\s*daex(?=\s|$)/.test(input.command)) {
+    args = { ...input, command: input.command.replace(/^(\s*)daex/, "$1ade") };
+  }
+  return { name: LEGACY_TOOL_NAME, arguments: args };
+}

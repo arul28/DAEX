@@ -37,25 +37,28 @@ struct LinearIssueListScreen: View {
   @State private var groupCollapseOverrides: [String: Bool] = [:]
   @Environment(\.linearIssueSelection) private var selection
 
-  private enum ListContent { case skeletons, failure, empty, issues }
+  private enum ListContent { case loading, failure, empty, issues }
 
   private var contentMode: ListContent {
     if !store.issues.isEmpty { return .issues }
     switch store.phase {
-    case .idle, .loading: return .skeletons
+    case .idle, .loading: return .loading
     case .failed: return .failure
     case .loaded: return .empty
     }
   }
 
   /// Rows run edge to edge vertically so the sub-issue guides join up.
-  private static let rowInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 14)
+  private static let rowInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
 
   var body: some View {
     List {
       switch contentMode {
-      case .skeletons:
-        skeletons
+      case .loading:
+        ADELoadingStateView(title: "Loading issues")
+          .padding(.top, 24)
+          .listRowBackground(Color.clear)
+          .listRowSeparator(.hidden)
       case .failure:
         failureCard
       case .empty:
@@ -74,7 +77,7 @@ struct LinearIssueListScreen: View {
     .listSectionSpacing(.compact)
     .environment(\.defaultMinListRowHeight, 0)
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .scrollDismissesKeyboard(.interactively)
     .safeAreaInset(edge: .top, spacing: 0) {
       // The Duo's Linear window carries these in its views rail and the
       // filter menu instead of a chip row over the list.
@@ -82,7 +85,13 @@ struct LinearIssueListScreen: View {
         LinearFilterChipsBar(store: store)
       }
     }
-    .searchable(text: $store.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search issues")
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
+    .adeAtmosphericBackground(.subtle)
+    .searchable(
+      text: $store.query, placement: .navigationBarDrawer(displayMode: .always),
+      prompt: Text("Search issues").foregroundStyle(ADEColor.textSecondary)
+    )
     .refreshable { await store.reload() }
     .onChange(of: store.query) { _, _ in store.scheduleReload() }
     .onChange(of: store.assignedToMe) { _, _ in store.scheduleReload() }
@@ -149,7 +158,7 @@ struct LinearIssueListScreen: View {
             )
           }
           .buttonStyle(.plain)
-          .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 14))
+          .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
         }
       }
     }
@@ -200,7 +209,7 @@ struct LinearIssueListScreen: View {
       } label: {
         LinearIssueRow(issue: issue, hasLane: hasLane, row: row, preferences: preferences, interactive: false)
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
       .listRowBackground(Color.clear)
     case .browse:
       if let select = selection.select {
@@ -210,10 +219,9 @@ struct LinearIssueListScreen: View {
         } label: {
           LinearIssueRow(issue: issue, hasLane: hasLane, row: row, preferences: preferences, interactive: false)
         }
-        .buttonStyle(.plain)
-        .listRowBackground(
-          selection.selectedIssueId == issue.id ? LinearBrand.surface : Color.clear
-        )
+        .buttonStyle(ADEPressableCardStyle())
+        .accessibilityAddTraits(selection.selectedIssueId == issue.id ? .isSelected : [])
+        .listRowBackground(selection.selectedIssueId == issue.id ? LinearBrand.surface : Color.clear)
       } else {
         // The link sits behind the row so the row draws no chevron (as in
         // Linear) while the PR chip stays its own button.
@@ -256,7 +264,7 @@ struct LinearIssueListScreen: View {
         Button("Show all") { store.showAllGroups() }
           .font(.caption.weight(.semibold))
           .buttonStyle(.borderless)
-          .tint(LinearBrand.primaryBright)
+          .tint(ADEColor.accentText)
       }
       .padding(.vertical, 12)
       .listRowBackground(Color.clear)
@@ -276,12 +284,12 @@ struct LinearIssueListScreen: View {
           if store.loadingMore {
             ProgressView()
               .controlSize(.small)
-              .tint(LinearBrand.primaryBright)
+              .tint(ADEColor.accentText)
           } else {
             Button("Load more") { Task { await store.loadMore() } }
               .font(.caption.weight(.semibold))
               .buttonStyle(.borderless)
-              .tint(LinearBrand.primaryBright)
+              .tint(ADEColor.accentText)
           }
           Spacer()
         }
@@ -293,7 +301,7 @@ struct LinearIssueListScreen: View {
           Spacer()
           ProgressView()
             .controlSize(.small)
-            .tint(LinearBrand.primaryBright)
+            .tint(ADEColor.accentText)
           Spacer()
         }
         .padding(.vertical, 12)
@@ -308,22 +316,23 @@ struct LinearIssueListScreen: View {
   }
 
   @ViewBuilder
-  private var skeletons: some View {
-    ForEach(0..<6, id: \.self) { _ in
-      ADECardSkeleton(rows: 2)
-        .padding(.vertical, 4)
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-  }
-
-  @ViewBuilder
   private var emptyState: some View {
     ADEEmptyStateView(
       symbol: "tray",
       title: store.hasNoFilters ? "No issues yet" : "No issues",
       message: emptyMessage
-    )
+    ) {
+      if !store.hasNoFilters {
+        Button("Clear filters") {
+          store.query = ""
+          store.assignedToMe = false
+          store.statePreset = .all
+          store.projectId = nil
+          store.priority = nil
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
+    }
     .listRowBackground(Color.clear)
     .listRowSeparator(.hidden)
     .padding(.top, 24)
@@ -353,11 +362,11 @@ struct LinearIssueListScreen: View {
           store.updateDisplay(LinearDisplayPreferencesPatch(showCompletedIssues: true))
         }
         .buttonStyle(.bordered)
-        .tint(LinearBrand.primaryBright)
+        .tint(ADEColor.accentText)
       } else if store.hiddenGroupCount > 0 {
         Button("Show all groups") { store.showAllGroups() }
           .buttonStyle(.bordered)
-          .tint(LinearBrand.primaryBright)
+          .tint(ADEColor.accentText)
       }
     }
     .listRowBackground(Color.clear)
@@ -367,14 +376,15 @@ struct LinearIssueListScreen: View {
 
   @ViewBuilder
   private var failureCard: some View {
-    ADENoticeCard(
-      title: "Couldn\u{2019}t load Linear",
-      message: store.errorMessage ?? "The machine didn\u{2019}t answer. Pull to retry.",
-      icon: "exclamationmark.triangle.fill",
-      tint: ADEColor.warning,
-      actionTitle: "Retry",
-      action: { Task { await store.reload() } }
-    )
+    ADEEmptyStateView(
+      symbol: "exclamationmark.triangle",
+      title: "Couldn’t load Linear",
+      message: store.errorMessage ?? "Check the connection to your machine and try again.",
+      tint: ADEColor.warning
+    ) {
+      Button("Retry") { Task { await store.reload() } }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: LinearBrand.primaryDeep))
+    }
     .listRowBackground(Color.clear)
     .listRowSeparator(.hidden)
     .padding(.top, 24)
@@ -383,10 +393,8 @@ struct LinearIssueListScreen: View {
 
 // MARK: - Row
 
-/// One issue as Linear lists it: state icon and title, then a quiet line of
-/// priority, identifier, sub-issue ring, PR chip, label and date, and the
-/// assignee (and delegated agent) on the right. Sub-issues sit indented under
-/// their parent with a thin guide.
+/// The state icon anchors the tree guides. The PR chip remains independently
+/// tappable in browse mode, even when the other metadata has to compress.
 struct LinearIssueRow: View {
   let issue: NormalizedLinearIssue
   let hasLane: Bool
@@ -400,13 +408,14 @@ struct LinearIssueRow: View {
   var onOpen: (() -> Void)? = nil
 
   @ScaledMetric(relativeTo: .subheadline) private var titleLine: CGFloat = 20
-  @ScaledMetric(relativeTo: .subheadline) private var iconSize: CGFloat = 15
-  @ScaledMetric(relativeTo: .subheadline) private var indent: CGFloat = 20
-  @ScaledMetric(relativeTo: .caption) private var priorityIconSize: CGFloat = 12
+  @ScaledMetric(relativeTo: .subheadline) private var scaledIconSize: CGFloat = 15
+  private var iconSize: CGFloat { min(scaledIconSize, 20) }
+  private var indent: CGFloat { iconSize + 5 }
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.openURL) private var openURL
 
-  private static let verticalPadding: CGFloat = 9
+  static let inset: CGFloat = 12
+  private static let gap: CGFloat = 4
 
   private var depth: Int { row?.depth ?? 0 }
   private var fields: LinearIssueDisplayFields { preferences.fields }
@@ -416,13 +425,20 @@ struct LinearIssueRow: View {
       LinearStateIcon(stateType: issue.stateType, size: iconSize)
         .frame(height: titleLine)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 4) {
-        Text(issue.title)
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
-          .multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
+          Text(issue.title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          let groupedByAssignee = preferences.grouping == .assignee
+          if fields.assignee != false, !groupedByAssignee || issue.delegateName?.isEmpty == false {
+            LinearAssigneeStack(issue: issue, showsAssignee: !groupedByAssignee)
+          }
+        }
+        LinearIssueBadges(issue: issue, fields: fields, showsStateIcon: false)
         ViewThatFits(in: .horizontal) {
           metaLine(detail: 3)
           metaLine(detail: 2)
@@ -430,23 +446,19 @@ struct LinearIssueRow: View {
           metaLine(detail: 0)
         }
       }
-      // Grouped by assignee, the header names them; a delegated agent still shows.
-      let groupedByAssignee = preferences.grouping == .assignee
-      if fields.assignee != false, !groupedByAssignee || issue.delegateName?.isEmpty == false {
-        LinearAssigneeStack(issue: issue, showsAssignee: !groupedByAssignee)
-          .frame(minHeight: titleLine)
-      }
     }
+    .adeKitCard(padding: Self.inset)
     .padding(.leading, linearTreeIndent(depth: depth, indent: indent))
-    .padding(.vertical, Self.verticalPadding)
-    .background(alignment: .topLeading) {
+    .padding(.vertical, Self.gap)
+    .overlay(alignment: .topLeading) {
       if let row, row.depth > 0 || row.hasChildRows {
         LinearTreeGuides(
           row: row,
           indent: indent,
           iconSize: iconSize,
-          elbowY: Self.verticalPadding + titleLine / 2
+          elbowY: Self.gap + Self.inset + titleLine / 2
         )
+        .padding(.leading, Self.inset)
       }
     }
     .contentShape(Rectangle())
@@ -465,21 +477,13 @@ struct LinearIssueRow: View {
     .modifier(LinearRowOpenAction(onOpen: onOpen))
   }
 
-  /// The metadata line at a level of detail; `ViewThatFits` drops to the
-  /// next level when the row is too narrow (small phones, large text).
-  @ViewBuilder
+  /// Keep the identifier when secondary metadata no longer fits.
   private func metaLine(detail: Int) -> some View {
     HStack(spacing: 7) {
-      // A top-level row grouped by priority sits under its priority's header.
-      if fields.priority != false, preferences.grouping != .priority || depth > 0,
-         (issue.priority ?? 0) != 0 || detail >= 2 {
-        LinearPriorityIcon(priority: issue.priority, size: priorityIconSize)
-          .accessibilityHidden(true)
-      }
       if fields.id != false {
         Text(issue.identifier)
-          .font(.caption.weight(.medium).monospacedDigit())
-          .foregroundStyle(ADEColor.textMuted)
+          .font(.caption.monospaced().weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
           .layoutPriority(1)
       }
@@ -495,7 +499,7 @@ struct LinearIssueRow: View {
       if hasLane {
         Image(systemName: "square.stack.3d.up.fill")
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(LinearBrand.primaryBright)
+          .foregroundStyle(ADEColor.accentText)
       }
       if let progress = row?.progress {
         LinearProgressRing(progress: progress)
@@ -571,8 +575,9 @@ struct LinearContextIssueRow: View {
   let row: LinearIssueListRow
 
   @ScaledMetric(relativeTo: .subheadline) private var titleLine: CGFloat = 20
-  @ScaledMetric(relativeTo: .subheadline) private var iconSize: CGFloat = 15
-  @ScaledMetric(relativeTo: .subheadline) private var indent: CGFloat = 20
+  @ScaledMetric(relativeTo: .subheadline) private var scaledIconSize: CGFloat = 15
+  private var iconSize: CGFloat { min(scaledIconSize, 20) }
+  private var indent: CGFloat { iconSize + 5 }
 
   private static let verticalPadding: CGFloat = 7
 
@@ -603,6 +608,7 @@ struct LinearContextIssueRow: View {
         elbowY: Self.verticalPadding + titleLine / 2
       )
     }
+    .padding(.horizontal, LinearIssueRow.inset)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Sub-issue \(ref.identifier), \(ref.title), \(ref.stateName ?? ""), not in this list")
   }
@@ -665,34 +671,26 @@ struct LinearDueDateChip: View {
   }
 
   var body: some View {
-    Label(linearShortDate(date), systemImage: "calendar")
+    let day = linearShortDate(date)
+    let isOverdue = overdue
+    Label(day, systemImage: "calendar")
       .labelStyle(.titleAndIcon)
       .font(.caption2.weight(.medium).monospacedDigit())
-      .foregroundStyle(overdue ? ADEColor.danger : ADEColor.textSecondary)
+      .foregroundStyle(isOverdue ? ADEColor.dangerText : ADEColor.textSecondary)
       .lineLimit(1)
-      .accessibilityLabel(overdue ? "Overdue, due \(linearShortDate(date))" : "Due \(linearShortDate(date))")
+      .accessibilityLabel(isOverdue ? "Overdue, due \(day)" : "Due \(day)")
   }
 }
 
-private let linearShortDateFormatter: DateFormatter = {
-  let formatter = DateFormatter()
-  formatter.setLocalizedDateFormatFromTemplate("MMMd")
-  return formatter
-}()
-
-private let linearShortDateWithYearFormatter: DateFormatter = {
-  let formatter = DateFormatter()
-  formatter.setLocalizedDateFormatFromTemplate("MMMdyyyy")
-  return formatter
-}()
+private enum LinearListDates {
+  static let monthDay = Date.FormatStyle().month(.abbreviated).day()
+  static let withYear = monthDay.year()
+}
 
 /// `Nov 26`, or `Nov 26, 2025` outside this year (Linear's list dates).
 func linearShortDate(_ date: Date) -> String {
-  let calendar = Calendar.current
-  if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
-    return linearShortDateFormatter.string(from: date)
-  }
-  return linearShortDateWithYearFormatter.string(from: date)
+  let thisYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+  return date.formatted(thisYear ? LinearListDates.monthDay : LinearListDates.withYear)
 }
 
 // MARK: - Group header
@@ -715,12 +713,15 @@ struct LinearGroupHeader: View {
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
       Text(verbatim: "\(count)")
-        .font(.caption.weight(.medium).monospacedDigit())
-        .foregroundStyle(ADEColor.textMuted)
+        .font(.caption.weight(.semibold).monospacedDigit())
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(ADEKit.track, in: Capsule())
       Spacer(minLength: 0)
     }
     .textCase(nil)
-    .padding(.vertical, 4)
+    .frame(minHeight: 44)
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("\(title), \(count == 1 ? "1 issue" : "\(count) issues")")

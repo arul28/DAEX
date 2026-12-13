@@ -321,6 +321,8 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
     case "lane-share":
       // An invite link: an address only; the shared lanes page decides.
       return { kind: "ade_link", token: url, label: "Shared lane", source };
+    case "lane-share-link":
+      return { kind: "ade_link", token: url, label: "Share link", source };
     case "bot":
       // An address only: the scout's name is the account's, read where it opens.
       return { kind: "ade_link", token: url, label: `${BRAND.NAME} ${BRAND.BOT_NOUN}`, source };

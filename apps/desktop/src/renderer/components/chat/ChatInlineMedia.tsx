@@ -14,6 +14,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
 import { requireChatPin } from "./chatMachinePin";
 import { streamFileBytes } from "../files/v2/streamBytes";
+import { formatMediaDuration } from "./mediaDuration";
 import { cn } from "../ui/cn";
 import { isPathEqualOrDescendant, isWindowsAbsolutePath } from "../../lib/pathUtils";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -601,9 +602,6 @@ function AudioPlayer({
     void play();
   };
 
-  const formatTime = (seconds: number) => (
-    `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`
-  );
   const playedPercent = duration ? Math.min(100, (current / duration) * 100) : 0;
   const bufferedPercent = duration
     ? Math.max(playedPercent, Math.min(100, (buffered / duration) * 100))
@@ -722,7 +720,7 @@ function AudioPlayer({
           )}
         />
         <span className="shrink-0 text-[10px] tabular-nums text-(color:--chat-ink)/56">
-          {formatTime(current)} / {duration > 0 ? formatTime(duration) : "–:––"}
+          {formatMediaDuration(current)} / {duration > 0 ? formatMediaDuration(duration) : "–:––"}
         </span>
         <span
           className="hidden min-w-0 max-w-[100px] truncate text-[10px] text-(color:--chat-ink)/65 sm:block"

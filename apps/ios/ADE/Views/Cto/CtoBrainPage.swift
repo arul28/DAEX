@@ -64,6 +64,11 @@ struct CtoBrainPage: View {
 
   private var chainBackupCount: Int { store.fallbackChainView?.fallbackChain?.steps.count ?? 0 }
 
+  /// The chain has the CTO on a backup: Fast is the thread's, so it can't change until the CTO is back.
+  private var mainFastLocked: Bool {
+    !store.isFixture && store.fallbackChainView?.fallbackChainState?.origin != nil
+  }
+
   var body: some View {
     List {
       Section {
@@ -134,14 +139,19 @@ struct CtoBrainPage: View {
         currentProvider: mainProvider,
         currentReasoningEffort: mainReasoningEffort ?? "",
         currentCodexFastMode: store.ctoSession?.effectiveFastMode ?? false,
+        // On a backup a Fast change is refused; an unsaved toggle left in the
+        // picker would ride along with (and sink) the next thinking-level pick.
+        fastModeAllowed: !mainFastLocked,
         lanes: [],
         commandScope: .project,
         isBusy: modelBusy,
-        modelFilter: { providerSupportsLiveRedirect($0.provider) },
+        // By the runtime the model runs on (an OpenCode route of a Claude
+        // model is OpenCode), as the host checks it.
+        modelFilter: ctoCanRunOn,
         cloudCatalog: ctoFixtureModelCatalog(isFixture: store.isFixture),
         catalogMachine: ctoModelCatalogMachine(),
-        onSelect: { option, reasoning, _, fastMode in
-          let pick = CtoMainModelPick(option: option, reasoning: reasoning, fastMode: fastMode)
+        onSelect: { option, reasoning, runtime, fastMode in
+          let pick = CtoMainModelPick(option: option, runtime: runtime, reasoning: reasoning, fastMode: fastMode)
           if workModelIdsEquivalent(option.id, mainModelId) {
             // The thinking level or Fast of the main model: keeps the chain,
             // and the picker stays open for the next tweak.
@@ -403,38 +413,54 @@ struct CtoBrainPage: View {
       return
     }
     let option = pick.option
+    // The CTO runs only where a message can join a running turn: refused
+    // before anything is saved, so a pick it can't run never becomes the main.
+    guard providerSupportsLiveRedirect(pick.runtime) else {
+      store.errorText = "The CTO can't run on \(option.displayName). Pick another model."
+      ADEHaptics.error()
+      return
+    }
     let previous = store.identity?.modelPreferences
     let previousMainId = mainModelId
     let reasoning = nonEmptyTrimmed(pick.reasoning)
     var preferences = CtoModelPreferences(
-      provider: option.provider,
+      provider: pick.runtime,
       model: ctoModelPreferenceName(option.id),
       reasoningEffort: reasoning,
       modelId: option.id
     )
-    // The login stays when the provider does (the host keeps it on a patch without one).
-    if let previous, providerFamilyKey(previous.provider) == providerFamilyKey(option.provider) {
+    // The login stays when the runtime does (the host keeps it on a patch without one).
+    if let previous, ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime {
       preferences.instanceId = previous.instanceId
     }
     var patch = CtoIdentityPatch()
     patch.modelPreferences = preferences
-    // Fast is the thread's, not the preference's: on a backup it is not sent,
-    // so a pick that changes it saves nothing (no "Saved" for a dropped change).
-    if !store.isFixture, let live = store.ctoSession, pick.fastMode != live.effectiveFastMode,
-       store.fallbackChainView?.fallbackChainState?.origin != nil,
-       workModelIdsEquivalent(option.id, previousMainId) {
+    // Fast is the thread's, not the preference's: on a backup it is not sent.
+    // A pick that changes only Fast saves nothing (no "Saved" for a dropped
+    // change); one that also changes the thinking level saves that.
+    let fastRejected = mainFastLocked
+      && workModelIdsEquivalent(option.id, previousMainId)
+      && store.ctoSession.map { pick.fastMode != $0.effectiveFastMode } == true
+    if fastRejected, reasoning == nonEmptyTrimmed(previous?.reasoningEffort) {
       store.errorText = "Fast can't change while the CTO runs on a backup. Change it once it is back on its own model."
       ADEHaptics.error()
       return
     }
 
-    guard await store.updateIdentity(patch) else { return }
+    // Refused, too, when the CTO moved home while it saved: the chat update
+    // below then never goes to another home than the preference.
+    let homeAtPick = store.homeToken
+    guard await store.updateIdentity(patch, announcesSaved: false) else { return }
     if store.isFixture {
       applyFixtureMainPick(option, previousMainId: previousMainId)
+      store.savedTick += 1
       ADEHaptics.light()
       return
     }
     guard let sync = SyncService.shared else { return }
+    // True until the chat is switched (or found and left on its backup): a
+    // failure before then leaves only the preference saved.
+    var switchingChat = true
     do {
       let session: AgentChatSessionSummary
       if let existing = store.ctoSession {
@@ -457,20 +483,35 @@ struct CtoBrainPage: View {
           codexFastMode: pick.fastMode == session.effectiveFastMode ? nil : pick.fastMode
         )
       }
+      switchingChat = false
       try await store.ensureCurrentCtoSession()
       await store.reloadIdentity()
       // A model change removes the chain, a move to its backup clears the return: read it again.
       await store.loadFallbackChain()
-      // Fast is the thread's, not the preference's: on a backup it is not sent, so it is not saved.
-      if keepsChainStep, pick.fastMode != session.effectiveFastMode {
-        store.errorText = "Fast can't change while the CTO runs on a backup. Change it once it is back on its own model."
+      // A move while the chat switched: the new home never got this pick.
+      guard store.isStillHome(homeAtPick) else {
+        store.errorText = "The CTO moved to another home while this saved. Check its model there."
+        ADEHaptics.error()
+        return
+      }
+      if fastRejected {
+        store.errorText = "Saved the thinking level. Fast can't change while the CTO runs on a backup."
         ADEHaptics.error()
         return
       }
       store.savedTick += 1
       ADEHaptics.light()
     } catch {
-      store.errorText = ctoShortError(error, fallback: "Couldn't switch the model")
+      if switchingChat {
+        // The preference names the new model but the chat did not switch:
+        // show what the home holds now (its next ensure moves the chat).
+        _ = try? await store.ensureCurrentCtoSession()
+        await store.reloadIdentity()
+        await store.loadFallbackChain()
+        store.errorText = "Saved as the main model, but the chat didn't switch: \(ctoShortError(error, fallback: "no answer"))"
+      } else {
+        store.errorText = ctoShortError(error, fallback: "Couldn't switch the model")
+      }
       ADEHaptics.error()
     }
   }
@@ -554,8 +595,17 @@ struct CtoBrainPage: View {
 /// One pick from the Brain page's main model picker.
 struct CtoMainModelPick {
   let option: WorkModelOption
+  /// The runtime the picked entry runs on (the picker's answer, else the entry's own).
+  let runtime: String
   let reasoning: String?
   let fastMode: Bool
+
+  init(option: WorkModelOption, runtime: String?, reasoning: String?, fastMode: Bool) {
+    self.option = option
+    self.runtime = ctoRuntimeProvider(for: option, picked: runtime)
+    self.reasoning = reasoning
+    self.fastMode = fastMode
+  }
 }
 
 /// Desktop stores the bare model name in `modelPreferences.model` while the

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { forwardLogToSentry } from "../../../../shared/sentry/logBridge";
+import { recordStarPillRecentError } from "../../../lib/starPill";
 import type { NoticeTone } from "../../ui/notice/noticeTones";
 import type { ToastCardAction, ToastCardModel, ToastChip } from "../../ui/notice/ToastCard";
 
@@ -186,6 +187,7 @@ function toastGroupKey(title: string): string {
  */
 export function showToast(input: ToastInput): string {
   const id = input.id ?? generateId();
+  if (input.tone === "error") recordStarPillRecentError();
   // An error the user is shown is an error ADE should hear about, as a Sentry
   // Log and a breadcrumb on the next issue. Not an issue of its own: the
   // failure behind it (an IPC call, a render crash) already opened one, with a

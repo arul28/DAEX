@@ -589,7 +589,9 @@ Step 3: Map each candidate to the CLI
   them whether or not the desktop socket is up.
 - The user-facing inventory lives in apps/ade-cli/README.md under
   "CLI surface (selected)". Keep it accurate whenever a typed command is added,
-  renamed, or removed.
+  renamed, or removed, and flag any agent-facing workflow change in your report
+  so the lead / Pass 8 updates the matching
+  apps/desktop/resources/agent-skills/daex-*/SKILL.md.
 
 Step 4: Apply auto-fix edits — scoped to apps/ade-cli/ only
 - New feature: add a typed subcommand if the desktop feature is a distinct
@@ -739,8 +741,12 @@ Answer, in order, and act on each "yes":
    so the card in the chat app shows it instead of JSON.
 4. **Another computer?** The capability works through the tools' `machine`
    input, and refusals name the computer.
-5. **Text and budget.** Tool descriptions, `next` hints and the `initialize`
-   instructions still describe the behavior; growth is recorded in
+5. **Text, skills, and budget.** Tool descriptions (including the `daex` tool's
+   orientation/skill pointer), `next` hints, and `initialize` instructions still
+   describe the behavior; `apps/desktop/resources/agent-skills/daex-mcp-client/SKILL.md`
+   stays in sync with any MCP workflow, tool, or bundled `daex-*` skill-list
+   change (and any new/changed CLI workflow updates its matching
+   `apps/desktop/resources/agent-skills/daex-*/SKILL.md`); growth is recorded in
    `remoteMcpContextBudget.json`; add an `evals/ade-mcp` case when a new tool
    changes how models choose tools.
 6. **Docs.** `docs/features/ade-mcp/README.md` says what changed.

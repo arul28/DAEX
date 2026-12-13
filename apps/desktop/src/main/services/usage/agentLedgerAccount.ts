@@ -162,8 +162,17 @@ const QUOTED_DOUBLE_PATH_RE = /"(?:\/[^"\r\n/]+\/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n
 const QUOTED_SINGLE_PATH_RE = /'(?:\/[^'\r\n/]+\/[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^'\r\n]+|~[\\/][^'\r\n]+)'/g;
 const QUOTED_BACKTICK_PATH_RE = /`(?:\/[^`\r\n/]+\/[^`\r\n]+|[A-Za-z]:[\\/][^`\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^`\r\n]+|~[\\/][^`\r\n]+)`/g;
 const ALLOWED_URL_HOSTS = new Set(["ade-app.dev", "daex.dev", "docs.daex.dev"]);
+/**
+ * Bare words never scrubbed as a repo/branch/host/user name: they also appear
+ * in ordinary prose and tool names. Includes default container/cloud/CI OS
+ * usernames (DAEX Cloud VMs run as `node`). Paths and emails holding these
+ * names are still scrubbed by the earlier path and email passes.
+ */
 const GENERIC_SKIP = new Set([
   "main", "master", "dev", "test", "work", "home", "root", "user", "admin", "code", "docs", "apps", "daex", "ade",
+  "node", "ubuntu", "debian", "fedora", "centos", "alpine", "runner", "vscode", "codespace", "codespaces",
+  "gitpod", "coder", "docker", "vagrant", "jenkins", "builder", "build", "ec2-user", "azureuser", "cloud-user",
+  "guest", "nobody", "daemon", "www-data", "agent", "worker", "developer",
 ]);
 
 function escapeRegExp(text: string): string {

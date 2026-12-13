@@ -334,12 +334,12 @@ function storedFiltersOf(raw: string | null | undefined): RoutineEventFilter[] |
   }
 }
 
-/** Whether a listener with these filters wants the delivery. Any failure to decide wakes it. */
+/** Whether a listener with these filters wants the delivery. Fails closed on error so broken filters never wake a resting computer. */
 function wantsDelivery(filters: RoutineEventFilter[], facts: RoutineEventFacts[]): boolean {
   try {
     return facts.some((entry) => routineEventFiltersMatch(filters, entry));
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -396,10 +396,15 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
   let passedBy = 0;
   for (const computer of resting) {
     if (tried >= MAX_WAKES_PER_TOPIC) break;
+    const hasStoredFilter = computer.wake_filter_json != null && computer.wake_filter_json !== "";
     const filters = filtersOf.get(computer.instance_id);
-    if (facts && filters && !unfilteredAccounts.has(computer.user_id) && !wantsDelivery(filters, facts)) {
-      passedBy += 1;
-      continue;
+    if (hasStoredFilter) {
+      // A listener that declared filters wakes only when facts exist, filters parse cleanly,
+      // the account is within its filter-check budget, and at least one filter matches.
+      if (!facts || !filters || unfilteredAccounts.has(computer.user_id) || !wantsDelivery(filters, facts)) {
+        passedBy += 1;
+        continue;
+      }
     }
     tried += 1;
     // One wake per computer per cooldown, even when two deliveries race: the

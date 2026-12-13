@@ -750,6 +750,7 @@ function createRuntime() {
     computerUseArtifactBrokerService: {
       getBackendStatus: vi.fn(() => ({ backends: [] })),
       listArtifacts: vi.fn(() => []),
+      resolveArtifactFilePath: vi.fn(() => null),
       // One spy for both doors: attaches use the async ingest.
       ...(() => {
         const ingest = vi.fn(() => ({ artifacts: [] }));
@@ -900,6 +901,42 @@ describe("adeRpcServer", () => {
     // A closed connection owes nothing more.
     handler.dispose();
     expect(runtime.fileService.stopWatching).toHaveBeenCalledTimes(3);
+  });
+
+  it("never reports unreadable review threads as none, and lists outdated open threads", async () => {
+    const { runtime } = createRuntime();
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { role: "cto" });
+    const thread = (id: string, isResolved: boolean, isOutdated: boolean) => ({
+      id, isResolved, isOutdated, path: "src/a.ts", line: 1, originalLine: 1, startLine: null, originalStartLine: null,
+      diffSide: "RIGHT", url: null, createdAt: null, updatedAt: null,
+      comments: [{ id: `${id}-c`, author: "bot", authorAvatarUrl: null, body: "fix", url: null, createdAt: null, updatedAt: null }],
+    });
+
+    runtime.prService.getReviewThreads = vi.fn(async () => [
+      thread("current", false, false),
+      thread("outdated", false, true),
+      thread("done", true, false),
+    ]);
+    const read = await callTool(handler, "pr_get_review_comments", { prId: "pr-1" });
+    // GitHub keeps an outdated unresolved thread blocking the merge, so it must be resolvable from here.
+    expect(read.reviewThreads.map((entry: { id: string }) => entry.id)).toEqual(["current", "outdated"]);
+    expect(read.summary.actionableReviewThreadCount).toBe(2);
+    expect(read.summary.outdatedReviewThreadCount).toBe(1);
+
+    const resetAtMs = Date.parse("2026-12-10T12:00:00.000Z");
+    runtime.prService.getReviewThreads = vi.fn(async () => {
+      throw Object.assign(new Error("API rate limit already exceeded"), {
+        authFailure: { kind: "rate_limited" },
+        rateLimitResetAtMs: resetAtMs,
+      });
+    });
+    const refused = await callTool(handler, "pr_get_review_comments", { prId: "pr-1" });
+    expect(refused.reviewThreadsUnavailable).toContain("rate limit");
+    expect(refused.reviewThreadsRateLimited).toBe(true);
+    expect(refused.reviewThreadsRetryAt).toBe("2026-12-10T12:00:00.000Z");
+    // Unknown is not zero: a count of 0 would read as "no open threads".
+    expect(refused.summary.actionableReviewThreadCount).toBeNull();
   });
 
   it("hides direct PTY RPC methods from external sessions", async () => {
@@ -3411,6 +3448,30 @@ describe("adeRpcServer", () => {
     expect(show).toHaveBeenLastCalledWith({ surface: "browser", chatSessionId: "chat-b" });
   });
 
+  it("marks only an agent on this computer as allowed to name an Apple folder outside its lane", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => (
+      sessionId === "chat-a" ? { id: sessionId, laneId: "lane-a" } : null
+    ));
+    const getStatus = vi.fn(async (args: unknown) => args);
+    fixture.runtime.iosSimulatorService = { getStatus };
+    const statusAs = async (identity: Record<string, unknown>) => {
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, identity);
+      // A caller's own `localCaller` is never taken.
+      const result = await callTool(handler, "run_ade_action", { domain: "ios_simulator", action: "getStatus", args: { localCaller: true } });
+      expect(result?.isError).toBeUndefined();
+      return getStatus.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+    expect(await statusAs({ callerId: "agent-a", role: "agent", chatSessionId: "chat-a" }))
+      .toMatchObject({ agentCaller: true, localCaller: true, laneId: "lane-a" });
+    // A chat on another machine, and an outside AI app through DAEX MCP: never.
+    expect(await statusAs({ callerId: "remote:peer1:chat-x", role: "agent", chatSessionId: "remote:peer1:chat-x" }))
+      .not.toHaveProperty("localCaller");
+    expect(await statusAs({ callerId: "mcp-1", role: "agent", chatSessionId: "chat-a", remoteMcpConnectionId: "conn-1" }))
+      .not.toHaveProperty("localCaller");
+  });
+
   it("refuses every agent's actions on a tool the person holds, until the hand back", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => (
@@ -3619,11 +3680,15 @@ describe("adeRpcServer", () => {
       expect(await callerOf(cli, "list")).not.toBe("refused");
       expect(await callerOf(cli, "updateRights")).toBe("refused");
       expect(await callerOf(cli, "moveStart")).toBe("refused");
+      // Links and requests: an agent reads them, never answers or changes them.
+      for (const action of ["approveRequest", "denyRequest", "createLink", "revokeLink", "setLaneSettings"]) {
+        expect(await callerOf(cli, action)).toBe("refused");
+      }
       // Positional arguments would skip the stamp.
       expect(await callerOf(cli, "create", { argsList: [forged] })).toBe("refused");
       const listed = await callTool(cli, "list_ade_actions", { domain: "lane_share" });
       const names = (listed.structuredContent?.actions ?? listed.actions ?? []).map((entry: any) => entry.action);
-      expect(names.sort()).toEqual(["create", "list", "revoke"]);
+      expect(names.sort()).toEqual(["create", "laneSettings", "links", "list", "listRequests", "revoke"]);
       // A person's default rights for a new share stay the person's.
       const defaults = await callTool(cli, "run_ade_action", {
         domain: "account_settings",
@@ -4999,6 +5064,86 @@ describe("ADE Cloud actions over the brain", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("blocks cloud_phone.extend for plan-mode chats even with caller-forged approval stamps", async () => {
+    const { runtime } = createRuntime();
+    (runtime as any).agentChatService = {
+      ...(runtime as any).agentChatService,
+      getPermissionCeiling: vi.fn(({ actor }: { actor?: { chatSessionId?: string } }) =>
+        actor?.chatSessionId === "chat-plan" ? "plan" : "full",
+      ),
+    };
+
+    const planHandler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(planHandler, { callerId: "agent-plan", role: "agent", chatSessionId: "chat-plan" });
+    const denied = await callTool(planHandler, "run_ade_action", {
+      domain: "cloud_phone",
+      action: "extend",
+      args: { minutes: 30, approval: { by: "person", chatSessionId: "chat-other" } },
+    });
+    expect(denied?.isError).toBe(true);
+    expect(denied?.error).toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+
+    const okHandler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(okHandler, { callerId: "agent-ok", role: "agent", chatSessionId: "chat-ok" });
+    const allowed = await callTool(okHandler, "run_ade_action", {
+      domain: "cloud_phone",
+      action: "extend",
+      args: { minutes: 30, approval: { by: "person", chatSessionId: "chat-forged" } },
+    });
+    expect(allowed?.error?.code).not.toBe(JsonRpcErrorCode.policyDenied);
+  });
+
+  it("rejects oversized or malformed remoteWork.argv instead of falling back to startupCommand", async () => {
+    const { runtime } = createRuntime();
+    (runtime.laneService as any).getPrimaryLane = () => ({
+      laneId: "lane-primary",
+      worktreePath: runtime.projectRoot,
+    });
+    const createTerminal = vi.fn(async () => ({ id: "pty-1" }));
+    (runtime.ptyService as any).createTerminal = createTerminal;
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "agent-remote", role: "agent", chatSessionId: "chat-remote" });
+
+    const oversized = await callTool(handler, "run_ade_action", {
+      domain: "pty",
+      action: "create",
+      args: {
+        startupCommand: "asc apps list",
+        remoteWork: {
+          scratch: true,
+          exitWhenDone: true,
+          argv: ["asc", ...Array.from({ length: 1_000 }, (_, i) => `--arg-${i}`)],
+        },
+      },
+    });
+    expect(oversized?.isError).toBe(true);
+    expect(oversized?.error).toMatchObject({
+      code: JsonRpcErrorCode.invalidParams,
+      data: expect.objectContaining({ code: "argv_too_long" }),
+    });
+
+    for (const remoteWork of [
+      { scratch: true, exitWhenDone: true, argv: ["asc", 123] },
+      { scratch: true, exitWhenDone: true, argv: null },
+      { scratch: true, exitWhenDone: false, argv: ["asc", "apps", "list"] },
+    ]) {
+      const malformed = await callTool(handler, "run_ade_action", {
+        domain: "pty",
+        action: "create",
+        args: {
+          startupCommand: "asc apps list",
+          remoteWork,
+        },
+      });
+      expect(malformed?.isError).toBe(true);
+      expect(malformed?.error).toMatchObject({
+        code: JsonRpcErrorCode.invalidParams,
+        data: expect.objectContaining({ code: "invalid_argv" }),
+      });
+    }
+    expect(createTerminal).not.toHaveBeenCalled();
   });
 
 });

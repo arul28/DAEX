@@ -320,12 +320,14 @@ domains such as `lane_share` admit only a desktop client with no agent identity
 (`mayUseUserOnlyActions`). Account settings use `account_settings`; vault
 values use `account_vault`, which is host/CTO policy-gated.
 
-**Bundled runtime artifacts.** Per-platform `ade-<platform-arch>` binaries and
-their native tarballs live under `apps/desktop/resources/runtime/`. A desktop
-package bundles only its own target
-(`apps/desktop/scripts/runtime-resource-targets.cjs`, `ADE_RUNTIME_TARGET`).
-`remoteSidecarCache.ts` fetches another target's pair from the desktop's exact
-release tag, checks it against `SHA256SUMS`, and caches it under
+**Standalone runtime artifacts.** Per-platform `ade-<platform-arch>` binaries
+and their native tarballs are published as standalone GitHub release assets
+(`daex-<platform-arch>` / `ade-<platform-arch>`). macOS, Windows, and Linux
+`.deb` desktop installers do not bundle `Resources/runtime/`; only the Linux
+AppImage stages its host runtime from `apps/desktop/resources/runtime/` in
+`afterPack` (`ADE_RUNTIME_TARGET` in `build-linux-release`). For remote SSH
+bootstrap, `remoteSidecarCache.ts` fetches the target's pair from the desktop's
+exact release tag on demand, checks it against `SHA256SUMS`, and caches it under
 `<home>/runtime-sidecars/<tag>/<target>/`, so any desktop can bootstrap macOS,
 Linux and Windows x64 machines over SSH. Windows bootstrap needs OpenSSH
 Server, PowerShell 5.1+ and `tar.exe`.
@@ -415,7 +417,9 @@ SQLite and telemetry names stay `attention` (`AttentionItem`, `ade.attention.*`,
   `remoteConnectionService.ts` tracks status and reconnects;
   `runtimeRpcClient.ts` is the JSON-RPC client. An action that does work and
   outlives its budget keeps waiting while the brain still lists it in
-  `ade/requests/status` (`shared/runningRequests.ts`). `remoteBrainStart.ts`
+  `ade/requests/status` (`shared/runningRequests.ts`); a call it stops
+  waiting on is sent `ade/requests/cancel`, which stops the GitHub reads it
+  started (`runtime/callerScope.ts`). `remoteBrainStart.ts`
   starts a POSIX remote's brain over SSH only on a connect a person asked for.
   See [remote-runtime](./features/remote-runtime/README.md#a-remote-machine-whose-brain-is-not-running).
 
@@ -1009,11 +1013,11 @@ The look of every surface follows [design/visual-language.md](./design/visual-la
 <a id="kept-project-pages"></a>
 
 **Kept project pages.** A parked project keeps its current page mounted when
-that page is Lanes or PRs (`KEPT_PARKED_PAGE_PATHS`), for the front project and
-the three shown most recently (`KEPT_PAGE_SURFACE_LIMIT`, 4). A switch back
-shows the same nodes, scroll and selection. Files, Settings, Automations, CTO
-and History still remount and paint from their caches. Work stays mounted as
-before. The hosted web client renders only the front project.
+that page is Lanes, PRs, Files, Settings, Automations, or History
+(`KEPT_PARKED_PAGE_PATHS`), plus Work and CTO, for the front project and the
+three shown most recently (`KEPT_PAGE_SURFACE_LIMIT`, 4). A switch back shows
+the same nodes, scroll, filters, and typed input (including open Monaco editor
+models on Files). The hosted web client renders only the front project.
 
 A kept page must be **inert while parked**: no call, timer, poll,
 subscription, global key handler or portal. The pieces:

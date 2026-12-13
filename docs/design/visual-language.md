@@ -116,14 +116,13 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
   Halftone is picked on such a screen. The Phosphor theme's scanlines layer,
   drawn over the UI, is off at fractional scales (1.01–1.99 dppx) for the same
   reason. Any new repeating pattern finer than a few pixels needs the same gate.
-- **Pictures.** Bundled pictures are `src/renderer/public/scenes/*.jpg`:
+- **Pictures.** Bundled pictures are `src/renderer/public/scenes/*.webp`:
   5120×1440 for ultrawide screens and 3840×2400 for the rest, nothing smaller.
-  Each has a 480×300 copy in `scenes/thumbs/` for Settings tiles and the
-  palette sample, and each 3840×2400 picture has 1920×1200, 2560×1600 and
-  3200×2000 copies (`scenes/1920/`, `2560/`, `3200/`) that a screen they cover
-  draws instead (`sceneSrcForScreen`): a decoded picture costs memory for
-  every pixel. `scenes/signin/` holds a light copy for the web client's
-  signed-out page. They
+  Each has a 480×300 WebP copy in `scenes/thumbs/` for Settings tiles and the
+  palette sample, and each 3840×2400 picture has a 1920×1200 copy
+  (`scenes/1920/`) that 1080p and 1920×1200 screens draw instead
+  (`sceneSrcForScreen`): a decoded picture costs memory for every pixel.
+  `scenes/signin/` holds a light copy for the web client's signed-out page. They
   are listed in `sceneLibrary.ts` with their pixel size; a stored pick of a
   picture no longer shipped reads as no pick. Users add their own; they are
   re-encoded to at most 5120px JPEG and stored in IndexedDB (`userScenes.ts`),
@@ -158,8 +157,9 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
   backdrop surface.
 
 Choosing pictures to bundle: 3840×2400 for ordinary screens and 5120×1440 for
-32:9 ultrawides (record the size in `sceneLibrary.ts`), JPEG around quality 84,
-plus a 480×300 thumbnail and the per-screen copies. A calm area where the cards will sit, no text or watermarks, and the right orientation in the
+32:9 ultrawides (record the size in `sceneLibrary.ts`), WebP around quality 82
+(`cwebp -q 82 -m 6 -sharp_yuv`), plus a 480×300 thumbnail and a 1920×1200 copy
+for 16:10 pictures. A calm area where the cards will sit, no text or watermarks, and the right orientation in the
 pixels themselves (check with `sips -g pixelWidth -g pixelHeight`; EXIF rotation
 is not honoured everywhere).
 

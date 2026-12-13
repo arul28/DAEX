@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AdeCardPayload, AdeCardRow } from "../../../shared/adeCard";
-import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import {
   compileTerminalWatchMatch,
@@ -525,7 +525,9 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       // Put the output back so the next try still has it.
       watch.pending = [...pendingSnapshot.pending, ...watch.pending];
       watch.pendingChars += pendingSnapshot.pendingChars;
-      if (isMovedAwayChatError(error)) {
+      // Moved away, or moving right now: held without counting a failure, so
+      // a move that takes minutes never ends the watch.
+      if (isHeldForChatMove(error)) {
         hold(watch);
         return;
       }

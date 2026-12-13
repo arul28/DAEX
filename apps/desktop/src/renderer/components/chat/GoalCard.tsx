@@ -5,6 +5,7 @@ import type { GoalControls } from "../../../shared/providerCapabilities";
 import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
 import { cn } from "../ui/cn";
+import { ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
 
 const OBJECTIVE_MAX_CHARS = 4000;
 
@@ -174,6 +175,61 @@ function ObjectiveEditor({
       />
       <div className="mt-1 font-sans text-[10px] leading-4 text-fg/35">Enter to save · Esc to cancel</div>
     </>
+  );
+}
+
+/**
+ * Quiet footer entry when a chat has no active goal yet — sits beside Side chat
+ * and Fallback chain instead of taking a header block above Subagents.
+ */
+export function GoalFooterRow({
+  providerLabel,
+  locked = false,
+  pending = false,
+  onSet,
+}: {
+  providerLabel: string;
+  locked?: boolean;
+  pending?: boolean;
+  onSet: (objective: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const busy = locked || pending;
+  useEffect(() => {
+    if (busy) setEditing(false);
+  }, [busy]);
+
+  if (editing) {
+    return (
+      <div className="px-4 py-2" data-testid="chat-goal-footer-editor">
+        <ObjectiveEditor
+          initial=""
+          label="New goal"
+          disabled={busy}
+          onSave={(next) => {
+            setEditing(false);
+            onSet(next);
+          }}
+          onCancel={() => setEditing(false)}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <ChatActionsFooterRow
+      onClick={() => {
+        if (!busy) setEditing(true);
+      }}
+      disabled={busy}
+      testId="chat-goal-footer-row"
+      title={locked
+        ? `${providerLabel} takes goal changes between turns`
+        : `Give ${providerLabel} a goal to keep working toward`}
+      icon={<Target aria-hidden size={12} weight="bold" className="shrink-0 text-amber-300/75" />}
+      label="Goal"
+      status={pending ? "Saving…" : locked ? "Between turns" : "Set a goal"}
+    />
   );
 }
 

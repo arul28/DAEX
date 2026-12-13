@@ -23,8 +23,6 @@ const required = [
   [path.join(unpacked, "chrome-sandbox"), "Chromium sandbox"],
   [path.join(resources, "app.asar"), "application archive"],
   [path.join(resources, "ade-cli/bin/ade"), "CLI wrapper"],
-  [path.join(resources, "runtime", `ade-linux-${arch}`), "runtime binary"],
-  [path.join(resources, "runtime", `ade-linux-${arch}.native.tar.gz`), "runtime native archive"],
   [path.join(resources, "native/ade-desktop-driver"), "Linux desktop driver"],
   [path.join(resources, "whisper/transcribe-cli"), "transcription helper"],
   [path.join(resources, "voice/voice-glossary.json"), "voice glossary"],
@@ -32,6 +30,9 @@ const required = [
   [path.join(runtime, "vendor/crsqlite", `linux-${arch}`, "crsqlite.so"), "SQLite extension"],
 ];
 for (const [file, description] of required) await assertions.assertPathExists(file, description);
+// The second packaging pass builds `.deb` into `linux-unpacked`; `.deb` runs
+// directly from `/opt/ADE` and must not bundle `resources/runtime/`.
+await assertions.assertPathMissing(path.join(resources, "runtime"), "runtime sidecar directory in Linux deb package");
 await assertions.assertBundledAgentSkills(path.join(resources, "agent-skills"));
 await assertions.assertAsarEmbedsNoRuntimeFetchedToolPayload(path.join(resources, "app.asar"));
 const pty = path.join(runtime, "node_modules/node-pty");
@@ -39,20 +40,13 @@ if (!await findNodePtyAddon(pty, { prebuildDirNames: [`linux-${arch}`] })) throw
 // Linux uses forkpty, but ship an executable helper for node-pty payload parity.
 await assertions.assertPathExists(path.join(pty, "build/Release/spawn-helper"), "node-pty spawn helper");
 fs.accessSync(path.join(pty, "build/Release/spawn-helper"), fs.constants.X_OK);
-// The brain unpacks this archive at runtime, so the check has to look inside it.
-const runtimeNative = fs.mkdtempSync(path.join(release, ".validate-runtime-native-"));
-try {
-  const unpack = spawnSync("tar", ["-xzf", path.join(resources, "runtime", `ade-linux-${arch}.native.tar.gz`), "-C", runtimeNative], { encoding: "utf8" });
-  if (unpack.error || unpack.status !== 0) throw new Error(`[validate-linux-artifacts] Cannot unpack the runtime native archive: ${unpack.error?.message || unpack.stderr}`);
-  assertSystemLibraryCeiling([unpacked, runtimeNative]);
-} finally {
-  fs.rmSync(runtimeNative, { recursive: true, force: true });
-}
 for (const extension of ["AppImage", "deb"]) {
   if (!fs.readdirSync(release).some((name) => name.endsWith(`-linux-${arch}.${extension}`))) throw new Error(`[validate-linux-artifacts] Missing ${extension} artifact for ${arch}`);
 }
-// Verify the wrapper inside the final image: AppRun itself can inject a flag,
-// so the packaged executable must remove it unless the user opted in.
+// Verify the wrapper and the AppImage-only standalone runtime inside the final
+// image: AppRun itself can inject a flag, so the packaged executable must
+// remove it unless the user opted in, and `appImageRuntime.ts` materializes
+// `resources/runtime/ade-linux-<arch>` + `.native.tar.gz` out of the AppImage.
 const imageName = fs.readdirSync(release).find((name) => name.endsWith(`-linux-${arch}.AppImage`));
 const feedName = arch === "x64" ? "latest-linux.yml" : `latest-linux-${arch}.yml`;
 const feed = parseYaml(fs.readFileSync(path.join(release, feedName), "utf8"));
@@ -60,9 +54,12 @@ if (feed?.path !== imageName || !feed?.files?.some((file) => file.url === imageN
   throw new Error(`[validate-linux-artifacts] ${feedName} does not identify the published AppImage`);
 }
 const scratch = fs.mkdtempSync(path.join(release, ".validate-appimage-"));
+const runtimeNative = fs.mkdtempSync(path.join(release, ".validate-runtime-native-"));
 try {
   const executable = `ade-desktop${suffix}`;
-  for (const entry of ["AppRun", executable]) {
+  const runtimeBinaryEntry = `resources/runtime/ade-linux-${arch}`;
+  const runtimeArchiveEntry = `resources/runtime/ade-linux-${arch}.native.tar.gz`;
+  for (const entry of ["AppRun", executable, runtimeBinaryEntry, runtimeArchiveEntry]) {
     const extract = spawnSync(path.join(release, imageName), ["--appimage-extract", entry], { cwd: scratch, encoding: "utf8" });
     if (extract.error || extract.status !== 0) throw new Error(`Cannot inspect AppImage ${entry}: ${extract.error?.message || extract.stderr}`);
   }
@@ -71,7 +68,18 @@ try {
   if (!launcher.includes(`BIN="$APPDIR/${executable}"`) || !wrapper.equals(fs.readFileSync(path.join(root, "scripts/linux-appimage-launcher.sh")))) {
     throw new Error("AppImage does not route through the sandbox launcher");
   }
+  const extractedBinary = path.join(scratch, "squashfs-root", runtimeBinaryEntry);
+  const extractedArchive = path.join(scratch, "squashfs-root", runtimeArchiveEntry);
+  await assertions.assertPathExists(extractedBinary, "AppImage runtime binary");
+  fs.accessSync(extractedBinary, fs.constants.X_OK);
+  await assertions.assertPathExists(extractedArchive, "AppImage runtime native archive");
+  // The brain unpacks this archive at runtime, so the check has to look inside it,
+  // and the extracted standalone runtime binary must stay under the same glibc ceiling.
+  const unpack = spawnSync("tar", ["-xzf", extractedArchive, "-C", runtimeNative], { encoding: "utf8" });
+  if (unpack.error || unpack.status !== 0) throw new Error(`[validate-linux-artifacts] Cannot unpack the runtime native archive: ${unpack.error?.message || unpack.stderr}`);
+  assertSystemLibraryCeiling([unpacked, runtimeNative, path.dirname(extractedBinary)]);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
+  fs.rmSync(runtimeNative, { recursive: true, force: true });
 }
 console.log(`[validate-linux-artifacts] Validated ${arch} packaged tree and artifacts`);

@@ -2,7 +2,7 @@
  * The renderer's startup, loaded by `main.tsx` once `window.ade` exists (the
  * Electron preload's, or the browser mock's in a Vite-only preview).
  */
-import React, { useLayoutEffect } from "react";
+import React, { useEffect, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import "./index.css";
@@ -19,6 +19,7 @@ import { injectFontFaces } from "./lib/fontFaces";
 import { captureError } from "../shared/sentry/capture";
 import { installAnimationPhaseAlignment } from "./lib/animationPhaseAlignment";
 import { reportRendererMemorySnapshot } from "./lib/rendererMemorySnapshot";
+import { isWindowActive, subscribeWindowActive } from "./lib/windowFocus";
 import { hydrateCloudTranscriptDiskCache } from "./state/cloudTranscriptDiskCache";
 
 // Every boot module has run (imports evaluate before this body).
@@ -165,21 +166,21 @@ function stopWatchdog() {
   rendererWatchdogIntervalId = null;
 }
 
-function handleVisibilityChange() {
-  if (document.visibilityState === "visible") {
+function syncWatchdogState() {
+  if (isWindowActive()) {
     startWatchdog();
   } else {
     stopWatchdog();
   }
 }
 
-document.addEventListener("visibilitychange", handleVisibilityChange);
+const unsubscribeWatchdogActive = subscribeWindowActive(syncWatchdogState);
 window.addEventListener("beforeunload", () => {
   stopWatchdog();
-  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  unsubscribeWatchdogActive();
 });
 
-if (document.visibilityState === "visible") {
+if (isWindowActive()) {
   startWatchdog();
 }
 
@@ -189,6 +190,30 @@ try {
   useAppStore.getState().applyAutoSizeChatFontOnLargeScreenIfNotOverridden();
 } catch {
   // non-fatal — fall back to the persisted/default font size
+}
+
+let layerHealthyPingSent = false;
+
+/**
+ * Mounted inside `RendererErrorBoundary` as the last sibling after `<App />`.
+ * Once the React root commits cleanly without hitting the error boundary,
+ * performs one trusted IPC round-trip (`daex:layer-healthy`) so the boot shim
+ * and crash referee know the UI actually rendered.
+ */
+function LayerHealthyPing() {
+  useEffect(() => {
+    if (layerHealthyPingSent) return;
+    layerHealthyPingSent = true;
+    void window.ade?.app?.notifyLayerHealthy?.().catch((error: unknown) => {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "ui_protocol", step: "layer_healthy_ping" },
+        fingerprint: ["ui_protocol", "layer_healthy_ping_failed"],
+      });
+    });
+  }, []);
+  return null;
 }
 
 /**
@@ -211,6 +236,7 @@ createRoot(document.getElementById("root")!).render(
     <RootWrapper>
       <RendererErrorBoundary>
         <App />
+        <LayerHealthyPing />
       </RendererErrorBoundary>
       <BootCommitMark />
     </RootWrapper>

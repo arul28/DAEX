@@ -41,6 +41,12 @@ function compileCacheDir() {
 enableMainCompileCache();
 globalThis.__adeBootMarks.mainRequireMs = Math.round(process.uptime() * 1000);
 
-// When developing, `tsup --watch` writes to `dist/main/main.cjs`.
-require(path.join(__dirname, "dist", "main", "main.cjs"));
+// Boot through the immutable signed-layer boot shim inside app.asar.
+// When no layer signing keys are configured (or no valid layer is active),
+// `bootDesktop` loads `dist/main/main.cjs` directly.
+const { bootDesktop } = require(path.join(__dirname, "dist", "main", "bootShim.cjs"));
+bootDesktop({
+  appDir: __dirname,
+  builtinMainPath: path.join(__dirname, "dist", "main", "main.cjs"),
+});
 

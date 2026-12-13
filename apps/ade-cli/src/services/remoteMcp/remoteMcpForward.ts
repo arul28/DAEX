@@ -517,15 +517,27 @@ export function machinesToolDefinition() {
   return {
     name: MACHINES_TOOL_NAME,
     title: "List machines",
-    description: "The machines on this DAEX account: online, serving or why not, and which one answers.",
-    inputSchema: { type: "object", properties: {} as Record<string, unknown> },
+    description: "Online machines on this DAEX account (pass `include_offline: true` for offline ones).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_offline: { type: "boolean" },
+      } as Record<string, unknown>,
+    },
     annotations: { readOnlyHint: true, openWorldHint: false },
   };
 }
 
-/** machines_list's answer: every machine of the account, its state, and which one answers. */
-export function machinesListAnswer(roster: readonly RemoteMcpRosterMachine[]): RemoteMcpToolResult {
-  const machines = roster.map((machine) => ({
+/** machines_list's answer: online/serving machines by default, or every machine with `includeOffline: true`. */
+export function machinesListAnswer(
+  roster: readonly RemoteMcpRosterMachine[],
+  options: { includeOffline?: boolean } = {},
+): RemoteMcpToolResult {
+  const shown = options.includeOffline === true
+    ? roster
+    : roster.filter((machine) => machine.isThisMachine || machine.online !== false);
+  const hiddenOffline = roster.length - shown.length;
+  const machines = shown.map((machine) => ({
     name: machine.name,
     key: machine.machineKey,
     ...(machine.hostname ? { hostname: machine.hostname } : {}),
@@ -544,9 +556,13 @@ export function machinesListAnswer(roster: readonly RemoteMcpRosterMachine[]): R
     machine.online === null ? "online unknown" : machine.online ? "online" : "offline",
     rosterStateWords(machine),
   ].join(" · ");
+  const lines = shown.map(describe);
+  if (hiddenOffline > 0) {
+    lines.push(`${hiddenOffline} offline machine${hiddenOffline === 1 ? "" : "s"} hidden (pass include_offline: true to list them).`);
+  }
   return {
-    content: [{ type: "text", text: roster.map(describe).join("\n") || "No machines found." }],
-    structuredContent: { view: MACHINES_TOOL_NAME, machines },
+    content: [{ type: "text", text: lines.join("\n") || "No online machines found." }],
+    structuredContent: { view: MACHINES_TOOL_NAME, machines, hiddenOffline },
     isError: false,
   };
 }

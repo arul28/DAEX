@@ -34,6 +34,7 @@ import {
   type CloudBotCopySummary,
   type CloudBotShelf,
   type CloudCtoCopySummary,
+  type CloudGitSummary,
   type CloudJiraIssueResult,
   type CloudJiraSearchResult,
   type CloudLaunchList,
@@ -66,6 +67,8 @@ export type AdeCloudAccountCall =
   | { call: "spendTotals"; repoKey?: string | null; dayStart: number; weekStart: number }
   | { call: "changeModelFavorites"; add?: string[]; remove?: string[]; account?: string }
   | { call: "savedSession"; machineKey: string; sessionId: string }
+  /** A resting lane's saved Git summary and changed file list (`GET /cloud/git/:m/:lane`). Wakes nothing. */
+  | { call: "gitSummary"; machineKey: string; laneId: string }
   /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`). */
   | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null }
   | { call: "linearQuery"; origin: string; op: CloudLinearOp; vars?: Record<string, unknown> }
@@ -102,6 +105,7 @@ export type AdeCloudAccountResults = {
   spendTotals: AccountSpendTotals | null;
   changeModelFavorites: AccountModelFavorites | null;
   savedSession: CloudSessionCopy | null;
+  gitSummary: CloudGitSummary | null;
   mentionSnapshot: { unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot } | null;
   linearQuery: CloudLinearQueryResult | null;
   jiraSearch: CloudJiraSearchResult | null;
@@ -289,6 +293,8 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     }
     case "savedSession":
       return await api.savedSession(id(call.machineKey, "computer"), id(call.sessionId, "session"));
+    case "gitSummary":
+      return await api.gitSummary(id(call.machineKey, "computer"), id(call.laneId, "lane"));
     case "mentionSnapshot":
       return await api.mentionSnapshot(id(call.machineKey, "computer"), {
         projectKey: required(call.projectKey, ORIGIN_MAX, "repository"),

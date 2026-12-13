@@ -20,6 +20,7 @@ import { getErrorMessage } from "../../shared/utils";
 import { markExpected } from "../../../../shared/expectedError";
 import type { ChatRuntimeBudget } from "../chatRuntimeBudget";
 import { AcpRpcError } from "./acpConnection";
+import { ACP_RPC_INVALID_PARAMS } from "./acpProtocolTypes";
 import {
   openAcpSession,
   type AcpSession,
@@ -77,6 +78,12 @@ export type AcpRuntimeState<TSteer = unknown> = {
   slashCommands: AcpSlashCommand[];
   /** Config options the agent last reported, folded into the session snapshot. */
   configOptions: AcpSessionConfigOption[];
+  /**
+   * Each model's effort levels, from the entry call's own model catalog (see
+   * `AcpDialect.modelEfforts`). The catalog recorder uses it so every model
+   * gets its own effort picker, not only the one the session currently runs.
+   */
+  modelEfforts?: ReadonlyMap<string, string[]>;
   currentModeId: string | null;
   /** Permission request ids ADE raised as cards for the running turn. */
   openPermissionIds: Set<string>;
@@ -368,7 +375,7 @@ async function applyAcpModeWithoutConfigOption<TSteer>(
       provider: runtime.provider,
       error: getErrorMessage(error),
     });
-    const unsupported = error instanceof AcpRpcError && (error.isMethodNotFound || error.code === -32602);
+    const unsupported = error instanceof AcpRpcError && (error.isMethodNotFound || error.code === ACP_RPC_INVALID_PARAMS);
     return { applied: false, unsupported, error };
   }
 }
@@ -464,7 +471,7 @@ export async function setAcpReasoningEffort<TSteer>(
     // request deadline) is fatal only for a `failClosed` dialect: Qwen keeps
     // the effort on the session, so ADE must not claim a value Qwen never saw.
     // Grok and Kimi keep running on their own effort.
-    const invalid = error instanceof AcpRpcError && (error.code === -32602 || error.isMethodNotFound);
+    const invalid = error instanceof AcpRpcError && (error.code === ACP_RPC_INVALID_PARAMS || error.isMethodNotFound);
     const result = invalid || !option.failClosed ? "rejected" : "transient_failure";
     args.logger.warn("agent_chat.acp_set_reasoning_effort_failed", {
       sessionId: args.sessionId,
@@ -641,6 +648,7 @@ export async function createAcpRuntime<TSteer>(
     slashCommands: [],
     configOptions: session.initialConfigOptions,
     currentModeId: session.initialModeId,
+    ...(session.modelEfforts?.size ? { modelEfforts: session.modelEfforts } : {}),
     openPermissionIds: new Set<string>(),
   };
   const adopted = args.callbacks.onRuntimeCreated(runtime) !== false;
@@ -692,7 +700,10 @@ export async function createAcpRuntime<TSteer>(
         ? fallback.unsupported ? new AcpModeUnsupportedError(args.dialect.displayName, caught) : fallback.error
         : caught;
       const required = typeof args.dialect.modeSetupRequired === "function"
-        ? args.dialect.modeSetupRequired(nativeModeValue)
+        ? args.dialect.modeSetupRequired(nativeModeValue, {
+            entryMode: session.entryPlan.mode,
+            initialModeId: session.initialModeId,
+          })
         : args.dialect.modeSetupRequired === true;
       if (!applied && required) {
         // A failed mode setup must never fall through to onReady: the agent may

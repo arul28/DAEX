@@ -34,8 +34,18 @@ Push later commits with `daex git push --lane <lane>` for the same reason.
 ```bash
 daex prs create --lane <lane> --base main \
   --title "fix(web): new chats no longer spike CPU" --body-file "$TMPDIR/pr.md" --text
-daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later
+daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later (--file works too)
+daex prs labels add <pr> ready-to-merge                   # add labels, keep the rest
 ```
+
+`prs create --label <name>` (repeat it, or `a,b`) labels the new PR. Prefer
+`prs labels add` over `set`: `set` replaces every label, including ones another
+tool just added.
+
+`--lane` takes the lane's id or its name from `daex lanes list`; run inside a
+lane's worktree, it defaults to that lane. When GitHub's rate limit refuses a
+call, the error names the bucket (REST or GraphQL) and when it resets;
+`prs body` and `prs title` switch to GraphQL when only REST is spent.
 
 ## Write the PR for a person
 
@@ -170,6 +180,12 @@ daex prs comments <pr> --text                                  # the open thread
 daex prs reply <pr> --thread <id> --body "Fixed in <sha>. <what changed>"
 daex prs resolve-thread <pr> --thread <id>
 ```
+
+`prs comments` lists outdated open threads too (state `open (outdated)`):
+GitHub still counts them against "all conversations resolved", so resolve
+them as well. If it prints `REVIEW THREADS NOT READ`, GitHub refused the read
+(often its rate limit; the line says when it resets): open threads may exist,
+so do not call the PR clean on that answer.
 
 - **Fixed it:** reply with what changed, then resolve.
 - **Not changing it:** reply with the reason, then resolve. A rejected comment

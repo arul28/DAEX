@@ -1,6 +1,7 @@
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useGatedReadEffect } from "../../app/pageReadGate";
+import { publishGithubRequestBudget } from "./githubRequestBudgetStore";
 import {
   applyGithubRequestBudget,
   githubPollPeriodMs,
@@ -93,6 +94,8 @@ export function useGithubPollGovernor(
     if (!budgetPin) return;
     const budget = await window.ade?.github?.getRequestBudget?.(budgetPin).catch(() => null);
     if (!budget) return;
+    // Every PR surface's rate-limit notice reads the same budget.
+    publishGithubRequestBudget(budgetPin, budget);
     commit(applyGithubRequestBudget(stateRef.current, budget, Date.now()));
   }, [commit]);
 
@@ -126,8 +129,10 @@ export function useGithubPollGovernor(
   // A timer is a subscription: it runs only while the page is shown.
   useEffect(() => {
     if (!active || !pinKey) return undefined;
-    const id = window.setInterval(() => void refreshBudget(), GITHUB_REQUEST_BUDGET_REFRESH_MS);
-    return () => window.clearInterval(id);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshBudget();
+    }, GITHUB_REQUEST_BUDGET_REFRESH_MS);
+    return () => window.clearInterval(timer);
   }, [active, pinKey, refreshBudget]);
 
   return {

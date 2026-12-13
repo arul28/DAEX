@@ -56,6 +56,9 @@ export const GIT_CONFIG_OVERRIDE_ARGS = [
   "-c", "diff.submodule=short",
   "-c", "diff.relative=false",
   "-c", "color.ui=false",
+  // Prevent untrusted repository `.git/config` `core.fsmonitor` hooks from
+  // executing arbitrary binaries during routine git reads/worktree ops (CVE-2026-55607).
+  "-c", "core.fsmonitor=false",
   // Windows git stops at 260-character paths unless this is on, and it is off
   // by default. A lane folder plus a deep repo path passes that easily: a
   // checkout fails with "Filename too long" and leaves its new branch behind,

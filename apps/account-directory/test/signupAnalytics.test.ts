@@ -85,6 +85,44 @@ describe("Clerk sign-up webhook", () => {
     expect(JSON.stringify(captures[0])).not.toContain("example.com");
   });
 
+  // An ad campaign's slug and the first touch's utm values: slugs pass, anything else is left out.
+  it("records the sign-up's campaign and first utm values only as slugs", async () => {
+    const metadata = {
+      daex_signup_campaign: "Free-Machines-Ad",
+      daex_signup_utm_source: "x",
+      daex_signup_utm_medium: "person@example.com",
+      daex_signup_utm_campaign: "a".repeat(65),
+    };
+    const body = { ...userCreated, data: { ...userCreated.data, unsafe_metadata: metadata } };
+    expect((await handleSignupAnalyticsRequest(delivery(body), ENV)).status).toBe(200);
+    const properties = captures[0]?.properties as Record<string, unknown>;
+    expect(properties).toMatchObject({
+      signup_campaign: "free-machines-ad",
+      first_utm_source: "x",
+      $set_once: { signup_campaign: "free-machines-ad", first_utm_source: "x" },
+    });
+    expect(properties).not.toHaveProperty("first_utm_medium");
+    expect(properties).not.toHaveProperty("first_utm_campaign");
+    expect(JSON.stringify(captures[0])).not.toContain("example.com");
+  });
+
+  it("stitches a valid daex_signup_anon_id via $identify and ignores invalid or account ids", async () => {
+    const valid = { ...userCreated, data: { ...userCreated.data, unsafe_metadata: { daex_signup_anon_id: "mkt_anon_1234567890abcdef" } } };
+    expect((await handleSignupAnalyticsRequest(delivery(valid), ENV)).status).toBe(200);
+    expect(captures).toHaveLength(2);
+    expect(captures[1]).toMatchObject({
+      event: "$identify",
+      distinct_id: captures[0]?.distinct_id,
+      properties: { $anon_distinct_id: "mkt_anon_1234567890abcdef", $geoip_disable: true },
+    });
+
+    captures.length = 0;
+    const rejected = { ...userCreated, data: { ...userCreated.data, unsafe_metadata: { daex_signup_anon_id: "ade_user_0123456789abcdef0123456789abcdef" } } };
+    expect((await handleSignupAnalyticsRequest(delivery(rejected), ENV)).status).toBe(200);
+    expect(captures).toHaveLength(1);
+    expect(captures[0]?.event).toBe("ade_signed_up");
+  });
+
   it.each([
     ["a tampered body", delivery(userCreated, { tamper: true }), 401],
     ["a stale delivery", delivery(userCreated, { timestamp: NOW_SECONDS - 3_600 }), 401],

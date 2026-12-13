@@ -50,10 +50,10 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
  * access runs these; read-only runs the subset in READ_ONLY_COMMANDS.
  */
 const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
-  "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact",
+  "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact", "asc",
   "artifacts", "auth", "auto-update", "automation", "automations", "browser", "built-in-browser",
   "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "cursor", "desk", "diff", "diffs",
-  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
+  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "expo", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
   "health", "help", "history", "imessage", "init", "integration", "integrations", "ios", "ios-sim", "issue", "jira", "lane", "lanes", "linear", "link", "location",
   "mac-desk", "mac-desktop", "machine", "machines", "mail", "messages", "models", "new", "notes", "notify", "open", "operation",
   "operations", "password", "passwords", "pr", "project", "projects", "proof", "provider", "providers", "proxy", "prs", "pty", "quota",
@@ -77,6 +77,8 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["setting", new Set(["find", "search", "where", "list", "ls", "get"])],
   ["config", new Set(["find", "search", "where", "list", "ls", "get"])],
   ["auth", new Set(["status"])],
+  // The lane's Metro servers; `preview` drives the simulator and `init` writes files.
+  ["expo", new Set(["status"])],
   // Connected or not, and as whom; never a credential.
   // Saved logins: sites and usernames, never a value (codes and texts need full access).
   ["passwords", new Set(["list", "ls", "status"])],
@@ -92,7 +94,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["location", true],
   // cloud machines: names, states, prices, never the key.
   // Nothing that spends money or deletes is reachable from here.
-  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "limits"])],
+  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "limits", "health"])],
   ["machines", new Set(["list", "show"])],
   // The devices on this computer, and a chat's choice (an app has none). `use`
   // is refused for every scope above.
@@ -156,7 +158,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["skills", new Set(["list", "show"])],
   ["work-tools", new Set(["state", "actions"])],
   ["sync", new Set(["status"])],
-  ["update", new Set(["status"])],
+  ["update", new Set(["status", "track"])],
   ["tools", new Set(["status"])],
   ["secrets", new Set(["list"])],
   ["providers", new Set(["actions", "status"])],
@@ -298,6 +300,24 @@ export function checkRemoteAdeCommand(
       reason: `\`daex machines ${words[0]}\` is not available remotely. Change the machines on your DAEX account in DAEX on that machine.`,
     };
   }
+  // Changing the account-wide update track (`daex update track stable|beta`)
+  // affects every signed-in computer and DAEX Cloud and outlives revoking the
+  // connection; only bare read-only `daex update track [--text|--json|--help]`
+  // is allowed (refuses flag-value bypasses like `--version v1 track beta`).
+  if (command === "update" || command === "updates" || command === "auto-update") {
+    const subArgs = args.slice(1);
+    if (subArgs.some((token) => token.toLowerCase() === "track")) {
+      const onlyReadTrack = subArgs.every(
+        (token) => token === "track" || token === "--text" || token === "--json" || token === "--help" || token === "-h",
+      );
+      if (!onlyReadTrack) {
+        return {
+          ok: false,
+          reason: "`daex update track <stable|beta>` changes the update track for your whole DAEX account and is not available remotely. Change it in DAEX Settings or a local terminal.",
+        };
+      }
+    }
+  }
   if (command === "android") {
     const sdkAt = words.indexOf("sdk");
     // Any write verb after `sdk`, so a flag and its value in front
@@ -397,8 +417,12 @@ const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map
  * trims and lowercases), but this policy admits only the one spelling, so an
  * unusual one from an outside app is refused rather than reasoned about.
  */
+export function isCloudLaneSubcommand(command: string, subcommand: string): boolean {
+  return CLOUD_LANE_SUBCOMMANDS.get(command)?.has(subcommand) ?? false;
+}
+
 function isCloudLaneMachineUse(command: string, args: readonly string[]): boolean {
-  if (!CLOUD_LANE_SUBCOMMANDS.get(command)?.has(args[1] ?? "")) return false;
+  if (!isCloudLaneSubcommand(command, args[1] ?? "")) return false;
   let named = false;
   for (let index = 2; index < args.length; index += 1) {
     const word = args[index]!;
@@ -507,6 +531,10 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
   ["linear_credentials", true],
   ["linear_oauth", true],
   ["jira", new Set(["connect", "disconnect"])],
+  ["app_store_connect", new Set([
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ])],
   // The connect card and the MCP server cards change what the account holds.
   ["integration_connect", new Set(["request"])],
   ["mcp_registry", new Set(["request", "remove"])],
@@ -795,6 +823,8 @@ const LANE_SHARE_LIST_FLAGS: ReadonlyMap<string, boolean> = new Map([
   ["--lane", true],
   ["--lane-id", true],
   ["--project-root", true],
+  ["--requests", false],
+  ["--link", false],
   ["--text", false],
   ["--json", false],
   ["--pretty", false],

@@ -9,26 +9,39 @@ const MIB = 1024 * 1024;
 // doubling. A payload past 1 GiB therefore asks for a 2 GiB reallocation, which
 // Chromium's PartitionAlloc refuses -- the app dies with EXC_BREAKPOINT about a
 // minute after launch, before the user can even decline the update. v1.2.52
-// shipped a 1054 MB arm64 zip and did exactly that. 800 MiB keeps a deliberate
-// margin below the cliff so ordinary growth is caught here instead of on users'
-// machines.
-const MAC_UPDATE_ARCHIVE_MAX_BYTES = 800 * MIB;
+// shipped a 1054 MB arm64 zip and did exactly that. macOS installers no longer
+// bundle `Resources/runtime/` (~64 MiB zipped / ~156 MiB raw; remote SSH setup
+// fetches standalone runtime assets on demand), so the CI budget is tightened
+// from 800 MiB to 720 MiB while keeping safe headroom for ordinary growth and
+// staying strictly under the 800 MiB runtime Squirrel.Mac crash guard.
+const MAC_UPDATE_ARCHIVE_MAX_BYTES = 720 * MIB;
 
 // Windows has no equivalent hard cliff: the NSIS installer is streamed to disk
 // and run as an external process, so nothing buffers it whole. The cap is a
-// bloat tripwire rather than a crash guard, set proportionally to the macOS one
-// because the installer is compressed to a similar degree and a Windows bundle
-// that outgrows this has picked up payload it should not be carrying.
-const WINDOWS_INSTALLER_MAX_BYTES = 900 * MIB;
+// bloat tripwire tightened from 900 MiB to 820 MiB after dropping the unused
+// ~64 MiB compressed `Resources/runtime/` sidecar from the Windows installer.
+const WINDOWS_INSTALLER_MAX_BYTES = 820 * MIB;
 
-const LINUX_PACKAGE_MAX_BYTES = 900 * MIB;
+// Linux AppImage still bundles its own host `Resources/runtime/` sidecar
+// (`appImageRuntime.ts` materializes it because AppImage mounts are temporary),
+// while the Linux `.deb` package installs into a fixed `/opt/ADE` tree and no
+// longer bundles `Resources/runtime/`.
+const LINUX_APPIMAGE_MAX_BYTES = 900 * MIB;
+const LINUX_DEB_MAX_BYTES = 820 * MIB;
+const LINUX_PACKAGE_MAX_BYTES = LINUX_APPIMAGE_MAX_BYTES;
 
 const ARTIFACT_SIZE_BUDGETS = [
   {
-    id: "linux-package",
-    label: "Linux package",
-    maxBytes: LINUX_PACKAGE_MAX_BYTES,
-    matches: (name) => name.endsWith(".AppImage") || name.endsWith(".deb"),
+    id: "linux-appimage",
+    label: "Linux AppImage",
+    maxBytes: LINUX_APPIMAGE_MAX_BYTES,
+    matches: (name) => name.endsWith(".AppImage"),
+  },
+  {
+    id: "linux-deb",
+    label: "Linux Debian package",
+    maxBytes: LINUX_DEB_MAX_BYTES,
+    matches: (name) => name.endsWith(".deb"),
   },
   {
     id: "mac-update-archive",
@@ -78,6 +91,9 @@ function formatArtifactSizeViolations(violations) {
 
 module.exports = {
   ARTIFACT_SIZE_BUDGETS,
+  LINUX_APPIMAGE_MAX_BYTES,
+  LINUX_DEB_MAX_BYTES,
+  LINUX_PACKAGE_MAX_BYTES,
   MAC_UPDATE_ARCHIVE_MAX_BYTES,
   WINDOWS_INSTALLER_MAX_BYTES,
   budgetForArtifact,

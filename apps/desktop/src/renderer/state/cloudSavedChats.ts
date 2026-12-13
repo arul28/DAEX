@@ -11,9 +11,9 @@ import {
   CLOUD_CHAT_MESSAGE_CONTROL_TEXT,
   CLOUD_COMPUTER_MOVING_CODE,
   CLOUD_COMPUTER_SLEEPING_CODE,
-  type CloudChatMessageControls,
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
+import { BRAND } from "../../shared/brand";
 import { parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
 import type {
@@ -33,6 +33,7 @@ import type { TerminalSessionSummary } from "../../shared/types/sessions";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { savedCopyHistoryCursor, savedCopyPartOf } from "../components/chat/chatHistoryWindow";
 import { personErrorText } from "../lib/format";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRegistry";
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
@@ -155,6 +156,11 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
   for (const { pinKey, location } of next) locations.set(locationKey(pinKey, location.chatId), location);
 }
 
+/** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
+export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
+  locations.set(locationKey(pinKey, location.chatId), location);
+}
+
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
 export function savedChatLocation(
   pin: OpenProjectBinding | null | undefined,
@@ -175,6 +181,13 @@ export function savedChatLocation(
  */
 const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
+
+registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
+  locations.clear();
+  answeredSavedCopies.clear();
+  queuedChatPicks.clear();
+  sentChatPicks.clear();
+});
 
 function noteSavedCopyAnswered(location: SavedChatLocation): void {
   answeredSavedCopies.delete(location.chatId);
@@ -482,7 +495,15 @@ export function takeQueuedChatPicks(chatId: string): QueuedChatPicks | null {
 }
 
 /** A send's settings that the account's queue carries, and nothing a computer must store now. */
-const QUEUE_CARRIED_UPDATE_KEYS: ReadonlySet<string> = new Set(["sessionId", "modelId", "presetId", "reasoningEffort", "fastMode", "fastTier", ...CONTROL_FIELDS]);
+const QUEUE_CARRIED_UPDATE_KEYS: ReadonlySet<string> = new Set([
+  "sessionId",
+  "modelId",
+  "presetId",
+  "reasoningEffort",
+  "fastMode",
+  "fastTier",
+  ...CONTROL_FIELDS,
+]);
 
 function updateCarriedByQueue(args: AgentChatUpdateSessionArgs): boolean {
   return Object.entries(args).every(([key, value]) => QUEUE_CARRIED_UPDATE_KEYS.has(key) || value === undefined);
@@ -1137,26 +1158,24 @@ export function withSavedChatReads(
     // this window never connected to has no connection to refuse it: its
     // computer is reached by its machine key first, as a send does.
     updateSession: async (args, pin) => {
-      const location = locate(args.sessionId, pin);
+      const location = locateOrOfflineCloud(args.sessionId, pin);
       if (location?.computerGone) throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
-      // Settings that go with a send to a resting ADE Cloud chat (the model,
-      // the effort, Fast, a preset, the agent's controls and access level):
-      // the next send from this window carries them, so this call never wakes
-      // the computer and the send never waits for it. Until then they live in
-      // this window only; another device shows and sends at the saved
-      // settings. Other changes still reach the computer.
-      if (location && reach?.queueSend && updateCarriedByQueue(args)
-        && (isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
-        notePicks(location.chatId, args);
-        return savedChatSessionAfterPick(location);
+      const isRestingCloud = location != null
+        && (isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId));
+      // Settings that go with a send to a resting DAEX Cloud chat (the model,
+      // effort, Fast, preset, agent controls): the next send from this window
+      // carries them, so metadata/settings updates on a resting cloud chat
+      // NEVER wake the computer.
+      if (isRestingCloud) {
+        if (updateCarriedByQueue(args)) {
+          notePicks(location.chatId, args);
+          return savedChatSessionAfterPick(location);
+        }
+        throw new Error(`This chat's ${BRAND.CLOUD_NAME} computer is asleep. Wake it or send a message before changing chat details.`);
       }
       // This change reaches the computer now: older waiting picks of the same keys must not follow it.
       dropPicksSetBy(args.sessionId, args);
-      if (location && reach && isSavedChatsMachineId(location.machineId)) {
-        const reachedPin = await reach.pinFor(location);
-        if (reachedPin) return api.updateSession(args, reachedPin);
-      }
-      return wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession(args, callPin), true);
+      return api.updateSession(args, pin);
     },
     // A message typed while a turn reads running. It names the turn it may
     // join, so after the wake it goes in once or is refused, never twice.

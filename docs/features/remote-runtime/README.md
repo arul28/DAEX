@@ -59,6 +59,13 @@ See also [internal architecture](internal-architecture.md) and
   connection's phase (`live`, `held`, `redialing`, `offline`), the fast redial
   window (`REMOTE_FAST_REDIAL_WINDOW_MS`) and the 8 s pending-silence check
   (`REMOTE_PENDING_SILENCE_CHECK_MS`). Main and the renderer both read it.
+- `apps/desktop/src/shared/hostGoingAway.ts`, `apps/ade-cli/src/services/runtime/hostGoingAwayState.ts` —
+  live `host_health.goingAway` announcements (sleep, quit, drain, cloud rest)
+  and local-clock parsing shared across brain, desktop, web client, and iOS.
+- `apps/desktop/src/shared/readTimeoutPolicy.ts` — unified replay-safe read
+  timeout tiers (`light` 8 s / 15 s slow link vs `heavy` 25 s) shared across
+  desktop main (`remoteConnectionPool.ts`) and renderer (`machineReadTimeout.ts`,
+  `projectMachines.ts`, `crossMachineLanes.ts`, `useTimelineStore.ts`).
 - `attachmentUploadRoute.ts`, `attachmentUploadClient.ts` — HTTP attachment
   upload on direct routes.
 
@@ -115,7 +122,8 @@ See also [internal architecture](internal-architecture.md) and
   `projectIconResolver.ts`.
 - `apps/ade-cli/src/multiProjectRpcServer.ts` — `projects.*` (list with icons,
   `inspectRemoval` / `removeCopy`, handoff storage preflight), `sync.*`,
-  `runtimeEvents.*`, `machine.updateAndRestart`.
+  `runtimeEvents.*`, `machine.updateAndRestart`, `machine.bootIdentity` (which
+  brain answers and since when, for `daex doctor --machine`).
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.
@@ -129,8 +137,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/desktop/src/renderer/components/remoteTargets/` — the Machines panel:
   rows (`SavedMachineRow.tsx`, `MachineIdentity.tsx`, `remoteMachineModel.ts`),
   `RemoteErrorCard.tsx`, `ConnectionRouteDetails.tsx`,
-  `ConnectionDoctorPanel`, `machineUpdateStatus.ts`, `machineUpdates.ts`,
-  `MachineUpdateImpact.tsx`.
+  `ConnectionDoctorPanel` (with `HostStallNote` and the recent-freeze list
+  from `renderer/lib/hostStallToast.ts`), `machineUpdateStatus.ts`,
+  `machineUpdates.ts`, `MachineUpdateImpact.tsx`.
 - `apps/desktop/src/renderer/components/app/projectTabGrouping.ts`,
   `apps/desktop/src/shared/projectIdentity.ts`, `machineIdentity.ts` — one tab per
   repository (joined on git origin); `THIS_MACHINE_ID`, `machineDisplayName`.
@@ -371,6 +380,34 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
+- **Recent freezes.** The freeze toast says it once and goes; the Connection
+  Doctor keeps the last five of each machine from the past 24 hours in this
+  window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
+  `recentHostStalls`) and lists them under **Recent freezes**, one row each:
+  time · cause (`hostStallShortCause`: `CPU 21/8`, `restarted`, `folder wait`,
+  `busy`) · length. One freeze reported again on each reconnect is one row;
+  a freeze the panel's own note (`HostStallNote`) already shows is not listed
+  again. Nothing is stored on disk.
+- **A host that knows it is going away says so.** Before OS sleep/suspend,
+  graceful quit/drain, or a DAEX Cloud idle rest, the brain records the reason
+  in `hostGoingAwayState.ts` and pushes `hostHealth.goingAway: { reason,
+  startedAgoMs }` over every live `host_health` link (and in
+  `hello_ok.hostHealth`). Desktops, the hosted web client, and iOS react in one
+  round trip instead of waiting 22–30 s for silent-link detection: `cloud_rest`
+  transitions straight to resting, `sleep` closes the link to `idle` and starts
+  the return watch without fast-redialing or recording a slow-link drop, and
+  `quit`/`drain` drops the dying link cleanly.
+- **One read timeout rule (`shared/readTimeoutPolicy.ts`).** Every replay-safe
+  read across desktop main (`remoteConnectionPool`), desktop renderer
+  (`machineReadTimeout`, `projectMachines`, `crossMachineLanes`,
+  `useTimelineStore`), and CLI uses one rule per kind of read:
+  `light` reads (in-memory, SQLite, small files, status metadata) fail in **8 s**
+  on a healthy link (**15 s** in slow-link mode), while `heavy` reads (git
+  diffs/status, `lane.list({ includeStatus: true })`, PRs, history operations,
+  large file trees, ripgrep search, transcripts) get **25 s**.
+- **Default opt-in terminal output (`ptyDataIds`).** Windows start with
+  `ptyDataIds: []` so background printing shells on connected machines send no
+  `pty_data` frames until a `TerminalView` explicitly subscribes to a `ptyId`.
 
 ## Compatibility warnings
 
@@ -383,18 +420,24 @@ channel home is also a warning.
 
 ## Runtime artifact layout
 
-A desktop package carries only its own target's `ade-<platform-arch>` binary
-and `.native.tar.gz` in `apps/desktop/resources/runtime/` (all five would push
-the macOS update ZIP past the Squirrel.Mac limit).
-`runtime-resource-targets.cjs` is the one list (`darwin-arm64`, `darwin-x64`,
-`linux-arm64`, `linux-x64`, `win32-x64`) and modes: `ADE_RUNTIME_TARGET=<target>`
-(exclusive; release jobs), `ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY=1` (local), or
-full. Three stages enforce target mode: `assert-runtime-resource-target.mjs`,
-`validate-runtime-resources.mjs` and electron-builder `afterPack`. Packages also
-carry `apps/desktop/resources/agent-skills/`, which SSH bootstrap copies into the
+macOS, Windows, and Linux `.deb` desktop installers do **not** bundle
+`Resources/runtime/` (`ade-<platform-arch>` + `.native.tar.gz`) — local desktop
+runs execute `DAEX Brain` / `ADE.exe` with `Resources/ade-cli/cli.cjs`, and
+remote SSH setup downloads the matching target's standalone release assets on
+demand. Only the **Linux AppImage** still bundles its host runtime sidecar
+(`appImageRuntime.ts` materializes it because AppImage mounts are temporary),
+staged in `afterPack` when `ADE_LINUX_APPIMAGE_BUILD=1`.
+`runtime-resource-targets.cjs` is the one target list (`darwin-arm64`,
+`darwin-x64`, `linux-arm64`, `linux-x64`, `win32-x64`) and modes:
+`ADE_RUNTIME_TARGET=<target>` (exclusive; `build-linux-release`),
+`ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY=1` (local Linux packaging), or full.
+`afterPack`, `validate-mac-artifacts.mjs`, `validate-win-artifacts.mjs`, and
+`validate-linux-artifacts.mjs` reject any `Resources/runtime/` payload in macOS,
+Windows, and Linux `.deb` packages. Packages also carry
+`apps/desktop/resources/agent-skills/`, which SSH bootstrap copies into the
 remote DAEX home.
 
-Local same-platform packaging:
+Local dev packaging (for testing SSH bootstrap from an unpublished dev build):
 
 ```bash
 npm --prefix apps/ade-cli run build:static -- --target <target> --out-dir ../desktop/resources/runtime
@@ -402,13 +445,16 @@ npm --prefix apps/ade-cli run build:static -- --target <target> --out-dir ../des
 
 ### Sidecar fetch fallback
 
-A desktop provisioning another platform downloads the missing sidecar
-(`remoteSidecarCache.ts`, entry point `resolveBootstrapRuntimeSidecars`):
-bundled → cache → release, at **this desktop's exact version** (a dev build is
-`unavailable`). Assets are checked against the release's `SHA256SUMS`, staged,
-and published atomically to `<ade home>/runtime-sidecars/<tag>/<target>/`.
-`unavailable` is never fatal; `network` is fatal only for a first install;
-`checksum` is always fatal.
+A packaged desktop provisioning any remote machine downloads the target's
+runtime sidecar (`remoteSidecarCache.ts`, entry point
+`resolveBootstrapRuntimeSidecars`): bundled (Linux AppImage or local dev
+`resources/runtime/`) → cache → release, at **this desktop's exact version** (a
+dev build is `unavailable`). Assets are checked against the release's
+`SHA256SUMS`, staged, and published atomically to
+`<ade home>/runtime-sidecars/<tag>/<target>/`. `unavailable` is never fatal;
+`network` is fatal only for a first-time install (surfacing a clear offline
+error, while already-installed remotes reconnect offline); `checksum` is always
+fatal.
 
 ## Standalone runtime install
 

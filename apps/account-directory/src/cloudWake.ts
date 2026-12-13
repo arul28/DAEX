@@ -160,9 +160,15 @@ async function logTimedWake(env: CloudWakeEnv, row: { user_id: string; instance_
  * drops the wake at once; with no `wakeMac` (or no provider key) it waits
  * until it is given up on.
  */
+/** Gate checked before pinging a Linux computer's wake URL. */
+export type LinuxTimedWakeCheck = (
+  row: { user_id: string; instance_id: string },
+  now: number,
+) => Promise<"ok" | "awake" | "gone" | `refused:${string}`>;
+
 export async function runCloudWakes(
   env: CloudWakeEnv,
-  options: { now?: number; fetchImpl?: typeof fetch; wakeMac?: MacTimedWake } = {},
+  options: { now?: number; fetchImpl?: typeof fetch; wakeMac?: MacTimedWake; checkLinuxWake?: LinuxTimedWakeCheck } = {},
 ): Promise<{ woken: number; failed: number }> {
   const now = options.now ?? Date.now();
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -223,6 +229,46 @@ export async function runCloudWakes(
       }
       if (settlement) await settle(row, settlement);
       return;
+    }
+    // When no live provider checker is configured, fall back to the D1 awake snapshot.
+    // When `checkLinuxWake` is provided, always defer to it so a stale D1 `running` row
+    // (e.g. a Linux box auto-slept by Agent 37 before the status sweep ran) is checked
+    // against the live provider instead of silently deleting the scheduled wake.
+    if (!options.checkLinuxWake && awakeIds.has(awakeKey(row.user_id, row.instance_id))) {
+      await settle(row, "awake");
+      return;
+    }
+    if (options.checkLinuxWake) {
+      const verdict = await options.checkLinuxWake(row, now).catch((error: unknown) => {
+        reportCloudFailure("cloud.timed_wake_check_failed", {
+          instanceId: row.instance_id,
+          message: error instanceof Error ? error.message : "unknown",
+        });
+        return "failed" as const;
+      });
+      if (verdict === "awake") {
+        await settle(row, "awake");
+        return;
+      }
+      if (verdict === "gone") {
+        logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
+        await settle(row, "gave_up_unreachable");
+        failed += 1;
+        return;
+      }
+      if (verdict !== "ok") {
+        const retried = RETRIED_WAKE_OUTCOMES.has(verdict) || verdict === "refused:computer_deleting";
+        if (!retried || now - row.wake_at > GIVE_UP_AFTER_MS) {
+          logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
+          const settlement: TimedWakeOutcome =
+            verdict === "refused:too_many_awake" ? "gave_up_capped"
+              : verdict === "failed" ? "gave_up_unreachable"
+                : "gave_up_refused";
+          await settle(row, settlement);
+        }
+        failed += 1;
+        return;
+      }
     }
     let reached = false;
     let outcome: TimedWakeOutcome | null = null;

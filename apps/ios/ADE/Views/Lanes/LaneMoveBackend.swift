@@ -91,12 +91,7 @@ struct SyncLaneMoveBackend: LaneMoveBackend {
   }
 
   func wake(fleetKey: String) async -> String? {
-    let up: Bool
-    if fleetKey == sync.focusedMachineKey {
-      up = await sync.wakeFocusedCloudMachineIfAsleep()
-    } else {
-      up = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(150)) ?? false
-    }
+    let up = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
     return up ? nil : (sync.cloudWakeFailure(fleetKey: fleetKey) ?? "The computer didn't come up. Try again.")
   }
 

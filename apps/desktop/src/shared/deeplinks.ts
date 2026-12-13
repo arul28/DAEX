@@ -1,4 +1,4 @@
-import { LANE_SHARE_GRANT_ID_PATTERN } from "./laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "./laneShareDirectory";
 import { isBotId } from "./types/bots";
 // ---------------------------------------------------------------------------
 // ADE deeplinks — URL builder + parser shared across main / renderer / CLI.
@@ -177,6 +177,13 @@ export type DeeplinkSessionTarget = {
   ownership?: DeeplinkOwnership;
   /** The account project (`accountProjectId=ap_…`). It may come without the pair. */
   accountProjectId?: string;
+  /**
+   * The computer that holds a chat no project owns (a personal chat, a
+   * scout's): `accountMachineKey` alone, without `projectId`. The phone has
+   * always read it so (its Activity and push links); only a link with no
+   * ownership pair carries it.
+   */
+  accountMachineKey?: string;
 };
 /**
  * One automation run (`ade://automation-run/<ruleId>/<runId>`): the desktop
@@ -295,6 +302,17 @@ export type DeeplinkLaneShareTarget = {
   grantId: string;
 };
 
+/**
+ * A lane share link (`daex://lane-share-link/<token>`,
+ * `https://ade-app.dev/open?type=lane-share-link&id=<token>`): a knock link
+ * (anyone signed in asks the owner to join) or a one-time link. The token
+ * is the address; the account directory decides what it opens.
+ */
+export type DeeplinkLaneShareLinkTarget = {
+  kind: "lane-share-link";
+  token: string;
+};
+
 
 /**
  * One DAEX scout (`daex://bot/<id>`; `bot` in code). An address only: the
@@ -317,6 +335,7 @@ export type DeeplinkTarget =
   | DeeplinkSettingsTarget
   | DeeplinkBotTarget
   | DeeplinkLaneShareTarget
+  | DeeplinkLaneShareLinkTarget
   | DeeplinkOpenPlaceTarget
   | DeeplinkInviteTarget
   | DeeplinkLaneTarget
@@ -434,28 +453,45 @@ const MAX_DEEPLINK_PROJECT_ROOT_LENGTH = 4_096;
 function readOwnershipParams(
   searchParams: URLSearchParams,
   rawUrl: string,
+  options: { machineHintAllowed?: boolean } = {},
 ):
-  | { ok: true; ownership?: DeeplinkOwnership; accountProjectId?: string }
+  | { ok: true; ownership?: DeeplinkOwnership; accountProjectId?: string; accountMachineKey?: string }
   | { ok: false; error: ParseError; rawUrl: string } {
   const rawAccountProjectId = searchParams.get("accountProjectId");
   const accountProjectId = rawAccountProjectId?.trim() ?? "";
   if (rawAccountProjectId != null && !isAccountProjectId(accountProjectId)) {
     return { ok: false, error: { kind: "malformed", reason: "invalid account project id" }, rawUrl };
   }
-  const pair = readOwnershipPair(searchParams, rawUrl);
+  const pair = readOwnershipPair(searchParams, rawUrl, options);
   if (!pair.ok || !accountProjectId) return pair;
   return { ...pair, accountProjectId };
+}
+
+function isAccountMachineKey(value: string): boolean {
+  return value.length > 0 && value.length <= 128 && isValidOpaqueId(value);
+}
+
+/** A session link's lone `accountMachineKey` (no `projectId`): the computer that holds a chat no project owns. */
+function appendSessionMachineHint(params: URLSearchParams, target: DeeplinkSessionTarget): void {
+  const key = target.accountMachineKey?.trim() ?? "";
+  if (target.ownership || params.has("accountMachineKey") || !isAccountMachineKey(key)) return;
+  params.set("accountMachineKey", key);
 }
 
 function readOwnershipPair(
   searchParams: URLSearchParams,
   rawUrl: string,
+  options: { machineHintAllowed?: boolean } = {},
 ):
-  | { ok: true; ownership?: DeeplinkOwnership }
+  | { ok: true; ownership?: DeeplinkOwnership; accountMachineKey?: string }
   | { ok: false; error: ParseError; rawUrl: string } {
   const accountMachineKey = searchParams.get("accountMachineKey")?.trim() ?? "";
   const projectId = searchParams.get("projectId")?.trim() ?? "";
   if (!accountMachineKey && !projectId) return { ok: true };
+  // A session link may name only its computer (a personal or scout chat), as the phone reads it.
+  if (options.machineHintAllowed && !searchParams.has("projectId") && isAccountMachineKey(accountMachineKey)) {
+    return { ok: true, accountMachineKey };
+  }
   if (!accountMachineKey || !projectId) {
     return {
       ok: false,
@@ -588,6 +624,7 @@ function buildAdeUrl(target: DeeplinkTarget): string {
       if (target.offset != null) params.set("offset", String(target.offset));
       appendEnvelopeParams(params, target.envelope);
       appendOwnershipParams(params, target.ownership, target.accountProjectId);
+      appendSessionMachineHint(params, target);
       const qs = params.toString();
       const base = `${ADE_DEEPLINK_SCHEME}://session/${encodeURIComponent(target.sessionId)}`;
       return qs ? `${base}?${qs}` : base;
@@ -647,6 +684,8 @@ function buildAdeUrl(target: DeeplinkTarget): string {
     }
     case "lane-share":
       return `${ADE_DEEPLINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
+    case "lane-share-link":
+      return `${ADE_DEEPLINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "bot":
       return `${ADE_DEEPLINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
     case "open":
@@ -673,6 +712,7 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
       if (target.offset != null) params.set("offset", String(target.offset));
       appendEnvelopeParams(params, target.envelope);
       appendOwnershipParams(params, target.ownership, target.accountProjectId);
+      appendSessionMachineHint(params, target);
       break;
     case "automation-run":
       params.set("type", "automation-run");
@@ -726,6 +766,10 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
     case "lane-share":
       params.set("type", "lane-share");
       params.set("id", target.grantId);
+      break;
+    case "lane-share-link":
+      params.set("type", "lane-share-link");
+      params.set("id", target.token);
       break;
     case "bot":
       params.set("type", "bot");
@@ -883,6 +927,10 @@ function parseAdeUrl(url: URL, rawUrl: string): ParseResult {
     return buildLaneShareTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
 
+  if (host === "lane-share-link") {
+    return buildLaneShareLinkTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
+  }
+
   if (host === "bot") {
     return buildBotTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
@@ -902,6 +950,12 @@ function buildBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
   const botId = botIdRaw.trim();
   if (!isBotId(botId)) return { ok: false, error: { kind: "malformed", reason: "invalid scout id" }, rawUrl };
   return { ok: true, target: { kind: "bot", botId }, rawUrl };
+}
+
+function buildLaneShareLinkTarget(tokenRaw: string, rawUrl: string): ParseResult {
+  const token = laneShareLinkTokenOf(tokenRaw);
+  if (!token) return { ok: false, error: { kind: "malformed", reason: "invalid lane share link" }, rawUrl };
+  return { ok: true, target: { kind: "lane-share-link", token }, rawUrl };
 }
 
 function buildLaneShareTarget(grantIdRaw: string, rawUrl: string): ParseResult {
@@ -983,6 +1037,7 @@ function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
   }
   if (type === "settings") return buildSettingsTarget(url.searchParams.get("id") ?? "", url.searchParams, rawUrl);
   if (type === "lane-share") return buildLaneShareTarget(url.searchParams.get("id") ?? "", rawUrl);
+  if (type === "lane-share-link") return buildLaneShareLinkTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "bot") return buildBotTarget(url.searchParams.get("id") ?? "", rawUrl);
   return { ok: false, error: { kind: "unknown_type", type }, rawUrl };
 }
@@ -1106,8 +1161,9 @@ function buildSessionTarget(sessionId: string, searchParams: URLSearchParams, ra
   const offset = parseNonNegativeIntParam(searchParams.get("offset"));
   if (offset === null) return { ok: false, error: { kind: "malformed", reason: "invalid offset anchor" }, rawUrl };
   const envelope = readEnvelopeParams(searchParams);
-  const ownershipResult = readOwnershipParams(searchParams, rawUrl);
+  const ownershipResult = readOwnershipParams(searchParams, rawUrl, { machineHintAllowed: true });
   if (!ownershipResult.ok) return ownershipResult;
+  const machineHint = ownershipResult.accountMachineKey ?? null;
   return {
     ok: true,
     target: {
@@ -1119,6 +1175,7 @@ function buildSessionTarget(sessionId: string, searchParams: URLSearchParams, ra
       ...(envelope ? { envelope } : {}),
       ...(ownershipResult.ownership ? { ownership: ownershipResult.ownership } : {}),
       ...(ownershipResult.accountProjectId ? { accountProjectId: ownershipResult.accountProjectId } : {}),
+      ...(machineHint ? { accountMachineKey: machineHint } : {}),
     },
     rawUrl,
   };
@@ -1225,6 +1282,8 @@ export function describeTarget(target: DeeplinkTarget): string {
       return `${BRAND.NAME} setting`;
     case "lane-share":
       return "shared lane";
+    case "lane-share-link":
+      return "share link";
     case "bot":
       return BRAND.BOT_NOUN;
     case "open":
@@ -1261,6 +1320,7 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
         offset: target.offset ?? null,
         ...(target.ownership ? { ownership: target.ownership } : {}),
         ...(target.accountProjectId ? { accountProjectId: target.accountProjectId } : {}),
+        ...(!target.ownership && target.accountMachineKey ? { accountMachineKey: target.accountMachineKey } : {}),
       };
     case "automation-run":
       return {
@@ -1318,6 +1378,9 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
       return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null };
     case "lane-share":
       return { kind: "lane-share", grantId: target.grantId };
+    case "lane-share-link":
+      // The shared lanes page asks the directory what the link is. No project needed.
+      return { kind: "route", route: `/shared?link=${encodeURIComponent(target.token)}` };
     case "bot":
       // The Scouts tab's page for one scout (W5's route). Account-level: no
       // project or machine to open first.

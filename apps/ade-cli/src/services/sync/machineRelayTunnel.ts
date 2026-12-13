@@ -196,6 +196,11 @@ export async function createMachineRelayTunnel(args: MachineRelayTunnelArgs): Pr
   });
   tunnel.attachRemoteMcp(remoteMcp);
   remoteMcp.attachAnalytics({ captureInternal: args.captureAnalytics });
+  // Ephemeral Expo Metro preview tunnels ride this same control socket.
+  const { getSharedExpoMetroTunnelHost } = await import("./expoMetroTunnelHost");
+  const expoMetroTunnel = getSharedExpoMetroTunnelHost();
+  expoMetroTunnel.attachRelayEndpoint(() => tunnel.getRelayEndpoint());
+  tunnel.attachExpoMetroTunnel(expoMetroTunnel.tunnelHost);
   // Only the runtime holding the machine-wide sync host lease may register the
   // tunnel. See relayTunnelAuthorityGate for why the old "has a listener" gate
   // let secondary brains evict the real host.

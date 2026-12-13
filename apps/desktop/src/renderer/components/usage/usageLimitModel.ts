@@ -148,9 +148,20 @@ function machineFreshness(machine: UsageAccountMachine): number {
   return Number.isFinite(at) ? at : 0;
 }
 
-/** Headroom, the way the card reads it: 100 − used, clamped. */
+/**
+ * Headroom, the way the card reads it: 100 − used, clamped.
+ *
+ * A window whose reset has passed is full again (`displayPercent`). A window
+ * that reports no reset time keeps its reported fill: there is no reset to
+ * have passed, and reading the empty time as one would call an exhausted
+ * account unused — on the tile and on the top-bar ring that reads these cards.
+ */
 export function percentLeft(window: UsageWindow, nowMs: number): number {
-  return Math.max(0, Math.min(100, 100 - displayPercent(window, nowMs)));
+  const resetAt = Date.parse(window.resetsAt);
+  const used = Number.isFinite(resetAt)
+    ? displayPercent(window, nowMs)
+    : Number.isFinite(window.percentUsed) ? window.percentUsed : 0;
+  return Math.max(0, Math.min(100, 100 - used));
 }
 
 export type LimitSegment = {
@@ -257,10 +268,12 @@ function nextRestore(segments: LimitSegment[]): LimitCard["forecast"] {
 
 /** 5-hour before Weekly before Monthly; anything else keeps provider order. */
 export function orderLimitCards<T extends { label: string }>(cards: T[]): T[] {
+  // A provider-split bucket keeps its family ("Weekly · Gemini"): the family
+  // decides the order, the group only separates two cards of one family.
   const rank = (label: string) => {
-    if (/-min$|-hour$/.test(label)) return 0;
-    if (label === "Weekly") return 1;
-    if (label === "Monthly") return 2;
+    if (/^\d+(?:\.\d+)?-(?:min|hour)(?:\s|·|$)/.test(label)) return 0;
+    if (label === "Weekly" || label.startsWith("Weekly ·")) return 1;
+    if (label === "Monthly" || label.startsWith("Monthly ·")) return 2;
     return 3;
   };
   return [...cards].sort((a, b) => rank(a.label) - rank(b.label));
@@ -277,17 +290,44 @@ export function accountTightestCell(cells: readonly AccountWindowCell[]): Accoun
   );
 }
 
-/** Pick the primary plan card (Weekly → Monthly → first) and one secondary card. */
+/**
+ * Pick the primary plan card and one secondary card.
+ *
+ * A provider with one weekly window keeps it. A provider that splits its
+ * weekly quota into named buckets (Antigravity's Gemini and Claude & GPT) has
+ * no bare "Weekly", so the tile shows the tightest weekly bucket — the one
+ * that stops a chat first.
+ */
 export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
   primary: LimitCard | null;
   secondary: LimitCard | null;
 } {
   if (cards.length === 0) return { primary: null, secondary: null };
-  const primary = cards.find((card) => card.label === "Weekly")
+  const weekly = cards.filter((card) => card.label === "Weekly" || card.label.startsWith("Weekly ·"));
+  const tightestWeekly = weekly.reduce<LimitCard | null>(
+    (tightest, card) => (!tightest || card.percentUsed > tightest.percentUsed ? card : tightest),
+    null,
+  );
+  const primary = weekly.find((card) => card.label === "Weekly")
+    ?? tightestWeekly
     ?? cards.find((card) => card.label === "Monthly")
     ?? cards[0]!;
   const secondary = cards.find((card) => card !== primary) ?? null;
   return { primary, secondary };
+}
+
+/**
+ * The soonest reset that restores headroom on `card` (`card.forecast`), falling
+ * back to the soonest positive segment reset when nothing restores.
+ */
+export function soonestRestoreMs(card: LimitCard | null): number {
+  if (!card) return Number.POSITIVE_INFINITY;
+  const forecast = card.forecast?.resetsInMs;
+  if (forecast != null && forecast > 0) return forecast;
+  return card.segments.reduce(
+    (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
+    Number.POSITIVE_INFINITY,
+  );
 }
 
 /**

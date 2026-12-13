@@ -8,6 +8,7 @@ import type {
   PendingInstallHandoffStep,
   RecentProjectRemoteRef,
   RecentlyInstalledUpdate,
+  RemoteOpenProjectBinding,
   UpdateInterruptedChat,
 } from "../../../shared/types";
 import type {
@@ -52,9 +53,49 @@ export function recentProjectKey(
   return projectRefStateKey(proj);
 }
 
+export type UpdateWorkspaceTab =
+  | {
+      kind: "local";
+      rootPath: string;
+      /** Repository tab id when known from `SavedWindowRepositoryTabs`. */
+      id?: string;
+      displayName?: string;
+    }
+  | {
+      kind: "remote";
+      binding: RemoteOpenProjectBinding;
+      id?: string;
+      displayName?: string;
+    }
+  | {
+      /** Repository tab with no currently online copy (DAEX Cloud placeholder). */
+      kind: "cloud";
+      id: string;
+      displayName: string;
+    };
+
+export type UpdateWorkspaceWindowState = {
+  /** Normal bounds plus maximized/full-screen flags for this window. */
+  windowState?: MainWindowState | null;
+  /** Ordered open tabs in this window (local checkouts, remote/SSH, or cloud). */
+  tabs: UpdateWorkspaceTab[];
+  /** Index into `tabs` for the active tab, or null if the window showed Home. */
+  activeTabIndex?: number | null;
+  /** True for the window that was focused when the snapshot was captured. */
+  focused?: boolean;
+  /** Lossless repository tab strip when available for renderer restoration. */
+  repositoryTabs?: SavedWindowRepositoryTabs | null;
+};
+
 export type UpdateWorkspaceState = {
+  /** Legacy flat list of local roots (kept populated for backward compatibility). */
   localRoots: string[];
   activeLocalRoot?: string | null;
+  /**
+   * Multi-window + remote/SSH-aware snapshot captured across all open desktop
+   * windows. Absent on legacy snapshots written by older builds.
+   */
+  windows?: UpdateWorkspaceWindowState[];
 };
 
 export type PendingInstallUpdate = {
@@ -64,6 +105,12 @@ export type PendingInstallUpdate = {
   requestedAt: string;
   /** "Update & restart" was pressed on another machine (see `remoteUpdateInstall`). */
   requestedRemotely?: boolean;
+  /**
+   * True when the install was triggered automatically (True Idle auto-apply or
+   * Install-on-Quit). Propagates onto `RecentlyInstalledUpdate.automatic` so
+   * launch keeps What's New quiet in the top-bar pill instead of auto-opening.
+   */
+  automatic?: boolean;
   /**
    * The install ran because the person quit ADE with automatic install on. The
    * launch that lands it restarts the background service on the new build
@@ -176,6 +223,12 @@ export type GlobalState = {
    * drops this record.
    */
   wentBackFrom?: { version: string; toVersion: string; at: string; pausedAutomaticInstall?: boolean };
+  /**
+   * Set once this machine has been migrated to default-ON automatic updates.
+   * Ensures a subsequent user opt-out (`automaticInstall: false`) persists
+   * permanently across restarts and future updates.
+   */
+  autoUpdateDefaultOnMigratedV1?: boolean;
   autoUpdatePreferences?: AutoUpdatePreferences;
   /** Whether ADE may hold this machine awake while agents run. Default: never. */
   keepAwakePreferences?: KeepAwakePreferences;
@@ -279,21 +332,30 @@ function withHealedAdeCloudRecents(state: GlobalState): GlobalState {
   return { ...state, recentProjects: healed };
 }
 
+/**
+ * Like `writeGlobalState`, but rethrows write errors so callers that need to
+ * log or react to persistence failures (e.g. one-time migrations) can handle
+ * them explicitly.
+ */
+export function writeGlobalStateStrict(filePath: string, state: GlobalState): void {
+  const serialized = `${JSON.stringify(state, null, 2)}\n`;
+  // The file already holds this state (the window restores the tabs it
+  // saved): two fsyncs on the main process would change nothing on disk.
+  try {
+    if (fs.readFileSync(filePath, "utf8") === serialized) return;
+  } catch {
+    // Missing or unreadable: write it.
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  // One atomic writer for the whole app: it keeps the replaced file's
+  // permission bits (this hand-rolled save widened a 0o600 state file under
+  // the process umask) and syncs the temp file and its directory.
+  writeFileAtomic(filePath, serialized, { fsync: true });
+}
+
 export function writeGlobalState(filePath: string, state: GlobalState): void {
   try {
-    const serialized = `${JSON.stringify(state, null, 2)}\n`;
-    // The file already holds this state (the window restores the tabs it
-    // saved): two fsyncs on the main process would change nothing on disk.
-    try {
-      if (fs.readFileSync(filePath, "utf8") === serialized) return;
-    } catch {
-      // Missing or unreadable: write it.
-    }
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    // One atomic writer for the whole app: it keeps the replaced file's
-    // permission bits (this hand-rolled save widened a 0o600 state file under
-    // the process umask) and syncs the temp file and its directory.
-    writeFileAtomic(filePath, serialized, { fsync: true });
+    writeGlobalStateStrict(filePath, state);
   } catch {
     // Non-fatal; global state is a convenience.
   }

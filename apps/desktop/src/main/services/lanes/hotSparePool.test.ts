@@ -857,6 +857,9 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       defaultBaseRef: "main",
       logger,
       getConfiguredDepRoots: () => ["node_modules"],
+      // Not this test's subject (the low-disk test below owns it): a CI runner
+      // near the 10 GB floor must not turn a warm into "low-disk".
+      getFreeDiskBytesFn: async () => null,
       defaultRacyWaitMs: 0,
     });
 
@@ -930,18 +933,21 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     pool.captureIndexForRecycle(created.id, adminDir);
     fs.rmSync(adminDir, { recursive: true, force: true });
 
-    let fallbackCalled = false;
-    // Ensure pool currently has 0 ready spares so recycle proceeds.
-    const statusBeforeRecycle = await pool.getStatus();
-    if (statusBeforeRecycle.readyCount > 0) {
-      // Wait if background refill warmed a spare; clear it so we test recycle cleanly.
-      for (const s of statusBeforeRecycle.slots) {
+    // A claim starts a background refill of the pool. Let a warm in flight end
+    // (warmSpare returns the one in flight), then remove every slot, so each
+    // step below starts from an empty pool whatever the refill's timing.
+    const emptyPool = async () => {
+      while ((await pool.getStatus()).warming) await pool.warmSpare({ racyWaitMs: 0 });
+      for (const s of (await pool.getStatus()).slots) {
         fs.rmSync(path.join(pool.slotsDir, `${s.slotId}.meta.json`), { force: true });
         fs.rmSync(path.join(pool.slotsDir, s.slotId), { recursive: true, force: true });
-        const sa = path.join(repoRoot, ".git", "worktrees", s.slotId);
-        fs.rmSync(sa, { recursive: true, force: true });
+        fs.rmSync(path.join(repoRoot, ".git", "worktrees", s.slotId), { recursive: true, force: true });
       }
-    }
+    };
+
+    let fallbackCalled = false;
+    // Ensure pool currently has 0 ready spares so recycle proceeds.
+    await emptyPool();
 
     const recycleOk = await pool.recycleOrRemoveTrash({
       laneId: created.id,
@@ -968,11 +974,7 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     fs.rmSync(adminDir2, { recursive: true, force: true });
 
     // Clear any background-warmed slot so recycle reaches the manifest integrity check.
-    const statusBefore2 = await pool.getStatus();
-    for (const s of statusBefore2.slots) {
-      fs.rmSync(path.join(pool.slotsDir, `${s.slotId}.meta.json`), { force: true });
-      fs.rmSync(path.join(pool.slotsDir, s.slotId), { recursive: true, force: true });
-    }
+    await emptyPool();
 
     let fallbackCalled2 = false;
     const recycleRejected = await pool.recycleOrRemoveTrash({
@@ -993,13 +995,14 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     // When target commit changes package-lock.json vs spare's baseSha, stale node_modules
     // is quarantined away on claim so setup never merges new packages onto stale ones.
     const oldBaseSha = gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+    await emptyPool();
     const warmedOld = await pool.warmSpare({
       baseSha: oldBaseSha,
       depSourceRoot: repoRoot,
       depRootsToClone: ["node_modules"],
       racyWaitMs: 0,
     });
-    expect(warmedOld.warmed).toBe(true);
+    expect(warmedOld).toMatchObject({ warmed: true });
     fs.writeFileSync(path.join(repoRoot, "package-lock.json"), '{"lockfileVersion":3,"name":"demo","v":2}\n', "utf8");
     gitSync(repoRoot, ["add", "package-lock.json"]);
     gitSync(repoRoot, ["commit", "-m", "bump lockfile"]);

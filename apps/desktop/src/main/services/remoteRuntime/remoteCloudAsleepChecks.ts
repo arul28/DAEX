@@ -74,9 +74,15 @@ export class CloudAsleepChecks {
     if (this.restingTargetIds.delete(targetId)) this.callbacks.restChanged?.(targetId, false);
   }
 
-  /** Asks about a resting machine again. False when the question fails or the machine is no longer a cloud computer. */
+  /** Asks about a resting machine again. Fails safe (stays asleep) on transient lookup failure; ends rest only when confirmed awake (`false`). */
   async stillAsleep(target: RemoteRuntimeTarget): Promise<boolean> {
-    return (await this.askSafely(target)) === true;
+    return (await this.askSafely(target)) !== false;
+  }
+
+  /** Marks a target as resting right away (e.g. startup autoconnect check found it asleep). */
+  markResting(target: RemoteRuntimeTarget): void {
+    this.cloudTargetIds.add(target.id);
+    this.rest(target);
   }
 
   /**
@@ -114,7 +120,7 @@ export class CloudAsleepChecks {
   }
 
   private askSafely(target: RemoteRuntimeTarget): Promise<boolean | null> | null {
-    return this.callbacks.ask(target)?.catch(() => false) ?? null;
+    return this.callbacks.ask(target)?.catch(() => null) ?? null;
   }
 
   private rest(target: RemoteRuntimeTarget): void {

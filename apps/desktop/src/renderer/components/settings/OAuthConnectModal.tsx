@@ -21,6 +21,7 @@ import {
   SignInSteps,
   useEnterOpensSignInPage,
 } from "./providers/signInSheetParts";
+import { useActiveSignInLock } from "./providers/signInTransport";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -158,6 +159,7 @@ export function OAuthConnectModal({
   const [inputs, setInputs] = useState<Record<string, string>>(() => buildPromptDefaults(prompts));
   const [openTarget, setOpenTarget] = useState<OAuthOpenTarget>(() => readStoredOpenTarget());
   const [phase, setPhase] = useState<Phase>("form");
+  useActiveSignInLock(phase === "starting" || phase === "waiting");
   const [startResult, setStartResult] = useState<OpenCodeOAuthStartResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showFullUrl, setShowFullUrl] = useState(false);
@@ -181,14 +183,19 @@ export function OAuthConnectModal({
   const flowActiveRef = useRef(false);
   const startPendingRef = useRef(false);
   const cancelRequestedRef = useRef(false);
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const providerIdRef = useRef(providerId);
+  providerIdRef.current = providerId;
   useEffect(
     () => () => {
       cancelRequestedRef.current = true;
       if (startPendingRef.current || flowActiveRef.current) {
-        void window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
+        void window.ade.ai.opencodeOAuthCancel({ providerId: providerIdRef.current }, pinRef.current).catch(() => undefined);
       }
     },
-    [pin, providerId],
+    [],
   );
 
   // Subscribe to backend OAuth status pushes for this provider.
@@ -210,11 +217,11 @@ export function OAuthConnectModal({
                 : "Sign-in failed."),
         );
       }
-    }, pin);
+    }, pinRef.current);
     return () => {
       unsubscribe();
     };
-  }, [pin, providerId]);
+  }, [pinKey, providerId]);
 
   const startFlow = async () => {
     cancelRequestedRef.current = false;

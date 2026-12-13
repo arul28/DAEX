@@ -113,11 +113,16 @@ struct CloudLaneStatusModel: Equatable {
   var alerts: [CloudLaneStatusLine]
   /// The rest, behind "Details".
   var details: [CloudLaneStatusLine]
-  /// The title's short form at the largest text sizes, so it stays on one
-  /// line: "Linux · Medium", "Mac"; the CPU and memory move under it (`specs`).
-  var kindAndSize: String? = nil
-  /// "4 CPU · 8 GB" ("now …" while a move runs and there is no size word).
-  var specs: String? = nil
+  /// The Linux size's id, for the hero's size cloud.
+  var tierId: String? = nil
+  /// The run in one line for the hero: "Up 42m · 1 agent running".
+  var run: String? = nil
+  /// Agents work on it now.
+  var agentsLit = false
+  /// While awake: the rate now, this run and the credits left, in the meters' columns.
+  var costTiles: [CloudTelemetryMeter] = []
+  /// All its work is on GitHub, shown with the run (work not there yet is an alert).
+  var workLine: CloudLaneStatusLine? = nil
 }
 
 /// "42m", "3h 5m", "2d 4h": how long it has been awake (`formatUptime`).
@@ -198,11 +203,7 @@ func cloudLaneStatusModel(
   // What it is.
   let cpu = isMac ? (instance?.resources?.cpu ?? offer?.cpu) : instance?.resources?.cpu
   let memory = isMac ? (instance?.resources?.memory ?? offer?.memoryGb) : instance?.resources?.memory
-  let shape = [tier?.label, cpu.map { "\($0) CPU" }, memory.map { "\(cloudGbText($0)) GB" }].compactMap { $0 }.joined(separator: " · ")
-  let identity = [isMac ? "Mac" : "Linux", shape.isEmpty ? nil : (changing ? "now \(shape)" : shape)].compactMap { $0 }.joined(separator: " · ")
-  let kindAndSize = [isMac ? "Mac" : "Linux", tier.map { changing ? "now \($0.label)" : $0.label }].compactMap { $0 }.joined(separator: " · ")
-  let specsText = [cpu.map { "\($0) CPU" }, memory.map { "\(cloudGbText($0)) GB" }].compactMap { $0 }.joined(separator: " · ")
-  let specs: String? = specsText.isEmpty ? nil : (changing && tier == nil ? "now \(specsText)" : specsText)
+  let identity = cloudMachineIdentity(isMac: isMac, sizeLabel: tier?.label, cpu: cpu, memoryGb: memory, moving: changing)
 
   // Its state, with the setup: a computer that is on but still cloning is not ready yet.
   let shownSetup = power == .awake || power == .waking ? setup : nil
@@ -262,16 +263,17 @@ func cloudLaneStatusModel(
     // A big Mac drive that isn't filling: the quiet slow-start hint, under the drive line.
     if isMac, disk.tone == nil, let hint = CloudMacWords.driveSlowWakeHint(instance?.mac) { details.append(.init(key: "drive-wake", text: hint)) }
   }
-  // What this computer used this period, as the server counted it.
-  if let used = instance?.usedMilli { details.append(.init(key: "used", text: "Used this period: \(words.amount(used))")) }
+  // What this computer used this period, as the server counted it (awake: in its cost tiles).
+  if power != .awake, let used = instance?.usedMilli { details.append(.init(key: "used", text: "Used this period: \(words.amount(used))")) }
 
-  // Its work on GitHub: not there yet is always shown; all there goes behind Details. Unknown says nothing.
+  // Its work on GitHub: not there yet is an alert; all there shows with the run. Unknown says nothing.
+  var workLine: CloudLaneStatusLine?
   if let work = instance?.laneWork, let unpushed = work.unpushed {
     let checked = work.checkedAt.map { "Checked \(cloudAgo($0, now: Date(timeIntervalSince1970: now / 1000)))" }
     if unpushed {
       alerts.append(.init(key: "work", text: "Some work isn't on GitHub yet", tone: .warn, detail: checked))
     } else {
-      details.append(.init(key: "work", text: work.prState == "merged" ? "All work on GitHub · pull request merged" : "All work on GitHub", tone: .ok, detail: checked))
+      workLine = .init(key: "work", text: work.prState == "merged" ? "All work on GitHub · pull request merged" : "All work on GitHub", tone: .ok, detail: checked)
     }
   }
 
@@ -313,7 +315,7 @@ func cloudLaneStatusModel(
     ]
     if let unpushed = alerts.firstIndex(where: { $0.key == "work" }) { restingLines.append(alerts.remove(at: unpushed)) }
     if let credits { details.insert(.init(key: "credits", text: "\(credits.label): \(credits.text)", tone: credits.tone), at: 0) }
-    return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: nil, job: job, changing: changing, resting: true, price: nil, facts: [], restingLines: restingLines, alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs)
+    return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: nil, job: job, changing: changing, resting: true, price: nil, facts: [], restingLines: restingLines, alerts: alerts, details: details, tierId: tier?.id, workLine: workLine)
   }
 
   // The price now. Pricing v3: the server's price for this computer and its reason. Before it: the size's rate.
@@ -340,17 +342,21 @@ func cloudLaneStatusModel(
   }
 
   var facts: [CloudLaneStatusFact] = []
+  var run: (text: String?, lit: Bool) = (nil, false)
+  var costTiles: [CloudTelemetryMeter] = []
   if power == .awake {
     let activity = live?.activity
-    var run: [String] = []
-    if let since = live?.awakeSince, since <= now { run.append("On for \(cloudUptimeText(now - since))") }
-    if activity?.busy == true {
-      let agents = activity?.runningAgents ?? 0
-      // Busy with no agent: recent use, setup, a command or a timer due soon; the report names none.
-      run.append(agents > 0 ? (agents == 1 ? "1 agent running" : "\(agents) agents running") : "In use")
-    }
-    if !run.isEmpty { facts.append(.init(key: "run", label: "This run", text: run.joined(separator: " · "))) }
-    if let credits { facts.append(credits) }
+    run = cloudRunLine(live, now: now)
+    // The rate now, this run (newer servers) or this period, and the credits left with their runway.
+    costTiles = cloudCostTiles(
+      isMac: isMac,
+      rate: price.map { ($0.text, $0.other) },
+      live: live,
+      usedMilli: instance?.usedMilli,
+      account: account,
+      words: words,
+      now: now
+    )
     if !changing {
       let stops: String
       if let activity, activity.busy != true, let sleepsAt = activity.sleepsAt {
@@ -371,5 +377,5 @@ func cloudLaneStatusModel(
     details.insert(.init(key: "credits", text: "\(credits.label): \(credits.text)", tone: credits.tone), at: 0)
   }
 
-  return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: shownSetup, job: job, changing: changing, resting: false, price: price, facts: facts, restingLines: [], alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs)
+  return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: shownSetup, job: job, changing: changing, resting: false, price: price, facts: facts, restingLines: [], alerts: alerts, details: details, tierId: tier?.id, run: run.text, agentsLit: run.lit, costTiles: costTiles, workLine: workLine)
 }

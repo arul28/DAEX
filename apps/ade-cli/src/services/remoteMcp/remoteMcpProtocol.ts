@@ -13,6 +13,14 @@ import { adeWithheldAgentSkills, isAgentSkillNamed } from "../../../../desktop/s
 import { remoteMcpAdeVersion } from "./remoteMcpAccount";
 import { createRemoteMcpProjects, type RemoteMcpProject, type ResolvedProject } from "./remoteMcpProjects";
 import { checkRemoteAdeCommand, redactedCommandForLog, splitCommandLine } from "./remoteMcpCommandPolicy";
+import {
+  commandForLog,
+  forwardedCall,
+  hoistCliMachineFlag,
+  isMachineAgnosticDaexCall,
+  LEGACY_TOOL_NAME,
+  TOOL_NAME,
+} from "./remoteMcpCliArgs";
 import { createRunSlots, mapWithLimit } from "./remoteMcpRunSlots";
 import { createCallCancels } from "./remoteMcpCallCancel";
 import {
@@ -99,6 +107,8 @@ const MAX_RUN_SLOT_WAITERS = 12;
 const MIN_TIMEOUT_SECONDS = 5;
 /** List-shaped tools that take `machine: "all"`. */
 const FAN_OUT_TOOL_NAMES = TYPED_TOOLS.filter((tool) => tool.fanOut).map((tool) => tool.name);
+/** Account-wide tools that never target a specific machine. */
+const MACHINE_AGNOSTIC_TOOLS: ReadonlySet<string> = new Set(["bots_list", "bots_ask"]);
 const MAX_FAN_OUT = 6;
 /**
  * Each machine's budget when a list runs on every machine: 20 s to answer (a
@@ -112,13 +122,6 @@ const FAN_OUT_TIMEOUT_MS = 20_000 + RUN_SLOT_WAIT_MS;
 const FORWARD_EXTRA_MS = 30_000;
 const MAX_FORWARD_MS = 10 * 60_000;
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const TOOL_NAME = "daex";
-/**
- * The tool's name before the DAEX rename. Still answered (never listed), so an
- * app holding an older tool list keeps working, and forwarded run-tool calls
- * are sent under it (`forwardedCall`); keep it until the `ade` alias is dropped.
- */
-const LEGACY_TOOL_NAME = "ade";
 const COMMANDS_RESOURCE_URI = "daex://commands";
 /** The commands resource's address before the DAEX rename, still readable. */
 const LEGACY_COMMANDS_RESOURCE_URI = "ade://commands";
@@ -193,17 +196,15 @@ export function createRemoteMcpProtocol(deps: {
   // ── MCP ───────────────────────────────────────────────────────────────────
 
   // The default rule is stated once, in the instructions.
-  // An account id (`ap_…`) is an id and `owner/name` is a name: the old text
-  // covers both, and every tool repeats it (remoteMcpContextBudget.json).
-  const PROJECT_INPUT = { type: "string", description: "Project id, name or path." };
+  const PROJECT_INPUT = { type: "string" };
 
   const toolDefinition = (scope: RemoteMcpScope) => ({
     name: TOOL_NAME,
     title: "Run a DAEX command",
     description: [
-      `Runs the DAEX CLI (\`daex\`, or its alias \`ade\`) on ${deps.machineName()}, when no typed tool fits. Add --text for readable output.`,
-      `["help"] or ${COMMANDS_RESOURCE_URI} lists the commands; ["<command>","--help"] explains one.`,
-      scope === "read" ? "Read-only: commands that change things are refused." : "Full access, like the person's terminal.",
+      `Runs any DAEX CLI command on ${deps.machineName()} when no typed tool fits (lanes = git worktrees, coding chats, PRs, simulators/browsers, proof, scouts). Add --text for readable output.`,
+      `["skill","show","daex-mcp-client","--text"] opens the full DAEX MCP guide; ["skill","list","--text"] lists capability skills; ["help"] or ${COMMANDS_RESOURCE_URI} lists commands.`,
+      scope === "read" ? "Read-only." : "Full access.",
     ].join(" "),
     inputSchema: {
       type: "object",
@@ -263,15 +264,15 @@ export function createRemoteMcpProtocol(deps: {
     scope === "write" ? TYPED_TOOLS : TYPED_TOOLS.filter((tool) => !tool.write);
 
   const instructions = (scope: RemoteMcpScope): string => [
-    `DAEX on ${deps.machineName()}: coding lanes (git worktrees), agent chats and pull requests.`,
+    `DAEX on ${deps.machineName()}: lanes (git worktrees), agent chats, PRs.`,
     "Use typed tools; `daex` runs the rest.",
-    "`machine` (a machines_list key or name) defaults to this machine, `project` to the last opened (chat_start and lanes_create need it); each result names both. A chat id finds its own.",
-    // An app without MCP prompts (Grok Bot) reads the same skill through the `daex` tool.
-    "To keep up with chats (\"tell me when it's done\"), call `follow`.",
-    "The `daex-mcp-client` prompt (or `skill show daex-mcp-client`) explains the workflow.",
+    "Pass `machine` (name, hostname or key from machines_list; or \"all\" on list tools) when multiple machines are online; chat-id tools, machines_list, bots_*, follow and events_poll need none.",
+    "`project` takes a local id, cross-machine accountProjectId (`ap_…`), owner/name, name or path.",
+    "Track chats live with `follow` (pushes if a webhook is set, else poll `events_poll` with ISO `since`).",
+    "Read `daex-mcp-client` prompt (or `skill show daex-mcp-client`) for full workflow.",
     // Only for an account with ADE Cloud: the same answer that lists the `daex-cloud` prompt.
-    ...(isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills()) ? [] : ["Before a DAEX Cloud lane, run `cloud status` and follow the `daex-cloud` prompt."]),
-    ...(scope === "read" ? ["This connection is read-only."] : []),
+    ...(isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills()) ? [] : ["Before a DAEX Cloud lane, run `cloud status` and follow `daex-cloud`."]),
+    ...(scope === "read" ? ["Read-only."] : []),
   ].join(" ");
 
   const projectSummary = (resolved: ResolvedProject) => resolved.project
@@ -588,18 +589,22 @@ export function createRemoteMcpProtocol(deps: {
     if (onlyElsewhere && (!context.accountMount || context.via)) return refuse(logBase, onlyMachineRefusal(only));
     if (name === MACHINES_TOOL_NAME) {
       const started = Date.now();
-      const answer = machinesListAnswer(await router.roster());
+      const answer = machinesListAnswer(await router.roster(), { includeOffline: input.include_offline === true });
       deps.record({ ...logBase, command: "", outcome: "ok", exitCode: null, durationMs: Date.now() - started });
       return answer;
     }
     if (name === EVENTS_POLL_TOOL_NAME || name === FOLLOW_TOOL_NAME || (name === EVENTS_HERE_TOOL_NAME && context.via)) {
       return await deps.events.toolCall(connection, name, input, context);
     }
-    const { machine: selector, ...rest } = input;
+    const rawMachine = input.machine;
+    const rawNoSelector = rawMachine === undefined || rawMachine === null || rawMachine === "";
+    const hoisted = name === TOOL_NAME && rawNoSelector ? hoistCliMachineFlag(input) : null;
+    const selector = hoisted ? hoisted.machine : rawMachine;
+    const { machine: _ignoredMachine, ...rest } = hoisted ? hoisted.rest : input;
     const localParams = { ...params, arguments: rest };
     const noSelector = selector === undefined || selector === null || selector === "";
     const chatCall = (sessionId: string): ChatCall => ({
-      connection, name, params, input: rest, sessionId, context, only, refuse: (reason) => refuse(logBase, reason),
+      connection, name, params: localParams, input: rest, sessionId, context, only, refuse: (reason) => refuse(logBase, reason),
     });
     const explicitTarget = findTypedTool(name)?.explicitTarget && !context.via;
     if (explicitTarget && !nonEmptyString(rest.project)) {
@@ -620,12 +625,26 @@ export function createRemoteMcpProtocol(deps: {
       if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, rest, only, context, logBase);
       const sessionId = chatIdOf(name, rest);
       if (sessionId) return await chats.callAnywhere(chatCall(sessionId), self);
-      const result = await callTool(connection, params);
+      // On the account address, require `machine` for machine-specific tools whenever multiple
+      // included machines are online so calls never silently land on an unexpected computer.
+      const machineAgnostic = MACHINE_AGNOSTIC_TOOLS.has(name) || (name === TOOL_NAME && isMachineAgnosticDaexCall(rest));
+      if (context.accountMount && !context.via && !only && !machineAgnostic) {
+        const requestedProject = nonEmptyString(rest.project);
+        const uniqueHere = requestedProject ? (await otherHoldersOf(requestedProject))?.length === 0 : false;
+        if (!uniqueHere) {
+          const onlineServing = (await router.roster()).filter((machine) => machine.included && machine.online === true && machine.serving);
+          if (onlineServing.length > 1) {
+            const fanOutHint = findTypedTool(name)?.fanOut ? ` Or pass \`machine: "all"\`.` : "";
+            return refuse(logBase, `${name} needs \`machine\` because more than one machine is online. ${await onlineMachinesSentence()}${fanOutHint}`);
+          }
+        }
+      }
+      const result = await callTool(connection, localParams);
       // Limits are read through each computer's own provider sign-ins. When
       // the computer that answered has none, the others are asked instead of
       // answering "not signed in here".
       if (name === "usage_limits" && context.accountMount && !context.via && !only && !hasUsageAccounts(result)) {
-        return await fanOut(connection, name, params, rest, context, null, result);
+        return await fanOut(connection, name, localParams, rest, context, null, result);
       }
       // On the account address any computer may answer: say which one did.
       return context.accountMount ? withMachineLabel(result, self) : result;
@@ -731,35 +750,8 @@ export function createRemoteMcpProtocol(deps: {
     return Math.min(MAX_FORWARD_MS, toolMs + FORWARD_EXTRA_MS);
   };
 
-  /** The `daex` tool's command for this computer's log; a typed tool's is logged where it runs. */
-  const commandForLog = (name: string, input: Record<string, unknown>): string => {
-    if (name !== TOOL_NAME) return "";
-    const words = Array.isArray(input.args)
-      ? input.args
-      : typeof input.command === "string" ? splitCommandLine(input.command) : null;
-    return Array.isArray(words) ? redactedCommandForLog(words.filter((word): word is string => typeof word === "string")) : "";
-  };
-
   const firstText = (result: RemoteMcpToolResult): string =>
     result.content.find((item) => item?.type === "text" && typeof item.text === "string")?.text ?? "";
-
-  /**
-   * The run tool as another machine is sent it. Released machines know only
-   * the tool `ade` and strip only a leading `ade` from the command, and brains
-   * are not behind the client minimum version, so a forwarded run-tool call
-   * goes out as `ade` with a leading `daex` sent as `ade`. New machines map
-   * `ade` to `daex`. Keep until the `ade` alias is dropped.
-   */
-  const forwardedCall = (name: string, input: Record<string, unknown>): { name: string; arguments: Record<string, unknown> } => {
-    if (name !== TOOL_NAME) return { name, arguments: input };
-    let args = input;
-    if (Array.isArray(input.args)) {
-      if (input.args[0] === "daex") args = { ...input, args: ["ade", ...input.args.slice(1)] };
-    } else if (typeof input.command === "string" && /^\s*daex(?=\s|$)/.test(input.command)) {
-      args = { ...input, command: input.command.replace(/^(\s*)daex/, "$1ade") };
-    }
-    return { name: LEGACY_TOOL_NAME, arguments: args };
-  };
 
   const forwardTo = async (
     connection: RemoteMcpConnectionSummary,
@@ -946,19 +938,19 @@ export function createRemoteMcpProtocol(deps: {
         }
       }
       case "prompts/list": {
-        // Prompt names must be unique, so the list is the default project's;
-        // prompts/get takes `project` for another one.
+        // Prompt names must be unique, so project skills come from the default project
+        // when one is open; bundled DAEX skills (including daex-mcp-client) always list
+        // even on a machine with no open project. Personal skills stay excluded.
         const resolved = await resolveProject(undefined);
-        const skills = "error" in resolved || !resolved.project
-          ? []
-          : listAgentSkills({ cwd: resolved.cwd, includeUser: false, onError: skillUnreadable })
-            .filter((skill) => !adeDeprecatedAgentSkillAliases.has(skill.name));
+        const cwd = "error" in resolved || !resolved.project ? os.homedir() : resolved.cwd;
+        const skills = listAgentSkills({ cwd, includeUser: false, onError: skillUnreadable })
+          .filter((skill) => !adeDeprecatedAgentSkillAliases.has(skill.name));
         return reply({
           prompts: skills.slice(0, MAX_PROMPTS).map((skill) => ({
             name: skill.name,
             title: skill.name,
             description: skill.description.slice(0, MAX_PROMPT_DESCRIPTION_CHARS),
-            arguments: [{ name: "project", description: PROJECT_INPUT.description, required: false }],
+            arguments: [{ name: "project", description: "Project id, account id (ap_…), name or path.", required: false }],
             _meta: { "ade/source": skill.source },
           })),
         });
@@ -968,13 +960,16 @@ export function createRemoteMcpProtocol(deps: {
         const promptArgs = asRecord(params.arguments);
         const resolved = await resolveProject(promptArgs.project);
         if ("error" in resolved) return fail(-32602, resolved.error);
-        if (!resolved.project) return fail(-32602, "No project is open on this machine, so it has no skills to show.");
+        const cwd = resolved.project ? resolved.cwd : os.homedir();
         // Personal skills in the home folder never leave this computer.
-        const skill = name ? readAgentSkill(name, { cwd: resolved.cwd, includeUser: false, onError: skillUnreadable }) : null;
+        const skill = name ? readAgentSkill(name, { cwd, includeUser: false, onError: skillUnreadable }) : null;
         if (!skill) {
-          return fail(-32602, `No skill "${name}" in ${resolved.project.displayName}. See ["skill","list","--text"].`);
+          const where = resolved.project ? `in ${resolved.project.displayName}` : "on this machine";
+          return fail(-32602, `No skill "${name}" ${where}. See ["skill","list","--text"].`);
         }
-        const heading = `Skill "${skill.entry.name}" (${skill.entry.source}) from ${resolved.project.displayName} at ${resolved.project.rootPath}.`;
+        const heading = resolved.project && skill.entry.source === "project"
+          ? `Skill "${skill.entry.name}" (${skill.entry.source}) from ${resolved.project.displayName} at ${resolved.project.rootPath}.`
+          : `Skill "${skill.entry.name}" (${skill.entry.source}) bundled with DAEX.`;
         return reply({
           description: skill.entry.description,
           messages: [{ role: "user", content: { type: "text", text: `${heading}\n\n${skill.body}` } }],

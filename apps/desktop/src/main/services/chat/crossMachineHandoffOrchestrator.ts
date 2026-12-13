@@ -265,6 +265,10 @@ export type CrossMachineHandoffOrchestratorDeps = {
     outcome: CrossMachineMoveOutcome;
     /** On `continued`: the source scheduled-work ids the destination recreated. */
     carriedScheduledWorkIds?: string[];
+    /** On `continued`: the source PR watch ids the destination started; absent from an older destination. */
+    carriedPrWatchIds?: string[];
+    /** On `continued`: the held queued message ids the destination queued. */
+    carriedHeldMessageIds?: string[];
   }) => void;
   logger: {
     info(event: string, data?: Record<string, unknown>): void;
@@ -1057,6 +1061,12 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         `${persisted.record.targetMachineName} needs a ${BRAND.NAME} update to take a CLI session. Update ${BRAND.NAME} there, then move it again.`,
       );
     }
+    // An older destination would drop the person's queued messages.
+    if (prepared.capsule.heldMessages?.length && preflight.heldMessageSupport !== 1) {
+      throw new Error(
+        `${persisted.record.targetMachineName} needs a ${BRAND.NAME} update to take this chat's queued messages. Update ${BRAND.NAME} there, or remove them here, then move it again.`,
+      );
+    }
     if (persisted.record.mode === "fork" && preflight.forkHandoffSupport?.supported !== true) {
       throw new Error(
         preflight.forkHandoffSupport?.reason
@@ -1239,7 +1249,22 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       }
       const targetProjectId = response.project?.projectId ?? null;
       if (accepted.childReportForwardingSupported && prepared.capsule.childReportWakeToken) {
-        rememberMovedParentWakeToken(sessionId, accepted.session.id, prepared.capsule.childReportWakeToken);
+        // Acceptance committed the move, so a token that won't save must not
+        // fail it. It still serves this process, and any later save writes it,
+        // but a restart before one lands leaves this copy unable to pass its
+        // children's reports on: tried again, then said loudly.
+        const token = prepared.capsule.childReportWakeToken;
+        let saved = false;
+        for (let tries = 0; tries < 3 && !saved; tries += 1) {
+          saved = rememberMovedParentWakeToken(sessionId, accepted.session.id, token);
+        }
+        if (!saved) {
+          deps.logger.warn("agent_chat.cross_machine_handoff_wake_token_unsaved", {
+            sessionId,
+            handoffId: persisted.record.handoffId,
+            targetSessionId: accepted.session.id,
+          });
+        }
       }
       persisted = checkpoint(sessionId, persisted, "accepted", {
         targetLaneId: accepted.laneId,
@@ -1291,6 +1316,8 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
           // Only what the destination says it recreated: an older destination
           // recreates nothing, so the source keeps every job.
           carriedScheduledWorkIds: accepted.scheduledWorkIds ?? [],
+          ...(accepted.prWatchIds ? { carriedPrWatchIds: accepted.prWatchIds } : {}),
+          carriedHeldMessageIds: accepted.heldMessageIds ?? [],
         });
       }
       deps.logger.info("agent_chat.cross_machine_handoff_continued", {

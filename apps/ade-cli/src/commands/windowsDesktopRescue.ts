@@ -234,6 +234,8 @@ export async function runWindowsDesktopRescue(
     onStep: (message: string) => Promise<void>;
     /** Allows installing a version recorded in `~/.ade/update-policy.json`'s `skippedVersions`. */
     force?: boolean;
+    /** True when applied automatically by the closed-app quiet Brain updater. */
+    automatic?: boolean;
     /** Verifies the restarted brain answers on `plan.targetVersion` cleanly. Injected in tests. */
     verifyHealth?: WindowsBrainHealthVerifier;
   },
@@ -303,6 +305,7 @@ export async function runWindowsDesktopRescue(
             source: "windows_rescue",
             verified,
             ...(verifiedAt ? { verifiedAt } : {}),
+            ...(args.automatic ? { automatic: true } : {}),
           },
           ...(verified ? { minCompatLevel: DB_COMPAT_LEVEL } : {}),
           env: args.env,
@@ -416,6 +419,9 @@ function appCliEnv(plan: WindowsDesktopRescuePlan, env: NodeJS.ProcessEnv): Node
     ADE_DESKTOP_APP_NAME: path.win32.basename(plan.appExe, ".exe"),
     ADE_DISABLE_CLI_AUTO_INSTALL: "1",
     ELECTRON_RUN_AS_NODE: "1",
+    // The app's own service is what this child registers; an inherited "do not
+    // manage a login service" hint must not make that a no-op.
+    ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "0",
     NODE_PATH: [
       path.win32.join(resources, "app.asar.unpacked", "node_modules"),
       path.win32.join(resources, "app.asar", "node_modules"),
@@ -466,6 +472,7 @@ export async function applyWindowsDesktopUpdate(args: {
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   writeStatus: (state: "applying" | "succeeded" | "failed", message: string, error?: string) => Promise<void>;
   force?: boolean;
+  automatic?: boolean;
   verifyHealth?: WindowsBrainHealthVerifier;
 }): Promise<
   | { finished: { ok: boolean; applied: boolean; message: string } }
@@ -544,6 +551,7 @@ export async function applyWindowsDesktopUpdate(args: {
               source: "windows_rescue",
               verified: true,
               verifiedAt,
+              ...(args.automatic || policy.recentlyInstalledUpdate?.automatic ? { automatic: true } : {}),
             },
             minCompatLevel: DB_COMPAT_LEVEL,
             env: args.env,
@@ -584,6 +592,7 @@ export async function applyWindowsDesktopUpdate(args: {
     stopService: args.stopService,
     onStep: (message) => args.writeStatus("applying", message),
     force: args.force,
+    automatic: args.automatic === true,
     verifyHealth: args.verifyHealth,
   });
   await args.writeStatus(outcome.ok ? "succeeded" : "failed", outcome.message, outcome.ok ? undefined : outcome.message);

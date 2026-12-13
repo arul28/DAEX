@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import { crc32, gunzipSync, inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { packApp, packProject } from "./cloudPhonePack";
+import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject } from "./cloudPhonePack";
 
 /** One archive member: its type (`file` or `link`), mode bits, bytes, or a link's target. */
 type Member = { type: "file" | "link"; mode: number; data: Buffer; link: string };
@@ -38,6 +38,37 @@ function membersOf(file: string): Map<string, Member> {
     const name = (next.path ?? (prefix ? `${prefix}/${field(header, 100)}` : field(header, 100))).replace(/^\.\//, "");
     members.set(name, { type: type === "2" ? "link" : "file", mode: parseInt(field(header + 100, 8).trim() || "0", 8) & 0o777, data: Buffer.from(data), link: next.linkpath ?? field(header + 157, 100) });
     next = {};
+  }
+  return members;
+}
+
+/**
+ * The members of a `.zip`, read here from its central directory (as Go's
+ * `archive/zip`, which Revyl's checks use, reads one): each entry's Unix mode
+ * from its external attributes, its bytes inflated and checked against its CRC.
+ */
+function zipMembersOf(file: string): Map<string, Member> {
+  const bytes = fs.readFileSync(file);
+  const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const count = bytes.readUInt16LE(end + 10);
+  const members = new Map<string, Member>();
+  for (let at = bytes.readUInt32LE(end + 16), index = 0; index < count; index += 1) {
+    expect(bytes.readUInt32LE(at)).toBe(0x02014b50);
+    const method = bytes.readUInt16LE(at + 10);
+    const crc = bytes.readUInt32LE(at + 16);
+    const compressed = bytes.readUInt32LE(at + 20);
+    const nameLength = bytes.readUInt16LE(at + 28);
+    const extraLength = bytes.readUInt16LE(at + 30);
+    const commentLength = bytes.readUInt16LE(at + 32);
+    const mode = bytes.readUInt32LE(at + 38) >>> 16;
+    const local = bytes.readUInt32LE(at + 42);
+    const name = bytes.toString("utf8", at + 46, at + 46 + nameLength);
+    const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+    const raw = bytes.subarray(start, start + compressed);
+    const data = method === 8 ? inflateRawSync(raw) : Buffer.from(raw);
+    expect(crc32(data) >>> 0).toBe(crc);
+    if (!name.endsWith("/")) members.set(name, { type: (mode & 0o170000) === 0o120000 ? "link" : "file", mode: mode & 0o777, data, link: data.toString("utf8") });
+    at += 46 + nameLength + extraLength + commentLength;
   }
   return members;
 }
@@ -157,4 +188,97 @@ describe("packApp: what goes up runs on the phone", () => {
     expect(members.get("Demo.app/hook.sh")?.mode).toBe(0o755);
     expect(members.get("Demo.app/Info.plist")!.mode & 0o111).toBe(0);
   }, 30_000);
+
+  /**
+   * The `.zip` a build is registered from (`build.app_upload`): Revyl takes
+   * one only with `<Name>.app/Info.plist` at its top and no `Payload/` (its
+   * `validateLocalZipArtifact`), and installs what it holds, so a binary
+   * must stay executable and a framework's symlinks symlinks. Unzipped, it is
+   * the same app by its contents (`appDigest`), which is how a later install
+   * finds it again.
+   */
+  it("the registered .zip has the bundle at its top, its binaries executable and its symlinks as symlinks", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-app-zip-"));
+    dirs.push(dir);
+    const app = path.join(dir, "Demo.app");
+    const kit = path.join(app, "Frameworks", "Kit.framework");
+    fs.mkdirSync(path.join(kit, "Versions", "A"), { recursive: true });
+    fs.writeFileSync(path.join(app, "Demo"), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]));
+    // Past the size packed in memory: streamed through deflate with a data descriptor.
+    fs.writeFileSync(path.join(kit, "Versions", "A", "Kit"), Buffer.concat([Buffer.from([0xca, 0xfe, 0xba, 0xbe]), Buffer.alloc(5 * 1024 * 1024, 7)]));
+    fs.writeFileSync(path.join(app, "Info.plist"), "<plist/>");
+    fs.chmodSync(path.join(app, "Demo"), process.platform === "win32" ? 0o666 : 0o755);
+    fs.chmodSync(path.join(kit, "Versions", "A", "Kit"), process.platform === "win32" ? 0o666 : 0o755);
+    // Windows makes symlinks only with Developer Mode or as an administrator: there the bundle has none.
+    const links = process.platform !== "win32";
+    if (links) {
+      fs.symlinkSync("A", path.join(kit, "Versions", "Current"));
+      fs.symlinkSync("Versions/Current/Kit", path.join(kit, "Kit"));
+    }
+
+    const packed = await packAppZip(app);
+    dirs.push(packed.file);
+    const members = zipMembersOf(packed.file);
+
+    expect([...members.keys()].every((name) => name.startsWith("Demo.app/"))).toBe(true);
+    expect(members.get("Demo.app/Info.plist")?.data.toString()).toBe("<plist/>");
+    expect(members.get("Demo.app/Demo")?.mode).toBe(0o755);
+    expect(members.get("Demo.app/Frameworks/Kit.framework/Versions/A/Kit")?.mode).toBe(0o755);
+    expect(members.get("Demo.app/Frameworks/Kit.framework/Versions/A/Kit")?.data.length).toBe(5 * 1024 * 1024 + 4);
+    expect(members.get("Demo.app/Info.plist")!.mode & 0o111).toBe(0);
+    if (links) {
+      expect(members.get("Demo.app/Frameworks/Kit.framework/Versions/Current")).toMatchObject({ type: "link", link: "A" });
+      expect(members.get("Demo.app/Frameworks/Kit.framework/Kit")).toMatchObject({ type: "link", link: "Versions/Current/Kit" });
+    }
+    if (process.platform === "darwin") {
+      // macOS's own unzip makes the same app again, symlinks and all.
+      const out = path.join(dir, "out");
+      fs.mkdirSync(out);
+      execFileSync("ditto", ["-x", "-k", packed.file, out]);
+      expect(await appDigest(path.join(out, "Demo.app"))).toBe(await appDigest(app));
+    }
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("classifies untracked real symlinks as links on Windows and rejects escaping symlink targets", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-symlink-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "target.txt"), "inside");
+    fs.writeFileSync(path.join(dir, "outside.txt"), "secret");
+    fs.symlinkSync("../target.txt", path.join(repo, "sub", "ok-link"));
+    fs.symlinkSync("../../outside.txt", path.join(repo, "sub", "escape-link"));
+
+    // Even with no git index mode (untracked), Windows packing must classify a real symlink as link.
+    const ok = await classifyProjectEntry(repo, "sub/ok-link", undefined, "win32");
+    expect(ok.kind).toBe("symlink");
+    if (ok.kind === "symlink") expect(ok.target).toBe("../target.txt");
+
+    // Escaping symlink must be rejected on every platform.
+    await expect(classifyProjectEntry(repo, "sub/escape-link", undefined, "win32")).rejects.toThrow(/escaping|outside/i);
+  });
+
+  it("detectCleanGitRemote refuses fast sync when status.showUntrackedFiles=no hides an untracked file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-git-clean-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/demo.git"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    // Create fake origin/main ref at HEAD so branch --contains passes.
+    execFileSync("git", ["update-ref", "refs/remotes/origin/main", sha], { cwd: repo });
+
+    expect(await detectCleanGitRemote(repo)).toEqual({ url: "https://github.com/example/demo", ref: sha });
+
+    // Adding an untracked file must disable /sync/git despite status.showUntrackedFiles=no.
+    fs.writeFileSync(path.join(repo, "NewFile.swift"), "struct NewFile {}\n");
+    expect(await detectCleanGitRemote(repo)).toBeNull();
+  });
 });

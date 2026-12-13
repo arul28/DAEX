@@ -36,6 +36,18 @@ export type AdeTurnUsageRecord = {
    * Written only when set, so a row without it is an ordinary chat or predates it.
    */
   identityKey?: string | null;
+  /**
+   * The scout this chat is (its own `botId`, else the project CTO's id).
+   * Written only when set; rows written before it existed leave it out.
+   */
+  botId?: string | null;
+  /**
+   * Set only on a side call: a background helper request a chat made outside
+   * its own turns (a title, a next-prompt suggestion, a summary, a memory
+   * merge), named by its task. `sessionId` is the chat it ran for, so its
+   * cost belongs to that chat. Its cache split is often unknown (null).
+   */
+  helperTask?: string | null;
   provider: string;
   status: "completed" | "interrupted" | "failed";
   /** The model the session asked for (its model id, else its model token). */
@@ -111,6 +123,12 @@ export type AdeQuotaSample = {
   /** `UsageWindow.accountId`, or `<provider>:local` when the host sent none. */
   accountId: string;
   windowType: string;
+  /**
+   * The window's own name when a provider splits a type into independent
+   * buckets (`UsageWindow.label`, Antigravity's "Weekly · Gemini"). Readings
+   * of two buckets of one type must not enter one history.
+   */
+  bucket?: string;
   percentUsed: number;
   resetsAt: string;
 };
@@ -141,7 +159,7 @@ export type AdeTurnUsageSummaryRow = {
   // The fields below are set only on `groupBy: "session"` rows.
   sessionId?: string | null;
   laneId?: string | null;
-  /** The chat's title from the calling project's database, else null (another project's chat, or a deleted one). */
+  /** The chat's title from its own project's database (any project this computer lists), else null (a deleted chat, or a project no longer listed). */
   sessionTitle?: string | null;
   /** True when the chat belongs to the calling project, so the caller can open it. */
   inProject?: boolean;
@@ -166,7 +184,37 @@ export type AdeTurnUsageSummaryRow = {
   shareOfUsd?: number;
   /** ISO time of the row's newest turn. */
   lastAt?: string | null;
+  /** The name of the project the chat ran in (its listed name, else its folder's name), or the scouts' or personal chats' home. */
+  projectName?: string | null;
+  /** The project's id on this computer, when it is a listed project. */
+  projectId?: string | null;
+  /** What `projectName` names: a project, the scouts' home, personal chats, or null when the project is no longer listed. */
+  projectKind?: AdeTurnUsageProjectKind | null;
+  /** The scout this chat belongs to: its own, else the scout at the top of its parent chain. */
+  botId?: string | null;
+  /** What kind of chat this is, for its subtitle. */
+  role?: AdeTurnUsageSessionRole;
+  /** The chat at the top of a subagent's parent chain (the ledger's own rows), when it differs from `sessionId`. */
+  rootSessionId?: string | null;
+  /** That chat's title, when it can be read. */
+  rootSessionTitle?: string | null;
+  /** Background helper calls (side calls) made for this chat; not in `turns`, but their cost is in the totals. */
+  helperCalls?: number;
+  /** API-equivalent dollars of those helper calls (already inside `apiEquivalentUsd`). */
+  helperUsd?: number;
+  /**
+   * A link that opens this chat where it lives: a scout's page, or the chat
+   * in its project on this computer (an owned session link). Null when no
+   * link can reach it (a project no longer listed, an unknown scout).
+   */
+  link?: string | null;
 };
+
+/** Where a summarized chat ran (`AdeTurnUsageSummaryRow.projectKind`). */
+export type AdeTurnUsageProjectKind = "project" | "scouts" | "personal";
+
+/** What kind of chat a summarized row is (`AdeTurnUsageSummaryRow.role`). */
+export type AdeTurnUsageSessionRole = "chat" | "scout" | "subagent" | "automation" | "personal";
 
 /**
  * What one percent of a subscription window cost, learned from the quota
@@ -181,6 +229,8 @@ export type AdeQuotaBurnRate = {
   provider: string;
   accountId: string;
   windowType: string;
+  /** The bucket this rate is for, when the provider splits a type (`UsageWindow.label`). */
+  bucket?: string;
   /** API-equivalent dollars of ADE turns for each percent the window moved. */
   usdPerPercent: number | null;
   turnsPerPercent: number | null;
@@ -210,6 +260,15 @@ export const ADE_TURN_USAGE_DEFAULT_DAYS = 7;
 export const ADE_TURN_USAGE_MAX_RECENT = 200;
 /** The most grouped rows one summary returns when the caller sets `limit`. */
 export const ADE_TURN_USAGE_MAX_LIMIT = 200;
+
+/**
+ * True for a side call (`helperTask`): a background helper request, real
+ * spend filed under its chat but not one of the chat's turns. Every reader
+ * that counts turns, or keeps helpers out, asks this.
+ */
+export function isTurnUsageSideCall(row: Pick<AdeTurnUsageRecord, "helperTask">): boolean {
+  return Boolean(row.helperTask);
+}
 
 export function isAdeTurnUsageGroupBy(value: unknown): value is AdeTurnUsageGroupBy {
   return typeof value === "string" && (ADE_TURN_USAGE_GROUP_BY as readonly string[]).includes(value);

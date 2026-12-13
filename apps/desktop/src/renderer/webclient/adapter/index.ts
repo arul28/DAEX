@@ -38,6 +38,7 @@ import { createAppNamespace, webKeepAwakeMethods, webUpdateMethods } from "./app
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
+import { createAppStoreConnectNamespace } from "./appStoreConnect";
 import { CommandCaller } from "./infra/commandCaller";
 import { EventBus } from "./infra/eventBus";
 import { createInvalidationScheduler } from "./infra/invalidation";
@@ -229,6 +230,7 @@ export function createAdeWebAdapter(
     // browser to api.github.com; the token stays in memory (C10).
     githubDirect: githubDirect.namespace,
     jira: createJiraNamespace(infra),
+    appStoreConnect: createAppStoreConnectNamespace(infra),
     rebase: misc.rebase,
     history: misc.history,
     zoom: misc.zoom,
@@ -360,6 +362,14 @@ export function createAdeWebAdapter(
       resendInvite: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
       listReceived: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
       leave: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      links: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      createLink: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      revokeLink: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      listRequests: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      approveRequest: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      denyRequest: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      laneSettings: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
+      setLaneSettings: async () => { throw new Error(`lane_share_desktop_only: Share lanes from the ${BRAND.NAME} desktop app.`); },
       // A move lands work through a machine's own runtime; the web client has no such channel.
       move: async () => { throw new Error(`lane_share_desktop_only: Move chats from the ${BRAND.NAME} desktop app.`); },
       onEvent: () => () => {},

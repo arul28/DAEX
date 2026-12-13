@@ -6,6 +6,8 @@ import { createRemarkCachedParse, remarkCachedParse } from "./remarkCachedParse"
 import { remarkBareAdeLinks } from "./remarkBareAdeLinks";
 import { remarkBareLinkSuffix } from "./remarkBareLinkSuffix";
 import { Checks, Code, CopySimple, Eye } from "@phosphor-icons/react";
+import { isSwarmBoardLink } from "./teamBoard/teamBoardModel";
+import { SwarmBoardLink } from "./teamBoard/SwarmBoardLink";
 
 import { openFence, SCENE_FENCE_LANGUAGE, sceneScopeKeyFor } from "../../../shared/chatScene";
 import { MermaidDiagram } from "../shared/MermaidDiagram";
@@ -17,7 +19,7 @@ import {
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
-import { RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
+import { ChatExternalLink, RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
 import {
   inlineCodeWorkspacePath,
   isExternalHref,
@@ -657,6 +659,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       />
     ),
     a: ({ children, href }) => {
+      // Antigravity's own Swarm UI link: DAEX draws the swarm as its team board.
+      if (isSwarmBoardLink(href)) return <SwarmBoardLink>{children}</SwarmBoardLink>;
       // An `ade://` link is a typed pointer (a lane, a PR, a chat). Draw it as
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;
@@ -681,7 +685,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         return <span>{children}</span>;
       }
       return (
-        <a
+        <ChatExternalLink
           href={href}
           target="_blank"
           rel="noreferrer"
@@ -702,7 +706,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           }
         >
           {children}
-        </a>
+        </ChatExternalLink>
       );
     },
   }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);

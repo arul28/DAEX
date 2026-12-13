@@ -174,7 +174,7 @@ async function secureCopyPath(
     return;
   }
   try {
-    await secureCopyPathIntoRoot(destRoot, destRelative, sourcePath);
+    await secureCopyPathIntoRoot(destRoot, destRelative, sourcePath, { sourceRoot });
   } catch (error) {
     if (isPathEscapeError(error)) {
       logger.warn(destLogTag, destLogContext);

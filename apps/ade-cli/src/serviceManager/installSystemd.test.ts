@@ -60,7 +60,12 @@ describe("systemd service rendering", () => {
 
     expect(unit).toContain("Description=DAEX runtime service");
     expect(unit).toContain("Type=simple");
-    expect(unit).toContain("ExecStart='/opt/ADE CLI/node' '/opt/ade/cli.cjs' 'serve'");
+    expect(unit).toContain('ExecStart="/opt/ADE CLI/node" "/opt/ade/cli.cjs" "serve"');
+    const withSpecifiers = renderSystemdUnit({
+      command: "/opt/100% 'quoted'/node",
+      args: ["/opt/daex/cli.cjs", "serve", "--note", "a\"b\\c%h"],
+    });
+    expect(withSpecifiers).toContain('ExecStart="/opt/100%% \'quoted\'/node" "/opt/daex/cli.cjs" "serve" "--note" "a\\"b\\\\c%%h"');
     expect(unit).toContain("Restart=always");
     expect(unit).toContain("Environment=\"NODE_PATH=/tmp/100%%/node modules\"");
     expect(unit).toContain("Environment=\"ADE_HOME=/home/example/ade path\\\\with\\\"quotes\"");

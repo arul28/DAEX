@@ -1,5 +1,5 @@
 import { runCloudWakes } from "./cloudWake";
-import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, macTimedWake, prWakeComputer } from "./cloud/routes";
+import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, laneShareGuestWake, linuxTimedWakeCheck, macTimedWake, prWakeComputer } from "./cloud/routes";
 import { runCloudPrWakes } from "./cloud/prWakes";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
@@ -30,7 +30,7 @@ import { sentryOptions, type SentryEnv } from "./sentry";
 import { scrubString } from "./sentryScrub";
 import { cleanupExpiredPairingGrants } from "./pairingGrants";
 import { signOutRelayMachine } from "./activityRelay";
-import { runMachineGrantRevokes, type MachineGrantEnv } from "./machineGrants";
+import { checkGrantSessions, runMachineGrantRevokes, type MachineGrantEnv, type PendingRelaySignOut } from "./machineGrants";
 import { cleanupExpiredDeviceAuthorizations } from "./deviceAuthorization";
 import {
   cleanupDiagnosticsUploadDays,
@@ -64,6 +64,7 @@ import { runComposioCronCleanup } from "./composio/store";
 import { handleLatestReleasesRequest, isLatestReleasesRequest, type LatestReleasesEnv } from "./latestReleases";
 import { daexUpdatesOptions } from "./daexUpdatesHost";
 import { handleUpdatesRequest, isUpdatesRequest, type UpdatesEnv } from "./updates/manifestEndpoint";
+import { runUpdateRolloutCron } from "./updates/rolloutGuard";
 import { handleClientMinimumRequest, isClientMinimumRequest } from "./clientMinimum";
 import { handleAccountSelfDeleteRequest, isAccountSelfDeleteRequest } from "./accountSelfDelete";
 import { runGithubAppCron } from "./githubApp/grants";
@@ -157,7 +158,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isInviteLookupRequest(url)) return handleInviteLookup(request, env);
   // Lane sharing (src/laneShares): account bearer, the directory's exact-origin
   // CORS for the web client, none for the host read (machines only).
-  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env);
+  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env, { wakeComputer: laneShareGuestWake(env) });
   // The account's project list (src/accountProjects): account bearer, the
   // directory's exact-origin CORS for the web client, none for the copies
   // route (machines only). Matched before the directory, which owns only
@@ -251,6 +252,17 @@ export default Sentry.withSentry(sentryOptions, {
     // flush. A tick that hangs never checks in and shows up as missed.
     const startedAt = Date.now();
     let status: "ok" | "error" = "ok";
+    const relaySignOut = env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
+      ? {
+        syncRelaySignOut: async (entry: PendingRelaySignOut) => {
+          const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
+            upsert: true,
+            revokedAtMs: entry.revokedAtMs,
+          });
+          return relay.ok;
+        },
+      }
+      : {};
     try {
       await Promise.all([
         settle("device_authorizations", () => cleanupExpiredDeviceAuthorizations(env)),
@@ -258,19 +270,10 @@ export default Sentry.withSentry(sentryOptions, {
         // Sign-in grants of removed computers whose revoke at Clerk is due (a
         // failed call's retry, a deleted DAEX Cloud computer's, a re-sign-in's
         // old grant). One indexed read when none is due (`machineGrants.ts`).
-        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), {
-          ...(env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
-            ? {
-              syncRelaySignOut: async (entry) => {
-                const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
-                  upsert: true,
-                  revokedAtMs: entry.revokedAtMs,
-                });
-                return relay.ok;
-              },
-            }
-            : {}),
-        })),
+        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), relaySignOut)),
+        // The Clerk sessions live device grants were made through, read once
+        // every 6 hours each while open; a revoked one ends its grants.
+        settle("clerk_session_checks", () => checkGrantSessions(env, Date.now(), relaySignOut)),
         // Only today's budget row is ever read; the rest is kept for a week so a
         // support question about a fleet-wide refusal still has a row to point at.
         settle("diagnostics_upload_days", () => cleanupDiagnosticsUploadDays(env)),
@@ -294,9 +297,9 @@ export default Sentry.withSentry(sentryOptions, {
         // Lane shares: clock-derived states written, rows closed 90 days ago
         // deleted, invite budget rows past a week. Bounded per tick.
         settle("lane_shares", () => cleanupLaneShares(env)),
-        // Timed wakes: requests each due Linux machine's wake URL, and starts
+        // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).
-        settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env) })),
+        settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env), checkLinuxWake: linuxTimedWakeCheck(env) })),
         // Pull request wakes (`cloud/prWakes.ts`): reads resting computers'
         // pull requests at GitHub with ETags, and wakes a computer only when
         // one changed. One indexed read when none is due.
@@ -342,6 +345,15 @@ export default Sentry.withSentry(sentryOptions, {
         // campaigns the owner turned on (all start off). One read of the
         // switches when none is on or due; nothing on other ticks.
         settle("lifecycle_emails", () => runLifecycleEmails(env, event.scheduledTime)),
+        // Traffic Cop (`updates/rolloutGuard.ts`): minute 3 of every ten, one
+        // auto-brake + auto-promotion pass per (app, track) whose policy has a
+        // switch on (one indexed read when none does); minute 23 prunes update
+        // health check-ins past 30 days (500 a tick).
+        settle("update_rollouts", () => runUpdateRolloutCron(
+          env.DB,
+          event.scheduledTime,
+          daexUpdatesOptions(env, { waitUntil: (promise) => ctx.waitUntil(promise) }),
+        )),
         // Sponsored cards (`cloud/gravity.ts`): minutes 23 and 53 delete where
         // people watched from (IP, user agent, device) and reply answers a day
         // old, for every account. Nothing on other ticks.

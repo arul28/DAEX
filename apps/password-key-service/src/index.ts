@@ -24,6 +24,8 @@
 
 export type KeyServiceEnv = {
   PASSWORD_KEK_MASTER?: string;
+  /** Optional comma-separated list of previous 32-byte base64 master keys for zero-downtime rotation on `/v1/unwrap` & `/v1/rewrap`. */
+  PASSWORD_KEK_MASTER_PREVIOUS?: string;
   KEY_SERVICE_AUTH_SECRET?: string;
 };
 
@@ -31,6 +33,7 @@ const KEK_SALT = new TextEncoder().encode("ade.passwords.kek.v1");
 const DEK_AAD_PREFIX = "ade.passwords.dek\n";
 const AUTH_HEADER = "x-ade-key-service-auth";
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_\-:.]{1,128}$/;
+const MAX_KEY_SERVICE_BODY_BYTES = 4 * 1024;
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -65,12 +68,12 @@ function sameSecret(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function accountKek(env: KeyServiceEnv, accountId: string): Promise<CryptoKey | null> {
-  const raw = env.PASSWORD_KEK_MASTER?.trim();
-  if (!raw) return null;
+async function deriveAccountKek(rawMaster: string, accountId: string): Promise<CryptoKey | null> {
+  const trimmed = rawMaster.trim();
+  if (!trimmed) return null;
   let master: Uint8Array<ArrayBuffer>;
   try {
-    master = fromBase64(raw);
+    master = fromBase64(trimmed);
   } catch {
     return null;
   }
@@ -84,6 +87,22 @@ async function accountKek(env: KeyServiceEnv, accountId: string): Promise<Crypto
     false,
     ["encrypt", "decrypt"],
   );
+}
+
+async function accountKeks(env: KeyServiceEnv, accountId: string): Promise<{ primary: CryptoKey; fallbacks: CryptoKey[] } | null> {
+  const primaryRaw = env.PASSWORD_KEK_MASTER?.trim();
+  if (!primaryRaw) return null;
+  const primary = await deriveAccountKek(primaryRaw, accountId);
+  if (!primary) return null;
+  const fallbacks: CryptoKey[] = [];
+  const prevRaw = env.PASSWORD_KEK_MASTER_PREVIOUS?.trim();
+  if (prevRaw) {
+    for (const candidate of prevRaw.split(/[\s,]+/).filter(Boolean)) {
+      const derived = await deriveAccountKek(candidate, accountId);
+      if (derived) fallbacks.push(derived);
+    }
+  }
+  return { primary, fallbacks };
 }
 
 function aadFor(accountId: string): Uint8Array<ArrayBuffer> {
@@ -122,13 +141,64 @@ async function unwrap(kek: CryptoKey, accountId: string, wrapped: string): Promi
   }
 }
 
-async function readBody(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const value = (await request.json()) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-  } catch {
-    return null;
+async function readBody(
+  request: Request,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; status: 400 | 413 }> {
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number(rawLength.trim());
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_KEY_SERVICE_BODY_BYTES) {
+      return { ok: false, status: 413 };
+    }
   }
+  const stream = request.body;
+  if (!stream) return { ok: false, status: 400 };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_KEY_SERVICE_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400 };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const value = JSON.parse(new TextDecoder().decode(merged)) as unknown;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? { ok: true, body: value as Record<string, unknown> }
+      : { ok: false, status: 400 };
+  } catch {
+    return { ok: false, status: 400 };
+  }
+}
+
+async function unwrapWithKeyring(
+  keks: { primary: CryptoKey; fallbacks: CryptoKey[] },
+  accountId: string,
+  wrapped: string,
+): Promise<{ dek: Uint8Array<ArrayBuffer>; usedFallback: boolean } | null> {
+  const fromPrimary = await unwrap(keks.primary, accountId, wrapped);
+  if (fromPrimary) return { dek: fromPrimary as Uint8Array<ArrayBuffer>, usedFallback: false };
+  for (const fallback of keks.fallbacks) {
+    const fromFallback = await unwrap(fallback, accountId, wrapped);
+    if (fromFallback) return { dek: fromFallback as Uint8Array<ArrayBuffer>, usedFallback: true };
+  }
+  return null;
 }
 
 export async function handleKeyServiceRequest(request: Request, env: KeyServiceEnv): Promise<Response> {
@@ -138,21 +208,31 @@ export async function handleKeyServiceRequest(request: Request, env: KeyServiceE
   if (request.method !== "POST") return refuse(405, "method_not_allowed");
 
   const path = new URL(request.url).pathname;
-  const body = await readBody(request);
-  const accountId = typeof body?.accountId === "string" ? body.accountId : "";
+  const parsedBody = await readBody(request);
+  if (!parsedBody.ok) {
+    return parsedBody.status === 413 ? refuse(413, "payload_too_large") : refuse(400, "bad_request");
+  }
+  const body = parsedBody.body;
+  const accountId = typeof body.accountId === "string" ? body.accountId : "";
   if (!ACCOUNT_ID_PATTERN.test(accountId)) return refuse(400, "bad_account");
-  const kek = await accountKek(env, accountId);
-  if (!kek) return refuse(503, "unconfigured");
+  const keks = await accountKeks(env, accountId);
+  if (!keks) return refuse(503, "unconfigured");
 
   if (path === "/v1/create") {
     const dek = crypto.getRandomValues(new Uint8Array(32));
-    return json(200, { dek: toBase64(dek), wrappedDek: await wrap(kek, accountId, dek) });
+    return json(200, { dek: toBase64(dek), wrappedDek: await wrap(keks.primary, accountId, dek) });
   }
   if (path === "/v1/unwrap") {
-    const wrapped = typeof body?.wrappedDek === "string" ? body.wrappedDek : "";
-    const dek = await unwrap(kek, accountId, wrapped);
-    if (!dek) return refuse(422, "unwrap_failed");
-    return json(200, { dek: toBase64(dek) });
+    const wrapped = typeof body.wrappedDek === "string" ? body.wrappedDek : "";
+    const opened = await unwrapWithKeyring(keks, accountId, wrapped);
+    if (!opened) return refuse(422, "unwrap_failed");
+    return json(200, { dek: toBase64(opened.dek) });
+  }
+  if (path === "/v1/rewrap") {
+    const wrapped = typeof body.wrappedDek === "string" ? body.wrappedDek : "";
+    const opened = await unwrapWithKeyring(keks, accountId, wrapped);
+    if (!opened) return refuse(422, "unwrap_failed");
+    return json(200, { wrappedDek: await wrap(keks.primary, accountId, opened.dek), rotated: opened.usedFallback });
   }
   return refuse(404, "not_found");
 }

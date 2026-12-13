@@ -37,11 +37,13 @@ import {
   type RemoteConnectIntent,
 } from "./remoteBrainStart";
 import { markExpected } from "../../../shared/expectedError";
+import { captureError } from "../../../shared/sentry/capture";
 import { RUNTIME_SERVICE_START_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport, type ConnectedSshRoute, type OpenSshResolvedConfig } from "./sshTransport";
 import { routeKey } from "./routeUtils";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
 import { syncEndpointForHost } from "./pairedRuntimeRoutes";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { generateDesktopDpopKeyPair, type DesktopPairedMachineStore } from "./syncPairedMachineStore";
 import {
   normalizeRemoteTargetRoutes,
@@ -167,6 +169,7 @@ type RemoteRuntimeInitializeInfo = {
   /** See `RemoteRuntimeConnectResult.hostUpdateBlock`. */
   hostUpdateBlock: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   packageChannel: string | null;
   capabilities: RemoteRuntimeCapabilities;
@@ -225,6 +228,9 @@ export function validateRemoteRuntimeInitializeResult(args: {
     : null;
   const updateInstallMode = runtimeInfo.updateInstallMode === "in_place" || runtimeInfo.updateInstallMode === "manual_download" || runtimeInfo.updateInstallMode === "runtime_only"
     ? runtimeInfo.updateInstallMode : undefined;
+  const automaticInstall = typeof runtimeInfo.automaticInstall === "boolean"
+    ? runtimeInfo.automaticInstall
+    : undefined;
   const downloadUrl = typeof runtimeInfo.downloadUrl === "string" ? runtimeInfo.downloadUrl : null;
   // Wall-clock age only: `uptimeMs` stops while the computer sleeps, so an older
   // brain's start cannot be told from a restart (`hostUpdateFacts.ts`).
@@ -237,6 +243,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     hostStartedAt: startedAgoMs == null ? null : Date.now() - startedAgoMs,
     hostUpdateBlock: readHostUpdateBlock(runtimeInfo.lastUpdateBlock),
     updateInstallMode,
+    ...(automaticInstall !== undefined ? { automaticInstall } : {}),
     downloadUrl,
     packageChannel,
     capabilities: {
@@ -293,7 +300,8 @@ const WINDOWS_HOME_NAMES = [".daex", ".ade", ".daex-alpha", ".ade-alpha"] as con
 type WindowsHomeName = (typeof WINDOWS_HOME_NAMES)[number];
 const WINDOWS_HOME_KINDS = ["dir", "link", "file", "missing"] as const;
 type WindowsHomeKind = (typeof WINDOWS_HOME_KINDS)[number];
-type WindowsHome = { kind: WindowsHomeKind; holdsState: boolean };
+/** `hasProjects`: the folder holds `projects.json` (absent from an older probe). */
+type WindowsHome = { kind: WindowsHomeKind; holdsState: boolean; hasProjects?: boolean };
 type WindowsHomes = Partial<Record<WindowsHomeName, WindowsHome>>;
 
 function isWindowsHomeKind(value: unknown): value is WindowsHomeKind {
@@ -312,8 +320,9 @@ foreach ($name in @('.daex', '.ade', '.daex-alpha', '.ade-alpha')) {
   $homePath = Join-Path $userProfile $name
   $item = Get-Item -LiteralPath $homePath -Force -ErrorAction SilentlyContinue
   $kind = if (-not $item) { 'missing' } elseif ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($item.PSIsContainer) { 'dir' } else { 'file' }
-  $holdsState = ($kind -eq 'dir') -and ((Test-Path -LiteralPath (Join-Path $homePath 'projects.json')) -or (Test-Path -LiteralPath (Join-Path $homePath 'secrets')))
-  $homeKinds[$name] = [ordered]@{ kind = $kind; holdsState = [bool]$holdsState }
+  $hasProjects = ($kind -eq 'dir') -and (Test-Path -LiteralPath (Join-Path $homePath 'projects.json'))
+  $holdsState = $hasProjects -or (($kind -eq 'dir') -and (Test-Path -LiteralPath (Join-Path $homePath 'secrets')))
+  $homeKinds[$name] = [ordered]@{ kind = $kind; holdsState = [bool]$holdsState; hasProjects = [bool]$hasProjects }
 }
 [ordered]@{
   platform = 'win32'
@@ -437,7 +446,9 @@ function parseWindowsHomeKinds(raw: unknown): WindowsHomes | null {
   const homes: WindowsHomes = {};
   for (const name of WINDOWS_HOME_NAMES) {
     const entry = raw[name];
-    if (isRecord(entry) && isWindowsHomeKind(entry.kind)) homes[name] = { kind: entry.kind, holdsState: entry.holdsState === true };
+    if (isRecord(entry) && isWindowsHomeKind(entry.kind)) {
+      homes[name] = { kind: entry.kind, holdsState: entry.holdsState === true, hasProjects: entry.hasProjects === true };
+    }
   }
   return homes;
 }
@@ -449,7 +460,8 @@ function parseWindowsHomeKinds(raw: unknown): WindowsHomes | null {
  * `.daex`, and Windows refuses to create folders through a junction over SSH
  * ("untrusted mount point"), so the bootstrap must name the real folder.
  * - `.daex` is used when it is a real folder, unless only a real `.ade` holds
- *   the machine's state (a `.daex` some build made empty).
+ *   the machine's state (a `.daex` some build made empty) or only it holds the
+ *   project list (`chooseMachineHomeDirName`).
  * - `.ade` is used when it is the only real folder.
  * - Otherwise `.daex`: a new host, or a link that leads nowhere.
  * With no probe result, the old name stays (a host the probe could not read).
@@ -463,7 +475,9 @@ function chooseWindowsRemoteHomeName(channel: RemoteRuntimeChannel, homes: Windo
   const legacyHome = homes[legacy];
   const legacyIsRealFolder = legacyHome?.kind === "dir";
   if (currentHome?.kind === "dir") {
-    return legacyIsRealFolder && !currentHome.holdsState && legacyHome.holdsState ? legacy : current;
+    const legacyHoldsMore = (!currentHome.holdsState && legacyHome?.holdsState === true)
+      || (!currentHome.hasProjects && legacyHome?.hasProjects === true);
+    return legacyIsRealFolder && legacyHoldsMore ? legacy : current;
   }
   return legacyIsRealFolder ? legacy : current;
 }
@@ -615,7 +629,7 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function bundledRuntimePath(resourcesPath: string, archLabel: string): string | null {
+export function bundledRuntimePath(resourcesPath: string, archLabel: string): string | null {
   const binaryName = bundledRuntimeBinaryFileName(archLabel);
   const candidates = [
     path.join(resourcesPath, "runtime", binaryName),
@@ -631,7 +645,7 @@ function bundledRuntimePath(resourcesPath: string, archLabel: string): string | 
   }) ?? null;
 }
 
-function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string | null {
+export function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string | null {
   const archiveName = bundledRuntimeNativeArchiveFileName(archLabel);
   const candidates = [
     path.join(resourcesPath, "runtime", archiveName),
@@ -650,11 +664,13 @@ function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string
 /**
  * The runtime binary + native dependency archive to install on the remote.
  *
- * Desktop bundles carry only their own build's sidecar, so provisioning a
- * machine of a different platform/arch falls back to this release's published
- * assets (verified against its SHA256SUMS, cached per version). A remote that
- * already runs a usable ADE never blocks on that fetch; a first-time
- * provisioning that cannot get bytes does.
+ * macOS, Windows, and Linux `.deb` desktop installers no longer bundle
+ * `Resources/runtime/` (only Linux AppImage bundles its host runtime, and local
+ * dev builds may stage `resources/runtime/`). When no bundled runtime is
+ * present, remote SSH setup seamlessly fetches this release's published assets
+ * (verified against its SHA256SUMS, cached per version). A remote that already
+ * runs a usable runtime never blocks on that fetch; a first-time provisioning
+ * that cannot reach the release surfaces a clear offline error.
  */
 export async function resolveBootstrapRuntimeSidecars(args: {
   resourcesPath: string;
@@ -683,12 +699,37 @@ export async function resolveBootstrapRuntimeSidecars(args: {
     return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath };
   } catch (error) {
     const fetchError = error instanceof RemoteSidecarFetchError ? error : null;
+    if (!fetchError) {
+      const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? String((error as { code: string }).code).toUpperCase()
+        : "UNKNOWN";
+      const scrubbed = new Error(`remote_runtime.sidecar_resolve_unexpected (${code})`);
+      if (error instanceof Error && error.stack) scrubbed.stack = error.stack;
+      captureError(scrubbed, {
+        tags: { area: "remote_runtime", stage: "sidecar_resolve", arch: args.archLabel, error_code: code },
+        extra: { appVersion: args.appVersion },
+        fingerprint: ["remote_runtime", "sidecar_resolve_unexpected", code],
+        level: "error",
+        handled: false,
+      });
+      throw error;
+    }
     // Checksum failures are never survivable: refuse rather than install bytes
     // that do not match what the release published.
-    const survivable = fetchError !== null
-      && fetchError.kind !== "checksum"
-      && (fetchError.kind === "unavailable" || Boolean(args.remoteRuntimeVersion));
-    if (!survivable) throw error;
+    if (fetchError.kind === "checksum") {
+      captureError(new Error(`remote_runtime.sidecar_checksum_mismatch (${args.archLabel})`), {
+        tags: { area: "remote_runtime", stage: "sidecar_checksum", arch: args.archLabel },
+        extra: { appVersion: args.appVersion },
+        fingerprint: ["remote_runtime", "sidecar_checksum_mismatch"],
+        level: "error",
+        handled: false,
+      });
+      throw fetchError;
+    }
+    const survivable = fetchError.kind === "unavailable" || Boolean(args.remoteRuntimeVersion);
+    if (!survivable) {
+      throw markExpected(fetchError, "network");
+    }
     console.warn("remote_runtime.sidecar_fetch_failed", {
       arch: args.archLabel,
       appVersion: args.appVersion,
@@ -700,7 +741,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
   }
 }
 
-function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string | null): string | null {
+export function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string | null): string | null {
   const candidates = [
     path.join(resourcesPath, "ade-cli", "ptyHostWorker.cjs"),
     path.join(resourcesPath, "app.asar.unpacked", "ade-cli", "ptyHostWorker.cjs"),
@@ -727,12 +768,11 @@ function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string
 
 /**
  * A native macOS helper this app ships (`ade-desktop-driver`, `ade-media`,
- * `ade-sim-helper`),
- * from the same resources directory as the runtime binary it uploads
- * (`<resources>/runtime/<binary>` beside `<resources>/native/<name>`). Both are
- * universal macOS binaries, so one file serves an arm64 or x64 Mac.
+ * `ade-sim-helper`), resolved directly from `<resources>/native/<name>` (and,
+ * when a local dev runtime binary is staged, beside its parent directory).
+ * All three are universal macOS binaries, so one file serves arm64 or x64.
  */
-function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string | null, name: string): string | null {
+export function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string | null, name: string): string | null {
   const candidates = [path.join(resourcesPath, "native", name)];
   if (localBinaryPath) {
     candidates.push(path.join(path.dirname(path.dirname(localBinaryPath)), "native", name));
@@ -746,7 +786,7 @@ function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string 
   }) ?? null;
 }
 
-function bundledAgentSkillsPath(resourcesPath: string, localBinaryPath: string | null): string | null {
+export function bundledAgentSkillsPath(resourcesPath: string, localBinaryPath: string | null): string | null {
   const candidates = [
     path.join(resourcesPath, "agent-skills"),
     path.join(resourcesPath, "app.asar.unpacked", "agent-skills"),
@@ -2482,11 +2522,12 @@ async function readWindowsRuntimeIdentity(
 
 async function bootstrapWindowsRemoteRuntime(args: {
   request: Parameters<typeof bootstrapRemoteRuntime>[0];
+  desktopAppVersion: string;
   ssh: Client;
   connectedRoute: ConnectedSshRoute;
   platform: WindowsRemotePlatform;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
-  const { request, ssh, connectedRoute, platform } = args;
+  const { request, desktopAppVersion, ssh, connectedRoute, platform } = args;
   const preferredLayout = resolveWindowsRemoteRuntimeLayout(platform.userProfile, process.env, platform.homeKinds);
   let layout = preferredLayout;
   let identity = await readWindowsRuntimeIdentity(ssh, layout);
@@ -2656,7 +2697,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
     opened = await openValidatedRuntimeClient({
       ssh,
       command: runtimeCommand,
-      appVersion: request.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion: localBinary ? request.appVersion : null,
       expectedLayout: layout.channelLayout,
     });
@@ -2684,7 +2725,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
         runtimeEnvPrefix: "",
         binaryExpr: "",
         commandOverride: windowsRuntimeRpcCommand({ layout, nativeDepsReady, ptyHostWorkerReady, pairDevice: true }),
-        appVersion: request.appVersion,
+        appVersion: desktopAppVersion,
         connectedRoute,
         store: request.pairedStore,
       });
@@ -2717,6 +2758,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
       hostStartedAt: opened.initializeInfo.hostStartedAt,
       hostUpdateBlock: opened.initializeInfo.hostUpdateBlock,
       updateInstallMode: opened.initializeInfo.updateInstallMode,
+      automaticInstall: opened.initializeInfo.automaticInstall,
       downloadUrl: opened.initializeInfo.downloadUrl,
       route: { kind: "ssh", endpoint: `${host}:${connectedRoute.port ?? request.target.port ?? 22}` },
       capabilities: opened.initializeInfo.capabilities,
@@ -2726,7 +2768,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
   };
 }
 
-export async function bootstrapRemoteRuntime(args: {
+export async function bootstrapRemoteRuntime(rawArgs: {
   target: RemoteRuntimeTarget;
   registry: RemoteTargetRegistry;
   resourcesPath: string;
@@ -2740,6 +2782,11 @@ export async function bootstrapRemoteRuntime(args: {
    */
   connect: RemoteConnectIntent;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
+  // Keep standalone runtime binary selection/verification tied to the shell's
+  // bundled runtime version (`rawArgs.appVersion`) while reporting the desktop's
+  // effective layer version (`desktopAppVersion`) in RPC handshake & pairing.
+  const args = rawArgs;
+  const desktopAppVersion = effectiveAppVersion(rawArgs.appVersion);
   const {
     client: ssh,
     route: connectedRoute,
@@ -2755,7 +2802,7 @@ export async function bootstrapRemoteRuntime(args: {
     const arch = await detectRemotePlatform(ssh);
     if (arch.platform === "win32") {
       step = `setting up ${BRAND.NAME} on Windows`;
-      return await bootstrapWindowsRemoteRuntime({ request: args, ssh, connectedRoute, platform: arch });
+      return await bootstrapWindowsRemoteRuntime({ request: args, desktopAppVersion, ssh, connectedRoute, platform: arch });
     }
     step = `checking which ${BRAND.NAME} is installed`;
     const preferredLayout = resolveRemoteRuntimeLayout();
@@ -3049,7 +3096,7 @@ export async function bootstrapRemoteRuntime(args: {
     const openRuntime = () => openValidatedRuntimeClient({
       ssh,
       command,
-      appVersion: args.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion,
       expectedLayout: layout,
     });
@@ -3108,7 +3155,7 @@ export async function bootstrapRemoteRuntime(args: {
           openedRuntime = await openValidatedRuntimeClient({
             ssh,
             command: candidateCommand,
-            appVersion: args.appVersion,
+            appVersion: desktopAppVersion,
             expectedVersion: null,
             expectedLayout: candidateLayout,
           });
@@ -3183,7 +3230,7 @@ export async function bootstrapRemoteRuntime(args: {
           layout,
           runtimeEnvPrefix,
           binaryExpr: layout.binaryExpr,
-          appVersion: args.appVersion,
+          appVersion: desktopAppVersion,
           connectedRoute,
           store: args.pairedStore,
         });
@@ -3224,6 +3271,7 @@ export async function bootstrapRemoteRuntime(args: {
         version: initializeInfo.version ?? runtimeVersion,
         appVersion: initializeInfo.desktopAppVersion,
         updateInstallMode: initializeInfo.updateInstallMode,
+        automaticInstall: initializeInfo.automaticInstall,
         downloadUrl: initializeInfo.downloadUrl,
         route: {
           kind: "ssh",

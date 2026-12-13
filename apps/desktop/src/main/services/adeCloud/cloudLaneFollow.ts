@@ -259,7 +259,7 @@ export function createLaneFollower(deps: LaneFollowerDeps): LaneFollower {
     }
     const connector = deps.connector();
     if (!connector) return { ok: false, reason: "unreachable", computer, message: `${BRAND.NAME} isn't ready to reach your computers yet. Try again in a moment.` };
-    const result = await connector.connect(computer.machineKey, { connect: options?.connect !== false });
+    const result = await connector.connect(computer.machineKey, { connect: options?.connect === true });
     if (!result.ok) return { ok: false, reason: "unreachable", computer, message: result.message };
     return { ok: true, computer, address: result.address };
   };

@@ -299,7 +299,7 @@ extension SyncService {
           ? .success(key)
           : fail("\(Brand.name) could not reach \(machine.displayName). Check that \(Brand.name) is running on it.")
       }
-      return await fleet.connect(machineKey: key, timeout: .seconds(15))
+      return await fleet.connect(machineKey: key, timeout: .seconds(15), wake: false)
         ? .success(key)
         : fail("\(Brand.name) could not reach \(machine.displayName). Check that \(Brand.name) is running on it.")
     }
@@ -310,7 +310,7 @@ extension SyncService {
     case .failure(let failure):
       return .failure(failure)
     case .success(let key):
-      return await fleet.connect(machineKey: key, timeout: .seconds(15))
+      return await fleet.connect(machineKey: key, timeout: .seconds(15), wake: false)
         ? .success(key)
         : fail("Paired with \(machine.displayName), but it is not connected yet. Try again in a moment.")
     }
@@ -389,13 +389,13 @@ extension SyncService {
         isLive: true
       ))
     }
-    if let focused = focusedMachineKey, connectionState == .connected {
+    if let focused = focusedMachineKey, connectionState == .connected, !isCloudFleetKey(focused) {
       add(phoneKey: focused, name: focusedMachineDisplayName)
     }
-    for machine in machineFleet?.machines ?? [] where machine.state == .live && machine.machineKey != focusedMachineKey {
+    for machine in machineFleet?.machines ?? [] where machine.state == .live && machine.machineKey != focusedMachineKey && !isCloudFleetKey(machine.machineKey) {
       add(phoneKey: machine.machineKey, name: machine.name)
     }
-    for machine in account.machines where machine.online && isAccountComputer(machine) && !seenAccountKeys.contains(machine.machineKey) {
+    for machine in account.machines where machine.online && isAccountComputer(machine) && !settingsMachineIsCloud(machine, syncService: self) && !seenAccountKeys.contains(machine.machineKey) {
       let phoneKey = startOnPhoneKey(for: machine)
       rows.append(ProjectAddTarget(
         id: phoneKey ?? machine.machineKey,

@@ -839,6 +839,10 @@ private struct CloudLaneStatusFixture: View {
     // (`CloudPreviews`), so their sheets show the price line.
     let instanceId = kind == .awake ? "zodqsue74s" : kind == .mac ? "mac0running" : "inst-lane-1"
     // A Mac as the server lists one (`macInstanceOf`: type mac, 6 CPU, 8 GB, 20 GB).
+    if kind != .mac {
+      // What uses the disk and the files git ignores, as an awake Linux computer last measured them.
+      extra += #","created":\#(Int(now / 1000) - 86_400 * 3),"lastActiveAt":\#(now - 60_000),"templateVersion":"ade@42","targetTemplate":"ade@42","diskUsage":{"totalGb":6.4,"measuredAt":\#(now - 1_800_000),"items":[{"kind":"repos","label":"Repositories","gb":2.9,"clearable":false},{"kind":"deps","label":"node_modules","gb":1.8,"clearable":false},{"kind":"cache","label":"Package caches","gb":1.1,"clearable":true},{"kind":"build","label":"Build output","gb":0.6,"clearable":true}]},"ignoredFiles":{"paths":[".env",".env.local","apps/web/.env.production"],"more":2}"#
+    }
     let instance = #"{"id":"\#(instanceId)","name":"cloud-lane-1","status":"\#(status)","pastDue":false,"type":"\#(kind == .mac ? "mac" : "standard")","resources":{"cpu":\#(kind == .mac ? 6 : 4),"memory":8,"disk":20},"metadata":{"ade_machine_key":"\#(Self.machineKey)","ade_lane_id":"lane-1","ade_lane_name":"\#(CloudNoComputerFixtureData.longLaneName)","ade_project_origin":"github.com/octocat/hello-world"},"laneWork":{"unpushed":false,"prState":"open","checkedAt":\#(now - 420_000)}\#(extra)}"#
     if let decoded = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(instance.utf8)) {
       sync.cloudServerInstances = [decoded]
@@ -852,8 +856,16 @@ private struct CloudLaneStatusFixture: View {
       CloudPreviews.seedHeldIdleAccount(instanceId: "inst-lane-1", laneName: CloudNoComputerFixtureData.longLaneName)
     }
     // Every kind gets a status answer: with none, the sheet shows the read's failure line.
+    // The awake ones carry the newer server's meters, verdicts and run cost (a CPU history of 12 readings).
+    let history = (0..<12).map { index -> String in
+      let value = [18.2, 22.5, 31.0, 27.4, 44.8, 52.1, 38.6, 29.9, 35.2, 41.7, 30.3, 24.5][index]
+      return #"{"at":\#(now - Double(12 - index) * 300_000),"value":\#(value)}"#
+    }.joined(separator: ",")
+    let memoryHistory = (0..<12).map { index -> String in
+      #"{"at":\#(now - Double(12 - index) * 300_000),"value":\#(5_400_000_000 + Double(index) * 120_000_000)}"#
+    }.joined(separator: ",")
     let liveJSON = kind == .awake || kind == .mac
-      ? #"{"status":"running","awakeSince":\#(now - 2_520_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6400000000,"limitBytes":20000000000}}"#
+      ? #"{"status":"running","awakeSince":\#(now - 1_080_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6871947673,"limitBytes":21474836480},"verdicts":{"cpu":"healthy","memory":"healthy","disk":"healthy","overall":"healthy"},"cpu":{"percent":24.5,"cores":\#(kind == .mac ? 6 : 4),"at":\#(now),"history":[\#(history)]},"memoryUsage":{"usedBytes":6871947673,"limitBytes":8589934592,"at":\#(now),"history":[\#(memoryHistory)]},"runCost":{"accruedMilli":240,"rateMilliPerHour":800,"computedAt":\#(now),"estimated":true},"restarts":0}"#
       : #"{"status":"\#(status)","disk":{"usedBytes":6400000000,"limitBytes":20000000000}}"#
     live = try? JSONDecoder().decode(CloudComputerLiveStatus.self, from: Data(liveJSON.utf8))
   }

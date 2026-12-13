@@ -292,7 +292,7 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `promptCapabilities.image: true` (1.0.46 said false), so DAEX sends inline
   images. Checked live on Windows: grok-4.6, grok-4.7 and grok-4.7-build-fast
   described a red PNG correctly, while grok-4.5 drops the image and answers as
-  if it saw something else. The audio note shows on every Grok chat; the image
+  if it saw something else. An audio file goes to Grok as a path hint; the image
   note (`degradationNoteForModel`) only on a chat that runs grok-4.5, from its
   first send on 4.5, also after a switch mid-chat. Never
   advertise client `fs` (Grok corrupts binary reads through it). Slash commands
@@ -580,14 +580,18 @@ effort.
   sent as is. Failures log `agent_chat.acp_set_model_failed` and never fail the
   turn. An accepted model is recorded with `AcpSession.noteCurrentModel`.
 - **Effort** (`reasoningEffortOption`): Qwen and Grok use `reasoning_effort`,
-  Kimi `thinking`. `null` / `default` = no effort: Qwen sends `resetValue`
-  `default`; Grok and Kimi restore the session's initial value if still offered.
-  Grok maps `max`/`ultracode` to `xhigh`. Values not offered are logged
-  (`agent_chat.acp_reasoning_effort_not_offered`) and skipped. Invalid-params /
-  method-not-found is a non-fatal rejection. Other failures (incl. the 60 s
-  request deadline) are fatal only for Qwen (`failClosed`). Live changes
-  (`setAcpReasoningEffort`) answer `applied`, `unchanged`, `rejected` or
-  `transient_failure`.
+  Kimi `thinking`, Antigravity `thought_level`. `null` / `default` = no effort:
+  Qwen sends `resetValue` `default`; Grok and Kimi restore the session's initial
+  value if still offered. Grok maps `max`/`ultracode` to `xhigh`. Values not
+  offered are logged (`agent_chat.acp_reasoning_effort_not_offered`) and
+  skipped. Invalid-params / method-not-found is a non-fatal rejection. Other
+  failures (incl. the 60 s request deadline) are fatal only for Qwen
+  (`failClosed`). Live changes (`setAcpReasoningEffort`) answer `applied`,
+  `unchanged`, `rejected` or `transient_failure`. A `thought_level`-style
+  option describes only the selected model, so a dialect can add `modelEfforts`
+  to read every model's levels from the entry call's own catalog (Antigravity's
+  `models.availableModels`); the recorder then gives each model its picker
+  before it is selected.
 - **Snapshot.** `set_config_option` replies carry the whole option set; the
   coordinator publishes the latest one.
 

@@ -1,4 +1,5 @@
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useLaneShareHomeRows } from "../laneShare/guest/LaneShareHomeRows";
 import { useNavigate } from "react-router-dom";
@@ -67,7 +68,7 @@ import type {
 import "./ProjectWelcomePage.css";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { useDesktopFirstAccountTab, useHomeAccountProjects } from "./useHomeAccountProjects";
-import { GetStartedCard, InstallAdeChip, useGetStartedState } from "./GetStartedCard";
+import { DesktopDownloadCard, GetStartedCard, GithubCloudReadyCard, InstallAdeChip, useGetStartedState } from "./GetStartedCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers";
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
@@ -350,14 +351,13 @@ export function ProjectWelcomePage() {
       if (!workspace) return;
       const machine = webMachineByKey.get(machineKey);
       setRowError(null);
-      if (!machine) {
-        // The row of an open tab names that tab's saved machine, which the
-        // list does not hold while its computer is asleep or not answering:
-        // open the tab (a sleeping ADE Cloud computer opens from ADE Cloud).
+      const accountMachineKey = machine?.accountMachine?.machineKey ?? machineKey;
+      const restingCloud = Boolean(machine && isRestingAdeCloudMachine(accountMachineKey, machine.status === "offline"));
+      if (!machine || restingCloud) {
+        // The row of an open tab or a resting DAEX Cloud computer opens through
+        // `switchRemoteProject` -> resting account-answered tab, never waking it.
         void (async () => {
           try {
-            // The open can land on the repository's ADE Cloud tab (a sleeping
-            // ADE Cloud computer): the binding it returned is the one to find.
             const opened = await switchRemoteProject(machineKey, projectId);
             if (isOpenBinding(opened)) navigate(workspace.consumePendingProjectPath() ?? "/work");
           } catch (error) {
@@ -966,10 +966,14 @@ export function ProjectWelcomePage() {
           )}
         />
 
+        {!editingHome ? (
+          <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+        ) : null}
         {getStarted.show && !editingHome ? (
           <GetStartedCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
         ) : null}
-        {webMode && !hasOwnComputer && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
+        {webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
+        {webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
         {/* Above the recents list, not inside it: "Chat without a project"
             reports its failures here too, and that button works with zero
             recents — where a banner scoped to the list rendered nothing. */}

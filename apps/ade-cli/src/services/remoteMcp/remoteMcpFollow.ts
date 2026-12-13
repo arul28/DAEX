@@ -131,7 +131,7 @@ function followMatches(follow: StoredSubscription, event: McpOccurrence): boolea
   return !(data.quiet === true && args.include_quiet !== true);
 }
 
-type PollPage = { events: McpOccurrence[]; cursor: string; truncated: boolean; hasMore: boolean; unread: Array<{ key: string; name: string; reason: string }> };
+type PollPage = { events: McpOccurrence[]; cursor?: string; truncated: boolean; hasMore: boolean; unread: Array<{ key: string; name: string; reason: string }> };
 
 export function createMcpFollows(deps: {
   webhooks: McpWebhooks["follows"];
@@ -210,10 +210,12 @@ export function createMcpFollows(deps: {
       await webhooks.setCallback(connection, existing.url, given);
       return null;
     }
-    // The same address again keeps its secret; a new one gets a new secret unless the app brings one.
-    const secret = given ?? (existing?.url === url ? existing.secret : `whsec_${randomBytes(32).toString("base64")}`);
+    // The same address again keeps its saved auth & secret (including owner-configured Bearer / none);
+    // a new address gets a new signing secret unless the app brings one.
+    if (existing?.url === url && !given) return null;
+    const secret = given ?? `whsec_${randomBytes(32).toString("base64")}`;
     await webhooks.setCallback(connection, url, secret);
-    return given || existing?.url === url ? null : secret;
+    return given ? null : secret;
   };
 
   /** The `follow` tool. Throws McpEventsError for the app's mistakes. */
@@ -284,7 +286,11 @@ export function createMcpFollows(deps: {
     } catch (error) {
       // The app never sees a secret DAEX made for a follow that failed: the address goes back as it was.
       const addressNow = webhooks.callback(connection.id);
-      if (addressNow?.url !== addressBefore?.url || addressNow?.secret !== addressBefore?.secret) {
+      if (
+        addressNow?.url !== addressBefore?.url
+        || addressNow?.secret !== addressBefore?.secret
+        || (addressNow?.authMode ?? "standard_webhooks") !== (addressBefore?.authMode ?? "standard_webhooks")
+      ) {
         webhooks.restoreCallback(connection.id, addressBefore);
       }
       deps.warn("remote_mcp.follow_save_failed", { connectionId: connection.id, error: getErrorMessage(error) });
@@ -296,20 +302,22 @@ export function createMcpFollows(deps: {
     const groups = groupsOf(names);
     // A poll from here reads every machine's events since the earliest follow began.
     const cursorFrom = Math.min(existing?.startAt ?? at, ...earlier.map((follow) => follow.startAt));
+    const since = callback ? null : new Date(cursorFrom).toISOString();
     const cursor = callback ? null : encodeCursor({ t: cursorFrom, m: {} });
     const keepCursor = !callback && earlier.length > 0;
     const to = callback ? new URL(callback.url).host : null;
     const next = callback
       ? "Updates arrive as they happen. Tell the person what each one's `summary` says when it matters to them."
       : keepCursor
-        ? "Keep the events_poll cursor you have: it reads this follow too. Only if you have none, use this cursor; pass back each answer's."
-        : `Read updates with events_poll, passing only this cursor, when the person asks or every few minutes while you work alongside; pass back each answer's cursor.`;
+        ? "Keep the events_poll `since` timestamp or `cursor` you have: it reads this follow too. If you have none, use `since` (stateless) or `cursor`."
+        : "Read updates with events_poll passing `since` (stateless; dedupe by `eventId`) or `cursor` when checking in.";
     const lines = [
       `Following ${following}: ${groups.map((group) => GROUP_WORDS[group]).join(", ")}${args.include_quiet === true ? ", quiet turns too" : ""}.`,
       to
-        ? `Updates go to ${to} as signed POSTs (Standard Webhooks). They last until stopped, the chat is deleted, or every delivery fails for 14 days; then one \`ended\` message comes.`
-        : `No address to send to, so nothing is pushed. It lasts 14 days past your last follow or events_poll call.`,
+        ? `Updates go to ${to} as webhook POSTs. They last until stopped, the chat is deleted, or every delivery fails for 14 days; then one \`ended\` message comes.`
+        : `No webhook address set, so nothing is pushed (set one in DAEX Settings → DAEX MCP or pass \`url\`). Read via events_poll; lasts 14 days past your last follow or events_poll call.`,
       ...(shownSecret ? [`Signing secret, shown only now (keep it to check \`webhook-signature\`): ${shownSecret}`] : []),
+      ...(since ? [`since: ${since}`] : []),
       ...(cursor ? [`cursor: ${cursor}`] : []),
       `Next: ${next}`,
     ];
@@ -319,6 +327,7 @@ export function createMcpFollows(deps: {
         view: FOLLOW_TOOL_NAME,
         follow: { id, following, what: groups, includeQuiet: args.include_quiet === true, delivery: to ? { webhook: to } : { poll: true } },
         ...(shownSecret ? { secret: shownSecret } : {}),
+        ...(since ? { since } : {}),
         ...(cursor ? { cursor } : {}),
         next,
       },

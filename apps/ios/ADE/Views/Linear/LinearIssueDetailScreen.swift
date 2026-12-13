@@ -15,6 +15,7 @@ struct LinearIssueDetailScreen: View {
 
   @State private var comments: [LinearIssueComment] = []
   @State private var commentsPhase: LinearPaneStore.Phase = .idle
+  @State private var commentsAttempt = 0
 
   var body: some View {
     ScrollView {
@@ -22,22 +23,25 @@ struct LinearIssueDetailScreen: View {
         header
         if let description = issue.description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           Text(markdownAttributedString(description))
-            .font(.subheadline)
+            .font(.body)
+            .lineSpacing(4)
+            .tint(ADEColor.accentText)
             .foregroundStyle(ADEColor.textPrimary)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        labels
         propertiesCard
         pullRequests
         subIssues
         activity
       }
       .padding(16)
-      .padding(.bottom, 96)
+      .padding(.bottom, 32)
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
     }
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .navigationTitle(issue.identifier)
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
@@ -61,32 +65,33 @@ struct LinearIssueDetailScreen: View {
     .safeAreaInset(edge: .bottom) {
       if !inLinearWindow { launchBar }
     }
-    .task(id: issue.id) { await loadComments() }
+    .task(id: "\(issue.id)-\(commentsAttempt)") { await loadComments() }
   }
 
   // MARK: Header
 
   private var header: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text(issue.title)
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      HStack(spacing: 10) {
-        LinearStatusChip(stateType: issue.stateType, stateName: issue.stateName)
-        if let priorityLabel = issue.priorityLabel ?? linearPriorityLabel(issue.priority) {
-          HStack(spacing: 5) {
-            LinearPriorityIcon(priority: issue.priority, size: 13)
-            Text(priorityLabel).font(.caption.weight(.medium)).foregroundStyle(ADEColor.textSecondary)
-          }
-        }
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 8) {
+        Text(issue.identifier)
+          .font(.subheadline.monospaced().weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 0)
         if hasLane {
           Label("Has lane", systemImage: "square.stack.3d.up.fill")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(LinearBrand.primaryBright)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
         }
       }
+      Text(issue.title)
+        .font(.title2.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityAddTraits(.isHeader)
+      LinearIssueBadges(issue: issue)
+      labels
     }
+    .adeKitCard(padding: 18)
   }
 
   // MARK: Labels
@@ -146,7 +151,7 @@ struct LinearIssueDetailScreen: View {
         monospaced: true
       )
       if issue.hasOpenBlockers == true {
-        LinearPropertyRow(label: "Blocked", value: "Has open blockers", tint: ADEColor.warning)
+        LinearPropertyRow(label: "Blocked", value: "Has open blockers", tint: ADEColor.warningText)
       }
     }
     .adeKitCard(padding: 16)
@@ -160,8 +165,9 @@ struct LinearIssueDetailScreen: View {
     if !prs.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
         Text(prs.count == 1 ? "Pull request" : "Pull requests")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .accessibilityAddTraits(.isHeader)
         ForEach(Array(prs.enumerated()), id: \.offset) { _, pr in
           if let url = pr.url.flatMap(URL.init(string:)) {
             Button {
@@ -208,8 +214,9 @@ struct LinearIssueDetailScreen: View {
           VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
               Text(group.title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ADEColor.textSecondary)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .accessibilityAddTraits(.isHeader)
               if group.title == "Sub-issues", let progress = subIssueProgress {
                 LinearProgressRing(progress: progress)
               }
@@ -221,9 +228,9 @@ struct LinearIssueDetailScreen: View {
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(ADEColor.textMuted)
                 Text(related.title)
-                  .font(.caption)
+                  .font(.footnote)
                   .foregroundStyle(ADEColor.textPrimary)
-                  .lineLimit(1)
+                  .lineLimit(2)
                 Spacer()
               }
             }
@@ -241,21 +248,25 @@ struct LinearIssueDetailScreen: View {
   private var activity: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("Comments")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(ADEColor.textSecondary)
+        .font(.headline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .accessibilityAddTraits(.isHeader)
       switch commentsPhase {
-      case .loading:
-        ADESkeletonView(height: 12)
-        ADESkeletonView(width: 200, height: 12)
+      case .idle, .loading:
+        ADELoadingStateView(title: "Loading comments")
       case .failed:
-        Text("Couldn\u{2019}t load comments.")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
-      default:
+        ADEEmptyStateView(
+          symbol: "exclamationmark.bubble", title: "Couldn’t load comments",
+          message: "Check the connection to your machine and try again.", tint: ADEColor.warning
+        ) {
+          Button("Retry") { commentsAttempt += 1 }
+            .buttonStyle(ADEKitButtonStyle())
+        }
+      case .loaded:
         if comments.isEmpty {
           Text("No comments yet.")
-            .font(.caption)
-            .foregroundStyle(ADEColor.textMuted)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
         } else {
           ForEach(comments) { comment in
             LinearCommentRow(comment: comment)
@@ -282,6 +293,8 @@ struct LinearIssueDetailScreen: View {
       .buttonStyle(.plain)
     }
     .padding(.horizontal, 16)
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
     .padding(.top, 10)
     .padding(.bottom, 8)
     .background(.ultraThinMaterial)
@@ -296,21 +309,24 @@ struct LinearIssueDetailScreen: View {
     .padding(.vertical, 13)
     .background(
       RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .fill(filled ? LinearBrand.primary : Color.clear)
+        .fill(filled ? LinearBrand.primaryDeep : Color.clear)
     )
     .overlay(
       RoundedRectangle(cornerRadius: 14, style: .continuous)
         .stroke(filled ? Color.clear : LinearBrand.border, lineWidth: 1)
     )
-    .foregroundStyle(filled ? .white : LinearBrand.primaryBright)
+    .foregroundStyle(filled ? .white : ADEColor.textPrimary)
   }
 
   private func loadComments() async {
     commentsPhase = .loading
     do {
-      comments = try await syncService.fetchLinearIssueComments(issueId: issue.id)
+      let result = try await syncService.fetchLinearIssueComments(issueId: issue.id)
+      guard !Task.isCancelled else { return }
+      comments = result
       commentsPhase = .loaded
     } catch {
+      guard !Task.isCancelled else { return }
       commentsPhase = .failed
     }
   }
@@ -318,17 +334,84 @@ struct LinearIssueDetailScreen: View {
 
 // MARK: - Supporting rows
 
+struct LinearIssueBadges: View {
+  let issue: NormalizedLinearIssue
+  var fields = LinearIssueDisplayFields()
+  var showsStateIcon = true
+
+  var body: some View {
+    let priority = fields.priority == false ? nil : (issue.priorityLabel ?? linearPriorityLabel(issue.priority))
+    if fields.status != false || priority != nil {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) { badges(priority: priority) }
+        VStack(alignment: .leading, spacing: 6) { badges(priority: priority) }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func badges(priority: String?) -> some View {
+    if fields.status != false {
+      LinearStatusChip(stateType: issue.stateType, stateName: issue.stateName, showsIcon: showsStateIcon)
+    }
+    if let priority {
+      LinearPriorityChip(priority: issue.priority, label: priority)
+    }
+  }
+}
+
 struct LinearStatusChip: View {
   let stateType: String?
   let stateName: String?
+  var showsIcon = true
+
+  private var ink: Color {
+    switch linearNormalizedStateType(stateType) {
+    case "completed": return ADEColor.successText
+    case "started": return ADEColor.workingText
+    case "triage": return ADEColor.warningText
+    default: return ADEColor.textSecondary
+    }
+  }
 
   var body: some View {
     HStack(spacing: 5) {
-      LinearStateIcon(stateType: stateType, size: 13)
+      if showsIcon { LinearStateIcon(stateType: stateType, size: 13) }
       Text(stateName ?? stateType?.capitalized ?? "\u{2014}")
-        .font(.caption.weight(.medium))
-        .foregroundStyle(ADEColor.textSecondary)
     }
+    .linearBadge(ink)
+  }
+}
+
+struct LinearPriorityChip: View {
+  let priority: Int?
+  let label: String
+
+  private var ink: Color {
+    switch priority {
+    case 1: return ADEColor.dangerText
+    case 2: return ADEColor.warningText
+    default: return ADEColor.textSecondary
+    }
+  }
+
+  var body: some View {
+    HStack(spacing: 4) {
+      LinearPriorityIcon(priority: priority, size: 13)
+      Text(label)
+    }
+    .linearBadge(ink)
+  }
+}
+
+private extension View {
+  func linearBadge(_ ink: Color) -> some View {
+    font(.caption.weight(.semibold))
+      .foregroundStyle(ink)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 4)
+      .background(ink.opacity(0.06), in: Capsule())
+      .background(ADEColor.recessedBackground, in: Capsule())
   }
 }
 
@@ -385,15 +468,20 @@ struct LinearPropertyRow: View {
   let value: String
   var monospaced = false
   var tint: Color = ADEColor.textPrimary
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
-    HStack(alignment: .top, spacing: 12) {
+    let stacked = typeSize.isAccessibilitySize
+    let layout = stacked
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+    layout {
       Text(label)
-        .font(.caption)
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(width: 78, alignment: .leading)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(width: stacked ? nil : 84, alignment: .leading)
       Text(value)
-        .font(monospaced ? .caption.monospaced() : .caption)
+        .font(monospaced ? .footnote.monospaced() : .subheadline)
         .foregroundStyle(tint)
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
@@ -409,50 +497,42 @@ struct LinearCommentRow: View {
   let comment: LinearIssueComment
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 6) {
+    VStack(alignment: .leading, spacing: 9) {
+      HStack(spacing: 8) {
         Text(comment.userDisplayName ?? comment.userName ?? "Someone")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Spacer(minLength: 0)
         if let date = linearFormatDate(comment.createdAt) {
-          Text(date).font(.caption2).foregroundStyle(ADEColor.textMuted)
+          Text(date).font(.caption).foregroundStyle(ADEColor.textSecondary)
         }
       }
       Text(markdownAttributedString(comment.body))
-        .font(.caption)
+        .font(.subheadline)
+        .lineSpacing(3)
+        .textSelection(.enabled)
+        .tint(ADEColor.accentText)
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .adeKitCard(padding: 11)
+    .adeKitCard()
   }
 }
 
 // MARK: - Date helper
 
-private let linearISOParsers: [ISO8601DateFormatter] = {
-  let withFractional = ISO8601DateFormatter()
-  withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  let plain = ISO8601DateFormatter()
-  plain.formatOptions = [.withInternetDateTime]
-  return [withFractional, plain]
-}()
-
-private let linearDisplayFormatter: DateFormatter = {
-  let formatter = DateFormatter()
-  formatter.dateStyle = .medium
-  formatter.timeStyle = .none
-  return formatter
-}()
+private enum LinearIssueDates {
+  static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+  static let standard = Date.ISO8601FormatStyle()
+  static let display = Date.FormatStyle(date: .abbreviated, time: .omitted)
+}
 
 /// An ISO 8601 timestamp from Linear or GitHub, with or without fractions.
 func issueISODate(_ raw: String?) -> Date? {
   guard let raw, !raw.isEmpty else { return nil }
-  for parser in linearISOParsers {
-    if let date = parser.date(from: raw) { return date }
-  }
-  return nil
+  return (try? LinearIssueDates.fractional.parse(raw)) ?? (try? LinearIssueDates.standard.parse(raw))
 }
 
 func linearFormatDate(_ raw: String?) -> String? {
-  issueISODate(raw).map { linearDisplayFormatter.string(from: $0) }
+  issueISODate(raw).map { $0.formatted(LinearIssueDates.display) }
 }

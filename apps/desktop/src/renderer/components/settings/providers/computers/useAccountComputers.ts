@@ -20,7 +20,7 @@ import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
 import type { AccountsWhere } from "./AccountPlaces";
-import { accountOfInstance, chosenFor, computerLabel, computerWords, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
+import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
@@ -42,6 +42,13 @@ const chatsWords = (count: number) => (count === 1 ? "1 chat or terminal is" : `
 /** The brain's words are about the computer it runs on. */
 const onComputer = (message: string, computer: SignInComputer) =>
   (computer.kind === "this" ? message : message.replace(/\bthis computer\b/gi, computerLabel(computer)));
+
+function rivalStatus(rival: ProviderAccount | undefined): string | null {
+  if (!rival) return null;
+  if (rival.named) return `Signed in as ${rival.title}`;
+  if (rival.kind === "key") return "Using saved API key";
+  return isLocalOnlyAccount(rival) ? "Local login · click to replace" : "Signed in with another account";
+}
 
 /** Asks the person what the change needs, and makes it. Null: the person said no. */
 export async function answerChange(
@@ -68,10 +75,13 @@ export async function answerChange(
       if (!ok) return null;
       more.evenIfInUse = true;
     } else if (answer.result === "other_account" && !more.replace) {
+      const hasNamed = Boolean(answer.otherAccount?.trim());
       const ok = await confirmDialog({
         title: `Switch ${providerLabel} on ${where}?`,
-        message: `It uses ${answer.otherAccount ?? "another account"} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`,
-        confirmLabel: "Switch account",
+        message: hasNamed
+          ? `It uses ${answer.otherAccount} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`
+          : `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`,
+        confirmLabel: hasNamed ? "Switch account" : "Replace login",
       });
       if (!ok) return null;
       more.replace = true;
@@ -182,7 +192,9 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         entry.provider === provider
         && entry.loginBroken === true
         && accountOfInstance([account], entry, computer.id) === account);
-      return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : "Not signed in"));
+      const rival = !held ? rivalOn(computer) : undefined;
+      const otherStatus = rivalStatus(rival);
+      return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : otherStatus ?? "Not signed in"));
     }
     const away = computer.online ? "Can't be reached now" : "Offline";
     // A pass is chosen in the account, so a computer that is off picks it up when it's back.

@@ -16,6 +16,7 @@ struct LanesRootInputs: Equatable {
   var activeLaneDeletionError: String?
   var laneDeletionsKeptIds: [String] = []
   var lanesProjectionRevision = 0
+  var rosterRevision = 0
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
   var focusedMachineKey: String?
@@ -47,6 +48,7 @@ struct LanesRootInputs: Equatable {
     activeLaneDeletionError = sync.activeLaneDeletionError
     laneDeletionsKeptIds = sync.activeLaneDeletionsKept.map(\.id)
     lanesProjectionRevision = sync.lanesProjectionRevision
+    rosterRevision = sync.rosterRevision
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
     focusedMachineKey = sync.focusedMachineKey
@@ -93,6 +95,7 @@ struct LanesTabShell: View {
 struct LanesTabView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.duoLayout) var duoLayout
+  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
@@ -120,6 +123,11 @@ struct LanesTabView: View, Equatable {
   @State var addLaneSheetPresented = false
   @State var openLaneIds: [String] = []
   @AppStorage("ade.lanes.pinnedIds") private var pinnedLaneIdsStorage: String = ""
+  /// How the list is cut (desktop's Group by State / List).
+  @AppStorage("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
+  /// State-group collapse markers. Groups that start folded record an explicit
+  /// open (`open:<id>`); groups that start open record an explicit close.
+  @AppStorage("ade.lanes.collapsedStateGroups") var laneStateGroupMarkersStorage = ""
   @State var primaryBranches: [GitBranchSummary] = []
   @State var primaryBranchLaneId: String?
   @State var primaryBranchError: String?
@@ -131,7 +139,7 @@ struct LanesTabView: View, Equatable {
   @State var refreshFeedbackToken = 0
   @State var selectedLaneTransitionId: String?
   @State private var lastLanesLocalProjectionReload = Date.distantPast
-  @State private var lastHandledLanesProjectionRevision: Int?
+  @State private var lastHandledLanesProjectionKey: String?
   /// Which machines' lanes the list shows (the filter chips).
   @State var machineFilter: LaneMachineFilter = .all
   /// Live lane actions have been waiting long enough to say so (see
@@ -149,6 +157,19 @@ struct LanesTabView: View, Equatable {
     }
     nonmutating set {
       pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
+    }
+  }
+
+  var laneGroupBy: LaneListGroupBy {
+    LaneListGroupBy(rawValue: laneGroupByRaw) ?? .state
+  }
+
+  var laneStateGroupMarkers: Set<String> {
+    get {
+      Set(laneStateGroupMarkersStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+    nonmutating set {
+      laneStateGroupMarkersStorage = newValue.sorted().joined(separator: ",")
     }
   }
 
@@ -187,8 +208,9 @@ struct LanesTabView: View, Equatable {
     ADEMotion.allowsMatchedGeometry(reduceMotion: reduceMotion) ? laneTransitionNamespace : nil
   }
 
-  var lanesProjectionReloadKey: Int? {
-    isActive ? syncService.lanesProjectionRevision : nil
+  var lanesProjectionReloadKey: String? {
+    guard isActive else { return nil }
+    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)"
   }
 
   var primaryBranchReloadKey: String? {
@@ -196,10 +218,13 @@ struct LanesTabView: View, Equatable {
     return "\(primaryLane?.id ?? "none")-\(canRunLiveActions)"
   }
 
-  /// Re-read the other machines while the tab is visible, for the focused
-  /// project, and again when a machine's live link comes or goes.
+  /// Re-read the other machines while the tab is visible and active in the
+  /// foreground, for the focused or account-scoped project, and again when a
+  /// machine's live link comes or goes.
   var remoteLanesPollKey: String? {
-    guard isActive, let projectId = inputs.activeProjectId else { return nil }
+    guard isActive,
+          scenePhase == .active,
+          let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
     return "\(projectId)|\(inputs.machineStateKeys.joined(separator: ","))"
   }
 
@@ -246,20 +271,23 @@ struct LanesTabView: View, Equatable {
       await refreshPrimaryBranches(force: false)
     }
     .task(id: lanesProjectionReloadKey) {
-      guard let revision = lanesProjectionReloadKey else { return }
-      guard lastHandledLanesProjectionRevision != revision || laneSnapshots.isEmpty else { return }
+      guard let reloadKey = lanesProjectionReloadKey else { return }
+      guard lastHandledLanesProjectionKey != reloadKey || laneSnapshots.isEmpty else { return }
       let now = Date()
       if !laneSnapshots.isEmpty {
         let elapsed = now.timeIntervalSince(lastLanesLocalProjectionReload)
         if elapsed < 0.35 {
           try? await Task.sleep(for: .milliseconds(max(1, Int((0.35 - elapsed) * 1_000))))
-          guard !Task.isCancelled, lanesProjectionReloadKey == revision else { return }
+          guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
         }
       }
       lastLanesLocalProjectionReload = Date()
-      await reload(refreshRemote: false)
-      guard !Task.isCancelled, lanesProjectionReloadKey == revision else { return }
-      lastHandledLanesProjectionRevision = revision
+      let needsInitialRemoteHydration = laneSnapshots.isEmpty
+        && syncService.connectionState == .connected
+        && laneStatus.phase != .ready
+      await reload(refreshRemote: needsInitialRemoteHydration)
+      guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
+      lastHandledLanesProjectionKey = reloadKey
     }
     .task(id: remoteLanesPollKey) {
       guard remoteLanesPollKey != nil else { return }
@@ -276,6 +304,7 @@ struct LanesTabView: View, Equatable {
       laneSnapshots = []
       pullRequests = []
       laneListPresentation = .empty
+      lastHandledLanesProjectionKey = nil
       openLaneIds = []
       primaryBranches = []
       primaryBranchLaneId = nil
@@ -296,6 +325,18 @@ struct LanesTabView: View, Equatable {
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }
+    // A lane leaves Active (or turns Stale) when its window ends, with no new
+    // data to say so: regroup at that moment. Replaced whenever the grouping
+    // changes, and cancelled while the tab is off screen.
+    .task(id: laneListPresentation.stateGrouping.nextBoundary) {
+      guard let boundary = laneListPresentation.stateGrouping.nextBoundary else { return }
+      let wait = boundary.timeIntervalSinceNow + 1
+      if wait > 0 {
+        try? await Task.sleep(for: .seconds(wait))
+      }
+      guard !Task.isCancelled else { return }
+      refreshLaneListPresentation()
+    }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
     .onChange(of: syncService.rosterRevision) { _, _ in
       let next = laneSnapshotsByHubRule(
@@ -393,7 +434,8 @@ struct LanesTabView: View, Equatable {
       }
       .cloudLaneActionsHost()
       // A lane's share sheet, asked from the lane page inside this sheet.
-      .laneShareSheetHost()
+      // Inset sheets always present as a sheet rather than applying root-window fold math.
+      .laneShareSheetHost(allowsColumn: false)
     }
     .sheet(isPresented: $batchManagePresented) {
       LaneBatchManageSheet(

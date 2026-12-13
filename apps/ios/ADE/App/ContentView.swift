@@ -69,11 +69,14 @@ struct ContentView: View {
     return saved.flatMap(RootTab.init(rawValue:)) ?? .work
   }()
   @State private var mobileLaunchAccess = MobileLaunchAccessPolicy()
+  /// The result of the invite held at sign-in, shown over whatever screen the person landed on.
+  @State private var inviteToast: ADEToastMessage?
   /// The privacy policy version this phone last told the person about. A
   /// sign-in that showed the agree line writes it too (`PrivacyPolicyNotice`).
   @AppStorage(PrivacyPolicyNotice.seenVersionKey) private var privacySeenVersion = ""
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   /// One spring for the top banner stack (connect toast + update banner), so
   /// the two cannot slide at different speeds when they overlap. Reduce Motion
@@ -115,6 +118,16 @@ struct ContentView: View {
   // chain exceeds the Swift type-checker's budget; each stage stays bounded.
   var body: some View {
     rootWithChrome
+      // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
+      // and tried again each time the app comes back to the front while one is still held (no answer before).
+      .task(id: "\(accountService.isSignedIn):\(scenePhase == .active)") {
+        guard accountService.isSignedIn, scenePhase == .active else { return }
+        await syncService.redeemPendingInviteAfterSignIn()
+      }
+      .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+        if let outcome { inviteToast = .inviteAtSignIn(outcome) }
+      }
+      .adeToast($inviteToast, bottomInset: 66)
       // Every deep link below leaves the Hub and picks a tab. Both writes go in
       // ONE non-animated transaction (`landDeepLink`): taken separately and
       // animated, a tap showed the Hub cross-fading out, then the landing tab
@@ -140,8 +153,15 @@ struct ContentView: View {
         landDeepLink(on: .work)
       }
       .task(id: syncService.requestedPrNavigation?.id) {
-        guard let request = syncService.requestedPrNavigation,
-              await syncService.ensureAccountMachineForNavigation(
+        guard let request = syncService.requestedPrNavigation else { return }
+        // A PR link from a resting DAEX Cloud computer opens directly via
+        // GitHub Direct without waking or prompting for the sleeping machine.
+        if let key = request.accountMachineKey,
+           syncService.isCloudMachineResting(accountMachineKey: key) {
+          landDeepLink(on: .prs)
+          return
+        }
+        guard await syncService.ensureAccountMachineForNavigation(
                 request.accountMachineKey
               ),
               syncService.requestedPrNavigation?.id == request.id else { return }
@@ -456,19 +476,20 @@ struct ContentView: View {
 
   /// The Scouts tab: every scout, then the plain project-less chats.
   private var ctoTab: some TabContent<RootTab> {
-    Tab(value: RootTab.cto) {
-      ScoutsRoot(onClose: { syncService.showProjectHub() })
+    let badgeCount = scoutsTabBadge(bots: bots, sync: syncService)
+    return Tab(value: RootTab.cto) {
+      ScoutsRoot(isActive: selectedTab == .cto, onClose: { syncService.showProjectHub() })
       .adeRootTabBarVisibility()
     } label: {
       Label { Text(Brand.botsTabLabel) } icon: { Image(uiImage: BotsIconArt.cluster(size: 16)) }
     }
     // Scouts with "needs you" or an unread reply (mute drops only unread).
-    .badge(scoutsTabBadge(bots: bots, sync: syncService))
+    .badge(badgeCount)
     // The badge is not part of what VoiceOver reads. It counts unread
     // replies too, so it says "need attention", not "need you".
     .accessibilityLabel(
-      scoutsTabBadge(bots: bots, sync: syncService) > 0
-        ? "\(Brand.botsTabLabel), \(scoutsTabBadge(bots: bots, sync: syncService)) need attention"
+      badgeCount > 0
+        ? "\(Brand.botsTabLabel), \(badgeCount) need attention"
         : Brand.botsTabLabel
     )
   }
@@ -806,6 +827,30 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       // that machine's roster connection: no focus switch, no socket teardown.
       if request.origin == .external, syncService.fleetChatTarget(for: request) != nil {
         adeWithoutAnimation { syncService.showProjectHub() }
+        return
+      }
+      // A resting DAEX Cloud chat opens directly from its saved copy without
+      // prompting to wake its computer.
+      if let ownerKey = syncService.navigationMachineKey(
+        rawMachineKey: request.accountMachineKey,
+        sessionId: request.ownerResolutionSessionId
+      ), syncService.isCloudMachineResting(accountMachineKey: ownerKey) {
+        if let saved = syncService.cloudSavedChats.first(where: {
+          $0.chatId == request.sessionId && $0.machineKey.lowercased() == ownerKey.lowercased()
+        }), let laneId = saved.laneId {
+          let expectedLaneId = workRemoteLaneId(
+            machineKey: syncService.cloudFleetKey(accountMachineKey: saved.machineKey),
+            laneId: laneId
+          )
+          if request.laneId != expectedLaneId {
+            KeptCloudLane.openChat(saved, laneId: laneId, sync: syncService)
+            return
+          }
+        }
+        adeWithoutAnimation {
+          syncService.closeProjectHub()
+          if selectedTab != .work { selectedTab = .work }
+        }
         return
       }
       // The session id is what lets the guard recover the owning machine of a

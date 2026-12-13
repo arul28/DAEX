@@ -15,6 +15,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { ipcErrorMessage } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { usePaneOffScreen } from "../../lib/parkedSurface";
+import { subscribeToTicker } from "../../lib/ticker";
 import { showToast } from "../app/toast/toastStore";
 import { DEVICE_RAIL_WIDTH } from "../device/DeviceRail";
 import { RecordingPill } from "../shared/RecordingReceipt";
@@ -37,8 +38,11 @@ import {
   readCloudPhoneStatus,
   useCloudPhoneLive,
   useCloudPhoneIdleCountdown,
+  stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { BRAND } from "../../../shared/brand";
+import { formatCloudDate } from "../../../shared/adeCloud";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 
 /*
  * The ADE Cloud iPhone in the tools pane (`ios@cloud`).
@@ -119,7 +123,9 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   const cadence = readCadence(status, error != null);
   useEffect(() => {
     if (hidden || cadence == null) return undefined;
-    const timer = window.setInterval(() => { void refresh(); }, cadence);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, cadence);
     return () => window.clearInterval(timer);
   }, [cadence, hidden, refresh]);
   // A stop that went through: the phone is no longer stranded (the next read says so too).
@@ -221,7 +227,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     try {
       if (what === "start") await api.start(nextDevice ? { device: nextDevice } : {}, pinRef.current);
       else {
-        await stopPhone(api, pinRef.current, stranded?.id ?? phone?.id ?? null, stranded != null);
+        await stopCloudPhone(pinRef.current, stranded?.id ?? phone?.id ?? null, stranded != null, api);
         forgetStranded();
       }
     } catch (caught) {
@@ -235,6 +241,10 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const minutes = status?.minutes ?? null;
   return {
     status,
+    /** When the billing period ends and the credits refill (ms), when known. */
+    periodEnd: account?.billing?.periodEnd ?? null,
+    /** Extra credits are on: the iPhone may still start with the included credits used up. */
+    extraOn: Boolean(account?.extraHours?.enabled),
     refresh,
     phone,
     stranded,
@@ -269,28 +279,6 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
 type CloudPhoneControl = ReturnType<typeof useCloudPhoneControl>;
 
 /**
- * Stop on the chat's machine; when that machine can't answer, the account
- * server stops the same phone (it is the account's, no pin). The phone id
- * keeps it from stopping a phone another machine started since. A phone
- * already known stranded goes to the account server first: a call to the
- * machine would wake a sleeping computer just to stop it.
- */
-async function stopPhone(api: typeof window.ade.cloudPhone, pin: OpenProjectBinding | null, phoneId: string | null, stranded: boolean): Promise<void> {
-  const accountStop = window.ade?.cloud?.phoneAccountStop;
-  if (stranded && phoneId && accountStop) {
-    await accountStop(phoneId);
-    return;
-  }
-  try {
-    await api.stop(pin);
-  } catch (caught) {
-    if (!phoneId || !accountStop) throw caught;
-    console.warn("cloud_phone.stop_via_account", caught instanceof Error ? caught.message : String(caught));
-    await accountStop(phoneId);
-  }
-}
-
-/**
  * "418 credits left, 1 credit a minute": one balance, the iPhone has no
  * minutes of its own, so the phone's minutes left are the credits left at
  * its rate.
@@ -319,18 +307,26 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
   if (failure) return <AppleDeviceStatusStrip error={failure} onDismiss={dismiss} />;
   if (status?.access === "on" && off) {
     const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason, phone)}` : "";
-    // Start stays even with the credits used up: extra credits may allow it,
-    // and when they don't the server's refusal shows here. The iPhone draws
-    // from the account's credits, one balance.
+    // With the credits used up, Start could only fail: the strip says when
+    // they come back and offers the way to add more instead.
+    if (minutes && minutes.left <= 0 && !control.extraOn) {
+      const refill = control.periodEnd ? `They refill on ${formatCloudDate(control.periodEnd)}` : "They refill with your next billing period";
+      const cost = price ? price.text : `${words.count(words.phoneMilliPerMinute / 1000)} a minute`;
+      return (
+        <AppleDeviceNoticeStrip
+          sentence={`Your ${BRAND.CLOUD_NAME} credits are used up. ${refill}, or add more now. The iPhone costs ${cost} while it runs.${why}`}
+          actionLabel="Add credits"
+          onAction={openCloudPlanSettings}
+        />
+      );
+    }
     return (
       <AppleDeviceNoticeStrip
-        sentence={price
-          ? minutes && minutes.left <= 0
-            ? `Your ${BRAND.CLOUD_NAME} credits are used up. The iPhone: ${price.text}.${why}`
-            : `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
-          : minutes && minutes.left <= 0
-            ? `Your ${BRAND.CLOUD_NAME} credits are used up, and the iPhone uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute.${why}`
-            : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
+        sentence={minutes && minutes.left <= 0
+          ? `Your included ${BRAND.CLOUD_NAME} credits are used up, so extra credits pay for the iPhone${price ? `: ${price.text}` : ""}.${why}`
+          : price
+          ? `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
+          : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
         actionLabel={busy === "start" ? "Starting" : "Start"}
         busy={busy === "start"}
         onAction={() => void run("start")}
@@ -418,7 +414,7 @@ function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): R
     return (
       <PaneMessage
         title={`${BRAND.CLOUD_NAME} iPhone`}
-        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Agents start it with ade apple launch, which builds this lane's app on it.`}
+        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Ask your agent to preview your app here.`}
       />
     );
   }
@@ -508,11 +504,10 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
     if (frameState === "ended" || frameState === "error") void refresh();
   }, [frameState, refresh]);
 
-  // The recording pill's clock, only while a recording runs.
+  // The recording pill's clock, only while a recording runs (shared ticker, paused when hidden).
   useEffect(() => {
     if (recordingSince == null) return undefined;
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    return subscribeToTicker(1_000, () => setNowTick(Date.now()));
   }, [recordingSince]);
 
   const effectiveMode: AppleViewMode = canUse3d ? mode : "flat";

@@ -8,6 +8,7 @@ import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type * as ptyNs from "node-pty";
 import type { Logger } from "../logging/logger";
 import { isEmbeddedAdeRuntime, killWindowsProcessTreeAsync } from "../shared/processExecution";
+import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { brainNodeExecutableOverride } from "../../../../../ade-cli/src/serviceManager/brainExecutable";
 import { BRAND } from "../../../shared/brand";
 
@@ -525,7 +526,11 @@ class SupervisedPtyHost {
       settled?.reject(new Error("PTY host disposed before terminal spawn completed."));
       this.ptys.delete(pending.ptyId);
     }
+    const windowsPidsToKill: number[] = [];
     for (const remote of this.ptys.values()) {
+      if (process.platform === "win32" && typeof remote.pid === "number" && remote.pid > 0) {
+        windowsPidsToKill.push(remote.pid);
+      }
       try {
         remote.disposeFromParent();
       } catch {
@@ -540,6 +545,33 @@ class SupervisedPtyHost {
     this.killTimers.clear();
     const childStates = new Set(this.childrenByPty.values());
     this.childrenByPty.clear();
+    if (process.platform === "win32") {
+      // On Windows, `child.kill("SIGTERM")` is an immediate uncatchable
+      // `TerminateProcess` that prevents `ptyHostWorker` from running
+      // `taskkill /T` on its ConPTY trees. Kick off parent-side tree kills in
+      // parallel, disconnect IPC (which fires `process.once("disconnect")` in
+      // the worker cleanly on Windows), and escalate to SIGKILL after grace.
+      for (const pid of windowsPidsToKill) {
+        void killWindowsProcessTreeAsync(pid).catch(() => {});
+      }
+      for (const childState of childStates) {
+        try {
+          if (childState.child.connected) {
+            childState.child.disconnect();
+          } else {
+            this.stopChild(childState, "SIGKILL");
+            continue;
+          }
+        } catch {
+          this.stopChild(childState, "SIGKILL");
+          continue;
+        }
+        const timer = setTimeout(() => this.stopChild(childState, "SIGKILL"), HOST_KILL_GRACE_MS);
+        timer.unref?.();
+        childState.child.once("exit", () => clearTimeout(timer));
+      }
+      return;
+    }
     for (const childState of childStates) {
       this.stopChild(childState, "SIGTERM");
     }
@@ -566,6 +598,13 @@ class SupervisedPtyHost {
       ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       ADE_PTY_HOST: "1",
     };
+    const forkTarget = workerCommand
+      ? null
+      : resolveVerifiedWorkerForkTarget({
+          entryName: "ptyHostWorker.cjs",
+          fallbackWorkerPath: this.workerPath,
+          workerArgs: [],
+        });
     // fork() forwards its options to spawn(), which supports windowsHide, but
     // the installed @types/node ForkOptions declaration omits that property.
     const child = workerCommand
@@ -574,7 +613,7 @@ class SupervisedPtyHost {
           env: workerEnv,
           windowsHide: true,
         })
-      : fork(this.workerPath, [], {
+      : fork(forkTarget!.modulePath, forkTarget!.args, {
           stdio: ["ignore", "pipe", "pipe", "ipc"],
           execArgv: [],
           ...(workerNodePath ? { execPath: workerNodePath } : {}),
@@ -781,8 +820,13 @@ class SupervisedPtyHost {
       this.ptys.delete(ptyId);
       // Other terminals may share this host, so killing the host is not the
       // escalation it is for a host of one: the host kills this PTY instead.
-      this.markUnresponsive(ptyId);
+      // Only poison the shared worker when a SIGKILL timed out or IPC dispose
+      // could not be sent — a single child trapping SIGTERM >3s does not mean
+      // the shared worker's IPC loop is unresponsive.
       const disposing = this.disposeInHost(ptyId);
+      if (signal === "SIGKILL" || !disposing) {
+        this.markUnresponsive(ptyId);
+      }
       this.detachPtyFromChild(ptyId, "SIGKILL", disposing);
       remote?.markHostExited(1);
     }, signal === "SIGKILL" ? HOST_SIGKILL_GRACE_MS : HOST_KILL_GRACE_MS);

@@ -5,12 +5,11 @@
  * Import from here instead of re-declaring locally.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { isWindowsCmdCommandNotFound, resolveCliSpawnInvocation, terminateProcessTree } from "./processExecution";
+import { spawnAsync } from "./childProcessTree";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { containsSecretToken, redactSecretTokens } from "../../../shared/secretTokenShapes";
 import { existingFileMode, writeFileAtomic } from "../state/durableFile";
@@ -71,269 +70,18 @@ export function sleep(ms: number): Promise<void> {
 
 // ── Process helpers ────────────────────────────────────────────────
 
+export {
+  destroyChildProcessStreams,
+  signalChildProcessTree,
+  signalProcessGroup,
+  spawnAsync,
+  terminateChildProcessTree,
+  type SpawnAsyncResult,
+} from "./childProcessTree";
+
 /** Extract the first non-empty line from a string. */
 export function firstLine(text: string): string {
   return text.split(/\r?\n/)[0]?.trim() ?? "";
-}
-
-/**
- * `exitCode`/`signalCode` are part of the contract, not incidental: they are the
- * PID-reuse guard in `signalChildProcessTree`. A caller that hands over an
- * object without them would defeat that guard silently, so the type demands
- * them.
- */
-type KillableChildProcess = Pick<
-  ChildProcess,
-  "pid" | "kill" | "stdin" | "stdout" | "stderr" | "exitCode" | "signalCode"
->;
-
-function isValidPid(pid: number | null | undefined): pid is number {
-  return typeof pid === "number" && Number.isInteger(pid) && pid > 0;
-}
-
-/**
- * POSIX `kill(-pid, signal)` for the process group `pid` leads.
- *
- * `-1` is not a group: `kill(-1, …)` signals every process this user may
- * signal — the desktop, the brain, every agent, every terminal — and `-0` is
- * the caller's own group. A pid of 1 or 0 only reaches here from a test fake,
- * a stale ledger, or a parse bug, and each of those has ended every process
- * the developer owned elsewhere. So a pid below 2 (or not an integer) is
- * refused with the same ESRCH a group that already exited throws, which every
- * caller already handles by falling back to signalling the pid itself.
- */
-export function signalProcessGroup(
-  pid: number,
-  signal: NodeJS.Signals | 0,
-  kill: (pid: number, signal: NodeJS.Signals | 0) => unknown = process.kill.bind(process),
-): void {
-  if (!Number.isInteger(pid) || pid < 2) {
-    const error = new Error(`Refusing to signal process group ${pid}`) as NodeJS.ErrnoException;
-    error.code = "ESRCH";
-    throw error;
-  }
-  kill(-pid, signal);
-}
-
-export function destroyChildProcessStreams(child: Pick<KillableChildProcess, "stdin" | "stdout" | "stderr"> | null | undefined): void {
-  if (!child) return;
-  try {
-    child.stdin?.destroy();
-  } catch {
-    // ignore
-  }
-  try {
-    child.stdout?.destroy();
-  } catch {
-    // ignore
-  }
-  try {
-    child.stderr?.destroy();
-  } catch {
-    // ignore
-  }
-}
-
-/**
- * Signal a process tree instead of just the direct child.
- *
- * On Unix-like systems, the child is spawned into its own process group and we
- * signal the entire group. On Windows, `taskkill /T` is the closest equivalent.
- *
- * Windows note: `taskkill`'s exit code is not evidence that the tree died, in
- * either direction. Without `/F` it asks each window to close, so a windowless
- * console process reports 128 ("no running instance") while its children are
- * very much alive; a 0 only means the requests were dispatched. Treating 0 as
- * success used to skip the direct-child fallback entirely, and the fallback is
- * itself only a partial answer — `child.kill()` is `TerminateProcess` on the
- * leader alone and never touches descendants. So we always do both.
- *
- * The tree kill passes `/F` for EVERY signal, including SIGTERM. Deferring the
- * force to the caller's SIGKILL escalation cannot work: measured on Windows 11,
- * a non-forced `taskkill /PID <leader> /T` against a windowless console process
- * exits 128 and kills nothing, then `child.kill("SIGTERM")` — which is a plain
- * `TerminateProcess` on Windows, not a catchable signal — removes the leader.
- * By the time the escalation runs, `taskkill /PID <leader> /T /F` reports
- * `ERROR: The process "<pid>" not found.` and the descendants are unreachable
- * forever. Nothing is lost by forcing immediately, because the leader never had
- * a graceful path on Windows to begin with. This matches `terminateProcessTree`
- * in ./processExecution, which always forces for the same reason.
- *
- * An already-exited child is refused outright. This is the PID-reuse guard, not
- * an optimization: once Node reports `exitCode`/`signalCode` the pid has been
- * reaped and Windows recycles pids aggressively, so `taskkill /PID <pid> /T /F`
- * would force-kill whatever process now holds that number — and its whole tree.
- * The guard is unconditional rather than win32-only because `process.kill(-pid)`
- * against a recycled process group is the same hazard on POSIX; there is nothing
- * left to signal on either platform.
- */
-export function signalChildProcessTree(child: KillableChildProcess, signal: NodeJS.Signals): boolean {
-  // Coalesce through `?? null`: an ABSENT field means "not tracked", not
-  // "already exited". A bare `!== null` reads `undefined` as exited and refuses
-  // to kill, which silently leaks the whole tree — the exact failure this
-  // function exists to prevent, and the more dangerous direction of the two.
-  // Handles reach here through `as unknown as ChildProcess` casts that the type
-  // cannot police, so only an explicit non-null value counts as proof the pid
-  // was reaped.
-  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return false;
-  // The tree first, the child once `taskkill` is done, without blocking the
-  // event loop: the same Windows kill as `terminateProcessTree`.
-  if (process.platform === "win32") return terminateProcessTree(child, signal);
-  const pid = child.pid ?? null;
-
-  if (isValidPid(pid)) {
-    try {
-      signalProcessGroup(pid, signal);
-      return true;
-    } catch {
-      // fall through to direct child signaling
-    }
-  }
-
-  try {
-    if (child.kill(signal)) return true;
-  } catch {
-    // fall through to PID signaling below
-  }
-
-  if (isValidPid(pid)) {
-    try {
-      process.kill(pid, signal);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  return false;
-}
-
-/**
- * SIGTERM now, SIGKILL after `killAfterMs` if the child is still there.
- *
- * The delayed kill is safe against pid reuse because it re-reads the LIVE
- * `child` object: `signalChildProcessTree` refuses an exited child, so a child
- * that went away inside the grace window is never force-killed by pid — which
- * matters because 1.5s is ample time for Windows to hand that pid to someone
- * else. Callers that keep the returned timer should clear it on exit anyway, so
- * the timer does not hold the event loop open.
- */
-export function terminateChildProcessTree(
-  child: KillableChildProcess,
-  previousKillTimer: NodeJS.Timeout | null = null,
-  killAfterMs = 1_500,
-): NodeJS.Timeout {
-  if (previousKillTimer) {
-    clearTimeout(previousKillTimer);
-  }
-  signalChildProcessTree(child, "SIGTERM");
-  return setTimeout(() => {
-    signalChildProcessTree(child, "SIGKILL");
-  }, killAfterMs);
-}
-
-export type SpawnAsyncResult = {
-  /** Exit code, or null when the process never ran, was killed, or timed out. */
-  status: number | null;
-  stdout: string;
-  stderr: string;
-  /**
-   * Why `status` is null or the command was missing: the spawn error's message
-   * (with its code, e.g. ENOENT/EINVAL), a timeout, or cmd.exe's "not
-   * recognized" report. Absent on a normal exit.
-   */
-  error?: string;
-  /**
-   * The command does not exist: an ENOENT spawn error, or on Windows the
-   * `cmd.exe` wrapper's "is not recognized" exit (which otherwise looks like an
-   * ordinary exit 1).
-   */
-  notFound?: boolean;
-  timedOut?: boolean;
-};
-
-/** Spawn a child process and collect stdout/stderr with a timeout. */
-export function spawnAsync(
-  command: string,
-  args: string[],
-  opts?: { timeout?: number; maxOutputBytes?: number; cwd?: string; env?: NodeJS.ProcessEnv },
-): Promise<SpawnAsyncResult> {
-  return new Promise((resolve) => {
-    try {
-      const invocation = resolveCliSpawnInvocation(command, args, opts?.env);
-      const wrappedInCmd = invocation.command !== command && invocation.windowsVerbatimArguments === true;
-      const child = spawn(invocation.command, invocation.args, {
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-        windowsHide: true,
-        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
-        ...(opts?.env ? { env: opts.env } : {}),
-      });
-      let stdout = "";
-      let stderr = "";
-      const limit = opts?.maxOutputBytes ?? 10_000;
-      const timeoutMs = opts?.timeout ?? 5_000;
-      let timeoutHandle: NodeJS.Timeout | null = null;
-      let hardResolveHandle: NodeJS.Timeout | null = null;
-      let killEscalationHandle: NodeJS.Timeout | null = null;
-      let settled = false;
-      let timedOut = false;
-      const settle = (status: number | null, spawnError?: NodeJS.ErrnoException): void => {
-        if (settled) return;
-        settled = true;
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        if (hardResolveHandle) clearTimeout(hardResolveHandle);
-        if (killEscalationHandle) clearTimeout(killEscalationHandle);
-        destroyChildProcessStreams(child);
-        // A timed-out child is reported as null whatever it exited with: on
-        // Windows the tree kill makes it exit 1, which read as a real failure.
-        const result: SpawnAsyncResult = { status: timedOut ? null : status, stdout, stderr };
-        if (spawnError) {
-          result.error = describeSpawnError(spawnError);
-          if (spawnError.code === "ENOENT") result.notFound = true;
-        } else if (timedOut) {
-          result.timedOut = true;
-          result.error = `timed out after ${timeoutMs} ms`;
-        } else if (wrappedInCmd && isWindowsCmdCommandNotFound(status, stderr)) {
-          result.notFound = true;
-          result.error = stderr.trim().split(/\r?\n/)[0] ?? "command not found";
-        }
-        resolve(result);
-      };
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8").slice(0, Math.max(0, limit - stdout.length));
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8").slice(0, Math.max(0, limit - stderr.length));
-      });
-      child.once("error", (error: NodeJS.ErrnoException) => settle(null, error));
-      child.once("close", (code) => settle(code));
-      timeoutHandle = setTimeout(() => {
-        if (settled) return;
-        timedOut = true;
-        // Retain the SIGKILL escalation timer so we can clear it if the
-        // SIGTERM induces a clean exit before the kill window elapses.
-        killEscalationHandle = terminateChildProcessTree(child, null, 1_500);
-        hardResolveHandle = setTimeout(() => settle(null), 5_000);
-      }, timeoutMs);
-    } catch (error) {
-      const spawnError = error as NodeJS.ErrnoException;
-      resolve({
-        status: null,
-        stdout: "",
-        stderr: "",
-        error: describeSpawnError(spawnError),
-        ...(spawnError?.code === "ENOENT" ? { notFound: true } : {}),
-      });
-    }
-  });
-}
-
-function describeSpawnError(error: NodeJS.ErrnoException | null | undefined): string {
-  const message = error instanceof Error ? error.message : String(error ?? "spawn failed");
-  const code = typeof error?.code === "string" ? error.code : null;
-  return code && !message.includes(code) ? `${code}: ${message}` : message;
 }
 
 /** Resolve the absolute path of a command, or null if not found. */
@@ -419,7 +167,8 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
 /** Returns true if `candidate` is equal to or nested inside `root`. */
 export function isWithinDir(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  // Only a `..` segment leaves the root: a folder named `..tools` stays inside.
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 /**
@@ -537,7 +286,7 @@ export function isForeignUncPath(root: string, candidate: string): boolean {
   const resolved = path.win32.resolve(root, candidate);
   if (!isWindowsUncLikePath(resolved)) return false;
   const rel = path.win32.relative(path.win32.resolve(root).toLowerCase(), resolved.toLowerCase());
-  return rel.startsWith("..") || path.win32.isAbsolute(rel);
+  return rel === ".." || rel.startsWith("..\\") || path.win32.isAbsolute(rel);
 }
 
 /** The message `resolvePathWithinRoot` uses for a containment failure. */
@@ -931,10 +680,23 @@ export async function readAgentAccessibleFileBytes(args: {
   return readFileWithinRootSecure(root, absPath);
 }
 
+/** A file over the size a secure read allows. The message is the one callers have always matched. */
+export class FileTooLargeError extends Error {
+  constructor(readonly size: number) {
+    super(`File is too large (${size} bytes)`);
+    this.name = "FileTooLargeError";
+  }
+}
+
+/**
+ * Read a regular file inside `root`, refusing symlinks out of it and a path
+ * swapped during the open. `maxBytes` refuses a larger file with
+ * {@link FileTooLargeError}; `headBytes` reads only that many leading bytes.
+ */
 export function readFileWithinRootSecure(
   root: string,
   candidate: string,
-  options?: { maxBytes?: number },
+  options?: { maxBytes?: number; headBytes?: number },
 ): Buffer {
   let expectedPath: string;
   try {
@@ -954,7 +716,7 @@ export function readFileWithinRootSecure(
       throw new Error("Path is not a regular file");
     }
     if (options?.maxBytes != null && openStat.size > options.maxBytes) {
-      throw new Error(`File is too large (${openStat.size} bytes)`);
+      throw new FileTooLargeError(openStat.size);
     }
     const currentPath = resolvePathWithinRoot(root, expectedPath, { allowMissing: false });
     const currentStat = nonAsarFs.statSync(currentPath);
@@ -964,6 +726,11 @@ export function readFileWithinRootSecure(
     const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
     if (!sameDevice || openStat.ino !== currentStat.ino) {
       throw new Error("Path changed during open");
+    }
+    if (options?.headBytes != null) {
+      const head = Buffer.alloc(Math.min(options.headBytes, openStat.size));
+      const read = nonAsarFs.readSync(fd, head, 0, head.length, 0);
+      return head.subarray(0, read);
     }
     return nonAsarFs.readFileSync(fd);
   } finally {
@@ -1048,21 +815,57 @@ export function secureCopyFileIntoRoot(root: string, candidate: string, sourcePa
  * after another on purpose: parallel clones on one APFS volume serialize on its
  * catalog lock and measured slower than serial.
  */
-export async function secureCopyPathIntoRoot(root: string, candidate: string, sourcePath: string): Promise<string> {
-  const stat = await nonAsarFs.promises.stat(sourcePath);
-  if (stat.isDirectory()) {
+export async function secureCopyPathIntoRoot(
+  root: string,
+  candidate: string,
+  sourcePath: string,
+  options: { sourceRoot?: string; visitedDirs?: Set<string> } = {},
+): Promise<string> {
+  const lstat = await nonAsarFs.promises.lstat(sourcePath);
+  let effectiveSourcePath = sourcePath;
+  let effectiveStat = lstat;
+  if (lstat.isSymbolicLink()) {
+    // Reject symlinks that resolve outside `sourceRoot` (when provided) so a
+    // symlink inside a copied directory cannot exfiltrate files from outside
+    // the project root into the lane.
+    if (options.sourceRoot) {
+      effectiveSourcePath = resolvePathWithinRoot(options.sourceRoot, sourcePath, { allowMissing: false });
+    }
+    effectiveStat = await nonAsarFs.promises.stat(effectiveSourcePath);
+  }
+  if (effectiveStat.isDirectory()) {
+    const dirIdentity = `${effectiveStat.dev}:${effectiveStat.ino}`;
+    const visitedDirs = options.visitedDirs ?? new Set<string>();
+    if (visitedDirs.has(dirIdentity)) {
+      // Break symlink cycles instead of overflowing the call stack.
+      return secureMkdirWithinRoot(root, candidate);
+    }
     const targetPath = secureMkdirWithinRoot(root, candidate);
-    for (const entry of await nonAsarFs.promises.readdir(sourcePath, { withFileTypes: true })) {
-      await secureCopyPathIntoRoot(root, path.join(candidate, entry.name), path.join(sourcePath, entry.name));
+    visitedDirs.add(dirIdentity);
+    try {
+      for (const entry of await nonAsarFs.promises.readdir(effectiveSourcePath, { withFileTypes: true })) {
+        await secureCopyPathIntoRoot(
+          root,
+          path.join(candidate, entry.name),
+          path.join(effectiveSourcePath, entry.name),
+          { sourceRoot: options.sourceRoot, visitedDirs },
+        );
+      }
+    } finally {
+      visitedDirs.delete(dirIdentity);
     }
     return targetPath;
+  }
+  if (!effectiveStat.isFile()) {
+    // Skip sockets/FIFOs/devices rather than failing the copy.
+    return prepareMutationTargetWithinRoot(root, candidate).targetPath;
   }
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
   );
-  await nonAsarFs.promises.copyFile(sourcePath, tmpPath, nonAsarFs.constants.COPYFILE_FICLONE);
+  await nonAsarFs.promises.copyFile(effectiveSourcePath, tmpPath, nonAsarFs.constants.COPYFILE_FICLONE);
   try {
     // Checked again after the await: the parent chain may have changed meanwhile.
     const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);

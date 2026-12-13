@@ -19,6 +19,9 @@ import {
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
   runServiceCommandAsync,
+  runtimeServiceMutationRefusal,
+  runtimeServiceMutationsDisabled,
+  runtimeServiceMutationsDisabledByTestRunner,
   serviceManagerResultText,
   sleepSync,
   type ServiceManagerProcessResult,
@@ -50,6 +53,8 @@ import {
 } from "../services/sync/syncHostSingleton";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../desktop/src/shared/sentry/scrub";
 
 type LaunchdServiceManagerDeps = {
   command?: AdeServiceCommand;
@@ -356,6 +361,81 @@ function handoverFailure(
   };
 }
 
+export type LaunchdKickstartRestartResult = {
+  ok: boolean;
+  /** Launchd domain that accepted `kickstart -k` (e.g. `gui/501`), or null on failure. */
+  domain: string | null;
+  /** Launchctl error text when both `gui/<uid>` and `user/<uid>` failed. */
+  error: string | null;
+};
+
+const LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS = 10_000;
+
+/**
+ * Intentionally restarts a loaded launchd service immediately using
+ * `launchctl kickstart -k <domain>/<label>`.
+ *
+ * The plist keeps `<key>ThrottleInterval</key><integer>10</integer>` as
+ * crash-loop protection during `.app` swaps. Stopping the old brain and
+ * waiting for `KeepAlive` hits that 10s cooldown; `kickstart -k` stops any
+ * running instance and spawns the replacement immediately with zero cooldown
+ * while leaving `ThrottleInterval` intact for unexpected crashes.
+ */
+export function kickstartLaunchdServiceImmediate(
+  run: ServiceManagerSpawnSync = spawnSync,
+  options: { label?: string } = {},
+): LaunchdKickstartRestartResult {
+  // The default runner is the real `launchctl`: a test that forgot to inject
+  // its own fake must never restart the machine's service (see
+  // `runtimeServiceMutationsDisabled`).
+  if (run === spawnSync && runtimeServiceMutationsDisabled()) {
+    return { ok: false, domain: null, error: "disabled_in_test" };
+  }
+  const uid = currentUid();
+  const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
+  let firstError: string | null = null;
+  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+    const result = run("launchctl", ["kickstart", "-k", `${domain}/${label}`], { encoding: "utf8" });
+    if (result.status === 0) return { ok: true, domain, error: null };
+    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+  }
+  return { ok: false, domain: null, error: firstError };
+}
+
+/** Non-blocking variant of `kickstartLaunchdServiceImmediate` for callers on Electron's main thread. */
+export async function kickstartLaunchdServiceImmediateAsync(
+  options: {
+    label?: string;
+    timeoutMs?: number;
+    runAsync?: typeof runServiceCommandAsync;
+  } = {},
+): Promise<LaunchdKickstartRestartResult> {
+  if (!options.runAsync && runtimeServiceMutationsDisabled()) {
+    return { ok: false, domain: null, error: "disabled_in_test" };
+  }
+  const uid = currentUid();
+  const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
+  const timeoutMs = options.timeoutMs ?? LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS;
+  const runAsync = options.runAsync ?? runServiceCommandAsync;
+  let firstError: string | null = null;
+  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+    const result = await runAsync("launchctl", ["kickstart", "-k", `${domain}/${label}`], timeoutMs);
+    if (result.status === 0) return { ok: true, domain, error: null };
+    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+  }
+  return { ok: false, domain: null, error: firstError };
+}
+
+function captureLaunchdKickstartFallback(step: "install_fast_restart" | "install_post_load", detail: string | null): void {
+  const scrubbed = scrubFreeTextThenCut(detail ?? "launchctl kickstart -k failed", 200);
+  captureError(new Error(`launchd kickstart -k fallback (${step}): ${scrubbed}`), {
+    handled: true,
+    level: "warning",
+    fingerprint: ["service_manager", "launchd_kickstart_k_fallback", step],
+    tags: { area: "service_manager", platform: "darwin", step },
+  });
+}
+
 /**
  * Asks launchd to start the service now. `kickstart` without `-k` is a no-op
  * for a job that is already running, so this only ever starts a stopped one.
@@ -372,6 +452,10 @@ function handoverFailure(
  * launchd's reason instead of only "no replacement pid".
  */
 export function kickstartLaunchdService(run: ServiceManagerSpawnSync = spawnSync): string | null {
+  // The launchd watchdog legitimately calls this with
+  // ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1 (it may kickstart, never install), so
+  // only a test run refuses here.
+  if (run === spawnSync && runtimeServiceMutationsDisabledByTestRunner()) return "disabled_in_test";
   const uid = currentUid();
   // The job lands in the gui domain from a desktop session and in the user
   // domain from ssh; `getLoadedLaunchdState` reads the same pair. The gui
@@ -427,6 +511,12 @@ export async function installLaunchdService(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
   const servicePath = launchAgentPath(homeDir);
+  // A test run must not reach a supervised brain or the launch agent. Refuse
+  // before the entrypoint branch; the install hint alone is narrower (below).
+  // `process.env`, not `deps.env`: the check is about this process.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabledByTestRunner()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: servicePath });
+  }
   const command = deps.command ?? resolveAdeServeCommand();
   const adeHome = command.env?.ADE_HOME?.trim() || env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
   const socketPath = path.join(adeHome, "sock", "ade.sock");
@@ -446,6 +536,12 @@ export async function installLaunchdService(
       platform: "darwin",
     });
     if (underEntrypoint) return underEntrypoint;
+  }
+  // The install hint is about the machine's launch agent. Everything below
+  // writes and reloads it, so a process told not to manage a login service
+  // stops here; the entrypoint branch above never touches launchd.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: servicePath });
   }
   fs.mkdirSync(path.dirname(servicePath), { recursive: true });
   const plist = renderLaunchdPlist(command, homeDir);
@@ -589,45 +685,102 @@ export async function installLaunchdService(
   if (!plistUnchanged) {
     fs.writeFileSync(servicePath, plist, "utf8");
   }
-  run("launchctl", ["unload", servicePath], { stdio: "ignore" });
-  // launchctl unload does not reliably terminate a wedged child, and an
-  // orphaned brain keeps the channel socket and sync lock hostage. Reap the
-  // previous service child plus any stale same-channel serve processes
-  // before loading the replacement.
-  await terminatePidGracefullyAsync(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
-  // Scanned again rather than reusing the list above: a POSIX kill has no
-  // identity check, and a pid from before the stops may name another process
-  // by now. A failed scan is not "nothing to reap"; on macOS `ps` is part of
-  // the base system, so a failure here means the host is broken in a way this
-  // install cannot repair. Reaping nothing preserves the pre-existing behaviour.
-  // This scan ran after the refusal, so a brain it finds that the refusal did
-  // not see (the first scan failed, or the brain started since) is checked here.
-  const staleScan = listStaleChannelServePids(run, staleMatch, "darwin");
-  const reapable = withoutOwnAncestors(staleScan.ok ? staleScan.pids : [], {
-    env,
-    run,
-    platform: "darwin",
-    currentPid: deps.currentPid,
-    parentPid: deps.parentPid,
-  });
-  for (const pid of reapable) {
-    await terminatePidGracefullyAsync(pid, launchdTerminateDeps(deps.terminateDeps, socketPath));
+  const reapStaleSiblings = async (extraExcludePids: readonly number[] = []): Promise<void> => {
+    // Scanned again rather than reusing the list above: a POSIX kill has no
+    // identity check, and a pid from before the stops may name another process
+    // by now. A failed scan is not "nothing to reap"; on macOS `ps` is part of
+    // the base system, so a failure here means the host is broken in a way this
+    // install cannot repair. Reaping nothing preserves the pre-existing behaviour.
+    // This scan ran after the refusal, so a brain it finds that the refusal did
+    // not see (the first scan failed, or the brain started since) is checked here.
+    const scanMatch = extraExcludePids.length > 0
+      ? { ...staleMatch, excludePids: [...staleMatch.excludePids, ...extraExcludePids] }
+      : staleMatch;
+    const staleScan = listStaleChannelServePids(run, scanMatch, "darwin");
+    const reapable = withoutOwnAncestors(staleScan.ok ? staleScan.pids : [], {
+      env,
+      run,
+      platform: "darwin",
+      currentPid: deps.currentPid,
+      parentPid: deps.parentPid,
+    });
+    for (const pid of reapable) {
+      await terminatePidGracefullyAsync(pid, launchdTerminateDeps(deps.terminateDeps, socketPath));
+    }
+  };
+
+  let kickstartError: string | null = null;
+  let kickstartMode: ServiceManagerResult["kickstartMode"] = undefined;
+  let usedFastKickstartRestart = false;
+
+  if (plistUnchanged && loaded != null && (forceRestart || !loaded.running)) {
+    // Intentional restart (or waking a loaded-but-stopped job) when the plist
+    // is unchanged:
+    // 1. Stop the previous service child gracefully FIRST (`SIGTERM` -> grace
+    //    -> `SIGKILL`) so an active Brain runs its planned-stop hook (chat
+    //    recovery / DB flush) and a wedged child cannot keep the socket hostage.
+    // 2. Check whether launchd KeepAlive already spawned a distinct replacement
+    //    PID BEFORE reaping stale siblings so we exclude that replacement PID
+    //    from the stale scan instead of killing it again.
+    // 3. If launchd KeepAlive did not already spawn a distinct replacement PID
+    //    (e.g. launchd is holding its 10s `ThrottleInterval` cooldown or the
+    //    job was stopped), call `launchctl kickstart -k` to bypass the cooldown
+    //    immediately without unload/bootstrap churn.
+    await terminatePidGracefullyAsync(loaded.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
+    const afterStop = getLoadedLaunchdState(run);
+    const alreadyRespawned = afterStop?.running === true
+      && afterStop.pid != null
+      && afterStop.pid !== loaded.pid;
+    await reapStaleSiblings(alreadyRespawned && afterStop.pid != null ? [afterStop.pid] : []);
+    if (alreadyRespawned) {
+      usedFastKickstartRestart = true;
+    } else {
+      const immediate = kickstartLaunchdServiceImmediate(run);
+      if (immediate.ok) {
+        usedFastKickstartRestart = true;
+        kickstartMode = "kickstart_k";
+      } else {
+        kickstartMode = "kickstart_k_fallback";
+        captureLaunchdKickstartFallback("install_fast_restart", immediate.error);
+      }
+    }
   }
-  let load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
-  if (!load.ok) {
-    // A bootout launchd has not finished tearing down refuses the same label
-    // for a moment; one retry covers it without hiding a job that never loads.
-    await sleep(LAUNCHD_REGISTER_RETRY_MS);
-    load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+
+  if (!usedFastKickstartRestart) {
+    run("launchctl", ["unload", servicePath], { stdio: "ignore" });
+    // launchctl unload does not reliably terminate a wedged child, and an
+    // orphaned brain keeps the channel socket and sync lock hostage. Reap the
+    // previous service child plus any stale same-channel serve processes
+    // before loading the replacement.
+    await terminatePidGracefullyAsync(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
+    await reapStaleSiblings();
+    let load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+    if (!load.ok) {
+      // A bootout launchd has not finished tearing down refuses the same label
+      // for a moment; one retry covers it without hiding a job that never loads.
+      await sleep(LAUNCHD_REGISTER_RETRY_MS);
+      load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+    }
+    if (!load.ok) {
+      return handoverFailure(
+        servicePath,
+        "launchd_register",
+        `launchd did not register the ${BRAND.NAME} background service. ${load.detail}`,
+      );
+    }
+    if (forceRestart || loaded?.running === true) {
+      const immediate = kickstartLaunchdServiceImmediate(run);
+      if (immediate.ok) {
+        kickstartMode ??= "kickstart_k";
+      } else {
+        kickstartMode = "kickstart_k_fallback";
+        captureLaunchdKickstartFallback("install_post_load", immediate.error);
+        kickstartError = kickstartLaunchdService(run) ?? immediate.error;
+      }
+    } else {
+      kickstartError = kickstartLaunchdService(run);
+    }
   }
-  if (!load.ok) {
-    return handoverFailure(
-      servicePath,
-      "launchd_register",
-      `launchd did not register the ${BRAND.NAME} background service. ${load.detail}`,
-    );
-  }
-  const kickstartError = kickstartLaunchdService(run);
   const oldPid = loaded?.pid ?? null;
   // A fresh full budget: the young-brain wait above may have spent all of its
   // own, and the real handover is the one whose outcome decides whether this
@@ -673,6 +826,7 @@ export async function installLaunchdService(
         ok: true,
         starting: true,
         restarted: true,
+        ...(kickstartMode ? { kickstartMode } : {}),
         serviceName: ADE_RUNTIME_SERVICE_NAME,
         action: "install",
         path: servicePath,
@@ -696,6 +850,7 @@ export async function installLaunchdService(
   return {
     ok: true,
     restarted: true,
+    ...(kickstartMode ? { kickstartMode } : {}),
     serviceName: ADE_RUNTIME_SERVICE_NAME,
     action: "install",
     path: servicePath,
@@ -732,6 +887,11 @@ export function uninstallLaunchdService(deps: LaunchdServiceUninstallDeps = {}):
   const run = deps.spawnSync ?? spawnSync;
   const env = deps.env ?? process.env;
   const servicePath = launchAgentPath(deps.homeDir);
+  // Boots the service out of launchd. A caller that did not inject a runner
+  // must not do that from a test (or from a process told not to manage it).
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "uninstall", path: servicePath });
+  }
   const loaded = getLoadedLaunchdState(run);
   const selfBlock = refuseSelfServiceMutation({
     action: "uninstall",

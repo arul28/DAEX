@@ -11,6 +11,13 @@ import { createAccountVaultStore, type AccountVaultRelay } from "../account/acco
 import type { RemoteMcpHttpRequest } from "./remoteMcpHttp";
 import { createRunSlots } from "./remoteMcpRunSlots";
 import { createRemoteMcpService } from "./remoteMcpService";
+import {
+  configureMcpEventHubStorage,
+  flushMcpEventHubToDisk,
+  mcpHubCovers,
+  noteChatEventForMcp,
+  readMcpHub,
+} from "./remoteMcpEventHub";
 
 /**
  * Signing an MCP app in with the person's ADE account, through the service's
@@ -461,6 +468,250 @@ describe("ADE MCP across the account's computers", () => {
     const catalog = await mcp(mini, token, { method: "resources/read", params: { uri: "ade://commands" } });
     expect(catalog.body?.error?.message).toContain("reaches only Test Mac");
     expect((await mcp(mini, token, { method: "prompts/list" })).body?.result.prompts).toEqual([]);
+  });
+
+  it("answers 503 with vault_unavailable failover header instead of 401 when the vault cannot sync on a token miss", async () => {
+    const account = fakeAccountRelay();
+    const studio = await makeService(account);
+    const key = await accountKeyOf(studio);
+    const { token } = studio.createToken({ label: "Grok Bot", scope: "write" });
+    await studio.vault.sync();
+    // Break studio's vault relay and try an unseen valid-prefix token on studio (already serving account mount).
+    const unseen = `ade_mcp_${randomBytes(32).toString("base64url")}`;
+    const originalGet = account.vaultRelay.getAccountVault;
+    account.vaultRelay.getAccountVault = async () => { throw new Error("relay timeout"); };
+    try {
+      const response = await studio.handleHttp({
+        method: "POST",
+        path: "/mcp",
+        headers: { "content-type": "application/json", authorization: `Bearer ${unseen}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        mount: { kind: "account", key },
+      });
+      expect(response.status).toBe(503);
+      expect(response.headers["x-ade-mcp-undelivered"]).toBe("vault_unavailable");
+    } finally {
+      account.vaultRelay.getAccountVault = originalGet;
+    }
+    // Verify a genuinely revoked token still answers 401 once the vault is healthy.
+    await studio.vault.sync();
+    expect(studio.removeConnection({ id: (await studio.getStatus()).connections[0]!.id }).removed).toBe(true);
+    const revoked = await studio.handleHttp({
+      method: "POST",
+      path: "/mcp",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      mount: { kind: "account", key },
+    });
+    expect(revoked.status).toBe(401);
+  });
+
+  it("keeps stateless events_poll(since) byte-identical across unrelated chat activity and rejects since+cursor together", async () => {
+    const account = fakeAccountRelay();
+    const studio = await makeService(account);
+    const key = await accountKeyOf(studio);
+    const { token } = studio.createToken({ label: "Poller", scope: "read" });
+    const since = new Date(Date.now() - 1_000).toISOString();
+
+    const first = await mcp(studio, token, {
+      method: "tools/call",
+      params: { name: "events_poll", arguments: { session: "watched-chat", since } },
+    }, key);
+    expect(first.status).toBe(200);
+    expect(first.body?.result.isError).toBe(false);
+    expect(first.body?.result.structuredContent.cursor).toBeUndefined();
+
+    // Emit an unrelated event on another chat: the watched poll must remain byte-identical.
+    noteChatEventForMcp("proj-other", {
+      sessionId: "unrelated-chat",
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      event: { type: "done", status: "completed", turnId: "t-other" },
+    });
+    const second = await mcp(studio, token, {
+      method: "tools/call",
+      params: { name: "events_poll", arguments: { session: "watched-chat", since } },
+    }, key);
+    expect(second.body?.result).toEqual(first.body?.result);
+
+    // Emit a matching event on the watched chat: eventId appears in both structuredContent and text.
+    noteChatEventForMcp("proj-watched", {
+      sessionId: "watched-chat",
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      event: { type: "done", status: "completed", turnId: "t-1" },
+    });
+    const third = await mcp(studio, token, {
+      method: "tools/call",
+      params: { name: "events_poll", arguments: { session: "watched-chat", since } },
+    }, key);
+    const events = third.body?.result.structuredContent.events as Array<{ eventId: string }>;
+    expect(events).toHaveLength(1);
+    expect(events[0]?.eventId).toMatch(/^evt_/);
+    expect(third.body?.result.content[0]?.text).toContain(`[${events[0]!.eventId}]`);
+
+    // Passing both since and cursor is refused cleanly.
+    const both = await mcp(studio, token, {
+      method: "tools/call",
+      params: { name: "events_poll", arguments: { since, cursor: "ade1_e30" } },
+    }, key);
+    expect(both.body?.result.isError).toBe(true);
+  });
+
+  it("requires machine on multi-machine account calls, hides offline machines by default, and hoists --machine in daex args", async () => {
+    const account = fakeAccountRelay();
+    const forwarded: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const relayFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.startsWith(RELAY)) return await fetch(input, init);
+      forwarded.push((JSON.parse(String(init?.body)) as { params: (typeof forwarded)[number] }).params);
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } });
+    }) as typeof fetch;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-multi-"));
+    tempDirs.push(dir);
+    const stores = { adeDir: dir, getAccountUserId: () => OWNER, getDeviceId: () => MACHINE_KEY };
+    const vault = createAccountVaultStore({ ...stores, relay: account.vaultRelay });
+    const settings = createAccountSettingsStore({ ...stores, relay: account.settingsRelay });
+    const studio = createRemoteMcpService({
+      legacyStorePath: path.join(dir, "remote-mcp.json"),
+      activityPath: path.join(dir, "activity.jsonl"),
+      machineName: () => "Mac Studio",
+      listProjects: () => [],
+      account: {
+        signedIn: () => ({ userId: OWNER, email: "owner@example.com", name: null }),
+        oauth: () => ({ issuer, clientId: CLIENT_ID }),
+        attestation: () => ({ issuer, jwksUrl: `${issuer}/jwks`, oauthClientId: CLIENT_ID }),
+      },
+      vault,
+      settings,
+      listAccountMachines: async () => [
+        { machineKey: MACHINE_KEY, name: "Mac Studio", online: true },
+        { machineKey: SECOND.machineKey, name: SECOND.name, online: true },
+        { machineKey: "f".repeat(32), name: "Managed's Virtual Machine", online: false },
+      ],
+      fetchImpl: relayFetch,
+    });
+    studio.attachRelayEndpoint(() => ({ relayUrl: RELAY, machineKey: MACHINE_KEY, endpointKey: ENDPOINT_KEY, connected: true }));
+    await studio.setEnabled({ enabled: true });
+    const mini = await makeService(account, SECOND);
+    await mini.settings.sync();
+    await settings.sync();
+    const key = await accountKeyOf(Object.assign(studio, { vault, settings }));
+    const { token } = studio.createToken({ label: "Bot", scope: "write" });
+
+    // machines_list hides offline machines by default and reports hiddenOffline.
+    const listedDefault = await mcp(Object.assign(studio, { vault, settings }), token, {
+      method: "tools/call",
+      params: { name: "machines_list", arguments: {} },
+    }, key);
+    expect(listedDefault.body?.result.structuredContent.machines).toHaveLength(2);
+    expect(listedDefault.body?.result.structuredContent.hiddenOffline).toBe(1);
+    const listedAll = await mcp(Object.assign(studio, { vault, settings }), token, {
+      method: "tools/call",
+      params: { name: "machines_list", arguments: { include_offline: true } },
+    }, key);
+    expect(listedAll.body?.result.structuredContent.machines).toHaveLength(3);
+
+    // Machine-specific tool without `machine` is refused when multiple machines are online.
+    const ambiguous = await mcp(Object.assign(studio, { vault, settings }), token, {
+      method: "tools/call",
+      params: { name: "projects_list", arguments: {} },
+    }, key);
+    expect(ambiguous.body?.result.isError).toBe(true);
+    expect(ambiguous.body?.result.content[0]?.text).toContain("needs `machine`");
+
+    // Passing `--machine "Mac mini"` inside `daex` args hoists to MCP forwarding without bouncing.
+    const hoisted = await mcp(Object.assign(studio, { vault, settings }), token, {
+      method: "tools/call",
+      params: { name: "daex", arguments: { args: ["chat", "models", "--machine", SECOND.name, "--text"] } },
+    }, key);
+    expect(hoisted.body?.result.isError).not.toBe(true);
+    expect(forwarded).toEqual([{ name: "ade", arguments: { args: ["chat", "models", "--text"] } }]);
+  });
+
+  it("saves and clears an owner-configured bearer push webhook without exposing the secret", async () => {
+    const account = fakeAccountRelay();
+    const studio = await makeService(account);
+    const { connection } = studio.createToken({ label: "Grok Bot", scope: "write" });
+
+    const bearerFixture = "test-token-0000";
+    const saved = studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      secret: bearerFixture,
+    });
+    expect(saved.webhook).toEqual({
+      url: "https://hooks.example.com/daex",
+      host: "hooks.example.com",
+      authMode: "bearer",
+      hasSecret: true,
+      failingSince: null,
+    });
+    const status = await studio.getStatus();
+    expect(JSON.stringify(status)).not.toContain(bearerFixture);
+    expect(status.connections[0]?.webhook?.host).toBe("hooks.example.com");
+
+    const cleared = studio.setConnectionWebhook({ id: connection.id, url: null });
+    expect(cleared.webhook).toBeNull();
+
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+      secret: "bad\r\nX-Injected: 1",
+    })).toThrow(/printable ASCII/i);
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+      secret: "token with spaces",
+    })).toThrow(/printable ASCII/i);
+  });
+
+  it("persists hub events across clean restarts, flags gaps after unclean crashes, and isolates ADE homes", () => {
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-hub-a-"));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-hub-b-"));
+    tempDirs.push(dirA, dirB);
+    const fileA = path.join(dirA, "events.json");
+    const fileB = path.join(dirB, "events.json");
+
+    try {
+      configureMcpEventHubStorage(fileA);
+      const startedAt = Date.now() - 10_000;
+      noteChatEventForMcp("proj_hub_a", {
+        sessionId: "sess_hub_a",
+        sequence: 1,
+        timestamp: new Date(startedAt + 2_000).toISOString(),
+        event: { type: "done", status: "completed", turnId: "t_a" },
+      });
+      flushMcpEventHubToDisk();
+
+      // Switching to home B isolates memory and does not leak home A's events.
+      configureMcpEventHubStorage(fileB);
+      const homeBEvents = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.projectId === "proj_hub_a", max: 10 });
+      expect(homeBEvents.entries).toHaveLength(0);
+
+      // Reloading clean-shutdown home A preserves the event and keeps full coverage for the previous run.
+      const savedClean = JSON.parse(fs.readFileSync(fileA, "utf8")) as { startedAt: number; savedAt: number };
+      const inRunAt = Math.max(savedClean.startedAt, savedClean.savedAt - 1);
+      configureMcpEventHubStorage(fileA);
+      const cleanReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
+      expect(cleanReload.entries.length).toBeGreaterThanOrEqual(1);
+      expect(mcpHubCovers(inRunAt)).toBe(true);
+
+      // Switch away first so flushing fileA doesn't overwrite our simulated crash file, then mark cleanShutdown: false.
+      configureMcpEventHubStorage(fileB);
+      const raw = JSON.parse(fs.readFileSync(fileA, "utf8")) as Record<string, unknown>;
+      const crashSavedAt = Math.max(inRunAt + 100, Date.now());
+      fs.writeFileSync(fileA, JSON.stringify({ ...raw, cleanShutdown: false, savedAt: crashSavedAt }), "utf8");
+      configureMcpEventHubStorage(fileA);
+      const crashReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
+      expect(crashReload.entries.length).toBeGreaterThanOrEqual(1);
+      expect(mcpHubCovers(inRunAt)).toBe(false);
+      expect(mcpHubCovers(crashSavedAt + 1)).toBe(true);
+    } finally {
+      configureMcpEventHubStorage(null);
+    }
   });
 });
 

@@ -1,6 +1,6 @@
 // Release-time Sentry steps for the desktop app and the brain:
 //
-//   upload      --version <v> --dist <win-x64|mac-arm64|mac-x64|linux-x64|linux-arm64>
+//   upload      --version <v> --dist <shared|win-x64|mac-arm64|mac-x64|linux-x64|linux-arm64>
 //               [--dir <path>]
 //               Creates release ade@<v> in ade-desktop and ade-brain and uploads
 //               the debug-ID source maps from apps/desktop/dist and
@@ -15,6 +15,9 @@
 // that into apps/desktop and apps/ade-cli package.json (set-release-version.mjs),
 // which is what app.getVersion() and the brain's __ADE_VERSION__ report, so
 // `ade@<v>` matches sentryReleaseName() at runtime. dist matches sentryDist().
+// `--dist shared` uploads without a dist: the desktop and brain JS of a release
+// is built once (release-core.yml build-js-layers) and is the same bytes on
+// every platform, so its maps pair with every platform's events by debug ID.
 //
 // Skips with a log line when SENTRY_AUTH_TOKEN is empty, and never exits
 // non-zero: a Sentry outage must not fail a release.
@@ -35,7 +38,7 @@ import {
 } from "./sentry-cli.mjs";
 
 const PROJECTS = SOURCE_MAP_TARGETS.map((target) => target.project);
-const DISTS = new Set(["win-x64", "mac-arm64", "mac-x64", "linux-x64", "linux-arm64"]);
+const DISTS = new Set(["shared", "win-x64", "mac-arm64", "mac-x64", "linux-x64", "linux-arm64"]);
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -106,7 +109,7 @@ function upload(release, version, dist, dir) {
         "--org", SENTRY_ORG,
         "--project", target.project,
         "--release", release,
-        "--dist", dist,
+        ...(dist === "shared" ? [] : ["--dist", dist]),
         ...dirs,
       ],
       `source map upload for ${target.project}`,

@@ -71,9 +71,9 @@ async function resolveSeaNodeBinaryForHostBuild(target) {
   if (await isSeaCapableNodeBinary(process.execPath)) return null;
   if (process.env.ADE_RUNTIME_DISABLE_NODE_DOWNLOAD === "1") {
     throw new Error(
-      "This local source build needs to create ADE's bundled runtime helper, but this machine's Node install " +
+      "This local source build needs to create DAEX's standalone runtime helper, but this machine's Node install " +
         `cannot build it (${process.execPath}) and automatic helper-tool download is disabled. ` +
-        "This does not affect people downloading ADE releases; release downloads already include the helper."
+        "This does not affect people downloading DAEX releases; release builds publish standalone runtime assets on GitHub.",
     );
   }
   return downloadOfficialNodeBinaryForHost(target);
@@ -226,9 +226,9 @@ async function buildHostArtifactsIfNeeded() {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(
       `[runtime-resources] Failed to build host runtime artifacts for ${target}. ` +
-        "This only affects local source builds; ADE release downloads already include these files. " +
+        "This only affects local source builds (and Linux AppImage packaging); release downloads publish standalone runtime assets on GitHub. " +
         "Provide prebuilt runtime artifacts, or allow the script to download the official build helper. " +
-        `Original error: ${message}`
+        `Original error: ${message}`,
     );
   }
   if (stdout) process.stdout.write(stdout);
@@ -275,9 +275,9 @@ async function main() {
     throw new Error(
       "[runtime-resources] Missing remote ADE runtime artifact(s):\n" +
         `${formatMissing(missing)}\n` +
-        "\nThis only affects local source builds; ADE release downloads already include these files. " +
+        "\nThis only affects local source builds (and Linux AppImage packaging); release builds publish standalone runtime assets on GitHub. " +
         "For local packaging, point ADE_RUNTIME_ARTIFACTS_DIR at the CI runtime artifacts, or run the " +
-        "runtime-binary workflow and download the `ade-runtime-*` artifacts before packaging."
+        "runtime-binary workflow and download the `ade-runtime-*` artifacts before packaging.",
     );
   }
 

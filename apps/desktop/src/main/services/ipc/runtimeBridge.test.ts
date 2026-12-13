@@ -222,7 +222,7 @@ function eventForSender(nextSender = sender()) {
   // fake events stand for the main window's frame. Follow the renderer URL the
   // trust helper will accept in this environment (tests set the dev URL).
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  const url = devServerUrl ? `${new URL(devServerUrl).origin}/` : "file:///tmp/ade/renderer/index.html";
+  const url = devServerUrl ? `${new URL(devServerUrl).origin}/` : "daex-ui://app/index.html";
   return {
     sender: nextSender,
     senderFrame: { url },
@@ -896,8 +896,8 @@ describe("registerRuntimeBridge", () => {
         timestamp: "2026-08-01T00:00:00.000Z",
         category: "pty" as const,
         payload: {
-          type: "pty_data",
-          event: { ptyId: "pty-1", sessionId: "session-1", data: "out" },
+          type: "pty_exit",
+          event: { ptyId: "pty-1", sessionId: "session-1", exitCode: 0 },
         },
       };
     }
@@ -1753,7 +1753,7 @@ describe("registerRuntimeBridge", () => {
     expect(remoteStreamEventsForTargetMock.mock.calls[0]?.slice(0, 3)).toEqual([
       target,
       "project-1",
-      {},
+      { ptyDataIds: [] },
     ]);
     expect(remoteSubscribeEventsForTargetMock.mock.calls[0]?.slice(0, 3)).toEqual([
       target,
@@ -2064,8 +2064,11 @@ describe("registerRuntimeBridge", () => {
     const secondConnect = new Promise<ConnectResult>((resolve) => {
       resolveSecond = resolve;
     });
+    const targetB: RemoteRuntimeTarget = { ...target, id: "target-2", name: "Remote B" };
     const bindRemoteProject = vi.fn();
-    remoteRegistryGetMock.mockReturnValue(target);
+    remoteRegistryGetMock.mockImplementation((id: string) =>
+      id === "target-1" ? target : id === "target-2" ? targetB : null,
+    );
     remoteConnectMock
       .mockReturnValueOnce(firstConnect)
       .mockReturnValueOnce(secondConnect);
@@ -2081,12 +2084,12 @@ describe("registerRuntimeBridge", () => {
       projectId: "project-a",
     }) as Promise<OpenProjectBinding & { kind: "remote" }>;
     const second = handler(eventForSender(sender(303)), {
-      id: "target-1",
+      id: "target-2",
       projectId: "project-b",
     }) as Promise<OpenProjectBinding & { kind: "remote" }>;
 
     resolveSecond({
-      target,
+      target: targetB,
       arch: "darwin-arm64",
       version: "1.0.0",
       projects: [projectB],

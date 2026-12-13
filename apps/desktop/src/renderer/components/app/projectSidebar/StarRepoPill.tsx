@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Star } from "@phosphor-icons/react";
 import { Banner } from "../../ui/notice";
 import { rootAppStoreApi, useRootAppStore } from "../../../state/appStore";
@@ -8,9 +8,11 @@ import {
   ADE_GITHUB_REPO_URL,
   STAR_PILL_SCHEDULE,
   STAR_PILL_SNOOZE_MESSAGES,
+  getStarPillRecentErrorAt,
   isStarCheckDue,
   isStarPillVisible,
   starPillShowing,
+  subscribeStarPillRecentError,
 } from "../../../lib/starPill";
 import { captureStarPromptAnalytics } from "../../../lib/starPillActivity";
 import { isInvitePillVisible, useInvitePillPrefs } from "../../../lib/invitePill";
@@ -44,9 +46,14 @@ async function readStarState(pin: OpenProjectBinding | null): Promise<GitHubRepo
  */
 export function StarRepoPill() {
   const prefs = useRootAppStore((s) => s.starPill);
+  const lastErrorAt = useSyncExternalStore(
+    subscribeStarPillRecentError,
+    getStarPillRecentErrorAt,
+    () => null,
+  );
   const inviteUp = isInvitePillVisible(useInvitePillPrefs(), useCloudAccount());
   const tourOpen = useTourOpen();
-  const visible = !tourOpen && !inviteUp && isStarPillVisible(prefs);
+  const visible = !tourOpen && !inviteUp && isStarPillVisible(prefs, Date.now(), lastErrorAt);
   const showing = starPillShowing(prefs);
   const reducedMotion = usePrefersReducedMotion();
   const [thanks, setThanks] = useState<ThanksPhase>("none");

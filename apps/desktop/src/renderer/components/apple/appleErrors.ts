@@ -34,12 +34,15 @@ import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
  * `String(error)` never reaches JSX from anywhere in the pane.
  */
 
-export type AppleErrorAction = "start" | "reconnect" | "reinstall";
+export type AppleErrorAction = "start" | "reconnect" | "reinstall" | "wake";
 
 export type AppleErrorDescription = {
   sentence: string;
   detail: string;
   action?: AppleErrorAction;
+  wakeRefused?: boolean;
+  /** Calm non-error notice (e.g. a sleeping cloud computer): render without red error chrome or Report. */
+  notice?: boolean;
 };
 
 export const APPLE_GENERIC_ERROR_SENTENCE = "Something went wrong with the simulator.";
@@ -78,6 +81,7 @@ type Rule = {
   test: (haystack: string) => boolean;
   sentence: string;
   action?: AppleErrorAction;
+  notice?: boolean;
 };
 
 const includes = (needle: string) => (haystack: string) => haystack.includes(needle);
@@ -88,6 +92,19 @@ const matches = (pattern: RegExp) => (haystack: string) => pattern.test(haystack
  * "Device not booted" answer must not read as the helper being missing.
  */
 const RULES: readonly Rule[] = [
+  // A sleeping cloud computer or remote connect backoff is a calm state, not a red simulator error.
+  {
+    test: matches(/the computer is asleep/i),
+    sentence: "This lane's computer is asleep.",
+    action: "wake",
+    notice: true,
+  },
+  {
+    test: matches(/REMOTE_CONNECT_BACKOFF|service connection failed recently/i),
+    sentence: "Waiting to reconnect to this computer.",
+    action: "reconnect",
+    notice: true,
+  },
   {
     // The browser's own wording for a fetch that never got an HTTP answer:
     // connection refused, a CORS preflight the helper did not answer, or a
@@ -95,6 +112,13 @@ const RULES: readonly Rule[] = [
     test: (h) => /failed to fetch|networkerror when attempting to fetch|load failed|ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(h),
     sentence: "Could not connect to the video stream.",
     action: "reconnect",
+  },
+  // The account's cloud iPhone is taken by another run. Say so in words a
+  // person can act on, never the `devices use ios@<Mac>` command it came with.
+  {
+    test: matches(/\bcloud iPhone\b[^.]*(?:is already running|is in use|already in use|is busy)/i),
+    sentence: "Another cloud iPhone is in use. Try again in a few minutes, or use your Mac.",
+    notice: true,
   },
   // The preload refuses a change while the project tab is switching, because
   // the project it was meant for is ambiguous. Nothing is wrong with the device.
@@ -172,6 +196,15 @@ export function isAppleDeviceOffError(error: unknown): boolean {
   return `${codeOf(error)} ${rawMessage(error)}`.includes(APPLE_DEVICE_OFF_CODE);
 }
 
+export const APPLE_WAKE_REFUSAL_CODE = "APPLE_WAKE_REFUSAL" as const;
+
+/** Structured wake refusal whose server sentence should render verbatim in the status strip. */
+export function makeAppleWakeRefusalError(message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = APPLE_WAKE_REFUSAL_CODE;
+  return err;
+}
+
 /**
  * One sentence for the strip, the raw text for `Details`, and the button that
  * would help. Never throws and never returns an empty sentence.
@@ -179,10 +212,19 @@ export function isAppleDeviceOffError(error: unknown): boolean {
 export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
   const stripped = stripIpcPrefix(detail);
-  const haystack = `${codeOf(error)} ${stripped}`;
+  const code = codeOf(error);
+  if (code === APPLE_WAKE_REFUSAL_CODE) {
+    return { sentence: stripped || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
+  }
+  const haystack = `${code} ${stripped}`;
   for (const rule of RULES) {
     if (rule.test(haystack)) {
-      return { sentence: rule.sentence, detail, ...(rule.action ? { action: rule.action } : {}) };
+      return {
+        sentence: rule.sentence,
+        detail,
+        ...(rule.action ? { action: rule.action } : {}),
+        ...(rule.notice ? { notice: true } : {}),
+      };
     }
   }
   return { sentence: APPLE_GENERIC_ERROR_SENTENCE, detail };

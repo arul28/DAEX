@@ -783,6 +783,10 @@ function buildInventory(args: {
       descriptor.openCodeModelId = mid;
       descriptor.providerModelId = `${providerId}/${mid}`;
       if (Object.keys(variants.variantKeys).length) descriptor.openCodeVariantKeys = variants.variantKeys;
+      if (Array.isArray(model.capabilities?.input)) {
+        const input = model.capabilities.input;
+        descriptor.openCodeMediaInput = (["audio", "video", "pdf"] as const).filter((kind) => input.includes(kind));
+      }
       if (fastRoutes) descriptor.openCodeFast = fastRoutes;
       // The price lets a background helper pick the cheapest model on the same
       // upstream (`cheaperSameRouteModelId`). A free model keeps none: its

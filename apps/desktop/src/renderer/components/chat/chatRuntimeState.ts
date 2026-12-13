@@ -10,7 +10,7 @@ import type {
 } from "../../../shared/types";
 import { foldedOverAppends } from "../../../shared/chatHistoryMerge";
 import { isSettledSteerDeliveryState } from "../../../shared/chatTranscript";
-import { applySteerOrder, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { applySteerOrder, steerNoticeMovesSteer, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import { derivePendingInputRequests, type DerivedPendingInput } from "./pendingInput";
 import { parseThreadReviewBlock, threadReviewCountLabel } from "../../../shared/threadComments";
 
@@ -140,6 +140,10 @@ function foldRuntimeState(events: AgentChatEventEnvelope[]): DerivedRuntimeState
       if (steerNoticeResolvesSteer(event.message)) {
         steerMap.delete(event.steerId);
         resolvedSteerIds.add(event.steerId);
+      } else if (steerNoticeMovesSteer(event.message)) {
+        // Moved off this chat, not sent: its chip goes, and a later queued
+        // row (it came back) shows it again.
+        steerMap.delete(event.steerId);
       }
     } else if (event.type === "command_lifecycle" && event.steerId && event.status !== "queued") {
       steerMap.delete(event.steerId);

@@ -28,8 +28,15 @@ export type AgentLedgerRpcDeps = {
   getBootedScope: (projectId: string) => Promise<{
     runtime: {
       sessionService: {
-        get: (id: string) => { toolType?: string | null; modelId?: string | null; model?: string | null; ptyId?: string | null; laneId?: string | null } | null;
+        get: (id: string) => { toolType?: string | null; ptyId?: string | null; laneId?: string | null } | null;
       };
+      /**
+       * The raw `terminal_sessions` row carries no model: a chat's current model
+       * lives on its chat summary (the same source the session-row projection uses).
+       */
+      agentChatService?: {
+        getSessionSummary: (id: string) => Promise<{ modelId?: string | null; model?: string | null } | null>;
+      } | null;
       laneService: {
         resolveWorkspaceById: (id: string) => { branchRef?: string | null } | null;
       };
@@ -168,8 +175,14 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
         const session = scope?.runtime.sessionService.get(resolvedSessionId) ?? null;
         if (session) {
           provider = session.toolType ?? provider;
-          model = session.modelId ?? session.model ?? model;
           chatMode = session.ptyId ? "cli" : "chat";
+          try {
+            // Null for non-chat (CLI/shell) rows, which have no model to report.
+            const chat = await scope?.runtime.agentChatService?.getSessionSummary(resolvedSessionId);
+            model = chat?.modelId?.trim() || chat?.model?.trim() || model;
+          } catch {
+            // Model is optional metadata.
+          }
           if (session.laneId) {
             try {
               const workspace = scope?.runtime.laneService.resolveWorkspaceById(session.laneId);

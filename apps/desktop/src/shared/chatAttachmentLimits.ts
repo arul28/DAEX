@@ -26,16 +26,25 @@ export const MAX_CHAT_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const LEGACY_MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 /**
- * Ceiling for non-image file bytes inlined into a model request by the
- * streaming content builder (OpenCode and AI-SDK file parts, `buildStreamingUserContent`).
- * ACP and the worker prompt text inline text under their own 512 KB limit instead.
- * Images have their own, smaller limits below.
+ * Ceiling for non-image file bytes inlined into a model request: each audio,
+ * video or PDF file sent inline (`decideMediaInline`), and each OpenCode media
+ * file part. ACP and the worker prompt text inline text under their own 512 KB
+ * limit instead. Images have their own, smaller limits below.
  *
  * Independent of the attachment cap on purpose. Staging a 50 MB file for
  * Codex or handing its path to Droid is fine; base64-inlining it into a model
  * request is not. Raising the attachment cap must not raise this one.
  */
 export const MAX_PROVIDER_INLINE_FILE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Ceiling for the base64 size of all audio, video and PDF bytes inlined into
+ * one message: the size the request actually carries. Each file is also held
+ * to {@link MAX_PROVIDER_INLINE_FILE_BYTES} of raw bytes. Gemini-backed agents
+ * refuse an inline request over 20 MB, and five 10 MB files would build a
+ * 70 MB base64 line on stdio, so the files after this budget go as paths.
+ */
+export const MAX_PROVIDER_INLINE_MEDIA_TOTAL_BYTES = 20 * 1024 * 1024;
 
 /**
  * The real per-provider image limits, and the one budget ADE inlines to.

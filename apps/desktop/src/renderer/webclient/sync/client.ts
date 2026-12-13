@@ -30,7 +30,8 @@ import type {
 } from "../../../shared/types/sync";
 import { hostStallFromHello, hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
-import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
+import { describeHostGoingAway, hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
+import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import { announceHostStall, announceHostStorageWait } from "../../lib/hostStallToast";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { ChatLaunchEvent } from "../../../shared/types/chatLaunch";
@@ -241,10 +242,13 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
  */
 const LONG_RUNNING_APPLE_INVOKE_METHODS: ReadonlySet<string> = new Set(["derivedDataList", "derivedDataDelete", "deviceList", "deviceCleanup", "runtimePrune", "runtimeDelete"]);
 const LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS = 16 * 60_000;
+/** Local/peer Mac release builds run up to 120 min on the brain; outlive the call by 1 min. */
+const APPLE_RELEASE_INVOKE_TIMEOUT_MS = 121 * 60_000;
 
 function longRunningCommandTimeout(action: string, args: Record<string, unknown>): number | undefined {
-  if (action === "apple.invoke" && typeof args.method === "string" && LONG_RUNNING_APPLE_INVOKE_METHODS.has(args.method)) {
-    return LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS;
+  if (action === "apple.invoke" && typeof args.method === "string") {
+    if (args.method === "release") return APPLE_RELEASE_INVOKE_TIMEOUT_MS;
+    if (LONG_RUNNING_APPLE_INVOKE_METHODS.has(args.method)) return LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS;
   }
   return LONG_RUNNING_COMMAND_TIMEOUT_MS.get(action);
 }
@@ -355,6 +359,12 @@ export class AdeSyncClient {
    * `resolveMachineUpdatingState`, which bounds it by time.
    */
   private hostUpdating: RemoteRuntimeHostUpdating | null = null;
+  /**
+   * Notice that the host is deliberately going away (sleep, quit, drain, or
+   * cloud rest), announced via `host_health.goingAway`. Cleared on hello /
+   * disconnect / machine switch.
+   */
+  private hostGoingAway: RemoteRuntimeHostGoingAway | null = null;
   private relayAccess: WebRelayAccess = SIGNED_OUT_RELAY_ACCESS;
   private readonly pendingCommands = new Map<string, PendingCommand>();
   private readonly pendingFiles = new Map<string, PendingRequest<unknown>>();
@@ -437,6 +447,7 @@ export class AdeSyncClient {
       this.hostIdentity = { deviceId: payload.brain?.deviceId, deviceName: payload.brain?.deviceName };
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
+      this.applyHostGoingAway(hostGoingAwayFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
       const hostIdentity = {
         machineKey: payload.brain?.deviceId,
@@ -478,6 +489,9 @@ export class AdeSyncClient {
       // push from an older host, without the key, says nothing about it.
       if (payload && typeof payload === "object" && "updating" in payload) {
         this.setHostUpdating(hostUpdatingFromHealth(payload, Date.now()));
+      }
+      if (payload && typeof payload === "object" && "goingAway" in payload) {
+        this.applyHostGoingAway(hostGoingAwayFromHealth(payload, Date.now()));
       }
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload, Date.now()),
@@ -833,6 +847,7 @@ export class AdeSyncClient {
     this.currentCatalog = null;
     if (previousEnvId !== envId) {
       this.setHostUpdating(null);
+      this.setHostGoingAway(null);
     }
     this.invalidateGeneration(new AdeSyncError("Connection replaced.", "disconnected"), options);
     await this.envStore.setSelectedEnvId(envId);
@@ -850,6 +865,7 @@ export class AdeSyncClient {
     this.currentCatalog = null;
     this.latestHello = null;
     this.hostUpdating = null;
+    this.hostGoingAway = null;
     this.invalidateGeneration(new AdeSyncError(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
     this.emitStatus();
   }
@@ -1291,6 +1307,29 @@ export class AdeSyncClient {
     if (hostUpdatingChangeKey(next) === hostUpdatingChangeKey(this.hostUpdating)) return;
     this.hostUpdating = next;
     this.emitStatus();
+  }
+
+  /** The going-away notice the machine last announced, or null. */
+  getHostGoingAway(): RemoteRuntimeHostGoingAway | null {
+    return this.hostGoingAway;
+  }
+
+  /** Records a change in the host's going-away notice (`hostGoingAwayChangeKey`). */
+  private setHostGoingAway(next: RemoteRuntimeHostGoingAway | null): void {
+    if (hostGoingAwayChangeKey(next) === hostGoingAwayChangeKey(this.hostGoingAway)) return;
+    this.hostGoingAway = next;
+    this.emitStatus();
+  }
+
+  /** Applies a `goingAway` notice from `hello_ok` or `host_health`, tearing down immediately on sleep/rest. */
+  private applyHostGoingAway(goingAway: RemoteRuntimeHostGoingAway | null): void {
+    this.setHostGoingAway(goingAway);
+    if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
+      const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
+      this.connection.dropForHostGoingAway(summary);
+      this.invalidateGeneration(new AdeSyncError(summary, "disconnected", { goingAway }));
+      this.emitStatus();
+    }
   }
 
   /** The ADE version the connected machine's brain reported in its hello; null before one. */

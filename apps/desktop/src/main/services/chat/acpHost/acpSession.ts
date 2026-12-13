@@ -54,7 +54,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
-import { registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
+import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
   AcpRpcError,
@@ -82,7 +82,9 @@ import {
 } from "./acpSupervisionGuard";
 import {
   ACP_METHOD,
+  ACP_RPC_INVALID_PARAMS,
   ACP_RPC_RESOURCE_NOT_FOUND,
+  isAcpInlineMediaBlock,
   hasAcpLoadSessionCapability,
   hasAcpSessionCapability,
   normalizeAcpConfigOptions,
@@ -126,7 +128,7 @@ export type AcpSessionEntryMode = "new" | "resume" | "load";
 export function isAcpRejoinSessionMissing(error: unknown): boolean {
   if (!(error instanceof AcpRpcError)) return false;
   if (error.code === ACP_RPC_RESOURCE_NOT_FOUND) return true;
-  if (error.code !== -32602) return false;
+  if (error.code !== ACP_RPC_INVALID_PARAMS) return false;
   // The agent's own words, without ADE's "ACP session/resume failed (…)"
   // prefix: the method name says "session" on every such failure.
   const agentWords = getErrorMessage(error).replace(/^ACP \S+ failed \(-?\d+\):\s*/, "");
@@ -247,6 +249,13 @@ export type AcpSession = {
   readonly initialConfigOptions: AcpSessionConfigOption[];
   readonly initialModeId: string | null;
   /**
+   * Each model's effort levels, from the entry call's own model catalog
+   * (`models.availableModels`), for a dialect with `modelEfforts`
+   * (Antigravity's `thought_level` only describes the current model). Absent
+   * when the dialect has none or the entry call reported no catalog.
+   */
+  readonly modelEfforts?: ReadonlyMap<string, string[]>;
+  /**
    * The system-prompt text the entry call carried (`systemPromptAppend`), or
    * null when the dialect has no such channel or there was none to send.
    */
@@ -339,6 +348,13 @@ export type AcpPromptArgs = {
    * agent answered.
    */
   isInterrupted?: () => boolean;
+  /**
+   * The same prompt with every audio, video and PDF file as a path hint.
+   * Built only when the agent refused a prompt that carried media with
+   * -32602 (invalid params: a malformed or oversized media block). The turn
+   * never started, so the one resend is safe.
+   */
+  pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
 };
 
 /**
@@ -839,12 +855,24 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
   let initialConfigOptions: AcpSessionConfigOption[] = [];
   let initialModeId: string | null = null;
+  /** The entry response's `models` field (`models.availableModels`), for `dialect.modelEfforts`. */
+  let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
+  // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
+  // apps), whose compact tool entries (composioMcpCompact.ts) fit agy's
+  // smallest-first eager budget even beside a large lease like `daex-cto`.
+  const eagerMcpNames = [
+    ...leaseNames,
+    ...effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME) ? [DAEX_APPS_MCP_SERVER_NAME] : [],
+  ];
+  const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
+    ? dialect.eagerMcpServersMeta(eagerMcpNames)
+    : null;
   const skillDirs = args.nativeSkillDirs?.length && dialect.nativeSkillDirs ? args.nativeSkillDirs : null;
   const skillMeta = skillDirs ? dialect.nativeSkillDirs?.meta?.(skillDirs) ?? null : null;
   const skillParams = skillDirs ? dialect.nativeSkillDirs?.params?.(skillDirs) ?? null : null;
-  const callMeta = entryMeta || skillMeta ? { ...skillMeta, ...entryMeta } : null;
+  const callMeta = mergeAcpEntryMeta(skillMeta, entryMeta, eagerMcpMeta);
   const withEntryMeta = <T extends object>(params: T): T => (callMeta ? { ...params, _meta: callMeta } : params);
 
   const openNewSession = async (): Promise<void> => {
@@ -855,9 +883,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     }));
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
+    entrySessionModels = response.models ?? null;
     initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
     initialModeId = response.modes?.currentModeId ?? null;
-    for (const notification of dialect.postSessionNewNotifications({ sessionId })) {
+    for (const notification of dialect.postSessionNewNotifications({ sessionId, permissionMode: args.permissionMode ?? undefined })) {
       connection.notify(notification.method, { sessionId, ...notification.params });
     }
   };
@@ -888,6 +917,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         const response = await connection.request<AcpNewSessionResponse>(call.method, withEntryMeta(call.params));
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
+        entrySessionModels = response.models ?? null;
         initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
         initialModeId = response.modes?.currentModeId ?? null;
         break;
@@ -975,6 +1005,16 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);
+  // The entry call's model catalog, read once: `thought_level` covers only the
+  // current model, while the catalog names every model's own levels (see
+  // `AcpDialect.modelEfforts`). A rejoin that reports no catalog leaves the
+  // map empty and the caller keeps the efforts it learned earlier.
+  const entryModelIds = (initialConfigOptions
+    .find((option) => option.id === (dialect.modelConfigOptionId ?? "model"))
+    ?.options ?? []).map((entry) => entry.id);
+  const modelEfforts = dialect.modelEfforts && entryModelIds.length
+    ? dialect.modelEfforts({ models: entryModelIds, sessionModels: entrySessionModels })
+    : null;
   const localUsageBehavior = behaviorOf(dialect.localUsage);
   const localUsage: AcpLocalUsageReader | null = localUsageBehavior
     ? localUsageBehavior({ sessionId, env: args.spawnPlan.env })
@@ -1017,6 +1057,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection,
     initialConfigOptions,
     initialModeId,
+    ...(modelEfforts?.size ? { modelEfforts } : {}),
     systemPromptAppended: entryMeta ? systemPromptAppend : null,
     get unsupervised() {
       return supervision.unsupervised;
@@ -1031,12 +1072,42 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks, isInterrupted }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks }) => {
       // DAEX's `/compact` under the agent's own name (`dialect.compactCommand`).
-      const lead = blocks[0];
-      if (compactCommand && lead?.type === "text" && /^\/compact(?:\s|$)/i.test(lead.text.trim())) {
-        blocks = [{ ...lead, text: lead.text.trim().replace(/^\/compact/i, `/${compactCommand}`) }, ...blocks.slice(1)];
-      }
+      const withAgentCommands = (prompt: AcpContentBlock[]): AcpContentBlock[] => {
+        const lead = prompt[0];
+        if (!compactCommand || lead?.type !== "text" || !/^\/compact(?:\s|$)/i.test(lead.text.trim())) return prompt;
+        return [{ ...lead, text: lead.text.trim().replace(/^\/compact/i, `/${compactCommand}`) }, ...prompt.slice(1)];
+      };
+      const blocks = withAgentCommands(givenBlocks);
+      const sendPrompt = (prompt: AcpContentBlock[]) => connection.request<AcpPromptResponse>(
+        ACP_METHOD.sessionPrompt,
+        { sessionId, prompt },
+        { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
+      );
+      /** The prompt, sent once more with paths when the agent refused its media. */
+      const sendPromptWithMediaFallback = async (): Promise<AcpPromptResponse> => {
+        try {
+          return await sendPrompt(blocks);
+        } catch (error) {
+          if (
+            !pathOnlyBlocks
+            || cancelRequested
+            || !(error instanceof AcpRpcError)
+            || error.code !== ACP_RPC_INVALID_PARAMS
+            || !blocks.some(isAcpInlineMediaBlock)
+          ) throw error;
+          args.logger?.warn("agent_chat.acp_media_prompt_refused_resending_paths", {
+            provider: dialect.providerId,
+            error: getErrorMessage(error),
+          });
+          const fallback = withAgentCommands(await pathOnlyBlocks());
+          // A Stop while the fallback was built: the agent has no prompt to
+          // cancel, so none is sent, and the turn ends as stopped.
+          if (cancelRequested || isInterrupted?.() === true) return { stopReason: "cancelled" };
+          return await sendPrompt(fallback);
+        }
+      };
       cancelRequested = false;
       midTurn.beginTurn();
       translator.beginTurn(turnId);
@@ -1067,11 +1138,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
-            response = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
-              ACP_METHOD.sessionPrompt,
-              { sessionId, prompt: blocks },
-              { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
-            ));
+            try {
+              response = await midTurn.followSteers(await sendPromptWithMediaFallback());
+            } catch (primaryError) {
+              // If a concurrent prompt-style steer is still running on the agent,
+              // cancel and wait for it to settle before clearing turn state so it
+              // cannot keep streaming orphaned chunks into the next turn.
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the primary prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw primaryError;
+            }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
             // accounting: an agent can report `end_turn` for a turn ADE cancelled,
@@ -1102,13 +1182,29 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           && isInterrupted?.() !== true
         ) {
           try {
+            // Re-snapshot the session log baseline before sending the 404
+            // `continue` prompt so we do not re-read the first prompt's error step.
+            const resumedOutcomeCheck = dialect.turnOutcome
+              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+              : null;
             permissionBridge.setTurnId(turnId);
             turnPhase = "prompting";
-            const resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
-              ACP_METHOD.sessionPrompt,
-              { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
-              { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
-            ));
+            let resumed: AcpPromptResponse;
+            try {
+              resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
+                ACP_METHOD.sessionPrompt,
+                { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
+                { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
+              ));
+            } catch (resumeError) {
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the resumed prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw resumeError;
+            }
             turnPhase = "answered";
             interrupted = cancelRequested || resumed?.stopReason === "cancelled" || isInterrupted?.() === true;
             // The resumed prompt's tokens belong to the same turn.
@@ -1116,8 +1212,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
               ...resumed,
               usage: mergeAcpPromptUsage(response?.usage, resumed?.usage),
             };
-            failure = outcomeCheck && !interrupted
-              ? await outcomeCheck(resumed).catch(() => null)
+            failure = resumedOutcomeCheck && !interrupted
+              ? await resumedOutcomeCheck(resumed).catch(() => null)
               : null;
           } finally {
             if (turnPhase === "prompting") turnPhase = "idle";
@@ -1230,6 +1326,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         return;
       }
       permissionBridge.cancelAll(reason);
+      if (turnPhase === "prompting" && !cancelRequested) {
+        cancelRequested = true;
+        await sendSessionCancel().catch(() => undefined);
+      }
       const closeBehavior = hasAcpSessionCapability(agentCapabilities, "close")
         ? behaviorOf(dialect.closeSession)
         : null;
@@ -1273,6 +1373,38 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
 function metaRecord(meta: unknown): Readonly<Record<string, unknown>> | null {
   return meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as Record<string, unknown>) : null;
+}
+
+/**
+ * Shallow-plus-namespace merge for ACP entry `_meta` records so two vendor
+ * extensions sharing one namespace (e.g. `_meta.antigravity.systemPrompt` and
+ * `_meta.antigravity.eagerMcpServers`) combine instead of overwriting.
+ */
+const UNSAFE_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function mergeAcpEntryMeta(
+  ...parts: ReadonlyArray<Record<string, unknown> | null | undefined>
+): Record<string, unknown> | null {
+  let merged: Record<string, unknown> | null = null;
+  for (const part of parts) {
+    if (!part) continue;
+    for (const [key, value] of Object.entries(part)) {
+      if (UNSAFE_META_KEYS.has(key)) continue;
+      merged ??= {};
+      const existing = metaRecord(merged[key]);
+      const incoming = metaRecord(value);
+      if (existing && incoming) {
+        const combined: Record<string, unknown> = { ...existing };
+        for (const [nestedKey, nestedValue] of Object.entries(incoming)) {
+          if (!UNSAFE_META_KEYS.has(nestedKey)) combined[nestedKey] = nestedValue;
+        }
+        merged[key] = combined;
+      } else {
+        merged[key] = value;
+      }
+    }
+  }
+  return merged;
 }
 
 function buildDaexLeaseMcpServers(

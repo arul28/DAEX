@@ -1038,6 +1038,9 @@ export function laneShareGuestFileRequest(
     if (typeof args.path !== "string") return null;
     // The file service asks git on this host and refuses ignored files (`.env`).
     args.refuseIgnored = true;
+  } else if (action === "searchText" || action === "quickOpen") {
+    // Also filter tracked-but-gitignored files (e.g. git grep matches) and `.ade/` paths.
+    args.refuseIgnored = true;
   }
   return { action, args };
 }

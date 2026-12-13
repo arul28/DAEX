@@ -121,7 +121,7 @@ struct CtoRootScreen: View {
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .tint(live.look.ctoAccent)
-        .adeScreenBackground()
+        .adeAtmosphericBackground(.subtle)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -239,11 +239,12 @@ struct CtoRootScreen: View {
         lanes: [],
         commandScope: .project,
         isBusy: modelPickInFlight,
-        // Only providers that can redirect a turn already in flight.
-        modelFilter: { providerSupportsLiveRedirect($0.provider) },
-        onSelect: { option, pickedReasoning, _, pickedFastMode in
+        // Only runtimes that can redirect a turn already in flight (an
+        // OpenCode route of a Claude model is OpenCode), as the host checks it.
+        modelFilter: ctoCanRunOn,
+        onSelect: { option, pickedReasoning, runtime, pickedFastMode in
           Task { @MainActor in
-            await applyModelPick(option, reasoningEffort: pickedReasoning, fastMode: pickedFastMode)
+            await applyModelPick(option, runtime: runtime, reasoningEffort: pickedReasoning, fastMode: pickedFastMode)
           }
         }
       )
@@ -261,7 +262,7 @@ struct CtoRootScreen: View {
   /// preference first (so a restarted session comes up on it), then the live
   /// session onto the exact model, then the wake hop, then the thread.
   @MainActor
-  private func applyModelPick(_ option: WorkModelOption, reasoningEffort: String?, fastMode: Bool) async {
+  private func applyModelPick(_ option: WorkModelOption, runtime: String, reasoningEffort: String?, fastMode: Bool) async {
     if modelPickInFlight { return }
     modelPickInFlight = true
     modelPickError = nil
@@ -269,10 +270,13 @@ struct CtoRootScreen: View {
 
     let pickedReasoning = (reasoningEffort?.isEmpty == false) ? reasoningEffort : nil
     var patch = CtoIdentityPatch()
+    // The runtime and the exact id: with only the logo's provider and the
+    // bare name, the host would resolve an OpenCode route to the native model.
     patch.modelPreferences = CtoModelPreferences(
-      provider: option.provider,
+      provider: ctoRuntimeProvider(for: option, picked: runtime),
       model: ctoPreferenceModelName(option.id),
-      reasoningEffort: pickedReasoning
+      reasoningEffort: pickedReasoning,
+      modelId: option.id
     )
 
     do {
@@ -391,6 +395,41 @@ func ctoRootContent(
 
 // MARK: - Welcome and states
 
+/// Keep the avatar, explanation and actions together on one usable page.
+/// Scroll the whole group when a long error or large type needs more room.
+private struct CtoCenteredState: ViewModifier {
+  func body(content: Content) -> some View {
+    DuoLocalFoldReader { fold, size, _ in
+      let page = availablePage(fold, size: size)
+      ScrollView {
+        content
+          .padding(.vertical, 24)
+          .frame(maxWidth: 520)
+          .frame(maxWidth: .infinity, minHeight: page.height)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .frame(width: page.width, height: page.height)
+      .position(x: page.midX, y: page.midY)
+    }
+  }
+
+  private func availablePage(_ fold: DuoFold, size: CGSize) -> CGRect {
+    let bounds = CGRect(origin: .zero, size: size)
+    guard let hinge = fold.frame, bounds.intersects(hinge) else { return bounds }
+    let seam = bounds.intersection(hinge)
+    if fold.isStacked {
+      let below = size.height - seam.maxY
+      return seam.minY >= below
+        ? CGRect(x: 0, y: 0, width: size.width, height: seam.minY)
+        : CGRect(x: 0, y: seam.maxY, width: size.width, height: below)
+    }
+    let right = size.width - seam.maxX
+    return seam.minX >= right
+      ? CGRect(x: 0, y: 0, width: seam.minX, height: size.height)
+      : CGRect(x: seam.maxX, y: 0, width: right, height: size.height)
+  }
+}
+
 /// The CTO is asleep until it has a model. One big sleeping avatar, its name,
 /// one status word and one button. Picking a model wakes it with a hop.
 struct CtoWelcomeView: View {
@@ -407,7 +446,6 @@ struct CtoWelcomeView: View {
   var body: some View {
     let resolved = CtoResolvedLook(look)
     VStack(spacing: 0) {
-      Spacer(minLength: 24)
       ZStack {
         CtoAvatarHalo(color: resolved.color, diameter: 300)
         CtoAvatarView(look: look, state: state, size: 148, motion: .live, label: "\(name), \(status.lowercased())", blips: false)
@@ -433,15 +471,14 @@ struct CtoWelcomeView: View {
       if let error {
         Text(error)
           .font(.footnote)
-          .foregroundStyle(ADEColor.warning)
-          .lineLimit(1)
+          .foregroundStyle(ADEColor.warningText)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
           .padding(.top, 12)
           .padding(.horizontal, 32)
       }
-      Spacer(minLength: 24)
-      Spacer(minLength: 24)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .modifier(CtoCenteredState())
     .animation(.easeOut(duration: 0.25), value: waking)
     .animation(.easeOut(duration: 0.25), value: switching)
   }
@@ -492,7 +529,6 @@ struct CtoStateCard: View {
   var body: some View {
     let resolved = CtoResolvedLook(look)
     VStack(spacing: 0) {
-      Spacer(minLength: 24)
       ZStack {
         CtoAvatarHalo(color: resolved.color, diameter: 240)
         CtoAvatarView(look: look, state: state, size: 112, motion: .live, label: "\(name), \(line.lowercased())", blips: false)
@@ -505,15 +541,17 @@ struct CtoStateCard: View {
       Text(line)
         .font(.system(.subheadline, design: .rounded).weight(.medium))
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 24)
         .padding(.top, 2)
       if let detail {
         Text(detail)
           .font(.footnote)
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .padding(.horizontal, 40)
+          .foregroundStyle(ADEColor.textSecondary)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 24)
           .padding(.top, 6)
       }
       if let message {
@@ -527,23 +565,15 @@ struct CtoStateCard: View {
       }
       if let actionTitle, let action {
         Button(actionTitle, action: action)
-          .font(.system(.body, design: .rounded).weight(.semibold))
-          .buttonStyle(.bordered)
-          .buttonBorderShape(.capsule)
-          .controlSize(.large)
-          .tint(resolved.color)
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
           .padding(.top, 20)
       }
       if let secondaryActionTitle, let secondaryAction {
         Button(secondaryActionTitle, action: secondaryAction)
-          .font(.system(.subheadline, design: .rounded).weight(.semibold))
-          .buttonStyle(.plain)
-          .foregroundStyle(ADEColor.textSecondary)
+          .buttonStyle(ADEKitButtonStyle())
           .padding(.top, 12)
       }
-      Spacer(minLength: 24)
-      Spacer(minLength: 24)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .modifier(CtoCenteredState())
   }
 }

@@ -72,6 +72,12 @@ export function createRemoteUpdateInstaller(args: {
   preflightInstall?: () => Promise<{ ok: true } | { ok: false; message: string }>;
   /** The database guard a track switch runs first (`checkTrackSwitch`). */
   checkTrackSwitch: (target: UpdateTrack) => Promise<TrackSwitchCheckResult>;
+  /**
+   * Machine-level deny-list reader (`~/.ade/update-policy.json` `skippedVersions`
+   * plus legacy `wentBackFrom`). Remote "Update & restart" refuses to install
+   * any version on this list so another computer cannot push back a rolled-back build.
+   */
+  readSkippedVersions?: () => readonly string[];
   logger: Pick<Logger, "info" | "warn">;
   installDelayMs?: number;
   checkTimeoutMs?: number;
@@ -108,6 +114,21 @@ export function createRemoteUpdateInstaller(args: {
   const clearPendingInstall = (): void => {
     if (pendingInstall) clearTimeout(pendingInstall.timer);
     pendingInstall = null;
+  };
+
+  const isSkippedVersion = (version: string | null | undefined): boolean => {
+    const trimmed = version?.trim();
+    if (!trimmed || !args.readSkippedVersions) return false;
+    try {
+      for (const denied of args.readSkippedVersions()) {
+        if (denied && compareUpdateVersions(trimmed, denied) === 0) return true;
+      }
+    } catch (error) {
+      args.logger.warn("autoUpdate.remote_install_policy_read_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return false;
   };
 
   const scheduleInstall = (service: UpdateService, version: string | null, track?: UpdateTrack): void => {
@@ -171,6 +192,11 @@ export function createRemoteUpdateInstaller(args: {
         clearTimeout(timeout);
         unsubscribe?.();
         unsubscribe = null;
+        if (isSkippedVersion(snapshot.version)) {
+          args.logger.warn("autoUpdate.remote_install_skipped_version_refused", { version: snapshot.version });
+          fail();
+          return;
+        }
         if (covers(snapshot.version, targetVersion, track)) {
           const version = snapshot.version;
           void preflight().then((blocked) => {
@@ -278,6 +304,15 @@ export function createRemoteUpdateInstaller(args: {
       if (!track && targetVersion && compareUpdateVersions(snapshot.currentVersion, targetVersion) >= 0) {
         return result("already_current", snapshot, snapshot.currentVersion, `${BRAND.NAME} is already on ${snapshot.currentVersion}.`);
       }
+      if (targetVersion && isSkippedVersion(targetVersion)) {
+        args.logger.warn("autoUpdate.remote_install_skipped_version_refused", { targetVersion });
+        return result(
+          "failed",
+          snapshot,
+          targetVersion,
+          `Refusing to install ${BRAND.NAME} ${targetVersion} because this computer previously rolled back from it. Wait for a newer release.`,
+        );
+      }
       if (snapshot.status === "installing") {
         return result("installing", snapshot, snapshot.version, `${BRAND.NAME} ${snapshot.version ?? "update"} is already installing.`);
       }
@@ -289,6 +324,15 @@ export function createRemoteUpdateInstaller(args: {
         return result("installing", snapshot, snapshot.version, `${BRAND.NAME} ${snapshot.version ?? "update"} is already installing.`);
       }
       if (snapshot.status === "ready" && snapshot.version) {
+        if (isSkippedVersion(snapshot.version)) {
+          args.logger.warn("autoUpdate.remote_install_skipped_version_refused", { version: snapshot.version });
+          return result(
+            "failed",
+            snapshot,
+            snapshot.version,
+            `Refusing to install ${BRAND.NAME} ${snapshot.version} because this computer previously rolled back from it. Wait for a newer release.`,
+          );
+        }
         if (!covers(snapshot.version, targetVersion, track)) {
           return result(
             "no_update",

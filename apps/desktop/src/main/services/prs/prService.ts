@@ -122,6 +122,7 @@ import type {
   SetPrReviewThreadResolvedResult,
   ReactToPrCommentArgs,
   LaneCreatedOrigin,
+  AgentChatCrossMachinePrWatch,
 } from "../../../shared/types";
 import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import type { AdeDb, SqlValue } from "../state/kvDb";
@@ -170,7 +171,7 @@ import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth"
 import { AdeExpectedError, carryExpected, markExpected } from "../../../shared/expectedError";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
 import { isOfflineFetchError } from "../../../shared/sentry/expectedFailure";
-import { githubAuthFailureKindOf, isTransientGithubProbeFailure } from "../github/githubRateLimit";
+import { githubAuthFailureKindOf, isGithubPrimaryRateLimitError, isTransientGithubProbeFailure } from "../github/githubRateLimit";
 import { joinGithubRead, type GithubWatchedRead } from "../github/githubReadWatch";
 import { formatMergeError as formatMergeErrorMessage, shouldAttemptAdminMergeForRestError } from "./resolverUtils";
 import { createPrHeadChangeDetector, formatHeadChangeMessage } from "./prHeadChange";
@@ -244,6 +245,7 @@ import {
 } from "./prCommentMutations";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { runWithCaller } from "../runtime/callerScope";
 
 type CreatePrFromLaneInternalArgs = CreatePrFromLaneArgs & {
   skipBranchPush?: boolean;
@@ -1418,7 +1420,13 @@ function backgroundRefreshStaleMs(state: string | null | undefined): number {
 }
 
 function isBackgroundRefreshCandidate(row: PullRequestRow, nowMs: number): boolean {
+  const normalizedState = String(row.state ?? "").toLowerCase();
   const lastSyncedAtMs = parseIsoMs(row.last_synced_at);
+  // A merged PR on GitHub is permanently immutable (cannot be reopened); once
+  // synced with `merged_at`, background sweeps never need to re-poll it.
+  if (normalizedState === "merged" && row.merged_at && lastSyncedAtMs > 0) {
+    return false;
+  }
   if (lastSyncedAtMs <= 0) return true;
   return nowMs - lastSyncedAtMs >= backgroundRefreshStaleMs(row.state);
 }
@@ -1936,7 +1944,9 @@ export function createPrService({
   // reconcile-on-focus throttle + single-flight state. IN-MEMORY on the service
   // instance (NOT the db) so it dies with the context on eviction and never
   // crosses into the CRR-replicated kv table (which would contaminate peers).
-  let reconcileRunning = false;
+  let reconcileInFlight: Promise<{ open: number; healed: number; closedSwept: boolean }> | null = null;
+  /** A person pressed "Reconcile now" during a catch-up: it is no longer background work. */
+  let reconcilePersonWaiting = false;
   let lastReconcileAtMs = 0;
   let lastClosedSweepAtMs = 0;
 
@@ -2147,6 +2157,8 @@ export function createPrService({
           githubUrl: args.githubUrl,
           laneId: args.lane.id,
           laneName: args.lane.name,
+          projectRoot,
+          worktreePath: args.lane.worktreePath,
           exportedAt,
           session,
           entries,
@@ -2156,6 +2168,8 @@ export function createPrService({
             repoOwner: args.repo.owner,
             repoName: args.repo.name,
             prNumber: args.prNumber,
+            projectRoot,
+            worktreePath: args.lane.worktreePath,
             session,
           }),
           files: {
@@ -2164,7 +2178,7 @@ export function createPrService({
         });
         if (!gist.htmlUrl) continue;
         links.push({
-          title: transcriptGistLinkTitle(session),
+          title: transcriptGistLinkTitle(session, { projectRoot, worktreePath: args.lane.worktreePath }),
           url: gist.htmlUrl,
           provider: session.provider,
           entryCount: entries.length,
@@ -6155,6 +6169,71 @@ export function createPrService({
     return payload.data;
   };
 
+  /**
+   * Sets a PR's title or text over REST, and over GraphQL `updatePullRequest`
+   * when the primary REST quota is spent: the two are separate buckets, so one
+   * running out need not block the edit. When the fallback fails as well, the
+   * error carries both answers (each names its bucket and reset).
+   */
+  const patchPullRequestText = async (
+    target: { repo: GitHubRepoRef; prNumber: number },
+    fields: { title?: string; body?: string },
+  ): Promise<void> => {
+    try {
+      await githubService.apiRequest({
+        method: "PATCH",
+        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
+        body: fields,
+      });
+      return;
+    } catch (restError) {
+      // Only a spent PRIMARY REST quota: a secondary limit is shared with
+      // GraphQL, so another request there would only be refused too.
+      if (!isGithubRateLimitFailure(restError) || !isGithubPrimaryRateLimitError(restError)) throw restError;
+      try {
+        const pullRequestId = await fetchPullRequestNodeId(target);
+        // Name only the fields being changed: a title-only edit must never
+        // reach GitHub as `body: null`, which would clear the description.
+        const changed = (["title", "body"] as const).filter((key) => fields[key] !== undefined);
+        if (changed.length === 0) return;
+        const variableDecls = changed.map((key) => `$${key}: String!`).join(", ");
+        const inputFields = changed.map((key) => `${key}: $${key}`).join(", ");
+        await graphqlRequest(
+          `mutation AdeUpdatePullRequestText($id: ID!, ${variableDecls}) {
+            updatePullRequest(input: { pullRequestId: $id, ${inputFields} }) { pullRequest { id } }
+          }`,
+          {
+            id: pullRequestId,
+            ...Object.fromEntries(changed.map((key) => [key, fields[key]])),
+          },
+          { repo: target.repo },
+        );
+        logger.info("prs.text_update_graphql_fallback", { prNumber: target.prNumber });
+        return;
+      } catch (graphqlError) {
+        if (restError instanceof Error && graphqlError instanceof Error) {
+          restError.message = `${restError.message} The GraphQL fallback failed too: ${graphqlError.message}`;
+        }
+        throw restError;
+      }
+    }
+  };
+
+  /**
+   * The edit is already saved on GitHub. A follow-up read that fails (REST can
+   * still be rate-limited after a GraphQL fallback) must not report it as failed.
+   */
+  const refreshAfterSavedTextEdit = async (target: { repo: GitHubRepoRef; prNumber: number; row: PullRequestRow | null }): Promise<void> => {
+    try {
+      await refreshAfterMutation(target, { hot: false });
+    } catch (error) {
+      logger.warn("prs.text_update_refresh_failed", {
+        prNumber: target.prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /** Draft and auto-merge mutations take the PR's GraphQL node id, not its number. */
   const fetchPullRequestNodeId = async (target: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
     const data = await graphqlRequest<{ repository?: { pullRequest?: { id?: unknown } | null } | null }>(
@@ -6367,6 +6446,56 @@ export function createPrService({
       return state === "open";
     });
     return open ?? candidates[0] ?? null;
+  };
+
+  /**
+   * `createFromLane`'s one retry when the REST quota is spent: GraphQL has its
+   * own budget. An open PR GitHub already has for the branch is returned
+   * (`existing`) instead of making a second one. The PR comes back in the
+   * REST shape the caller reads.
+   */
+  const createPullRequestViaGraphql = async (input: {
+    repo: GitHubRepoRef;
+    headBranch: string;
+    baseBranch: string;
+    title: string;
+    body: string;
+    draft: boolean;
+  }): Promise<{ pr: any; existing: boolean }> => {
+    type GraphqlPr = { id?: unknown; number?: unknown; url?: unknown; title?: unknown; body?: unknown; state?: unknown; isDraft?: unknown; headRepository?: { id?: unknown } | null };
+    const toRestShape = (node: GraphqlPr) => ({
+      number: Number(node.number),
+      html_url: asString(node.url),
+      node_id: asString(node.id),
+      title: asString(node.title),
+      body: typeof node.body === "string" ? node.body : "",
+      state: asString(node.state).toLowerCase() || "open",
+      draft: node.isDraft === true,
+      merged_at: null,
+    });
+    const prFields = "id number url title body state isDraft headRepository { id }";
+    const lookup = await graphqlRequest<{
+      repository?: { id?: unknown; pullRequests?: { nodes?: GraphqlPr[] | null } | null } | null;
+    }>(
+      `query($owner:String!,$name:String!,$head:String!,$base:String!){ repository(owner:$owner,name:$name){ id pullRequests(headRefName:$head, baseRefName:$base, states:[OPEN], first:100){ nodes { ${prFields} } } } }`,
+      { owner: input.repo.owner, name: input.repo.name, head: input.headBranch, base: input.baseBranch },
+      { repo: input.repo },
+    );
+    const repositoryId = asString(lookup.repository?.id).trim();
+    if (!repositoryId) throw new Error(`GitHub did not return ${input.repo.owner}/${input.repo.name}.`);
+    // Same repo only: a fork's branch of the same name is someone else's PR.
+    const open = (lookup.repository?.pullRequests?.nodes ?? []).find(
+      (node) => asString(node?.headRepository?.id) === repositoryId,
+    );
+    if (open) return { pr: toRestShape(open), existing: true };
+    const made = await graphqlRequest<{ createPullRequest?: { pullRequest?: GraphqlPr | null } | null }>(
+      `mutation($repositoryId:ID!,$head:String!,$base:String!,$title:String!,$body:String!,$draft:Boolean!){ createPullRequest(input:{ repositoryId:$repositoryId, headRefName:$head, baseRefName:$base, title:$title, body:$body, draft:$draft }){ pullRequest { ${prFields} } } }`,
+      { repositoryId, head: input.headBranch, base: input.baseBranch, title: input.title, body: input.body, draft: input.draft },
+      { repo: input.repo },
+    );
+    const pr = made.createPullRequest?.pullRequest;
+    if (!pr) throw new Error("GitHub did not return the new pull request.");
+    return { pr: toRestShape(pr), existing: false };
   };
 
   const fetchReviews = async (repo: GitHubRepoRef, prNumber: number): Promise<PrReview[]> => {
@@ -6810,15 +6939,25 @@ export function createPrService({
     }
   };
 
-  const refreshOne = async (prId: string): Promise<PrSummary> => {
+  const refreshOne = async (
+    prId: string,
+    options: { background?: boolean; invalidateCache?: boolean } = {},
+  ): Promise<PrSummary> => {
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
     const repo = { owner: row.repo_owner, name: row.repo_name };
 
-    // Every mutation path lands here. Drop the short-lived read memos so nothing
-    // downstream can answer from data captured before the mutation.
-    forgetActivityInputs(repo, Number(row.github_pr_number));
-    const pr = await fetchPr(repo, Number(row.github_pr_number), { waitForKnownMergeability: true });
+    // Mutation and explicit refresh paths drop the short-lived read memos so
+    // nothing downstream can answer from data captured before a mutation.
+    // Automated background/hot/watch refreshes pass `invalidateCache: false`
+    // (or `background: true`), preserving `readCache`'s GraphQL `quietReuse`
+    // whenever the PR's pull record has not moved.
+    if (options.invalidateCache !== false && options.background !== true) {
+      forgetActivityInputs(repo, Number(row.github_pr_number));
+    }
+    const pr = await fetchPr(repo, Number(row.github_pr_number), {
+      waitForKnownMergeability: !options.background,
+    });
     const headSha = asString(pr?.head?.sha);
     const baseSha = asString(pr?.base?.sha);
     const state = toPrState({
@@ -6993,7 +7132,7 @@ export function createPrService({
 
   const refreshPrIds = async (
     prIds: string[],
-    options: { recordFailures?: boolean } = {},
+    options: { recordFailures?: boolean; background?: boolean; invalidateCache?: boolean } = {},
   ): Promise<PrSummary[]> => {
     const uniquePrIds = [...new Set(prIds.map((prId) => String(prId ?? "").trim()).filter(Boolean))];
     const refreshed: PrSummary[] = [];
@@ -7006,7 +7145,12 @@ export function createPrService({
       : null;
     for (let i = 0; i < uniquePrIds.length; i += REFRESH_CONCURRENCY) {
       const batchPrIds = uniquePrIds.slice(i, i + REFRESH_CONCURRENCY);
-      const results = await Promise.allSettled(batchPrIds.map((prId) => refreshOne(prId)));
+      const results = await Promise.allSettled(
+        batchPrIds.map((prId) => refreshOne(prId, {
+          background: options.background,
+          invalidateCache: options.invalidateCache,
+        })),
+      );
       results.forEach((result, index) => {
         const prId = batchPrIds[index] ?? "";
         if (result.status === "fulfilled") {
@@ -7547,11 +7691,25 @@ export function createPrService({
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
 
-    const [issueComments, reviewComments] = await Promise.all(
-      strict
-        ? [fetchIssueComments(repo, prNumber), fetchReviewComments(repo, prNumber)]
-        : [fetchIssueComments(repo, prNumber).catch(() => []), fetchReviewComments(repo, prNumber).catch(() => [])]
-    );
+    let issueError: unknown = null;
+    let reviewError: unknown = null;
+    const [issueComments, reviewComments] = await Promise.all([
+      fetchIssueComments(repo, prNumber).catch((error: unknown) => {
+        issueError = error;
+        return [] as PrComment[];
+      }),
+      fetchReviewComments(repo, prNumber).catch((error: unknown) => {
+        reviewError = error;
+        return [] as PrComment[];
+      }),
+    ]);
+
+    if (strict && (issueError || reviewError)) {
+      throw issueError ?? reviewError;
+    }
+    if (issueError && reviewError) {
+      throw issueError;
+    }
 
     const merged = [...issueComments, ...reviewComments].sort((a, b) => {
       const aTs = a.createdAt ? Date.parse(a.createdAt) : Number.NaN;
@@ -7559,12 +7717,11 @@ export function createPrService({
       if (!Number.isNaN(aTs) && !Number.isNaN(bTs) && aTs !== bTs) return bTs - aTs;
       return a.id.localeCompare(b.id);
     });
-    return rememberActivityInput(
-      "comments",
-      repo,
-      prNumber,
-      await applyHydratedReactions<PrComment>(merged, repo),
-    );
+    const hydrated = await applyHydratedReactions<PrComment>(merged, repo);
+    if (issueError || reviewError) {
+      return hydrated;
+    }
+    return rememberActivityInput("comments", repo, prNumber, hydrated);
   };
 
   const getComments = async (prId: string): Promise<PrComment[]> => {
@@ -8882,6 +9039,28 @@ export function createPrService({
     return { ...lane, branchRef: checkedOut };
   };
 
+  /** GitHub's add: keeps the labels already there, so it never races another writer. */
+  const postPrLabels = (repo: GitHubRepoRef, prNumber: number, labels: string[]): Promise<unknown> =>
+    githubService.apiRequest({
+      method: "POST",
+      path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels`,
+      body: { labels },
+    });
+
+  /**
+   * After GitHub took a label change. A label-only change is not a material
+   * summary change, so the list snapshot is dropped and listeners told here
+   * (without a hot refresh's 15-second polling). The write is on GitHub, so
+   * a failed local refresh must not read as "not applied".
+   */
+  const afterLabelWrite = async (target: ReturnType<typeof resolvePrTarget>): Promise<void> => {
+    await refreshAfterMutation(target, { hot: false }).catch((error: unknown) => {
+      logger.warn("prs.labels_refresh_failed", { prNumber: target.prNumber, error: error instanceof Error ? error.message : String(error) });
+    });
+    invalidateGithubSnapshotCache();
+    emitPrsUpdated();
+  };
+
   const createFromLane = async (args: CreatePrFromLaneInternalArgs): Promise<PrSummary> => {
     const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
@@ -8927,6 +9106,45 @@ export function createPrService({
         })
       : linearAdjustedBody;
     const createdAt = nowIso();
+    /**
+     * Adopt a PR GitHub already has for this branch: give its body the Linear
+     * `Refs`/`Fixes` reference (so close-on-merge / linkage works) and the
+     * branded "Open in DAEX" deeplink footer.
+     */
+    const adoptExistingPr = async (existingPr: any): Promise<{ data: any; response: Response | null }> => {
+      logger.info("prs.create_existing_mapped", { headBranch, baseBranch, prNumber: Number(existingPr?.number) || null });
+      const existingPrNumber = Number(existingPr?.number);
+      if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
+        const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
+        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
+        // An adopted PR keeps a per-PR footer opt-out it already recorded.
+        const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
+        const includeAdoptedLink = args.includeAdeLink
+          ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
+            ? adoptedFooterRow.deeplink_footer_opted_out === 0
+            : includeAdeLink);
+        if (includeAdoptedLink) {
+          patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
+            repoOwner: repo.owner,
+            repoName: repo.name,
+            branch: headBranch,
+            prNumber: existingPrNumber,
+          });
+        }
+        if (patchedBody !== existingBody) {
+          try {
+            await patchPullRequestText({ repo, prNumber: existingPrNumber }, { body: patchedBody });
+            existingPr.body = patchedBody;
+          } catch (patchError) {
+            logger.warn("prs.adopt_body_patch_failed", {
+              prNumber: existingPrNumber,
+              error: patchError instanceof Error ? patchError.message : String(patchError),
+            });
+          }
+        }
+      }
+      return { data: existingPr, response: null };
+    };
     let created: { data: any; response: Response | null };
     try {
       created = await githubService.apiRequest<any>({
@@ -8958,49 +9176,47 @@ export function createPrService({
           })
         : null;
       if (existingPr) {
-        logger.info("prs.create_existing_mapped", { headBranch, baseBranch, prNumber: Number(existingPr?.number) || null });
-        // When we adopt an already-existing PR, ensure its body carries the
-        // Linear `Refs`/`Fixes` reference (so close-on-merge / linkage works)
-        // and the branded "Open in ADE" deeplink footer.
-        const existingPrNumber = Number(existingPr?.number);
-        if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
-          const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
-          let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
-          // An adopted PR keeps a per-PR footer opt-out it already recorded.
-          const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
-          const includeAdoptedLink = args.includeAdeLink
-            ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
-              ? adoptedFooterRow.deeplink_footer_opted_out === 0
-              : includeAdeLink);
-          if (includeAdoptedLink) {
-            patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
-              repoOwner: repo.owner,
-              repoName: repo.name,
-              branch: headBranch,
-              prNumber: existingPrNumber,
-            });
+        created = await adoptExistingPr(existingPr);
+      } else if (isGithubRateLimitFailure(err) && isGithubPrimaryRateLimitError(err)) {
+        // A spent PRIMARY REST quota (it can take most of an hour to reset):
+        // try once on GraphQL, which has its own budget. An open PR for the
+        // branch is looked up first, so the retry never makes a second one.
+        // A secondary limit is shared with GraphQL, so it is not retried.
+        try {
+          const fallback = await createPullRequestViaGraphql({
+            repo,
+            headBranch,
+            baseBranch,
+            title,
+            body: prBody,
+            draft: Boolean(args.draft),
+          });
+          created = fallback.existing ? await adoptExistingPr(fallback.pr) : { data: fallback.pr, response: null };
+          logger.info("prs.create_graphql_fallback", {
+            headBranch,
+            baseBranch,
+            prNumber: Number(fallback.pr?.number) || null,
+            adopted: fallback.existing,
+          });
+        } catch (graphqlError) {
+          const graphqlMessage = graphqlError instanceof Error ? graphqlError.message : String(graphqlError);
+          // A spent quota keeps its type: callers read the reset time from it,
+          // and it stays an expected failure rather than a defect.
+          if (err instanceof Error) {
+            err.message = `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg} The GraphQL fallback failed too: ${graphqlMessage}`;
+            throw err;
           }
-          if (patchedBody !== existingBody) {
-            try {
-              await githubService.apiRequest({
-                method: "PATCH",
-                path: `/repos/${repo.owner}/${repo.name}/pulls/${existingPrNumber}`,
-                body: { body: patchedBody },
-              });
-              existingPr.body = patchedBody;
-            } catch (patchError) {
-              logger.warn("prs.adopt_body_patch_failed", {
-                prNumber: existingPrNumber,
-                error: patchError instanceof Error ? patchError.message : String(patchError),
-              });
-            }
-          }
+          throw new Error(`Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`);
         }
-        created = { data: existingPr, response: null };
       } else {
-        throw new Error(
-          `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`
-        );
+        const failure = `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`;
+        // A spent quota keeps its type: callers read the reset time from it,
+        // and it stays an expected failure rather than a defect.
+        if (isGithubRateLimitFailure(err) && err instanceof Error) {
+          err.message = failure;
+          throw err;
+        }
+        throw new Error(failure);
       }
     }
 
@@ -9029,11 +9245,7 @@ export function createPrService({
       : linkedBody;
     if (enrichedBody !== currentBody) {
       try {
-        await githubService.apiRequest({
-          method: "PATCH",
-          path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
-          body: { body: enrichedBody },
-        });
+        await patchPullRequestText({ repo, prNumber }, { body: enrichedBody });
         if (pr) pr.body = enrichedBody;
       } catch (patchError) {
         logger.warn("prs.deeplink_footer_patch_failed", {
@@ -9044,11 +9256,7 @@ export function createPrService({
     }
 
     if (args.labels?.length) {
-      await githubService.apiRequest({
-        method: "POST",
-        path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels`,
-        body: { labels: args.labels }
-      }).catch((error) => {
+      await postPrLabels(repo, prNumber, args.labels).catch((error) => {
         logger.warn("prs.labels_failed", { prNumber, error: error instanceof Error ? error.message : String(error) });
       });
     }
@@ -9154,7 +9362,17 @@ export function createPrService({
       });
     });
 
-    const refreshed = await refreshOne(prId);
+    // The PR exists on GitHub and its row is filed: a refresh refused by a
+    // spent REST quota (the GraphQL fallback above) answers with the row.
+    let refreshed: PrSummary;
+    try {
+      refreshed = await refreshOne(prId);
+    } catch (error) {
+      const row = getRow(prId);
+      if (!isGithubRateLimitFailure(error) || !row) throw error;
+      logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      refreshed = rowToSummary(row);
+    }
     const withStack = withGithubStackMembership(refreshed) ?? refreshed;
     if (args.source === "agent") {
       attachNewStackLayerToParentChats({ prId, laneId: lane.id });
@@ -9823,7 +10041,10 @@ export function createPrService({
   const githubStackMerge = createGithubStackMerge({
     githubService,
     // Declared further down; read at call time.
-    githubStackStore: { reconcile: (repo, stackNumber) => githubStackStore.reconcile(repo, stackNumber) },
+    githubStackStore: {
+      reconcile: (repo, stackNumber) => githubStackStore.reconcile(repo, stackNumber),
+      list: (repo) => githubStackStore.list(repo),
+    },
     operationService,
     laneService,
     logger,
@@ -9897,6 +10118,10 @@ export function createPrService({
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
     try {
       const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
+      if (liveStackNumber) {
+        return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
+      }
       mergeBaseBranch = asString(latestPull?.base?.ref).trim() || mergeBaseBranch;
       const latestState = toPrState({
         state: asString(latestPull?.state) || row?.state || "open",
@@ -10111,6 +10336,26 @@ export function createPrService({
       });
     }
     const liveBase = asString(livePr?.base?.ref).trim() || String(row.base_branch ?? "").trim();
+    // Fail closed if the local lane checkout does not match the live PR head on
+    // GitHub: rebasing an older local HEAD and force-pushing would silently
+    // overwrite commits pushed on GitHub or by another machine.
+    const laneWorktreePath = typeof laneService.getLaneWorktreePath === "function"
+      ? laneService.getLaneWorktreePath(laneId)
+      : null;
+    if (laneWorktreePath) {
+      const localHeadRes = await runGit(["rev-parse", "HEAD"], { cwd: laneWorktreePath, timeoutMs: 8_000 });
+      const localHead = localHeadRes.exitCode === 0 ? localHeadRes.stdout.trim() : "";
+      if (!localHead) {
+        return baseResult(false, {
+          error: "Couldn't read the local lane HEAD before rebasing; try again.",
+        });
+      }
+      if (localHead !== liveHead) {
+        return baseResult(false, {
+          error: `Local branch (${localHead.slice(0, 7)}) does not match the PR head on GitHub (${liveHead.slice(0, 7)}). Pull or sync the lane first so remote commits are not overwritten.`,
+        });
+      }
+    }
 
     let runResult: Awaited<ReturnType<typeof laneService.rebaseStart>>;
     try {
@@ -10158,9 +10403,25 @@ export function createPrService({
       await refreshOne(args.prId).catch(() => null);
       return baseResult(true, { headSha: pushedLane?.postHeadSha ?? laneItem?.postHeadSha ?? null });
     } catch (error) {
+      let rolledBack = false;
+      if (typeof laneService.rebaseRollback === "function") {
+        try {
+          await laneService.rebaseRollback({ runId: run.runId });
+          rolledBack = true;
+        } catch (rollbackError) {
+          logger.warn("prs.update_branch_rebase_rollback_failed", {
+            prId: args.prId,
+            laneId,
+            runId: run.runId,
+            error: getErrorMessage(rollbackError),
+          });
+        }
+      }
       return baseResult(false, {
-        headSha: laneItem?.postHeadSha ?? null,
-        error: `Rebase succeeded but the force-push failed: ${getErrorMessage(error)}`,
+        headSha: rolledBack ? (laneItem?.preHeadSha ?? liveHead) : (laneItem?.postHeadSha ?? null),
+        error: rolledBack
+          ? `Force-push failed and the local rebase was rolled back: ${getErrorMessage(error)}`
+          : `Rebase succeeded but the force-push failed: ${getErrorMessage(error)}`,
       });
     }
   };
@@ -11781,19 +12042,53 @@ export function createPrService({
   // TTL-cached + single-flighted primitives; every phase is wrapped so a
   // failure never throws out of reconcile.
   // -------------------------------------------------------------------------
+  /**
+   * A focus catch-up is background work: nobody pressed anything, and it can
+   * refresh up to 25 PRs (about 150 requests). It waits out the quota reserve
+   * like the poller (`getBackgroundRequestPauseUntilMs`) and spends under the
+   * background ceiling (`githubRequestGate.ts`). `force` is the person's
+   * "Reconcile now", which is exempt from both; pressed during a catch-up, it
+   * waits for that one and lifts it out of the ceiling.
+   */
+  const reconcileZero = () => ({ open: 0, healed: 0, closedSwept: false });
   const reconcileOnFocus = async (
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
-    const zero = { open: 0, healed: 0, closedSwept: false };
     const force = opts?.force === true;
-    // Single-flight: a reconcile already in progress wins.
-    if (reconcileRunning) return zero;
+    const zero = reconcileZero();
+    // Single-flight. A person joining a catch-up gets its result (which may
+    // skip the closed sweep if that ran recently) and lifts its next reads
+    // out of the background ceiling.
+    const joinRunning = async (running: NonNullable<typeof reconcileInFlight>) => {
+      if (!force) return zero;
+      reconcilePersonWaiting = true;
+      return await running;
+    };
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
+    if (!force && (await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
+      return zero;
+    }
+    // Another call may have started one while this one read the pause.
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
+    reconcilePersonWaiting = force;
+    const run = runWithCaller({ background: () => !reconcilePersonWaiting }, () => reconcileOnFocusRun(force));
+    reconcileInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (reconcileInFlight === run) reconcileInFlight = null;
+    }
+  };
+
+  const reconcileOnFocusRun = async (
+    force: boolean,
+  ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
+    const zero = reconcileZero();
     const startedMs = Date.now();
     // Throttle: collapse a burst of focus events into one catch-up per window.
     if (!force && startedMs - lastReconcileAtMs < RECONCILE_MIN_INTERVAL_MS) {
       return zero;
     }
-    reconcileRunning = true;
     const polledAt = nowIso();
     try {
       emitPrEvent?.({ type: "pr-reconcile", state: "running", polledAt });
@@ -11860,7 +12155,6 @@ export function createPrService({
       lastReconcileAtMs = Date.now();
       return { open, healed, closedSwept };
     } finally {
-      reconcileRunning = false;
       try {
         emitPrEvent?.({ type: "pr-reconcile", state: "idle", polledAt });
       } catch {
@@ -11944,6 +12238,110 @@ export function createPrService({
     refreshAfterMutation,
   });
   prListFilterOps = filterOps;
+
+  /**
+   * `setChatWatch`. `carried`: what a watch a moved chat brought from another
+   * machine already told, so a watch it starts here does not tell it again.
+   */
+  const setChatWatchCarrying = async (
+    args: SetPrChatWatchArgs,
+    carried: Pick<PrChatWatchRecord, "state" | "startedAt" | "lastToldAt" | "lastToldSummary"> | null,
+  ): Promise<PrChatWatchSummary | null> => {
+    const sessionId = String(args.sessionId ?? "").trim();
+    const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
+    const target = String(args.prId ?? "").trim();
+    const mode = parsePrWatchMode(args.mode);
+    // Agents know a PR by number or URL, not by ADE's row id; `getRow`
+    // resolves all three. A bare number that exists in two repos is
+    // ambiguous unless this chat is already linked to one of them.
+    let pr: PullRequestRow | null = null;
+    let ambiguity: unknown = null;
+    try {
+      pr = target && !parseSyntheticGithubPrId(target) ? getRow(target) : null;
+    } catch (error) {
+      const number = Number(/^#?(\d+)$/.exec(target)?.[1] ?? Number.NaN);
+      const candidates = Number.isInteger(number)
+        ? allPrRows(
+          `select ${PR_COLUMNS} from pull_requests where project_id = ? and github_pr_number = ? and ${LIVE_PR_ROWS}`,
+          [projectId, number],
+        )
+        : [];
+      const links = chatLinks.chatSessionIdsByPrId(candidates.map((row) => row.id));
+      pr = candidates.find((row) => links.get(row.id)?.includes(canonicalSessionId)) ?? null;
+      if (!pr) ambiguity = error;
+    }
+    if (!pr && ambiguity) throw ambiguity;
+    // No row here: an open PR of this project's repository is watched by its
+    // `gh:` id, and a `gh:` id whose PR has a row now names the row.
+    // Stopping needs only the ids; arming an unmapped PR reads it first.
+    const coords = !pr && target && sessionId ? await projectWatchCoords(target) : null;
+    if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
+    const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
+    if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
+      if (mode === null) return null;
+      throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
+    }
+    const prId = pr ? pr.id : watchGhId(coords!.repoOwner, coords!.repoName, coords!.githubPrNumber);
+    const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
+    // A watch armed by `gh:` id before the PR got a row here is the same
+    // watch: stopping or arming by the row ends it, so one PR never wakes a
+    // chat twice.
+    const endEarlierGhWatch = (): PrChatWatchRecord | null => {
+      const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
+      if (!earlier || earlier.stoppedAt) return null;
+      const stopped = chatWatchStore.stop(earlier.id, "unwatched");
+      emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
+      return stopped;
+    };
+    let record: PrChatWatchRecord | null;
+    if (mode === null) {
+      const earlier = endEarlierGhWatch();
+      const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
+      record = (existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing) ?? earlier;
+    } else {
+      // The watch wakes the chat through a chat turn; a terminal (a tracked
+      // agent CLI's own session) can never take one.
+      const sessionRow = db.get<{ tool_type: string | null }>(
+        "select tool_type from terminal_sessions where id = ? limit 1",
+        [canonicalSessionId],
+      );
+      if (!isChatToolType(sessionRow?.tool_type)) {
+        throw new Error("PR Watch wakes a DAEX chat, and this session is not one. Run it from a chat, or pass --chat <chat id>.");
+      }
+      const state = pr ? pr.state : unmapped!.state;
+      if (state === "merged" || state === "closed") {
+        throw new Error(`PR #${githubPrNumber} is ${state}; there is nothing left to watch.`);
+      }
+      if (pr?.detached_at) {
+        throw new Error(`PR #${pr.github_pr_number} is no longer attached to a lane in this project; there is nothing to watch.`);
+      }
+      // An explicit watch is an explicit link, even over an earlier unlink.
+      if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
+        emitPrsUpdated();
+      }
+      const armedBy = args.armedBy === "agent" ? "agent" : "user";
+      record = chatWatchStore.arm({
+        prId,
+        sessionId: canonicalSessionId,
+        mode,
+        armedBy,
+        headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
+        // What the `gh:` watch, or the watch a moved chat brought, already
+        // told is not news here.
+        carry: endEarlierGhWatch() ?? (carried ? { ...carried, prId, sessionId: canonicalSessionId } : null),
+      });
+      if (pr) markHotRefresh([pr.id]);
+      markFeatureFound("pr-watch");
+    }
+    const summary = record ? prChatWatchSummary(record, { githubPrNumber }) : null;
+    emitPrEvent?.({
+      type: "pr-chat-watch-changed",
+      sessionId: canonicalSessionId,
+      prId,
+      watch: summary && summary.status === "active" ? summary : null,
+    });
+    return summary;
+  };
 
   return {
     setLinearPrPublishedHandler(handler: LinearPrPublishedHandler | null): void {
@@ -12137,30 +12535,35 @@ export function createPrService({
 
     getReviewSnapshot,
 
-    async refresh(args: { prId?: string; prIds?: string[]; background?: boolean } = {}): Promise<PrSummary[]> {
+    async refresh(args: { prId?: string; prIds?: string[]; background?: boolean; invalidateCache?: boolean } = {}): Promise<PrSummary[]> {
       const requestedPrIds = [
         ...(args.prId ? [args.prId] : []),
         ...((args.prIds ?? []).map((prId) => String(prId ?? "").trim()).filter(Boolean)),
       ];
       if (requestedPrIds.length > 0) {
-        // Asked for by name (a Refresh, a mutation's follow-up): the shared,
-        // quiet-kept and saved answers of these PRs' repositories go, so the
-        // reads that follow ask GitHub and a refusal reaches the caller. An
-        // unmapped PR (`gh:` id) has no row to refresh; its repository is
-        // still forgotten.
+        // Explicit user/mutation refreshes invalidate the repo cache so the
+        // reads that follow ask GitHub fresh. Automated background/hot/watch
+        // passes pass `invalidateCache: false` (or `background: true`) so they
+        // preserve the repo's GraphQL `quietReuse` cache when PRs have not moved.
+        const shouldInvalidateCache = args.invalidateCache !== false && args.background !== true;
         const rowPrIds: string[] = [];
         for (const prId of requestedPrIds) {
           const synthetic = parseSyntheticGithubPrId(prId);
           if (synthetic) {
-            readCache.forgetRepo({ owner: synthetic.repoOwner, name: synthetic.repoName });
+            if (shouldInvalidateCache) {
+              readCache.forgetRepo({ owner: synthetic.repoOwner, name: synthetic.repoName });
+            }
             continue;
           }
           const row = getRow(prId);
-          if (row) readCache.forgetRepo(repoFromRow(row));
+          if (row && shouldInvalidateCache) readCache.forgetRepo(repoFromRow(row));
           rowPrIds.push(prId);
         }
         if (rowPrIds.length === 0) return [];
-        const refreshed = await refreshPrIds(rowPrIds);
+        const refreshed = await refreshPrIds(rowPrIds, {
+          background: args.background === true,
+          invalidateCache: shouldInvalidateCache,
+        });
         // A requested read that succeeds restores the background sweep.
         for (const pr of refreshed) githubReadBackoff.clear(backgroundPrReadKey(pr.id));
         return withGithubStackMemberships(refreshed);
@@ -12194,7 +12597,7 @@ export function createPrService({
       try {
         await refreshPrIds(
           candidates.map((row) => row.id),
-          args.background ? { recordFailures: true } : {},
+          args.background ? { recordFailures: true, background: true } : {},
         );
       } catch (error) {
         if (isGithubWideFailure(error)) throw error;
@@ -12498,98 +12901,95 @@ export function createPrService({
      * under its `gh:` id: the watch reads GitHub directly and links nothing.
      */
     async setChatWatch(args: SetPrChatWatchArgs): Promise<PrChatWatchSummary | null> {
-      const sessionId = String(args.sessionId ?? "").trim();
+      return await setChatWatchCarrying(args, null);
+    },
+
+    /**
+     * A chat's live watches, for a move to another machine: each PR by its
+     * GitHub coordinates (row ids are this machine's), with what the watch
+     * already told. In-process only, not an action.
+     */
+    listMovableChatWatches(sessionId: string): AgentChatCrossMachinePrWatch[] {
       const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
-      const target = String(args.prId ?? "").trim();
-      const mode = parsePrWatchMode(args.mode);
-      // Agents know a PR by number or URL, not by ADE's row id; `getRow`
-      // resolves all three. A bare number that exists in two repos is
-      // ambiguous unless this chat is already linked to one of them.
-      let pr: PullRequestRow | null = null;
-      let ambiguity: unknown = null;
-      try {
-        pr = target && !parseSyntheticGithubPrId(target) ? getRow(target) : null;
-      } catch (error) {
-        const number = Number(/^#?(\d+)$/.exec(target)?.[1] ?? Number.NaN);
-        const candidates = Number.isInteger(number)
-          ? allPrRows(
-            `select ${PR_COLUMNS} from pull_requests where project_id = ? and github_pr_number = ? and ${LIVE_PR_ROWS}`,
-            [projectId, number],
-          )
-          : [];
-        const links = chatLinks.chatSessionIdsByPrId(candidates.map((row) => row.id));
-        pr = candidates.find((row) => links.get(row.id)?.includes(canonicalSessionId)) ?? null;
-        if (!pr) ambiguity = error;
-      }
-      if (!pr && ambiguity) throw ambiguity;
-      // No row here: an open PR of this project's repository is watched by its
-      // `gh:` id, and a `gh:` id whose PR has a row now names the row.
-      // Stopping needs only the ids; arming an unmapped PR reads it first.
-      const coords = !pr && target && sessionId ? await projectWatchCoords(target) : null;
-      if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
-      const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
-      if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
-        if (mode === null) return null;
-        throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
-      }
-      const prId = pr ? pr.id : watchGhId(coords!.repoOwner, coords!.repoName, coords!.githubPrNumber);
-      const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
-      // A watch armed by `gh:` id before the PR got a row here is the same
-      // watch: stopping or arming by the row ends it, so one PR never wakes a
-      // chat twice.
-      const endEarlierGhWatch = (): PrChatWatchRecord | null => {
-        const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
-        if (!earlier || earlier.stoppedAt) return null;
-        const stopped = chatWatchStore.stop(earlier.id, "unwatched");
-        emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
-        return stopped;
-      };
-      let record: PrChatWatchRecord | null;
-      if (mode === null) {
-        const earlier = endEarlierGhWatch();
-        const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
-        record = (existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing) ?? earlier;
-      } else {
-        // The watch wakes the chat through a chat turn; a terminal (a tracked
-        // agent CLI's own session) can never take one.
-        const sessionRow = db.get<{ tool_type: string | null }>(
-          "select tool_type from terminal_sessions where id = ? limit 1",
-          [canonicalSessionId],
+      return chatWatchStore.list({ sessionId: canonicalSessionId, activeOnly: true }).flatMap((record) => {
+        const synthetic = parseSyntheticGithubPrId(record.prId);
+        const row = synthetic ? null : db.get<{ repo_owner: string; repo_name: string; github_pr_number: number }>(
+          "select repo_owner, repo_name, github_pr_number from pull_requests where id = ? and project_id = ? limit 1",
+          [record.prId, projectId],
         );
-        if (!isChatToolType(sessionRow?.tool_type)) {
-          throw new Error("PR Watch wakes a DAEX chat, and this session is not one. Run it from a chat, or pass --chat <chat id>.");
-        }
-        const state = pr ? pr.state : unmapped!.state;
-        if (state === "merged" || state === "closed") {
-          throw new Error(`PR #${githubPrNumber} is ${state}; there is nothing left to watch.`);
-        }
-        if (pr?.detached_at) {
-          throw new Error(`PR #${pr.github_pr_number} is no longer attached to a lane in this project; there is nothing to watch.`);
-        }
-        // An explicit watch is an explicit link, even over an earlier unlink.
-        if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
-          emitPrsUpdated();
-        }
-        record = chatWatchStore.arm({
-          prId,
-          sessionId: canonicalSessionId,
-          mode,
-          armedBy: args.armedBy === "agent" ? "agent" : "user",
-          headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
-          // What the `gh:` watch already told is not news under the row.
-          carry: endEarlierGhWatch(),
-        });
-        if (pr) markHotRefresh([pr.id]);
-        markFeatureFound("pr-watch");
-      }
-      const summary = record ? prChatWatchSummary(record, { githubPrNumber }) : null;
-      emitPrEvent?.({
-        type: "pr-chat-watch-changed",
-        sessionId: canonicalSessionId,
-        prId,
-        watch: summary && summary.status === "active" ? summary : null,
+        const coords = synthetic
+          ?? (row ? { repoOwner: row.repo_owner, repoName: row.repo_name, githubPrNumber: Number(row.github_pr_number) } : null);
+        if (!coords) return [];
+        return [{
+          id: record.id,
+          ...coords,
+          mode: record.mode,
+          armedBy: record.armedBy,
+          startedAt: record.startedAt,
+          lastToldAt: record.lastToldAt,
+          lastToldSummary: record.lastToldSummary,
+          state: record.state,
+        }];
       });
-      return summary;
+    },
+
+    /**
+     * Starts a watch a moved chat carried here on the chat here, keeping what
+     * it already told. True when the chat now watches that PR (already did,
+     * or started now); false when this machine can't watch it (the PR is
+     * closed, not on this project's repository, or GitHub could not say).
+     */
+    async startMovedChatWatch(sessionId: string, watch: AgentChatCrossMachinePrWatch): Promise<boolean> {
+      // Without what it told (too large to carry), it starts fresh here, as a
+      // new watch does: nothing from before now is news.
+      const carried = watch.state
+        ? {
+          state: watch.state,
+          startedAt: watch.startedAt,
+          lastToldAt: watch.lastToldAt ?? null,
+          lastToldSummary: watch.lastToldSummary ?? null,
+        }
+        : null;
+      try {
+        const summary = await setChatWatchCarrying({
+          sessionId,
+          prId: watchGhId(watch.repoOwner, watch.repoName, watch.githubPrNumber),
+          mode: watch.mode,
+          armedBy: watch.armedBy,
+        }, carried);
+        return summary?.status === "active";
+      } catch (error) {
+        logger.warn("prs.moved_chat_watch_not_started", {
+          sessionId,
+          githubPrNumber: watch.githubPrNumber,
+          error: getErrorMessage(error),
+        });
+        return false;
+      }
+    },
+
+    /**
+     * Stops the chat's watches with these ids: the machine the chat moved to
+     * runs them now. Returns the PR numbers of the live watches left here.
+     */
+    stopMovedChatWatches(sessionId: string, watchIds: readonly string[]): { keptPrNumbers: number[] } {
+      const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
+      const moved = new Set(watchIds);
+      const keptPrNumbers: number[] = [];
+      for (const record of chatWatchStore.list({ sessionId: canonicalSessionId, activeOnly: true })) {
+        if (moved.has(record.id)) {
+          chatWatchStore.stop(record.id, "unwatched");
+          emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: record.prId, watch: null });
+          continue;
+        }
+        const number = parseSyntheticGithubPrId(record.prId)?.githubPrNumber
+          ?? db.get<{ github_pr_number: number }>(
+            "select github_pr_number from pull_requests where id = ? and project_id = ? limit 1",
+            [record.prId, projectId],
+          )?.github_pr_number;
+        if (number != null) keptPrNumbers.push(Number(number));
+      }
+      return { keptPrNumbers };
     },
 
     /**
@@ -12822,6 +13222,7 @@ export function createPrService({
       const target = resolvePrTarget(prId);
       const repoKey = `${target.repo.owner.toLowerCase()}/${target.repo.name.toLowerCase()}`;
       if (mergeQueueUnsupportedRepos.has(repoKey)) return null;
+      if (mergeStateGraphqlBrake.isCooling(repoKey)) return null;
       type MergeQueueGraphqlData = {
         repository?: {
           pullRequest?: {
@@ -12830,10 +13231,11 @@ export function createPrService({
           } | null;
         } | null;
       };
-      let data: MergeQueueGraphqlData;
-      try {
-        data = await graphqlRequest<MergeQueueGraphqlData>(
-          `query($owner:String!,$name:String!,$number:Int!){
+      const fetchUncached = async (): Promise<PrMergeQueueRemoval | null> => {
+        let data: MergeQueueGraphqlData;
+        try {
+          data = await graphqlRequest<MergeQueueGraphqlData>(
+            `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       mergeQueueEntry { enqueuedAt }
@@ -12843,23 +13245,37 @@ export function createPrService({
     }
   }
 }`,
-          { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
-        );
-      } catch (error) {
-        if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
-          mergeQueueUnsupportedRepos.add(repoKey);
-          logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });
-          return null;
+            { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
+          );
+        } catch (error) {
+          if (isGithubRateLimitFailure(error)) {
+            mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
+          }
+          if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
+            mergeQueueUnsupportedRepos.add(repoKey);
+            logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });
+            return null;
+          }
+          throw error;
         }
-        throw error;
-      }
-      const pull = data?.repository?.pullRequest ?? null;
-      const node = pull?.timelineItems?.nodes?.find((entry) => entry && asString(entry.id).trim()) ?? null;
-      if (!node) return null;
-      const createdAt = asString(node.createdAt).trim() || null;
-      const enqueuedAt = asString(pull?.mergeQueueEntry?.enqueuedAt).trim();
-      if (enqueuedAt && createdAt && Date.parse(enqueuedAt) > Date.parse(createdAt)) return null;
-      return { id: asString(node.id).trim(), createdAt, reason: asString(node.reason).trim() || null };
+        const pull = data?.repository?.pullRequest ?? null;
+        const node = pull?.timelineItems?.nodes?.find((entry) => entry && asString(entry.id).trim()) ?? null;
+        if (!node) return null;
+        const createdAt = asString(node.createdAt).trim() || null;
+        const enqueuedAt = asString(pull?.mergeQueueEntry?.enqueuedAt).trim();
+        if (enqueuedAt && createdAt && Date.parse(enqueuedAt) > Date.parse(createdAt)) return null;
+        return { id: asString(node.id).trim(), createdAt, reason: asString(node.reason).trim() || null };
+      };
+      const what = `mergeQueueRemoval:${target.prNumber}`;
+      const pull = await fetchPr(target.repo, target.prNumber).catch(() => null);
+      // Wrap the result in a non-null box because `whileQuiet` treats a bare
+      // `null` as "nothing to cache", whereas "never removed from merge queue"
+      // is the common answer and must be cached while the PR is quiet.
+      const boxed = await readCache.shared(target.repo, what, () =>
+        pull
+          ? readCache.whileQuiet(target.repo, what, pull, async () => ({ removal: await fetchUncached() }))
+          : fetchUncached().then((removal) => ({ removal })));
+      return boxed.removal;
     },
 
     async getActionRunsByGithub(input: PrGithubCoords): Promise<PrActionRun[]> {
@@ -13085,6 +13501,7 @@ export function createPrService({
         throw new Error("GitHub did not return the review-thread reply.");
       }
       forgetActivityInputsForPr(args.prId);
+      readCache.forgetRepo(repo);
       // ADE posted it for an agent: a PR watch must not wake that agent with
       // its own reply.
       recordAdeCommentForPr(args.prId, asString(comment.id));
@@ -13156,6 +13573,7 @@ export function createPrService({
         throw new Error("GitHub did not return the review-thread reply.");
       }
       forgetActivityInputsForPr(args.prId);
+      readCache.forgetRepo(repo);
       // ADE posted it for an agent: a PR watch must not wake that agent with
       // its own reply.
       recordAdeCommentForPr(args.prId, asString(comment.id));
@@ -13236,6 +13654,9 @@ export function createPrService({
         { subjectId, content: contentEnum },
         { repo },
       );
+      // Reactions do not bump a pull request's `updated_at`, so invalidate the
+      // quiet-reuse cache so the new reaction is visible immediately.
+      readCache.forgetRepo(repo);
     },
 
     async getDeployments(prId: string): Promise<PrDeployment[]> {
@@ -13297,22 +13718,14 @@ export function createPrService({
 
     async updateTitle(args: UpdatePrTitleArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
-      await githubService.apiRequest({
-        method: "PATCH",
-        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
-        body: { title: args.title }
-      });
-      await refreshAfterMutation(target, { hot: false });
+      await patchPullRequestText(target, { title: args.title });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async updateBody(args: UpdatePrBodyArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
-      await githubService.apiRequest({
-        method: "PATCH",
-        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
-        body: { body: args.body }
-      });
-      await refreshAfterMutation(target, { hot: false });
+      await patchPullRequestText(target, { body: args.body });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async setLabels(args: SetPrLabelsArgs): Promise<void> {
@@ -13322,7 +13735,16 @@ export function createPrService({
         path: `/repos/${target.repo.owner}/${target.repo.name}/issues/${target.prNumber}/labels`,
         body: { labels: args.labels }
       });
-      await refreshAfterMutation(target, { hot: false });
+      await afterLabelWrite(target);
+    },
+
+    /** Adds labels and keeps the ones already there (GitHub's add, not a read-then-replace). */
+    async addLabels(args: SetPrLabelsArgs): Promise<void> {
+      const labels = [...new Set((Array.isArray(args.labels) ? args.labels : []).map((label) => String(label).trim()).filter(Boolean))];
+      if (!labels.length) throw new Error("At least one label is required.");
+      const target = resolvePrTarget(args.prId);
+      await postPrLabels(target.repo, target.prNumber, labels);
+      await afterLabelWrite(target);
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

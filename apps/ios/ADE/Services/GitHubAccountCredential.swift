@@ -215,12 +215,19 @@ final class GitHubAccountConnection: ObservableObject {
   /// Bumps when the App's installations may have changed (the person came
   /// back from GitHub's install page): direct reads drop what they know.
   @Published private(set) var installationsRevision = 0
+  /// True right after GitHub finishes connecting and a fresh cloud account
+  /// read confirms the free-plan hold is lifted.
+  @Published private(set) var cloudLaunchReadyAfterConnect = false
+  /// Stays true after tapping "Start free cloud computer" from Settings or the
+  /// Cloud sheet until `HubScreen` actually mounts and consumes it.
+  @Published private(set) var pendingHubCloudLaunch = false
 
   private var userId: String?
   private var record: GitHubAccountTokenRecord?
   /// A token answer that needs no new request before `until`.
   private var negative: (failure: GitHubAccountTokenFailure, until: Date)?
   private var tokenTask: Task<Result<String, GitHubAccountTokenFailure>, Never>?
+  private var tokenTaskRejectedSha256: String?
   /// Bumps when the sign-in changes (account switch, connect, disconnect): a
   /// token answer asked for before it is dropped.
   private var grantGeneration = 0
@@ -359,13 +366,18 @@ final class GitHubAccountConnection: ObservableObject {
     grantGeneration &+= 1
     tokenTask?.cancel()
     tokenTask = nil
+    tokenTaskRejectedSha256 = nil
     statusTask?.cancel()
     statusTask = nil
+    webSession?.cancel()
+    webSession = nil
     record = nil
     negative = nil
     lastStatusAt = nil
     problem = nil
     state = .unknown
+    cloudLaunchReadyAfterConnect = false
+    pendingHubCloudLaunch = false
     GitHubDirectClient.shared.clear()
   }
 
@@ -450,7 +462,8 @@ final class GitHubAccountConnection: ObservableObject {
   /// token GitHub answered 401 to: the server then checks it and answers a
   /// renewed one, or says the sign-in ended.
   func token(afterRejected rejected: String? = nil) async -> Result<String, GitHubAccountTokenFailure> {
-    guard userId != nil else { return .failure(.signedOut) }
+    guard let initiatingUserId = userId else { return .failure(.signedOut) }
+    let initiatingGeneration = grantGeneration
     let now = Date()
     if rejected == nil, let record, record.useUntil > now.timeIntervalSince1970 {
       return .success(record.accessToken)
@@ -458,14 +471,47 @@ final class GitHubAccountConnection: ObservableObject {
     if rejected == nil, let negative, negative.until > now {
       return .failure(negative.failure)
     }
-    if let tokenTask { return await tokenTask.value }
+    let rejectedSha = rejected.map(Self.sha256Hex)
+    while let existingTask = tokenTask {
+      let existingRejectedSha = tokenTaskRejectedSha256
+      let result = await existingTask.value
+      // Clear the finished task immediately so any waiter that resumes before
+      // the task's creator cannot re-await the same completed task in a loop.
+      if tokenTask == existingTask {
+        tokenTask = nil
+        tokenTaskRejectedSha256 = nil
+      }
+      guard userId == initiatingUserId else {
+        return .failure(userId == nil ? .signedOut : .accountChanged)
+      }
+      // If a concurrent refresh did not report `rejected` and returned the same
+      // rejected token, loop to either coalesce onto another caller's rejection
+      // task or start a single shared rejection request (same grant generation).
+      if let rejected,
+         existingRejectedSha != rejectedSha,
+         case .success(let returned) = result,
+         returned == rejected {
+        guard grantGeneration == initiatingGeneration else {
+          return .failure(.accountChanged)
+        }
+        continue
+      }
+      return result
+    }
+    guard userId == initiatingUserId, grantGeneration == initiatingGeneration else {
+      return .failure(userId == nil ? .signedOut : .accountChanged)
+    }
     let task = Task { @MainActor [weak self] () -> Result<String, GitHubAccountTokenFailure> in
       guard let self else { return .failure(.signedOut) }
       return await self.requestToken(rejected: rejected)
     }
     tokenTask = task
+    tokenTaskRejectedSha256 = rejectedSha
     let result = await task.value
-    if tokenTask == task { tokenTask = nil }
+    if tokenTask == task {
+      tokenTask = nil
+      tokenTaskRejectedSha256 = nil
+    }
     return result
   }
 
@@ -521,6 +567,7 @@ final class GitHubAccountConnection: ObservableObject {
     grantGeneration &+= 1
     tokenTask?.cancel()
     tokenTask = nil
+    tokenTaskRejectedSha256 = nil
     record = nil
     dropStoredToken()
   }
@@ -531,11 +578,37 @@ final class GitHubAccountConnection: ObservableObject {
 
   // MARK: Connect and disconnect
 
+  func dismissCloudLaunchReady() {
+    cloudLaunchReadyAfterConnect = false
+    pendingHubCloudLaunch = false
+  }
+
+  /// Called from Settings / Cloud dashboard after GitHub connects to navigate
+  /// back to Hub and keep the launch request pending until Hub consumes it.
+  func requestHubCloudLaunch() {
+    pendingHubCloudLaunch = true
+    if let sync = SyncService.shared {
+      sync.settingsPresented = false
+      sync.showProjectHub()
+    }
+  }
+
+  /// Consumes a queued Hub cloud-launch request once `HubScreen` is mounted.
+  @discardableResult
+  func consumePendingHubCloudLaunch() -> Bool {
+    guard pendingHubCloudLaunch else { return false }
+    pendingHubCloudLaunch = false
+    cloudLaunchReadyAfterConnect = false
+    return true
+  }
+
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
-  func connect() async {
+  func connect(forCloudLaunch: Bool = false) async {
     guard !connecting else { return }
     connecting = true
     problem = nil
+    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+    let wantsCloudLaunch = forCloudLaunch || hadFreePlanHold
     defer { connecting = false }
     let requestedUserId = userId
     let authorizeURL: URL
@@ -568,7 +641,11 @@ final class GitHubAccountConnection: ObservableObject {
     let parsed = callback.flatMap(GitHubConnectCallback.init(url:))
     // The sheet closed. Read the sign-in once: the person may have finished
     // even when the callback did not arrive (a closed sheet after approval).
-    await finishSignIn(id: parsed?.signInId ?? startSignInId, callbackStatus: parsed?.status)
+    await finishSignIn(
+      id: parsed?.signInId ?? startSignInId,
+      callbackStatus: parsed?.status,
+      wantsCloudLaunch: wantsCloudLaunch
+    )
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
@@ -578,7 +655,8 @@ final class GitHubAccountConnection: ObservableObject {
       await refreshStatus(force: true)
       return
     }
-    await finishSignIn(id: signInId, callbackStatus: status)
+    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+    await finishSignIn(id: signInId, callbackStatus: status, wantsCloudLaunch: hadFreePlanHold)
   }
 
   /// `ade://github/installed`: the person installed or updated the App on
@@ -589,7 +667,7 @@ final class GitHubAccountConnection: ObservableObject {
     await refreshStatus(force: true)
   }
 
-  private func finishSignIn(id: String, callbackStatus: String?) async {
+  private func finishSignIn(id: String, callbackStatus: String?, wantsCloudLaunch: Bool) async {
     guard GitHubConnectCallback.isSignInId(id) else {
       await refreshStatus(force: true)
       return
@@ -607,6 +685,14 @@ final class GitHubAccountConnection: ObservableObject {
         githubAccountLog.info("github_account.connected")
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
         await refreshStatus(force: true)
+        let shouldPromptCloudLaunch = wantsCloudLaunch
+          || AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+        await SyncService.shared?.refreshCloudServerInstances()
+        if shouldPromptCloudLaunch,
+           let freshAccount = AccountCloudStore.shared.account,
+           cloudFreeGithubHoldLine(freshAccount) == nil {
+          cloudLaunchReadyAfterConnect = true
+        }
       case "failed":
         problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: read?.resultCode == "denied" ? .cancelled : .failed)
@@ -672,7 +758,8 @@ final class GitHubAccountConnection: ObservableObject {
   }
 
   private func presentWebSheet(url: URL) async -> URL? {
-    await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+    defer { webSession = nil }
+    return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
       let once = WebAuthResumeOnce(continuation)
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ade") { callbackURL, _ in
         once.resume(with: .success(callbackURL))

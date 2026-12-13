@@ -26,11 +26,12 @@ test("retains signing for local runtime archives", () => {
   ]);
 });
 
-test("release mac packaging explicitly marks downloaded matrix artifacts as pre-signed", async () => {
+test("release mac packaging does not stage or re-sign bundled runtime archives", async () => {
   const workflowPath = path.resolve(import.meta.dirname, "../../../.github/workflows/release-core.yml");
   const workflow = await fs.readFile(workflowPath, "utf8");
+  assert.doesNotMatch(workflow, /ADE_RUNTIME_ARCHIVES_PRE_SIGNED/);
   assert.match(
     workflow,
-    /Build signed \$\{\{ matrix\.arch \}\} macOS release[\s\S]*?ADE_RUNTIME_ARCHIVES_PRE_SIGNED: "1"[\s\S]*?npm run dist:mac:\$\{\{ matrix\.arch \}\}:signed/,
+    /Build signed \$\{\{ matrix\.arch \}\} macOS release[\s\S]*?npm run dist:mac:\$\{\{ matrix\.arch \}\}:signed/,
   );
 });

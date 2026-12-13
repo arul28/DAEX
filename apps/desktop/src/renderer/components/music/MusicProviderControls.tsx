@@ -5,11 +5,11 @@ import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { friendlyMusicError, musicActions, readMusicLastError, useMusicLastError, useMusicState } from "./musicStore";
 import { SpotifyBrand } from "./musicParts";
 import { Banner } from "../ui/notice";
-import setupConsentUrl from "./assets/spotify-setup-consent.jpg";
-import setupDashboardUrl from "./assets/spotify-setup-dash.jpg";
-import setupApisUrl from "./assets/spotify-setup-apis.jpg";
-import setupRedirectUrl from "./assets/spotify-setup-redirect.jpg";
-import setupTermsUrl from "./assets/spotify-setup-terms.jpg";
+import setupConsentUrl from "./assets/spotify-setup-consent.webp";
+import setupDashboardUrl from "./assets/spotify-setup-dash.webp";
+import setupApisUrl from "./assets/spotify-setup-apis.webp";
+import setupRedirectUrl from "./assets/spotify-setup-redirect.webp";
+import setupTermsUrl from "./assets/spotify-setup-terms.webp";
 import { extractError } from "../../lib/format";
 import { BRAND } from "../../../shared/brand";
 

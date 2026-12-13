@@ -92,7 +92,7 @@ const USER_SETTING_WRITES = {
   // Sharing a gh login with the account or opting a computer out is changed in Settings › Integrations › GitHub.
   github: { actions: ["setGhAccountSharing", "setAccountCredentialOnComputer"], entryId: "integrations.github" },
   remote_mcp: {
-    actions: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "removeConnection"],
+    actions: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "setConnectionWebhook", "removeConnection"],
     entryId: "ade-mcp.server",
   },
 } as const satisfies Partial<Record<AdeActionDomain, { actions: readonly string[]; entryId: string | null }>>;
@@ -163,7 +163,9 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // only the owner decides, from their own client (also user-only, below).
   // An agent may list, make a Watch share and stop a share: the host service
   // holds it to that (`laneShareHostService.ts`, docs/features/lanes/lane-sharing.md).
-  lane_share: { allExcept: ["list", "create", "revoke"] },
+  // It may also read the lane's links, its open requests and its wake setting;
+  // approving, denying, one-use links and the wake setting stay the person's.
+  lane_share: { allExcept: ["list", "create", "revoke", "links", "listRequests", "laneSettings"] },
   linear_credentials: {
     only: [
       "setToken",
@@ -184,6 +186,13 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // user-only; agents may list/catalog/requestConnect (raising a user-only card)
   // and call tools via mcpCall.
   composio_apps: { only: ["connect", "update", "disconnect", "setChatPolicy", "resolveApproval"] },
+  // The App Store Connect key is the person's: an agent asks with the connect card.
+  app_store_connect: {
+    only: [
+      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    ],
+  },
   mac_apps: { only: ["setSettings"] },
   update: { only: ["quitAndInstall"] },
   // Linear webhook lifecycle mutates account-level state (registers/deletes a
@@ -205,9 +214,10 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
   budget: { only: USER_SETTING_WRITES.budget.actions },
   // `applyAccountRollups` writes another machine's history into a
-  // CRR-replicated table. The desktop app pushes it over the local socket
-  // after its own account fan-out; no agent has any reason to call it.
-  usage: { only: ["forceRefresh", "refreshHistory", "poll", "start", "stop", "applyAccountRollups", "setModelPriceOverride"] },
+  // CRR-replicated table, and `applyPeerLiveQuota` other machines' live quota
+  // into what smart balance picks from. The desktop app pushes both over the
+  // local socket after its own account fan-out; no agent has any reason to call them.
+  usage: { only: ["forceRefresh", "refreshHistory", "poll", "start", "stop", "applyAccountRollups", "applyPeerLiveQuota", "setModelPriceOverride"] },
   analytics: { only: [...USER_SETTING_WRITES.analytics.actions, "flush"] },
   storage: { only: ["cleanup", "runMaintenanceNow"] },
   // A fix edits the project's data, git links or other tools' config: the
@@ -458,6 +468,12 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // strictly the person's call: no agent can approve its own card or widen rules.
   composio_apps: ["connect", "update", "disconnect", "setChatPolicy", "resolveApproval"],
   mac_apps: ["setSettings"],
+  // Saving, removing or moving the App Store Connect key is the person's, from
+  // Settings or the connect card; `verify` only re-asks Apple and stays open.
+  app_store_connect: [
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   // Only the person's desktop saves a key or runs Claude's sign-in for new machines.
   // Entering an invite code sets the account's referrer once, forever: the
   // person enters it in Settings › Account (desktop, or the phone's own
@@ -496,6 +512,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     "setMachineIncluded",
     "createToken",
     "updateConnection",
+    "setConnectionWebhook",
     "removeConnection",
   ],
   // Sharing a lane with another account, and what that person may do in it,
@@ -511,6 +528,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   work_tools: ["readBrowserTabFrame", "sendBrowserTabInput", "takeOver", "handBack"],
   lane_share: [
     "updateRights", "resendInvite", "listReceived", "leave",
+    "createLink", "revokeLink", "approveRequest", "denyRequest", "setLaneSettings",
     "moveStart", "moveRespond", "moveCancel", "moveList", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveStatus", "moveReceiveCancel", "movePackStart", "movePackStatus", "movePackChunk", "movePackRelease",
   ],
 };
@@ -561,7 +579,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's lanes, saved chats, copies, backups and jobs are read from any folder
   // (`ade cloud lanes|chats|sessions|backups|jobs|project`); `lane_keep` only restarts an idle clock.
   cloud: [
-    "access", "status", "list", "hours", "limits", "sleep", "wake", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
+    "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
@@ -577,6 +595,11 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // folder, `botsRegistry.call`). `deleteBot` stays the local desktop's alone.
   bots: ["list", "registryWrite", "deleteBot"],
   composio_apps: ["catalog", "list", "connect", "requestConnect", "update", "disconnect", "getChatPolicy", "setChatPolicy", "listApprovals", "resolveApproval", "mcpCall"],
+  // The account's App Store Connect key, from a window with no project (`appStoreConnect.call`).
+  app_store_connect: [
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   mac_apps: [
     "listStatuses", "getStatus", "setSettings",
     "contactsSearch", "notesList", "notesCreate", "notesDelete",
@@ -615,6 +638,8 @@ export const ADE_ACTION_SECRET_BEARING: Partial<Record<AdeActionDomain, readonly
   mac_desktop: ["startStream"],
   android_emulator: ["startStream"],
   jira: ["connect"],
+  // Its argument is the .p8 key, Apple ID password, or 2FA code; the result is only status.
+  app_store_connect: ["connect", "appleIdStart", "appleIdSubmitCode"],
   // A token gives an outside AI app this computer.
   remote_mcp: ["createToken"],
   // The clipboard routinely holds passwords and one-time codes from a password
@@ -739,6 +764,25 @@ export const BOTS_CALL_READ_METHODS = [
   "chat.listProof", "chat.readProof",
 ] as const;
 
+/**
+ * Canonical `bots.call` methods that must never wake a resting DAEX Cloud scout
+ * or reset an awake scout's idle sleep timer: every read method plus non-waking
+ * lifecycle/cleanup/warmup hooks.
+ */
+export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>([
+  ...BOTS_CALL_READ_METHODS,
+  "ensureSession",
+  "chat.interrupt",
+  "chat.dismissPendingInput",
+  "chat.cancelStart",
+  "chat.heldStart",
+  "chat.saveTempAttachment",
+  "chat.terminalResize",
+  "chat.terminalDispose",
+  "chat.warmupModel",
+  "chat.prewarmDraft",
+]);
+
 /** `bots.call` methods only the person's own client may send. */
 export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "adoptAccountCopy", "flushAccountCopy", "updateNotes", "writeSkill", "deleteSkill", "undoLearned", "recallArchivedNote",
@@ -832,6 +876,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   keep_awake: ["getSnapshot", "setLevel", "migrateLegacyPreference", "fixSystemSleep"],
   lane_share: [
     "create", "list", "updateRights", "revoke", "resendInvite", "listReceived", "leave",
+    "links", "createLink", "revokeLink", "listRequests", "approveRequest", "denyRequest", "laneSettings", "setLaneSettings",
     "moveStart", "moveRespond", "moveCancel", "moveList", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveStatus", "moveReceiveCancel", "movePackStart", "movePackStatus", "movePackChunk", "movePackRelease",
   ],
   remote_mcp: [
@@ -841,6 +886,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setMachineIncluded",
     "createToken",
     "updateConnection",
+    "setConnectionWebhook",
     "removeConnection",
   ],
   lane: [
@@ -1075,6 +1121,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "replyToReviewThread",
     "rerunChecks",
     "setLabels",
+    "addLabels",
     "setAssignees",
     "setReviewThreadResolved",
     "preflightCreateLaneFromPrBranch",
@@ -1133,6 +1180,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getImageDataUrl",
     "getMainTranscript",
     "getSubagentTranscript",
+    "getTeamBoard",
     "setCodexGoal",
     "setCodexGoalStatus",
     "clearCodexGoal",
@@ -1489,6 +1537,11 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "catalog", "list", "connect", "requestConnect", "update", "disconnect",
     "getChatPolicy", "setChatPolicy", "listApprovals", "resolveApproval", "mcpCall",
   ],
+  // Status (never the key), Apple check, and the person's own writes.
+  app_store_connect: [
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   // `request` raises the connect card in the caller's own chat; the person
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
@@ -1500,6 +1553,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // sizes, agent limits, canStartLane); no key, no wake, no spend.
     "access", "status", "list", "hours", "create", "sleep", "wake", "resize", "update",
     "copy", "move", "delete", "make_status", "limits", "set_limits",
+    // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
+    "health",
     // Which asleep computer saved a chat, and its project there: no wake, no messages.
     "saved_chat_machine",
     // The account's lanes (on a computer, or its computer deleted), saved chats, CLI
@@ -1674,6 +1729,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   issues: ["list", "get", "resolve", "comment", "setState", "create"],
   usage: [
     "applyAccountRollups",
+    "applyPeerLiveQuota",
     "consumeResetCredit",
     "forceRefresh",
     "getAdeUsageStats",
@@ -1714,6 +1770,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "quickOpen",
     "readFile",
     "readFileRange",
+    "readHarnessArtifact",
     "refreshGitDecorations",
     "rename",
     "searchText",

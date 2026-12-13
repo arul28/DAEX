@@ -20,10 +20,12 @@ import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 import {
   createAccountAuthService,
+  getSignedInAccountAccessToken,
   type AccountAuthService,
   type AccountOAuthConfig,
   type AccountRefreshBroker,
 } from "./accountAuthService";
+export { getSignedInAccountAccessToken };
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export type AccountAttestationConfig = {
@@ -441,4 +443,47 @@ export function getSharedAccountAuthService(args: {
   });
   sharedServices.set(secretsDir, service);
   return service;
+}
+
+/**
+ * Shared Traffic Cop base URL + signed-in account credentials resolver for
+ * Desktop main, Brain, and CLI callers. Returns `{ baseUrl: null, auth: null }`
+ * safely when no directory URL is configured or the machine is signed out.
+ */
+export async function resolveSharedTrafficCopContext(args: {
+  secretsDir?: string;
+  env?: NodeJS.ProcessEnv;
+  authService?: AccountAuthService;
+  readMachineKey?: (secretsDir: string) => string | null;
+} = {}): Promise<{ baseUrl: string | null; auth: { accessToken: string; machineKey: string | null } | null }> {
+  const env = args.env ?? process.env;
+  const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout(env).secretsDir);
+  let baseUrl: string | null = null;
+  try {
+    const raw = getSharedAccountDirectoryBaseUrl({ secretsDir, env }).trim().replace(/\/+$/, "");
+    if (raw) {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        baseUrl = parsed.toString().replace(/\/+$/, "");
+      }
+    }
+  } catch {
+    baseUrl = null;
+  }
+  if (!baseUrl) return { baseUrl: null, auth: null };
+  try {
+    const service = args.authService ?? getSharedAccountAuthService({ secretsDir, env });
+    if (!service.getStatus().signedIn) return { baseUrl, auth: null };
+    const accessToken = await getSignedInAccountAccessToken(service);
+    if (!accessToken) return { baseUrl, auth: null };
+    let machineKey: string | null = null;
+    try {
+      machineKey = args.readMachineKey ? args.readMachineKey(secretsDir) : readMachineKey(secretsDir);
+    } catch {
+      machineKey = null;
+    }
+    return { baseUrl, auth: { accessToken, machineKey } };
+  } catch {
+    return { baseUrl, auth: null };
+  }
 }

@@ -52,6 +52,7 @@ import {
   ABSENT_REMOVE_MS,
   accountHash,
   isOffHere,
+  isSavedKeySource,
   STABLE_AGE_MS,
   laterExpiry,
   sameAccountCopyFor,
@@ -447,9 +448,10 @@ export function createCapture(s: SyncShared) {
           setLocal(row.provider, bundle.id, "not_signed_in", null);
           continue;
         }
-        if (observation.kind === "settling" && jobs.isAppliedBundle(row.provider, bundle)) {
+        const appliedSource = observation.kind === "settling" ? jobs.appliedBundleSource(row.provider, bundle) : null;
+        if (appliedSource !== null) {
           // Apply wrote these files a moment ago and nobody changed them since.
-          setLocal(row.provider, bundle.id, "from_account", null);
+          setLocal(row.provider, bundle.id, "from_account", deps.cloudComputer || isSavedKeySource(appliedSource) ? null : appliedSource);
           // On a cloud computer they may have replaced a sign-in made there,
           // which is not "signed out here". An own computer's sync down never
           // writes over a local sign-in, so there this computer's own copy is
@@ -505,7 +507,7 @@ export function createCapture(s: SyncShared) {
             const ownedRow = rows.get(takeover.source);
             if (!ownedRow || ownedRow.deleted || ownedRow.refreshOwner !== machine.deviceId) {
               // The person removed it, or the origin claimed it back: never pushed from here.
-              setLocal(row.provider, `${bundle.id}:${memo.slot}`, "from_account", null);
+              setLocal(row.provider, `${bundle.id}:${memo.slot}`, "from_account", deps.cloudComputer ? null : takeover.source);
               continue;
             }
           } else {

@@ -28,6 +28,7 @@ const inProcessProjectRuntime = Boolean(devMainReadyMarker) || process.env.ADE_B
 
 export default defineConfig({
   entry: {
+    "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",
     "main/cursorSdkWorker": "src/main/services/chat/cursorSdkWorker.ts",
     "main/droidSdkWorker": "src/main/services/chat/droidSdkWorker.ts",
@@ -44,7 +45,8 @@ export default defineConfig({
     "main/packagedRuntimeSmoke": "src/main/packagedRuntimeSmoke.ts",
     "preload/preload": "src/preload/preload.ts",
     "preload/browserMedia": "src/preload/browserMedia.ts",
-    "preload/startupRecovery": "src/preload/startupRecoveryPreload.ts"
+    "preload/startupRecovery": "src/preload/startupRecoveryPreload.ts",
+    "preload/originMigrate": "src/preload/originMigratePreload.ts"
   },
   format: ["cjs"],
   platform: "node",

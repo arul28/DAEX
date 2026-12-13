@@ -4,6 +4,7 @@ import { app, BrowserWindow, powerMonitor, webContents, type WebContents } from 
 import { createTrustedIpcHandle } from "./trustedRendererSender";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { cloudAsleepForUse, cloudRestChanged, cloudUpdateBlocker, cloudWakeForUse } from "../adeCloud/cloudWakeHook";
+import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { failedCheckResult } from "../../../../../ade-cli/src/services/runtime/machineUpdateAndRestart";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
@@ -155,7 +156,7 @@ import {
 } from "../appControl/appControlFrameSubscriptions";
 import { createRemoteAppControlFramePump } from "../remoteRuntime/remoteAppControlFrames";
 import type { AppControlScreencastFrame } from "../../../shared/types/appControl";
-import { adeActionAccess, isBackgroundAdeWrite } from "../../../shared/adeActionAccess";
+import { actionWakesCloudComputer, adeActionAccess } from "../../../shared/adeActionAccess";
 import { goneTargetMachineKey, noteGoneTarget, reachGoneTarget } from "../machines/goneTargets";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { appControlFrameEventLaneId } from "../../../shared/appControlFrameDemand";
@@ -166,6 +167,7 @@ import {
   createRuntimeEventSubscriptionRegistry,
   type RuntimeEventWindowSubscription,
 } from "./runtimeEventSubscriptionRegistry";
+import { validateAttachmentSourcePath } from "./attachmentSourcePathGuard";
 import { BRAND } from "../../../shared/brand";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import { BOTS_CALL_METHOD, createBotCallRouter, type BotCallRouterDeps } from "../bots/botCallRouter";
@@ -710,7 +712,7 @@ export type RuntimeBridgeRegistration = {
      * from an older brain); throws otherwise. `background`: no person asked,
      * so it neither wakes the computer nor starts its brain.
      */
-    connect(targetId: string, options?: { background?: boolean; forceReconnect?: boolean }): Promise<{ chatLaunchKinds: string[] }>;
+    connect(targetId: string, options?: { background?: boolean; forceReconnect?: boolean; wake?: boolean; wakeReason?: CloudWakeReason }): Promise<{ chatLaunchKinds: string[] }>;
     projects(targetId: string): Promise<RemoteRuntimeProjectRecord[]>;
     defaultParentDir(targetId: string): Promise<string>;
     /** Clones with the computer's own Git sign-in; no credential from here goes with it. */
@@ -917,7 +919,7 @@ export function registerRuntimeBridge({
    * window reads the chat's saved copy instead.
    */
   const targetForAction = async (id: string, domain: string, action: string): Promise<RemoteRuntimeTarget> => {
-    if (!savedOrGoneTarget(id) && adeActionAccess(domain, action) === "write" && !isBackgroundAdeWrite(domain, action)) {
+    if (!savedOrGoneTarget(id) && actionWakesCloudComputer(domain, action) !== null) {
       const reached = await reachGoneTarget(id, { domain, action });
       // The machine's own reason (off the account, out of hours, unreachable), not "not found".
       if (reached && !reached.ok) throw new AdeExpectedError(reached.message, "user");
@@ -928,7 +930,8 @@ export function registerRuntimeBridge({
   // computer through this, one bounded chunk per call. The broker on that
   // machine resolves the path inside its own `.ade/artifacts` and refuses the rest.
   const readRemoteArtifactRange: RemoteArtifactRangeReader = async ({ targetId, projectId, relativePath, offset, length, variant }) => {
-    const response = await remoteConnectionService.callAction(targetId, projectId, {
+    const resolvedTargetId = savedOrGoneTarget(targetId)?.id ?? targetId;
+    const response = await remoteConnectionService.callAction(resolvedTargetId, projectId, {
       domain: "computer_use_artifacts",
       action: "readArtifactRange",
       // `variant` asks for the picture's display copy; a machine without one
@@ -940,6 +943,7 @@ export function registerRuntimeBridge({
   const {
     addRuntimeEventSubscription,
     attachRuntimeEventSubscriptionCleanup,
+    cleanupAllRuntimeEventSubscriptions,
     cleanupRuntimeEventSubscriptions,
     getRuntimeEventSubscription,
     refreshRuntimeEventSubscription,
@@ -1120,6 +1124,8 @@ export function registerRuntimeBridge({
         const connected = await remoteConnectionService.connect(id, {
           explicit: true,
           background: options?.background === true,
+          ...(options?.wake !== undefined ? { wake: options.wake } : {}),
+          ...(options?.wakeReason !== undefined ? { wakeReason: options.wakeReason } : {}),
         });
         return { chatLaunchKinds: connected.capabilities?.chatLaunchKinds ?? [] };
       },
@@ -1137,6 +1143,7 @@ export function registerRuntimeBridge({
       uploadAttachment: (binding, input) => remoteConnectionService.uploadChatAttachment({
         targetId: requireRemoteTarget(binding.targetId).id,
         projectId: binding.projectId,
+        projectRootPath: pinFolder(binding.rootPath),
         sourcePath: input.sourcePath,
         filename: input.filename,
       }),
@@ -1614,8 +1621,10 @@ export function registerRuntimeBridge({
       const binding = args?.binding ?? null;
       if (!binding) return null;
       if (binding.kind === "remote") {
-        const target = remoteConnectionService.listTargets().find((entry) => entry.id === binding.targetId);
-        const accountMachineKey = target?.pairedMachine?.machineKey?.trim() ?? "";
+        const target = savedOrGoneTarget(binding.targetId);
+        const accountMachineKey = target?.pairedMachine?.machineKey?.trim()
+          || goneTargetMachineKey(binding.targetId)?.trim()
+          || "";
         const projectId = binding.projectId?.trim() ?? "";
         if (!accountMachineKey || !projectId) return null;
         // The account project of that copy, from this computer's list (L33).
@@ -2143,12 +2152,13 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
-      // A window's call: a wake it causes is the person's own start.
+      // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
+      const mayWake = actionWakesCloudComputer(domain, action) !== null;
       const result = await remoteConnectionService.callAction(
         target.id,
         projectId,
         actionRequest,
-        { projectRootPath, wakeCause: "user" },
+        { projectRootPath, ...(mayWake ? { wakeCause: "user" as const } : {}) },
       );
       // A click or a key on that machine's app: read its picture now.
       if (domain === "app_control" && adeActionAccess(domain, action) === "write") {
@@ -2157,7 +2167,9 @@ export function registerRuntimeBridge({
         remoteAppControlFrames.kick(target.id, projectId, projectRootPath);
       }
       trackPageFileWatch(event.sender, remoteFileWatchRuntimeKey(target.id, projectId), actionRequest, (fileRequest) =>
-        remoteConnectionService.callAction(target.id, projectId, fileRequest, { projectRootPath }));
+        remoteConnectionService.isConnected(target.id)
+          ? remoteConnectionService.callAction(target.id, projectId, fileRequest, { projectRootPath })
+          : Promise.resolve(undefined));
       return result;
     },
   );
@@ -2189,15 +2201,16 @@ export function registerRuntimeBridge({
       // No target named: nothing can be probed, so answer with the mode every
       // host supports rather than inventing a second "unknown" vocabulary.
       if (!id) return { mode: "base64", maxBytes: LEGACY_MAX_CHAT_ATTACHMENT_BYTES };
-      return await remoteConnectionService.getAttachmentUploadCapability(id);
+      const targetId = savedOrGoneTarget(id)?.id ?? id;
+      return await remoteConnectionService.getAttachmentUploadCapability(targetId);
     },
   );
 
   handle(
     IPC.remoteRuntimeUploadChatAttachment,
     async (
-      _event,
-      arg: { id: string; projectId: string; filename: string } & (
+      event,
+      arg: { id: string; projectId: string; projectRootPath?: string | null; filename: string } & (
         /** A file on this machine. */
         | { sourcePath: string }
         /** Or base64 bytes with no file behind them, such as a pasted image, and the machine's upload limit. */
@@ -2209,22 +2222,33 @@ export function registerRuntimeBridge({
       const filename = typeof arg?.filename === "string" ? arg.filename.trim() : "";
       if (!id) throw new Error("Remote target id is required.");
       if (!projectId) throw new Error("Remote project is required.");
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const windowBinding = getWindowSession?.(windowId)?.binding;
+      const localProjectRoot = windowBinding?.kind === "local" ? windowBinding.rootPath ?? null : null;
+      const projectRootPath = pinFolder(arg?.projectRootPath)
+        ?? (windowBinding?.kind === "remote" && windowBinding.projectId === projectId
+          ? pinFolder(windowBinding.rootPath)
+          : undefined);
+      const target = await targetForAction(id, "chat", "saveTempAttachment");
       if (arg && "data" in arg && typeof arg.data === "string" && arg.data) {
         return await remoteConnectionService.uploadChatAttachmentBytes({
-          targetId: id,
+          targetId: target.id,
           projectId,
+          projectRootPath,
           data: arg.data,
           filename,
           maxBytes: typeof arg.maxBytes === "number" ? arg.maxBytes : MAX_CHAT_ATTACHMENT_BYTES,
         });
       }
-      const sourcePath = arg && "sourcePath" in arg && typeof arg.sourcePath === "string"
+      const rawSourcePath = arg && "sourcePath" in arg && typeof arg.sourcePath === "string"
         ? arg.sourcePath.trim()
         : "";
-      if (!sourcePath) throw new Error("Attachment source path is required.");
+      if (!rawSourcePath) throw new Error("Attachment source path is required.");
+      const sourcePath = validateAttachmentSourcePath(rawSourcePath, { projectRoot: localProjectRoot });
       return await remoteConnectionService.uploadChatAttachment({
-        targetId: id,
+        targetId: target.id,
         projectId,
+        projectRootPath,
         sourcePath,
         filename,
       });
@@ -2258,7 +2282,8 @@ export function registerRuntimeBridge({
       if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65_535) {
         throw new Error("Remote port must be an integer from 1 to 65535.");
       }
-      const forward = await remoteConnectionService.ensurePortForward(id, {
+      const target = requireRemoteTarget(id);
+      const forward = await remoteConnectionService.ensurePortForward(target.id, {
         remoteHost,
         remotePort,
         label,
@@ -2270,7 +2295,7 @@ export function registerRuntimeBridge({
       recordRemoteTunnelOrigin({
         localHost: forward.localHost,
         localPort: forward.localPort,
-        machineKey: id,
+        machineKey: target.id,
         remotePort: forward.remotePort,
       });
       return forward;
@@ -2643,7 +2668,7 @@ export function registerRuntimeBridge({
       const request = normalizeRuntimeStreamEventsRequest(arg?.request);
       // Keys stay on the pin's own id, so a release names the same stream; only
       // the machine is asked by the id it lists, found at each (re)subscribe.
-      const bindingKey = remoteProjectBindingKey(target.id, projectId);
+      const bindingKey = remoteProjectBindingKey(id, projectId);
       const requestKey = runtimeEventRequestKey(bindingKey, request);
       // Terminal output crosses the link only for the terminals this window
       // shows; it drops the rest itself (`shouldForwardRuntimeEvent`).
@@ -2803,18 +2828,30 @@ export function registerRuntimeBridge({
   handle(
     IPC.remoteRuntimeDisconnect,
     async (
-      event,
+      _event,
       arg: { id: string; manual?: boolean },
     ): Promise<{ disconnected: boolean }> => {
       const id = typeof arg?.id === "string" ? arg.id.trim() : "";
       if (!id) return { disconnected: false };
-      // Drop every subscription this window holds against the target, not just
-      // the most recent one: a window can hold the active pump plus one or more
-      // pinned pumps on the same remote runtime.
-      cleanupRuntimeEventSubscriptions(event.sender.id, (subscription) =>
-        subscription.bindingKey.startsWith(`remote:${id}:`),
-      );
-      remoteConnectionService.disconnect(id, { manual: arg.manual !== false });
+      const resolvedTargetId = savedOrGoneTarget(id)?.id ?? id;
+      // Drop every subscription across ALL windows holding this target (or a gone
+      // pin alias resolving to it), so sibling windows do not trigger reconnect
+      // loops after an explicit Disconnect.
+      cleanupAllRuntimeEventSubscriptions((subscription) => {
+        if (!subscription.bindingKey.startsWith("remote:")) return false;
+        if (
+          subscription.bindingKey.startsWith(`remote:${id}:`)
+          || subscription.bindingKey.startsWith(`remote:${resolvedTargetId}:`)
+        ) {
+          return true;
+        }
+        const rest = subscription.bindingKey.slice("remote:".length);
+        const sep = rest.lastIndexOf(":");
+        const subTargetId = sep >= 0 ? rest.slice(0, sep) : rest;
+        if (!subTargetId) return false;
+        return savedOrGoneTarget(subTargetId)?.id === resolvedTargetId;
+      });
+      remoteConnectionService.disconnect(resolvedTargetId, { manual: arg.manual !== false });
       return { disconnected: true };
     },
   );

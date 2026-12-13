@@ -60,10 +60,14 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
   made during a turn until the next send.
 - `ADE/Views/Work/NewChatCloudPick.swift`, `CloudComputerChoice.swift` — what
   picking DAEX Cloud means for one new chat, and the computer (Linux size or a
-  Mac) a new cloud lane starts. `CloudLaneStatusSheet.swift` (wording in
-  `CloudLaneStatusModel.swift`), `CloudQueuedMessages.swift` and
+  Mac) a new cloud lane starts. `CloudLaneHeaderStateButton.swift`,
+  `CloudLaneStatusSheet.swift` (wording in `CloudLaneStatusModel.swift`, rows
+  in `CloudLaneStatusRows.swift`), `CloudQueuedMessages.swift` and
   `CloudSignInSteps.swift` are a cloud lane's header button and sheet, its
-  held messages, and its sign-in step.
+  held messages, and its sign-in step. The sheet's machine card is shared with
+  the computer page: `ADE/Views/Cloud/CloudMachineCard.swift`,
+  `CloudMachineTelemetry.swift`, `CloudComputerActions.swift`,
+  `CloudMachineFacts.swift` and `CloudMacScreenSheet.swift`.
 - `ADE/Services/PushNotificationService.swift`, `LiveActivityService.swift`,
   `MachineUpdateStore.swift`, `MobileUsageQuotaStore.swift`,
   `ProviderAccountsStore.swift`, `AppUpdateAdvisor.swift`.
@@ -208,6 +212,10 @@ The phone sends `mobileChatSlimV1`; the host applies
   a cell self-sizes. Heights are cached by row id, width and revision; a row
   whose content changed is reconfigured, never re-inserted
   (`workChatTranscriptRowRevision`).
+- **The thread and composer fill the column on every display** — phone, iPad and
+  the Duo's split. There is no fixed readable-width cap, so an iPad does not pay
+  wide empty bands beside the transcript; the row's own 16 pt inset is the only
+  horizontal margin.
 - **One latch decides scroll writes** (`workChatFollowLatch`, unit-tested). Only
   `performScrollWrite` moves the viewport and it ignores writes under 0.5 pt.
   While not following, the reader's top row is the anchor and is restored after
@@ -382,9 +390,10 @@ affected projection revision bumps.
    account, each with a fresh token.
 2. **One race** (`SyncConnectionRace.swift`): `lan` < `tailnet` < `relay`, Relay
    ~300 ms behind the lead (t=0 when it is this network's proven route), 250 ms
-   stagger, three sockets, 10 s budget; only `hello_ok` wins. Relay URLs use
-   `ready=2` (350 ms for `accepted`, 7 s for `ready`). A single-flight registry
-   refuses a second `/connect` for one machine.
+   stagger, three sockets, 14 s budget; only `hello_ok` wins. Relay URLs use
+   `ready=2` (2 s for `accepted`, 10 s for `ready` — tolerant of two-bar 5G/LTE).
+   Socket open uses 10 s on cellular/expensive links (5 s on Wi-Fi). A
+   single-flight registry refuses a second `/connect` for one machine.
 3. **Wire options**: `chunkedEnvelopes`, `binaryEnvelopes` (because
    `URLSessionWebSocketTask` has no permessage-deflate), `foldedReplay`,
    `deflate`, 32 MiB frames.
@@ -450,7 +459,16 @@ host was reached.
   back (at most once per 10 minutes per machine). Personal chats subscribe with
   `chatScope: "personal"` and call `personalChats.*`.
 - **Roster.** `roster_snapshot` then `roster_delta`; `toolType` routes chats to
-  the chat view and CLI rows to the terminal.
+  the chat view and CLI rows to the terminal. When the host advertises
+  `features.rosterFocusV1`, `roster_subscribe` carries `focusProjectId` while
+  inside a single project so steady-state `roster_delta` pushes suppress
+  background preview/timestamp churn while still delivering turn-state and
+  attention transitions for Activity and widgets; returning to the Hub clears
+  `focusProjectId` with `sinceSeq` to catch up in one delta. Fleet sockets
+  declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
+  `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
+  initial connects and retries) so foreground resume does not starve the focused
+  link.
 
 ### Offline behavior
 
@@ -510,8 +528,10 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
 
 ### Hub and machines
 
-- `HubScreen` lists projects across machines (merged by origin), each opening to
-  chats by lane from the roster.
+- `HubScreen` lists projects across machines (merged by origin), each opening
+  immediately into its project tabs on cached, roster, account, or GitHub data
+  while focus switching and desktop project handoff complete in the background
+  (never blocking project open behind a "Connecting to <machine>…" screen).
 - **Fleet.** The focused machine has the full connection; up to seven more keep
   light roster connections (`MachineFleet.liveMachineLimit` = 8). Opening a
   project connects every machine with a copy, including awake DAEX Cloud lane
@@ -533,7 +553,10 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
   focused link refreshes the affected tabs) or drops the waiter on socket
   teardown. A `bots.call` decides from its inner `method`.
 - **One list.** Lanes and Work list every machine's rows together; a dropped
-  machine's rows stay 20 s. DAEX Cloud rows always list and never wake.
+  machine's rows stay 20 s on Wi-Fi and 45 s on cellular/expensive links, and
+  automatic failover waits until fast reconnect retries exhaust. DAEX Cloud rows
+  always list and never wake. Older remote roster chats load on demand when
+  searching or filtering instead of downloading all historical chats on open.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
   merge across device identities. Bonjour matches a saved machine by device id
@@ -683,16 +706,24 @@ PR Watch / Ship (`prs.setChatWatch`), Goals, Stop modes
 (`WorkChatStopCapability`, mirror of `shared/chatStopModes.ts`) and Restart
 agent session (`chat.restartSession`, optional).
 
-### Lane tool chips and the Work tools sheet
+### Unified Work tools drawer, source switching, and Now Live pill
 
-Read-only mirrors of the desktop Work tools, except Mac Desktop (watch, take
-control, start a display). Chips (`WorkLaneToolChips.swift`): the lane's
-simulator, **macOS**, browser, App Control, each gated on its action and asked
-of the lane's machine. The sheet polls `workTools.getLaneState` every 3 s while
-open; chips refresh every 10 s while the chat shows. Frames come from
-`workTools.readObservationPreview`. With `workTools.listDevServers` the browser
-sheet lists dev servers and **Open** (`workTools.openBrowserTab`). The live
-browser card can ask for a phone-size viewport. Mac Desktop streams H.264
+The chat header separates **Chat Actions** (`flowchart`) and **Tools**
+(`sidebar.right`, matching desktop). Tapping Tools opens
+`WorkUnifiedToolsDrawer.swift` / `WorkToolsPickerGrid.swift` (desktop's 2-column
+Bento picker + lazy horizontal tab strip in desktop's order: Git, Files, Proof,
+iOS, Android, Desktop, Browser, App Control; unified with `DuoToolsPane.swift`
+on wide layouts). Device tools share `SyncService+DeviceSources.swift` and
+`WorkToolSourceAndHoldBar.swift` (`chat.getDeviceSources`,
+`chat.setDeviceSource`, `workTools.listHolds`/`takeOver`/`handBack`) so local
+simulators, remote machines, and DAEX Cloud iPhone (`CloudIphoneLiveViewer.swift`
+on `LiveStage.swift`) switch in place. Active visual streams surface as a single
+isolated inline pill (`WorkNowLiveFloatingPill.swift`, backed by
+`WorkLaneToolsModel` in `WorkLaneToolChips.swift`), swipeable into the header
+Tools dot without invalidating the transcript. Browser and fallback panes use
+`WorkToolsSheet.swift` (`workTools.getLaneState` every 3 s while visible,
+`workTools.readObservationPreview`, `workTools.listDevServers`,
+`workTools.openBrowserTab`). Mac Desktop streams H.264
 (`MacDesktopLiveView.swift`); the phone never calls `macDesktop.stop` and sends
 input only after Take control. See
 [Apple device › the phone](../apple-device/README.md#the-phone-watch-and-control).
@@ -734,12 +765,29 @@ device. Sections receive plain snapshots from
   chat's machine and resends the last message. Before a send,
   `workProviderSignedOutBeforeSend` applies the desktop's test.
 - **Usage** (`SettingsUsagePage`, `ADEUsageDesign.swift` mirrors
-  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.refreshQuota`,
-  stats from `usage.getAdeStats`. `MobileUsageQuotaStore` keys snapshots by host
-  identity and never shows another machine's limits.
+  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.noteQuotaDemand` /
+  `usage.refreshQuota`, stats from `usage.getAdeStats`. `MobileUsageQuotaStore`
+  keys snapshots by host identity and never shows another machine's limits.
 
 ### The Work tab
 
+- **Grouping** (`WorkSessionGrouping.swift`): the list groups by Lane, Status
+  or Time, with the Working/Snoozed/Settled shelves, quiet lanes, pinned lanes
+  and nested subagents the desktop sidebar has. By Lane, Workstream Groups sit
+  above the lane folders (`WorkStreamGroupBuckets.swift`): a group is a
+  chat-carried `work_group_json` record, so it spans lanes and machines with no
+  table to replicate. The group header carries the glyph and colour, the
+  attention/working roll-up while folded and the member count; its "…" menu
+  edits or dissolves it. Inside a group, a lane with several chats becomes a
+  recessed lane cluster with its own small heading, while a one-chat lane stays
+  a plain row with its lane chip. Snoozed and settled members fold into the
+  group's own Snoozed/Settled tails, which start closed
+  (`buildWorkStreamGroupItems` in `WorkStreamGroupUi.swift`, matching desktop's
+  `renderWorkGroups`). A row's long-press menu assigns, creates or removes a
+  group (`session.setWorkGroup`, `session.updateWorkGroup`,
+  `session.dissolveWorkGroup`), written locally first for instant feedback and
+  restored row by row if the computer refuses. Edit and dissolve reach every
+  member, including chats a filter hides.
 - **New session** (`WorkNewChatScreen`): Chat or CLI; the lane picker with an
   auto-create row; `WorkComposerPreferences` keeps model, access, effort and
   fast mode. CLI mode sends `work.startCliSession`; Codex gets the opening
@@ -751,6 +799,21 @@ device. Sections receive plain snapshots from
   lane PR; not for the CTO or subagents).
 
 ### The Lanes tab
+
+The list groups by State by default, like the desktop sidebar
+(`LaneStateGrouping.swift` mirrors `buildLaneSidebarLayout`): the primary lane's
+main checkout is pinned above the groups, then Needs you, Active, Behind, Done,
+Stale and Quiet. Needs you is a waiting chat or an open PR with merge conflicts,
+failing checks or changes requested; Active is a running chat or a commit (or
+the lane's creation) in the last two hours; Behind is a lane behind its base;
+Done is a lane whose primary PR (an open PR outranks a merged one) is merged;
+Stale is no open PR and no commit for fourteen days (a lane read back from the
+phone's cache, which has no commit time, is never Stale); Quiet is the rest.
+Done, Stale and Quiet start folded. The "…" on Done, Stale and Behind opens the
+batch manage sheet for the group's lanes on this computer, where archive and
+delete ask first. The filter chip switches between State and the flat List. The
+Archived filter is always a flat list.
+Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 
 List rows have render signatures. Detail is full-screen with collapsible
 sections and a full Git pane (`LaneDetailGitActionsPane`: commit, pull, push,

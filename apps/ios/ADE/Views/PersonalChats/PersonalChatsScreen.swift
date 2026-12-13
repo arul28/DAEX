@@ -12,6 +12,8 @@ struct PersonalChatsScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
+  /// False while the Scouts tab is hidden inside TabView so background polling pauses.
+  var isActive = true
   /// The left column of a wide display's Scouts window (`ScoutsRoot`): a row
   /// shows its scout or chat in the detail column instead of pushing it.
   var isColumn = false
@@ -105,10 +107,8 @@ struct PersonalChatsScreen: View {
   }
 
   var body: some View {
-    ZStack {
-      ADEColor.pageBackground.ignoresSafeArea()
-      sections
-    }
+    sections
+    .adeAtmosphericBackground(.subtle)
     .onGeometryChange(for: Bool.self) { proxy in
       workDisplayHasEdgeRail(proxy)
     } action: { hasRail in
@@ -222,7 +222,8 @@ struct PersonalChatsScreen: View {
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
-    .task(id: syncService.connectionState) {
+    .task(id: "\(isActive)|\(scenePhase == .active)|\(syncService.connectionState)") {
+      guard isActive, scenePhase == .active else { return }
       await refresh(quietly: !rows.isEmpty)
       while !Task.isCancelled && !syncService.connectionState.isHostUnreachable {
         try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -443,7 +444,7 @@ struct PersonalChatsScreen: View {
     ) {
       BotsListSection(
         store: bots,
-        searchText: searchText,
+        searchText: $searchText,
         isSelected: { id in isSelected { $0 == .scout(id) } },
         onNewScout: { newScoutPresented = true },
         onOpenScout: { openScout($0) }
@@ -523,20 +524,32 @@ struct PersonalChatsScreen: View {
 
   /// No plain chats: one quiet line under the header.
   private var scoutsChatsEmptyLine: some View {
-    HStack(spacing: 10) {
-      if loading && rows.isEmpty {
+    let searching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let isLoading = loading && rows.isEmpty
+    let message: String
+    if isLoading {
+      message = "Loading chats…"
+    } else if searching {
+      message = "No matching chats"
+    } else {
+      message = failedMachineNames.isEmpty ? "No chats yet. Chats here aren't tied to a project." : failedMachinesMessage
+    }
+    return HStack(spacing: 10) {
+      if isLoading {
         ProgressView().controlSize(.small)
       }
-      Text(searchText.isEmpty
-        ? (loading && rows.isEmpty ? "Loading chats…" : (failedMachineNames.isEmpty ? "No chats yet. Chats here aren't tied to a project." : failedMachinesMessage))
-        : "No matching chats")
+      Text(message)
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
-      if searchText.isEmpty && canCreateChat {
+      if searching {
+        Button("Clear search") { searchText = "" }
+          .buttonStyle(ADEKitButtonStyle(tone: .accent))
+          .fixedSize()
+      } else if canCreateChat {
         Button("New chat") { newChatPresented = true }
-          .font(.footnote.weight(.semibold))
+          .buttonStyle(ADEKitButtonStyle(tone: .accent))
       }
     }
     .padding(.horizontal, ADEKit.inset)

@@ -598,6 +598,18 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     XCTAssertEqual(properties["interactive"] as? Bool, true)
     XCTAssertEqual(properties["$process_person_profile"] as? Bool, false)
     XCTAssertEqual(properties["$geoip_disable"] as? Bool, true)
+
+    // Once identified, signed-in events omit `$process_person_profile: false` so PostHog
+    // processes the person profile and links pre-sign-in events stitched via `$identify`.
+    let userHash = ProductAnalytics.accountHash("user_123")
+    defaults.set(userHash, forKey: ProductAnalytics.identifiedAccountHashDefaultsKey)
+    sink.capture(event: "ade_mobile_screen_viewed", properties: ["screen": "work"])
+    let signedInRequest = try XCTUnwrap(factory.transports.first?.requests.last)
+    let signedInBody = try XCTUnwrap(signedInRequest.httpBody)
+    let signedInPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: signedInBody) as? [String: Any])
+    let signedInProperties = try XCTUnwrap(signedInPayload["properties"] as? [String: Any])
+    XCTAssertEqual(signedInPayload["distinct_id"] as? String, userHash)
+    XCTAssertNil(signedInProperties["$process_person_profile"])
   }
 
   func testOptOutCancelsInFlightWorkAndRotatesAnonymousIDBeforeFutureOptIn() throws {

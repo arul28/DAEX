@@ -19,7 +19,7 @@ import { useProjectSidebarOverlayActive, useProjectSidebarSlotTarget } from "./P
 import { StarRepoPill } from "./StarRepoPill";
 import { InviteFriendsPill } from "./InviteFriendsPill";
 import { SponsoredSidebarCard } from "../../chat/sponsored/SponsoredSidebarCard";
-import { lastSettingsRoute, rememberProjectRoute, settingsReturnRoute } from "./settingsReturnRoute";
+import { lastSettingsRoute, projectRouteKey, rememberProjectRoute, settingsReturnRoute } from "./settingsReturnRoute";
 import {
   isCtoPathname,
   PROJECT_SIDEBAR_FOOTER_TABS,
@@ -109,7 +109,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   const hidden = drawer ? !drawerOpen : hiddenByPreference && !settingsActive && !sidebarOverlayActive;
   const settingsVisible = !isWebClientMode() || WEB_CLIENT_TAB_PATHS.has("/settings");
   const [footerRef, compactFooter] = useCompactFooter(settingsVisible ? "settings" : "");
-  const routeKey = bindingKey ?? (projectRoot ? `local:${projectRoot}` : null);
+  const routeKey = projectRouteKey(bindingKey, projectRoot);
   // The star pill is a desktop-only nudge, shown under the Work session list.
   // Only while the sidebar shows: a nudge mounted in a hidden sidebar would spend the unasked budget unseen.
   const starPillSlotActive = !hidden && !isWebClientMode() && !heldRoute && activeTab === "/work" && !sidebarOverlayActive;

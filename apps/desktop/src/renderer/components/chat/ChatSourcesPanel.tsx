@@ -141,21 +141,25 @@ function SourceGroup({
   items,
   expanded,
   onToggle,
+  showHeading = true,
 }: {
   label: string;
   group: ChatSourceGroup;
   items: ChatSource[];
   expanded: boolean;
   onToggle: () => void;
+  showHeading?: boolean;
 }) {
   const hidden = items.length - SOURCES_GROUP_PREVIEW_ROWS;
   const visible = expanded || hidden <= 0 ? items : items.slice(0, SOURCES_GROUP_PREVIEW_ROWS);
   return (
     <div data-testid={`chat-sources-group-${group}`}>
-      <div className="mb-0.5 flex items-center gap-1.5 px-1.5 font-sans text-[10px] font-semibold uppercase tracking-[0.08em] text-fg/35">
-        <span>{label}</span>
-        <span className="font-mono font-normal text-fg/25">{items.length}</span>
-      </div>
+      {showHeading ? (
+        <div className="mb-0.5 flex items-center gap-1.5 px-1.5 font-sans text-[10px] font-semibold uppercase tracking-[0.08em] text-fg/35">
+          <span>{label}</span>
+          <span className="font-mono font-normal text-fg/25">{items.length}</span>
+        </div>
+      ) : null}
       {visible.map((source) => <SourceRow key={source.id} source={source} />)}
       {hidden > 0 ? (
         <button
@@ -185,13 +189,17 @@ function SourceGroup({
 export function ChatSourcesPanel({
   sources,
   turnId = null,
+  revealNonce = 0,
   onShowAll,
 }: {
   sources: ChatSources;
   turnId?: string | null;
+  /** Incremented each time a turn's "N sources" chip is clicked, so clicking the active turn chip again re-expands Sources. */
+  revealNonce?: number;
   onShowAll?: () => void;
 }) {
   const turnSources = turnId ? sources.byTurn.get(turnId) ?? null : null;
+  const hasTurnSources = turnSources !== null;
   const list = turnSources ?? sources.sources;
   const rootRef = useRef<HTMLElement | null>(null);
   // Expanded groups, per view: the whole chat and each turn keep their own.
@@ -199,10 +207,16 @@ export function ChatSourcesPanel({
   const viewKey = turnSources ? `turn:${turnId}` : "all";
   const [collapsed, setCollapsed] = useState(false);
 
-  // Opened from a turn's chip: bring the section into view inside the drawer.
+  // Opened from a turn's chip: expand if collapsed and bring the section into
+  // view. Depend on `hasTurnSources` + `revealNonce` rather than the
+  // `turnSources` array reference so streaming events do not re-expand after a
+  // user collapse, while clicking the active turn chip again still expands it.
   useEffect(() => {
-    if (turnSources) rootRef.current?.scrollIntoView?.({ block: "start" });
-  }, [turnId, turnSources]);
+    if (hasTurnSources) {
+      setCollapsed(false);
+      rootRef.current?.scrollIntoView?.({ block: "start" });
+    }
+  }, [turnId, hasTurnSources, revealNonce]);
 
   if (list.length === 0) return null;
   const grouped = new Map<ChatSourceGroup, ChatSource[]>();
@@ -212,6 +226,8 @@ export function ChatSourcesPanel({
     if (bucket) bucket.push(source);
     else grouped.set(group, [source]);
   }
+  const activeGroups = GROUP_ORDER.filter(({ group }) => (grouped.get(group)?.length ?? 0) > 0);
+  const showGroupHeadings = activeGroups.length > 1;
 
   return (
     <section ref={rootRef} className="pb-3" data-testid="chat-sources-panel">
@@ -227,7 +243,10 @@ export function ChatSourcesPanel({
         action={turnSources ? (
           <button
             type="button"
-            onClick={onShowAll}
+            onClick={() => {
+              setCollapsed(false);
+              onShowAll?.();
+            }}
             className="rounded px-1.5 py-0.5 font-sans text-[10.5px] text-fg/45 transition-colors hover:bg-fg/[0.04] hover:text-fg/75"
             data-testid="chat-sources-show-all"
           >
@@ -237,9 +256,8 @@ export function ChatSourcesPanel({
       />
       {collapsed ? null : (
       <div className="mt-1 space-y-3 px-4">
-        {GROUP_ORDER.map(({ group, label }) => {
-          const items = grouped.get(group);
-          if (!items?.length) return null;
+        {activeGroups.map(({ group, label }) => {
+          const items = grouped.get(group)!;
           const key = `${viewKey}:${group}`;
           return (
             <SourceGroup
@@ -247,6 +265,7 @@ export function ChatSourcesPanel({
               label={label}
               group={group}
               items={items}
+              showHeading={showGroupHeadings}
               expanded={expanded.has(key)}
               onToggle={() => setExpanded((current) => {
                 const next = new Set(current);

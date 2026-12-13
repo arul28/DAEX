@@ -229,7 +229,12 @@ export function createRemoteMcpProjects(deps: {
       }
       if (resolvedAccount.kind === "found") {
         const copies = usable.filter((project) => recordMatchesAccountProject(project, resolvedAccount));
-        if (copies.length > 0) return found(copies[0]!);
+        if (copies.length === 1) return found(copies[0]!);
+        if (copies.length > 1) {
+          return {
+            error: `More than one checkout of ${resolvedAccount.name} exists on ${deps.machineName()}: ${copies.map(describeCandidate).join("; ")}. Pass its local project id or path as \`project\`.`,
+          };
+        }
         return {
           error: `${resolvedAccount.name} has no copy on ${deps.machineName()}. `
             + "Run on a machine that has one, or add one here with projects_clone.",

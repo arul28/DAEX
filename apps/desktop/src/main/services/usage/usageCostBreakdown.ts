@@ -5,6 +5,7 @@ import type {
   AdeUsageCostBreakdownRow,
   AdeUsageCostBreakdownTotals,
 } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 
 /**
  * `usage.getCostBreakdown`: ADE's per-turn ledger ranked by chat, lane, or
@@ -82,7 +83,8 @@ function emptyTotals(): AdeUsageCostBreakdownTotals {
 }
 
 function addRow(target: AdeUsageCostBreakdownTotals, row: AdeTurnUsageRecord): void {
-  target.turns += 1;
+  // A helper side call (`helperTask`) is real spend but not a turn.
+  if (!isTurnUsageSideCall(row)) target.turns += 1;
   target.totalTokens += rowTokens(row);
   target.costUsd += rowValueUsd(row);
   target.billedUsd += rowBilledUsd(row);

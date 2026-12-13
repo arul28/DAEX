@@ -82,7 +82,7 @@ function cachedRead(key: string, read: () => Promise<{ dataUrl: string }>): Prom
 }
 
 /** Most data-URL characters kept across cached images (base64 is one byte per char). */
-const IMAGE_DATA_URL_CACHE_MAX_CHARS = 48 * 1024 * 1024;
+const IMAGE_DATA_URL_CACHE_MAX_CHARS = 16 * 1024 * 1024;
 /** `chars` stays null while the read is in flight. */
 type ImageDataUrlCacheEntry = { read: Promise<{ dataUrl: string }>; chars: number | null };
 /** Insertion order is LRU order: a hit re-inserts at the tail. */
@@ -132,4 +132,7 @@ function errorText(error: unknown): string {
 }
 
 /** A sign-out or another account: every image goes; this computer's own entries go too (the keys mix folders and pins), which costs one extra read. A read on its way writes only into its own entry, so it cannot refill one. */
-registerAccountOwnedCache("attachmentImage", () => imageDataUrlCache.clear());
+registerAccountOwnedCache("attachmentImage", () => {
+  imageDataUrlCache.clear();
+  imageDataUrlCacheChars = 0;
+});

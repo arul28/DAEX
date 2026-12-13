@@ -9,6 +9,7 @@ import { scoutRoute } from "../bots/useMainScout";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import {
   Alarm,
+  ArrowBendUpLeft,
   Brain,
   Circle,
   CircleNotch,
@@ -23,7 +24,6 @@ import {
   PencilSimple,
   Plus,
   Tag,
-  TreeStructure,
   UsersThree,
   Warning,
   X,
@@ -85,8 +85,6 @@ import {
 } from "./SessionHoverCard";
 import {
   buildSessionLivingBrief,
-  classifyMergedPrFollowUp,
-  isLaneStatusDirty,
   workGroupKey,
 } from "../../../shared/workGroups";
 import {
@@ -648,13 +646,6 @@ type SessionCardProps = {
     tone: "running" | "needs_you" | "done" | "muted";
     note?: string | null;
   }> | undefined;
-  /** Optional nested subagent summaries for the Living Brief canvas hover card. */
-  nestedSubagents?: ReadonlyArray<{
-    id: string;
-    title: string;
-    tone: "running" | "needs_you" | "done" | "muted";
-    note?: string | null;
-  }>;
   /** Quick triage callback offered inside the Living Brief hover card on clean merged PRs. */
   onQuickSettle?: () => void;
   /** Drop handler for grouping a dragged session/lane directly onto this row. */
@@ -754,7 +745,6 @@ function SessionCardInner({
   laneNote = null,
   laneNoteTitle = null,
   getNestedSubagents,
-  nestedSubagents,
   onQuickSettle,
   onWorkGroupDrop,
   activeProjectRoot,
@@ -998,6 +988,7 @@ function SessionCardInner({
   const ctoName = parentBotId ? parentBot?.name ?? `the ${BRAND.BOT_NOUN}` : "the CTO";
   const openCtoLabel = `Open ${ctoName}`;
   const openCto = () => navigate(parentBotId ? scoutRoute(parentBotId) : "/cto");
+  const reportingToLabel = `Reporting to ${parentSessionTitle?.trim() || "its parent chat"}`;
   const ctoChipTitle = ctoTaskExcerpt
     ? `Started by ${ctoName}: "${ctoTaskExcerpt}". Click to open ${ctoName}.`
     : `Started by ${ctoName}. Click to open ${ctoName}.`;
@@ -1177,29 +1168,27 @@ function SessionCardInner({
       </button>,
     );
   } else if (session.orchestrationParentSessionId && session.spawnKind === "subagent") {
+    /* A chat that reports back gets one small "reporting" glyph, not a word
+       chip: the fact matters less than the lane and the status beside it. The
+       tooltip names the parent, and a click opens it. "Subagent" now means only
+       an agent inside a chat's own thread. */
     whereParts.push(
       <button
         type="button"
         key="lineage"
         data-testid="session-spawn-lineage"
-        aria-label="Open parent thread"
-        title="Open parent thread"
-        /* One pill, not a loose glyph beside loose text — same chip idiom as the
-           machine marker. Neutral, never amber: lineage is identity, and amber
-           means "your move" (see `sessionStatusPresentation.ts`). */
-        className="inline-flex min-w-0 shrink items-center gap-1 rounded-full border border-fg/10 bg-fg/[0.05] px-1.5 py-px text-[10px] font-medium leading-none text-muted-fg/70"
+        aria-label={reportingToLabel}
+        title={`${reportingToLabel}. Click to open it.`}
+        // Neutral, never amber: lineage is identity, and amber means "your
+        // move" (see `sessionStatusPresentation.ts`).
+        className="inline-flex shrink-0 items-center rounded p-px text-muted-fg/60 transition-colors hover:text-fg/85"
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
           navigateToSpawnedChat(session.orchestrationParentSessionId, null);
         }}
       >
-        <ChatSubagentGlyph
-          id={session.id}
-          color={chatSubagentColor(session.id)}
-          size={10}
-        />
-        <span className="truncate">Subagent</span>
+        <ArrowBendUpLeft size={11} weight="bold" aria-hidden />
       </button>,
     );
   }
@@ -1322,8 +1311,7 @@ function SessionCardInner({
   });
   if (lanePr) {
     /* Same two helpers `LanePrBadge` reads, so the state vocabulary and its
-       colour cannot drift between the badge and this row. The badge's own dot
-       is dropped: here the icon column already carries the state colour. */
+       colour cannot drift between the badge and this row. */
     hoverRows.push({
       id: "pr",
       icon: <GitPullRequest size={13} style={{ color: lanePrStateColor(lanePr.state) }} />,
@@ -1367,34 +1355,30 @@ function SessionCardInner({
   } else if (session.orchestrationParentSessionId) {
     // The lineage affordance the old tooltip only DESCRIBED ("click the glyph").
     // The card can be hovered into, so the row itself is the affordance now.
+    // A chat that reports back says "Reporting to"; one that does not says
+    // only who started it.
+    const reports = session.spawnKind === "subagent";
     hoverRows.push({
       id: "parent-thread",
-      icon: (
-        <ChatSubagentGlyph
-          id={session.id}
-          color={chatSubagentColor(session.id)}
-          size={12}
-        />
-      ),
-      // "Started by <parent>": only the parent's title truncates, never the label.
+      icon: reports
+        ? <ArrowBendUpLeft size={12} weight="bold" className="text-muted-fg/60" />
+        : (
+          <ChatSubagentGlyph
+            id={session.id}
+            color={chatSubagentColor(session.id)}
+            size={12}
+          />
+        ),
+      // Only the parent's title truncates, never the label.
       value: (
         <span>
-          <span className="text-muted-fg/60">Started by </span>
-          <span className="text-fg/90">{parentSessionTitle ?? "another chat"}</span>
+          <span className="text-muted-fg/60">{reports ? "Reporting to " : "Started by "}</span>
+          <span className="text-fg/90">{parentSessionTitle ?? (reports ? "its parent chat" : "another chat")}</span>
         </span>
       ),
       onActivate: () => navigateToSpawnedChat(session.orchestrationParentSessionId, null),
       activateLabel: "Open parent thread",
       testId: "session-hover-parent-thread",
-    });
-  }
-  // A subagent says it reports back. A chat that does not report back has the
-  // "Started by" line only. A CTO child's "Spawned by the CTO" already said it.
-  if (session.spawnKind === "subagent" && !isCtoChild) {
-    hoverRows.push({
-      id: "spawn",
-      icon: <TreeStructure size={13} className="text-muted-fg/60" />,
-      value: "Subagent",
     });
   }
   if (liveChildrenCount > 0) {
@@ -1561,9 +1545,9 @@ function SessionCardInner({
     </span>
   ) : null;
   /* Draft / outbox marks sit in the same fixed-width glyph cluster as the grid
-     and machine marks: identity-adjacent state that never spends a status hue
-     and never competes with the status slot for the eye. Glyph-only, with the
-     sentence in the title and the hover card — the existing vocabulary. */
+     mark: identity-adjacent state that never spends a status hue and never
+     competes with the status slot for the eye. Glyph-only, with the sentence
+     in the title and the hover card — the existing vocabulary. */
   // A chat working toward a goal says so, in the same quiet glyph cluster.
   const activeGoal = session.activeGoal ?? null;
   const goalTitle = activeGoal ? sessionGoalTitle(activeGoal) : null;
@@ -1608,6 +1592,7 @@ function SessionCardInner({
     <LanePrBadge
       pr={lanePr}
       prs={lanePrList}
+      pin={lanePrForeign ? undefined : runtimePin}
       onOpen={(target) => openLanePr(target, { foreign: lanePrForeign, navigate })}
       onOpenPill={onOpenLanePrInChat}
       onOpenList={onOpenLanePrs}
@@ -1694,20 +1679,16 @@ function SessionCardInner({
       <button
         type="button"
         data-testid="session-spawn-lineage"
-        className="inline-flex shrink-0 cursor-pointer items-center opacity-70 transition-opacity hover:opacity-100"
-        title={
-          parentSessionTitle
-            ? `Spawned by "${parentSessionTitle}" — click to open parent thread`
-            : "Spawned by another chat — click to open parent thread"
-        }
-        aria-label="Open parent thread"
+        className="inline-flex shrink-0 cursor-pointer items-center text-muted-fg/60 transition-colors hover:text-fg/85"
+        title={`${reportingToLabel}. Click to open it.`}
+        aria-label={reportingToLabel}
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
           navigateToSpawnedChat(session.orchestrationParentSessionId, null);
         }}
       >
-        <ChatSubagentGlyph id={session.id} color={chatSubagentColor(session.id)} size={10} />
+        <ArrowBendUpLeft size={10} weight="bold" aria-hidden />
       </button>
     );
   }
@@ -1832,7 +1813,7 @@ function SessionCardInner({
           {statusSlot}
         </div>
       ) : (
-        <div className={cn("h-[4.875rem] py-2", SESSION_ROW_INNER_PADDING_CLASS)}>
+        <div className={cn("h-[4.875rem] py-1.5", SESSION_ROW_INNER_PADDING_CLASS)}>
           {/* Line 1 — where this work lives, then the status slot. */}
           <div className="flex h-5 min-w-0 items-center gap-1.5">
             {/* Never empty — the model floor guarantees at least one part, and
@@ -1853,13 +1834,13 @@ function SessionCardInner({
 
           {/* Line 2 — the title, plus the singleton lane's PR directly beneath
               the status. The title is elastic; the navigable PR number is not. */}
-          <div className="mt-1 flex min-w-0 items-center gap-2">
+          <div className="mt-0.5 flex h-5 min-w-0 items-center gap-2">
             {titleNode}
             {singletonPrBadge}
           </div>
 
           {/* Line 3 — what it is doing, then the quiet meta. */}
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
+          <div className="mt-1 flex h-5 min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
             {launchPending ? (
               <span
                 className={cn(
@@ -1905,40 +1886,6 @@ function SessionCardInner({
             )}
 
             {!launchPending ? <SessionBackgroundSetup sessionId={session.id} /> : null}
-            {!settled && lanePr?.state === "merged" ? (() => {
-              const fu = classifyMergedPrFollowUp({
-                prState: lanePr.state,
-                prNumber: lanePr.githubPrNumber,
-                laneIsDirty: isLaneStatusDirty(lane),
-                hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
-                attentionRequestedAt: session.attentionRequestedAt ?? null,
-                attentionMessage: session.attentionMessage ?? null,
-                statusNote: session.statusNote ?? null,
-                lastOutputPreview: session.lastOutputPreview ?? null,
-                jevVerdict: session.prFollowUpVerdict ?? null,
-              });
-              if (fu.kind === "optional_followup") {
-                return (
-                  <span
-                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-[var(--color-accent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)]"
-                    title={fu.label ?? "Optional follow-up detected after PR merge"}
-                  >
-                    follow-up?
-                  </span>
-                );
-              }
-              if (fu.kind === "required_followup") {
-                return (
-                  <span
-                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-amber-400/90 bg-amber-400/10"
-                    title={fu.label ?? "Post-merge step pending"}
-                  >
-                    post-merge
-                  </span>
-                );
-              }
-              return null;
-            })() : null}
 
             {showClaudeCacheTimer ? (
               <ClaudeCacheTtlBadge idleSinceAt={session.chatIdleSinceAt} cache={session.chatPromptCache} />
@@ -1973,7 +1920,7 @@ function SessionCardInner({
                 Un-settle. Nothing on this line moves on hover. */}
             {subagentMarkButton}
             {cursorCloudLink}
-            <SessionProviderLogoStack session={session} size={20} />
+            <SessionProviderLogoStack session={session} size={16} />
           </div>
         </div>
       )}
@@ -2125,7 +2072,7 @@ function SessionCardInner({
           session,
           lane,
           primaryPr: lanePr,
-          nestedSubagents: getNestedSubagents ? getNestedSubagents() : nestedSubagents,
+          nestedSubagents: getNestedSubagents ? getNestedSubagents() : undefined,
           hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
         });
         const hoverBrief: SessionHoverCardBrief = {

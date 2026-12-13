@@ -203,18 +203,37 @@ export function isSavedKeySource(source: string | null | undefined): boolean {
 }
 
 /**
- * A place's pick among its copies: the freshest copy of the picked account
- * (a pick names one copy, and the same account copied from another computer
- * is the same choice, one card per account, B14-5), else the picked copy
- * itself (it names no account), else the newest copy. `newestFirst` is
- * already sorted; each caller reads keys, accounts and times its own way.
+ * Choose the active sign-in for one cloud place:
+ * - With an explicit pick (`chosenKey`), take the freshest copy (`renewedAt ??
+ *   capturedAt`) of the picked account (one card per account, B14-5), else the
+ *   picked copy itself.
+ * - With no explicit pick (`chosenKey === undefined`), prefer the most recently
+ *   signed-in account (`capturedAt`, tie-breaking on `renewedAt`), then take
+ *   that account's freshest copy — so a passive background token refresh of an
+ *   older account cannot steal DAEX Cloud from a newer sign-in.
  */
-export function pickFreshestOfAccount<T>(
-  newestFirst: readonly T[],
+export function pickCloudSignIn<T>(
+  list: readonly T[],
   chosenKey: string | undefined,
-  read: { key(entry: T): string; identity(entry: T): string | null },
+  read: {
+    key(entry: T): string;
+    identity(entry: T): string | null;
+    capturedAt(entry: T): number;
+    renewedAt(entry: T): number | null;
+  },
 ): T | undefined {
-  const picked = newestFirst.find((entry) => read.key(entry) === chosenKey);
+  if (!list.length) return undefined;
+  const newestFirst = [...list].sort(
+    (left, right) => (read.renewedAt(right) ?? read.capturedAt(right)) - (read.renewedAt(left) ?? read.capturedAt(left)),
+  );
+  const defaultEntry = chosenKey === undefined
+    ? [...list].sort(
+      (left, right) => read.capturedAt(right) - read.capturedAt(left)
+        || (read.renewedAt(right) ?? 0) - (read.renewedAt(left) ?? 0),
+    )[0]
+    : undefined;
+  const targetKey = chosenKey ?? (defaultEntry ? read.key(defaultEntry) : undefined);
+  const picked = newestFirst.find((entry) => read.key(entry) === targetKey);
   const pickedAccount = picked ? read.identity(picked) : null;
   return (pickedAccount ? newestFirst.find((entry) => read.identity(entry) === pickedAccount) : undefined)
     ?? picked
@@ -266,7 +285,8 @@ export type CloudPlacePick<R> = { provider: ProviderLoginProvider } & ({ savedKe
  * or for Copilot with no pick (a saved key goes before a carried GitHub CLI
  * login, G1 Q2), if one is saved. Otherwise the picked sign-in (the
  * freshest usable copy of the picked account, when the same account came
- * from several computers), else the newest (`renewedAt`, else `capturedAt`).
+ * from several computers), else the most recently signed-in account
+ * (`capturedAt`, then that account's freshest copy).
  * A copy that stops being usable drops out, so the next copy takes over.
  */
 export function cloudPlacePicks<R extends { kind: string; key: string; deleted?: boolean }>(
@@ -297,10 +317,11 @@ export function cloudPlacePicks<R extends { kind: string; key: string; deleted?:
       picks.set(place, { provider, savedKey: { id: saved.id, token } });
       continue;
     }
-    const newestFirst = [...list].sort((left, right) => (right.meta.renewedAt ?? right.meta.capturedAt) - (left.meta.renewedAt ?? left.meta.capturedAt));
-    const signIn = pickFreshestOfAccount(newestFirst, chosen, {
+    const signIn = pickCloudSignIn(list, chosen, {
       key: (entry) => entry.row.key,
       identity: (entry) => accountIdentityOf(entry.provider, entry.meta.account),
+      capturedAt: (entry) => entry.meta.capturedAt,
+      renewedAt: (entry) => entry.meta.renewedAt,
     })!;
     picks.set(place, { provider, signIn });
   }
@@ -580,7 +601,7 @@ export type SyncJobs = {
     captureRan: boolean,
   ): Promise<void>;
   loadApplied(accountUserId: string): Promise<AppliedStateFile>;
-  isAppliedBundle(provider: ProviderLoginProvider, bundle: CarryBundle): boolean;
+  appliedBundleSource(provider: ProviderLoginProvider, bundle: CarryBundle): string | null;
   ownedPlaceFor(provider: ProviderLoginProvider, login: LoginMemo): { place: string; source: string } | null;
   noteOwnedCopy(place: string, memo: LoginMemo, expiresAt: number | null): void;
   /** The account sign-in apply wrote here that capture reads back as `contentHash`, or null. */
@@ -699,6 +720,7 @@ export type SyncShared = {
   signInsFromVault(vault: ProviderLoginVault | null, origin12: string | null, setting: CloudSetting, deviceId?: string | null, withOffHere?: boolean): ProviderLoginSignIn[];
   originOf(row: VaultRow, origin12: string | null): ProviderLoginOrigin;
   liveSignInKeys(vault: ProviderLoginVault): Set<string>;
+  clearMirroredKeyring(provider: ProviderLoginProvider, place?: string): Promise<boolean>;
 };
 
 export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
@@ -831,11 +853,13 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       if (chosen === "key") continue;
       if (place === "copilot" && chosen === undefined && savedCopilotKey) continue;
       const on = list.filter((signIn) => signIn.onForCloud);
-      const newestFirst = [...on].sort((left, right) => (right.renewedAt ?? right.capturedAt ?? "").localeCompare(left.renewedAt ?? left.capturedAt ?? ""));
-      // The same rule as `cloudPlacePicks`: the picked account's freshest copy.
-      const pick = pickFreshestOfAccount(newestFirst, chosen, {
+      const parseIso = (value: string | null | undefined) => (value ? Date.parse(value) || 0 : 0);
+      // The same rule as `cloudPlacePicks`: most recently signed-in account, then its freshest copy.
+      const pick = pickCloudSignIn(on, chosen, {
         key: (signIn) => signIn.key,
         identity: (signIn) => accountIdentityOf(signIn.provider, signIn.account),
+        capturedAt: (signIn) => parseIso(signIn.capturedAt),
+        renewedAt: (signIn) => (signIn.renewedAt ? parseIso(signIn.renewedAt) : null),
       });
       if (pick && setting.enabled) pick.inUseOnCloud = true;
     }
@@ -902,6 +926,23 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     signInsFromVault,
     originOf,
     liveSignInKeys,
+    async clearMirroredKeyring(provider, place) {
+      // Antigravity's CLI reads the OS keyring before its token file and mirrors
+      // file tokens into the keyring on refresh. Remove any mirrored item on own
+      // computers so sign-out, account switch, or token refresh takes effect.
+      if (provider !== "antigravity" || deps.cloudComputer || !deps.signOutOfOwnLogin) return true;
+      try {
+        await deps.signOutOfOwnLogin("antigravity");
+        return true;
+      } catch (error: unknown) {
+        deps.logger.warn("provider_login.remove_failed", {
+          provider,
+          ...(place ? { place } : {}),
+          code: (error as NodeJS.ErrnoException)?.code ?? null,
+        });
+        return false;
+      }
+    },
   };
   return s;
 }

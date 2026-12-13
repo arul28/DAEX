@@ -117,8 +117,10 @@ export type CrashRefereeState = {
  * Policy document compatible with `~/.ade/update-policy.json` (`skippedVersions`).
  * Unknown top-level keys are preserved on read-modify-write.
  */
+export type UpdatePolicySkippedEntry = string | { version: string; [key: string]: unknown };
+
 export type UpdatePolicyDocument = {
-  skippedVersions?: string[];
+  skippedVersions?: UpdatePolicySkippedEntry[];
   quarantinedVersions?: Record<string, {
     quarantinedAt: string;
     reason: string;
@@ -737,10 +739,18 @@ export function createUpdatePolicyQuarantineWriter(options: {
         }
       }
 
-      const skipped = Array.isArray(existing.skippedVersions)
-        ? existing.skippedVersions.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      const skipped: UpdatePolicySkippedEntry[] = Array.isArray(existing.skippedVersions)
+        ? existing.skippedVersions.filter((entry): entry is UpdatePolicySkippedEntry => {
+          if (typeof entry === "string") return entry.trim().length > 0;
+          if (isPlainObject(entry) && typeof entry.version === "string") return entry.version.trim().length > 0;
+          return false;
+        })
         : [];
-      if (!skipped.some((entry) => versionsEqual(entry, input.version))) {
+      const alreadySkipped = skipped.some((entry) => {
+        const candidate = typeof entry === "string" ? entry : entry.version;
+        return candidate ? versionsEqual(candidate, input.version) : false;
+      });
+      if (!alreadySkipped) {
         skipped.push(input.version);
       }
 
@@ -754,7 +764,11 @@ export function createUpdatePolicyQuarantineWriter(options: {
         fallbackVersion: input.fallbackVersion,
       };
 
-      const next: UpdatePolicyDocument = { ...existing, skippedVersions: skipped, quarantinedVersions: quarantinedMap };
+      const next: UpdatePolicyDocument = {
+        ...existing,
+        skippedVersions: skipped,
+        quarantinedVersions: quarantinedMap,
+      };
       fileSystem.writeTextAtomic(options.policyPath, `${JSON.stringify(next, null, 2)}\n`);
     },
   };

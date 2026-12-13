@@ -349,6 +349,10 @@ export type OwedRouted = { instanceId: string; chatId: string; laneName: string 
 
 type LinkRow = { launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
 
+/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
+const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
+  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
+
 /**
  * The one lane computer a routed card in `parentChatId` is for now, or the
  * time to ask again. Only a computer the server made for a launch whose
@@ -362,13 +366,6 @@ type LinkRow = { launch_id: string; instance_id: string; session_id: string; lan
  * computer that holds a copy of the parent chat, nor a lane whose own chat is
  * the parent.
  */
-/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
-const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
-  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
-
-/** Recent window for unread finished cloud chats eligible for the sidebar background slot. */
-const SIDEBAR_UNREAD_WINDOW_MS = 24 * 60 * 60_000;
-
 export async function owedRoutedCard(
   env: GravityEnv,
   account: AccountRow,
@@ -419,19 +416,18 @@ export async function owedRoutedCard(
 /**
  * The one background target a bottom-left sidebar card (`phase: "sidebar"`)
  * should cover right now, or when to check again:
- * 1. Any awake, non-deleted, non-full-price DAEX Cloud computer (not currently
- *    watched on a screen) or live v3 Cloud iPhone whose ad window ended or ends
- *    within `leadMs`, excluding the open chat's own target. Soonest-expiring
- *    wins and gets one ad-price window proof when the request goes.
- * 2. Otherwise, any recent (24 h) unread finished cloud chat (not the currently
- *    open chat, not a subagent) with no shown reply card since its last update.
- *    This writes NO billing proof and never marks that chat's own reply card
- *    shown, so opening that chat later still paints its reply card instantly.
+ * any awake, non-deleted, non-full-price DAEX Cloud computer (not currently
+ * watched on a screen) or live v3 Cloud iPhone whose ad window ended or ends
+ * within `leadMs`, excluding the open chat's own target. Soonest-expiring wins
+ * and gets one ad-price window proof when the request goes: the card renews
+ * the lower price on work the person isn't looking at. With nothing running
+ * there is no price to renew, so there is no card (a finished chat's own reply
+ * card waits in that chat).
  */
 export async function owedSidebarCard(
   env: GravityEnv,
   account: AccountRow,
-  exclude: { instanceId: string | null; phoneId: string | null; chatId: string | null },
+  exclude: { instanceId: string | null; phoneId: string | null },
   leadMs: number,
   now: number,
 ): Promise<{ owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
@@ -487,45 +483,6 @@ export async function owedSidebarCard(
         chatId: phoneChat?.chat_id ?? `sidebar:${winner.phoneId}`,
         laneName: null,
         count: dueCandidates.length,
-      },
-    };
-  }
-  // Priority 2: recent unsettled unread finished cloud chats sitting in the sidebar (excluding the currently
-  // open chat, deleted computers, settled chats, chats whose latest reply turn already showed or got no_fill
-  // near the chat's last activity, and chats that already received a sidebar reminder for this activity).
-  const unreadRows = await env.DB.prepare(`
-    select k.chat_id, k.instance_id, c.lane_name
-    from cloud_chat_copies k
-    inner join cloud_computers c on c.instance_id = k.instance_id and c.user_id = k.user_id and c.deleted_at is null
-    where k.user_id = ?1 and k.settled_at is null and coalesce(k.last_activity_at, k.updated_at) >= ?2
-      and (?3 is null or k.chat_id <> ?3)
-      and ${NOT_SUBAGENT_COPY_SQL("k")}
-      and not exists (
-        select 1 from cloud_sponsored_turns t
-        where t.user_id = k.user_id and t.chat_id = k.chat_id
-          and not ${serverKeySql("t.")}
-          and ((t.shown_by is not null and t.shown_by <> '') or (t.ad_json is null and t.reason = 'no_fill'))
-          and t.created_at >= coalesce(k.last_activity_at, k.updated_at) - 1800000
-      )
-      and not exists (
-        select 1 from cloud_sponsored_turns s
-        where s.user_id = k.user_id and s.chat_id = k.chat_id
-          and substr(s.turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) = '${SIDEBAR_KEY_PREFIX}'
-          and s.created_at >= coalesce(k.last_activity_at, k.updated_at)
-      )
-    order by coalesce(k.last_activity_at, k.updated_at) desc limit 10
-  `).bind(userId, now - SIDEBAR_UNREAD_WINDOW_MS, exclude.chatId).all<{ chat_id: string; instance_id: string; lane_name: string | null }>();
-  const unread = unreadRows.results ?? [];
-  if (unread.length > 0) {
-    const newest = unread[0]!;
-    return {
-      owed: {
-        kind: "unread",
-        instanceId: newest.instance_id,
-        phoneId: null,
-        chatId: newest.chat_id,
-        laneName: newest.lane_name ?? null,
-        count: unread.length,
       },
     };
   }

@@ -12,6 +12,8 @@ import {
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { captureError } from "../../../shared/sentry/capture";
 import { forgetWebGravityAttribution } from "../preConnectAnalytics";
+import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
+import { sendXSignupConversion } from "./xSignupConversion";
 
 /**
  * What ADE's own sign-in card needs to run a Clerk sign-in on its page.
@@ -52,6 +54,10 @@ export type ClerkSignInSetup = {
     surface: "web_client" | "desktop" | "cli";
     source?: string | null;
     entry?: string | null;
+    /** `campaign` and `utm_source` / `utm_medium` / `utm_campaign` slugs (`webSignupAttribution`). */
+    attribution?: Record<string, string> | null;
+    /** Random anonymous PostHog id carried from `daex.dev` / `app.daex.dev` (`webSignupAnonId`). */
+    anonId?: string | null;
     /** The kept Gravity ad click (`?daex_gr=` form, `webGravityAttribution`); the account server checks it again. */
     gravity?: string | null;
   };
@@ -124,6 +130,11 @@ function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe
       daex_signup_surface: origin.surface,
       ...(origin.source ? { daex_signup_source: origin.source } : {}),
       ...(origin.entry ? { daex_signup_entry: origin.entry } : {}),
+      ...(origin.attribution?.campaign ? { daex_signup_campaign: origin.attribution.campaign } : {}),
+      ...(origin.attribution?.utm_source ? { daex_signup_utm_source: origin.attribution.utm_source } : {}),
+      ...(origin.attribution?.utm_medium ? { daex_signup_utm_medium: origin.attribution.utm_medium } : {}),
+      ...(origin.attribution?.utm_campaign ? { daex_signup_utm_campaign: origin.attribution.utm_campaign } : {}),
+      ...(origin.anonId ? { daex_signup_anon_id: origin.anonId } : {}),
       ...(origin.gravity ? { daex_gr: origin.gravity } : {}),
     }),
   };
@@ -195,7 +206,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     const { signIn, signUp } = client;
     if (signIn?.status === "complete" && signIn.createdSessionId) return finish(signIn.createdSessionId);
     if (signIn?.status === "needs_second_factor") return handToHostedPage();
-    if (signUp?.status === "complete" && signUp.createdSessionId) return finish(signUp.createdSessionId);
+    if (signUp?.status === "complete" && signUp.createdSessionId) {
+      sendXSignupConversion();
+      return finish(signUp.createdSessionId);
+    }
     const alreadySignedIn = [signIn?.firstFactorVerification, signUp?.externalAccountVerification]
       .find((verification) => verification?.errorCode === "identifier_already_signed_in" && verification.errorSessionId);
     if (alreadySignedIn?.errorSessionId) return finish(alreadySignedIn.errorSessionId);
@@ -215,7 +229,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         ? await runClerkCaptcha(env)
         : {};
       const created = await createSignUp({ transfer: true, ...LEGAL_ACCEPTED, ...captcha });
-      if (created.status === "complete" && created.createdSessionId) return finish(created.createdSessionId);
+      if (created.status === "complete" && created.createdSessionId) {
+        sendXSignupConversion();
+        return finish(created.createdSessionId);
+      }
       reportSignUpIncomplete(created, "oauth");
       throw new ClerkApiError({
         code: "sign_up_incomplete",
@@ -321,20 +338,26 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     }
   }, [api]);
 
-  const continueWithProvider = useCallback((strategy: string) => run(`oauth_${strategy}`, async () => {
-    const returnUrl = setupRef.current.oauthReturnUrl;
-    const signIn = await withFreshClient(() => api.createSignIn({
-      strategy,
-      redirect_url: returnUrl,
-      action_complete_redirect_url: returnUrl,
-      oidc_prompt: selectAccountRef.current && SELECT_ACCOUNT_STRATEGIES.has(strategy) ? "select_account" : undefined,
-    }));
-    const next = signIn.firstFactorVerification.externalVerificationRedirectUrl;
-    if (!next) throw new ClerkApiError({ code: "no_redirect", message: "That sign-in option isn't available right now.", status: 200 });
-    window.location.assign(next);
-    // Keep the button busy while the browser leaves.
-    await new Promise(() => undefined);
-  }, "That sign-in option isn't available right now. Try another."), [api, run, withFreshClient]);
+  const continueWithProvider = useCallback((strategy: string) => {
+    if (strategy === "oauth_google" && isEmbeddedInAppBrowser()) {
+      setError(IN_APP_BROWSER_GOOGLE_HINT);
+      return Promise.resolve();
+    }
+    return run(`oauth_${strategy}`, async () => {
+      const returnUrl = setupRef.current.oauthReturnUrl;
+      const signIn = await withFreshClient(() => api.createSignIn({
+        strategy,
+        redirect_url: returnUrl,
+        action_complete_redirect_url: returnUrl,
+        oidc_prompt: selectAccountRef.current && SELECT_ACCOUNT_STRATEGIES.has(strategy) ? "select_account" : undefined,
+      }));
+      const next = signIn.firstFactorVerification.externalVerificationRedirectUrl;
+      if (!next) throw new ClerkApiError({ code: "no_redirect", message: "That sign-in option isn't available right now.", status: 200 });
+      window.location.assign(next);
+      // Keep the button busy while the browser leaves.
+      await new Promise(() => undefined);
+    }, "That sign-in option isn't available right now. Try another.");
+  }, [api, run, withFreshClient]);
 
   const startSignUp = useCallback(async (email: string): Promise<ClerkSignUp> => {
     const captcha = needsCaptcha(null) && environment ? await runClerkCaptcha(environment) : {};
@@ -379,7 +402,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       throw new ClerkApiError({ code: "sign_in_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
     }
     const result = await api.attemptSignUpEmailCode(step.attemptId, code);
-    if (result.status === "complete" && result.createdSessionId) return finish(result.createdSessionId);
+    if (result.status === "complete" && result.createdSessionId) {
+      sendXSignupConversion();
+      return finish(result.createdSessionId);
+    }
     reportSignUpIncomplete(result, "email");
     throw new ClerkApiError({ code: "sign_up_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
   }, "That code didn't work. Check it and try again."), [api, finish, handToHostedPage, run, step]);

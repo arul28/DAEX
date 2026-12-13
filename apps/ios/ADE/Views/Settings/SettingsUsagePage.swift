@@ -1,5 +1,6 @@
 import os
 import SwiftUI
+import UIKit
 
 private let settingsUsageLog = Logger(subsystem: "com.ade.ios", category: "SettingsUsage")
 
@@ -191,6 +192,8 @@ struct SettingsUsagePage: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   @State private var model = SettingsUsagePageModel()
+  @State private var modelRange: String?
+  @State private var finishedStatsRange: String?
   @State private var estimationSheetPresented = false
   @State private var breakdownView: SettingsUsageBreakdownView = .models
   @State private var breakdown: MobileAdeUsageCostBreakdown?
@@ -218,27 +221,48 @@ struct SettingsUsagePage: View {
     "\(store.statsRange ?? "-"):\(store.stats?.generatedAt ?? "-")"
   }
 
+  // Keep a cached result during refresh. A new range needs both the payload
+  // and its derived model before the initial zero values mean anything.
+  private var hasStats: Bool {
+    store.stats != nil && store.statsRange == rangeRaw && modelRange == rangeRaw
+  }
+
+  private var loadingStats: Bool {
+    if store.stats != nil, store.statsRange == rangeRaw { return modelRange != rangeRaw }
+    return store.statsLoading || finishedStatsRange != rangeRaw
+  }
+
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 14) {
         rangeControl
-        costBand
-        chartBand
+        if loadingStats {
+          usageSkeleton
+        } else if hasStats {
+          costBand
+          chartBand
+        } else if let error = store.statsErrorMessage {
+          ADESettingsNotice(message: error, tone: .warn)
+        } else {
+          ADESettingsNotice(message: "Connect a computer to see usage for this range.", tone: .neutral)
+        }
         limitsBand
         spendCapsBand
-        metricStrip
-        breakdownBand
+        if hasStats || loadingStats { metricStrip }
+        if hasStats || loadingStats || ledgerAvailable { breakdownBand }
         if syncService.canReadTurnUsageSummary {
           topSessionsBand
         }
-        if let error = store.statsErrorMessage ?? store.errorMessage {
+        if let error = (hasStats ? store.statsErrorMessage : nil) ?? store.errorMessage {
           ADESettingsNotice(message: error, tone: .warn)
         }
       }
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+      .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
       .padding(.bottom, 36)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .adeSettingsPageTitle(SettingsRoute.usage.title)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
@@ -256,14 +280,19 @@ struct SettingsUsagePage: View {
       }
     }
     .task(id: "\(rangeRaw):\(syncService.connectionState.rawValue)") {
-      await store.loadStats(range: rangeRaw, using: syncService)
+      let range = rangeRaw
+      await store.loadStats(range: range, using: syncService)
+      if !Task.isCancelled { finishedStatsRange = range }
     }
     .task(id: syncService.connectionState.rawValue) {
       await store.load(using: syncService)
     }
     .task(id: modelKey) {
       let next = SettingsUsagePageModel.build(from: store.stats)
-      withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { model = next }
+      withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+        model = next
+        modelRange = store.stats == nil ? nil : store.statsRange
+      }
       // Billed vs plan value for ADE's own chats, from the host's ledger.
       let totals = try? await syncService.fetchUsageCostBreakdown(by: "account", preset: rangeRaw)
       ledgerAvailable = totals != nil
@@ -361,6 +390,32 @@ struct SettingsUsagePage: View {
 
   // MARK: Cost
 
+  @ViewBuilder
+  private var usageSkeleton: some View {
+    ADEKitCard(title: "Cost", symbol: "dollarsign.circle") {
+      VStack(alignment: .leading, spacing: 14) {
+        ADESkeletonView(width: 120, height: 10)
+        ADESkeletonView(width: 144, height: 32)
+        ADESkeletonView(height: 6)
+        ForEach(0..<3, id: \.self) { _ in
+          HStack(spacing: 9) {
+            ADESkeletonView(width: 16, height: 16, cornerRadius: 4)
+            ADESkeletonView(height: 12).frame(maxWidth: 96)
+            Spacer()
+            ADESkeletonView(width: 64, height: 12)
+          }
+        }
+      }
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Loading costs…")
+    ADEKitCard(title: "Daily usage", symbol: "chart.bar") {
+      ADESkeletonView(height: 120)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Loading daily usage…")
+  }
+
   private var costBand: some View {
     ADEKitCard(title: "Cost", symbol: "dollarsign.circle", action: {
       Button("How it's worked out") { estimationSheetPresented = true }
@@ -378,7 +433,7 @@ struct SettingsUsagePage: View {
         )
 
         if !model.providers.isEmpty {
-          costSplitBar
+          SettingsUsageTrack(segments: model.providers.map { ($0.share, $0.color) }, gap: 1.5, minimum: 2)
           VStack(spacing: 0) {
             ForEach(model.providers.prefix(5)) { provider in
               HStack(spacing: 9) {
@@ -413,22 +468,6 @@ struct SettingsUsagePage: View {
         }
       }
     }
-  }
-
-  private var costSplitBar: some View {
-    GeometryReader { proxy in
-      HStack(spacing: 1.5) {
-        ForEach(model.providers) { provider in
-          Rectangle()
-            .fill(provider.color)
-            .frame(width: max(2, proxy.size.width * provider.share))
-        }
-        Spacer(minLength: 0)
-      }
-      .clipShape(Capsule())
-    }
-    .frame(height: 6)
-    .accessibilityHidden(true)
   }
 
   // MARK: Chart
@@ -509,7 +548,7 @@ struct SettingsUsagePage: View {
         HStack(spacing: 12) {
           ADESettingsIconTile(symbol: "dollarsign.circle", tint: .green, size: 28)
           VStack(alignment: .leading, spacing: 2) {
-            Text("Spend caps")
+            Text("Monthly & daily limits")
               .font(.system(size: 15))
               .foregroundStyle(ADEColor.textPrimary)
             Text("Warn or stop agents at a daily, weekly, or window limit.")
@@ -540,11 +579,20 @@ struct SettingsUsagePage: View {
         alignment: .leading,
         spacing: 16
       ) {
-        ADEKitStat(label: "Total", value: adeUsageCompact(model.totalTokens), size: 19)
-        ADEKitStat(label: "Output", value: adeUsageCompact(model.outputTokens), size: 19)
-        ADEKitStat(label: "Cached", value: adeUsageCompact(model.cachedTokens), size: 19)
-        ADEKitStat(label: "Uncached", value: adeUsageCompact(model.uncachedTokens), size: 19)
-        ADEKitStat(label: "Cached share", value: "\(Int(model.cacheSharePercent.rounded()))%", size: 19)
+        if loadingStats {
+          ForEach(0..<5, id: \.self) { _ in
+            VStack(alignment: .leading, spacing: 6) {
+              ADESkeletonView(height: 10).frame(maxWidth: 58)
+              ADESkeletonView(height: 20).frame(maxWidth: 94)
+            }
+          }
+        } else {
+          ADEKitStat(label: "Total", value: adeUsageCompact(model.totalTokens), size: 19)
+          ADEKitStat(label: "Output", value: adeUsageCompact(model.outputTokens), size: 19)
+          ADEKitStat(label: "Cached", value: adeUsageCompact(model.cachedTokens), size: 19)
+          ADEKitStat(label: "Uncached", value: adeUsageCompact(model.uncachedTokens), size: 19)
+          ADEKitStat(label: "Cached share", value: "\(Int(model.cacheSharePercent.rounded()))%", size: 19)
+        }
       }
     }
   }
@@ -563,7 +611,13 @@ struct SettingsUsagePage: View {
           .accessibilityLabel("Breakdown view")
         }
 
-        if breakdownView == .models {
+        if loadingStats {
+          ADELoadingStateView(title: "Loading breakdown…")
+        } else if breakdownView == .models && !hasStats {
+          Text("Model usage is unavailable for this range.")
+            .font(ADEUsageType.detailFont())
+            .foregroundStyle(ADEColor.textSecondary)
+        } else if breakdownView == .models {
           modelsList
         } else {
           ledgerList
@@ -664,7 +718,7 @@ struct SettingsUsagePage: View {
         .font(ADEUsageType.detailFont())
         .foregroundStyle(ADEColor.textSecondary)
     } else {
-      ProgressView().frame(maxWidth: .infinity)
+      ADELoadingStateView(title: "Loading breakdown…")
     }
   }
 
@@ -702,7 +756,7 @@ struct SettingsUsagePage: View {
         }
 
         if topSessionsLoading && rows.isEmpty {
-          ProgressView().frame(maxWidth: .infinity)
+          ADELoadingStateView(title: "Loading top sessions…")
         } else if topSessionsFailed {
           Text("Couldn't load top sessions.")
             .font(ADEUsageType.detailFont())
@@ -739,71 +793,129 @@ private func adeTurnUsageShare(_ share: Double?) -> String {
   return "\(min(100, pct))%"
 }
 
+private struct SettingsUsageTopSessionDetail: Identifiable {
+  let label: String
+  let value: String
+  var warn = false
+  var id: String { label }
+}
+
 struct SettingsUsageTopSessionRowView: View {
   let row: MobileAdeTurnUsageSummaryRow
+  @State private var expanded: Bool
 
-  private var detailLine: String {
-    var parts: [String] = []
+  init(row: MobileAdeTurnUsageSummaryRow, expanded: Bool = false) {
+    self.row = row
+    _expanded = State(initialValue: expanded)
+  }
+
+  /// Mirrors desktop `turnUsageRowDetails`: the row's story in words.
+  private var details: [SettingsUsageTopSessionDetail] {
+    var lines: [SettingsUsageTopSessionDetail] = []
+    if let from = row.startedFrom { lines.append(.init(label: "Started from", value: from)) }
+    let turns = row.turns == 1 ? "1 turn" : "\(row.turns) turns"
     if row.longContextTurns > 0 {
-      parts.append("\(row.turns) turns · \(row.longContextTurns) long")
+      lines.append(.init(
+        label: "Turns",
+        value: "\(turns) · \(row.longContextTurns) ran with a context past the long-context tier, where input costs about twice as much",
+        warn: row.isLongContextHeavy
+      ))
     } else {
-      parts.append(row.turns == 1 ? "1 turn" : "\(row.turns) turns")
+      lines.append(.init(label: "Turns", value: turns))
     }
-    if let model = row.model, !model.isEmpty {
-      parts.append(model)
+    lines.append(.init(label: "Tokens", value: "\(adeUsageCompact(row.freshTokens)) new · \(adeUsageCompact(row.cacheReadTokens)) read from cache"))
+    if row.helperCalls > 0 {
+      let cost = row.helperUsd.map { " · \(adeUsageCost($0))" } ?? ""
+      lines.append(.init(label: "Helper calls", value: "\(row.helperCalls) in the background (titles, suggestions, summaries)\(cost)"))
     }
-    return parts.joined(separator: " · ")
+    if let model = row.model, !model.isEmpty { lines.append(.init(label: "Model", value: model)) }
+    return lines
   }
 
   var body: some View {
-    HStack(alignment: .center, spacing: 10) {
-      if let assetName = providerAssetName(row.provider) {
-        ADEProviderMark(assetName: assetName, size: 15)
-      }
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 5) {
-          Text(row.displayTitle)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if row.identityKey == "cto" {
-            ADEKitTag(text: "CTO", keepsCase: true)
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+      } label: {
+        HStack(alignment: .center, spacing: 10) {
+          if let assetName = providerAssetName(row.provider) {
+            ADEProviderMark(assetName: assetName, size: 15)
           }
-          if row.isSubagent {
-            ADEKitTag(text: "Subagent")
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+              Text(row.displayTitle)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(1)
+              if row.isLongContextHeavy {
+                Circle()
+                  .fill(Color.orange.opacity(0.8))
+                  .frame(width: 6, height: 6)
+                  .accessibilityLabel("Ran past the long-context tier")
+              }
+            }
+            Text(row.kindLine)
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
           }
-          if row.surface == "automation" {
-            ADEKitTag(text: "Automation")
-          }
-          if row.isLongContextHeavy {
-            ADEKitTag(text: "2× ctx", tone: .warn, keepsCase: true)
-          }
-        }
-        Text(detailLine)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-      }
-      Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(adeTurnUsageShare(row.shareOfTokens))
+          Spacer(minLength: 8)
+          Text(adeTurnUsageShare(row.shareOfUsd ?? row.shareOfTokens))
             .font(.adeMono(11.5))
             .foregroundStyle(ADEColor.textMuted)
-          Text(adeUsageCompact(row.totalTokens))
+          Text(row.pricedTurns > 0 ? adeUsageCost(row.apiEquivalentUsd) : "—")
             .font(.adeMono(13, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
-        }
-        if row.pricedTurns > 0 {
-          Text(adeUsageCost(row.apiEquivalentUsd))
-            .font(.adeMono(11))
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
         }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityElement(children: .combine)
+      .accessibilityHint(expanded ? "Hides the details" : "Shows the details")
+
+      if expanded {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(details) { detail in
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+              Text(detail.label)
+                .font(.system(size: 12))
+                .foregroundStyle(ADEColor.textMuted)
+                .frame(width: 92, alignment: .leading)
+              Text(detail.value)
+                .font(.system(size: 12))
+                .foregroundStyle(detail.warn ? Color.orange : ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          if let url = row.linkURL {
+            HStack(spacing: 8) {
+              Button {
+                DeepLinkRouter.shared.handle(url)
+              } label: {
+                Label("Open", systemImage: "arrow.up.forward.app")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+              Button {
+                UIPasteboard.general.string = url.absoluteString
+              } label: {
+                Label("Copy link", systemImage: "link")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+            }
+            .padding(.top, 2)
+          }
+        }
+        .padding(.leading, 25)
+        .padding(.bottom, 4)
       }
     }
-    .frame(minHeight: 48)
-    .contentShape(Rectangle())
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -927,22 +1039,37 @@ struct SettingsUsageSplitBar: View {
     let total = visible.reduce(0) { $0 + $1.1 }
     VStack(alignment: .leading, spacing: 7) {
       ADEEyebrow(title)
-      GeometryReader { proxy in
-        HStack(spacing: 2) {
-          ForEach(Array(visible.enumerated()), id: \.offset) { _, segment in
-            Rectangle()
-              .fill(segment.2)
-              .frame(width: max(3, (proxy.size.width - CGFloat(visible.count - 1) * 2) * (total > 0 ? segment.1 / total : 0)))
-          }
-        }
-        .clipShape(Capsule())
-      }
-      .frame(height: 6)
-      .accessibilityHidden(true)
+      SettingsUsageTrack(segments: visible.map { (total > 0 ? $0.1 / total : 0, $0.2) }, gap: 2, minimum: 3)
       FlowLegend(items: visible.map { (label: $0.0, value: adeUsageCost($0.1), color: $0.2) })
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(title): " + visible.map { "\($0.0) \(adeUsageCost($0.1))" }.joined(separator: ", "))
+  }
+}
+
+/// Budget for gaps and tiny shares before drawing, so the last provider
+/// stays inside the card even when the first accounts for nearly everything.
+private struct SettingsUsageTrack: View {
+  let segments: [(share: Double, color: Color)]
+  let gap: CGFloat
+  let minimum: CGFloat
+
+  var body: some View {
+    GeometryReader { proxy in
+      let available = max(0, proxy.size.width - gap * CGFloat(max(0, segments.count - 1)))
+      let widths = segments.map { max(minimum, available * $0.share) }
+      let scale = available / max(1, widths.reduce(0, +))
+      HStack(spacing: gap) {
+        ForEach(segments.indices, id: \.self) { index in
+          Rectangle()
+            .fill(segments[index].color)
+            .frame(width: widths[index] * scale)
+        }
+      }
+      .clipShape(Capsule())
+    }
+    .frame(height: 6)
+    .accessibilityHidden(true)
   }
 }
 
@@ -1053,7 +1180,8 @@ struct SettingsUsageModelDetailScreen: View {
             .font(ADEUsageType.detailFont())
             .foregroundStyle(ADEColor.textSecondary)
         } else {
-          ProgressView().frame(maxWidth: .infinity)
+          ADELoadingStateView(title: "Loading model usage…")
+            .containerRelativeFrame(.vertical) { height, _ in max(0, height - 32) }
         }
         if let message {
           Text(message)
@@ -1062,9 +1190,11 @@ struct SettingsUsageModelDetailScreen: View {
             .fixedSize(horizontal: false, vertical: true)
         }
       }
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+      .frame(maxWidth: .infinity)
       .padding(16)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .navigationTitle(model)
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
@@ -1183,3 +1313,49 @@ struct SettingsUsageModelDetailScreen: View {
     }
   }
 }
+
+#if DEBUG
+/// `-adePreviewScreen settings-usage-top-sessions`: the Top sessions card with
+/// a scout (opened), a subagent from another project and an automation, from
+/// fixtures, so the rows can be checked on a bare simulator.
+struct SettingsUsageTopSessionsPreviewHost: View {
+  private static let fixtureJSON = """
+  [
+    {"provider":"codex","model":"openai/gpt-5.4","turns":28,"inputTokens":1600000,"outputTokens":42000,
+     "cacheReadTokens":16800000,"apiEquivalentUsd":18.42,"pricedTurns":28,"sessionId":"s-cto","sessionTitle":"ADE CTO",
+     "identityKey":"cto","longContextTurns":19,"shareOfUsd":0.58,"projectName":"ADE","projectKind":"scouts",
+     "botId":"cto","role":"scout","helperCalls":6,"helperUsd":0.41,"link":"daex://bot/cto"},
+    {"provider":"claude","model":"anthropic/claude-opus-5-5","turns":14,"inputTokens":610000,"outputTokens":18000,
+     "cacheReadTokens":5200000,"apiEquivalentUsd":8.15,"pricedTurns":14,"sessionId":"s-sub","sessionTitle":"Fix weekly quota brake",
+     "isSubagent":true,"shareOfUsd":0.25,"projectName":"acme-web","projectKind":"project","role":"subagent",
+     "rootSessionId":"s-root","rootSessionTitle":"Usage limits follow-up","link":"daex://session/s-sub"},
+    {"provider":"claude","model":"anthropic/claude-sonnet-5-5","turns":9,"inputTokens":240000,"outputTokens":9000,
+     "cacheReadTokens":2100000,"apiEquivalentUsd":5.44,"pricedTurns":9,"sessionId":"s-auto","sessionTitle":"PR review watcher",
+     "surface":"automation","shareOfUsd":0.17,"projectName":"ADE","projectKind":"project","role":"automation",
+     "link":"daex://session/s-auto"}
+  ]
+  """
+
+  private var rows: [MobileAdeTurnUsageSummaryRow] {
+    (try? JSONDecoder().decode([MobileAdeTurnUsageSummaryRow].self, from: Data(Self.fixtureJSON.utf8))) ?? []
+  }
+
+  var body: some View {
+    ScrollView {
+      ADEKitCard(
+        title: "Top sessions",
+        symbol: "flame",
+        hint: "Chats, scouts, subagents and automations on Mac Studio"
+      ) {
+        VStack(spacing: 0) {
+          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            SettingsUsageTopSessionRowView(row: row, expanded: index == 0)
+          }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+#endif

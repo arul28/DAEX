@@ -6,11 +6,18 @@ import { captureUpdateControl, type CloudWaitUntil } from "./analytics";
 import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
 export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
-import { isMeteredStatus } from "./plans";
+import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus } from "./plans";
+import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
+  AWAKE_CAP_COUNT_SQL,
+  PENDING_TIMEOUT_MS,
   clearBackupRestStatement,
   freeWakeStatements,
+  isOutOfHoursFor,
+  listComputers,
+  liveUsedMilli,
+  loadAccount,
   logCloud,
   powerLogStatement,
   reportCloudFailure,
@@ -1032,6 +1039,19 @@ async function failUpdate(
     reportCloudFailure("cloud.update_failed_no_rollback", { instanceId: computer.instance_id, template: failed });
     return "no_earlier_version";
   }
+  // Never wake a sleeping or stopped computer just to roll back an update: mark it failed in place.
+  if (!isMeteredStatus(computer.status) && options?.forceRollbackAttempt !== true) {
+    await env.DB.prepare(`
+      update cloud_computers set update_state = 'failed', update_started_at = null, update_failed_template = ?, update_error = ?
+      where instance_id = ? and update_state = 'updating' and update_started_at = ?
+    `).bind(failed, ROLLBACK_FAILED, computer.instance_id, startedAt).run();
+    computer.update_state = "failed";
+    computer.update_started_at = null;
+    computer.update_failed_template = failed;
+    computer.update_error = ROLLBACK_FAILED;
+    reportCloudFailure("cloud.update_failed_while_resting", { instanceId: computer.instance_id, template: failed, status: computer.status });
+    return "rollback_failed";
+  }
 
   // Persistent-disk DB compatibility guard enforced atomically inside the
   // rollback claim: even if a concurrent `/booted` bumps `db_compat_level`
@@ -1182,6 +1202,18 @@ export async function runCloudAutoUpdates(
       if (budget <= 0) break;
       try {
         if (await isCloudBlocked(env, computer.user_id)) continue;
+        // Enforce credits and awake cap before starting a stranded wake-update.
+        const account = await loadAccount(env, computer.user_id, now);
+        const accountComputers = await listComputers(env, computer.user_id);
+        const live = liveUsedMilli(account, accountComputers, now);
+        const smallFree = computer.multiplier_milli === 0 ? await smallUsesNoHours(env, account) : true;
+        const rateMilli = computer.multiplier_milli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : computer.multiplier_milli;
+        if (isOutOfHoursFor(account, live, rateMilli)) continue;
+        const awakeRow = await env.DB.prepare(`
+          select count(*) as awake from cloud_computers
+          where user_id = ? and deleted_at is null and ${AWAKE_CAP_COUNT_SQL}
+        `).bind(computer.user_id, now - PENDING_TIMEOUT_MS).first<{ awake: number }>();
+        if ((awakeRow?.awake ?? 0) >= AWAKE_COMPUTER_CAP) continue;
         // Observed transitions (`update`, `seen_by_tick`) reflect a provider leaving
         // the updated box asleep; any other stop/sleep is intentional (user, block,
         // out_of_hours, idle_request) and must not be undone here.

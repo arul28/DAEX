@@ -1,6 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { captureError } from "../../shared/sentry/capture";
 import { isAccountReadCurrent, onAccountScopeChange, type AccountReadStamp } from "./accountScopedStorage";
+import { isAdeAvailable } from "../lib/adeAvailability";
 
 /**
  * The caches of data read through another machine's copy, which belongs to
@@ -78,7 +79,14 @@ export function registerAccountOwnedCache(name: string, drop: () => void): () =>
 // another account that reaches the same machine reaches the same copy key, so
 // they go with the account's other machine reads. The hosted web client has
 // no such caches.
-registerAccountOwnedCache("preloadReadCaches", () => window.ade?.app?.dropAccountOwnedReads?.());
+registerAccountOwnedCache("preloadReadCaches", () => {
+  const drop = window.ade?.app?.dropAccountOwnedReads;
+  if (typeof drop !== "function" || !isAdeAvailable(drop)) return;
+  const maybePromise: unknown = drop();
+  if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+    void Promise.resolve(maybePromise).catch(() => {});
+  }
+});
 
 onAccountScopeChange(() => {
   for (const [name, drop] of drops) {

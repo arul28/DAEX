@@ -80,10 +80,18 @@ extension SyncService {
   /// wake, so this is what "Reconnect" does when the CTO is asleep.
   func reconnectCtoHome() async {
     guard !ctoHomeNeedsChoice, let key = ctoHomeMachineKey, key != focusedMachineKey else {
+      if let focused = focusedMachineKey, isCloudFleetKey(focused) {
+        _ = await wakeCloudComputer(fleetKey: focused, reason: .userButton)
+        return
+      }
       await reconnectIfPossible(userInitiated: true)
       return
     }
-    _ = await machineFleet?.connect(machineKey: key)
+    if isCloudFleetKey(key) {
+      _ = await wakeCloudComputer(fleetKey: key, reason: .userButton)
+      return
+    }
+    _ = await machineFleet?.connect(machineKey: key, wake: false)
   }
 
   /// Where CTO commands go: the home machine's checkout of this project when

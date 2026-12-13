@@ -128,6 +128,11 @@ export type AcpContentBlock =
   | AcpResourceLinkContentBlock
   | AcpEmbeddedResourceContentBlock;
 
+/** True when a block carries audio, video or PDF bytes (an `audio` block or a resource blob). */
+export function isAcpInlineMediaBlock(block: AcpContentBlock): boolean {
+  return block.type === "audio" || (block.type === "resource" && typeof block.resource.blob === "string");
+}
+
 // ── Tool calls ───────────────────────────────────────────────────────────────
 
 // `ToolKind` lives with the chat event types, which carry it on `tool_call`.
@@ -680,6 +685,16 @@ export type AcpNewSessionResponse = {
   sessionId: AcpSessionId;
   modes?: AcpSessionModeState | null;
   configOptions?: AcpSessionConfigOption[] | null;
+  /**
+   * The agent's model catalog, in the older ACP shape: every model variant it
+   * can run (`claude-opus-5-5-high`) and the current one. Antigravity names
+   * each model's effort levels here; the `model` config option lists the
+   * model families without them.
+   */
+  models?: {
+    availableModels?: unknown;
+    currentModelId?: unknown;
+  } | null;
   _meta?: AcpMeta;
 };
 
@@ -750,6 +765,8 @@ export type AcpRpcFrame = AcpRpcRequestFrame | AcpRpcNotificationFrame | AcpRpcR
 export const ACP_RPC_METHOD_NOT_FOUND = -32601;
 /** JSON-RPC "invalid request". Some agents answer an unknown notification with it. */
 export const ACP_RPC_INVALID_REQUEST = -32600;
+/** JSON-RPC "invalid params". A prompt with a malformed or oversized media block gets it. */
+export const ACP_RPC_INVALID_PARAMS = -32602;
 /**
  * ACP "resource not found". Qwen answers `session/load` and
  * `session/resume` with it for a session id they never persisted, such as one

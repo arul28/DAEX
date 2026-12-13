@@ -8,7 +8,7 @@
   "license": "AGPL-3.0-only",
   "scripts": {
     "predev": "node ./scripts/normalize-runtime-binaries.cjs",
-    "prebuild": "node ./scripts/normalize-runtime-binaries.cjs && node ./scripts/bundle-release-notes.mjs && npm run ade:build",
+    "prebuild": "node ./scripts/normalize-runtime-binaries.cjs && (node ./scripts/prebuilt-js.mjs check || (node ./scripts/prebuilt-js.mjs assert-not-prebuilt && node ./scripts/bundle-release-notes.mjs && npm run ade:build))",
     "dev": "node ./scripts/ensure-electron.cjs && node ./scripts/dev.cjs",
     "dev:clean": "node ./scripts/clear-vite-cache.cjs && node ./scripts/normalize-runtime-binaries.cjs && node ./scripts/ensure-electron.cjs && node ./scripts/dev.cjs --force-vite",
     "predev:vite": "node ./scripts/export-browser-mock-ade-snapshot.mjs --optional",
@@ -17,7 +17,7 @@
     "dev:vite:live": "node ./scripts/dev-vite-live.mjs",
     "dev:browser-bridge": "node ./scripts/browser-runtime-bridge.mjs",
     "export:browser-mock-ade": "node ./scripts/export-browser-mock-ade-snapshot.mjs",
-    "build": "tsup && vite build",
+    "build": "node ./scripts/prebuilt-js.mjs check || (node ./scripts/prebuilt-js.mjs assert-not-prebuilt && tsup && vite build)",
     "build:desktop-driver": "node ./scripts/build-mac-desktop-driver.mjs",
     "build:mac-icons": "node ./scripts/build-mac-icons.mjs",
     "check:mac-icons": "node ./scripts/build-mac-icons.mjs --check",
@@ -38,19 +38,19 @@
     "build:webclient": "vite build --config vite.webclient.config.ts --configLoader runner && node ./scripts/check-webclient-entry.mjs",
     "bench:webclient": "node ./scripts/bench-webclient.mjs",
     "dist:win:test": "node ./scripts/run-windows-test-build.mjs",
-    "dist:win": "npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run validate:win:artifacts && npm run build:capture-helper:win && npm run build:desktop-driver:win && npm run build:music-host:win && npm run build:now-playing:win && npm run build:cli-launcher:win && npm run build:port-scan:win && npm run build && npm run package:win && npm run validate:win:release",
-    "dist:win:signed": "npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run validate:win:artifacts && npm run build:capture-helper:win && npm run build:desktop-driver:win && npm run build:music-host:win && npm run build:now-playing:win && npm run build:cli-launcher:win && npm run build:port-scan:win && npm run build && npm run package:win:signed && npm run validate:win:release:signed",
+    "dist:win": "npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run validate:win:artifacts && npm run build:capture-helper:win && npm run build:desktop-driver:win && npm run build:music-host:win && npm run build:now-playing:win && npm run build:cli-launcher:win && npm run build:port-scan:win && npm run build && npm run package:win && npm run validate:win:release",
+    "dist:win:signed": "npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run validate:win:artifacts && npm run build:capture-helper:win && npm run build:desktop-driver:win && npm run build:music-host:win && npm run build:now-playing:win && npm run build:cli-launcher:win && npm run build:port-scan:win && npm run build && npm run package:win:signed && npm run validate:win:release:signed",
     "package:win": "node ./scripts/run-electron-builder.mjs --win --x64 --publish never",
     "package:win:signed": "node ./scripts/run-electron-builder.mjs --require-signing --win --x64 --publish never",
-    "dist:mac": "npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --publish never",
-    "dist:mac:dir": "npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --dir --mac --publish never -c.mac.identity=null -c.mac.notarize=false",
-    "dist:mac:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --publish never",
+    "dist:mac": "npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --publish never",
+    "dist:mac:dir": "npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --dir --mac --publish never -c.mac.identity=null -c.mac.notarize=false",
+    "dist:mac:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --publish never",
     "prepare:mac:universal": "node ./scripts/prepare-universal-mac-inputs.mjs",
-    "dist:mac:universal:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --universal --dir --publish never && node ./scripts/resign-mac-universal-app.mjs && electron-builder --mac zip --universal --prepackaged release/mac-universal/ADE.app --publish never && node ./scripts/create-mac-dmg.mjs",
-    "dist:mac:universal:signed:zip": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --universal --publish never",
-    "dist:mac:perarch:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --arm64 --publish never && cp release/latest-mac.yml release/latest-mac-arm64.yml && node ./scripts/create-mac-dmg.mjs --app=release/mac-arm64/ADE.app --arch=arm64 && electron-builder --mac zip --x64 --publish never && cp release/latest-mac.yml release/latest-mac-x64.yml && node ./scripts/create-mac-dmg.mjs --app=release/mac/ADE.app --arch=x64 && node ./scripts/merge-mac-latest-yml.mjs release/latest-mac-arm64.yml release/latest-mac-x64.yml release/latest-mac.yml",
-    "dist:mac:arm64:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --arm64 --publish never && node ./scripts/create-mac-dmg.mjs --app=release/mac-arm64/ADE.app --arch=arm64",
-    "dist:mac:x64:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:runtime-resources && npm run validate:runtime-resources && npm run sign:mac:runtime-archives && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --x64 --publish never && node ./scripts/create-mac-dmg.mjs --app=release/mac/ADE.app --arch=x64",
+    "dist:mac:universal:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac --universal --dir --publish never && node ./scripts/resign-mac-universal-app.mjs && electron-builder --mac zip --universal --prepackaged release/mac-universal/ADE.app --publish never && node ./scripts/create-mac-dmg.mjs",
+    "dist:mac:universal:signed:zip": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --universal --publish never",
+    "dist:mac:perarch:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --arm64 --publish never && cp release/latest-mac.yml release/latest-mac-arm64.yml && node ./scripts/create-mac-dmg.mjs --app=release/mac-arm64/ADE.app --arch=arm64 && electron-builder --mac zip --x64 --publish never && cp release/latest-mac.yml release/latest-mac-x64.yml && node ./scripts/create-mac-dmg.mjs --app=release/mac/ADE.app --arch=x64 && node ./scripts/merge-mac-latest-yml.mjs release/latest-mac-arm64.yml release/latest-mac-x64.yml release/latest-mac.yml",
+    "dist:mac:arm64:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --arm64 --publish never && node ./scripts/create-mac-dmg.mjs --app=release/mac-arm64/ADE.app --arch=arm64",
+    "dist:mac:x64:signed": "node ./scripts/require-macos-release-secrets.cjs && npm run materialize:whisper-resources && npm run validate:whisper-resources && npm run build:mac-native && npm run build && electron-builder --mac zip --x64 --publish never && node ./scripts/create-mac-dmg.mjs --app=release/mac/ADE.app --arch=x64",
     "notarize:mac:dmg": "node ./scripts/notarize-mac-dmg.mjs",
     "validate:mac:artifacts": "node ./scripts/validate-mac-artifacts.mjs",
     "materialize:runtime-resources": "node ./scripts/materialize-runtime-resources.mjs",
@@ -64,7 +64,7 @@
     "validate:win:release": "node ./scripts/validate-win-artifacts.mjs --mode=release",
     "validate:win:release:signed": "node ./scripts/validate-win-artifacts.mjs --mode=release --require-signed",
     "release:mac:local": "node ./scripts/release-mac-local.mjs",
-    "typecheck": "node --max-old-space-size=8192 ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "typecheck": "node ../../scripts/run-node-sized.mjs ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:integration": "vitest run .integration.test --passWithNoTests",
@@ -79,9 +79,9 @@
     "ade:typecheck": "npm --prefix ../ade-cli run typecheck",
     "ade:test": "npm --prefix ../ade-cli run test",
     "regen-cli-help": "node ./scripts/regen-ade-cli-help.cjs",
-    "lint": "node --max-old-space-size=8192 ./node_modules/eslint/bin/eslint.js \"src/**/*.{ts,tsx}\"",
-    "lint:ci": "node --max-old-space-size=8192 ./scripts/lint-ratchet.mjs",
-    "lint:baseline": "node --max-old-space-size=8192 ./scripts/lint-ratchet.mjs --update",
+    "lint": "node ../../scripts/run-node-sized.mjs ./node_modules/eslint/bin/eslint.js \"src/**/*.{ts,tsx}\"",
+    "lint:ci": "node ../../scripts/run-node-sized.mjs ./scripts/lint-ratchet.mjs",
+    "lint:baseline": "node ../../scripts/run-node-sized.mjs ./scripts/lint-ratchet.mjs --update",
     "test:lint-tooling": "node --test ./eslint-rules/ade-ui.test.mjs ./scripts/lint-ratchet.test.mjs",
     "rebuild:native": "node ./scripts/rebuild-native.mjs",
     "version:ci": "node ./scripts/set-ci-version.mjs",
@@ -102,7 +102,7 @@
     "@factory/droid-sdk": "0.11.0",
     "@microsoft/copilot-sdk": "2.0.8",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@openai/codex": "0.172.0",
+    "@openai/codex": "0.177.1",
     "@opencode/cli": "^2.4.3",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
@@ -121,6 +121,7 @@
   },
   "devDependencies": {
     "@electron/asar": "^3.4.1",
+    "@electron/fuses": "^2.1.3",
     "@electron/notarize": "2.5.0",
     "@electron/rebuild": "^4.0.1",
     "@floating-ui/react": "^0.27.19",
@@ -277,6 +278,7 @@
     ],
     "asarUnpack": [
       "dist/main/packagedRuntimeSmoke.cjs",
+      "dist/shell-compat.json",
       "node_modules/node-pty/**/*",
       "node_modules/@anthropic-ai/claude-agent-sdk/**",
       "node_modules/@openai/codex/**",
@@ -307,8 +309,16 @@
     ],
     "extraResources": [
       {
-        "from": "../ade-cli/dist/cli.cjs",
+        "from": "../ade-cli/dist/brainStub.cjs",
         "to": "ade-cli/cli.cjs"
+      },
+      {
+        "from": "../ade-cli/dist/cli.cjs",
+        "to": "ade-cli/cli-impl.cjs"
+      },
+      {
+        "from": "../ade-cli/dist/layerExec.cjs",
+        "to": "ade-cli/layer-exec.cjs"
       },
       {
         "from": "../ade-cli/dist/watchdogCheck.cjs",
@@ -468,14 +478,6 @@
           "to": "ade-cli/windows-update-progress.ps1"
         },
         {
-          "from": "resources/runtime",
-          "to": "runtime",
-          "filter": [
-            "ade-win32-x64.exe",
-            "ade-win32-x64.native.tar.gz"
-          ]
-        },
-        {
           "from": "resources/native",
           "to": "native",
           "filter": [
@@ -514,6 +516,7 @@
       "category": "public.app-category.developer-tools",
       "extendInfo": {
         "LSHasLocalizedDisplayName": true,
+        "NSAppSleepDisabled": true,
         "NSAppleEventsUsageDescription": "DAEX launches agent terminals that can use local app automation through Codex Computer Use.",
         "NSMicrophoneUsageDescription": "DAEX uses your microphone for on-device voice-to-text dictation, and — when you start a voice conversation in a chat — to send your speech to OpenAI.",
         "NSCameraUsageDescription": "DAEX's built-in browser shows a site's camera prompt; if you allow camera auto-approval in Settings, a site an agent opens can use the camera.",
@@ -559,14 +562,6 @@
       "x64ArchFiles": "**/{*darwin-arm64*,*darwin-x64*,darwin-arm64,darwin-x64,transcribe-cli}{,/**}",
       "artifactName": "DAEX-${version}-${arch}.${ext}",
       "extraResources": [
-        {
-          "from": "resources/runtime",
-          "to": "runtime",
-          "filter": [
-            "ade-darwin-${arch}",
-            "ade-darwin-${arch}.native.tar.gz"
-          ]
-        },
         {
           "from": "resources/native/ade-desktop-driver",
           "to": "native/ade-desktop-driver"
@@ -649,14 +644,6 @@
       "category": "Development",
       "artifactName": "DAEX-${version}-linux-${arch}.${ext}",
       "extraResources": [
-        {
-          "from": "resources/runtime",
-          "to": "runtime",
-          "filter": [
-            "ade-linux-${arch}",
-            "ade-linux-${arch}.native.tar.gz"
-          ]
-        },
         {
           "from": "resources/native/linux-${arch}/ade-desktop-driver",
           "to": "native/ade-desktop-driver"

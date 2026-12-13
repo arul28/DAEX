@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readJsonWithRecovery, writeJsonWithPrevious } from "../state/durableFile";
+import { withSyncFileLock } from "../state/syncFileLock";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 /**
@@ -42,76 +43,6 @@ export type ImportedSessionStore = {
 };
 
 const MAX_RECORDS = 5_000;
-/**
- * How long to wait for another writer before giving up and writing anyway.
- * `sleepSync` blocks the Electron main process outright, so this is capped well
- * below anything a user would perceive as a hang: losing the race just means a
- * concurrent writer's record can be overwritten, which the caller tolerates.
- */
-const LOCK_WAIT_MS = 200;
-const LOCK_RETRY_MS = 20;
-/** A lock older than this belonged to a process that died holding it. */
-const LOCK_STALE_MS = 5_000;
-
-function sleepSync(ms: number): void {
-  // `record` is synchronous all the way up to the import call, so the wait has
-  // to block rather than yield.
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/**
- * Exclusive claim on the store file for the span of one read-modify-write.
- * The desktop app and the headless CLI share one ADE home, and the atomic
- * rename alone does not stop the later writer from overwriting a record the
- * earlier one added between its own read and write.
- *
- * Returns null when the lock could not be taken; the caller writes anyway,
- * because losing a race is a better outcome than failing an import that already
- * succeeded.
- */
-function acquireLock(lockPath: string, logger: LoggerLike | undefined): number | null {
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      return fs.openSync(lockPath, "wx");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") return null;
-      const heldSince = (() => {
-        try {
-          return fs.statSync(lockPath).mtimeMs;
-        } catch {
-          return null;
-        }
-      })();
-      if (heldSince == null || Date.now() - heldSince > LOCK_STALE_MS) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // Another process got there first; the retry below sorts it out.
-        }
-      }
-      if (Date.now() >= deadline) {
-        logger?.warn("external_sessions.imported_store_lock_timeout", { path: lockPath });
-        return null;
-      }
-      sleepSync(LOCK_RETRY_MS);
-    }
-  }
-}
-
-function releaseLock(fd: number | null, lockPath: string): void {
-  if (fd === null) return;
-  try {
-    fs.closeSync(fd);
-  } catch {
-    // best effort close
-  }
-  try {
-    fs.unlinkSync(lockPath);
-  } catch {
-    // A stale-lock takeover may already have removed it.
-  }
-}
 
 export function importedSessionsPath(args: { homeDir?: string; env?: NodeJS.ProcessEnv } = {}): string {
   // An explicit homeDir means the caller is pinning the location (tests, an
@@ -198,7 +129,6 @@ export function createImportedSessionStore(args: {
         importedAt: entry.importedAt ?? new Date().toISOString(),
       };
       if (!isImportedRecord(next)) return;
-      let lockFd: number | null = null;
       try {
         // No `mode` on purpose. `0o700` was stated owner-only intent that
         // Windows silently ignores — `fs.mkdirSync` drops the mode there and the
@@ -208,21 +138,34 @@ export function createImportedSessionStore(args: {
         // root, so the honest fix is to stop claiming a protection this code
         // does not enforce rather than to add a Windows ACL for a low-value file.
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        lockFd = acquireLock(lockPath, args.logger);
-        // Re-read inside the lock rather than trusting the cache: the other host
-        // may have appended since, and this file is the durable record of both.
-        cached = null;
-        const existing = readAll();
-        const key = identity(next);
-        const merged = existing.filter((record) => identity(record) !== key);
-        merged.push(next);
-        const records = merged.length > MAX_RECORDS ? merged.slice(merged.length - MAX_RECORDS) : merged;
-        writeJsonWithPrevious<ImportedSessionsFile>(filePath, { version: 1, records });
-        // Stamped after the write and still under the lock, so the cache cannot
-        // be tagged with another process's version of the file.
-        const stamp = stampFor();
-        cached = stamp ? records : null;
-        cachedStamp = stamp;
+        // The desktop app and the headless CLI share one ADE home: the lock
+        // keeps the later writer from overwriting a record the earlier one
+        // added between its own read and write. Taken or timed out, the write
+        // goes ahead: a lost race beats failing an import that succeeded.
+        withSyncFileLock(lockPath, () => {
+          // Re-read inside the lock rather than trusting the cache: the other host
+          // may have appended since, and this file is the durable record of both.
+          cached = null;
+          const existing = readAll();
+          const key = identity(next);
+          const merged = existing.filter((record) => identity(record) !== key);
+          merged.push(next);
+          const records = merged.length > MAX_RECORDS ? merged.slice(merged.length - MAX_RECORDS) : merged;
+          writeJsonWithPrevious<ImportedSessionsFile>(filePath, { version: 1, records });
+          // Stamped after the write and still under the lock, so the cache cannot
+          // be tagged with another process's version of the file.
+          const stamp = stampFor();
+          cached = stamp ? records : null;
+          cachedStamp = stamp;
+        }, {
+          logger: args.logger,
+          event: "external_sessions.imported_store_lock_timeout",
+          // Best effort on purpose, unlike the chat-routing stores: this
+          // receipt only marks a session "imported before" in the import
+          // browser, so a record a lost race drops lists it unmarked, and no
+          // work or route is lost; failing the import over it would be worse.
+          strict: false,
+        });
       } catch (error) {
         // An import that succeeded must not fail because its receipt did not.
         args.logger?.warn("external_sessions.imported_store_write_failed", {
@@ -230,8 +173,6 @@ export function createImportedSessionStore(args: {
           error: error instanceof Error ? error.message : String(error),
         });
         cached = null;
-      } finally {
-        releaseLock(lockFd, lockPath);
       }
     },
   };

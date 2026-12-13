@@ -5,7 +5,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
-import { readMacAppBundleInfo, type MacAppBundleInfo } from "../native/nativeHelperPaths";
+import { readMacAppBundleInfo, type MacAppBundleInfo } from "../native/macAppBundleInfo";
 import { readDiskSpace, type DiskSpaceInfo } from "./autoUpdateErrors";
 import {
   defaultVersionsEqual,
@@ -49,7 +49,7 @@ const RESCUE_WINDOWS_TOOL_REL: Record<RescueWindowsTool, string> = {
 };
 
 /** Resolve `cmd.exe` / `powershell.exe` through the kernel's `SystemRoot` alias (never PATH). */
-function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Platform): string {
+export function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Platform): string {
   const relPath = RESCUE_WINDOWS_TOOL_REL[tool];
   const kernelPath = path.win32.join(TRUSTED_WINDOWS_SYSTEM32_KERNEL_ROOT, relPath);
   if (platform !== "win32") return kernelPath;

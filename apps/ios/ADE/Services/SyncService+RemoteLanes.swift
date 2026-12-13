@@ -197,7 +197,7 @@ extension SyncService {
 
   private func remoteReposForActiveProject(machines: [MachineFleet.Machine]) -> [WorkRemoteMachineRepo] {
     guard !machines.isEmpty, let activeProject else { return [] }
-    let rosterOrigin = rosterProject(for: activeProject)?.repoOriginUrl
+    let rosterOrigin = rosterProject(for: activeProject)?.repoOriginUrl ?? activeRestingCloudProjectOrigin
     let identity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
       ?? workRepoIdentity(originUrl: rosterOrigin)
     // A repository the account does not list yet still has a host: the open
@@ -263,16 +263,16 @@ extension SyncService {
     isCloudFleetKey(workParseRemoteLaneId(laneId)?.machineKey ?? focusedMachineKey)
   }
 
-  /// A person watches one of the lane's screens on this phone. Only a DAEX
+  /// A person watches one of the lane's live screens on this phone. Only a DAEX
   /// Cloud computer counts it, to stay awake; it never wakes one. A lost one is
   /// followed by the next, a minute later.
-  func noteLaneWatching(laneId: String) async {
+  func noteLaneWatching(laneId: String, tool: String) async {
     guard isCloudLane(laneId),
       laneCommandDescriptor("workTools.noteWatching", laneId: laneId)?.policy.allowsPhone == true
     else { return }
     _ = try? await sendCommand(
       action: "workTools.noteWatching",
-      args: ["laneId": laneId],
+      args: ["laneId": laneId, "tool": tool],
       disconnectOnTimeout: false,
       timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds
     )

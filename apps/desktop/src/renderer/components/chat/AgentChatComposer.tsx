@@ -19,7 +19,6 @@ import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
 import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
-import { BorderBeam } from "border-beam";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -124,7 +123,8 @@ import {
   shouldFoldPastedText,
 } from "../../../shared/composerPasteFolding";
 import { chipDisplayLabel, chipFromPath, chipFromSmartLink, chipGlyph } from "../../../shared/chips";
-import { composerCursorOffsetAt, composerPointAtCursorOffset, serializeComposerDom, serializedComposerOffsetAt } from "./composerChipDom";
+import { composerCursorOffsetAt, composerPointAtCursorOffset, editableTextNodes, editorHasKeywordAction, serializeComposerDom, serializedComposerOffsetAt, setMessageActionInEditor } from "./composerChipDom";
+import type { MessageActionChipId, PickerMessageAction } from "../shared/ModelPicker/MessageActionChips";
 import {
   composerModelInfo,
   composerModelSuggestionsFor,
@@ -138,7 +138,7 @@ import {
 } from "./composerModelChip";
 import { ModelChipSegmentMenu } from "./ModelChipSegmentMenu";
 import { ComposerModelHintChip } from "./ComposerModelHintChip";
-import { useComposerModelHint } from "./useComposerModelHint";
+import { useComposerModelHint, type ComposerModelHintArgs } from "./useComposerModelHint";
 import { useQuickSlotComposerTarget } from "../../quickSlots/useQuickSlotComposerTarget";
 import { formatModelMentionToken, parseModelMentionToken, parseModelMentions } from "../../../shared/modelMentions";
 import {
@@ -170,6 +170,7 @@ import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalo
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { copilotContextTierLabel, toggledCopilotContextTier } from "../shared/ModelPicker/modelFacts";
+import { useComposerControlsFit } from "./useComposerControlsFit";
 import {
   addUltrathinkKeyword,
   hasUltrathinkKeyword,
@@ -181,6 +182,11 @@ import {
   ultrathinkKeywordRanges,
   ULTRATHINK_LETTER_COLORS,
 } from "./composerEffortFrame";
+import {
+  composerMessageActionsFor,
+  draftHasMessageAction,
+  setMessageActionInDraft,
+} from "../../../shared/composerMessageActions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import { ContextUsageDial } from "./usage/ContextUsageDial";
@@ -276,6 +282,7 @@ import {
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
+import { ApplePlanComposer } from "./ApplePlanCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
@@ -1078,7 +1085,7 @@ function ComposerMachineChip({
             style={{ whiteSpace: "nowrap" }}
           >
             <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
-            <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+            <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
             {action.offline ? (
               <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-fg/40" />
             ) : null}
@@ -1120,7 +1127,7 @@ function ComposerMachineChip({
               style={{ whiteSpace: "nowrap" }}
             >
               <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
-              <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+              <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
             </button>
           </SmartTooltip>
         )}
@@ -1156,7 +1163,7 @@ function ComposerMachineChip({
         ) : (
           <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
         )}
-        <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+        <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
       </span>
     </SmartTooltip>
   );
@@ -2586,8 +2593,10 @@ function AgentChatComposerImpl({
   compactionPulse = false,
   onCompactContext,
   compactSessionProvider,
-  draft,
+  draft: draftProp,
   draftStore,
+  richModeActiveRef,
+  onRichModeChange,
   promptHistory = [],
   onPromptHistoryNavigate,
   attachments,
@@ -2714,6 +2723,7 @@ function AgentChatComposerImpl({
   sessionId,
   sessionLaneId = null,
   parallelChatMode = false,
+  messageActionScope = "all",
   onParallelChatModeChange,
   parallelModelSlots = [],
   parallelConfiguringIndex = null,
@@ -2866,8 +2876,12 @@ function AgentChatComposerImpl({
    */
   compactSessionProvider?: string | null;
   draft: string;
-  /** Optional external draft store from `LiveDraftComposer` so children like `ComposerDrafts` can read/subscribe without taking raw `draft` as a prop. */
+  /** Optional external draft store from `LiveDraftComposer` so children like `ComposerDrafts` and `PlainComposerTextarea` can read/subscribe without re-rendering `AgentChatComposerImpl` on plain keystrokes. */
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  /** Internal ref kept in sync with `useRichComposer` by `LiveDraftComposer` so plain-typing bailout never fires while the rich editor is active. */
+  richModeActiveRef?: React.MutableRefObject<boolean>;
+  /** Internal callback from `LiveDraftComposer` so promoting to rich mode immediately syncs `lastSyncedDraftRef` to the live store value. */
+  onRichModeChange?: (rich: boolean) => void;
   /** Chronological prompts from the selected chat, oldest first. */
   promptHistory?: readonly AgentChatPromptHistoryEntry[];
   /** Called when keyboard history selects a prompt so the transcript can follow it. */
@@ -3156,6 +3170,12 @@ function AgentChatComposerImpl({
     machineName: string | null;
   } | null;
   parallelChatMode?: boolean;
+  /**
+   * Which of the agent's per-message actions the effort box offers: all; the
+   * keyword ones only (a lane-share guest sends plain text, no commands); or
+   * none (a side chat, a read-only helper).
+   */
+  messageActionScope?: "all" | "keywords" | "none";
   onParallelChatModeChange?: (enabled: boolean) => void;
   parallelModelSlots?: Array<{ modelId: string; reasoningEffort: string | null; fastMode?: boolean; fastTier?: FastTier | null }>;
   parallelConfiguringIndex?: number | null;
@@ -3212,6 +3232,12 @@ function AgentChatComposerImpl({
   appControlOpen?: boolean;
   onToggleAppControl?: () => void;
 }) {
+  // When `LiveDraftComposer` holds `draftProp` steady during plain typing so
+  // plain keystrokes skip re-rendering `AgentChatComposerImpl`, any render
+  // triggered internally (e.g. `promoteToRichEditor` on image paste) or by
+  // another prop MUST read the live store value so seeding the rich editor or
+  // running effects/handlers never sees stale text.
+  const draft = draftStore ? draftStore.get() : draftProp;
   // The pane's chat API: the project chat domain, or the personal-chat adapter.
   const agentChatApi = useAgentChatApi();
   const agentChatApiRef = useRef(agentChatApi);
@@ -3628,18 +3654,24 @@ function AgentChatComposerImpl({
     }
     setSmartLinkEditorEnabled(true);
   };
-  const draftNeedsRichEditor = () => (
-    hasChatOutputContext(draft)
-    || hasBrowserTabMention(draft)
-    || parseChatMentions(draft).length > 0
-    || parseModelMentions(draft).length > 0
-    // A restored `[Image #k]` / `[File #k: name]` whose attachment exists is
-    // a chip, and chips live in the rich editor.
-    || parseAttachmentTokens(draft).some((token) => resolveAttachmentToken(attachments, token) != null)
-    // An upload's placeholder is an uploading token (or, once its upload
-    // is gone, nothing); either way the rich editor turns it from text.
-    || hasPendingAttachmentToken(draft)
-  );
+  const draftNeedsRichEditor = () => {
+    if (!draft) return false;
+    const hasAngle = draft.includes("<");
+    const hasAt = draft.includes("@");
+    const hasBracket = draft.includes("[");
+    if (!hasAngle && !hasAt && !hasBracket) return false;
+    if (hasAngle && (hasChatOutputContext(draft) || hasBrowserTabMention(draft))) return true;
+    if (hasAt && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0)) return true;
+    if (hasBracket) {
+      // An upload's placeholder is an uploading token (or, once its upload
+      // is gone, nothing); either way the rich editor turns it from text.
+      if (hasPendingAttachmentToken(draft)) return true;
+      // A restored `[Image #k]` / `[File #k: name]` whose attachment exists is
+      // a chip, and chips live in the rich editor.
+      if (attachments.length > 0 && parseAttachmentTokens(draft).some((token) => resolveAttachmentToken(attachments, token) != null)) return true;
+    }
+    return false;
+  };
   useEffect(() => {
     // Already rich: the five parses would only confirm it, per keystroke.
     if (smartLinkEditorEnabled) return;
@@ -3653,11 +3685,10 @@ function AgentChatComposerImpl({
     options?: { chipPlacement?: AttachmentChipPlacement; retryPending?: ChatAttachmentPendingImage },
   ) => Promise<void> | void>(() => {});
   const chatRuntimeScope = useChatRuntimeScope();
-  // The chat's ADE Cloud computer rests: what the box writes before a send
-  // stays on this device, so it never wakes the computer. A pasted, dropped
-  // or picked file is kept here until the send copies it there
-  // (`heldChatAttachments.ts`); Up-arrow history skips its stash on the machine.
-  const holdWritesOnDevice = chatRuntimeScope.machineRests && Boolean(sessionId);
+  // The chat's computer rests or is temporarily offline/restarting: hold
+  // pre-send writes and attachments on this device so pasting/typing never
+  // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
+  const holdWritesOnDevice = (chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId);
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
@@ -3861,6 +3892,12 @@ function AgentChatComposerImpl({
     || iosElementContextItems.length > 0
     || appControlContextItems.length > 0
     || builtInBrowserContextItems.length > 0;
+  if (richModeActiveRef) {
+    richModeActiveRef.current = useRichComposer;
+  }
+  useLayoutEffect(() => {
+    onRichModeChange?.(useRichComposer);
+  }, [onRichModeChange, useRichComposer]);
   /**
    * An approval (or plan, permissions, model choice) is waiting, and the
    * composer stays open anyway: sending declines every waiting card, then
@@ -4947,12 +4984,19 @@ function AgentChatComposerImpl({
       return;
     }
     try {
-      // The chat's computer rests: the picture waits here for the send, up to
-      // the ceiling a copy to a resting computer has (the larger one is copied
-      // at once, as before, and refused or fitted there).
-      const heldPath = holdWritesOnDevice && image.data.length <= maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)
-        ? holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null })
-        : null;
+      // The chat's computer rests or is offline: keep pasted images on this device
+      // until Send (never fall through to `saveTempAttachment`, which wakes a
+      // sleeping cloud computer or stalls for 30 s on a dropped link).
+      let heldPath: string | null = null;
+      if (holdWritesOnDevice) {
+        if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
+          throw new Error("This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
+        }
+        heldPath = holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null });
+        if (!heldPath) {
+          throw new Error("This image couldn't be staged on this device while the computer is asleep or offline.");
+        }
+      }
       const { path: tempPath } = heldPath
         ? { path: heldPath }
         : await withChatPin(attachmentApiPin, (chatPin) => attachmentApi.saveTempAttachment({
@@ -5151,7 +5195,7 @@ function AgentChatComposerImpl({
   }, [draft]);
   const setUltrathinkKeyword = useCallback((enabled: boolean) => {
     if (!useRichComposer) {
-      const currentDraft = ultrathinkDraftRef.current;
+      const currentDraft = draftStore ? draftStore.get() : ultrathinkDraftRef.current;
       onDraftChange(enabled
         ? addUltrathinkKeyword(currentDraft, plainUltrathinkExcludedRangesRef.current)
         : removeUltrathinkKeyword(currentDraft, plainUltrathinkExcludedRangesRef.current));
@@ -5169,23 +5213,84 @@ function AgentChatComposerImpl({
         editor.insertBefore(document.createTextNode("ultrathink "), editor.firstChild);
       }
     } else {
-      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const textNode = node as Text;
-        if (textNode.parentElement?.closest("[contenteditable='false']")) continue;
+      for (const textNode of editableTextNodes(editor)) {
         const next = removeUltrathinkKeyword(textNode.data);
         if (next !== textNode.data) textNode.data = next;
       }
     }
     syncRichDraft();
-  }, [onDraftChange, serializeRichEditor, syncRichDraft, useRichComposer]);
-  // `setUltrathinkKeyword` changes with every draft (it serializes the editor);
-  // the effort picker gets a stable handle that calls the latest one, so it
-  // re-renders only when the switch itself moves.
-  const setUltrathinkKeywordLatest = useLatestCallback(setUltrathinkKeyword);
-  const ultrathinkControl = useMemo(
-    () => (ultrathinkReadable ? { active: ultrathinkActive, onChange: setUltrathinkKeywordLatest } : null),
-    [setUltrathinkKeywordLatest, ultrathinkActive, ultrathinkReadable],
+  }, [draftStore, onDraftChange, serializeRichEditor, syncRichDraft, useRichComposer]);
+  // The agent's per-message actions (a swarm, a workflow, a review, a goal),
+  // with Ultrathink first: like "ultrathink", each is text in the draft, so
+  // the draft is the only state and typing the command by hand turns its chip
+  // on. A lane-share guest may send plain text only, so it keeps the keyword
+  // actions; a side chat is a read-only helper and keeps only Ultrathink.
+  const messageActionDefs = useMemo(() => {
+    if (parallelChatMode || messageActionScope === "none") return [];
+    const actions = composerMessageActionsFor(sessionProvider, { effort: reasoningEffort });
+    return messageActionScope === "keywords" ? actions.filter((action) => action.trigger.kind === "keyword") : actions;
+  }, [messageActionScope, parallelChatMode, reasoningEffort, sessionProvider]);
+  // In the rich editor a keyword counts only in text the person can edit, as
+  // Ultrathink's does: a link chip that contains it is not the action.
+  const [richKeywordActionKey, setRichKeywordActionKey] = useState("");
+  useLayoutEffect(() => {
+    const editor = useRichComposer ? richEditorRef.current : null;
+    setRichKeywordActionKey(editor
+      ? messageActionDefs.filter((action) => editorHasKeywordAction(editor, action)).map((action) => action.id).join(",")
+      : "");
+  }, [draft, messageActionDefs, useRichComposer]);
+  // Keyed on which actions are on, not on the draft: typing that changes
+  // neither leaves the toolbar alone.
+  const activeMessageActionKey = messageActionDefs
+    .filter((action) => (useRichComposer && action.trigger.kind === "keyword"
+      ? richKeywordActionKey.split(",").includes(action.id)
+      : draftHasMessageAction(draft, action)))
+    .map((action) => action.id)
+    .join(",");
+  const messageActionItems = useMemo((): PickerMessageAction[] => {
+    const on = new Set(activeMessageActionKey.split(","));
+    return [
+      ...(ultrathinkReadable ? [{
+        id: "ultrathink" as const,
+        label: "Ultrathink",
+        description: "Reasons extra hard on this message.",
+        active: ultrathinkActive,
+        unavailableReason: null,
+      }] : []),
+      ...messageActionDefs.map((action) => ({
+        id: action.id,
+        label: action.label,
+        description: action.description,
+        unavailableReason: action.unavailableReason,
+        lockedReason: action.lockedReason,
+        active: Boolean(action.lockedReason) || on.has(action.id),
+      })),
+    ];
+  }, [activeMessageActionKey, messageActionDefs, ultrathinkActive, ultrathinkReadable]);
+  const setMessageAction = useCallback((id: MessageActionChipId, enabled: boolean) => {
+    if (id === "ultrathink") {
+      setUltrathinkKeyword(enabled);
+      return;
+    }
+    const action = messageActionDefs.find((candidate) => candidate.id === id);
+    if (!action) return;
+    if (!useRichComposer) {
+      const currentDraft = draftStore ? draftStore.get() : ultrathinkDraftRef.current;
+      onDraftChange(setMessageActionInDraft(currentDraft, action, enabled, messageActionDefs));
+      return;
+    }
+    const editor = richEditorRef.current;
+    if (!editor) return;
+    setMessageActionInEditor(editor, action, enabled, messageActionDefs, serializeRichEditor());
+    syncRichDraft();
+  }, [draftStore, messageActionDefs, onDraftChange, serializeRichEditor, setUltrathinkKeyword, syncRichDraft, useRichComposer]);
+  // `setMessageAction` changes with every draft (Ultrathink's setter
+  // serializes the editor); the effort picker gets a stable handle that calls
+  // the latest one, so it re-renders only when a chip itself moves.
+  const setMessageActionLatest = useLatestCallback(setMessageAction);
+  const messageActionsControl = useMemo(
+    () => (messageActionItems.length ? { items: messageActionItems, onToggle: setMessageActionLatest } : null),
+    [messageActionItems, setMessageActionLatest],
   );
   // The rich editor's text changes outside React (typing, chips, a quote
   // promoting the textarea), so repaint the colours on its own mutations.
@@ -6313,13 +6418,14 @@ function AgentChatComposerImpl({
       return;
     }
     appliedBrowserTabInsertIdRef.current = request.id;
-    const caret = Math.min(Math.max(0, lastPlainSelectionRef.current ?? draft.length), draft.length);
-    const head = draft.slice(0, caret);
-    const tail = draft.slice(caret);
+    const currentDraft = draftStore ? draftStore.get() : draft;
+    const caret = Math.min(Math.max(0, lastPlainSelectionRef.current ?? currentDraft.length), currentDraft.length);
+    const head = currentDraft.slice(0, caret);
+    const tail = currentDraft.slice(caret);
     const inserted = `${head && !/\s$/.test(head) ? " " : ""}${request.token}${/^\s/.test(tail) ? "" : " "}`;
     richPromotionCaretRef.current = head.length + inserted.length;
     onDraftChange(`${head}${inserted}${tail}`);
-  }, [browserTabInsertRequest, draft, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
+  }, [browserTabInsertRequest, draft, draftStore, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
 
   /** Light up one part of a model chip and open its list. */
   const openModelChipSegment = useCallback((chip: HTMLElement, segment: ModelChipSegment) => {
@@ -6465,7 +6571,7 @@ function AgentChatComposerImpl({
       const after = atCaret ? text.slice(serializedComposerOffsetAt(editor, caret.endContainer, caret.endOffset, text)) : "";
       insertTextIntoRichEditor(spaceDictatedText(before, insertion, after));
     } else {
-      const current = draft;
+      const current = draftStore ? draftStore.get() : draft;
       const caret = lastPlainSelectionRef.current ?? current.length;
       const start = Math.max(0, Math.min(caret, current.length));
       const before = current.slice(0, start);
@@ -6490,7 +6596,7 @@ function AgentChatComposerImpl({
     }
     // Brief shimmer over the insert (CSS honors prefers-reduced-motion).
     triggerVoiceShimmer();
-  }, [draft, insertTextIntoRichEditor, onDraftChange, resizeTextarea, triggerVoiceShimmer, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, triggerVoiceShimmer, useRichComposer]);
 
   // ── App-global dictation target registration ─────────────────────────────
   // Register this composer as the active dictation target so the app-global
@@ -7563,10 +7669,10 @@ function AgentChatComposerImpl({
   /** A search pick lands as ↑ would: ↓ past the newest still restores the draft. */
   const pickPromptFromSearch = useCallback((entry: AgentChatPromptHistoryEntry, index: number) => {
     setPromptSearchOpen(false);
-    const currentText = useRichComposer ? serializeRichEditor() : draft;
+    const currentText = useRichComposer ? serializeRichEditor() : (draftStore ? draftStore.get() : draft);
     if (promptHistoryIndexRef.current === null) stashDraftBeforeHistory(currentText);
     applyPromptHistoryEntry(entry, index, currentText);
-  }, [applyPromptHistoryEntry, draft, serializeRichEditor, stashDraftBeforeHistory, useRichComposer]);
+  }, [applyPromptHistoryEntry, draft, draftStore, serializeRichEditor, stashDraftBeforeHistory, useRichComposer]);
   const closePromptSearch = useCallback((restoreFocus = true) => {
     setPromptSearchOpen(false);
     if (restoreFocus) focusComposerInputRef.current();
@@ -7763,8 +7869,9 @@ function AgentChatComposerImpl({
       if (attachmentPickerOpen) { setAttachmentPickerOpen(false); return; }
       // While a card waits under an open composer, Escape clears a typed
       // redirect first; only an empty composer cancels the card.
-      if (pendingInput && !(pendingRedirectActive && draft.length)) { onApproval("cancel"); return; }
-      if (draft.length) { onDraftChange(""); return; }
+      const currentDraftLen = draftStore ? draftStore.get().length : draft.length;
+      if (pendingInput && !(pendingRedirectActive && currentDraftLen)) { onApproval("cancel"); return; }
+      if (currentDraftLen) { onDraftChange(""); return; }
       if (offeredPromptSuggestion) onDismissPromptSuggestion?.();
       return;
     }
@@ -7885,8 +7992,9 @@ function AgentChatComposerImpl({
         draftsSetAsideForQuestion.set(questionOwnerId, "");
         return;
       }
-      rememberDraftSetAside(questionOwnerId, latestDraftRef.current);
-      if (latestDraftRef.current.length) writeAnswerDraft("");
+      const liveDraft = getComposerDraft();
+      rememberDraftSetAside(questionOwnerId, liveDraft);
+      if (liveDraft.length) writeAnswerDraft("");
       return;
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
@@ -7894,8 +8002,8 @@ function AgentChatComposerImpl({
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
-    if (saved.length && !latestDraftRef.current.trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, questionOwnerId, writeAnswerDraft]);
+    if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
+  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.
@@ -8035,10 +8143,11 @@ function AgentChatComposerImpl({
 
     const node = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
     if (!node) return true;
-    const start = node.selectionStart ?? draft.length;
+    const currentDraft = getComposerDraft();
+    const start = node.selectionStart ?? currentDraft.length;
     const end = node.selectionEnd ?? start;
     const normalized = normalizeComposerNewlines(payload.text);
-    const next = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
+    const next = `${currentDraft.slice(0, start)}${normalized}${currentDraft.slice(end)}`;
     const nextCaret = start + normalized.length;
     onDraftChange(next);
     lastPlainSelectionRef.current = nextCaret;
@@ -8237,8 +8346,9 @@ function AgentChatComposerImpl({
       if (useRichComposer) {
         insertTextIntoRichEditor(`${token} `);
       } else {
-        const separator = draft.length && !/\s$/.test(draft) ? " " : "";
-        onDraftChange(`${draft}${separator}${token} `);
+        const currentDraft = getComposerDraft();
+        const separator = currentDraft.length && !/\s$/.test(currentDraft) ? " " : "";
+        onDraftChange(`${currentDraft}${separator}${token} `);
       }
       return;
     }
@@ -8585,31 +8695,19 @@ function AgentChatComposerImpl({
         }
       : null
   ), [contextTierSelectionLocked, copilotContextTier, hintContextChoice, modelId, modelSelectionLocked, onCopilotContextTierChange, turnActive]);
-  const modelHint = useComposerModelHint({
-    draft,
-    attachments,
-    laneName: scheduledSendContext?.laneName ?? null,
-    chatHasHistory: chatHasMessages,
-    modelId,
-    reasoningEffort,
-    allowedModelIds: constrainModelSelection ? availableModelIds ?? null : null,
-    pin: modelRuntimePin,
-    ownerBinding: composerMachineBinding,
-    // The hint reads Smart decisions and the project's settings, which a
-    // personal chat has none of (and with no project open, nothing to ask).
-    hidden: turnActive || modelSelectionLocked || !modelId || Boolean(activeHarnessPreset) || !projectChatPane,
-    effortPickedByHand,
-    contextChoice: hintContextChoice,
-    contextTier: copilotContextTier,
-    onModelChange,
-    onReasoningEffortChange,
-    onContextTierChange: onCopilotContextTierChange && modelId
-      ? (tier) => onCopilotContextTierChange(modelId, tier)
-      : null,
-  });
+  const [modelHintVisible, setModelHintVisible] = useState(false);
   // Read at send time: the latest advice, without re-creating the submit callback.
-  const recordModelHintSendRef = useRef(modelHint.recordSend);
-  recordModelHintSendRef.current = modelHint.recordSend;
+  const recordModelHintSendRef = useRef<() => void>(() => {});
+  const modelHintHidden = turnActive || modelSelectionLocked || !modelId || Boolean(activeHarnessPreset) || !projectChatPane;
+  const modelHintAllowedModelIds = constrainModelSelection ? availableModelIds ?? null : null;
+  const modelHintLaneName = scheduledSendContext?.laneName ?? null;
+  const handleModelHintContextTierChange = useMemo(
+    () => (onCopilotContextTierChange && modelId
+      ? (tier: AgentChatCopilotContextTier) => onCopilotContextTierChange(modelId, tier)
+      : null),
+    [modelId, onCopilotContextTierChange],
+  );
+  const draftForModelHint = draftStore ? undefined : draft;
 
   // Held off for the pane's reason. A launch elsewhere (background, scheduled)
   // always is; Send and Enter are not for a draft the pane runs without it
@@ -8631,7 +8729,7 @@ function AgentChatComposerImpl({
     if (parallelChatMode) {
       if (busy || parallelLaunchBusy) return;
       if (parallelModelSlots.length < 2) return;
-      const hasPrompt = draft.trim().length > 0;
+      const hasPrompt = getComposerDraft().trim().length > 0;
       const hasAttachments = attachments.length > 0 || contextAttachmentCount > 0;
       if (!hasPrompt && !hasAttachments) return;
       closeCommandMenu();
@@ -8648,7 +8746,7 @@ function AgentChatComposerImpl({
       && onSubmitToCloud
     ) {
       if (busy || backgroundLaunchBusy || parallelLaunchBusy || composerInputLocked || pendingRedirectActive) return;
-      const trimmed = draft.trim();
+      const trimmed = getComposerDraft().trim();
       const block = resolveCloudSendBlock({
         hasEligibleModels: cloudHasEligibleModels,
         modelReady: cloudModelReady,
@@ -8693,7 +8791,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, draft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -8771,19 +8869,6 @@ function AgentChatComposerImpl({
     if (builtInBrowserContextItems.some((item) => item.id === selectedBuiltInBrowserContextId)) return;
     setSelectedBuiltInBrowserContextId(null);
   }, [builtInBrowserContextItems, selectedBuiltInBrowserContextId]);
-  // Idle composer motion keeps the GPU busy; keep the animated beam to active
-  // turns.
-  // BorderBeam disabled — the traveling beam around the composer read as
-  // distracting chrome.
-  const composerBeamActive = false
-    && isActive
-    && layoutVariant !== "grid-tile"
-    && !iosSimulatorOpen
-    && turnActive;
-  const composerBeamVariant = turnActive ? "ocean" : "colorful";
-  const composerBeamDuration = turnActive ? 20 : 5;
-  const composerBeamStrength = turnActive ? 0.26 : 0.44;
-
   const parallelReady =
     parallelChatMode
     && parallelModelSlots.length >= 2
@@ -9044,7 +9129,8 @@ function AgentChatComposerImpl({
   const handleCommandMenuSelectLatest = useLatestCallback(handleCommandMenuSelect);
   const handleProjectSecretSaved = useLatestCallback((name: string) => {
     const note = projectSecretComposerNote(name);
-    onDraftChange(draft.trim().length ? `${draft.replace(/\s+$/, "")}\n\n${note}` : note);
+    const currentDraft = getComposerDraft();
+    onDraftChange(currentDraft.trim().length ? `${currentDraft.replace(/\s+$/, "")}\n\n${note}` : note);
     showToast({
       tone: "success",
       title: `${name} saved to this project`,
@@ -9233,8 +9319,53 @@ function AgentChatComposerImpl({
       </div>
 
   ) : null), [onParallelAddModel, onParallelChatModeChange, onParallelConfiguringIndexChange, onParallelRemoveModel, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelLaunchStatus, parallelModelSlots]);
+  // Collapses permission and thinking-level labels before the model name when
+  // the row runs out of room (`data-composer-fit` in index.css).
+  const composerControlsRowRef = useComposerControlsFit();
+  const modelHintBridge = useMemo(() => (
+    <ComposerModelHintBridge
+      draft={draftForModelHint}
+      draftStore={draftStore}
+      attachments={attachments}
+      laneName={modelHintLaneName}
+      chatHasHistory={chatHasMessages}
+      modelId={modelId}
+      reasoningEffort={reasoningEffort}
+      allowedModelIds={modelHintAllowedModelIds}
+      pin={modelRuntimePin}
+      ownerBinding={composerMachineBinding}
+      hidden={modelHintHidden}
+      effortPickedByHand={effortPickedByHand}
+      contextChoice={hintContextChoice}
+      contextTier={copilotContextTier}
+      onModelChange={onModelChange}
+      onReasoningEffortChange={onReasoningEffortChange}
+      onContextTierChange={handleModelHintContextTierChange}
+      recordSendRef={recordModelHintSendRef}
+      onChipVisibleChange={setModelHintVisible}
+    />
+  ), [
+    attachments,
+    chatHasMessages,
+    composerMachineBinding,
+    copilotContextTier,
+    draftForModelHint,
+    draftStore,
+    effortPickedByHand,
+    handleModelHintContextTierChange,
+    hintContextChoice,
+    modelHintAllowedModelIds,
+    modelHintHidden,
+    modelHintLaneName,
+    modelId,
+    modelRuntimePin,
+    onModelChange,
+    onReasoningEffortChange,
+    reasoningEffort,
+  ]);
   const modelControls = useMemo(() => (
     <div
+      ref={composerControlsRowRef}
       data-onboarding-anchor="composer-controls"
       data-onboarding-anchor-fit="content"
       className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -9349,9 +9480,16 @@ function AgentChatComposerImpl({
             label="Model is locked while a turn runs"
             side="top"
             disabled={!(modelSelectionLocked && turnActive)}
-            className="min-w-0 shrink [&_button:disabled]:pointer-events-none"
+            // `ade-chat-composer-model-slot` (index.css) keeps the slot no
+            // narrower than the trigger itself, so a crowded footer truncates
+            // the name instead of drawing the next chip over it.
+            className="ade-chat-composer-model-slot shrink [&_button:disabled]:pointer-events-none"
           >
           <ModelPicker
+            // The picker's own box shrinks with the slot; without this it keeps
+            // the whole name's width and spills under Copilot's mid-turn
+            // context chip.
+            className="min-w-0"
             value={modelId}
             emptyLabel={modelEmptyLabel}
             onChange={onModelChange}
@@ -9394,7 +9532,9 @@ function AgentChatComposerImpl({
           />
           </PaneTooltip>
           {liveContextTier ? (
-            <SmartTooltip content={{
+            // The wrapper is the flex item: without `shrink-0` it narrows to
+            // "context" and the chip spills onto the effort meter beside it.
+            <SmartTooltip wrapperClassName="shrink-0" content={{
               label: "Context window",
               description: `${liveContextTier.label} now. A change applies from the next turn; long context may cost more.`,
             }}>
@@ -9411,7 +9551,7 @@ function AgentChatComposerImpl({
                   liveContextTier.tier === "long_context" && "text-violet-300",
                 )}
               >
-                {liveContextTier.label} context
+                {liveContextTier.label}<span className="ade-chat-composer-context-word">context</span>
               </button>
             </SmartTooltip>
           ) : null}
@@ -9422,20 +9562,20 @@ function AgentChatComposerImpl({
             reasoningEffort={reasoningEffort}
             // An open chat shows its own level: the family's memory is another chat's pick (B14-34).
             showFamilyDefault={!sessionId}
-            squeezed={modelHint.chip != null}
+            squeezed={modelHintVisible}
             onChange={handleReasoningEffortPickerChange}
             disabled={effortSelectionLocked ?? modelSelectionLocked}
             compact
             triggerClassName={COMPOSER_TOOLBAR_PICKER_TRIGGER}
             catalogScopeKey={modelCatalogScopeKey}
             catalogRevision={runtimeCatalogTick}
-            ultrathink={ultrathinkControl}
+            messageActions={messageActionsControl}
             daybreak={daybreakControl}
             copilotAutoTier={copilotAutoTier}
             copilotAutoTierPending={copilotAutoTierPending}
             {...(onCopilotAutoTierChange ? { onCopilotAutoTierChange } : {})}
           />
-          <ComposerModelHintChip chip={modelHint.chip} />
+          {modelHintBridge}
           {modelAccessory}
         </>
       ) : null}
@@ -9460,7 +9600,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -9847,68 +9987,7 @@ function AgentChatComposerImpl({
     />
   ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
 
-  return (
-    <>
-      {issueContextMenu}
-      {accountMenu}
-      {issuePickerModals}
-      {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
-        <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
-          Prompt copies to clipboard on send.{" "}
-          <button
-            type="button"
-            className="text-fg/70 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg"
-            onClick={onOpenLaunchPromptClipboardSettings}
-          >
-            Setting
-          </button>
-        </div>
-      ) : null}
-      {voiceError ? (
-        <div
-          role="status"
-          className="mx-auto mb-1.5 flex w-full max-w-[var(--chat-column,52rem)] items-center justify-between gap-2 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-amber-300/80"
-        >
-          <span>{voiceError}</span>
-          <button
-            type="button"
-            className="text-amber-200/60 underline decoration-amber-200/20 underline-offset-2 transition-colors hover:text-amber-100"
-            onClick={() => setVoiceError(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
-      {/* Always mounted, so a screen reader hears Send turn off for a
-          sign-in even when the status lands after the box. It says what the
-          Send button does: a command that runs anyway (`sendBlockExempt`)
-          clears it. */}
-      <div role="status" className="sr-only">
-        {sendBlocked && sendBlockedReason ? `Send is off. ${sendBlockedReason}` : null}
-      </div>
-      {aboveComposerSlot ? (
-        // Same frame as the box below: its side inset outside, its column width inside.
-        <div className={cn("min-w-0", composerInsetClassName)}>
-          <div
-            data-composer-above-slot="true"
-            // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
-            // Its parts stack (a sign-in card above a cloud lane's card).
-            className={cn("mb-1.5 flex min-w-0 flex-col gap-1.5 empty:hidden", layoutVariant === "grid-tile" ? "w-full" : "mx-auto w-full max-w-[var(--chat-column,52rem)]")}
-          >
-            {aboveComposerSlot}
-          </div>
-        </div>
-      ) : null}
-      <BorderBeam
-        size="md"
-        colorVariant={composerBeamVariant}
-        duration={composerBeamDuration}
-        strength={composerBeamStrength}
-        active={composerBeamActive}
-        borderRadius={18}
-        className={composerFrameClassName}
-        style={{ overflow: "visible" }}
-      >
+  const composerShell = (
       <ChatComposerShell
       mode={surfaceMode}
       glowColor={composerGlowColor}
@@ -10746,10 +10825,10 @@ function AgentChatComposerImpl({
                     </div>
                   </div>
                 ) : null}
-                <textarea
-                  ref={textareaRef}
-                  dir="auto"
-                  value={draft}
+                <PlainComposerTextarea
+                  textareaRef={textareaRef}
+                  draft={draft}
+                  draftStore={draftStore}
                   onChange={(event) => {
                     noteComposerTypingActivity();
                     const val = event.target.value;
@@ -10782,7 +10861,6 @@ function AgentChatComposerImpl({
                     }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
-                  rows={1}
                   onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
@@ -10808,11 +10886,7 @@ function AgentChatComposerImpl({
                     evaluatePlainTrigger(node, caret, false);
                   }}
                   disabled={parallelLaunchBusy || composerInputLocked}
-                  autoComplete="on"
-                  autoCorrect="on"
-                  autoCapitalize="sentences"
-                  spellCheck={true}
-                  aria-label={composerInputAccessibleLabel}
+                  ariaLabel={composerInputAccessibleLabel}
                   className={cn(
                     "block min-h-[28px] w-full resize-none overflow-y-auto bg-transparent px-4 py-2.5 [field-sizing:content] text-start [unicode-bidi:plaintext] text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors placeholder:text-muted-fg/30",
                     // The textarea sits above the token overlay with transparent text, so the
@@ -10824,10 +10898,7 @@ function AgentChatComposerImpl({
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                   )}
                   style={{ maxHeight: textareaMaxHeightPx, ...(plainOverlayContent ? { caretColor: "var(--color-fg)" } : {}) }}
-                  data-chat-layout-variant={layoutVariant}
-                  data-chat-composer-text=""
-                  // A suggestion draws as its own one-line hint: a long placeholder
-                  // would wrap, and the field sizes itself to fit it.
+                  layoutVariant={layoutVariant}
                   placeholder={offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
@@ -11012,6 +11083,21 @@ function AgentChatComposerImpl({
           );
         }
 
+        if (askQuestionRequest && nativeCard?.kind === "apple-plan") {
+          return (
+            <ApplePlanComposer
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
+              onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
+            />
+          );
+        }
+
         if (askQuestionRequest) {
           return (
             <AskQuestionComposer
@@ -11126,10 +11212,140 @@ function AgentChatComposerImpl({
         );
       })()}
       </ChatComposerShell>
-      </BorderBeam>
+  );
+
+  return (
+    <>
+      {issueContextMenu}
+      {accountMenu}
+      {issuePickerModals}
+      {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
+        <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
+          Prompt copies to clipboard on send.{" "}
+          <button
+            type="button"
+            className="text-fg/70 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg"
+            onClick={onOpenLaunchPromptClipboardSettings}
+          >
+            Setting
+          </button>
+        </div>
+      ) : null}
+      {voiceError ? (
+        <div
+          role="status"
+          className="mx-auto mb-1.5 flex w-full max-w-[var(--chat-column,52rem)] items-center justify-between gap-2 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-amber-300/80"
+        >
+          <span>{voiceError}</span>
+          <button
+            type="button"
+            className="text-amber-200/60 underline decoration-amber-200/20 underline-offset-2 transition-colors hover:text-amber-100"
+            onClick={() => setVoiceError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+      {/* Always mounted, so a screen reader hears Send turn off for a
+          sign-in even when the status lands after the box. It says what the
+          Send button does: a command that runs anyway (`sendBlockExempt`)
+          clears it. */}
+      <div role="status" className="sr-only">
+        {sendBlocked && sendBlockedReason ? `Send is off. ${sendBlockedReason}` : null}
+      </div>
+      {aboveComposerSlot ? (
+        // Same frame as the box below: its side inset outside, its column width inside.
+        <div className={cn("min-w-0", composerInsetClassName)}>
+          <div
+            data-composer-above-slot="true"
+            // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
+            // Its parts stack (a sign-in card above a cloud lane's card).
+            className={cn("mb-1.5 flex min-w-0 flex-col gap-1.5 empty:hidden", layoutVariant === "grid-tile" ? "w-full" : "mx-auto w-full max-w-[var(--chat-column,52rem)]")}
+          >
+            {aboveComposerSlot}
+          </div>
+        </div>
+      ) : null}
+      <div className={composerFrameClassName}>
+        {composerShell}
+      </div>
     </>
   );
 }
+
+const MODEL_HINT_DRAFT_DEBOUNCE_MS = 150;
+const NOOP_RECORD_SEND = () => {};
+
+type ComposerModelHintBridgeProps = Omit<ComposerModelHintArgs, "draft"> & {
+  draft?: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  recordSendRef: React.MutableRefObject<() => void>;
+  onChipVisibleChange: (visible: boolean) => void;
+};
+
+/**
+ * Isolates `useComposerModelHint` from `AgentChatComposerImpl`'s per-keystroke
+ * render path: when `draftStore` is provided, subscribes directly with a short
+ * debounce (and unsubscribes completely when hidden or once the chat has
+ * history), so typing never tears down/recreates hint timers or invalidates
+ * `modelControls` on every keystroke.
+ */
+const ComposerModelHintBridge = React.memo(function ComposerModelHintBridge({
+  draft,
+  draftStore,
+  recordSendRef,
+  onChipVisibleChange,
+  ...args
+}: ComposerModelHintBridgeProps) {
+  const enabled = !args.hidden && !args.chatHasHistory;
+  const [storeDraft, setStoreDraft] = useState<string>(() => (draftStore && enabled ? draftStore.get() : ""));
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    if (!enabled) {
+      setStoreDraft((current) => (current === "" ? current : ""));
+      return undefined;
+    }
+    setStoreDraft(draftStore.get());
+    let timer: number | null = null;
+    const unsubscribe = draftStore.subscribe(() => {
+      const next = draftStore.get();
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (next.trim().length === 0) {
+        setStoreDraft((current) => (current === next ? current : next));
+        return;
+      }
+      timer = window.setTimeout(() => {
+        timer = null;
+        setStoreDraft((current) => (current === next ? current : next));
+      }, MODEL_HINT_DRAFT_DEBOUNCE_MS);
+    });
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [draftStore, enabled]);
+
+  const effectiveDraft = draftStore ? storeDraft : (draft ?? "");
+  const modelHint = useComposerModelHint({
+    ...args,
+    draft: effectiveDraft,
+  });
+  recordSendRef.current = modelHint.recordSend;
+
+  const chipVisible = modelHint.chip != null;
+  useEffect(() => {
+    onChipVisibleChange(chipVisible);
+  }, [chipVisible, onChipVisibleChange]);
+  useEffect(() => () => {
+    recordSendRef.current = NOOP_RECORD_SEND;
+    onChipVisibleChange(false);
+  }, [onChipVisibleChange, recordSendRef]);
+
+  return <ComposerModelHintChip chip={modelHint.chip} />;
+});
 
 /**
  * The pane re-renders once per streamed event, and the composer is its largest
@@ -11146,19 +11362,166 @@ const AGENT_CHAT_COMPOSER_MEMO_OPTIONS = {
   keepIdentityFor: ["onSearchAttachments"],
 };
 
+const NOOP_DRAFT_SUBSCRIBE = () => () => {};
+
+/**
+ * Leaf `<textarea>` that subscribes directly to `draftStore` so plain typing
+ * updates only this single DOM input instead of re-rendering the 205-hook
+ * `AgentChatComposerImpl` tree on every keystroke.
+ */
+const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
+  textareaRef,
+  draft,
+  draftStore,
+  onChange,
+  onInput,
+  onScroll,
+  onCompositionStart,
+  onCompositionEnd,
+  onSelect,
+  disabled,
+  ariaLabel,
+  className,
+  style,
+  layoutVariant,
+  placeholder,
+  onKeyDown,
+  onPaste,
+  onCopy,
+  onCut,
+}: {
+  textareaRef: React.RefObject<HTMLTextAreaElement>;
+  draft: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
+  onInput?: React.FormEventHandler<HTMLTextAreaElement>;
+  onScroll: React.UIEventHandler<HTMLTextAreaElement>;
+  onCompositionStart: React.CompositionEventHandler<HTMLTextAreaElement>;
+  onCompositionEnd: React.CompositionEventHandler<HTMLTextAreaElement>;
+  onSelect: React.ReactEventHandler<HTMLTextAreaElement>;
+  disabled: boolean;
+  ariaLabel: string;
+  className: string;
+  style: React.CSSProperties;
+  layoutVariant: string;
+  placeholder: string;
+  onKeyDown: React.KeyboardEventHandler<HTMLTextAreaElement>;
+  onPaste: React.ClipboardEventHandler<HTMLTextAreaElement>;
+  onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
+  onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
+}) {
+  const storeValue = useSyncExternalStore(
+    draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
+    draftStore ? draftStore.get : () => draft,
+  );
+  const value = draftStore ? storeValue : draft;
+  return (
+    <textarea
+      ref={textareaRef}
+      dir="auto"
+      value={value}
+      onChange={onChange}
+      rows={1}
+      onInput={onInput}
+      onScroll={onScroll}
+      onCompositionStart={onCompositionStart}
+      onCompositionEnd={onCompositionEnd}
+      onSelect={onSelect}
+      disabled={disabled}
+      autoComplete="on"
+      autoCorrect="on"
+      autoCapitalize="sentences"
+      spellCheck={true}
+      aria-label={ariaLabel}
+      className={className}
+      style={style}
+      data-chat-layout-variant={layoutVariant}
+      data-chat-composer-text=""
+      placeholder={placeholder}
+      onKeyDown={onKeyDown}
+      onPaste={onPaste}
+      onCopy={onCopy}
+      onCut={onCut}
+    />
+  );
+});
+
+/**
+ * True when `text` is non-empty plain text with no composer triggers, chip
+ * tokens, URLs, or keyword actions (`ultrathink` / `ultracode`). While both
+ * the previously synced draft and the live draft satisfy this, `LiveDraftComposer`
+ * keeps its prop snapshot stable so only `PlainComposerTextarea` re-renders.
+ */
+function isPlainNonEmptyDraft(text: string): boolean {
+  if (!text) return false;
+  let hasNonWhitespace = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    // Special composer tokens: '@', '/', '$', '#', '<', '[', '!', ':' (for '://').
+    if (
+      code === 64 || code === 47 || code === 36 || code === 35
+      || code === 60 || code === 91 || code === 33 || code === 58
+    ) {
+      return false;
+    }
+    if (!hasNonWhitespace && code > 32 && code !== 160) {
+      hasNonWhitespace = true;
+    }
+  }
+  if (!hasNonWhitespace) return false;
+  if (text.length >= 9 && /(?:ultrathink|ultracode)/i.test(text)) return false;
+  return true;
+}
+
 export const AgentChatComposer = memoWithLatestHandlers(AgentChatComposerImpl, AGENT_CHAT_COMPOSER_MEMO_OPTIONS);
 
 /**
  * The composer reading its text from the pane's draft store. The subscription
- * sits inside the memo, so a keystroke renders this and the composer, and the
- * wrapper that refreshes the handlers renders only with the pane.
+ * sits inside the memo, and for plain non-empty typing in the `<textarea>`
+ * fast path `getSnapshot` holds the synced draft string steady so only
+ * `PlainComposerTextarea` re-renders on each keystroke while `AgentChatComposerImpl`
+ * stays completely bailed out until empty/non-empty transitions or special
+ * triggers occur.
  */
 export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftComposer({
   draftStore,
   ...rest
-}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore"> & {
+}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore" | "richModeActiveRef" | "onRichModeChange"> & {
   draftStore: Pick<ComposerDraftStore, "get" | "subscribe">;
 }) {
-  const draft = useSyncExternalStore(draftStore.subscribe, draftStore.get);
-  return <AgentChatComposerImpl {...rest} draft={draft} draftStore={draftStore} />;
+  const richModeActiveRef = useRef(false);
+  const [richModeActive, setRichModeActive] = useState(false);
+  const lastSyncedDraftRef = useRef<string>(draftStore.get());
+  const mustSyncExactDraft = Boolean(
+    richModeActive
+    || rest.sendBlockExempt
+    || rest.pendingInput
+    || !TEXTAREA_FIELD_SIZING_SUPPORTED
+    || rest.iosElementContextItems?.length
+    || rest.appControlContextItems?.length
+    || rest.builtInBrowserContextItems?.length,
+  );
+  const getSnapshot = useCallback(() => {
+    const live = draftStore.get();
+    if (
+      mustSyncExactDraft
+      || richModeActiveRef.current
+      || !isPlainNonEmptyDraft(live)
+      || !isPlainNonEmptyDraft(lastSyncedDraftRef.current)
+    ) {
+      lastSyncedDraftRef.current = live;
+      return live;
+    }
+    return lastSyncedDraftRef.current;
+  }, [draftStore, mustSyncExactDraft]);
+  const draft = useSyncExternalStore(draftStore.subscribe, getSnapshot);
+  return (
+    <AgentChatComposerImpl
+      {...rest}
+      draft={draft}
+      draftStore={draftStore}
+      richModeActiveRef={richModeActiveRef}
+      onRichModeChange={setRichModeActive}
+    />
+  );
 }, AGENT_CHAT_COMPOSER_MEMO_OPTIONS);

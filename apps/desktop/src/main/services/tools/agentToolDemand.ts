@@ -86,7 +86,14 @@ function ghCliSignedIn(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Pl
 }
 
 /** Pinned tools that are not agents: their use or download says nothing about a sign-in. */
-export const NON_AGENT_TOOLS: ReadonlySet<string> = new Set(["opencode", "node", "ffmpeg"]);
+export const NON_AGENT_TOOLS: ReadonlySet<string> = new Set(["opencode", "node", "ffmpeg", "asc"]);
+
+/**
+ * Pinned tools no launch or sign-in pass ever fetches, even after recent use:
+ * each downloads only when its own feature asks for it by name (the App Store
+ * Connect CLI, ~50 MB, for App Store work).
+ */
+export const ON_DEMAND_ONLY_TOOLS: ReadonlySet<string> = new Set(["asc"]);
 
 /**
  * Signs that this machine uses the provider behind a pinned tool, or null for
@@ -206,6 +213,7 @@ export function selectDemandedAgentTools(pinned: readonly string[], args: Demand
   // CLI sign-in (`ghCliSignedIn`).
   let agentSetUp = false;
   for (const tool of policy === "off" ? [] : pinned) {
+    if (ON_DEMAND_ONLY_TOOLS.has(tool)) continue;
     const usedAt = usage[tool];
     const recentlyUsed = usedAt !== undefined && now - usedAt < RECENT_TOOL_USE_MS;
     const copilot = tool === "copilot" || tool === "copilot-cli";

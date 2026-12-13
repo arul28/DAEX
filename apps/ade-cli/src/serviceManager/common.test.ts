@@ -10,6 +10,7 @@ import {
   ADE_RUNTIME_SERVICE_NAME,
   buildWindowsProcessCommandLineQueryArgs,
   channelServeIdentity,
+  currentUid,
   isPidAlive,
   killVerifiedWindowsProcess,
   listStaleChannelServePids,
@@ -18,6 +19,8 @@ import {
   isStaleChannelServeCommandLine,
   renderCommand,
   resolveAdeServeCommand,
+  runtimeServiceMutationsDisabled,
+  runtimeServiceMutationsDisabledByTestRunner,
   serviceManagerOwnsRuntimeRecovery,
   terminatePidGracefullyAsync,
   type AdeServiceCommand,
@@ -56,6 +59,8 @@ describe("serviceManagerOwnsRuntimeRecovery", () => {
 import {
   installLaunchdService,
   isLaunchdPrintRunning,
+  kickstartLaunchdServiceImmediate,
+  kickstartLaunchdServiceImmediateAsync,
   launchAgentPath,
   parseLaunchdPrintPid,
   renderLaunchdPlist,
@@ -70,7 +75,8 @@ import {
   watchdogCommand,
   watchdogLaunchAgentPath,
 } from "./installLaunchdWatchdog";
-import { isWindowsTaskStateRunning } from "./installWindows";
+import { isWindowsTaskStateRunning, installWindowsService, renderWindowsServiceLauncher, uninstallWindowsService } from "./installWindows";
+import { installSystemdService, uninstallSystemdService } from "./installSystemd";
 import { serviceBrainPidBesideHandRunBrain } from "./index";
 
 const originalArgv = [...process.argv];
@@ -187,11 +193,14 @@ describe("resolveAdeServeCommand", () => {
     electronProcess.resourcesPath = resources;
     delete process.env.ADE_CLI_JS;
     try {
-      expect(resolveAdeServeCommand()).toMatchObject({
+      const command = resolveAdeServeCommand();
+      expect(command).toMatchObject({
         command: process.execPath,
         args: [packagedCli, "serve"],
-        env: { ADE_RUNTIME_BUILD_HASH: fileSha256(packagedCli) },
       });
+      // Zero service-file churn: build hash is resolved in-process by the permanent cli.cjs stub.
+      expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+      expect(command.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
       // The override the desktop's own brain spawn honors comes first here too.
       process.env.ADE_CLI_JS = path.join(resources, "override", "cli.cjs");
       expect(resolveAdeServeCommand().args).toEqual([path.join(resources, "override", "cli.cjs"), "serve"]);
@@ -257,34 +266,52 @@ describe("resolveAdeServeCommand", () => {
     });
   });
 
-  it("sets the runtime build hash from the CLI script", () => {
-    const tempDir = makeTempHome("ade-service-command-");
+  it("omits ADE_RUNTIME_BUILD_HASH and DAEX_RUNTIME_BUILD_HASH from service commands, launchd plists, and Windows launchers to prevent service-file churn", () => {
+    const tempDir = makeTempHome("ade-service-no-hash-churn-");
     const scriptPath = path.join(tempDir, "cli.cjs");
-    fs.writeFileSync(scriptPath, "console.log('ade runtime')\n", "utf8");
+    fs.writeFileSync(scriptPath, "console.log('ade runtime v1')\n", "utf8");
     process.argv[1] = scriptPath;
 
-    expect(resolveAdeServeCommand()).toMatchObject({
+    const commandV1 = resolveAdeServeCommand();
+    expect(commandV1).toMatchObject({
       command: process.execPath,
       args: [scriptPath, "serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(scriptPath),
-      },
     });
+    expect(commandV1.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+    expect(commandV1.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
+
+    const plistV1 = renderLaunchdPlist(commandV1, tempDir);
+    expect(plistV1).not.toContain("ADE_RUNTIME_BUILD_HASH");
+    expect(plistV1).not.toContain("DAEX_RUNTIME_BUILD_HASH");
+
+    const launcherV1 = renderWindowsServiceLauncher(commandV1, {
+      pidPath: "C:\\Users\\example\\.daex\\runtime\\brain-service-abc.ps1.pid.json",
+    });
+    expect(launcherV1).not.toContain("ADE_RUNTIME_BUILD_HASH");
+    expect(launcherV1).not.toContain("DAEX_RUNTIME_BUILD_HASH");
+
+    // Mutating the script content leaves the generated plist & Windows launcher byte-identical!
+    fs.writeFileSync(scriptPath, "console.log('ade runtime v2 - updated bytes')\n", "utf8");
+    const commandV2 = resolveAdeServeCommand();
+    expect(renderLaunchdPlist(commandV2, tempDir)).toBe(plistV1);
+    expect(renderWindowsServiceLauncher(commandV2, {
+      pidPath: "C:\\Users\\example\\.daex\\runtime\\brain-service-abc.ps1.pid.json",
+    })).toBe(launcherV1);
   });
 
-  it("sets the runtime build hash from a standalone executable entrypoint", () => {
+  it("resolves a standalone executable entrypoint without embedding build hashes", () => {
     const tempDir = makeTempHome("ade-service-command-bin-");
     const binaryPath = path.join(tempDir, "ade");
     fs.writeFileSync(binaryPath, "ade runtime binary\n", "utf8");
     process.argv[1] = binaryPath;
 
-    expect(resolveAdeServeCommand()).toMatchObject({
+    const command = resolveAdeServeCommand();
+    expect(command).toMatchObject({
       command: binaryPath,
       args: ["serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(binaryPath),
-      },
     });
+    expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+    expect(command.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
   });
 
   it("does not hash node when the node serve fallback has no dist CLI", () => {
@@ -298,27 +325,6 @@ describe("resolveAdeServeCommand", () => {
       args: ["serve"],
     });
     expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
-  });
-
-  it("sets the runtime build hash from dist cli for the node serve fallback", () => {
-    const tempDir = makeTempHome("ade-service-command-dist-");
-    const srcDir = path.join(tempDir, "src");
-    const distDir = path.join(tempDir, "dist");
-    fs.mkdirSync(srcDir, { recursive: true });
-    fs.mkdirSync(distDir, { recursive: true });
-    fs.writeFileSync(path.join(tempDir, "package.json"), "{\"name\":\"ade-cli\"}\n", "utf8");
-    fs.writeFileSync(path.join(srcDir, "cli.ts"), "export {}\n", "utf8");
-    const distPath = path.join(distDir, "cli.cjs");
-    fs.writeFileSync(distPath, "console.log('dist runtime')\n", "utf8");
-    process.argv[1] = path.join(tempDir, "missing-cli.cjs");
-
-    expect(resolveAdeServeCommand()).toMatchObject({
-      command: process.execPath,
-      args: ["serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(distPath),
-      },
-    });
   });
 });
 
@@ -1054,7 +1060,7 @@ describe("launchd service install", () => {
     let loadSeen = false;
     let printsAfterLoad = 0;
     const spawnSync: ServiceManagerSpawnSync = (command, args) => {
-      if (command === "launchctl" && args[0] === "bootstrap") {
+      if (command === "launchctl" && (args[0] === "bootstrap" || (args[0] === "kickstart" && args[1] === "-k"))) {
         loadSeen = true;
         return { status: 0, stdout: "", stderr: "" };
       }
@@ -1113,6 +1119,175 @@ describe("launchd service install", () => {
     expect(result.ok).toBe(true);
     expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.state).toBe("running");
     expect(registered.has(resolveWatchdogServiceName())).toBe(true);
+  });
+
+  it("uses launchctl kickstart -k to bypass ThrottleInterval on intentional restart when plist is unchanged", async () => {
+    const homeDir = makeTempHome("ade-launchd-kickstart-k-");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    const plist = renderLaunchdPlist(serviceCommand, homeDir);
+    // Crash-loop protection MUST stay at 10s in the plist.
+    expect(plist).toContain("<key>ThrottleInterval</key>\n  <integer>10</integer>");
+    fs.writeFileSync(servicePath, plist, "utf8");
+
+    const launchctlCalls: string[][] = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number }> = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") launchctlCalls.push([...args]);
+      return baseSpawnSync(command, args, options);
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_FORCE_RUNTIME_SERVICE_RESTART: "1" },
+      currentPid: 9999,
+      parentPid: () => null,
+      terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: () => false },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      restarted: true,
+      kickstartMode: "kickstart_k",
+    });
+    // Graceful SIGTERM runs before kickstart -k so the old Brain writes its planned-stop recovery record.
+    expect(killed).toContainEqual({ pid: 1234, signal: "SIGTERM" });
+    expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    // Fast kickstart -k path skips unload/bootstrap churn when the plist is unchanged.
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
+  });
+
+  it("falls back cleanly to unload/load when launchctl kickstart -k fails", async () => {
+    const homeDir = makeTempHome("ade-launchd-kickstart-k-fallback-");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    fs.writeFileSync(servicePath, renderLaunchdPlist(serviceCommand, homeDir), "utf8");
+
+    const launchctlCalls: string[][] = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") {
+        launchctlCalls.push([...args]);
+        if (args[0] === "kickstart" && args[1] === "-k") {
+          return { status: 113, stdout: "", stderr: "Could not find service" };
+        }
+      }
+      return baseSpawnSync(command, args, options);
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_FORCE_RUNTIME_SERVICE_RESTART: "1" },
+      currentPid: 9999,
+      parentPid: () => null,
+      terminateDeps: { kill: () => {}, pidAlive: () => false },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      restarted: true,
+      kickstartMode: "kickstart_k_fallback",
+    });
+    expect(launchctlCalls.some((args) => args[0] === "kickstart" && args[1] === "-k")).toBe(true);
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(true);
+    expect(launchctlCalls).toContainEqual(["kickstart", currentLaunchdDomain()]);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.state).toBe("running");
+  });
+
+  it("kickstartLaunchdServiceImmediate tries gui/<uid> then falls back to user/<uid>", async () => {
+    const uid = currentUid();
+    const seen: string[][] = [];
+    const run: ServiceManagerSpawnSync = (_command, args) => {
+      seen.push([...args]);
+      if (args[2]?.startsWith("gui/")) {
+        return { status: 113, stdout: "", stderr: "No gui domain" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const syncOutcome = kickstartLaunchdServiceImmediate(run);
+    expect(syncOutcome.ok).toBe(true);
+    expect(syncOutcome.domain).toBe(`user/${uid}`);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    expect(seen[1]).toEqual(["kickstart", "-k", `user/${uid}/${ADE_RUNTIME_SERVICE_NAME}`]);
+
+    const asyncOutcome = await kickstartLaunchdServiceImmediateAsync({
+      runAsync: async (_cmd, args) => ({
+        status: args[2]?.startsWith("gui/") ? 0 : 1,
+        stdout: "",
+        stderr: "",
+      }),
+    });
+    expect(asyncOutcome.ok).toBe(true);
+    expect(asyncOutcome.domain).toBe(`gui/${uid}`);
+  });
+
+  // A desktop test that faked only the installer once fell through to the real
+  // `launchctl kickstart -k` here, restarting this Mac's brain and every chat
+  // on it. With no injected runner, the entry point must refuse before it
+  // spawns anything.
+  it("refuses to kickstart the machine's service from a test run", async () => {
+    const previousPath = process.env.PATH;
+    // Belt and braces: even a regressed guard cannot reach the real launchctl,
+    // because no tool resolves on this PATH.
+    process.env.PATH = makeTempHome("ade-kickstart-guard-");
+    try {
+      expect(kickstartLaunchdServiceImmediate()).toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+      await expect(kickstartLaunchdServiceImmediateAsync()).resolves.toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+  it("guards every service-mutation switch, not just the test runner", () => {
+    expect(runtimeServiceMutationsDisabled({ VITEST: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({ NODE_ENV: "test" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({ ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({})).toBe(false);
+    // The launchd watchdog must still kickstart the brain it just killed: it
+    // runs with the install hint set, so only a test runner refuses that path.
+    expect(runtimeServiceMutationsDisabledByTestRunner({ ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1" })).toBe(false);
+    expect(runtimeServiceMutationsDisabledByTestRunner({ VITEST: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabledByTestRunner({ NODE_ENV: "test" })).toBe(true);
+  });
+
+  // Every backend's install/uninstall restarts or boots out the machine's
+  // service. A test that forgets its fake runner must get the clean refusal on
+  // all three, not just launchd kickstarts.
+  it("refuses every platform's install and uninstall from a test run", async () => {
+    const previousPath = process.env.PATH;
+    // Belt and braces as above: no tool resolves on this PATH, and the Windows
+    // calls name a task that is not the machine's service.
+    process.env.PATH = makeTempHome("ade-service-guard-bin-");
+    const homeDir = makeTempHome("ade-service-guard-home-");
+    const env = { ...process.env, ADE_HOME: homeDir };
+    const windowsDeps = {
+      env,
+      launcherPath: path.join(homeDir, "brain-service.ps1"),
+      pidPath: path.join(homeDir, "brain-service.json"),
+      serviceName: "com.ade.runtime.guard-test",
+    };
+    try {
+      const results = [
+        await installLaunchdService({ homeDir, env }),
+        uninstallLaunchdService({ homeDir, env }),
+        await installSystemdService({ homeDir, env }),
+        await uninstallSystemdService({ homeDir, env }),
+        await installWindowsService(windowsDeps),
+        await uninstallWindowsService(windowsDeps),
+      ];
+      for (const result of results) {
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain("disabled_in_test");
+      }
+    } finally {
+      process.env.PATH = previousPath;
+    }
   });
 
   it("reloads an unchanged launch agent when it is loaded but stopped", async () => {
@@ -1600,10 +1775,15 @@ function fakeLaunchd(options: {
       return result();
     }
     if (verb === "kickstart") {
-      const label = target.split("/").at(-1)!;
+      const hasKillFlag = args[1] === "-k";
+      const kickstartTarget = hasKillFlag ? args[2] : args[1];
+      const label = (kickstartTarget ?? "").split("/").at(-1)!;
       const entry = registered.get(label);
       if (!entry) return result(113, "", "Could not find service");
       entry.state = "running";
+      if (hasKillFlag) {
+        entry.pid = entry.pid === 7777 ? 7778 : 7777;
+      }
       return result();
     }
     return result();

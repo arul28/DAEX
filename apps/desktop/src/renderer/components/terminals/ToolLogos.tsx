@@ -2,7 +2,8 @@ import React from "react";
 import { Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "@lobehub/icons";
 import type { TerminalToolType } from "../../../shared/types";
 import { cn } from "../ui/cn";
-import { CodexAvatarMark, DevinLogo, DroidLogo, MuseLogo, PiLogo, ProviderLogo } from "../shared/ProviderLogos";
+import { toneText } from "../lanes/laneDesignTokens";
+import { CodexAvatarMark, DevinLogo, DevinMark, DroidLogo, MuseLogo, PiLogo, ProviderLogo } from "../shared/ProviderLogos";
 import droidMarkSrc from "../../assets/provider-logos/droid-mark.svg";
 import piMarkSrc from "../../assets/provider-logos/pi.svg";
 import museGlyphSrc from "@lobehub/icons-static-svg/icons/meta.svg";
@@ -13,12 +14,22 @@ function lobeMarkClass(className?: string) {
   return cn("shrink-0 inline-flex [&_svg]:max-h-none [&_svg]:max-w-none", className);
 }
 
-function MaskedProviderMark({ src, color, size }: { src: string; color: string; size: number }) {
+function MaskedProviderMark({
+  src,
+  color,
+  size,
+  className,
+}: {
+  src: string;
+  color: string;
+  size: number;
+  className?: string;
+}) {
   const mask = `url("${src}")`;
   return (
     <span
       aria-hidden="true"
-      className="inline-block shrink-0"
+      className={cn("inline-block shrink-0", className)}
       style={{
         width: size,
         height: size,
@@ -44,7 +55,7 @@ export const ClaudeLogo: React.FC<LogoProps> = ({ size = 16, className, appearan
 
 export const CodexLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Codex size={size} className={lobeMarkClass(className)} style={{ color: "#78D6B1" }} />
+    ? <Codex size={size} className={lobeMarkClass(className)} style={{ color: toneText("#78D6B1") }} />
     : <CodexAvatarMark size={size} className={className} />
 );
 
@@ -71,19 +82,19 @@ export const ShellLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
 
 export const CursorAgentLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: "#62B6FF" }} />
+    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: toneText("#62B6FF") }} />
     : <Cursor.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
 export const OpenCodeLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <OpenCode size={size} className={lobeMarkClass(className)} style={{ color: "#FF9A6B" }} />
+    ? <OpenCode size={size} className={lobeMarkClass(className)} style={{ color: toneText("#FF9A6B") }} />
     : <OpenCode.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
 export const CopilotLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <GithubCopilot size={size} className={lobeMarkClass(className)} style={{ color: "#65D4C1" }} />
+    ? <GithubCopilot size={size} className={lobeMarkClass(className)} style={{ color: toneText("#65D4C1") }} />
     : <GithubCopilot.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
@@ -97,30 +108,36 @@ export const KimiLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
 
 export const GrokLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Grok size={size} className={lobeMarkClass(className)} style={{ color: "#D69BFF" }} />
+    ? <Grok size={size} className={lobeMarkClass(className)} style={{ color: toneText("#D69BFF") }} />
     : <Grok.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
 const DroidToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <MaskedProviderMark src={droidMarkSrc} color="#FF9B66" size={size} />
+    ? <MaskedProviderMark src={droidMarkSrc} color={toneText("#FF9B66")} size={size} className={className} />
     : <DroidLogo size={size} className={className} />
 );
 
 const PiToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <MaskedProviderMark src={piMarkSrc} color="#B99AFF" size={size} />
+    ? <MaskedProviderMark src={piMarkSrc} color={toneText("#B99AFF")} size={size} className={className} />
     : <PiLogo size={size} className={className} />
 );
 
 export const MuseToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <MaskedProviderMark src={museGlyphSrc} color="#4A9BFF" size={size} />
+    ? <MaskedProviderMark src={museGlyphSrc} color={toneText("#4A9BFF")} size={size} className={className} />
     : <MuseLogo size={size} className={className} />
 );
 
-export const DevinToolLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
-  <DevinLogo size={size} className={className} />
+export const DevinToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
+  appearance === "provider-mark"
+    ? (
+      <span className="inline-flex shrink-0 items-center" style={{ color: toneText("#4ADE80") }}>
+        <DevinMark size={size} className={className} />
+      </span>
+    )
+    : <DevinLogo size={size} className={className} />
 );
 
 const AntigravityToolLogo: React.FC<LogoProps> = ({ size = 16, className }) => (

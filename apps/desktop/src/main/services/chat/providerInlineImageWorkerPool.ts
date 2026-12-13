@@ -1,10 +1,9 @@
-import fs from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { isPackagedRuntime } from "../../../shared/accountDirectory";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
+import { readVerifiedWorkerSourceSync } from "../shared/layers/workerFork";
 import type { CodecDisplayResult, CodecFitResult } from "./providerInlineImageCodec";
 
 /**
@@ -113,12 +112,10 @@ function readSeaWorkerAsset(): string | null {
 }
 
 async function readWorkerFile(): Promise<string | null> {
-  if (!moduleDir) return null;
-  try {
-    return await fs.readFile(path.join(moduleDir, PROVIDER_INLINE_IMAGE_WORKER_FILE), "utf8");
-  } catch {
-    return null;
-  }
+  return readVerifiedWorkerSourceSync({
+    entryName: PROVIDER_INLINE_IMAGE_WORKER_FILE,
+    fallbackDir: moduleDir ?? null,
+  });
 }
 
 /**

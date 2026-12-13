@@ -24,11 +24,14 @@
  * It also keeps the marketing site's first-touch source (`?daex_src=`, a slug)
  * and the site button that opened the web app (`?daex_entry=`, a slug) for the
  * account sign-up, which passes them to Clerk as suggestions the account
- * server checks against its own lists. Likewise the Gravity ad click that
- * brought the person (`?daex_gr=` from the site, or Gravity's own click
- * parameters when an ad lands here directly; `gravityAttribution.ts`), under the
- * same consent plus Global Privacy Control, for the account server to report
- * that sign-up to Gravity.
+ * server checks against its own lists. An ad campaign's slug (`?daex_campaign=`,
+ * or a `?daex_src=` that is a campaign rather than a source, else
+ * `utm_campaign`) and the first touch's `utm_source` / `utm_medium` /
+ * `utm_campaign` are kept the same way, first one wins, as slugs only.
+ * Likewise the Gravity ad click that brought the person (`?daex_gr=` from the
+ * site, or Gravity's own click parameters when an ad lands here directly;
+ * `gravityAttribution.ts`), under the same consent plus Global Privacy
+ * Control, for the account server to report that sign-up to Gravity.
  */
 import {
   decodeGravityAttribution,
@@ -39,10 +42,14 @@ import {
   sanitizeGravityAttribution,
 } from "../../shared/gravityAttribution";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
+import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
 
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
 const ID_KEY = "ade:web-pre-connect-analytics-id";
+const MARKETING_ANON_ID_KEY = "ade:web-marketing-anon-id";
+const IDENTIFIED_KEY = "ade:web-analytics-identified";
+const NO_REPLAY_KEY = "ade:web-analytics-no-replay";
 const BUDGET_KEY = "ade:web-pre-connect-analytics-budget";
 const HUMAN_KEY = "ade:web-pre-connect-analytics-human";
 const INTERNAL_KEY = "ade:web-analytics-internal";
@@ -51,6 +58,11 @@ const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
 const GRAVITY_ATTRIBUTION_KEY = "ade:web-gravity-attribution";
+const SIGNUP_ATTRIBUTION_KEY = "ade:web-signup-attribution";
+const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
+const SIGNUP_ANON_ID_PARAM = "daex_aid";
+const VALID_ANON_ID = /^[A-Za-z0-9_-]{16,128}$/;
+const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign"] as const;
 /** A site button counts for a sign-up within this long of the click. */
 const SIGNUP_ENTRY_TTL_MS = 7 * 24 * 60 * 60_000;
 const FIRST_PARTY_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
@@ -79,8 +91,8 @@ const STEP_DEDUPE_MS: Record<WebPreConnectStep | "app_opened", number> = {
 type BudgetState = { day: string; sent: number; last: Record<string, number> };
 
 type QueuedEvent = {
-  event: "ade_app_opened" | "ade_feature_used";
-  properties: Record<string, string | boolean>;
+  event: "ade_app_opened" | "ade_feature_used" | "$identify";
+  properties: Record<string, unknown>;
   timestamp: string;
   uuid: string;
 };
@@ -136,13 +148,29 @@ function allowed(): boolean {
 (function noteInternalMarker() {
   if (typeof window === "undefined") return;
   try {
-    const param = new URLSearchParams(window.location.search).get("ade_internal");
+    const params = new URLSearchParams(window.location.search);
+    const param = params.get("ade_internal");
     if (param === "1") storage()?.setItem(INTERNAL_KEY, "true");
     if (param === "0") storage()?.removeItem(INTERNAL_KEY);
+    const noReplay = params.get("ade_no_replay");
+    if (noReplay === "1") storage()?.setItem(NO_REPLAY_KEY, "true");
+    if (noReplay === "0") storage()?.removeItem(NO_REPLAY_KEY);
   } catch {
     // No storage: the browser is not marked.
   }
 })();
+
+function isReplayOptedOut(): boolean {
+  try {
+    return storage()?.getItem(NO_REPLAY_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function isValidAnonId(value: string | null | undefined): value is string {
+  return typeof value === "string" && VALID_ANON_ID.test(value) && !value.startsWith("ade_user_");
+}
 
 function isInternalBrowser(releaseChannel: string): boolean {
   if (releaseChannel === "development") return true;
@@ -166,7 +194,12 @@ function anonymousId(): string | null {
   if (!store) return null;
   try {
     const existing = store.getItem(ID_KEY);
-    if (existing && /^adeweb_[A-Za-z0-9]{16,64}$/.test(existing)) return existing;
+    if (isValidAnonId(existing)) return existing;
+    const fromMarketing = store.getItem(MARKETING_ANON_ID_KEY);
+    if (isValidAnonId(fromMarketing)) {
+      store.setItem(ID_KEY, fromMarketing);
+      return fromMarketing;
+    }
     const created = `adeweb_${randomId()}`;
     store.setItem(ID_KEY, created);
     return created;
@@ -225,8 +258,9 @@ function reserve(key: string, dedupeMs: number, nowMs: number): boolean {
 }
 
 type PendingCapture = {
-  event: QueuedEvent["event"];
-  key: WebPreConnectStep | "app_opened";
+  event: "ade_app_opened" | "ade_feature_used";
+  key: string;
+  dedupeMs: number;
   properties: Record<string, string | boolean>;
   userId: string | null;
   nowMs: number;
@@ -240,6 +274,54 @@ let humanVerified = false;
 let humanWatchInstalled = false;
 let pointerMoves = 0;
 let lastPointer = "";
+let currentUserId: string | null = null;
+let identityGeneration = 0;
+let activeWebReplaySessionId: string | null = null;
+const pendingIdentifyPairs = new Set<string>();
+const stateListeners = new Set<() => void>();
+
+/** Updates the active hosted-web PostHog replay `$session_id`, or clears it when replay stops/opts out. */
+export function setActiveWebReplaySessionId(sessionId: string | null): void {
+  if (!allowed() || isReplayOptedOut()) {
+    activeWebReplaySessionId = null;
+    return;
+  }
+  activeWebReplaySessionId = normalizeReplaySessionId(sessionId);
+}
+
+/** Active hosted-web PostHog replay `$session_id`, or null when replay is off/opted out. */
+export function getActiveWebReplaySessionId(): string | null {
+  if (!allowed() || isReplayOptedOut()) return null;
+  return activeWebReplaySessionId;
+}
+
+function identifyPairKey(userHash: string, anonId: string): string {
+  return `${userHash}:${anonId}`;
+}
+
+function notifyStateListeners(): void {
+  for (const listener of [...stateListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener never breaks analytics.
+    }
+  }
+}
+
+/** Subscribes to web analytics human verification, sign-in/out, and opt-out changes. */
+export function onWebClientAnalyticsStateChange(listener: () => void): () => void {
+  stateListeners.add(listener);
+  return () => {
+    stateListeners.delete(listener);
+  };
+}
+
+/** Notifies web analytics/replay listeners after a browser-local opt-out toggle. */
+export function notifyWebClientAnalyticsPreferenceChanged(): void {
+  if (!allowed() || isReplayOptedOut()) activeWebReplaySessionId = null;
+  notifyStateListeners();
+}
 
 function readHumanFlag(): boolean {
   try {
@@ -267,6 +349,7 @@ function markHuman(): void {
       // Remembered for this page load only.
     }
   }
+  notifyStateListeners();
   if (held.length === 0) return;
   const pending = held;
   held = [];
@@ -328,7 +411,39 @@ function flush(): void {
   const token = projectToken();
   const batch = queue;
   queue = [];
-  if (!url || !token || batch.length === 0 || !allowed() || !humanVerified) return;
+  const identifyPairs: Array<{ userHash: string; anonId: string }> = [];
+  for (const item of batch) {
+    if (
+      item.event === "$identify"
+      && typeof item.properties.distinct_id === "string"
+      && typeof item.properties.$anon_distinct_id === "string"
+    ) {
+      identifyPairs.push({
+        userHash: item.properties.distinct_id,
+        anonId: item.properties.$anon_distinct_id,
+      });
+    }
+  }
+  const clearPendingIdentify = () => {
+    for (const pair of identifyPairs) {
+      pendingIdentifyPairs.delete(identifyPairKey(pair.userHash, pair.anonId));
+    }
+  };
+  if (!url || !token || batch.length === 0 || !allowed() || !humanVerified) {
+    clearPendingIdentify();
+    return;
+  }
+  // If replay initialized between enqueue and flush for the same signed-in state,
+  // attach its active `$session_id` to queued events that don't have one yet.
+  const activeReplayId = getActiveWebReplaySessionId();
+  if (activeReplayId) {
+    const isCurrentlySignedIn = currentUserId != null;
+    for (const item of batch) {
+      if (item.properties.$session_id == null && item.properties.signed_in === isCurrentlySignedIn) {
+        item.properties.$session_id = activeReplayId;
+      }
+    }
+  }
   try {
     void fetch(url, {
       method: "POST",
@@ -337,9 +452,24 @@ function flush(): void {
       credentials: "omit",
       keepalive: true,
       referrerPolicy: "no-referrer",
-    }).catch(() => undefined);
+    }).then((response) => {
+      clearPendingIdentify();
+      if (!response?.ok || identifyPairs.length === 0) return;
+      const store = storage();
+      if (!store) return;
+      const identified = readIdentifiedPairs(store);
+      for (const { userHash, anonId } of identifyPairs) {
+        const known = new Set(identified[userHash] ?? []);
+        known.add(anonId);
+        identified[userHash] = [...known].slice(-5);
+      }
+      writeIdentifiedPairs(store, identified);
+    }).catch(() => {
+      clearPendingIdentify();
+    });
   } catch {
     // A capture never breaks the page.
+    clearPendingIdentify();
   }
 }
 
@@ -360,12 +490,14 @@ function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
   const version = webClientVersion();
   const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
   const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent.slice(0, 512);
+  const replaySessionId = getActiveWebReplaySessionId();
   queue.push({
     event: entry.event,
     uuid: crypto.randomUUID(),
     timestamp: new Date(entry.nowMs).toISOString(),
     properties: {
       distinct_id: distinctId,
+      ...(replaySessionId ? { $session_id: replaySessionId } : {}),
       surface: "web",
       client: "web",
       interactive: true,
@@ -389,7 +521,7 @@ function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
 
 async function admit(entry: PendingCapture): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
-  if (!reserve(entry.key, STEP_DEDUPE_MS[entry.key], entry.nowMs)) return;
+  if (!reserve(entry.key, entry.dedupeMs, entry.nowMs)) return;
   if (!entry.userId) {
     // Anonymous events enqueue synchronously so a sign-in click that navigates
     // immediately still flushes them on `pagehide`.
@@ -404,16 +536,23 @@ async function admit(entry: PendingCapture): Promise<void> {
 }
 
 async function enqueue(
-  event: QueuedEvent["event"],
-  key: WebPreConnectStep | "app_opened",
+  event: "ade_app_opened" | "ade_feature_used",
+  key: string,
+  dedupeMs: number,
   properties: Record<string, string | boolean>,
   userId: string | null,
 ): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
   watchForHuman();
-  const entry: PendingCapture = { event, key, properties, userId, nowMs: Date.now() };
+  const entry: PendingCapture = { event, key, dedupeMs, properties, userId, nowMs: Date.now() };
   // A signed-in session already holds a valid account token and is not an anonymous bot.
-  if (userId != null) markHuman();
+  if (userId != null) {
+    if (!currentUserId) {
+      currentUserId = userId;
+      notifyStateListeners();
+    }
+    markHuman();
+  }
   if (!humanVerified) {
     if (held.length < DAILY_LIMIT) held.push(entry);
     return;
@@ -421,9 +560,161 @@ async function enqueue(
   await admit(entry);
 }
 
+function readIdentifiedPairs(store: Storage): Record<string, string[]> {
+  try {
+    const parsed = JSON.parse(store.getItem(IDENTIFIED_KEY) ?? "null") as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [userHash, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!/^ade_user_[0-9a-f]{32}$/.test(userHash) || !Array.isArray(list)) continue;
+      out[userHash] = list.filter((id): id is string => isValidAnonId(id as string)).slice(-5);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeIdentifiedPairs(store: Storage, pairs: Record<string, string[]>): void {
+  try {
+    const entries = Object.entries(pairs).slice(-5);
+    store.setItem(IDENTIFIED_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Best-effort dedupe cache.
+  }
+}
+
+/**
+ * Stitches pre-sign-in anonymous ids (`adeweb_*` and any marketing site id
+ * carried via `?daex_aid=`) to the signed-in account hash via PostHog `$identify`,
+ * once per `(userHash, anonId)` pair, and switches web Session Replay to the
+ * signed-in identity.
+ */
+export function identifyWebClientAccount(userId: string | null): Promise<void> {
+  const normalized = userId?.trim() || null;
+  if (normalized !== currentUserId) {
+    identityGeneration += 1;
+    currentUserId = normalized;
+    activeWebReplaySessionId = null;
+    notifyStateListeners();
+  }
+  if (!normalized) return Promise.resolve();
+  markHuman();
+  if (!captureUrl() || !projectToken() || !allowed()) return Promise.resolve();
+  const store = storage();
+  if (!store) return Promise.resolve();
+  // Capture the generation and candidate anonymous IDs synchronously before
+  // awaiting `hashAccount` so a concurrent sign-out/rotation can never link
+  // newly created anonymous activity to the previous account.
+  const generation = identityGeneration;
+  const candidates = new Set<string>();
+  const localAnon = store.getItem(ID_KEY);
+  if (isValidAnonId(localAnon)) candidates.add(localAnon);
+  const marketingAnon = store.getItem(MARKETING_ANON_ID_KEY);
+  if (isValidAnonId(marketingAnon)) candidates.add(marketingAnon);
+  if (candidates.size === 0) return Promise.resolve();
+
+  return (async () => {
+    const userHash = await hashAccount(normalized);
+    if (!userHash || !allowed() || identityGeneration !== generation || currentUserId !== normalized) return;
+
+    const identified = readIdentifiedPairs(store);
+    const known = new Set(identified[userHash] ?? []);
+    const unstitched = [...candidates].filter(
+      (id) => !known.has(id) && !pendingIdentifyPairs.has(identifyPairKey(userHash, id)),
+    );
+    if (unstitched.length === 0) return;
+
+    const version = webClientVersion();
+    const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
+    const nowIso = new Date().toISOString();
+    let sentAny = false;
+    for (const anonId of unstitched) {
+      if (!reserve(`identify:${userHash}:${anonId}`, 60_000, Date.now())) continue;
+      pendingIdentifyPairs.add(identifyPairKey(userHash, anonId));
+      const replaySessionId = getActiveWebReplaySessionId();
+      queue.push({
+        event: "$identify",
+        uuid: crypto.randomUUID(),
+        timestamp: nowIso,
+        properties: {
+          distinct_id: userHash,
+          $anon_distinct_id: anonId,
+          ...(replaySessionId ? { $session_id: replaySessionId } : {}),
+          surface: "web",
+          client: "web",
+          interactive: true,
+          runtime_mode: "web",
+          platform: "web",
+          entry_point: "hosted_web_client",
+          release_channel: releaseChannel,
+          environment: import.meta.env.PROD ? "production" : "development",
+          is_internal: isInternalBrowser(releaseChannel),
+          signed_in: true,
+          ...(version ? { app_version: version } : {}),
+          $set: {
+            clerk_user_id: normalized,
+            platform: "web",
+            ...(version ? { app_version: version } : {}),
+          },
+          $geoip_disable: true,
+        },
+      });
+      sentAny = true;
+    }
+    if (sentAny) {
+      scheduleFlush();
+    }
+  })().catch(() => undefined);
+}
+
+/** Rotates anonymous ids on web sign-out so a later account cannot merge with the previous one. */
+export function resetWebClientAnalyticsIdentity(): void {
+  identityGeneration += 1;
+  currentUserId = null;
+  accountHash = null;
+  activeWebReplaySessionId = null;
+  pendingIdentifyPairs.clear();
+  queue = queue.filter((item) => item.event !== "$identify");
+  try {
+    const store = storage();
+    store?.removeItem(ID_KEY);
+    store?.removeItem(MARKETING_ANON_ID_KEY);
+  } catch {
+    // Ignore unavailable storage.
+  }
+  notifyStateListeners();
+}
+
+/**
+ * Config for hosted web Session Replay (`sessionReplay.ts`), or null when
+ * replay must stay off (dev/preview host, missing token, opt-out, DNT, bot,
+ * internal browser, `?ade_no_replay=1`, or before human verification).
+ */
+export async function getWebClientReplayConfig(): Promise<ProductAnalyticsReplayConfig | null> {
+  if (!import.meta.env.PROD || typeof window === "undefined") return null;
+  if (window.location.protocol !== "https:" || !FIRST_PARTY_HOSTS.has(window.location.hostname)) return null;
+  const token = projectToken();
+  if (!token || !allowed() || isReplayOptedOut()) return null;
+  const version = webClientVersion();
+  const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
+  if (isInternalBrowser(releaseChannel)) return null;
+  watchForHuman();
+  if (!humanVerified && currentUserId == null) return null;
+  const distinctId = currentUserId ? await hashAccount(currentUserId) : anonymousId();
+  if (!distinctId) return null;
+  return {
+    projectToken: token,
+    apiHost: `${window.location.origin}/_t`,
+    distinctId,
+    appVersion: version || "unknown",
+    releaseChannel,
+  };
+}
+
 /** One web client open, sent whether or not any computer answers (`source: web_client_boot`). */
 export function captureWebClientOpened(userId: string | null): void {
-  void enqueue("ade_app_opened", "app_opened", { source: "web_client_boot" }, userId).catch(() => undefined);
+  void enqueue("ade_app_opened", "app_opened", STEP_DEDUPE_MS.app_opened, { source: "web_client_boot" }, userId).catch(() => undefined);
 }
 
 /** One step of the web client's way in, as `ade_feature_used` with `feature: onboarding`, `action: web_<step>`. */
@@ -431,12 +722,52 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
   void enqueue(
     "ade_feature_used",
     step,
+    STEP_DEDUPE_MS[step],
     { feature: "onboarding", action: `web_${step}`, outcome: "success", source: "web_pre_connect" },
     userId,
   ).catch(() => undefined);
 }
 
+/**
+ * Pre-connect / web-direct `ade_feature_used` for signed-in onboarding steps
+ * that happen on `app.daex.dev` before any computer is connected (cloud
+ * computer create clicked/failed, free-plan GitHub hold connect, provider setup).
+ */
+export function captureWebPreConnectFeature(input: {
+  feature: "onboarding" | "connections";
+  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect";
+  outcome: string;
+  provider?: string;
+  reason?: string;
+  errorCode?: string;
+  dedupeKey?: string;
+  dedupeMs?: number;
+}): void {
+  const userId = currentUserId;
+  const key = input.dedupeKey ?? `${input.feature}:${input.action}:${input.outcome}:${input.provider ?? ""}:${input.reason ?? ""}`;
+  void enqueue(
+    "ade_feature_used",
+    key,
+    input.dedupeMs ?? 5 * 60_000,
+    {
+      feature: input.feature,
+      action: input.action,
+      outcome: input.outcome,
+      source: "web_pre_connect",
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.errorCode ? { error_code: input.errorCode } : {}),
+    },
+    userId,
+  ).catch(() => undefined);
+}
+
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;
+/** The site's first-touch slugs (`SIGNUP_SOURCES` in apps/account-directory/src/signupAnalytics.ts). */
+const KNOWN_SIGNUP_SOURCES = new Set([
+  "google", "bing", "chatgpt", "perplexity", "claude", "producthunt", "github", "x", "reddit", "hn",
+  "youtube", "linkedin", "direct", "other",
+]);
 
 /**
  * Keeps the marketing site's first-touch slug (`?daex_src=`, the first one this
@@ -454,10 +785,20 @@ export function rememberSignupSourceFromUrl(): void {
   }
   const source = url.searchParams.get(SIGNUP_SOURCE_PARAM);
   const entry = url.searchParams.get(SIGNUP_ENTRY_PARAM);
+  const anonId = url.searchParams.get(SIGNUP_ANON_ID_PARAM);
+  const attribution = signupAttributionFromParams(url.searchParams, source);
   const gravity = rememberGravityAttributionFromUrl(url);
-  if (source === null && entry === null && !gravity) return;
-  url.searchParams.delete(SIGNUP_SOURCE_PARAM);
-  url.searchParams.delete(SIGNUP_ENTRY_PARAM);
+  if (
+    source === null
+    && entry === null
+    && anonId === null
+    && !gravity
+    && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM)
+    && !UTM_PARAMS.some((key) => url.searchParams.has(key))
+  ) return;
+  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, SIGNUP_ANON_ID_PARAM, ...UTM_PARAMS]) {
+    url.searchParams.delete(key);
+  }
   if (gravity) {
     url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
     for (const key of GRAVITY_CLICK_PARAMS) url.searchParams.delete(key);
@@ -470,11 +811,20 @@ export function rememberSignupSourceFromUrl(): void {
   if (!allowed()) return;
   try {
     const store = storage();
-    if (store && source && SIGNUP_SOURCE.test(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
+    if (store && source && KNOWN_SIGNUP_SOURCES.has(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
       store.setItem(SIGNUP_SOURCE_KEY, source);
     }
     if (store && entry && SIGNUP_ENTRY.test(entry)) {
       store.setItem(SIGNUP_ENTRY_KEY, JSON.stringify({ entry, at: Date.now() }));
+    }
+    if (store && Object.keys(attribution).length > 0 && !store.getItem(SIGNUP_ATTRIBUTION_KEY)) {
+      store.setItem(SIGNUP_ATTRIBUTION_KEY, JSON.stringify(attribution));
+    }
+    if (store && isValidAnonId(anonId)) {
+      store.setItem(MARKETING_ANON_ID_KEY, anonId);
+      if (!store.getItem(ID_KEY)) {
+        store.setItem(ID_KEY, anonId);
+      }
     }
   } catch {
     // Without storage the sign-up carries neither.
@@ -482,6 +832,55 @@ export function rememberSignupSourceFromUrl(): void {
 }
 
 const SIGNUP_ENTRY = /^[a-z_]{1,32}$/;
+
+/**
+ * A campaign slug: lowercase, runs of anything outside `[a-z0-9]` become one
+ * hyphen, at most 64 characters; null when nothing is left. The account server
+ * keeps only values already in this shape (`signupCampaignSlug`).
+ */
+export function signupCampaignSlug(value: string | null | undefined): string | null {
+  const slug = (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 64).replace(/-+$/, "");
+  return slug || null;
+}
+
+/** The sign-up's campaign and first-touch utm values in this page's address, as slugs. */
+function signupAttributionFromParams(params: URLSearchParams, source: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  // `?daex_src=` is a first-touch source (`x`, `google`) from the site's links;
+  // anything else there, such as an ad's `free-machines-ad` or `summer`, is a campaign.
+  const srcCampaign = source !== null && !KNOWN_SIGNUP_SOURCES.has(source) ? source : null;
+  const campaign = signupCampaignSlug(params.get(SIGNUP_CAMPAIGN_PARAM))
+    ?? signupCampaignSlug(srcCampaign)
+    ?? signupCampaignSlug(params.get("utm_campaign"));
+  if (campaign) out.campaign = campaign;
+  for (const key of UTM_PARAMS) {
+    const value = signupCampaignSlug(params.get(key));
+    if (value) out[key] = value;
+  }
+  return out;
+}
+
+/** The kept campaign and first-touch utm values, for the sign-up's metadata (`daex_signup_campaign`, `daex_signup_utm_*`). */
+export function webSignupAttribution(): Record<string, string> | null {
+  if (!allowed()) return null;
+  try {
+    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const out: Record<string, string> = {};
+    for (const key of ["campaign", ...UTM_PARAMS]) {
+      const value = parsed[key];
+      if (typeof value === "string" && signupCampaignSlug(value) === value) out[key] = value;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this browser may send analytics (and ad conversions): no opt-out, no Do Not Track, not automated. */
+export function webAnalyticsAllowed(): boolean {
+  return allowed();
+}
 
 /** The site button that opened the web app in the last week, for the sign-up's metadata. */
 export function webSignupEntry(): string | null {
@@ -559,6 +958,24 @@ export function webSignupSource(): string | null {
   try {
     const value = storage()?.getItem(SIGNUP_SOURCE_KEY) ?? null;
     return value && SIGNUP_SOURCE.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The anonymous marketing or web distinct id for post-sign-up PostHog stitching
+ * (`daex_signup_anon_id` in Clerk sign-up `unsafe_metadata`), validated as a
+ * random token and never an account id or PII.
+ */
+export function webSignupAnonId(): string | null {
+  if (!allowed()) return null;
+  try {
+    const store = storage();
+    const marketing = store?.getItem(MARKETING_ANON_ID_KEY) ?? null;
+    if (isValidAnonId(marketing)) return marketing;
+    const local = store?.getItem(ID_KEY) ?? null;
+    return isValidAnonId(local) ? local : null;
   } catch {
     return null;
   }

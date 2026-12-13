@@ -18,6 +18,8 @@ import {
   type AdeUsageStats,
 } from "../../../shared/types";
 import { formatCompact, formatDayShort, formatTokens } from "../../lib/format";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { setBounded } from "../../../shared/boundedMap";
 import { useAppStore } from "../../state/appStore";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import { cn } from "../ui/cn";
@@ -1134,7 +1136,12 @@ export function ActivityModule({
 // Self-fetching wrapper for the new-chat surface (compact variant)
 // ---------------------------------------------------------------------------
 
+const MAX_WORK_STATS_CACHE_ENTRIES = 48;
 const workStatsCache = new Map<string, AdeUsageStats>();
+
+registerAccountOwnedCache("usage: work activity stats cache", () => {
+  workStatsCache.clear();
+});
 
 export function WorkActivityModule() {
   const projectRoot = useAppStore(
@@ -1164,7 +1171,7 @@ export function WorkActivityModule() {
       // tab, the other computer's) numbers.
       const result = await window.ade?.usage?.getAdeStats?.({ preset: nextPreset, scope: "account" });
       if (!result || requestRef.current !== request) return;
-      workStatsCache.set(key, result);
+      setBounded(workStatsCache, key, result, MAX_WORK_STATS_CACHE_ENTRIES);
       setStats(result);
     } catch {
       // The composer stays available when stats are temporarily unavailable;

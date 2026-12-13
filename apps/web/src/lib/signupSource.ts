@@ -1,14 +1,29 @@
 /**
  * The marketing site's first touch, carried to the web app as one coarse slug
  * (`?daex_src=google`), so a sign-up there can say where the person first came
- * from. Only the slug crosses: never the referrer's address, a campaign name or
- * any id. The web app keeps it and hands it to Clerk at sign-up; the account
- * server keeps it only when it is on its own list (`SIGNUP_SOURCES` in
+ * from. Only slugs cross: never the referrer's address or any id. The web app
+ * keeps it and hands it to Clerk at sign-up; the account server keeps it only
+ * when it is on its own list (`SIGNUP_SOURCES` in
  * apps/account-directory/src/signupAnalytics.ts, which this list must match).
+ *
+ * An ad's campaign crosses the same way, as a slug (`?daex_campaign=`): this
+ * visit's landing `?daex_src=` (e.g. `free-machines-ad`) or `utm_campaign`, else
+ * the first touch's. The first touch's `utm_source` / `utm_medium` /
+ * `utm_campaign` go along as slugs, for `signup_campaign` and `first_utm_*` on
+ * `ade_signed_up`.
  */
-import { FIRST_TOUCH_STORAGE_KEY } from "./marketingAnalytics";
+import {
+  campaignSlug,
+  DISTINCT_ID_STORAGE_KEY,
+  FIRST_TOUCH_STORAGE_KEY,
+  LANDING_STORAGE_KEY,
+  VALID_DISTINCT_ID,
+} from "./marketingAnalytics";
 
 export const SIGNUP_SOURCE_PARAM = "daex_src";
+export const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
+/** Anonymous marketing distinct id handed to the web app for post-sign-up PostHog stitching. */
+export const SIGNUP_ANON_ID_PARAM = "daex_aid";
 
 /**
  * The home page's "Get a free cloud computer for your agents" button: the web
@@ -66,13 +81,51 @@ export function signupSourceSlug(firstTouch: Record<string, string> | null | und
   return candidates.length > 0 ? "other" : null;
 }
 
-/** `href` with the slug added when it opens the web app; any other link, or no slug, comes back as it was. */
-export function withSignupSource(href: string, slug: SignupSource | null, webClientOrigin: string): string {
-  if (!slug) return href;
+type StoredProperties = Record<string, string> | null | undefined;
+
+/**
+ * The campaign and first-touch utm slugs a sign-up carries, as web-app link
+ * params: `daex_campaign` (this visit's landing before the first touch's) and
+ * `utm_source` / `utm_medium` / `utm_campaign` (the first touch's).
+ */
+export function signupAttributionParams(firstTouch: StoredProperties, landing: StoredProperties): Record<string, string> {
+  const params: Record<string, string> = {};
+  const campaign = campaignSlug(landing?.daex_campaign)
+    ?? campaignSlug(landing?.utm_campaign)
+    ?? campaignSlug(firstTouch?.first_daex_campaign)
+    ?? campaignSlug(firstTouch?.first_utm_campaign);
+  if (campaign) params[SIGNUP_CAMPAIGN_PARAM] = campaign;
+  for (const key of ["utm_source", "utm_medium", "utm_campaign"] as const) {
+    const value = campaignSlug(firstTouch?.[`first_${key}`]);
+    if (value) params[key] = value;
+  }
+  return params;
+}
+
+/** Returns the stored marketing anonymous distinct id when it is a safe random token, else null. */
+export function validMarketingAnonId(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!VALID_DISTINCT_ID.test(trimmed) || trimmed.startsWith("ade_user_")) return null;
+  return trimmed;
+}
+
+/** `href` with the slugs (and optional anonymous marketing id) added when it opens the web app; any other link comes back as it was. */
+export function withSignupSource(
+  href: string,
+  slug: SignupSource | null,
+  webClientOrigin: string,
+  attribution: Record<string, string> = {},
+  anonId: string | null = null,
+): string {
+  const safeAnonId = validMarketingAnonId(anonId);
+  if (!slug && Object.keys(attribution).length === 0 && !safeAnonId) return href;
   try {
     const url = new URL(href);
     if (url.origin !== new URL(webClientOrigin).origin) return href;
-    url.searchParams.set(SIGNUP_SOURCE_PARAM, slug);
+    if (slug) url.searchParams.set(SIGNUP_SOURCE_PARAM, slug);
+    for (const [key, value] of Object.entries(attribution)) url.searchParams.set(key, value);
+    if (safeAnonId) url.searchParams.set(SIGNUP_ANON_ID_PARAM, safeAnonId);
     return url.toString();
   } catch {
     return href;
@@ -81,20 +134,35 @@ export function withSignupSource(href: string, slug: SignupSource | null, webCli
 
 /**
  * At a click on a link to the web app, adds this browser's first-touch slug
- * to it. Nothing when analytics is off for this visitor (the first touch is
- * then not kept either).
+ * and anonymous marketing distinct id to it. Nothing when analytics is off
+ * for this visitor (the first touch and id are then not kept either).
  */
 export function decorateWebClientLink(target: Element, webClientOrigin: string, analyticsEnabled: boolean): void {
   if (!analyticsEnabled) return;
   const anchor = target.closest("a[href]");
   if (!(anchor instanceof HTMLAnchorElement)) return;
-  let firstTouch: Record<string, string> | null = null;
+  const read = (storage: () => Storage, key: string): Record<string, string> | null => {
+    try {
+      const stored = storage().getItem(key);
+      return stored ? (JSON.parse(stored) as Record<string, string>) : null;
+    } catch {
+      return null;
+    }
+  };
+  let anonId: string | null = null;
   try {
-    const stored = window.localStorage.getItem(FIRST_TOUCH_STORAGE_KEY);
-    firstTouch = stored ? (JSON.parse(stored) as Record<string, string>) : null;
+    anonId = validMarketingAnonId(window.localStorage.getItem(DISTINCT_ID_STORAGE_KEY));
   } catch {
-    firstTouch = null;
+    anonId = null;
   }
-  const next = withSignupSource(anchor.href, signupSourceSlug(firstTouch), webClientOrigin);
+  const firstTouch = read(() => window.localStorage, FIRST_TOUCH_STORAGE_KEY);
+  const landing = read(() => window.sessionStorage, LANDING_STORAGE_KEY);
+  const next = withSignupSource(
+    anchor.href,
+    signupSourceSlug(firstTouch),
+    webClientOrigin,
+    signupAttributionParams(firstTouch, landing),
+    anonId,
+  );
   if (next !== anchor.href) anchor.href = next;
 }

@@ -124,10 +124,13 @@ func prMergeLocalPullRequestSnapshot(
   )
 }
 
+// Immutable match-only regex initialized once.
+private nonisolated(unsafe) let prPatchHeaderRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+
 func parsePullRequestPatch(_ patch: String) -> [PrDiffDisplayLine] {
   guard !patch.isEmpty else { return [] }
 
-  let headerRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+  let headerRegex = prPatchHeaderRegex
   var oldLineNumber = 0
   var newLineNumber = 0
 
@@ -202,13 +205,15 @@ func prPatchMetrics(for patch: String) -> (lineCount: Int, byteCount: Int) {
   return (lineCount, patch.utf8.count)
 }
 
-final class PrDiffRenderingCache {
+final class PrDiffRenderingCache: @unchecked Sendable {
   static let shared = PrDiffRenderingCache()
 
   private let linesCache = NSCache<NSString, PrDiffLinesBox>()
+  private let highlightedCache = NSCache<NSString, PrDiffHighlightedBox>()
 
   private init() {
     linesCache.countLimit = 24
+    highlightedCache.countLimit = 24
   }
 
   func lines(for patch: String) -> [PrDiffDisplayLine] {
@@ -220,12 +225,44 @@ final class PrDiffRenderingCache {
     linesCache.setObject(PrDiffLinesBox(value: parsed), forKey: patch as NSString)
     return parsed
   }
+
+  func cachedHighlightedLines(for patch: String, language: FilesLanguage) -> [String: AttributedString]? {
+    highlightedCache.object(forKey: highlightKey(patch: patch, language: language))?.value
+  }
+
+  func highlightedLines(for patch: String, language: FilesLanguage) -> [String: AttributedString] {
+    let key = highlightKey(patch: patch, language: language)
+    if let cached = highlightedCache.object(forKey: key)?.value {
+      return cached
+    }
+    let parsed = lines(for: patch)
+    var highlighted: [String: AttributedString] = Dictionary(minimumCapacity: parsed.count)
+    for line in parsed where line.kind != .hunk && line.kind != .note {
+      var attributed = SyntaxHighlighter.highlightedAttributedString(line.text.isEmpty ? " " : line.text, as: language)
+      attributed.font = .adeMono(11.5)
+      highlighted[line.id] = attributed
+    }
+    highlightedCache.setObject(PrDiffHighlightedBox(value: highlighted), forKey: key)
+    return highlighted
+  }
+
+  private func highlightKey(patch: String, language: FilesLanguage) -> NSString {
+    "\(language.rawValue)\u{0}\(patch)" as NSString
+  }
 }
 
 private final class PrDiffLinesBox: NSObject {
   let value: [PrDiffDisplayLine]
 
   init(value: [PrDiffDisplayLine]) {
+    self.value = value
+  }
+}
+
+private final class PrDiffHighlightedBox: NSObject {
+  let value: [String: AttributedString]
+
+  init(value: [String: AttributedString]) {
     self.value = value
   }
 }
@@ -1004,7 +1041,10 @@ func prListGroupLabel(for date: Date, now: Date, calendar: Calendar = prMondayAn
     // Within the same calendar year, an explicit week range stays scannable.
     if calendar.component(.year, from: itemWeek.start) == calendar.component(.year, from: thisWeek.start) {
       let end = calendar.date(byAdding: .day, value: 6, to: itemWeek.start) ?? itemWeek.start
-      let key = ISO8601DateFormatter().string(from: itemWeek.start).prefix(10)
+      let y = calendar.component(.year, from: itemWeek.start)
+      let m = calendar.component(.month, from: itemWeek.start)
+      let d = calendar.component(.day, from: itemWeek.start)
+      let key = String(format: "%04d-%02d-%02d", y, m, d)
       return ("week-\(key)", "\(prDayMonthFormatter.string(from: itemWeek.start)) – \(prDayMonthFormatter.string(from: end))")
     }
   }
@@ -1298,4 +1338,50 @@ struct PrStickyActionBar<Content: View>: View {
   }
   .frame(maxWidth: .infinity, maxHeight: .infinity)
   .background(ADEColor.pageBackground)
+}
+
+// MARK: - GitHub rate-limit notice
+
+/// The desktop's `GithubRateLimitNotice.tsx` on the phone: while GitHub refuses
+/// for a spent quota, or the brain holds background reads back to keep its last
+/// 500 requests for people, the PR screens keep showing what the brain read
+/// last. This says so, so a stale check or review state does not look current.
+/// Nil while GitHub reads go through. Pure.
+func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date()) -> String? {
+  guard let budget else { return nil }
+  func future(_ iso: String?) -> Date? {
+    guard let date = prParsedDate(iso), date > now else { return nil }
+    return date
+  }
+  let time: (Date) -> String = { $0.formatted(date: .omitted, time: .shortened) }
+  if budget.failureKind == "rate_limited" {
+    let until = future(budget.retryAt).map { " until \(time($0))" } ?? ""
+    return "GitHub is rate limited\(until). Showing what \(Brand.name) read last."
+  }
+  if let paused = future(budget.pausedUntil) {
+    return "GitHub requests are almost used up until \(time(paused)), so \(Brand.name) is not refreshing in the background. Showing what it read last."
+  }
+  return nil
+}
+
+/// Reads the brain's request budget (no GitHub request: the brain answers from
+/// its own credential health) now and once a minute while the calling view's
+/// task lives, and hands the notice to `update`. An older brain without the
+/// read never shows one.
+@MainActor
+func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (String?) -> Void) async {
+  // The last budget read: a failed read keeps it, and the notice is worked
+  // out again each minute, so a pause that has ended stops showing.
+  var budget: SettingsGitHubBudget?
+  while !Task.isCancelled {
+    if syncService.activeProjectId != nil,
+       !syncService.connectionState.isHostUnreachable,
+       syncService.supportsRemoteAction("github.getRequestBudget"),
+       let read = try? await syncService.fetchGitHubRequestBudget() {
+      budget = read
+    }
+    guard !Task.isCancelled else { return }
+    update(githubRateLimitNoticeText(budget))
+    try? await Task.sleep(for: .seconds(60))
+  }
 }

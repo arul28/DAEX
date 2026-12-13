@@ -62,6 +62,16 @@ const TIER_SHAPES: Record<CloudTierId, Pick<CloudTier, "type" | "cpu" | "memoryG
   xlarge: { type: "vm", cpu: 4, memoryGb: 16 },
 };
 
+/**
+ * The smallest lane size with more memory than a computer of `memoryGb`
+ * (Small 4, Medium 8, Large 8, X-Large 16), or null when none has more.
+ * Rounded first: a computer reports a little under its nominal memory.
+ */
+export function cloudTierWithMoreMemory(memoryGb: number): CloudTierId | null {
+  const have = Math.round(memoryGb);
+  return CLOUD_TIER_IDS.find((id) => TIER_SHAPES[id].memoryGb > have) ?? null;
+}
+
 export function isCloudTierId(value: unknown): value is CloudTierId {
   return (CLOUD_TIER_IDS as readonly unknown[]).includes(value);
 }

@@ -49,6 +49,7 @@ const MCP_RETURNED_RESPONSE_HEADERS = new Set([
   "content-type",
   "cache-control",
   "www-authenticate",
+  "retry-after",
   "location",
   "allow",
   "x-frame-options",
@@ -64,6 +65,7 @@ export type McpMount = { kind: "account"; key: string };
 
 type PendingMcpRequest = {
   control: WebSocket;
+  accountMount: boolean;
   resolve: (response: Response) => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -160,7 +162,7 @@ export async function forwardMcp(
       fwd.pending.delete(rid);
       resolve(mcpErrorResponse(504, "timeout", "That computer took too long to answer."));
     }, MCP_RESPONSE_TIMEOUT_MS);
-    fwd.pending.set(rid, { control: socket, resolve, timer });
+    fwd.pending.set(rid, { control: socket, accountMount: Boolean(mount), resolve, timer });
   });
   try {
     socket.send(JSON.stringify(mount
@@ -184,12 +186,14 @@ function settleMcp(fwd: McpForwarding, rid: string, response: Response): void {
 /** The brain's `http_res`: only the socket the request went out on may answer it. */
 export function answerMcp(fwd: McpForwarding, control: WebSocket, parsed: Record<string, unknown>): void {
   const rid = parsed.rid;
-  if (typeof rid !== "string" || fwd.pending.get(rid)?.control !== control) return;
-  settleMcp(fwd, rid, mcpResponseFromBrain(parsed));
+  if (typeof rid !== "string") return;
+  const pending = fwd.pending.get(rid);
+  if (!pending || pending.control !== control) return;
+  settleMcp(fwd, rid, mcpResponseFromBrain(parsed, pending.accountMount));
 }
 
 /** Builds the client's response from the brain's answer, keeping only known headers. */
-function mcpResponseFromBrain(parsed: Record<string, unknown>): Response {
+function mcpResponseFromBrain(parsed: Record<string, unknown>, accountMount: boolean): Response {
   const status = typeof parsed.status === "number" && Number.isInteger(parsed.status)
     && parsed.status >= 200 && parsed.status <= 599
     ? parsed.status
@@ -198,8 +202,12 @@ function mcpResponseFromBrain(parsed: Record<string, unknown>): Response {
   if (parsed.headers && typeof parsed.headers === "object" && !Array.isArray(parsed.headers)) {
     for (const [key, value] of Object.entries(parsed.headers as Record<string, unknown>)) {
       const name = key.toLowerCase();
-      if (MCP_RETURNED_RESPONSE_HEADERS.has(name) && typeof value === "string" && !/[\r\n]/.test(value)) {
+      if (typeof value !== "string" || /[\r\n]/.test(value)) continue;
+      if (MCP_RETURNED_RESPONSE_HEADERS.has(name)) {
         headers.set(name, value);
+      } else if (accountMount && status === 503 && name === MCP_UNDELIVERED_HEADER && value === "vault_unavailable") {
+        // Pre-auth vault sync failure on an account mount: lets the Worker fail over to another machine.
+        headers.set(MCP_UNDELIVERED_HEADER, "vault_unavailable");
       }
     }
   }

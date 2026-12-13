@@ -10,6 +10,7 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import { chatLaunchStore } from "./chatLaunchStore";
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, subscribeCloudConnectionTargets } from "./cloudSavedChats";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The account's ADE Cloud lane computers as last read, kept after the read's
@@ -166,11 +167,26 @@ function noteCloudLaneComputers(
  */
 const forgotten = new Set<string>();
 
+registerAccountOwnedCache("cloud: forgotten lane computers", () => {
+  forgotten.clear();
+});
+
 /** Whether a machine is a DAEX Cloud computer this window deleted (`forgetCloudLaneComputer`). */
 export function isForgottenAdeCloudComputer(machine: { hostname?: string | null; machineKey?: string | null }): boolean {
   const host = machine.hostname?.trim().toLowerCase() ?? "";
   const key = machine.machineKey?.trim() ?? "";
   return (host !== "" && forgotten.has(host)) || (key !== "" && forgotten.has(key));
+}
+
+/** Whether a machine key refers to a DAEX Cloud computer that is currently resting (asleep/stopped/offline). */
+export function isRestingAdeCloudMachine(machineKey: string | null | undefined, offline: boolean): boolean {
+  const key = machineKey?.trim();
+  if (!key) return false;
+  const cloudLane = adeCloudLaneComputerForMachine({ machineKey: key });
+  return Boolean(
+    (cloudLane && cloudLane.state !== "running")
+    || (offline && isAdeCloudComputer({ machineKey: key })),
+  );
 }
 
 /**

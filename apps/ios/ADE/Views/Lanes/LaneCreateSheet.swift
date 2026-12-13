@@ -193,9 +193,13 @@ struct LaneCreateSheet: View {
           }
         )
       }
-      .padding(16)
+      .frame(maxWidth: 640, alignment: .leading)
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 16)
+      .padding(.top, 16)
+      .padding(.bottom, 40)
     }
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.sheet)
     .adeNavigationGlass()
     .navigationTitle("Setting up lane")
     .navigationBarTitleDisplayMode(.inline)
@@ -209,7 +213,7 @@ struct LaneCreateSheet: View {
   @ViewBuilder
   private var formContent: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 24) {
+      VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
         LaneFormSection(title: "Create lane", subtitle: createMode.help) {
           VStack(alignment: .leading, spacing: 10) {
             if showsModePicker {
@@ -276,11 +280,16 @@ struct LaneCreateSheet: View {
 
         if let errorMessage {
           ADESettingsNotice(message: errorMessage, tone: .crit)
+            .lineLimit(nil)
         }
       }
-      .padding(16)
+      .frame(maxWidth: 640, alignment: .leading)
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 16)
+      .padding(.top, 16)
+      .padding(.bottom, 40)
     }
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.sheet)
     .adeNavigationGlass()
     .navigationTitle(showsModePicker ? "New lane" : createMode.title)
     .navigationBarTitleDisplayMode(.inline)
@@ -561,7 +570,7 @@ struct LaneCreateSheet: View {
   private func hintText(_ text: String, warn: Bool) -> some View {
     Text(text)
       .font(.system(size: 12.5))
-      .foregroundStyle(warn ? ADEColor.warning : ADEColor.textSecondary)
+      .foregroundStyle(warn ? ADEColor.warningText : ADEColor.textSecondary)
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -811,7 +820,12 @@ struct LaneCreateSheet: View {
     Button {
       selectedTemplateId = id
     } label: {
-      HStack(alignment: .top, spacing: 12) {
+      HStack(alignment: .top, spacing: 10) {
+        Image(systemName: id == nil ? "minus.circle" : "square.stack.3d.up")
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(isSelected ? ADEColor.accentText : ADEColor.textMuted)
+          .frame(width: 18, height: 18)
+          .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 4) {
           Text(name)
             .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
@@ -825,17 +839,18 @@ struct LaneCreateSheet: View {
           }
         }
         Spacer(minLength: 8)
-        if isSelected {
-          Image(systemName: "checkmark")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(ADEColor.accent)
-            .padding(.top, 2)
-        }
+        Image(systemName: "checkmark")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(width: 18, height: 18)
+          .opacity(isSelected ? 1 : 0)
+          .accessibilityHidden(!isSelected)
       }
-      .padding(.vertical, 9)
+      .padding(.vertical, 10)
+      .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle())
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : [.isButton])
   }

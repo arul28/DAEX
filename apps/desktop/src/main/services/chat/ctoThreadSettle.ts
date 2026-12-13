@@ -297,8 +297,11 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
         return;
       }
       try {
-        // This turn's own overflow supersedes one an earlier turn left behind.
-        if (thisTurnOverflowed) managed.ctoPendingSettledAction = null;
+        // This turn's own overflow supersedes one an earlier turn left behind,
+        // never one a newer turn deferred while this one waited: that one runs
+        // (its message is the newer one), as on a turn with no overflow.
+        const pendingIsOlder = (managed.ctoPendingSettledAction?.userMessageSequence ?? 0) <= sequenceAtFailure;
+        if (thisTurnOverflowed && pendingIsOlder) managed.ctoPendingSettledAction = null;
         // Done, or kept for its own retry (which refreshes too): nothing more here.
         else if ((await runCtoPendingSettledAction(managed))?.refreshed || managed.ctoPendingSettledAction) return;
         if (thisTurnOverflowed) {

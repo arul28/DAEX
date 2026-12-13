@@ -1,4 +1,4 @@
-import { CaretRight, ChatsCircle, CircleNotch } from "@phosphor-icons/react";
+import { ChatsCircle, CircleNotch } from "@phosphor-icons/react";
 import { sideChatMenuStatus } from "../../../shared/sideChat";
 import { cn } from "../ui/cn";
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
@@ -119,7 +119,6 @@ export function SideChatDrawerRow({
       )}
       label="Side chat"
       status={status}
-      trailing={<CaretRight size={10} weight="bold" className="shrink-0 text-fg/30 group-hover:text-fg/60" aria-hidden />}
     />
   );
 }

@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore, type RefObject } from "react
 import type { OpenProjectBinding } from "../../shared/types";
 import { CLOUD_PHONE_MAX_MINUTES, cloudPhoneIdleMinutesOf, cloudPhoneIdleSecondsOf, type CloudPhoneStatusView } from "../../shared/cloudPhone";
 import { BRAND } from "../../shared/brand";
+import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountReadStamp, accountScope, isAccountReadCurrent, type AccountReadStamp } from "./accountScopedStorage";
 
@@ -219,6 +220,32 @@ export async function keepCloudPhoneOn(pin: OpenProjectBinding | null): Promise<
   const answer = await window.ade.cloudPhone.keepAlive(pin);
   await readCloudPhoneStatus(pin).catch(() => null);
   return answer.ok ? null : CLOUD_PHONE_ALREADY_STOPPED;
+}
+
+/**
+ * Stops a cloud iPhone without waking a resting cloud computer: stranded phones
+ * and resting/account-answered pins go straight to the account server
+ * (`phoneAccountStop`), and a direct stop falls back to the account server if
+ * the computer fails to answer.
+ */
+export async function stopCloudPhone(
+  pin: OpenProjectBinding | null,
+  phoneId: string | null,
+  stranded = false,
+  api: typeof window.ade.cloudPhone = window.ade.cloudPhone,
+): Promise<void> {
+  const accountStop = window.ade?.cloud?.phoneAccountStop;
+  if ((stranded || isAccountAnsweredPin(pin)) && phoneId && accountStop) {
+    await accountStop(phoneId);
+    return;
+  }
+  try {
+    await api.stop(pin);
+  } catch (caught) {
+    if (!phoneId || !accountStop) throw caught;
+    console.warn("cloud_phone.stop_via_account", caught instanceof Error ? caught.message : String(caught));
+    await accountStop(phoneId);
+  }
 }
 
 /** Reads the account's phone through `pin`'s machine and publishes it. Throws what the read throws. */

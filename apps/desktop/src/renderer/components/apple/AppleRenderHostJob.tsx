@@ -13,7 +13,7 @@ import { useAppleDuoModel } from "./useAppleDuoModel";
 import { completeAppleRenderRequest, renderAppleDeviceToProof, type AppleRenderFiled, type AppleRenderJob } from "./appleRenderProof";
 
 /**
- * One `ade apple render` taken by `AppleRenderHost`: the lane's device, its
+ * One `daex apple render` taken by `AppleRenderHost`: the lane's device, its
  * stream and a 3D view of it, mounted off screen for as long as the render
  * takes. Rendering is the pane's own `renderAppleDeviceToProof`; every call
  * goes to `job.pin`, the machine that asked.
@@ -80,11 +80,11 @@ export default function AppleRenderHostJob({
         if (cancelled) return;
         const lane = listed.lane;
         if (!lane) {
-          fail("This lane has no Apple device. Start one with \"ade apple start\", then render again.");
+          fail("This lane has no Apple device. Start one with \"daex apple start\", then render again.");
           return;
         }
         if (!laneDeviceBooted(listed)) {
-          fail(`${lane.name} is off. Start it with "ade apple start", then render again.`);
+          fail(`${lane.name} is off. Start it with "daex apple start", then render again.`);
           return;
         }
         setDevice({
@@ -144,7 +144,7 @@ export default function AppleRenderHostJob({
   useEffect(() => {
     if (finishedRef.current || hasFrames || stream.state !== "error") return;
     const message = stream.error ?? streamErrorRef.current ?? "The device's live view did not start.";
-    fail(isAppleDeviceOffError(message) ? `${device?.name ?? "The device"} is off. Start it with "ade apple start", then render again.` : message);
+    fail(isAppleDeviceOffError(message) ? `${device?.name ?? "The device"} is off. Start it with "daex apple start", then render again.` : message);
   }, [device?.name, fail, hasFrames, stream.error, stream.state]);
   useEffect(() => {
     const timer = window.setTimeout(() => {

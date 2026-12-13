@@ -5,6 +5,8 @@ import { cn } from "../../lib/cn";
 import { CopyButton } from "../CopyButton";
 import { LINKS } from "../../lib/links";
 import type { InstallTarget } from "../../lib/installTargets";
+import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
+import { BRAND } from "../../../../desktop/src/shared/brand";
 import {
   ANALYTICS_CTA_ATTRIBUTE,
   ANALYTICS_CTA_POSITION_ATTRIBUTE,
@@ -75,9 +77,12 @@ function CommandLine({
  */
 export function InstallDialog({
   target,
+  inviteCode,
   onClose,
 }: {
   target: InstallTarget;
+  /** The invite page's code. A command copied above replaces the invite link on the clipboard, so it can be copied here. */
+  inviteCode?: string | null;
   onClose: () => void;
 }) {
   const reduceMotion = useReducedMotion() ?? true;
@@ -284,6 +289,15 @@ export function InstallDialog({
                   </li>
                 ))}
               </ul>
+            </section>
+          ) : null}
+
+          {inviteCode ? (
+            <section className="mt-7 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-[color:var(--color-hairline)] pt-4">
+              <p className="m-0 max-w-[60ch] text-[13px] leading-[1.55] text-[color:var(--color-cream-muted)]">
+                {BRAND.NAME}'s sign-in fills in your invite from a copied invite link. Copy it last, after any install command.
+              </p>
+              <CopyButton value={cloudInviteLink(inviteCode)} variant="editorial" compact label="Copy your invite link" />
             </section>
           ) : null}
 

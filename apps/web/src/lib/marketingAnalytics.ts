@@ -24,6 +24,15 @@ export const MARKETING_SCREENS = {
   PRIVACY: "privacy",
   SECURITY: "security",
   TERMS: "terms",
+  /** The product pages the header's Product menu opens. */
+  PRODUCT_DESKTOP: "product_desktop",
+  PRODUCT_WEB: "product_web",
+  PRODUCT_CLOUD: "product_cloud",
+  PRODUCT_IOS_APPS: "product_ios_apps",
+  PRODUCT_MODELS: "product_models",
+  PRODUCT_SCOUTS: "product_scouts",
+  PRODUCT_TESTING: "product_testing",
+  PRODUCT_PRS: "product_prs",
   NOT_FOUND: "not_found",
 } as const;
 
@@ -133,6 +142,14 @@ export const MARKETING_CTA_LABELS = {
   CHOOSE_PLAN_PLUS: "choose_plan_plus",
   CHOOSE_PLAN_PRO: "choose_plan_pro",
   CHOOSE_PLAN_MAX: "choose_plan_max",
+  // The home hero on a phone, which cannot run the desktop app: keep the
+  // download link for a computer (copy it, or email it to yourself).
+  COPY_DESKTOP_LINK: "copy_desktop_link",
+  EMAIL_DESKTOP_LINK: "email_desktop_link",
+  // The hero's "New: iOS apps with no Mac" pill.
+  IOS_SPOTLIGHT: "ios_spotlight",
+  // A link to `/pricing` that is a call to action (the home page's last band).
+  VIEW_PRICING: "view_pricing",
 } as const;
 
 export type MarketingCtaLabel = (typeof MARKETING_CTA_LABELS)[keyof typeof MARKETING_CTA_LABELS];
@@ -152,6 +169,10 @@ export const MARKETING_CTA_POSITIONS = {
   HOME_CLOUD: "home_cloud",
   // `/pricing`'s plan finder: the button under the plan it suggests.
   PLAN_FINDER: "plan_finder",
+  // The home page's last band ("Free on your machines. Free in the cloud.").
+  HOME_FINAL: "home_final",
+  // A product page (/cloud, /scouts, ...): its header and its last band. The page view names the page.
+  PRODUCT_PAGE: "product_page",
 } as const;
 
 export type MarketingCtaPosition =
@@ -207,6 +228,14 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/security": MARKETING_SCREENS.SECURITY,
   "/terms": MARKETING_SCREENS.TERMS,
   "/_og": null,
+  "/desktop": MARKETING_SCREENS.PRODUCT_DESKTOP,
+  "/web": MARKETING_SCREENS.PRODUCT_WEB,
+  "/cloud": MARKETING_SCREENS.PRODUCT_CLOUD,
+  "/ios-apps": MARKETING_SCREENS.PRODUCT_IOS_APPS,
+  "/models": MARKETING_SCREENS.PRODUCT_MODELS,
+  "/scouts": MARKETING_SCREENS.PRODUCT_SCOUTS,
+  "/testing": MARKETING_SCREENS.PRODUCT_TESTING,
+  "/prs": MARKETING_SCREENS.PRODUCT_PRS,
 });
 
 const ALLOWED_FEATURES = new Set<string>(Object.values(MARKETING_FEATURES));
@@ -287,7 +316,20 @@ export type MarketingLanding = {
   referrer: string | null;
   referringDomain: string | null;
   utm: Partial<Record<(typeof UTM_KEYS)[number], string>>;
+  /** An ad's campaign slug from `?daex_src=` (e.g. `free-machines-ad`), as `campaignSlug` makes it. */
+  campaign?: string | null;
 };
+
+/**
+ * A campaign slug: lowercase, runs of anything outside `[a-z0-9]` become one
+ * hyphen, at most 64 characters; null when nothing is left. The account
+ * server keeps only values in this shape (`signupCampaignSlug` in
+ * apps/account-directory/src/signupAnalytics.ts).
+ */
+export function campaignSlug(value: string | null | undefined): string | null {
+  const slug = (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 64).replace(/-+$/, "");
+  return slug || null;
+}
 
 function boundedValue(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
@@ -302,9 +344,11 @@ function boundedValue(value: string | null | undefined): string | null {
 export function readMarketingLanding(href: string, referrer: string): MarketingLanding {
   const utm: MarketingLanding["utm"] = {};
   let host = "";
+  let campaign: string | null = null;
   try {
     const url = new URL(href);
     host = url.hostname;
+    campaign = campaignSlug(url.searchParams.get("daex_src"));
     for (const key of UTM_KEYS) {
       const value = boundedValue(url.searchParams.get(key));
       if (value) utm[key] = value;
@@ -323,6 +367,7 @@ export function readMarketingLanding(href: string, referrer: string): MarketingL
     referrer: external ? boundedValue(`${external.origin}${withoutInviteCode(external.pathname)}`) : null,
     referringDomain: external ? boundedValue(external.hostname) : null,
     utm,
+    campaign,
   };
 }
 
@@ -357,6 +402,7 @@ export function marketingLandingProperties(landing: MarketingLanding): Record<st
     $referrer: landing.referrer ?? "$direct",
     $referring_domain: landing.referringDomain ?? "$direct",
     ...landing.utm,
+    ...(landing.campaign ? { daex_campaign: landing.campaign } : {}),
   };
 }
 
@@ -369,6 +415,7 @@ export function firstTouchProperties(landing: MarketingLanding): Record<string, 
     const value = landing.utm[key];
     if (value) properties[`first_${key}`] = value;
   }
+  if (landing.campaign) properties.first_daex_campaign = landing.campaign;
   return properties;
 }
 
@@ -415,6 +462,8 @@ type MarketingAnalyticsOptions = {
   isEnabled: () => boolean;
   /** Attribution for each event: the current page and the visit's landing. */
   context?: () => Record<string, string>;
+  /** Active PostHog replay `$session_id`, when replay is recording. */
+  getReplaySessionId?: () => string | null;
   /**
    * While this answers false, events wait in memory, before any quota, dedupe
    * or storage write, with the page and time they happened on;
@@ -436,9 +485,18 @@ type HeldEvent = {
 const HELD_EVENT_LIMIT = 50;
 
 const STATE_STORAGE_KEY = "ade.analytics.marketing.budget.v1";
-const DISTINCT_ID_STORAGE_KEY = "ade.analytics.marketing.id.v1";
+export const DISTINCT_ID_STORAGE_KEY = "ade.analytics.marketing.id.v1";
 export const FIRST_TOUCH_STORAGE_KEY = "ade.analytics.marketing.first-touch.v1";
-const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
+/** This tab's landing (`marketingLandingProperties`), kept in sessionStorage. */
+export const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
+export const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
+const VALID_REPLAY_SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
+
+export function normalizeMarketingReplaySessionId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return VALID_REPLAY_SESSION_ID.test(trimmed) ? trimmed : null;
+}
 
 function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -516,6 +574,7 @@ export class MarketingAnalytics {
   private readonly now: () => Date;
   private readonly idFactory: () => string;
   private readonly context: () => Record<string, string>;
+  private readonly getReplaySessionId: () => string | null;
   private readonly heldUntil: (() => boolean) | null;
   private held: HeldEvent[] = [];
   private storageHealthy = true;
@@ -528,6 +587,7 @@ export class MarketingAnalytics {
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => crypto.randomUUID());
     this.context = options.context ?? (() => ({}));
+    this.getReplaySessionId = options.getReplaySessionId ?? (() => null);
     this.heldUntil = options.heldUntil ?? null;
   }
 
@@ -702,6 +762,7 @@ export class MarketingAnalytics {
 
     const distinctId = this.distinctId();
     if (!distinctId) return "disabled";
+    const replaySessionId = this.safeReplaySessionId();
 
     const payload: PostHogCapturePayload = {
       api_key: this.projectToken,
@@ -710,6 +771,7 @@ export class MarketingAnalytics {
       ...(heldEvent ? { timestamp: heldEvent.at.toISOString() } : {}),
       properties: {
         ...(heldEvent?.context ?? this.safeContext()),
+        ...(replaySessionId ? { $session_id: replaySessionId } : {}),
         surface: "web",
         route_kind: "marketing",
         $process_person_profile: false,
@@ -754,6 +816,14 @@ export class MarketingAnalytics {
       return this.context();
     } catch {
       return {};
+    }
+  }
+
+  private safeReplaySessionId(): string | null {
+    try {
+      return normalizeMarketingReplaySessionId(this.getReplaySessionId());
+    } catch {
+      return null;
     }
   }
 

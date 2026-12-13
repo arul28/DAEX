@@ -1,13 +1,16 @@
 import { fetchReleaseManifestJson } from "../../../../../ade-cli/src/lib/releaseAssets";
 import {
-  BETA_FEED_MANIFEST_URL,
-  LATEST_STABLE_MANIFEST_URL,
-  parseReleaseManifest,
   updateTrackLabel,
   updateTrackOfVersion,
   type ReleaseManifest,
   type UpdateTrack,
 } from "../../../shared/updateTrack";
+import {
+  resolveTrackManifestWithTrafficCopFallback,
+  type TrafficCopAuthContext,
+} from "../../../shared/trafficCopClient";
+import { captureError } from "../../../shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { TrackSwitchCheckResult } from "../../../shared/types";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
 import type { Logger } from "../logging/logger";
@@ -20,6 +23,10 @@ export type TrackSwitchGuardDeps = {
   fetchJson?: (url: string) => Promise<unknown | null>;
   /** Every database file on this machine. Injected in tests. */
   listDatabasePaths?: () => Array<{ label: string; dbPath: string }>;
+  /** Optional Traffic Cop directory base URL; queried first with clean GitHub fallback. */
+  trafficCopBaseUrl?: string | null;
+  /** Optional signed-in account credentials for ring-aware Traffic Cop resolution. */
+  trafficCopAuth?: TrafficCopAuthContext | null;
 };
 
 /**
@@ -47,9 +54,53 @@ export async function checkTrackSwitch(args: {
   // Back to the track this build is on: nothing installs, so nothing to check.
   if (target === runningTrack) return { allowed: true, target, targetVersion: null };
 
-  let raw: unknown | null;
+  let manifest: ReleaseManifest | null = null;
   try {
-    raw = await fetchJson(target === "beta" ? BETA_FEED_MANIFEST_URL : LATEST_STABLE_MANIFEST_URL);
+    const resolved = await resolveTrackManifestWithTrafficCopFallback({
+      track: target,
+      trafficCopBaseUrl: args.deps?.fetchJson ? null : args.deps?.trafficCopBaseUrl,
+      trafficCopAuth: args.deps?.trafficCopAuth,
+      fetchGithubManifest: fetchJson,
+      onTrafficCopFallback: (error) => {
+        args.logger?.warn("autoUpdate.track_switch_traffic_cop_fallback", {
+          target,
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+        });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "track_switch_traffic_cop_fallback" },
+          fingerprint: ["auto_update", "track_switch_traffic_cop_fallback"],
+        });
+      },
+    });
+    if (resolved.kind === "revoked") {
+      return {
+        allowed: false,
+        target,
+        reason: `The newest ${targetLabel} build has been paused while an issue is investigated. Try again after a newer release.`,
+      };
+    }
+    if (resolved.kind === "halted") {
+      return {
+        allowed: false,
+        target,
+        reason: `${targetLabel} rollouts are temporarily paused right now. Try again shortly.`,
+      };
+    }
+    if (resolved.kind === "not_found") {
+      if (target === "beta") {
+        return { allowed: false, target, reason: "There is no Beta build to switch to right now. Try again later." };
+      }
+      manifest = null;
+    } else if (resolved.kind === "unreadable") {
+      return {
+        allowed: false,
+        target,
+        reason: `${BRAND.NAME} couldn't read the newest ${targetLabel} build's details, so it can't tell whether that build can open your projects. Try again later.`,
+      };
+    } else {
+      manifest = resolved.manifest;
+    }
   } catch (error) {
     args.logger?.warn("autoUpdate.track_switch_manifest_failed", { target, error: String(error) });
     return {
@@ -57,22 +108,6 @@ export async function checkTrackSwitch(args: {
       target,
       reason: `${BRAND.NAME} couldn't reach GitHub to check the newest ${targetLabel} build. Check your connection and try again.`,
     };
-  }
-  let manifest: ReleaseManifest | null;
-  if (raw === null) {
-    if (target === "beta") {
-      return { allowed: false, target, reason: "There is no Beta build to switch to right now. Try again later." };
-    }
-    manifest = null;
-  } else {
-    manifest = parseReleaseManifest(raw);
-    if (!manifest || manifest.track !== target) {
-      return {
-        allowed: false,
-        target,
-        reason: `${BRAND.NAME} couldn't read the newest ${targetLabel} build's details, so it can't tell whether that build can open your projects. Try again later.`,
-      };
-    }
   }
 
   const targetDbCompat = manifest ? manifest.dbCompat : LEGACY_DB_COMPAT_LEVEL;

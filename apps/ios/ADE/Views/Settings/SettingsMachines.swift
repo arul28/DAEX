@@ -254,6 +254,8 @@ func settingsMachines(
     let dedupeKey = identity?.lowercased() ?? "name:\(host.hostName.lowercased())"
     guard seen.insert(dedupeKey).inserted else { continue }
     let key = pairedKey(identity: identity)
+    // DAEX Cloud computers live in the DAEX Cloud sheet, never as individual Settings rows.
+    if let key, syncService.isCloudFleetKey(key) { continue }
     result.append(SettingsMachine(
       id: "saved-\(host.id)",
       name: host.hostName,
@@ -456,11 +458,12 @@ final class SettingsMachineController: ObservableObject {
        syncService.cloudMachineFleetKeys.contains(key) {
       if syncService.primaryIsAttached {
         run(machine, success: "\(machine.name) connected") {
-          await fleet.connect(machineKey: key, timeout: .seconds(15))
+          await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
         }
       } else {
         run(machine, success: "\(machine.name) connected") {
-          await syncService.switchFocusKeepingPrevious(toMachineKey: key)
+          await cloudNotePersonStart(fleetKey: key, sync: syncService)
+          return await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userButton)
         }
       }
       return
@@ -548,7 +551,7 @@ final class SettingsMachineController: ObservableObject {
       run(machine, success: "\(machine.name) connected") {
         let ok: Bool
         if machine.isPrimary {
-          if await syncService.wakeFocusedCloudMachineIfAsleep() { return true }
+          if await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton) { return true }
           // A wake that failed says why. A reconnect after it would only try
           // the old routes and replace that reason with a vaguer one.
           if syncService.cloudWakeFailure(fleetKey: key) == nil {
@@ -556,7 +559,7 @@ final class SettingsMachineController: ObservableObject {
           }
           ok = syncService.connectionState == .connected
         } else {
-          ok = await fleet.connect(machineKey: key, timeout: .seconds(15))
+          ok = await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
         }
         if !ok, let failure = syncService.cloudWakeFailure(fleetKey: key) {
           self.errors[machine.id] = .connect(failure)
@@ -958,6 +961,9 @@ struct SettingsMachineListRow<Destination: View>: View {
 /// One machine row: icon, computer name, the install, a state
 /// line, and one trailing control (live dot, Connect, Retry or a spinner).
 struct SettingsMachineRow: View {
+  static let iconSize: CGFloat = 36
+  static let iconSpacing: CGFloat = 12
+
   let machine: SettingsMachine
   var busy = false
   var error: SettingsMachineError?
@@ -971,8 +977,8 @@ struct SettingsMachineRow: View {
   @ObservedObject private var updates = MachineUpdateStore.shared
 
   var body: some View {
-    HStack(spacing: 12) {
-      ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: 36)
+    HStack(spacing: Self.iconSpacing) {
+      ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: Self.iconSize)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Text(machine.title)
@@ -1677,6 +1683,17 @@ func settingsPlatformName(_ raw: String) -> String {
   }
 }
 
+extension ADESettingsRow {
+  /// Keep the row's own text inset and reserve the same icon column as a computer.
+  func machineIcon(_ symbol: String, tint: ADESettingsTint = .slate) -> some View {
+    padding(.leading, SettingsMachineRow.iconSize + SettingsMachineRow.iconSpacing)
+      .overlay(alignment: .leading) {
+        ADESettingsIconTile(symbol: symbol, tint: tint, size: SettingsMachineRow.iconSize)
+          .padding(.leading, ADEKit.inset)
+      }
+  }
+}
+
 /// ADE Cloud as one machine in Settings › Machines: how many lane computers
 /// it has and how many are awake. Each lane's computer wakes when work is
 /// sent to it, so the row has no Connect.
@@ -1711,14 +1728,15 @@ struct SettingsCloudMachineRow: View {
         }
         .adeInspectable("Settings.Machines.ADECloud")
       } else {
-        ADESettingsRow(ADECloudMachine.name, hint: rowHint, symbol: ADECloudMachine.symbol)
+        ADESettingsRow(ADECloudMachine.name, hint: rowHint)
+          .machineIcon(ADECloudMachine.symbol)
           .adeInspectable("Settings.Account.ADECloud")
       }
     }
   }
 
   private func hint(count: Int, awake: Int) -> String {
-    guard count > 0 else { return "No cloud lanes yet. A chat you start on \(Brand.cloudName) makes one." }
+    guard count > 0 else { return "No cloud lanes yet" }
     let lanes = count == 1 ? "1 lane computer" : "\(count) lane computers"
     return "\(lanes), \(awake) awake. A computer wakes when you send it work."
   }

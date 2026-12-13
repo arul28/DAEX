@@ -474,7 +474,10 @@ final class WorkLaneToolsModel: ObservableObject {
     guard !trimmed.isEmpty else { return }
     await refresh(laneId: trimmed, syncService: syncService)
     while !Task.isCancelled {
-      try? await Task.sleep(for: Self.refreshInterval)
+      let interval: Duration = (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
+        ? .seconds(25)
+        : Self.refreshInterval
+      try? await Task.sleep(for: interval)
       guard !Task.isCancelled else { return }
       guard !paused else { continue }
       await refresh(laneId: trimmed, syncService: syncService)
@@ -641,6 +644,15 @@ final class WorkChatToolsRelay: ObservableObject {
   @Published private(set) var chips: [WorkToolChip] = []
   /// Opens a chip's tool exactly as tapping the chip does (phone layout).
   var openChip: ((WorkToolChip) -> Void)?
+  /// Opens a live visual stream item from the "Now Live" floating pill.
+  var openLiveStream: ((WorkNowLiveStreamItem) -> Void)?
+  /// Reads the poller's latest cached snapshots on demand without observing the model.
+  var latestSeed: (() -> DuoToolSeed)?
+  /// Looks up a remote work copy's latest device read by its namespaced lane id.
+  var remoteRead: ((String) -> WorkLaneToolsModel.RemoteRead?)?
+  /// Builds the `LiveStageSourceContext` for the open chat so `LiveStage`'s
+  /// floating Source Switcher can switch sources or ask an active agent.
+  var makeSourceContext: (() -> LiveStageSourceContext)?
 
   func publish(_ next: [WorkToolChip]) {
     if chips != next { chips = next }
@@ -648,6 +660,10 @@ final class WorkChatToolsRelay: ObservableObject {
 
   func open(_ chip: WorkToolChip) {
     openChip?(chip)
+  }
+
+  func openStream(_ item: WorkNowLiveStreamItem) {
+    openLiveStream?(item)
   }
 }
 
@@ -698,12 +714,15 @@ struct WorkLaneToolsPresenter: ViewModifier {
         relay?.openChip = { [weak model = self.model] chip in
           model?.open(chip, macDesktopStream: macDesktopStream)
         }
+        relay?.remoteRead = { [weak model = self.model] targetLaneId in
+          model?.remoteReads[targetLaneId]
+        }
       }
       .onChange(of: model.chips, initial: true) { _, allChips in
-        // The Tools menus and the pane list the lane's own tools by tab; a
-        // device on another machine is a pill only (it opens on the stage).
-        let chips = allChips.filter { $0.remote == nil }
-        relay?.publish(chips)
+        // Keep both local AND remote device chips visible to the Tools relay
+        // and Duo pane so remote Mac Studio / Android / Desktop streams are
+        // first-class everywhere, not only on the floating pill.
+        relay?.publish(allChips)
         var seed = DuoToolSeed(
           appleStatus: model.appleStatus,
           macDesktop: model.macDesktopState,
@@ -720,7 +739,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
           seed.appControlStream = true
         }
         #endif
-        duoPane?.setToolTabs(chips.map(\.duoToolTab), seed: seed)
+        duoPane?.setToolSeed(seed, chipCount: allChips.count)
       }
       .sheet(isPresented: model.isPresented(.toolSheet(.browser))) {
         toolSheet(.browser)
@@ -747,7 +766,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
             chatSessionId: chatSessionId,
             fromPane: false,
             onClose: nil,
-            preview: nil
+            preview: nil,
+            sourceContext: relay?.makeSourceContext?()
           )
           return
         }
@@ -773,7 +793,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
           chatSessionId: chatSessionId,
           fromPane: false,
           onClose: nil,
-          preview: stagePreview
+          preview: stagePreview,
+          sourceContext: relay?.makeSourceContext?()
         )
       }
   }

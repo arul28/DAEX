@@ -7,7 +7,7 @@ import { isRecord, asArray } from "../shared/utils";
 /** Linear workflow state types that count as open work. */
 export const OPEN_ISSUE_STATE_TYPES = ["triage", "backlog", "unstarted", "started"];
 
-export { priorityIsValid, toNormalizedIssue, LINEAR_LIST_CHILDREN_PAGE_SIZE } from "../../../shared/linearIssueNormalize";
+export { priorityIsValid, toNormalizedIssue, linearGithubSyncFrom, LINEAR_LIST_CHILDREN_PAGE_SIZE } from "../../../shared/linearIssueNormalize";
 import { LINEAR_LIST_CHILDREN_PAGE_SIZE, toNormalizedIssue } from "../../../shared/linearIssueNormalize";
 
 export type LinearRateBudget = {
@@ -118,8 +118,12 @@ export const ISSUE_FIELDS_FRAGMENT = `
     inverseRelations(first: 10) { nodes { type issue { ${ISSUE_REF_FIELDS} } } }
   `;
 
+/** The GitHub issues Linear mirrors this issue (and its comments) to. */
+export const ISSUE_GITHUB_SYNC_FIELDS = `syncedWith { service metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }`;
+
 export const ISSUE_DETAIL_FIELDS_FRAGMENT = `
     ${ISSUE_BASE_FIELDS}
+    ${ISSUE_GITHUB_SYNC_FIELDS}
     children(first: 50) { nodes { ${ISSUE_REF_FIELDS} } pageInfo { hasNextPage } }
     comments(first: 50) { nodes { id } pageInfo { hasNextPage } }
     relations(first: 25) { nodes { type relatedIssue { ${ISSUE_REF_FIELDS} } } }

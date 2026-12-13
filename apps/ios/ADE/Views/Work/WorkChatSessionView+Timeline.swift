@@ -702,7 +702,10 @@ extension WorkChatSessionView {
       onOpenPr: { prNumber in
         Task { await onOpenPr(prNumber) }
       },
-      onRunInBackground: onBackgroundCommand
+      onRunInBackground: onBackgroundCommand,
+      teamBoardSessionId: toolCard.id == timelineSnapshot.firstTeamStartToolCardId && workTeamBoardServed(sessionId: session.id)
+        ? session.id
+        : nil
     )
     .equatable()
   }
@@ -768,7 +771,7 @@ extension WorkChatSessionView {
     } else if card.kind == "ctoLearned", let learned = card.ctoLearned {
       CtoNotesLine(model: CtoNotesModel(learned: [learned]), accent: ctoLive?.look.ctoAccent ?? ADEColor.accent, live: ctoLive)
     } else if card.kind == "resetCredit" {
-      WorkResetCreditNoticeView(card: card)
+      WorkResetCreditNoticeView(card: card, sessionId: session.id)
     } else if card.kind == "rootFullAccess" {
       WorkRootFullAccessNoticeView(card: card, sessionId: session.id)
     } else if card.kind == "turnDiagnostics" {

@@ -16,6 +16,7 @@ import { PAIRED_RUNTIME_PROBE_CLOSE_REASON } from "../../../../desktop/src/share
 import { MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS } from "../../../../desktop/src/shared/syncMobileCompatibility";
 import { CONNECTION_ATTEMPT_RESERVATION_TTL_MS, SYNC_HOST_CHAT_ACTIVE_BACKGROUND_BACKPRESSURE_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_MAX_RECORD_BYTES, SYNC_HOST_PRIORITY_MAX_CHANGESET_DEFER_MS, buildSyncHostHelloOkPayload, createSyncHostService, createTerminalInputDedupeLedger, adoptedSyncHostCursorForPeer, isRuntimeOnlySyncPeer, isRuntimeHostPairingRecord, resolveSyncHostInboundProjectScope, selectChangesetBatchChunk } from "./syncHostService";
 import { createBrainProjectActionsSyncHandler } from "./brainProjectActionsSyncHandler";
+import { createSyncRosterFanout, createSyncRosterPeerState, type SyncRosterPeerState } from "./syncRosterFanout";
 import { createSyncArtifactReads, runSyncFileServiceRequest } from "./syncFileRequests";
 import {
   generateMachinePairingPin,
@@ -4546,6 +4547,55 @@ describe("sync host account authentication", () => {
           await env.close(guests.map((entry) => entry.client));
         }
       });
+
+      it("hardens work.startCliSession initialInput and model checks, and hides host OS on cliTyping when hideMachines is on", async () => {
+        const rights = laneSharePresetRights("collaborate");
+        rights.run.startCliSessions = true;
+        rights.run.typeInCliSessions = true;
+        rights.run.models = ["claude-sonnet", "nonexistent-model"];
+        rights.privacy.hideMachines = true;
+        const directory = fakeDirectory(grantsBody([grant()]));
+        const env = await startGuestHost(directory, { rights, platform: "darwin" });
+        let guest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          guest = await connectGuest(env.port, env.proof, directory);
+          // Control chars (Ctrl-C, ESC) and multi-line initialInput are refused.
+          for (const [index, badInput] of ["hello\x03world", "hello\x1b[31m", "line1\nline2"].entries()) {
+            const refused = await runCommand(guest.client, `bad-${index}`, "work.startCliSession", {
+              laneId: sharedLane,
+              provider: "claude",
+              modelId: "claude-sonnet",
+              permissionMode: "default",
+              initialInput: badInput,
+            });
+            expect(refused).toMatchObject({ ok: false, error: { code: "lane_share_invalid_line" } });
+          }
+          // Model not actually available on host is refused.
+          const badModel = await runCommand(guest.client, "bad-model", "work.startCliSession", {
+            laneId: sharedLane,
+            provider: "claude",
+            modelId: "nonexistent-model",
+            permissionMode: "default",
+          });
+          expect(badModel).toMatchObject({ ok: false, error: { code: "lane_share_model_unavailable" } });
+        } finally {
+          await env.close([guest?.client ?? null]);
+        }
+
+        // On Windows with hideMachines: true, cliTyping.reason must not reveal "windows_host".
+        const winEnv = await startGuestHost(directory, { rights, platform: "win32" });
+        let winGuest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          winGuest = await connectGuest(winEnv.port, winEnv.proof, directory);
+          const state = await runCommand(winGuest.client, "win-state", "laneShare.getGuestState", {});
+          expect(state).toMatchObject({
+            ok: true,
+            result: { machine: null, cliTyping: { available: false, reason: "unavailable" } },
+          });
+        } finally {
+          await winEnv.close([winGuest?.client ?? null]);
+        }
+      });
     });
   });
 
@@ -6273,6 +6323,11 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.updateRights",
         "laneShare.revoke",
         "laneShare.resendInvite",
+        "laneShare.createLink",
+        "laneShare.revokeLink",
+        "laneShare.approveRequest",
+        "laneShare.denyRequest",
+        "laneShare.setLaneSettings",
         // Making, waking, resizing or deleting a cloud machine spends or
         // deletes: the phone's controller only, never a read-only viewer.
         "cloud.write",
@@ -6300,14 +6355,34 @@ describe("CTO-gated Linear sync commands", () => {
         "machine.updateAndRestart",
         // Turning shared GitHub credentials on/off on this computer is controller-only.
         "github.setAccountCredentialOnComputer",
+        // Saving, checking, removing or scoping the account's App Store Connect key.
+        "appStoreConnect.connect",
+        "appStoreConnect.verify",
+        "appStoreConnect.disconnect",
+        "appStoreConnect.setWhere",
+        "appStoreConnect.setDefaultTeam",
+        "appStoreConnect.removeTeam",
+        "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
+        "appStoreConnect.connect",
+        "appStoreConnect.verify",
+        "appStoreConnect.disconnect",
+        "appStoreConnect.setWhere",
+        "appStoreConnect.setDefaultTeam",
+        "appStoreConnect.removeTeam",
+        "appStoreConnect.setProjectTeam",
         "cloud.restoreKeptLane",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",
         "laneShare.updateRights",
         "laneShare.revoke",
         "laneShare.resendInvite",
+        "laneShare.createLink",
+        "laneShare.revokeLink",
+        "laneShare.approveRequest",
+        "laneShare.denyRequest",
+        "laneShare.setLaneSettings",
         "work.runShellBlock",
         "machine.updateImpact",
         "machine.updateAndRestart",
@@ -6412,7 +6487,8 @@ describe("CTO-gated Linear sync commands", () => {
         ]);
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
-        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.")
+        // The App Store Connect key is the account's too.
+        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);
@@ -10745,6 +10821,100 @@ describe("chatLogV2 durable chat log", () => {
       await waitForValue(() => (harness.chatEventSequences(client.envelopes).includes(10) ? true : null), "row past the cap");
     } finally {
       await harness.dispose();
+    }
+  });
+});
+
+describe("syncRosterFanout focusProjectId scoping", () => {
+  it("suppresses non-focused preview churn, still pushes turn-state/attention changes, and catches up in one delta on Hub return", async () => {
+    vi.useFakeTimers();
+    try {
+      let tick = 0;
+      let bgStatus: "running" | "idle" = "running";
+      let bgAwaitingInput = false;
+      const makeSnapshot = () => [
+        {
+          projectId: "proj-open",
+          rootPath: "/work/open",
+          displayName: "Open",
+          repoOriginUrl: null,
+          lastOpenedAt: "2026-12-12T10:00:00.000Z",
+          booted: true,
+          runningCount: 0,
+          attentionCount: 0,
+          lanes: [],
+          chats: [{ id: "c-open", laneId: "l1", title: "Open", toolType: "agent_chat" as const, status: "idle" as const, lastActivityAt: "2026-12-12T10:00:00.000Z", preview: "steady" }],
+        },
+        {
+          projectId: "proj-bg",
+          rootPath: "/work/bg",
+          displayName: "Background",
+          repoOriginUrl: null,
+          lastOpenedAt: "2026-12-12T10:00:00.000Z",
+          booted: true,
+          runningCount: bgStatus === "running" ? 1 : 0,
+          attentionCount: bgAwaitingInput ? 1 : 0,
+          lanes: [],
+          chats: [{ id: "c-bg", laneId: "l2", title: "BG", toolType: "agent_chat" as const, status: bgStatus, awaitingInput: bgAwaitingInput, lastActivityAt: `2026-12-12T10:00:0${tick}.000Z`, preview: `step-${tick}` }],
+        },
+      ];
+      type Peer = SyncRosterPeerState & { id: string };
+      const peer: Peer = { ...createSyncRosterPeerState(), id: "phone-1" };
+      const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      const fanout = createSyncRosterFanout<Peer>({
+        provider: { buildSnapshot: async () => makeSnapshot() },
+        subscribers: () => (peer.rosterSubscribed ? [peer] : []),
+        send: (_peer, type, payload) => {
+          sent.push({ type, payload: payload as Record<string, unknown> });
+          return true;
+        },
+        isDisposed: () => false,
+        logger: { warn() {} },
+        buildFailedLogEvent: "test",
+        resumeIdentity: (p) => p.id,
+        acceptsChatPatches: () => true,
+        acceptsChatPages: () => true,
+      });
+
+      await fanout.subscribe(peer, null, null, "proj-open");
+      expect(sent.map((m) => m.type)).toEqual(["roster_snapshot"]);
+      sent.length = 0;
+
+      // Preview & lastActivityAt churn on proj-bg while focused on proj-open: 0 deltas pushed.
+      tick = 1;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      tick = 2;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(0);
+
+      // Turn-state / awaitingInput transition on proj-bg: DOES push immediately for Activity/widgets.
+      const seqBeforeAttention = peer.rosterSeq;
+      bgAwaitingInput = true;
+      bgStatus = "idle";
+      tick = 3;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.type).toBe("roster_delta");
+      sent.length = 0;
+
+      // Further preview churn after attention stays suppressed.
+      tick = 4;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(0);
+
+      // Phone returns to Hub (even with an in-flight sinceSeq 1 behind peer.rosterSeq): catches up in one delta, no snapshot.
+      await fanout.subscribe(peer, null, seqBeforeAttention, null);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.type).toBe("roster_delta");
+      const patched = (sent[0]!.payload.patched as Array<{ projectId: string }>) ?? [];
+      expect(patched.map((p) => p.projectId)).toEqual(["proj-bg"]);
+      fanout.dispose();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

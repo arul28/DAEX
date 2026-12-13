@@ -5,7 +5,7 @@
     "load_session": true,
     "promptCapabilities": {
       "image": true,
-      "audio": false,
+      "audio": true,
       "embeddedContext": true
     },
     "sessionCapabilities": {
@@ -13,14 +13,22 @@
       "close": {},
       "load": {},
       "list": {},
-      "additionalDirectories": {}
+      "additionalDirectories": {},
+      "fork": {}
     },
     "session_capabilities": {
       "resume": {},
       "close": {},
       "load": {},
       "list": {},
-      "additionalDirectories": {}
+      "additionalDirectories": {},
+      "fork": {}
+    },
+    "mcpCapabilities": {
+      "http": true
+    },
+    "mcp_capabilities": {
+      "http": true
     },
     "auth": {
       "logout": {}
@@ -30,13 +38,14 @@
         "tier": true,
         "systemPrompt": {
           "append": true
-        }
+        },
+        "autoReview": true
       }
     }
   },
   "agentInfo": {
     "name": "Antigravity ACP Server",
-    "version": "1.5.20"
+    "version": "1.5.27"
   },
   "authMethods": [
     {

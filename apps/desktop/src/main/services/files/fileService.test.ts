@@ -137,6 +137,39 @@ describe("fileService", () => {
     }
   });
 
+  it("filters tracked-but-gitignored and .ade files out of searchText and quickOpen when refuseIgnored is true", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-guest-search-"));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      const git = (args: string[]) => execFileSync("git", args, { cwd: rootPath, stdio: "ignore" });
+      git(["init"]);
+      git(["config", "user.email", "test@example.com"]);
+      git(["config", "user.name", "Test"]);
+      fs.mkdirSync(path.join(rootPath, "src"), { recursive: true });
+      fs.mkdirSync(path.join(rootPath, "secrets"), { recursive: true });
+      fs.mkdirSync(path.join(rootPath, ".ade", "notes"), { recursive: true });
+      fs.writeFileSync(path.join(rootPath, ".gitignore"), ".env\nsecrets/\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, ".env"), "NEEDLE_SECRET=1\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, "secrets", "秘密.txt"), "NEEDLE_SECRET=2\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, ".ade", "notes", "p.md"), "NEEDLE_SECRET\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, "src", "ok.ts"), "export const x = 'NEEDLE_SECRET';\n", "utf8");
+      // Force-track ignored ASCII + Unicode files so `git grep` finds them as tracked-but-gitignored files.
+      git(["add", "-f", ".env", "secrets/秘密.txt", "src/ok.ts", ".gitignore"]);
+      git(["commit", "-m", "init"]);
+
+      // Even with limit: 1, ignored matches must not crowd out visible results.
+      const matches = await service.searchText({ workspaceId: "workspace-1", query: "NEEDLE_SECRET", limit: 1, refuseIgnored: true });
+      expect(matches.map((m) => m.path)).toEqual(["src/ok.ts"]);
+
+      const quick = await service.quickOpen({ workspaceId: "workspace-1", query: "env", refuseIgnored: true });
+      expect(quick.some((item) => item.path === ".env")).toBe(false);
+      const unicodeQuick = await service.quickOpen({ workspaceId: "workspace-1", query: "秘密", refuseIgnored: true });
+      expect(unicodeQuick.some((item) => item.path.includes("秘密"))).toBe(false);
+    } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
   // A chat's picture, by the absolute path its transcript lists: readable for
   // a lane of the project, from the attachments folder only, and only a picture.
   it("reads a chat's picture only from the project's attachments folder, and never for a guest", async () => {

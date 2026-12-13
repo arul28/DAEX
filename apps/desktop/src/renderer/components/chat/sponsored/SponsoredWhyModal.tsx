@@ -90,23 +90,12 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
           turnOff: localAndPlan,
         };
       }
-      if (s.kind === "phone") {
-        return {
-          kicker: "Bottom-left sidebar card",
-          title: `Your ${BRAND.CLOUD_NAME} iPhone is running on ad-supported pricing`,
-          lead: `You have ads turned on to lower ${BRAND.CLOUD_NAME} iPhone costs. While your hosted iPhone runs in the background, showing one quiet card here keeps its ${discount} active.`,
-          sectionLabel: "Active Cloud iPhone",
-          item: { name: `${BRAND.CLOUD_NAME} iPhone`, meta: context.proved ? `Live · ${discount} active` : "Live · ad-supported pricing" },
-          turnOff: localAndPlan,
-        };
-      }
-      const unreadName = lane ?? (count > 1 ? `${count} unread cloud chats` : "Unread cloud chat");
       return {
         kicker: "Bottom-left sidebar card",
-        title: `You have finished ${BRAND.CLOUD_NAME} work waiting in your sidebar`,
-        lead: `You have ads turned on to help keep ${BRAND.CLOUD_NAME} cheap. You have recent finished cloud replies waiting for you in the sidebar, so we show one quiet card here while no other card is on screen.`,
-        sectionLabel: "Waiting cloud replies",
-        item: { name: unreadName, meta: count > 1 ? `${count} finished cloud chats · ad-supported pricing` : "Finished cloud reply · ad-supported pricing" },
+        title: `Your ${BRAND.CLOUD_NAME} iPhone is running on ad-supported pricing`,
+        lead: `You have ads turned on to lower ${BRAND.CLOUD_NAME} iPhone costs. While your hosted iPhone runs in the background, showing one quiet card here keeps its ${discount} active.`,
+        sectionLabel: "Active Cloud iPhone",
+        item: { name: `${BRAND.CLOUD_NAME} iPhone`, meta: context.proved ? `Live · ${discount} active` : "Live · ad-supported pricing" },
         turnOff: localAndPlan,
       };
     }

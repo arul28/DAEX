@@ -206,7 +206,7 @@ extension WorkRootListScreen {
       return
     }
     // The saved copy of an ADE Cloud CLI or shell opens read-only, as on the phone.
-    if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: session.id, laneId: session.laneId) {
       cloudSessionCopyRow = copy
       return
     }
@@ -545,6 +545,7 @@ struct DuoWorkBoard<Card: View>: View {
 enum DuoWorkPreviewState {
   static var sessionId: String?
   static var tab: DuoToolTab?
+  static var showsGrid = false
   static var pr: DuoWorkPrPreview?
   /// The fixture chat's lane tools, so the pane's tools show without a machine.
   static var laneTools: WorkLaneToolsPreview?
@@ -588,7 +589,12 @@ enum DuoWorkPreviews {
     case "duo-work-empty": preset = .empty
     case "duo-work-new": preset = .compose
     case "duo-work-board": preset = .board
+    case "duo-work-grid": preset = .grid
     case "duo-work-tools": preset = .tools
+    case "duo-work-git": preset = .git
+    case "duo-work-files": preset = .files
+    case "duo-work-proof": preset = .proof
+    case "duo-work-browser": preset = .browser
     case "duo-work-info": preset = .info
     case "duo-work-pr": preset = .pr
     case "duo-work-collapsed": preset = .collapsed
@@ -597,6 +603,7 @@ enum DuoWorkPreviews {
     case "duo-work-stacked-tools": preset = .stackedTools
     case "duo-work-desktop": preset = .desktop
     case "duo-work-app": preset = .app
+    case "duo-work-cloud-iphone": preset = .cloudIphone
     default: return nil
     }
     return AnyView(DuoWorkPreviewHost(preset: preset))
@@ -608,7 +615,12 @@ private enum DuoWorkPreviewPreset {
   case empty
   case compose
   case board
+  case grid
   case tools
+  case git
+  case files
+  case proof
+  case browser
   case info
   case pr
   case collapsed
@@ -619,6 +631,8 @@ private enum DuoWorkPreviewPreset {
   case desktop
   /// App Control frames on the stage over the pane.
   case app
+  /// DAEX Cloud iPhone streaming live on the stage.
+  case cloudIphone
 }
 
 /// Mounts the real Work root over the Work list fixtures (about three dozen
@@ -656,6 +670,7 @@ private struct DuoWorkPreviewHost: View {
     // The second row of the first lane, so its selected highlight is on screen.
     DuoWorkPreviewState.sessionId = "wl-primary-running"
     DuoWorkPreviewState.tab = nil
+    DuoWorkPreviewState.showsGrid = false
     DuoWorkPreviewState.compose = false
     DuoWorkPreviewState.collapsed = false
     DuoWorkPreviewState.plain = false
@@ -692,8 +707,18 @@ private struct DuoWorkPreviewHost: View {
     case .board:
       DuoWorkPreviewState.sessionId = nil
       UserDefaults.standard.set(DuoWorkViewMode.board.rawValue, forKey: "ade.work.duo.viewMode")
+    case .grid:
+      DuoWorkPreviewState.showsGrid = true
     case .tools:
       DuoWorkPreviewState.tab = .simulator
+    case .git:
+      DuoWorkPreviewState.tab = .git
+    case .files:
+      DuoWorkPreviewState.tab = .files
+    case .proof:
+      DuoWorkPreviewState.tab = .proof
+    case .browser:
+      DuoWorkPreviewState.tab = .browser
     case .info:
       DuoWorkPreviewState.tab = .chatInfo
     case .pr:
@@ -715,6 +740,22 @@ private struct DuoWorkPreviewHost: View {
       )
     case .app:
       DuoWorkPreviewState.tab = .appControl
+    case .cloudIphone:
+      DuoWorkPreviewState.tab = .cloudIphone
+      if case .cloudIphone(let previewPhone) = WorkSessionDestinationView.liveStagePreview(.cloudIphone) {
+        CloudIphoneLiveStore.shared.noteStatus(previewPhone)
+        Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(350))
+          LiveStage.shared.open(
+            .cloudIphone(previewPhone),
+            laneId: WorkListPreviewData.hub.id,
+            chatSessionId: "wl-primary-running",
+            fromPane: false,
+            onClose: nil,
+            preview: .cloudIphone(previewPhone)
+          )
+        }
+      }
     case .plain:
       DuoWorkPreviewState.plain = true
       DuoWorkPreviewState.laneTools = nil

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
@@ -840,6 +841,7 @@ export function startBrainLoopWatchdog(args: {
         thresholdMs,
         checkIntervalMs: BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS,
         nearMissMs: BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS,
+        cpuCount: Math.max(1, typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length),
         breadcrumbFile: BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
         // The machine heartbeat a wait on the machine keeps fresh (see the worker).
         heartbeatFile: BRAIN_HEARTBEAT_FILE,

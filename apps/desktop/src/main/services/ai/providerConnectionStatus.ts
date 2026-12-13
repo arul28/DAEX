@@ -324,7 +324,12 @@ export async function buildProviderConnections(
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.
   const claudeHelperOnly = claudeApiKeyHelper && !claudeSavedLogin;
   const claudeDiskEvidence = claudeSavedLogin || claudeApiKeyHelper;
-  const codexDiskEvidence = (codexAuthFile && !removedDefault?.has("codex")) || signedInAccounts?.has("codex") === true;
+  // Codex keeps the file and reports a local login even after account/read
+  // says it was revoked. Other accounts on the machine still count.
+  const ignoreBaseLogin = (provider: string) => provider === "codex"
+    ? brokenDefaultProviders?.has(provider)
+    : removedDefault?.has(provider);
+  const codexDiskEvidence = (codexAuthFile && !ignoreBaseLogin("codex")) || signedInAccounts?.has("codex") === true;
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
@@ -342,9 +347,9 @@ export async function buildProviderConnections(
     // Only a CLI that answered counts. A status read does not ask it, and
     // then reports "installed, not checked", which says nothing about a login.
     // It reads the machine's own login, so a removed one tells nothing either way.
-    const ownLoginRemoved = removedDefault?.has(provider) === true;
-    const cliAuthenticated = !ownLoginRemoved && Boolean(cli?.installed && cli.authenticated && cli.verified);
-    const cliExplicitlyUnauthenticated = !ownLoginRemoved && Boolean(cli?.installed && cli.verified && !cli.authenticated);
+    const ignoreOwnLogin = ignoreBaseLogin(provider);
+    const cliAuthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.authenticated && cli.verified);
+    const cliExplicitlyUnauthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.verified && !cli.authenticated);
     const localCredsDetected = Boolean(localCreds);
     const authAvailable = Boolean(localCreds || cliAuthenticated || otherEvidence);
     // Local credential artifacts are only a fallback signal. If the CLI itself
@@ -391,7 +396,7 @@ export async function buildProviderConnections(
   ): void {
     if (!health) return;
     // A check of a removed login says nothing about the person's own accounts.
-    if (health.state === "ready" && removedDefault?.has(status.provider) && !signedInAccounts?.has(status.provider)) return;
+    if (health.state === "ready" && ignoreBaseLogin(status.provider) && !signedInAccounts?.has(status.provider)) return;
     // What a chat or a sign-in check proved outranks what the disk says.
     if (health.state === "auth-failed") status.signInState = "signed-out";
     if (health.state === "ready") status.signInState = "signed-in";

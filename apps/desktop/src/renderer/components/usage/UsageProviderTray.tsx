@@ -13,7 +13,7 @@ import { type ThemeId, useAppStore } from "../../state/appStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { providerColor } from "./providerColors";
-import { ProviderMark, UsageAccountRow } from "./UsageAccountRow";
+import { ProviderMark, STALE_READING_MS, UsageAccountRow } from "./UsageAccountRow";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "./usageDesign";
 import {
   type AccountLimitRow,
@@ -25,18 +25,15 @@ import { humanizeProvider } from "./usageProviderNames";
 import { openProviderSettings, providerSourceLine } from "./UsageProviderTile";
 import type { UsageRefreshOutcome } from "./useUsageSnapshot";
 import { formatUpdatedAge } from "./usageWindowFormat";
-import { formatTokens } from "../../lib/format";
+import { formatSpend } from "../../lib/format";
 import {
   formatTurnUsageShare,
-  openTurnUsageSession,
   turnUsageMachineSplitLine,
-  turnUsageRowTokens,
-  turnUsageSessionLabel,
-  turnUsageSessionMarks,
+  turnUsageRowNumbersTitle,
+  useTurnUsageRowTargets,
   useTurnUsageSummary,
 } from "./turnUsageRows";
-
-const STALE_READING_MS = 10 * 60_000;
+import { TurnUsageCopyLink } from "./TurnUsageCopyLink";
 
 function providerFreshness(
   status: UsageProviderStatus | null,
@@ -242,10 +239,13 @@ const TRAY_TOP_SESSIONS = 4;
 
 /**
  * The tray's "Top usage · 7d": which computers and which chats used this
- * provider. Read once when the tray opens, never on a collapsed popover.
+ * provider. Read once when the tray opens, never on a collapsed popover. The
+ * chats are this computer's (the per-turn ledger is machine-local), ranked
+ * and shared by API-equivalent dollars so the order and the percent agree.
  */
 function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsageProvider; onNavigate?: () => void }) {
   const machineName = useUsageMachineName();
+  const targetOf = useTurnUsageRowTargets();
   const projectBindingKey = useAppStore(
     (state) => `${state.project?.rootPath ?? ""}:${state.projectBinding?.rootPath ?? ""}`,
   );
@@ -258,56 +258,57 @@ function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsagePro
 
   if (!summary?.available) return null;
   const machineLine = turnUsageMachineSplitLine(summary.machines, machineName);
-  const rows = summary.rows.filter((row) => row.turns > 0).slice(0, TRAY_TOP_SESSIONS);
+  const rows = summary.rows.filter((row) => row.turns > 0 || (row.helperCalls ?? 0) > 0).slice(0, TRAY_TOP_SESSIONS);
   if (!machineLine && rows.length === 0) return null;
   return (
-    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-px border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
-      <div className="flex min-w-0 items-baseline gap-2 px-1.5">
-        <span className={cn(USAGE_TEXT.micro, "font-medium text-fg")}>Top usage · 7d</span>
+    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-0.5 border-t border-[color:var(--kit-rule)] pt-2" data-usage-attribution={provider}>
+      <div className="flex min-w-0 items-baseline gap-1.5">
+        <span className={cn(USAGE_TEXT.micro, "flex-none whitespace-nowrap font-medium text-fg")}>Top usage · 7d</span>
+        <span className="flex-none whitespace-nowrap text-[10.5px] text-[color:var(--kit-text-3)]">This computer</span>
         {machineLine ? (
-          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>{machineLine}</span>
+          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>· {machineLine}</span>
         ) : null}
       </div>
       {rows.length === 0 ? (
-        <div className="usage-footnote px-1.5">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
+        <div className="usage-footnote">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
       ) : rows.map((row) => {
-        const label = turnUsageSessionLabel(row);
-        const openable = Boolean(row.inProject && row.sessionId);
+        const target = targetOf(row);
+        const numbersTitle = turnUsageRowNumbersTitle(row);
         const content = (
           <>
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-[11.5px] text-fg">{label}</span>
-              {turnUsageSessionMarks(row).map((mark) => (
-                <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
-              ))}
+            <span className="flex min-w-0 flex-col">
+              <span className="min-w-0 truncate text-[12px] text-fg">{target.label}</span>
+              <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={target.subtitle || undefined}>{target.kind}</span>
             </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[10.5px] text-[color:var(--kit-text-3)]")}>
-              {row.turns} {row.turns === 1 ? "turn" : "turns"}
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11.5px] text-[color:var(--kit-text-2)]")}>
+              {row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}
             </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11px] text-[color:var(--kit-text-2)]")}>
-              {formatTokens(turnUsageRowTokens(row))}
-            </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "w-8 flex-none text-right text-[11px] text-fg")}>
-              {formatTurnUsageShare(row.shareOfTokens)}
+            <span className={cn(USAGE_NUMERIC_CLASS, "w-9 flex-none text-right text-[11.5px] text-fg")}>
+              {formatTurnUsageShare(row.shareOfUsd)}
             </span>
           </>
         );
-        const rowClass = "grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 rounded-md px-1.5 py-[3px] text-left";
-        return openable ? (
-          <button
-            key={row.sessionId ?? label}
-            type="button"
-            className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
-            title={`Open ${label}`}
-            onClick={() => {
-              onNavigate?.();
-              openTurnUsageSession(row);
-            }}
-          >
-            {content}
-          </button>
-        ) : (
-          <div key={row.sessionId ?? label} className={rowClass}>{content}</div>
+        const rowClass = "grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 rounded-md px-1.5 py-1 text-left";
+        const open = target.open;
+        return (
+          <div key={row.sessionId ?? target.label} className="group -mx-1.5 flex min-w-0 items-center gap-0.5">
+            {open ? (
+              <button
+                type="button"
+                className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
+                title={`Open ${target.label}\n${numbersTitle}`}
+                onClick={() => {
+                  onNavigate?.();
+                  open();
+                }}
+              >
+                {content}
+              </button>
+            ) : (
+              <div className={rowClass} title={numbersTitle}>{content}</div>
+            )}
+            {target.link ? <TurnUsageCopyLink link={target.link} label={target.label} /> : <span className="size-6 flex-none" aria-hidden />}
+          </div>
         );
       })}
     </div>
@@ -327,6 +328,7 @@ export function ProviderDetailTray({
   theme,
   nowMs,
   reducedMotion,
+  revealOnMount = false,
   onDismissStatus,
   onRefresh,
   onNavigate,
@@ -343,12 +345,33 @@ export function ProviderDetailTray({
   theme: ThemeId;
   nowMs: number;
   reducedMotion: boolean;
+  /**
+   * Bring the tray into view when it opens: the person expanded it, and a tile
+   * near the bottom of the popover otherwise opens its accounts off screen.
+   * Off for a tray an alert opened on its own, which must not move the popover.
+   */
+  revealOnMount?: boolean;
   onDismissStatus: () => void;
   onRefresh: () => Promise<UsageRefreshOutcome>;
   onNavigate?: () => void;
 }) {
   const providerLabel = humanizeProvider(provider);
   const brandColor = providerColor(provider, theme);
+  const trayRef = useRef<HTMLDivElement | null>(null);
+  // Read once, at mount: a later prop change is the same tray, not a new open.
+  const revealOnMountRef = useRef(revealOnMount);
+  const reducedMotionRef = useRef(reducedMotion);
+  useEffect(() => {
+    if (!revealOnMountRef.current) return undefined;
+    // After layout, so the tray's own height is known.
+    const frame = window.requestAnimationFrame(() => {
+      trayRef.current?.scrollIntoView?.({
+        block: "nearest",
+        behavior: reducedMotionRef.current ? "auto" : "smooth",
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
   const isAuthed = connection?.authAvailable !== false;
   const isUsageUnauthed = status?.state === "unauthed";
   const usageUrl = status?.accountUrl ?? usageProviderAccountUrl(provider);
@@ -396,6 +419,7 @@ export function ProviderDetailTray({
 
   return (
     <div
+      ref={trayRef}
       id={id}
       className="usage-bento-tray"
       data-provider-tray={provider}
@@ -433,7 +457,10 @@ export function ProviderDetailTray({
             pin={null}
             providerTitle={sourceLine}
             fallbackAccountUrl={usageUrl}
-            fallbackEmail={status?.accountEmail ?? null}
+            // The host's polled login names a row only when it is the one
+            // row and the host sent no account for it; with two accounts it
+            // would put one login's email on the other.
+            fallbackEmail={identityRows.length === 1 && !row.account ? status?.accountEmail ?? null : null}
             nowMs={nowMs}
             reducedMotion={reducedMotion}
             dim={dim}

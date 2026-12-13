@@ -680,7 +680,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
             >
               <Plus size={12} aria-hidden /> New chat
             </button>
-            {!cursorOwnsSessionName(session) ? (
+            {!cursorOwnsSessionName(session) && session.cloudSavedCopy !== true ? (
               <button
                 type="button"
                 className={actionButtonClass}
@@ -707,18 +707,20 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
                 {isSettled ? "Unsettle" : "Settle"}
               </button>
             ) : null}
-            <button
-              type="button"
-              className={actionButtonClass}
-              aria-label={snoozed ? "Wake session" : "Snooze session"}
-              onClick={(event) => {
-                event.stopPropagation();
-                onAction(entry, "snooze");
-              }}
-            >
-              {snoozed ? <Sun size={12} aria-hidden /> : <Moon size={12} aria-hidden />}
-              {snoozed ? "Wake" : "Snooze 1h"}
-            </button>
+            {session.cloudSavedCopy !== true ? (
+              <button
+                type="button"
+                className={actionButtonClass}
+                aria-label={snoozed ? "Wake session" : "Snooze session"}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onAction(entry, "snooze");
+                }}
+              >
+                {snoozed ? <Sun size={12} aria-hidden /> : <Moon size={12} aria-hidden />}
+                {snoozed ? "Wake" : "Snooze 1h"}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>

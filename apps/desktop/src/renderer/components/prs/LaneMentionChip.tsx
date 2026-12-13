@@ -1,38 +1,22 @@
 import { useNavigate } from "react-router-dom";
-import { adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
 import { Cloud, Desktop, GitBranch } from "@phosphor-icons/react";
-import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
-import { useCloudMachineWakeInFlight, wakeRestingCloudMachine } from "../../lib/cloudMachineWake";
 import { showToast } from "../app/toast/toastStore";
 import { laneOfflineSentence, type LaneMention } from "./state/accountLaneMentions";
-import { BRAND } from "../../../shared/brand";
 
 /**
  * A lane a pull request (or another row) mentions: its name and its machine.
- * A click opens the lane. A lane on an asleep ADE Cloud computer wakes it
- * first and opens once it is connected (an asleep cloud computer is never
- * "offline"). A lane on an own computer that is offline does not open; the
- * person reads where it is and when it opens. No rename or delete here: those
- * live in the Lanes tab and the lane menu.
+ * A click opens the lane directly — if the lane lives on a resting DAEX Cloud
+ * computer, the Lanes view shows its saved Git summary and changed files with
+ * an explicit Wake button, never waking on chip click. A lane on an own
+ * computer that is offline does not open; the person reads where it is.
  */
 export function LaneMentionChip({ mention }: { mention: LaneMention }): JSX.Element {
   const navigate = useNavigate();
   const MachineIcon = mention.cloud ? Cloud : Desktop;
-  const wakeKey = mention.resting ? mention.machineKey : null;
-  // A failed wake says so itself (`wakeRestingCloudMachine` shows the server's sentence).
-  const waking = useCloudMachineWakeInFlight(wakeKey);
   const openLane = () => navigate(`/lanes?laneId=${encodeURIComponent(mention.laneId)}&focus=single`);
   const open = () => {
     if (!mention.online) {
       showToast({ id: `lane-offline-${mention.key}`, tone: "info", title: "Lane is offline", message: laneOfflineSentence(mention) });
-      return;
-    }
-    if (mention.resting) {
-      if (waking) return;
-      wakeRestingCloudMachine(
-        { machineId: `${SAVED_CHATS_MACHINE_PREFIX}${mention.machineKey}`, machineName: `your ${BRAND.CLOUD_NAME} computer`, hostname: null },
-        openLane,
-      );
       return;
     }
     openLane();
@@ -45,9 +29,8 @@ export function LaneMentionChip({ mention }: { mention: LaneMention }): JSX.Elem
       title={!mention.online
         ? laneOfflineSentence(mention)
         : mention.resting
-          ? `Wake ${BRAND.CLOUD_NAME} and open lane ${mention.laneName}`
+          ? `Open resting lane ${mention.laneName}`
           : `Open lane ${label}`}
-      aria-busy={waking || undefined}
       aria-label={mention.online ? `Open lane ${label}` : `${label}, offline`}
       data-offline={mention.online ? undefined : ""}
       onClick={(event) => {
@@ -59,7 +42,7 @@ export function LaneMentionChip({ mention }: { mention: LaneMention }): JSX.Elem
       <span className="truncate">{mention.laneName}</span>
       <MachineIcon size={11} className={mention.online ? "shrink-0" : "shrink-0 opacity-50"} />
       <span className={mention.online ? "truncate" : "truncate opacity-60"}>
-        {waking ? (adeCloudLaneComputerForMachine({ machineKey: mention.machineKey })?.os === "mac" ? "Starting…" : "Waking…") : mention.machineName}
+        {mention.machineName}
       </span>
     </button>
   );

@@ -1,7 +1,7 @@
 /**
  * XcodeGen projects: a `project.yml` with no `.xcodeproj` beside it (what a
  * person on Windows or Linux can write for an iOS app) is turned into one
- * before ADE builds, so `ade apple launch|install|test` work on it like on any
+ * before ADE builds, so `daex apple launch|install|test` work on it like on any
  * Xcode project.
  *
  * Looked for in the build root, each folder in it, and each folder under

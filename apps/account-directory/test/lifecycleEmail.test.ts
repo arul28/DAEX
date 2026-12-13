@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleOwnerLifecycleRequest, isHeldOut } from "../src/lifecycleEmail/engine";
+import { handleOwnerLifecycleRequest, isHeldOut, runLifecycleEmails } from "../src/lifecycleEmail/engine";
 import { handleUnsubscribeRequest } from "../src/welcomeEmail";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -289,5 +289,73 @@ describe("lifecycle email guards", () => {
     const again = await run({ confirm: true, phLink });
     expect(again.flatMap((page) => page.recipients).filter((entry) => entry.result === "sent")).toEqual([]);
     expect(resendCalls).toHaveLength(sentTo.length);
+  });
+
+  it("weekly_digest cron paces sends under Resend's rate limit and recovers from a transient 429", async () => {
+    const mondayCronMs = Date.UTC(2026, 11, 7, 15, 7, 0); // Monday 15:07 UTC
+    vi.setSystemTime(mondayCronMs);
+    const data = sqliteD1();
+    const env = environment(data.DB);
+    const [first, second] = await pickIds("wd", false, 2, "weekly_digest");
+    await ownerCall(env, { action: "set", campaign: "weekly_digest", enabled: true });
+
+    // Previous week: Nov 30 – Dec 6, 2026.
+    data.exec(
+      "insert into cloud_computer_days (instance_id, day, user_id, metered_ms, metered_milli, multiplier_milli, cost_micros) values (?, ?, ?, ?, ?, ?, ?)",
+      "inst_1",
+      "2026-12-03",
+      first,
+      7_200_000,
+      2_000,
+      1_000,
+      0,
+    );
+    data.exec(
+      "insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, project_key, lane_id, summary_sealed, r2_key, last_activity_at, last_seq, bytes, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      second,
+      "mk_2",
+      "chat_2",
+      "inst_2",
+      "proj_2",
+      "lane_2",
+      "{}",
+      "r2_2",
+      Date.UTC(2026, 12 - 1, 4, 12, 0, 0),
+      4,
+      128,
+      Date.UTC(2026, 12 - 1, 4, 12, 0, 0),
+    );
+
+    const sendTimestamps: number[] = [];
+    let rateLimitedOnce = false;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (String(url) === "https://api.resend.com/emails") {
+        sendTimestamps.push(Date.now());
+        if (!rateLimitedOnce) {
+          rateLimitedOnce = true;
+          return new Response(JSON.stringify({ name: "rate_limit_exceeded", message: "Too many requests" }), {
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }
+      }
+      return baseFetch(url, init);
+    }));
+
+    let done = false;
+    const pending = runLifecycleEmails(env, mondayCronMs).finally(() => { done = true; });
+    while (!done) await vi.advanceTimersByTimeAsync(500);
+    await pending;
+
+    expect(resendCalls.map((call) => call.to).sort()).toEqual([first, second].sort());
+    expect(resendCalls.every((call) => call.subject === "Your week on DAEX Cloud")).toBe(true);
+    // First attempt 429 -> 1000ms retry, then second recipient paced >= 550ms later.
+    expect(sendTimestamps).toHaveLength(3);
+    expect(sendTimestamps[1]! - sendTimestamps[0]!).toBeGreaterThanOrEqual(1_000);
+    expect(sendTimestamps[2]! - sendTimestamps[1]!).toBeGreaterThanOrEqual(550);
+    expect(
+      data.rows("select user_id, outcome from lifecycle_email_log where campaign_id = 'weekly_digest' order by user_id"),
+    ).toEqual([first, second].sort().map((id) => ({ user_id: id, outcome: "sent" })));
   });
 });

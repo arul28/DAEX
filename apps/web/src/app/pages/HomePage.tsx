@@ -1,33 +1,35 @@
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
-import { Page } from "../../components/Page";
-
-import { Hero } from "../../components/home/Hero";
-import { CloudSection } from "../../components/home/CloudSection";
-import { ToolsSection } from "../../components/home/ToolsSection";
-import { AgentsSection } from "../../components/home/AgentsSection";
+import { DuskHero } from "../../components/dx/DuskHero";
+import { MachinesSheet } from "../../components/dx/HubDiagram";
+import { CloudShowcase } from "../../components/dx/CloudShowcase";
+import { IosScroller } from "../../components/dx/IosScroller";
+import { ScoutsShowcase } from "../../components/dx/ScoutsShowcase";
+import { PrsShowcase } from "../../components/dx/PrsShowcase";
 import { FeatureWall } from "../../components/home/FeatureWall";
-import { DownloadSection } from "../../components/home/DownloadSection";
+import { HomePricingStrip } from "../../components/dx/HomePricingStrip";
+import { FinalCta } from "../../components/dx/FinalCta";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
+export const HOME_TITLE = `${BRAND.NAME} — Every coding agent. Every machine.`;
+
 /**
- * The home page leads with ADE Cloud and what it costs next to everyone
- * else's cloud, then everything agents can reach on any computer, yours or
- * a cloud one (phones, desktops, browsers, apps, PRs, agent teams), every
- * agent and model, and everything else built in. Then the download.
+ * A rise through the dusk into the live app, then sheets set in the dusk
+ * frame, paper and violet-charcoal in turn: your machines (with what syncs
+ * and every agent), cloud computers, iPhone apps without a Mac, Scouts, pull
+ * requests with everything else, pricing & trust strip, and the close.
  */
 export function HomePage() {
-  useDocumentTitle(`${BRAND.NAME} — Agentic Development Environment`);
-
+  useDocumentTitle(HOME_TITLE);
   return (
-    <Page>
-      <div className="overflow-x-clip bg-[color:var(--color-bg)] text-white">
-        <Hero />
-        <CloudSection />
-        <ToolsSection />
-        <AgentsSection />
-        <FeatureWall />
-        <DownloadSection />
-      </div>
-    </Page>
+    <div className="overflow-x-clip pb-[clamp(6px,0.9vw,14px)]">
+      <DuskHero />
+      <MachinesSheet />
+      <CloudShowcase />
+      <IosScroller />
+      <ScoutsShowcase />
+      <FeatureWall lead={<PrsShowcase />} />
+      <HomePricingStrip />
+      <FinalCta crew />
+    </div>
   );
 }

@@ -14,6 +14,8 @@ import {
   verifySignedQuery,
   type TunnelRelayEnv,
 } from "../src/relay";
+import { sealGuestRelayToken } from "../src/guestToken";
+import { GUEST_ADMISSION_HEADER } from "../src/relayShared";
 import {
   CLOSE_BRIDGE_REJECTED,
   CLOSE_FORWARD_FAILED,
@@ -84,6 +86,8 @@ class FakeSocket {
       waitingHostUntil?: number;
       pipeKind?: string;
       pipePath?: string;
+      guestGrantId?: string;
+      clientIp?: string;
       ts: number;
     },
   ) {}
@@ -125,6 +129,8 @@ class FakeState {
       waitingHostUntil?: number;
       pipeKind?: string;
       pipePath?: string;
+      guestGrantId?: string;
+      clientIp?: string;
     } = {},
   ): FakeSocket {
     const epoch = options.epoch ?? CONTROL_EPOCH;
@@ -145,6 +151,8 @@ class FakeState {
       ...(options.waitingHostUntil != null ? { waitingHostUntil: options.waitingHostUntil } : {}),
       ...(options.pipeKind ? { pipeKind: options.pipeKind } : {}),
       ...(options.pipePath ? { pipePath: options.pipePath } : {}),
+      ...(options.guestGrantId ? { guestGrantId: options.guestGrantId } : {}),
+      ...(options.clientIp ? { clientIp: options.clientIp } : {}),
       ts,
     });
     this.sockets.push(socket);
@@ -182,6 +190,8 @@ function installAcceptSocketStub(durable: TunnelDurableObject, state: FakeState)
         waitingHostUntil?: number;
         pipeKind?: string;
         pipePath?: string;
+        guestGrantId?: string;
+        clientIp?: string;
       },
       afterAccept?: (socket: WebSocket) => void,
     ) => Promise<Response>;
@@ -194,6 +204,8 @@ function installAcceptSocketStub(durable: TunnelDurableObject, state: FakeState)
       waitingHostUntil: attachment.waitingHostUntil,
       pipeKind: attachment.pipeKind,
       pipePath: attachment.pipePath,
+      guestGrantId: attachment.guestGrantId,
+      clientIp: attachment.clientIp,
     });
     afterAccept?.(socket as unknown as WebSocket);
     return new Response(null, { status: 200 });
@@ -1591,5 +1603,106 @@ describe("durable socket lifecycle", () => {
     }
     expect(storage.setAlarmCalls).toBe(1);
     expect(storage.getAlarmCalls).toBe(1);
+  });
+
+  it("verifies sealed /connect/g1.<token> at the edge, strips client-forged headers, and isolates guest tunnel quotas from the owner", async () => {
+    const admissionSecret = "guest-admission-secret-for-test";
+    const grantId = `ls_${"9".repeat(32)}`;
+    const forwarded: Request[] = [];
+    const env = {
+      GUEST_RELAY_ADMISSION_SECRET: admissionSecret,
+      TUNNEL: {
+        idFromName: (name: string) => ({ toString: () => name }) as DurableObjectId,
+        get: () => ({
+          fetch: async (req: Request) => {
+            forwarded.push(req);
+            return new Response("ok", { status: 200 });
+          },
+        }) as unknown as DurableObjectStub,
+      } as unknown as DurableObjectNamespace,
+    } as TunnelRelayEnv;
+
+    // Expired or tampered tokens are rejected at the edge before touching the DO.
+    const expired = await sealGuestRelayToken(admissionSecret, { mk: MACHINE_KEY, g: grantId, exp: Date.now() - 1_000 });
+    const badRes = await handleRequest(new Request(`https://relay.test/connect/${expired}`, { headers: { Upgrade: "websocket" } }), env);
+    expect(badRes.status).toBe(403);
+    expect(forwarded).toHaveLength(0);
+
+    // Valid token rewrites to /connect/<machineKey>, strips waitMs/kind/path, and tags the DO request.
+    const valid = await sealGuestRelayToken(admissionSecret, { mk: MACHINE_KEY, g: grantId, exp: Date.now() + 60_000 });
+    const okRes = await handleRequest(
+      new Request(`https://relay.test/connect/${valid}?ready=2&waitMs=25000&kind=apple-stream&path=/x`, {
+        headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: "forged" },
+      }),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    expect(forwarded).toHaveLength(1);
+    const rewritten = new URL(forwarded[0]!.url);
+    expect(rewritten.pathname).toBe(`/connect/${MACHINE_KEY}`);
+    expect(rewritten.searchParams.get("ready")).toBe("2");
+    expect(rewritten.searchParams.has("waitMs")).toBe(false);
+    expect(rewritten.searchParams.has("kind")).toBe(false);
+    expect(forwarded[0]!.headers.get(GUEST_ADMISSION_HEADER)).toBe(grantId);
+
+    // Forged guest header on a plain /connect/<machineKey> is stripped before reaching the DO.
+    const plainRes = await handleRequest(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: grantId },
+      }),
+      env,
+    );
+    expect(plainRes.status).toBe(200);
+    expect(forwarded).toHaveLength(2);
+    expect(forwarded[1]!.headers.has(GUEST_ADMISSION_HEADER)).toBe(false);
+
+    // Guest pool isolation: saturating MAX_GUEST_TUNNELS_PER_MACHINE never crowds out the owner.
+    const { durable, state } = makeDoHarness({
+      MAX_TUNNELS_PER_MACHINE: "1",
+      MAX_GUEST_TUNNELS_PER_MACHINE: "1",
+    } as TunnelRelayEnv);
+    state.addSocket("control");
+    installAcceptSocketStub(durable, state);
+    await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+      headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: grantId },
+    }));
+    await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+      headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: grantId },
+    }));
+    // Owner still gets its own tunnel slot even while the guest pool is full.
+    await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+      headers: { Upgrade: "websocket" },
+    }));
+    const clients = state.sockets.filter((socket) => socket.tags.includes("client"));
+    expect(clients[0]?.closes).toEqual([]);
+    expect(clients[1]?.closes).toEqual([{ code: 4503, reason: "too many tunnels" }]);
+    expect(clients[2]?.closes).toEqual([]);
+  });
+
+  it("caps /claim body size and per-IP owner /connect slots so one IP cannot starve a machine", async () => {
+    const { durable, state } = makeDoHarness({ MAX_TUNNELS_PER_MACHINE: "8" } as TunnelRelayEnv);
+    const oversizedClaim = await durable.fetch(new Request(`https://relay.test/machines/${MACHINE_KEY}/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secret: "a".repeat(5_000) }),
+    }));
+    expect(oversizedClaim.status).toBe(413);
+
+    state.addSocket("control");
+    installAcceptSocketStub(durable, state);
+    // With MAX_TUNNELS_PER_MACHINE=8, a single IP is capped at 4 owner slots.
+    for (let i = 0; i < 5; i += 1) {
+      await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket", "cf-connecting-ip": "198.51.100.10" },
+      }));
+    }
+    // A legitimate client on another IP still gets connected immediately.
+    await durable.fetch(new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+      headers: { Upgrade: "websocket", "cf-connecting-ip": "203.0.113.20" },
+    }));
+    const clients = state.sockets.filter((socket) => socket.tags.includes("client"));
+    expect(clients[3]?.closes).toEqual([]);
+    expect(clients[4]?.closes).toEqual([{ code: 4503, reason: "too many tunnels" }]);
+    expect(clients[5]?.closes).toEqual([]);
   });
 });

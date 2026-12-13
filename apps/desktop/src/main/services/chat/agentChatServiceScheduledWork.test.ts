@@ -280,6 +280,78 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
+    it("holds host wakes while the chat's move is being sent, and delivers them here once the move fails", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(SCHEDULE_TEST_START);
+      const scheduledWork = createScheduledWorkDb();
+      const events: AgentChatEventEnvelope[] = [];
+      const send = vi.fn().mockResolvedValue(undefined);
+      let streamCall = 0;
+      const stream = vi.fn(() => (async function* () {
+        streamCall += 1;
+        if (streamCall === 1) {
+          yield { type: "system", subtype: "init", session_id: "sdk-move-hold", slash_commands: [] };
+          return;
+        }
+        yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+      })());
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send,
+        stream,
+        close: vi.fn(),
+        sessionId: "sdk-move-hold",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      const { service } = createService({
+        db: scheduledWork.db,
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+      });
+      const wake = await service.createScheduledWork({
+        sessionId: session.id,
+        delaySeconds: 60,
+        prompt: "Check the build.",
+      });
+      const handoffId = "handoff-87654321";
+      const setMoveState = (state: "sending" | "failed") => scheduledWork.db.setJson(`agent-chat-cross-machine-move:v1:${session.id}`, {
+        request: { handoffId },
+        record: { handoffId, state, targetMachineName: "Studio", targetSessionId: null },
+      });
+      const wakeWritten = () => events.some((event) =>
+        event.sessionId === session.id
+        && event.event.type === "user_message"
+        && event.event.metadata?.scheduledWake?.scheduleId === wake.item.id);
+      setMoveState("sending");
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      // Still scheduled, so a copy the destination recreated is cancelled here
+      // once the move lands instead of running on both machines.
+      expect(scheduledWork.readState()?.schedules.find((item) => item.id === wake.item.id)).toMatchObject({
+        status: "scheduled",
+      });
+      expect(wakeWritten()).toBe(false);
+      const wakeSent = () => send.mock.calls.some((call) => String(call[0]).includes("Check the build."));
+      expect(wakeSent()).toBe(false);
+      // Any other wake DAEX makes is refused the same way and writes nothing.
+      await expect(service.messageSession({
+        sessionId: session.id,
+        kind: "wake",
+        text: "A chat you waited on finished.",
+        metadata: { hostContinuation: { reason: "chat_wait" } },
+      })).rejects.toMatchObject({ code: "chat_move_in_flight" });
+      expect(events.some((event) => event.event.type === "user_message")).toBe(false);
+
+      setMoveState("failed");
+      await vi.advanceTimersByTimeAsync(20_000);
+      await waitForFakeTimerCondition(wakeWritten, "the held wake to be delivered here after the move failed");
+      await waitForFakeTimerCondition(wakeSent, "the held wake to reach the agent");
+      service.forceDisposeAll();
+    });
+
     it("arms update resumes only for the sessions it is given and the continue rule allows, and never reports a paused one", async () => {
       const scheduledWork = createScheduledWorkDb();
       // This machine's "Continue chats after restarts" (one value per machine).

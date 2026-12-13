@@ -1,11 +1,13 @@
 import {
   FIRST_TOUCH_STORAGE_KEY,
   firstTouchProperties,
+  LANDING_STORAGE_KEY,
   MarketingAnalytics,
   marketingCurrentUrl,
   marketingLandingProperties,
   readMarketingLanding,
   MARKETING_ERROR_KINDS,
+  normalizeMarketingReplaySessionId,
   type MarketingErrorKind,
   type MarketingFeature,
   type MarketingCtaLabel,
@@ -15,12 +17,12 @@ import {
   type PostHogCapturePayload,
   type StorageLike,
 } from "./marketingAnalytics";
+import { hasXSiteVisitTag, isXDownloadCta, trackXDownload, trackXSiteVisit, warmXConversions } from "./xConversions";
 
 const PREFERENCE_STORAGE_KEY = "ade.analytics.enabled.v1";
 /** Set by `index.html` once ade-app.dev handed an opt-out to daex.dev; a new choice hands over again. */
 const OPT_OUT_CARRIED_STORAGE_KEY = "ade.analytics.opt-out-carried.v1";
 const PREFERENCE_EVENT = "ade:analytics-preference-changed";
-const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
 const HUMAN_STORAGE_KEY = "ade.analytics.marketing.human.v1";
 const HUMAN_EVENT = "ade:marketing-visitor-verified";
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
@@ -79,14 +81,64 @@ function safePreferenceRead(): boolean {
  */
 const HUMAN_POINTER_MOVES = 3;
 const HUMAN_SIGNALS = ["pointermove", "pointerdown", "touchstart", "keydown", "wheel"] as const;
+/**
+ * Maximum time to hold opening/screen events after human verification while
+ * `marketingReplay.ts` dynamically imports `posthog-js` and supplies its
+ * `$session_id`, so read-only / scroll-only visits still link their opening
+ * events to the recording. Flushed immediately when replay supplies an id,
+ * settles without one, or the page hides.
+ */
+const REPLAY_READY_FALLBACK_MS = 1_500;
 
 let humanVerified = false;
 let humanWatchInstalled = false;
+let replayReadyForRelease = false;
+let replayWaitTimer: number | null = null;
+let pageExitReleaseInstalled = false;
 /** Windows watched for a person: this page, and the same-origin live demo frame. */
 const watchedWindows = new Set<Window>();
 /** This page load's arrival may become the first touch once, after a person shows up. */
 let arrivalUsed = false;
 let persistArrivalFirstTouch: (() => void) | null = null;
+
+function clearReplayWaitTimer(): void {
+  if (replayWaitTimer !== null && typeof window !== "undefined") {
+    window.clearTimeout(replayWaitTimer);
+    replayWaitTimer = null;
+  }
+}
+
+function releaseHeldEventsNow(): void {
+  clearReplayWaitTimer();
+  replayReadyForRelease = true;
+  if (humanVerified) analytics?.releaseHeld();
+}
+
+function installPageExitRelease(): void {
+  if (pageExitReleaseInstalled || typeof window === "undefined") return;
+  pageExitReleaseInstalled = true;
+  window.addEventListener("pagehide", releaseHeldEventsNow);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") releaseHeldEventsNow();
+    });
+  }
+}
+
+function beginReplayWaitForHeldEvents(): void {
+  if (replayReadyForRelease) {
+    analytics?.releaseHeld();
+    return;
+  }
+  if (activeMarketingReplaySessionId || !marketingReplayConfig()) {
+    releaseHeldEventsNow();
+    return;
+  }
+  installPageExitRelease();
+  if (replayWaitTimer === null && typeof window !== "undefined") {
+    replayWaitTimer = window.setTimeout(releaseHeldEventsNow, REPLAY_READY_FALLBACK_MS);
+  }
+}
 
 function readHumanFlag(): boolean {
   try {
@@ -113,8 +165,10 @@ function markHuman(): void {
     // Remembered for this page load only.
   }
   if (safePreferenceRead()) persistArrivalFirstTouch?.();
-  analytics?.releaseHeld();
+  // Notify replay first so `syncMarketingReplay()` begins loading immediately,
+  // then hold opening events briefly until replay supplies `$session_id` (or falls back).
   window.dispatchEvent(new CustomEvent(HUMAN_EVENT));
+  beginReplayWaitForHeldEvents();
 }
 
 let pointerMoves = 0;
@@ -146,6 +200,7 @@ function watchForHuman(): void {
   humanWatchInstalled = true;
   if (readHumanFlag()) {
     humanVerified = true;
+    beginReplayWaitForHeldEvents();
     return;
   }
   listenForHuman(window);
@@ -314,6 +369,31 @@ function landingContext(): (() => Record<string, string>) | undefined {
   };
 }
 
+let activeMarketingReplaySessionId: string | null = null;
+
+/** Updates the active `daex.dev` PostHog replay `$session_id`, or clears it when replay stops/opts out. */
+export function setActiveMarketingReplaySessionId(sessionId: string | null): void {
+  if (!safePreferenceRead() || replayOptedOut()) {
+    activeMarketingReplaySessionId = null;
+    return;
+  }
+  activeMarketingReplaySessionId = normalizeMarketingReplaySessionId(sessionId);
+  if (activeMarketingReplaySessionId && !replayReadyForRelease) {
+    releaseHeldEventsNow();
+  }
+}
+
+/** Called when replay init finishes without a session id (or fails), releasing any held opening events immediately. */
+export function notifyMarketingReplaySettled(): void {
+  if (!replayReadyForRelease) releaseHeldEventsNow();
+}
+
+/** Active `daex.dev` PostHog replay `$session_id`, or null when replay is off/opted out. */
+export function getActiveMarketingReplaySessionId(): string | null {
+  if (!safePreferenceRead() || replayOptedOut()) return null;
+  return activeMarketingReplaySessionId;
+}
+
 const captureUrl = typeof window === "undefined" ? null : captureUrlFromEnv();
 const analyticsStorage = typeof window === "undefined" ? null : browserStorage();
 const analytics =
@@ -323,7 +403,8 @@ const analytics =
         storage: analyticsStorage,
         isEnabled: safePreferenceRead,
         context: landingContext(),
-        heldUntil: isMarketingVisitorVerified,
+        getReplaySessionId: getActiveMarketingReplaySessionId,
+        heldUntil: () => isMarketingVisitorVerified() && replayReadyForRelease,
         transport: (payload) => sendToPostHog(captureUrl, payload),
       })
     : null;
@@ -382,6 +463,8 @@ export function setMarketingAnalyticsEnabled(enabled: boolean): void {
     preferenceOverride = enabled;
   }
   if (!enabled) {
+    clearReplayWaitTimer();
+    activeMarketingReplaySessionId = null;
     analytics?.reset();
     arrivalUsed = true;
   }
@@ -392,6 +475,7 @@ export function setMarketingAnalyticsEnabled(enabled: boolean): void {
       analytics?.captureAppOpened(screen);
       analytics?.captureScreen(screen);
     }
+    sendXSiteVisit();
   }
 }
 
@@ -408,6 +492,8 @@ export function installMarketingAnalyticsPreferenceApi(): void {
   preferenceApiInstalled = true;
   // An opt-out handed over from ade-app.dev (`index.html`) also drops the id this domain already had.
   if (!safePreferenceRead()) {
+    clearReplayWaitTimer();
+    activeMarketingReplaySessionId = null;
     analytics?.reset();
     arrivalUsed = true;
   }
@@ -416,6 +502,8 @@ export function installMarketingAnalyticsPreferenceApi(): void {
     preferenceOverride = undefined;
     const enabled = safePreferenceRead();
     if (!enabled) {
+      clearReplayWaitTimer();
+      activeMarketingReplaySessionId = null;
       analytics?.reset();
       arrivalUsed = true;
     }
@@ -423,8 +511,75 @@ export function installMarketingAnalyticsPreferenceApi(): void {
   });
 }
 
+/**
+ * X ads conversions follow the same rules as the PostHog events: only while
+ * analytics is on (`safePreferenceRead`, the `ade.analytics.enabled.v1`
+ * opt-out and the bot check) and only once the visit is a person's.
+ */
+function xConversionsAllowed(): boolean {
+  return safePreferenceRead() && isMarketingVisitorVerified();
+}
+
+/**
+ * Runs `send` now when X conversions are allowed, or once the visit turns out
+ * to be a person's (like the PostHog events held until then), consent checked
+ * again at that moment; `settled` runs either way once it is decided. Nothing
+ * while analytics is off.
+ */
+function whenXAllowed(send: () => void, settled: () => void = () => {}): void {
+  if (typeof window === "undefined") return settled();
+  if (xConversionsAllowed()) {
+    warmXConversions();
+    send();
+    return settled();
+  }
+  if (!safePreferenceRead()) return settled();
+  const off = onMarketingVisitorVerified(() => {
+    off();
+    if (xConversionsAllowed()) {
+      warmXConversions();
+      send();
+    }
+    settled();
+  });
+}
+
+let xSiteVisitSent = false;
+let xSiteVisitWaiting = false;
+
+/** X's "Site visit" conversion for this page load, sent once a person shows up (or after a later opt-in). */
+function sendXSiteVisit(): void {
+  if (xSiteVisitSent || xSiteVisitWaiting || !hasXSiteVisitTag()) return;
+  xSiteVisitWaiting = true;
+  whenXAllowed(
+    () => {
+      xSiteVisitSent = true;
+      trackXSiteVisit(xConversionsAllowed);
+    },
+    () => {
+      xSiteVisitWaiting = false;
+    },
+  );
+}
+
+let xDownloadWaiting = false;
+
+/** X's "Download" conversion; clicks before the person check wait for it, as one conversion. */
+function sendXDownload(): void {
+  if (xConversionsAllowed()) return whenXAllowed(() => trackXDownload(xConversionsAllowed));
+  if (xDownloadWaiting) return;
+  xDownloadWaiting = true;
+  whenXAllowed(
+    () => trackXDownload(xConversionsAllowed),
+    () => {
+      xDownloadWaiting = false;
+    },
+  );
+}
+
 export function captureMarketingAppOpened(screen: MarketingScreen): void {
   analytics?.captureAppOpened(screen);
+  sendXSiteVisit();
 }
 
 export function captureMarketingScreen(screen: MarketingScreen): void {
@@ -441,6 +596,7 @@ export function captureMarketingCta(
   position: MarketingCtaPosition,
 ): void {
   analytics?.captureCta(ctaLabel, screen, position);
+  if (isXDownloadCta(ctaLabel)) sendXDownload();
 }
 
 export function captureMarketingError(errorKind: MarketingErrorKind): void {

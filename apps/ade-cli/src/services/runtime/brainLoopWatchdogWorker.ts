@@ -136,7 +136,7 @@ export function evaluateBrainLoopWatchdog(args: {
     args.nowMonotonicMs - args.previousCheckMonotonicMs,
   );
   const sleepGapFloorMs = Math.max(
-    args.thresholdMs,
+    Math.min(args.thresholdMs, 10_000),
     args.checkIntervalMs * 4,
   );
   const checkGapDeltaMs = Math.abs(wallSinceCheck - monotonicSinceCheck);
@@ -190,10 +190,11 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
     // Off-CPU time the worker thread itself missed since the last heartbeat
     // (hypervisor thaw, OS pause): never counted as a main-thread wedge.
     let workerPausedSinceHeartbeatMs = 0;
-    // Bounded thaw grace after a detected suspend/resume gap; cleared only on
-    // a fresh heartbeat sent after the resume (ignoring pre-sleep queued beats).
+    // Bounded thaw grace after a detected suspend/resume gap; stays active for
+    // the full post-wake window (not cleared by the first post-wake heartbeat,
+    // which often arrives right before onWoke / reconnect / GC / page-in stalls).
     let postWakeGraceUntilMonotonicMs = null;
-    let postWakeResumedAtMonotonicMs = null;
+    const cpuCount = Math.max(1, Number(workerData.cpuCount) || 1);
     // The freeze the watchdog is waiting out instead of killing, if any.
     let machineWait = null;
     // While it waits, it keeps the machine heartbeat fresh so the outside
@@ -408,13 +409,8 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       lastHeartbeatWallMs = Date.now();
       lastHeartbeatMonotonicMs = monotonicMs();
       workerPausedSinceHeartbeatMs = 0;
-      if (
-        postWakeResumedAtMonotonicMs === null
-        || typeof message.sentAtMonotonicMs !== "number"
-        || message.sentAtMonotonicMs >= postWakeResumedAtMonotonicMs
-      ) {
+      if (postWakeGraceUntilMonotonicMs !== null && lastHeartbeatMonotonicMs >= postWakeGraceUntilMonotonicMs) {
         postWakeGraceUntilMonotonicMs = null;
-        postWakeResumedAtMonotonicMs = null;
       }
       projectOpenStallReported = false;
       if (machineWait) {
@@ -466,7 +462,9 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       const lateMs = monotonicSinceCheck - checkIntervalMs;
       const isLate = lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS;
       if (isLate) {
-        const tickCpuMs = Math.max(0, currentUsage.cpuMs - usageAtPreviousCheck.cpuMs);
+        // Normalize process-wide CPU across logical CPUs so multi-core GC or
+        // libuv work during VM thaw does not erase off-CPU pause credit.
+        const tickCpuMs = Math.max(0, currentUsage.cpuMs - usageAtPreviousCheck.cpuMs) / cpuCount;
         workerPausedSinceHeartbeatMs += Math.max(0, lateMs - tickCpuMs);
       }
       const evaluation = evaluateBrainLoopWatchdog({
@@ -507,7 +505,6 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         // contaminate post-wake freeze classification, and arm a bounded thaw
         // grace window while checkpointed pages fault back in.
         usageAtHeartbeat = usageNow();
-        postWakeResumedAtMonotonicMs = nowMonotonicMs;
         postWakeGraceUntilMonotonicMs = nowMonotonicMs + BRAIN_LOOP_POST_WAKE_GRACE_MS;
         // A suspended process resumes with a stale heartbeat. Forgive that gap so
         // the resume is not read as a block; the pause report above labels it.

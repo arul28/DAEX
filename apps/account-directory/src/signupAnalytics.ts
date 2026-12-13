@@ -26,7 +26,10 @@
  *
  * `signup_surface`, `signup_source` and `signup_entry` come from the client's suggestion in
  * Clerk's `unsafe_metadata` and pass only as values of closed lists
- * (`signupOrigin`); everything else is `unknown`.
+ * (`signupOrigin`); everything else is `unknown`. `signup_campaign` and
+ * `first_utm_source` / `first_utm_medium` / `first_utm_campaign` come from the
+ * same metadata (`daex_signup_campaign`, `daex_signup_utm_*`) and pass only as
+ * slugs (`SIGNUP_CAMPAIGN_SLUG`); anything else is left out.
  *
  * `CLERK_WEBHOOK_SIGNING_SECRET` must be set, and `POSTHOG_PROJECT_TOKEN` for
  * sign-ups. Without them the route answers 503 and Clerk keeps retrying for a
@@ -46,6 +49,8 @@ import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 import type { CloudWaitUntil } from "./cloud/analytics";
 import { recordGravitySignupAttribution, reportGravityConversion, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
+import { parseClerkUserData } from "./laneShares/clerkAccount";
+import { upsertClerkAccountCache } from "./laneShares/shareRows";
 
 /** `RelayAccountPurgeEnv`: a `user.deleted` also removes the account's vault and settings on the push relay. */
 export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantRevokeEnv, "DB">> & {
@@ -101,6 +106,34 @@ export const SIGNUP_SOURCES = new Set([
  * `site_cloud_cta` is the home page's "Get a free cloud computer" button.
  */
 export const SIGNUP_ENTRIES = new Set(["site_cloud_cta", "unknown"]);
+/**
+ * An ad campaign's slug (`unsafe_metadata.daex_signup_campaign`, from the
+ * landing's `?daex_src=` or `utm_campaign`, e.g. `free-machines-ad`) and the
+ * first touch's utm values (`daex_signup_utm_*`). Not a closed list, so only a
+ * lowercase slug passes: `[a-z0-9]` words joined by single hyphens, at most 64.
+ */
+export const SIGNUP_CAMPAIGN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SIGNUP_CAMPAIGN_MAX = 64;
+const SIGNUP_ANON_ID = /^[A-Za-z0-9_-]{16,128}$/;
+
+/** Random anonymous PostHog distinct id suggested at sign-up for pre-sign-up stitching; rejects account ids and PII. */
+export function signupAnonId(data: ClerkUserData | undefined): string | null {
+  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
+    ? data.unsafe_metadata as Record<string, unknown>
+    : {};
+  const raw = metadata.daex_signup_anon_id;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!SIGNUP_ANON_ID.test(trimmed) || trimmed.startsWith("ade_user_")) return null;
+  return trimmed;
+}
+
+/** `value` when it is a campaign slug (case aside), else null. */
+export function signupCampaignSlug(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const slug = value.trim().toLowerCase();
+  return slug.length <= SIGNUP_CAMPAIGN_MAX && SIGNUP_CAMPAIGN_SLUG.test(slug) ? slug : null;
+}
 
 export function isSignupAnalyticsRequest(url: URL): boolean {
   return url.pathname === ROUTE;
@@ -157,7 +190,13 @@ export function signupMethod(data: ClerkUserData | undefined): string {
  * The client only suggests them: a value outside the closed lists, free text
  * included, never reaches PostHog and reads as `unknown`.
  */
-export function signupOrigin(data: ClerkUserData | undefined): { surface: string; source: string; entry: string } {
+export function signupOrigin(data: ClerkUserData | undefined): {
+  surface: string;
+  source: string;
+  entry: string;
+  /** `signup_campaign` and `first_utm_*`, only those that are slugs. */
+  attribution: Record<string, string>;
+} {
   const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
     ? data.unsafe_metadata as Record<string, unknown>
     : {};
@@ -167,6 +206,7 @@ export function signupOrigin(data: ClerkUserData | undefined): { surface: string
     surface: pick(metadata.daex_signup_surface, SIGNUP_SURFACES),
     source: pick(metadata.daex_signup_source, SIGNUP_SOURCES),
     entry: pick(metadata.daex_signup_entry, SIGNUP_ENTRIES),
+    attribution: signupAttribution(metadata),
   };
 }
 
@@ -195,6 +235,21 @@ async function reportGravitySignup(
   } catch (error) {
     reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
   }
+}
+
+function signupAttribution(metadata: Record<string, unknown>): Record<string, string> {
+  const attribution: Record<string, string> = {};
+  const fields: Array<[string, unknown]> = [
+    ["signup_campaign", metadata.daex_signup_campaign],
+    ["first_utm_source", metadata.daex_signup_utm_source],
+    ["first_utm_medium", metadata.daex_signup_utm_medium],
+    ["first_utm_campaign", metadata.daex_signup_utm_campaign],
+  ];
+  for (const [key, value] of fields) {
+    const slug = signupCampaignSlug(value);
+    if (slug) attribution[key] = slug;
+  }
+  return attribution;
 }
 
 /** The body as text, or null past `MAX_BODY_BYTES`; stops reading once it is over. */
@@ -324,6 +379,26 @@ export async function handleSignupAnalyticsRequest(
       return json(502, { error: "session_revoke_failed" });
     }
   }
+  if (payload.type === "user.updated") {
+    const updatedUserId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";
+    if (!updatedUserId || updatedUserId.length > 512) return json(400, { error: "bad_user" });
+    if (env.DB) {
+      const account = parseClerkUserData(payload.data);
+      const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now();
+      if (account) {
+        try {
+          await upsertClerkAccountCache(env.DB, updatedUserId, account, eventAt, { throwOnError: true });
+        } catch (error) {
+          reportCloudFailure("directory.clerk_cache_update_failed", {
+            userId: updatedUserId,
+            message: error instanceof Error ? error.message : "unknown",
+          }, "directory");
+          return json(502, { error: "clerk_cache_update_failed" });
+        }
+      }
+    }
+    return json(200, { updated: true });
+  }
   if (payload.type !== "user.created" && payload.type !== "user.deleted") return json(200, { ignored: true });
   const userId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";
   if (!userId || userId.length > 512) return json(400, { error: "bad_user" });
@@ -345,6 +420,9 @@ export async function handleSignupAnalyticsRequest(
   // The sign-up's address, hashed, for the daily report's burst alarm (`cloud/abuseSignals.ts`). Never fails the webhook.
   if (payload.type === "user.created" && env.DB) {
     const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : Date.now();
+    const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : createdAtMs;
+    const account = parseClerkUserData(payload.data);
+    if (account) await upsertClerkAccountCache(env.DB, userId, account, eventAt);
     // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes
     // its row, so a failed write asks Clerk to deliver again; every step of a
     // `user.created` is safe to repeat (the row and the address keep the first).
@@ -379,6 +457,7 @@ export async function handleSignupAnalyticsRequest(
         signup_surface: origin.surface,
         signup_source: origin.source,
         signup_entry: origin.entry,
+        ...origin.attribution,
         client: "account",
         interactive: true,
         is_internal: isInternal,
@@ -389,6 +468,7 @@ export async function handleSignupAnalyticsRequest(
           signup_surface: origin.surface,
           signup_source: origin.source,
           signup_entry: origin.entry,
+          ...origin.attribution,
         },
         $geoip_disable: true,
       },
@@ -424,6 +504,32 @@ export async function handleSignupAnalyticsRequest(
   const result = (await response.json().catch(() => null)) as { quota_limited?: unknown } | null;
   if (Array.isArray(result?.quota_limited) && result.quota_limited.length > 0) {
     return json(503, { error: "capture_quota_limited" });
+  }
+  if (payload.type === "user.created") {
+    const anonId = signupAnonId(payload.data);
+    if (anonId) {
+      const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : null;
+      const signedUpAt = createdAtMs ? new Date(createdAtMs).toISOString() : null;
+      // Best-effort PostHog alias from pre-sign-up marketing/web anonymous id to the new account.
+      await fetch(`${host}/i/v0/e/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: analyticsToken,
+          distinct_id: distinctId,
+          event: "$identify",
+          uuid: await uuidFromSeed(`ade-signup-identify-v1:${userId}:${anonId}`),
+          ...(signedUpAt ? { timestamp: signedUpAt } : {}),
+          properties: {
+            $anon_distinct_id: anonId,
+            client: "account",
+            interactive: false,
+            is_internal: hasInternalFlag(payload.data),
+            $geoip_disable: true,
+          },
+        }),
+      }).catch(() => undefined);
+    }
   }
   return json(200, { captured: true });
 }

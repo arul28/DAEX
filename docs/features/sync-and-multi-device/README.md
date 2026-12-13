@@ -613,7 +613,11 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
   iOS, and `daex machines remove`) can remove any own computer or hand-added
   server, including offline or gone ones, with a one-line confirmation.
   On the desktop, **Sign out and remove…** on this computer removes its own
-  row the same way, then signs out locally.
+  row the same way, then signs out locally. A device sign-in also ends this
+  way when the Clerk session that approved it is revoked or removed: on
+  Clerk's `session.revoked` / `session.removed` webhook, or when the minute
+  cron reads that session from Clerk (`checkGrantSessions`,
+  `clerk_session_checks`, every 6 hours while the session is open).
 - **Cross-client propagation.** `GET /account/machines` includes `removed`
   (`{ machineKey, deviceId, revokedAt }`, newest first, up to 100) alongside
   `forgotten`, and `POST /account/machines/register` includes `removedDeviceIds`

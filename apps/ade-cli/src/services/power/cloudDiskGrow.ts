@@ -71,14 +71,19 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /**
  * Near full: at this much used, or the guard's warning if that comes first,
- * grow at the idle point. On a disk over 80 GB the warning comes later than
- * this (its line is a fixed number of bytes), and the grow still comes here.
+ * prune caches and grow before the disk runs out of space. On a disk over 80 GB
+ * the warning comes later than this (its line is a fixed number of bytes), and
+ * the grow still comes here.
  */
-const NEAR_FULL = 0.85;
+const NEAR_FULL = 0.80;
 /** A refused grow is asked again only this often: a computer's size changes rarely. */
 const REFUSED_RETRY_MS = 60 * 60_000;
 /** A grow that failed for another reason (out of hours, the server or network) waits this long before the next try. */
 const FAILED_RETRY_MS = 5 * 60_000;
+/** Minimum gap between automatic cache-cleanup passes while under disk pressure. */
+const CACHE_CLEAR_COOLDOWN_MS = 30 * 60_000;
+/** Permanent emergency reserve freed if `writeState` hits ENOSPC, so auto-grow never deadlocks on a full disk. */
+const EMERGENCY_RESERVE_BYTES = 128 * 1024;
 
 /** A lane setup's grow is waited on this long while this brain still runs (the restart a grow brings ends the wait sooner). */
 const SETUP_GROW_WAIT_MS = 10 * 60_000;
@@ -171,6 +176,8 @@ export function createCloudDiskGrower(deps: {
   path: string;
   /** The brain's `$ADE_HOME`: `CloudDiskGrowState` goes to `cloudDiskGrowStatePath` there, for the guard's refusal. */
   adeHome: string;
+  /** Optional safe package/build cache pruner run before asking for a restart-grow. */
+  clearCaches?: () => Promise<{ freedGb: number }>;
   logger?: { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
   now?: () => number;
 }) {
@@ -178,8 +185,35 @@ export function createCloudDiskGrower(deps: {
   const stateFile = cloudDiskGrowStatePath(deps.adeHome);
   const historyFile = path.join(path.dirname(stateFile), "setup-disk-grows.json");
   const reserveDir = path.join(path.dirname(stateFile), "setup-reserve");
+  const emergencyReserveFile = path.join(path.dirname(stateFile), "disk-grow-reserve.bin");
   // No setup runs before the brain starts: a reserve left by the last boot goes.
   try { fs.rmSync(reserveDir, { recursive: true, force: true }); } catch { /* nothing to free */ }
+  // Keep a small emergency reserve on disk so `writeState` can always persist
+  // the grow mark even if the disk hits 100% full (breaks the ENOSPC Catch-22).
+  const ensureEmergencyReserve = (): void => {
+    try {
+      if (fs.statSync(emergencyReserveFile).size >= EMERGENCY_RESERVE_BYTES) return;
+    } catch { /* not present yet */ }
+    const space = readDiskSpace(deps.path);
+    if (!space || space.freeBytes < 1024 * 1024) return;
+    try {
+      fs.mkdirSync(path.dirname(emergencyReserveFile), { recursive: true });
+      fs.writeFileSync(emergencyReserveFile, Buffer.alloc(EMERGENCY_RESERVE_BYTES), { mode: 0o600 });
+    } catch {
+      try { fs.rmSync(emergencyReserveFile, { force: true }); } catch { /* ignore */ }
+    }
+  };
+  const freeEmergencyReserve = (): boolean => {
+    let freed = false;
+    try {
+      if (fs.existsSync(emergencyReserveFile)) {
+        fs.rmSync(emergencyReserveFile, { force: true });
+        freed = true;
+      }
+    } catch { /* ignore */ }
+    return freed;
+  };
+  ensureEmergencyReserve();
   // A grow restarts the computer, so the last boot's grow or refusal is read
   // back from the state file it wrote: the cooldown and the refusal's wait
   // hold across that restart instead of growing again at the first check.
@@ -187,6 +221,8 @@ export function createCloudDiskGrower(deps: {
   let refusedAt: number | null = previous?.state === "refused" ? previous.at : null;
   let grewAt: number | null = previous?.state === "growing" ? previous.at : null;
   let failedAt: number | null = null;
+  let lastCacheClearAt: number | null = null;
+  let cacheClearInFlight = false;
   let stateWritten = previous !== null;
   /** One grow at a time: a check that comes while one runs answers false. */
   let inFlight = false;
@@ -213,10 +249,10 @@ export function createCloudDiskGrower(deps: {
     shown = reason;
   };
 
-  /** Writes (or clears) the state file whole; false when it couldn't (a full disk), and the old copy stays. */
+  /** Writes (or clears) the state file whole; frees emergency reserve on ENOSPC and retries once. */
   const writeState = (state: CloudDiskGrowState | null): boolean => {
     const tmp = `${stateFile}.${process.pid}.tmp`;
-    try {
+    const attemptWrite = (): boolean => {
       if (!state) {
         if (stateWritten || fs.existsSync(stateFile)) fs.rmSync(stateFile, { force: true });
         stateWritten = false;
@@ -227,8 +263,20 @@ export function createCloudDiskGrower(deps: {
       fs.renameSync(tmp, stateFile);
       stateWritten = true;
       return true;
+    };
+    try {
+      return attemptWrite();
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      if (state && (error as NodeJS.ErrnoException | null)?.code === "ENOSPC" && freeEmergencyReserve()) {
+        try {
+          return attemptWrite();
+        } catch (retryError) {
+          try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+          deps.logger?.warn("cloud.disk_grow_state_write_failed", { error: retryError instanceof Error ? retryError.message : String(retryError), retriedAfterReserve: true });
+          return false;
+        }
+      }
       deps.logger?.warn("cloud.disk_grow_state_write_failed", { error: error instanceof Error ? error.message : String(error) });
       return false;
     }
@@ -437,10 +485,45 @@ export function createCloudDiskGrower(deps: {
     return { state: "growing", toGb };
   };
 
+  const pruneCachesNow = async (): Promise<boolean> => {
+    if (!deps.clearCaches || cacheClearInFlight) return false;
+    if (lastCacheClearAt != null && now() - lastCacheClearAt < CACHE_CLEAR_COOLDOWN_MS) return false;
+    const before = measure();
+    if (!before || (before.used < NEAR_FULL && before.pressure === "normal")) return false;
+    cacheClearInFlight = true;
+    lastCacheClearAt = now();
+    try {
+      const { freedGb } = await deps.clearCaches();
+      ensureEmergencyReserve();
+      const after = measure();
+      deps.logger?.info("cloud.disk_caches_auto_cleared", {
+        freedGb,
+        beforeFreeMb: Math.round(before.space.freeBytes / 2 ** 20),
+        afterFreeMb: after ? Math.round(after.space.freeBytes / 2 ** 20) : null,
+        pressure: before.pressure,
+      });
+      return freedGb > 0;
+    } catch (error) {
+      deps.logger?.warn("cloud.disk_caches_auto_clear_failed", { error: error instanceof Error ? error.message : String(error) });
+      return false;
+    } finally {
+      cacheClearInFlight = false;
+    }
+  };
+
   const grow = async (stillIdle: () => boolean | Promise<boolean>): Promise<boolean> => {
-    const disk = measure();
+    let disk = measure();
     if (!disk) return false;
-    const nearFull = disk.used >= NEAR_FULL || disk.pressure !== "normal";
+    let nearFull = disk.used >= NEAR_FULL || disk.pressure !== "normal";
+    if (nearFull && deps.clearCaches) {
+      // Clear safe package/build caches first (no restart); if that restores
+      // headroom, avoid a disruptive restart-grow altogether.
+      const cleared = await pruneCachesNow();
+      if (cleared) {
+        disk = measure() ?? disk;
+        nearFull = disk.used >= NEAR_FULL || disk.pressure !== "normal";
+      }
+    }
     if (!nearFull) {
       if (shown !== null) {
         // Never in the way of the idle sleep that follows: tried again at the next idle point.
@@ -452,12 +535,13 @@ export function createCloudDiskGrower(deps: {
         }
       }
       writeState(null);
+      ensureEmergencyReserve();
       refusedAt = null;
       failedAt = null;
       return false;
     }
     if (holding()) return false;
-    const step = await growOneStep(stillIdle, disk);
+    const step = await growOneStep(stillIdle, disk, undefined, undefined, { note: { origin: "auto" } });
     if (step.state === "unsaved") failedAt = now();
     return step.state === "growing";
   };
@@ -753,14 +837,33 @@ export function createCloudDiskGrower(deps: {
       writeState(rest);
     },
     /**
+     * How urgently the disk needs a grow (a local `statfs`, no server call):
+     * - `"exhausted"`: at/below the guard's stop line (<= 5% free) — grow now even if an auto-resumable chat turn runs.
+     * - `"critical"`: near the stop line (<= 10% free) — grow as soon as quiet without waiting for the 3-min idle point.
+     * - `"none"`: normal, warning only, or holding in cooldown.
+     */
+    growUrgency(): "none" | "critical" | "exhausted" {
+      if (inFlight || holding()) return "none";
+      const disk = measure();
+      if (!disk) return "none";
+      if (disk.pressure === "exhausted") return "exhausted";
+      return isUrgentDiskPressure(disk.pressure) ? "critical" : "none";
+    },
+    /**
      * Whether the disk is close enough to the guard's stop line that the grow
      * shouldn't wait for the idle point: a local `statfs`, no server call.
      * False while a refused, started or failed grow still holds.
      */
     growDueNow(): boolean {
-      if (inFlight || holding()) return false;
-      const disk = measure();
-      return disk != null && isUrgentDiskPressure(disk.pressure);
+      return grower.growUrgency() !== "none";
+    },
+    /**
+     * Clears safe package/build caches proactively when disk crosses warning/near-full
+     * pressure without restarting the computer. No-op during cooldown or when roomy.
+     */
+    async pruneCachesIfNeeded(): Promise<boolean> {
+      if (inFlight) return false;
+      return await pruneCachesNow();
     },
     /**
      * The lane launches' side of a setup that fills the disk

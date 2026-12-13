@@ -1,6 +1,6 @@
 import { ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
-import type { ProductAnalyticsReplayConfig } from "../../../shared/types/productAnalytics";
+import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../../shared/types/productAnalytics";
 import { isInternalInstall } from "../../sentry/priorOptOut";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { resolveProductAnalyticsEndpoint, type ProductAnalyticsService } from "./productAnalyticsService";
@@ -15,11 +15,14 @@ import { resolveProductAnalyticsEndpoint, type ProductAnalyticsService } from ".
  * hosted web client, the phone and the CLI never receive it.
  */
 export function registerSessionReplayIpc(args: {
-  analytics: Pick<ProductAnalyticsService, "getDistinctId">;
+  analytics: Pick<ProductAnalyticsService, "getDistinctId" | "setReplaySessionId">;
   appVersion: string;
   releaseChannel: string;
   logger: { warn: (event: string, data: Record<string, unknown>) => void };
 }): void {
+  let activeSenderId: number | null = null;
+  const watchedSenders = new Set<number>();
+
   ipcMain.handle(IPC.analyticsGetReplayConfig, async (event): Promise<ProductAnalyticsReplayConfig | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, args.logger, IPC.analyticsGetReplayConfig)) return null;
     // Null unless events are being sent: analytics off, DO_NOT_TRACK, or an
@@ -38,6 +41,31 @@ export function registerSessionReplayIpc(args: {
       appVersion: args.appVersion,
       releaseChannel: args.releaseChannel,
     };
+  });
+
+  ipcMain.handle(IPC.analyticsSetReplaySessionId, async (event, rawSessionId: unknown): Promise<void> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, args.logger, IPC.analyticsSetReplaySessionId)) return;
+    const senderId = event.sender.id;
+    const sessionId = isInternalInstall() ? null : normalizeReplaySessionId(rawSessionId);
+    if (!sessionId) {
+      if (activeSenderId === null || activeSenderId === senderId) {
+        activeSenderId = null;
+        args.analytics.setReplaySessionId(null);
+      }
+      return;
+    }
+    activeSenderId = senderId;
+    args.analytics.setReplaySessionId(sessionId);
+    if (!watchedSenders.has(senderId)) {
+      watchedSenders.add(senderId);
+      event.sender.once("destroyed", () => {
+        watchedSenders.delete(senderId);
+        if (activeSenderId === senderId) {
+          activeSenderId = null;
+          args.analytics.setReplaySessionId(null);
+        }
+      });
+    }
   });
 }
 

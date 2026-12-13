@@ -15,10 +15,20 @@
 
 import { authenticate, type CallerTokenEnv } from "../callerToken";
 import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
-import { refuseSignedOutMachine } from "../machineGrants";
+import { refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
+import {
+  accountHashFor,
+  accountOverReportLimit,
+  machineHashFor,
+  parseHealthReportBody,
+  recordHealthReport,
+  versionServedToRing,
+  type UpdateHealthReportInput,
+} from "./healthReports";
 import { findRevocation } from "./killSwitch";
+import { evaluateAutoBrake } from "./rolloutGuard";
 import {
   getAccountRing,
   resolveEffectiveAccountTrack,
@@ -38,8 +48,12 @@ import {
   normalizeAppId,
   normalizePlatform,
   normalizeTrack,
+  normalizeVersion,
+  parseStoredLayerOffer,
+  RingValidationError,
   safeParseJson,
   type EffectiveTrackTarget,
+  type LayerOffer,
   type UpdateManifestResponse,
   type UpdatePolicyResponse,
   type UpdateTrack,
@@ -68,6 +82,18 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
   resolveUpstreamReleaseBaseUrl?: (appId: string, version: string) => string | null;
   /** Host callback resolving a legacy account's fallback track when `account_update_tracks` has no row. */
   resolveFallbackTrack?: (userId: string, now: number) => Promise<UpdateTrack | null>;
+  /**
+   * Host check that `machineKey` is one of the account's own registered
+   * machines, so a health check-in cannot invent machines to inflate failure
+   * counts. Absent: any machine key of an authenticated account is accepted.
+   */
+  verifyMachine?: (userId: string, machineKey: string) => Promise<boolean>;
+  /**
+   * Host callback naming the version the upstream feed serves on `track`, for
+   * a check-in from a machine its ring and `default` leave to that feed.
+   * Absent or null: such check-ins do not count toward shared decisions.
+   */
+  resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
 };
 
 const UPSTREAM_TIMEOUT_MS = 8_000;
@@ -131,6 +157,33 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
   const required = await authenticateRequired(request, env);
   if (!required.ok) return required;
   return { ok: true, authenticated: true, userId: required.userId };
+}
+
+/**
+ * The ring pin's layer offer, served ONLY to an account explicitly assigned
+ * to a non-default ring whose own pin answered (never `default`, a fallback
+ * to `default`, signed-out callers or the upstream feed). Halts and
+ * revocations already ended resolution before `kind: "ring"`; a revocation of
+ * the offered layer version itself suppresses the offer too.
+ */
+export function ringLayerOffer(
+  resolution: RingResolution,
+  platform: string,
+  onFailure?: UpdatesRequestOptions["onFailure"],
+): LayerOffer | null {
+  if (resolution.kind !== "ring") return null;
+  if (resolution.requestedRing === DEFAULT_RING_NAME) return null;
+  if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
+  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
+    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+    if (onFailure) onFailure("updates.layer_offer_invalid", payload);
+    else console.warn("updates.layer_offer_invalid", JSON.stringify(payload));
+  });
+  if (!offer) return null;
+  const revoked = findRevocation(resolution.revokedList, offer.version, platform, {
+    matchAnyPlatform: platform === ALL_PLATFORMS,
+  });
+  return revoked ? null : offer;
 }
 
 function feedBaseHeaders(args: {
@@ -399,6 +452,59 @@ async function handleManifestRequest(
     matchAnyPlatformRevocation,
   });
 
+  // The fast-layer client sends what it runs (`currentVersion`, `layerId`).
+  // It reads a halt as 503 + x-daex-update-halted and a revocation of the
+  // version it runs as 410 + x-daex-update-revoked; both end with no offer.
+  const currentVersion = normalizeVersion(url.searchParams.get("currentVersion"));
+  if (currentVersion) {
+    const rawLayerId = url.searchParams.get("layerId")?.trim() ?? "";
+    const runningLayerId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawLayerId) ? rawLayerId : null;
+    if (resolution.kind === "halted") {
+      return withNoStoreCorsHeaders(new Response(JSON.stringify({
+        ok: false,
+        code: "rollout_halted",
+        appId,
+        track,
+        ring: resolution.resolvedRing,
+        version: null,
+        layerId: null,
+        reason: resolution.halt.reason,
+      }), {
+        status: 503,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          ...feedBaseHeaders({ ringName, resolvedRing: resolution.resolvedRing, track, extra: { "x-daex-update-halted": "1" } }),
+        },
+      }), auth.authenticated, corsOrigin);
+    }
+    const running = findRevocation(resolution.revokedList, currentVersion, platform, {
+      matchAnyPlatform: platform === ALL_PLATFORMS,
+    });
+    if (running) {
+      return withNoStoreCorsHeaders(new Response(JSON.stringify({
+        ok: false,
+        code: "release_revoked",
+        appId,
+        track,
+        version: currentVersion,
+        layerId: runningLayerId,
+        reason: running.reason,
+      }), {
+        status: 410,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          ...feedBaseHeaders({
+            ringName,
+            resolvedRing: resolution.kind === "fallback_upstream" ? DEFAULT_RING_NAME : resolution.resolvedRing,
+            track,
+            version: currentVersion,
+            extra: { "x-daex-update-revoked": "1" },
+          }),
+        },
+      }), auth.authenticated, corsOrigin);
+    }
+  }
+
   const buildManifest = (overrides: Partial<UpdateManifestResponse>): Response =>
     withNoStoreCorsHeaders(json({
       appId,
@@ -418,6 +524,7 @@ async function handleManifestRequest(
       manifestYml: null,
       manifestJson: null,
       updatedAt: null,
+      layerOffer: null,
       ...overrides,
     } satisfies UpdateManifestResponse), auth.authenticated, corsOrigin);
 
@@ -448,6 +555,7 @@ async function handleManifestRequest(
       manifestYml: resolution.row.manifest_yml,
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
+      layerOffer: auth.authenticated ? ringLayerOffer(resolution, platform, options.onFailure) : null,
     });
   }
 
@@ -501,7 +609,7 @@ async function handleManifestRequest(
   });
 }
 
-function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget {
+function summarizeTrackTarget(resolution: RingResolution, layerOffer: LayerOffer | null): EffectiveTrackTarget {
   if (resolution.kind === "halted") {
     return {
       version: null,
@@ -511,6 +619,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: resolution.halt.reason,
       revoked: false,
       revokedReason: null,
+      layerOffer: null,
     };
   }
   if (resolution.kind === "revoked") {
@@ -522,6 +631,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: null,
       revoked: true,
       revokedReason: resolution.revocation.reason,
+      layerOffer: null,
     };
   }
   if (resolution.kind === "ring") {
@@ -533,6 +643,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: null,
       revoked: false,
       revokedReason: null,
+      layerOffer,
     };
   }
   return {
@@ -543,6 +654,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
     haltReason: null,
     revoked: false,
     revokedReason: null,
+    layerOffer: null,
   };
 }
 
@@ -577,8 +689,8 @@ async function handlePolicyRequest(
       matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
-    const stableTarget = summarizeTrackTarget(stableResolution);
-    const betaTarget = summarizeTrackTarget(betaResolution);
+    const stableTarget = summarizeTrackTarget(stableResolution, ringLayerOffer(stableResolution, platform, options.onFailure));
+    const betaTarget = summarizeTrackTarget(betaResolution, ringLayerOffer(betaResolution, platform, options.onFailure));
     const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
 
     const response: UpdatePolicyResponse = {
@@ -626,6 +738,75 @@ async function handleSetTrackRequest(
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
 }
 
+/**
+ * `POST /updates/health`: one machine's check-in on the update it runs.
+ * Same sign-in as `/updates/policy`, plus the machine key header; the server
+ * makes the machine hash and reads the ring itself. A failing check-in runs
+ * the auto-brake for its version and platform at once.
+ */
+async function handleHealthReportRequest(
+  request: Request,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "POST") return fail("bad_request", "That method isn't allowed here.", 405);
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+    const machineKey = requestMachineKey(request);
+    if (!machineKey) return fail("machine_key_required", "Health check-ins need this computer's machine key.", 400);
+    const body = await readJson(request);
+    if (!body) return fail("bad_request", "That request could not be read.", 400);
+    let input: UpdateHealthReportInput;
+    try {
+      input = parseHealthReportBody(body);
+    } catch (error) {
+      if (error instanceof RingValidationError) return fail("bad_request", error.message, 400);
+      throw error;
+    }
+    if (options.verifyMachine && !(await options.verifyMachine(auth.userId, machineKey))) {
+      return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
+    }
+    const now = options.now ?? Date.now();
+    const [machineHash, accountHash, ringName] = await Promise.all([
+      machineHashFor(input.appId, auth.userId, machineKey),
+      accountHashFor(input.appId, auth.userId),
+      getAccountRing(env.DB, auth.userId, input.appId),
+    ]);
+    if (await accountOverReportLimit(env.DB, input.appId, accountHash, now)) {
+      return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
+    }
+    const served = await versionServedToRing(env.DB, { ...input, ringName });
+    const inAudience = served === "upstream"
+      ? (await options.resolveUpstreamVersion?.(input.appId, input.track)) === input.version
+      : served;
+    const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
+    // Only a machine newly turning failing can move the brake's counts.
+    if (stored.newFailure) {
+      try {
+        await evaluateAutoBrake(env.DB, {
+          appId: input.appId,
+          track: input.track,
+          version: input.version,
+          platform: input.platform,
+          apply: true,
+          now,
+          hooks: options,
+        });
+      } catch (error) {
+        // The check-in is stored; the cron's sweep retries the brake.
+        options.onFailure?.("updates.auto_brake_failed", {
+          code: error instanceof Error ? error.name : "brake_error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return json({ ok: true, outcome: stored.outcome });
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
 export async function handleUpdatesRequest(
   request: Request,
   env: UpdatesEnv,
@@ -651,7 +832,7 @@ export async function handleUpdatesRequest(
       headers: {
         "access-control-allow-origin": corsOrigin,
         "access-control-allow-headers": "authorization, content-type, x-ade-machine-key",
-        "access-control-allow-methods": "GET, HEAD, PUT, OPTIONS",
+        "access-control-allow-methods": "GET, HEAD, PUT, POST, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
       },
@@ -669,6 +850,9 @@ export async function handleUpdatesRequest(
   }
   if (section === "track" && third === undefined) {
     return handleSetTrackRequest(request, env, corsOrigin, options);
+  }
+  if (section === "health" && third === undefined) {
+    return handleHealthReportRequest(request, env, corsOrigin, options);
   }
   if (section === "feed" && third && fourth) {
     const track = normalizeTrack(third);

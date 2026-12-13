@@ -101,6 +101,7 @@ export {
   type AcpTurnOutcome,
 } from "./acpSession";
 export {
+  acpInlineMedia,
   buildAcpPromptBlocks,
   type AcpResolvedAttachment,
   type BuildAcpPromptBlocksArgs,

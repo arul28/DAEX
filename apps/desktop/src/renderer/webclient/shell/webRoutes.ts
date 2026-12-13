@@ -1,4 +1,4 @@
-import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../shared/laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "../../../shared/laneShareDirectory";
 import { isBotId } from "../../../shared/types/bots";
 // ---------------------------------------------------------------------------
 // Web-shell route mapping.
@@ -120,7 +120,9 @@ export function parseWebPath(pathAndQuery: string): DeeplinkTarget | null {
 
   if (pathname === "/shared") {
     const grantId = params.get("grant");
-    return grantId && LANE_SHARE_GRANT_ID_PATTERN.test(grantId) ? { kind: "lane-share", grantId } : null;
+    if (grantId && LANE_SHARE_GRANT_ID_PATTERN.test(grantId)) return { kind: "lane-share", grantId };
+    const linkToken = laneShareLinkTokenOf(params.get("link") ?? "");
+    return linkToken ? { kind: "lane-share-link", token: linkToken } : null;
   }
 
   // One scout (`targetToWebPath`'s `bot`): the id is checked by the deeplink grammar.

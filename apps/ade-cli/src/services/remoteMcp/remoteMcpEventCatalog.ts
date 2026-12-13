@@ -173,9 +173,11 @@ const DESCRIPTORS: Record<McpEventName, { description: string; inputs: Record<st
       state: { type: "string" },
       checksStatus: { type: "string" },
       reviewStatus: { type: "string" },
+      mergeConflicts: { type: "boolean" },
       previousState: { type: "string" },
       previousChecksStatus: { type: "string" },
       previousReviewStatus: { type: "string" },
+      previousMergeConflicts: { type: "boolean" },
       projectId: { type: "string" },
       project: { type: ["string", "null"] },
       accountProjectId: CHAT_PAYLOAD.accountProjectId,
@@ -306,6 +308,18 @@ export function encodeCursor(cursor: AccountCursor): string {
   return CURSOR_PREFIX + Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+/** Parses an ISO 8601 timestamp string into epoch ms; null when absent. */
+export function parseSinceIso(value: unknown): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") throw invalid("`since` must be an ISO 8601 timestamp, e.g. 2026-12-09T22:30:00Z.");
+  const trimmed = value.trim();
+  const ms = ISO_TIMESTAMP.test(trimmed) ? Date.parse(trimmed) : Number.NaN;
+  if (!Number.isFinite(ms)) throw invalid("`since` must be an ISO 8601 timestamp, e.g. 2026-12-09T22:30:00Z.");
+  return ms;
+}
+
 export function decodeCursor(value: unknown): AccountCursor | null {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string" || !value.startsWith(CURSOR_PREFIX)) throw invalid("That cursor isn't one DAEX gave. Pass null to start from now.");
@@ -341,16 +355,17 @@ const EVENTS_POLL_INPUTS: Record<string, unknown> = Object.fromEntries(
     [key, key === "machine" || !isRecord(schema) ? schema : { type: schema.type }]),
 );
 
-/** `events_poll`: every event type's inputs, plus which types, the cursor and a page size. */
+/** `events_poll`: every event type's inputs, plus which types, `since` or `cursor`, and a page size. */
 export function eventsPollToolDefinition() {
   return {
     name: EVENTS_POLL_TOOL_NAME,
     title: "Chat and PR events",
-    description: "What happened on every machine since `cursor`: any event (`names`, default all), each with a `summary`. "
-      + "With no filters it reads what you follow (follow). Omit `cursor` to start now, then pass back each answer's.",
+    description: "Events on every machine since ISO `since` (stateless; dedupe by `eventId`) or `cursor`. "
+      + "With no filters, reads what you follow (follow). Omit both to get a starting cursor.",
     inputSchema: {
       type: "object" as const,
       properties: {
+        since: { type: "string", description: "ISO time (e.g. 2026-12-09T22:30:00Z): stateless." },
         cursor: { type: "string" },
         names: { type: "array", items: { type: "string", enum: [...MCP_EVENT_NAMES] } },
         ...EVENTS_POLL_INPUTS,
@@ -363,24 +378,25 @@ export function eventsPollToolDefinition() {
 
 /** One line per event, then what the page means for the next call. */
 export function eventsPollText(page: {
-  events: Array<{ name: string; timestamp: string; data: Record<string, unknown> }>;
+  events: Array<{ eventId?: string; name: string; timestamp: string; data: Record<string, unknown> }>;
   truncated: boolean;
   hasMore: boolean;
   unread: Array<{ name: string }>;
-  cursor: string;
+  cursor?: string;
 }): string {
   const lines = page.events.map((event) => {
     const data = event.data;
-    if (typeof data.summary === "string" && data.summary) return `${event.timestamp} ${event.name}: ${data.summary} ${String(data.sessionId ?? data.url ?? "")}`.trimEnd();
+    const id = event.eventId ? ` [${event.eventId}]` : "";
+    if (typeof data.summary === "string" && data.summary) return `${event.timestamp}${id} ${event.name}: ${data.summary} ${String(data.sessionId ?? data.url ?? "")}`.trimEnd();
     const what = [data.outcome, data.kind, data.resolution].find((value) => typeof value === "string");
     const title = typeof data.title === "string" && data.title ? ` "${data.title}"` : "";
-    return `${event.timestamp} ${event.name}${what ? ` ${String(what)}` : ""}${title} ${String(data.sessionId ?? data.url ?? "")}`.trimEnd();
+    return `${event.timestamp}${id} ${event.name}${what ? ` ${String(what)}` : ""}${title} ${String(data.sessionId ?? data.url ?? "")}`.trimEnd();
   });
   return [
     lines.length ? lines.join("\n") : "No new events.",
-    page.truncated ? `Some events were missed (a machine restarted or more than ${MCP_HUB_RING_MAX.toLocaleString("en-US")} happened); check chat_status.` : "",
+    page.truncated ? `Some events were missed (history rolled past ${MCP_HUB_RING_MAX.toLocaleString("en-US")} events or started after \`since\`); check chat_status.` : "",
     page.hasMore ? "More follow: call again with this cursor now." : "",
     page.unread.length ? `Not read now: ${page.unread.map((machine) => machine.name).join(", ")}. Their events come on a later call.` : "",
-    `cursor: ${page.cursor}`,
+    page.cursor ? `cursor: ${page.cursor}` : "",
   ].filter(Boolean).join("\n");
 }

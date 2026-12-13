@@ -11,8 +11,11 @@
 		7C0FFEE00000000000005A0A /* LaneShareRightsEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A09 /* LaneShareRightsEditor.swift */; };
 		7C0FFEE00000000000005A08 /* SettingsSharingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A07 /* SettingsSharingPage.swift */; };
 		7C0FFEE00000000000005A06 /* LaneShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A05 /* LaneShareSheet.swift */; };
+		7C0FFEE00000000000005A0E /* LaneShareRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A0D /* LaneShareRows.swift */; };
+		7C0FFEE00000000000005A10 /* LaneSharePersonScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A0F /* LaneSharePersonScreen.swift */; };
 		7C0FFEE00000000000005A04 /* SyncService+LaneShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A03 /* SyncService+LaneShare.swift */; };
 		7C0FFEE00000000000005A02 /* LaneShareModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A01 /* LaneShareModels.swift */; };
+		7C0FFEE00000000000005A12 /* LaneShareLinkModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A11 /* LaneShareLinkModels.swift */; };
 		C1AE00000000000000B00012 /* LaneMoveSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00012 /* LaneMoveSheet.swift */; };
 		C1AE00000000000000B00013 /* LaneMoveModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00013 /* LaneMoveModel.swift */; };
 		C1AE00000000000000B00014 /* LaneMoveRuns.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00014 /* LaneMoveRuns.swift */; };
@@ -33,6 +36,8 @@
 		CB3C00000000000000000008 /* CloudQueuedMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000007 /* CloudQueuedMessages.swift */; };
 		AB4E00000000000000000002 /* MachineMemoryStressViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB4E00000000000000000001 /* MachineMemoryStressViews.swift */; };
 		CB3C00000000000000000006 /* CloudLaneStatusSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000005 /* CloudLaneStatusSheet.swift */; };
+		CB3C000000000000000000DB /* CloudLaneStatusRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C000000000000000000DA /* CloudLaneStatusRows.swift */; };
+		CB3C000000000000000000D9 /* CloudLaneHeaderStateButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C000000000000000000D8 /* CloudLaneHeaderStateButton.swift */; };
 		CB3C00000000000000000004 /* CloudLaneStatusModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000003 /* CloudLaneStatusModel.swift */; };
 		CB3C00000000000000000002 /* CloudSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000001 /* CloudSignInSteps.swift */; };
 		C1AE00000000000000B00031 /* WorkCloudLaunchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */; };
@@ -213,6 +218,7 @@
 		B80000000000000000000002 /* SyncConnectionRace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000001 /* SyncConnectionRace.swift */; };
 		B80000000000000000000008 /* SyncService+MachineWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000007 /* SyncService+MachineWake.swift */; };
 		A37A0000000000000000B001 /* SyncService+Cloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A001 /* SyncService+Cloud.swift */; };
+		A37A0000000000000000B1E1 /* SyncService+Invite.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A1E1 /* SyncService+Invite.swift */; };
 		CB2B00000000000000000042 /* SyncService+CloudLaneRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */; };
 		A37A0000000000000000B002 /* CloudPaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A002 /* CloudPaneSheet.swift */; };
 		A37A0000000000000000B0F1 /* CloudPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A0F1 /* CloudPreviews.swift */; };
@@ -225,9 +231,22 @@
 		C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */; };
 		C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0102 /* CloudPlansCard.swift */; };
 		C80C000000000000000B0001 /* CloudBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A0001 /* CloudBrand.swift */; };
+		C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D1 /* CloudMachineCard.swift */; };
+		C80C000000000000000B00D7 /* CloudPhoneProviderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */; };
+		C80C000000000000000B00D6 /* CloudMachineFacts.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D6 /* CloudMachineFacts.swift */; };
+		C80C000000000000000B00D5 /* CloudIphoneCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D5 /* CloudIphoneCard.swift */; };
+		C80C000000000000000B00D4 /* CloudMacScreenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D4 /* CloudMacScreenSheet.swift */; };
+		C80C000000000000000B00D3 /* CloudComputerActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D3 /* CloudComputerActions.swift */; };
+		C80C000000000000000B00D2 /* CloudMachineTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D2 /* CloudMachineTelemetry.swift */; };
 		C10D000000000000000B0006 /* ProviderLoginsPhoneStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */; };
 		A37A0000000000000000B003 /* SyncService+CloudPhone.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A003 /* SyncService+CloudPhone.swift */; };
+		E1000000000000000000D401 /* SyncService+DeviceSources.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D401 /* SyncService+DeviceSources.swift */; };
 		A37A0000000000000000B004 /* CloudPhoneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A004 /* CloudPhoneSheet.swift */; };
+		E1000000000000000000D402 /* CloudIphoneLiveViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D402 /* CloudIphoneLiveViewer.swift */; };
+		E1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */; };
+		E1000000000000000000D404 /* WorkNowLiveFloatingPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */; };
+		E1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */; };
+		E1000000000000000000D407 /* WorkToolsPickerGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D407 /* WorkToolsPickerGrid.swift */; };
 		B37A0000000000000000C0D2 /* CloudMacScreenModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */; };
 		B37A0000000000000000C0D1 /* NoMacViewerWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */; };
 		B80000000000000000000006 /* SyncMachineWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000005 /* SyncMachineWake.swift */; };
@@ -262,6 +281,7 @@
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
 		E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000F7EE1 /* WorkFreeModels.swift */; };
 		E1000000000000000000002D /* WorkChatRichCardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002D /* WorkChatRichCardViews.swift */; };
+		E10000000000000000007B01 /* WorkTeamBoardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000007B01 /* WorkTeamBoardView.swift */; };
 		E20000000000000000000F06 /* WorkTurnWorkDisclosure.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */; };
 		F10000000000000000000103 /* WorkRemoteToolResultAffordance.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000104 /* WorkRemoteToolResultAffordance.swift */; };
 		E10000000000000000000055 /* WorkChatPrViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000055 /* WorkChatPrViews.swift */; };
@@ -269,6 +289,7 @@
 		E10000000000000000000050 /* WorkChatAttachmentTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000050 /* WorkChatAttachmentTray.swift */; };
 		E1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */; };
 		E1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */; };
+		E1000000000000000000AA06 /* WorkChatMediaTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA06 /* WorkChatMediaTile.swift */; };
 		E1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */; };
 		E1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */; };
 		E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB01 /* AppleDeviceStream.swift */; };
@@ -308,6 +329,8 @@
 		E10000000000000000000030 /* WorkMarkdownViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000030 /* WorkMarkdownViews.swift */; };
 		E1000000000000000000E84E /* WorkThreadEntityRules.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000E84E /* WorkThreadEntityRules.swift */; };
 		E1000000000000000000F5A1 /* WorkSettingsCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000F5A1 /* WorkSettingsCatalog.swift */; };
+		E1000000000000000000F5B2 /* WorkComposerMessageActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000F5B2 /* WorkComposerMessageActions.swift */; };
+		E1000000000000000000F5B1 /* WorkMessageActionsCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000F5B1 /* WorkMessageActionsCatalog.swift */; };
 		E10000000000000000000031 /* WorkModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000031 /* WorkModels.swift */; };
 		E10000000000000000000601 /* WorkDraftPersistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000601 /* WorkDraftPersistence.swift */; };
 		E10000000000000000000032 /* WorkTranscriptParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000032 /* WorkTranscriptParser.swift */; };
@@ -350,6 +373,10 @@
 		E10000000000000000000F0A /* WorkCardExpansion.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F0A /* WorkCardExpansion.swift */; };
 		E1000000000000000000003B /* WorkActivityIndicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003B /* WorkActivityIndicator.swift */; };
 		E1000000000000000000003C /* WorkSessionGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003C /* WorkSessionGrouping.swift */; };
+		E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE01 /* SessionWorkGroup.swift */; };
+		E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */; };
+		E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE03 /* WorkStreamGroupUi.swift */; };
+		E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE04 /* LaneStateGrouping.swift */; };
 		E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003D /* WorkSpawnNesting.swift */; };
 		E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AF01 /* WorkLaneFocus.swift */; };
 		E10000000000000000000F01 /* WorkLaneOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F01 /* WorkLaneOrder.swift */; };
@@ -587,6 +614,7 @@
 		A90000000000000000000001 /* ProductAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000011 /* ProductAnalytics.swift */; };
 		A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */; };
 		A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000001 /* CloudAccountRequestTests.swift */; };
+		E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */; };
 		A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */; };
 		A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000007 /* ClientUpdateGateTests.swift */; };
 		A90100000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A90100000000000000000011 /* PrivacyInfo.xcprivacy */; };
@@ -680,8 +708,11 @@
 		7C0FFEE00000000000005A09 /* LaneShareRightsEditor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareRightsEditor.swift; path = ADE/Views/Lanes/LaneShareRightsEditor.swift; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A07 /* SettingsSharingPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsSharingPage.swift; path = ADE/Views/Settings/SettingsSharingPage.swift; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A05 /* LaneShareSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareSheet.swift; path = ADE/Views/Lanes/LaneShareSheet.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A0D /* LaneShareRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareRows.swift; path = ADE/Views/Lanes/LaneShareRows.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A0F /* LaneSharePersonScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneSharePersonScreen.swift; path = ADE/Views/Lanes/LaneSharePersonScreen.swift; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A03 /* SyncService+LaneShare.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+LaneShare.swift"; path = "ADE/Services/SyncService+LaneShare.swift"; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A01 /* LaneShareModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareModels.swift; path = ADE/Models/LaneShareModels.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A11 /* LaneShareLinkModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareLinkModels.swift; path = ADE/Models/LaneShareLinkModels.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00012 /* LaneMoveSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveSheet.swift; path = ADE/Views/Lanes/LaneMoveSheet.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00013 /* LaneMoveModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveModel.swift; path = ADE/Views/Lanes/LaneMoveModel.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00014 /* LaneMoveRuns.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveRuns.swift; path = ADE/Services/LaneMoveRuns.swift; sourceTree = "<group>"; };
@@ -702,6 +733,8 @@
 		CB3C00000000000000000007 /* CloudQueuedMessages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudQueuedMessages.swift; path = ADE/Views/Work/CloudQueuedMessages.swift; sourceTree = "<group>"; };
 		AB4E00000000000000000001 /* MachineMemoryStressViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineMemoryStressViews.swift; path = ADE/Views/Work/MachineMemoryStressViews.swift; sourceTree = "<group>"; };
 		CB3C00000000000000000005 /* CloudLaneStatusSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaneStatusSheet.swift; path = ADE/Views/Work/CloudLaneStatusSheet.swift; sourceTree = "<group>"; };
+		CB3C000000000000000000DA /* CloudLaneStatusRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaneStatusRows.swift; path = ADE/Views/Work/CloudLaneStatusRows.swift; sourceTree = "<group>"; };
+		CB3C000000000000000000D8 /* CloudLaneHeaderStateButton.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaneHeaderStateButton.swift; path = ADE/Views/Work/CloudLaneHeaderStateButton.swift; sourceTree = "<group>"; };
 		CB3C00000000000000000003 /* CloudLaneStatusModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaneStatusModel.swift; path = ADE/Views/Work/CloudLaneStatusModel.swift; sourceTree = "<group>"; };
 		CB3C00000000000000000001 /* CloudSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSignInSteps.swift; path = ADE/Views/Work/CloudSignInSteps.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudLaunchViews.swift; path = ADE/Views/Work/WorkCloudLaunchViews.swift; sourceTree = "<group>"; };
@@ -864,6 +897,7 @@
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
 		D5C0000000000000000F7EE1 /* WorkFreeModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkFreeModels.swift; path = ADE/Views/Work/WorkFreeModels.swift; sourceTree = "<group>"; };
 		D1000000000000000000002D /* WorkChatRichCardViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatRichCardViews.swift; path = ADE/Views/Work/WorkChatRichCardViews.swift; sourceTree = "<group>"; };
+		D10000000000000000007B01 /* WorkTeamBoardView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkTeamBoardView.swift; path = ADE/Views/Work/WorkTeamBoardView.swift; sourceTree = "<group>"; };
 		D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkTurnWorkDisclosure.swift; path = ADE/Views/Work/WorkTurnWorkDisclosure.swift; sourceTree = "<group>"; };
 		F10000000000000000000104 /* WorkRemoteToolResultAffordance.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkRemoteToolResultAffordance.swift; path = ADE/Views/Work/WorkRemoteToolResultAffordance.swift; sourceTree = "<group>"; };
 		D10000000000000000000055 /* WorkChatPrViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatPrViews.swift; path = ADE/Views/Work/WorkChatPrViews.swift; sourceTree = "<group>"; };
@@ -871,6 +905,7 @@
 		D10000000000000000000050 /* WorkChatAttachmentTray.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAttachmentTray.swift; path = ADE/Views/Work/WorkChatAttachmentTray.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkComposerAttachmentStaging.swift; path = ADE/Views/Work/WorkComposerAttachmentStaging.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAttachmentPreviewSheets.swift; path = ADE/Views/Work/WorkChatAttachmentPreviewSheets.swift; sourceTree = "<group>"; };
+		D1000000000000000000AA06 /* WorkChatMediaTile.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatMediaTile.swift; path = ADE/Views/Work/WorkChatMediaTile.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkImageAnnotatorSheet.swift; path = ADE/Views/Work/WorkImageAnnotatorSheet.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDraftAttachmentRestore.swift; path = ADE/Views/Work/WorkDraftAttachmentRestore.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB01 /* AppleDeviceStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceStream.swift; path = ADE/Views/Work/AppleDeviceStream.swift; sourceTree = "<group>"; };
@@ -910,6 +945,8 @@
 		D10000000000000000000030 /* WorkMarkdownViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkMarkdownViews.swift; path = ADE/Views/Work/WorkMarkdownViews.swift; sourceTree = "<group>"; };
 		D1000000000000000000E84E /* WorkThreadEntityRules.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkThreadEntityRules.swift; path = ADE/Views/Work/WorkThreadEntityRules.swift; sourceTree = "<group>"; };
 		D1000000000000000000F5A1 /* WorkSettingsCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSettingsCatalog.swift; path = ADE/Views/Work/WorkSettingsCatalog.swift; sourceTree = "<group>"; };
+		D1000000000000000000F5B2 /* WorkComposerMessageActions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkComposerMessageActions.swift; path = ADE/Views/Work/WorkComposerMessageActions.swift; sourceTree = "<group>"; };
+		D1000000000000000000F5B1 /* WorkMessageActionsCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkMessageActionsCatalog.swift; path = ADE/Views/Work/WorkMessageActionsCatalog.swift; sourceTree = "<group>"; };
 		D10000000000000000000031 /* WorkModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkModels.swift; path = ADE/Views/Work/WorkModels.swift; sourceTree = "<group>"; };
 		D10000000000000000000601 /* WorkDraftPersistence.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDraftPersistence.swift; path = ADE/Views/Work/WorkDraftPersistence.swift; sourceTree = "<group>"; };
 		D10000000000000000000032 /* WorkTranscriptParser.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkTranscriptParser.swift; path = ADE/Views/Work/WorkTranscriptParser.swift; sourceTree = "<group>"; };
@@ -994,6 +1031,10 @@
 		D10000000000000000000049 /* TerminalSessionScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TerminalSessionScreen.swift; path = ADE/Views/Work/TerminalSessionScreen.swift; sourceTree = "<group>"; };
 		D1000000000000000000004A /* SwiftTermSessionView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SwiftTermSessionView.swift; path = ADE/Views/Work/SwiftTermSessionView.swift; sourceTree = "<group>"; };
 		D1000000000000000000003C /* WorkSessionGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionGrouping.swift; path = ADE/Views/Work/WorkSessionGrouping.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE01 /* SessionWorkGroup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SessionWorkGroup.swift; path = ADE/Models/SessionWorkGroup.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupBuckets.swift; path = ADE/Views/Work/WorkStreamGroupBuckets.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE03 /* WorkStreamGroupUi.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupUi.swift; path = ADE/Views/Work/WorkStreamGroupUi.swift; sourceTree = "<group>"; };
+		D200000000000000000BEE04 /* LaneStateGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneStateGrouping.swift; path = ADE/Views/Lanes/LaneStateGrouping.swift; sourceTree = "<group>"; };
 		D1000000000000000000003D /* WorkSpawnNesting.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSpawnNesting.swift; path = ADE/Views/Work/WorkSpawnNesting.swift; sourceTree = "<group>"; };
 		D1000000000000000000AF01 /* WorkLaneFocus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLaneFocus.swift; path = ADE/Views/Work/WorkLaneFocus.swift; sourceTree = "<group>"; };
 		D10000000000000000000F01 /* WorkLaneOrder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLaneOrder.swift; path = ADE/Views/Work/WorkLaneOrder.swift; sourceTree = "<group>"; };
@@ -1116,6 +1157,7 @@
 		B80000000000000000000001 /* SyncConnectionRace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncConnectionRace.swift; path = ADE/Services/SyncConnectionRace.swift; sourceTree = "<group>"; };
 		B80000000000000000000007 /* SyncService+MachineWake.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+MachineWake.swift"; path = "ADE/Services/SyncService+MachineWake.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A001 /* SyncService+Cloud.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Cloud.swift"; path = "ADE/Services/SyncService+Cloud.swift"; sourceTree = "<group>"; };
+		A37A0000000000000000A1E1 /* SyncService+Invite.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Invite.swift"; path = "ADE/Services/SyncService+Invite.swift"; sourceTree = "<group>"; };
 		CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+CloudLaneRoute.swift"; path = "ADE/Services/SyncService+CloudLaneRoute.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A002 /* CloudPaneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPaneSheet.swift; path = ADE/Views/Cloud/CloudPaneSheet.swift; sourceTree = "<group>"; };
 		A37A0000000000000000A0F1 /* CloudPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPreviews.swift; path = ADE/Views/Cloud/CloudPreviews.swift; sourceTree = "<group>"; };
@@ -1128,9 +1170,22 @@
 		C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerLimitSheet.swift; path = ADE/Views/Cloud/CloudComputerLimitSheet.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0102 /* CloudPlansCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPlansCard.swift; path = ADE/Views/Cloud/CloudPlansCard.swift; sourceTree = "<group>"; };
 		C80C000000000000000A0001 /* CloudBrand.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudBrand.swift; path = ADE/Views/Cloud/CloudBrand.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D1 /* CloudMachineCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineCard.swift; path = ADE/Views/Cloud/CloudMachineCard.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneProviderPicker.swift; path = ADE/Views/Cloud/CloudPhoneProviderPicker.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D6 /* CloudMachineFacts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineFacts.swift; path = ADE/Views/Cloud/CloudMachineFacts.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D5 /* CloudIphoneCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudIphoneCard.swift; path = ADE/Views/Cloud/CloudIphoneCard.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D4 /* CloudMacScreenSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMacScreenSheet.swift; path = ADE/Views/Cloud/CloudMacScreenSheet.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D3 /* CloudComputerActions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerActions.swift; path = ADE/Views/Cloud/CloudComputerActions.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D2 /* CloudMachineTelemetry.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineTelemetry.swift; path = ADE/Views/Cloud/CloudMachineTelemetry.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProviderLoginsPhoneStatus.swift; path = ADE/Services/ProviderLoginsPhoneStatus.swift; sourceTree = "<group>"; };
 		A37A0000000000000000A003 /* SyncService+CloudPhone.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+CloudPhone.swift"; path = "ADE/Services/SyncService+CloudPhone.swift"; sourceTree = "<group>"; };
+		D1000000000000000000D401 /* SyncService+DeviceSources.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+DeviceSources.swift"; path = "ADE/Services/SyncService+DeviceSources.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A004 /* CloudPhoneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneSheet.swift; path = ADE/Views/Cloud/CloudPhoneSheet.swift; sourceTree = "<group>"; };
+		D1000000000000000000D402 /* CloudIphoneLiveViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudIphoneLiveViewer.swift; path = ADE/Views/Cloud/CloudIphoneLiveViewer.swift; sourceTree = "<group>"; };
+		D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolSourceAndHoldBar.swift; path = ADE/Views/Work/WorkToolSourceAndHoldBar.swift; sourceTree = "<group>"; };
+		D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkNowLiveFloatingPill.swift; path = ADE/Views/Work/WorkNowLiveFloatingPill.swift; sourceTree = "<group>"; };
+		D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsDrawer.swift; path = ADE/Views/Work/WorkUnifiedToolsDrawer.swift; sourceTree = "<group>"; };
+		D1000000000000000000D407 /* WorkToolsPickerGrid.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsPickerGrid.swift; path = ADE/Views/Work/WorkToolsPickerGrid.swift; sourceTree = "<group>"; };
 		A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMacScreenModel.swift; path = ADE/Views/Cloud/CloudMacScreenModel.swift; sourceTree = "<group>"; };
 		A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NoMacViewerWebView.swift; path = ADE/Views/Cloud/NoMacViewerWebView.swift; sourceTree = "<group>"; };
 		B80000000000000000000005 /* SyncMachineWake.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncMachineWake.swift"; path = "ADE/Services/SyncMachineWake.swift"; sourceTree = "<group>"; };
@@ -1242,6 +1297,7 @@
 		A90000000000000000000011 /* ProductAnalytics.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalytics.swift; path = ADE/Services/ProductAnalytics.swift; sourceTree = "<group>"; };
 		A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalyticsPolicyTests.swift; path = ADETests/ProductAnalyticsPolicyTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000001 /* CloudAccountRequestTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountRequestTests.swift; path = ADETests/CloudAccountRequestTests.swift; sourceTree = "<group>"; };
+		D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsContractTests.swift; path = ADETests/WorkUnifiedToolsContractTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHoursAtPriceTests.swift; path = ADETests/CloudHoursAtPriceTests.swift; sourceTree = "<group>"; };
 		A1E700000000000000000007 /* ClientUpdateGateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClientUpdateGateTests.swift; path = ADETests/ClientUpdateGateTests.swift; sourceTree = "<group>"; };
 		A90100000000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ADE/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -1396,7 +1452,15 @@
 				C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */,
 				C10D000000000000000A0102 /* CloudPlansCard.swift */,
 				C80C000000000000000A0001 /* CloudBrand.swift */,
+				C80C000000000000000A00D1 /* CloudMachineCard.swift */,
+				C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */,
+				C80C000000000000000A00D6 /* CloudMachineFacts.swift */,
+				C80C000000000000000A00D5 /* CloudIphoneCard.swift */,
+				C80C000000000000000A00D4 /* CloudMacScreenSheet.swift */,
+				C80C000000000000000A00D3 /* CloudComputerActions.swift */,
+				C80C000000000000000A00D2 /* CloudMachineTelemetry.swift */,
 				A37A0000000000000000A004 /* CloudPhoneSheet.swift */,
+				D1000000000000000000D402 /* CloudIphoneLiveViewer.swift */,
 				A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */,
 				A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */,
 			);
@@ -1490,10 +1554,13 @@
 				A1000000000000000000000C /* LaneFileTreeComponents.swift */,
 				A1000000000000000000000D /* LaneHelpers.swift */,
 				A1000000000000000000000E /* LaneListViewParts.swift */,
+				D200000000000000000BEE04 /* LaneStateGrouping.swift */,
 				A1C10DE00000000000000001 /* LaneKeptCloudRows.swift */,
 				A1000000000000000000000F /* LaneManageSheet.swift */,
 				C1AE00000000000000A00012 /* LaneMoveSheet.swift */,
 				7C0FFEE00000000000005A05 /* LaneShareSheet.swift */,
+				7C0FFEE00000000000005A0D /* LaneShareRows.swift */,
+				7C0FFEE00000000000005A0F /* LaneSharePersonScreen.swift */,
 				7C0FFEE00000000000005A09 /* LaneShareRightsEditor.swift */,
 				7C0FFEE00000000000005A0B /* LaneSharePreviews.swift */,
 				C1AE00000000000000A00013 /* LaneMoveModel.swift */,
@@ -1746,6 +1813,8 @@
 				CB3C00000000000000000007 /* CloudQueuedMessages.swift */,
 				AB4E00000000000000000001 /* MachineMemoryStressViews.swift */,
 				CB3C00000000000000000005 /* CloudLaneStatusSheet.swift */,
+				CB3C000000000000000000DA /* CloudLaneStatusRows.swift */,
+				CB3C000000000000000000D8 /* CloudLaneHeaderStateButton.swift */,
 				CB3C00000000000000000003 /* CloudLaneStatusModel.swift */,
 				CB3C00000000000000000001 /* CloudSignInSteps.swift */,
 				C15C00000000000000A00002 /* WorkSponsoredCards.swift */,
@@ -1795,6 +1864,8 @@
 				D10000000000000000000049 /* TerminalSessionScreen.swift */,
 				D1000000000000000000004A /* SwiftTermSessionView.swift */,
 				D1000000000000000000003C /* WorkSessionGrouping.swift */,
+				D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */,
+				D200000000000000000BEE03 /* WorkStreamGroupUi.swift */,
 				D1000000000000000000003D /* WorkSpawnNesting.swift */,
 				D1000000000000000000AF01 /* WorkLaneFocus.swift */,
 				D10000000000000000000F01 /* WorkLaneOrder.swift */,
@@ -1805,6 +1876,7 @@
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
 				D5C0000000000000000F7EE1 /* WorkFreeModels.swift */,
 				D1000000000000000000002D /* WorkChatRichCardViews.swift */,
+				D10000000000000000007B01 /* WorkTeamBoardView.swift */,
 				D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */,
 				F10000000000000000000104 /* WorkRemoteToolResultAffordance.swift */,
 				D10000000000000000000055 /* WorkChatPrViews.swift */,
@@ -1812,6 +1884,7 @@
 				D10000000000000000000050 /* WorkChatAttachmentTray.swift */,
 				D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */,
 				D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */,
+				D1000000000000000000AA06 /* WorkChatMediaTile.swift */,
 				D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */,
 				D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */,
 				D1000000000000000000AB01 /* AppleDeviceStream.swift */,
@@ -1822,6 +1895,10 @@
 				D2000000000000000000AD1A /* AppleStreamSession.swift */,
 				D1000000000000000000AB0C /* AppleDeviceControl.swift */,
 				D1000000000000000000FE01 /* LiveStage.swift */,
+				D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */,
+				D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */,
+				D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */,
+				D1000000000000000000D407 /* WorkToolsPickerGrid.swift */,
 				D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */,
 				D1000000000000000000FE02 /* LiveStageChrome.swift */,
 				D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */,
@@ -1848,6 +1925,8 @@
 				D10000000000000000000030 /* WorkMarkdownViews.swift */,
 				D1000000000000000000E84E /* WorkThreadEntityRules.swift */,
 				D1000000000000000000F5A1 /* WorkSettingsCatalog.swift */,
+				D1000000000000000000F5B2 /* WorkComposerMessageActions.swift */,
+				D1000000000000000000F5B1 /* WorkMessageActionsCatalog.swift */,
 				D10000000000000000000031 /* WorkModels.swift */,
 				D10000000000000000000601 /* WorkDraftPersistence.swift */,
 				D10000000000000000000032 /* WorkTranscriptParser.swift */,
@@ -1976,6 +2055,7 @@
 				B80000000000000000000001 /* SyncConnectionRace.swift */,
 				B80000000000000000000007 /* SyncService+MachineWake.swift */,
 				A37A0000000000000000A001 /* SyncService+Cloud.swift */,
+				A37A0000000000000000A1E1 /* SyncService+Invite.swift */,
 				CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */,
 				C1AD000000000000000A0001 /* AccountCloudLaunches.swift */,
 				CB3C0000000000000000000F /* CloudSetupSteps.swift */,
@@ -1991,6 +2071,7 @@
 				C1AE00000000000000A0000A /* CloudPushWorkTally.swift */,
 				C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */,
 				A37A0000000000000000A003 /* SyncService+CloudPhone.swift */,
+				D1000000000000000000D401 /* SyncService+DeviceSources.swift */,
 				5E77000000000000000A0007 /* SyncService+SettingsPages.swift */,
 				CA1A00000000000000000006 /* SyncService+ChatLaunch.swift */,
 				CA1A000000000000000000F1 /* SyncService+MachineInventory.swift */,
@@ -2180,7 +2261,9 @@
 			isa = PBXGroup;
 			children = (
 				483C5F1818BAE74B19B84617 /* RemoteModels.swift */,
+				D200000000000000000BEE01 /* SessionWorkGroup.swift */,
 				7C0FFEE00000000000005A01 /* LaneShareModels.swift */,
+				7C0FFEE00000000000005A11 /* LaneShareLinkModels.swift */,
 				D2000000000000000000004F /* RemoteRosterModels.swift */,
 				CA1A00000000000000000001 /* ChatLaunchModels.swift */,
 				CA1A0000000000000000B001 /* LaneBranchName.swift */,
@@ -2235,6 +2318,7 @@
 				FA000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift */,
 				A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */,
 				A1D500000000000000000001 /* CloudAccountRequestTests.swift */,
+				D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */,
 				A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */,
 				A1E700000000000000000007 /* ClientUpdateGateTests.swift */,
 				C5A00000000000000000000E /* SSHBootstrapTests.swift */,
@@ -2619,6 +2703,7 @@
 				E2000000000000000000DE0D /* RemoteProjectAddSteps.swift in Sources */,
 				FBEEF09EFB4911FEAC6A7E87 /* RemoteModels.swift in Sources */,
 				7C0FFEE00000000000005A02 /* LaneShareModels.swift in Sources */,
+				7C0FFEE00000000000005A12 /* LaneShareLinkModels.swift in Sources */,
 				26C8992F8D661707E9360503 /* Database.swift in Sources */,
 				E20000000000000000000C10 /* ChatLogStore.swift in Sources */,
 				E2000000000000000000C9F1 /* ScrollDiagnostics.swift in Sources */,
@@ -2666,6 +2751,7 @@
 				B80000000000000000000002 /* SyncConnectionRace.swift in Sources */,
 				B80000000000000000000008 /* SyncService+MachineWake.swift in Sources */,
 				A37A0000000000000000B001 /* SyncService+Cloud.swift in Sources */,
+				A37A0000000000000000B1E1 /* SyncService+Invite.swift in Sources */,
 				CB2B00000000000000000042 /* SyncService+CloudLaneRoute.swift in Sources */,
 				C1AD000000000000000B0001 /* AccountCloudLaunches.swift in Sources */,
 				CB3C00000000000000000010 /* CloudSetupSteps.swift in Sources */,
@@ -2694,9 +2780,22 @@
 				C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */,
 				C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */,
 				C80C000000000000000B0001 /* CloudBrand.swift in Sources */,
+				C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */,
+				C80C000000000000000B00D7 /* CloudPhoneProviderPicker.swift in Sources */,
+				C80C000000000000000B00D6 /* CloudMachineFacts.swift in Sources */,
+				C80C000000000000000B00D5 /* CloudIphoneCard.swift in Sources */,
+				C80C000000000000000B00D4 /* CloudMacScreenSheet.swift in Sources */,
+				C80C000000000000000B00D3 /* CloudComputerActions.swift in Sources */,
+				C80C000000000000000B00D2 /* CloudMachineTelemetry.swift in Sources */,
 				C10D000000000000000B0006 /* ProviderLoginsPhoneStatus.swift in Sources */,
 				A37A0000000000000000B003 /* SyncService+CloudPhone.swift in Sources */,
+				E1000000000000000000D401 /* SyncService+DeviceSources.swift in Sources */,
 				A37A0000000000000000B004 /* CloudPhoneSheet.swift in Sources */,
+				E1000000000000000000D402 /* CloudIphoneLiveViewer.swift in Sources */,
+				E1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift in Sources */,
+				E1000000000000000000D404 /* WorkNowLiveFloatingPill.swift in Sources */,
+				E1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift in Sources */,
+				E1000000000000000000D407 /* WorkToolsPickerGrid.swift in Sources */,
 				B37A0000000000000000C0D2 /* CloudMacScreenModel.swift in Sources */,
 				B37A0000000000000000C0D1 /* NoMacViewerWebView.swift in Sources */,
 				CA1A00000000000000000016 /* SyncService+ChatLaunch.swift in Sources */,
@@ -2770,6 +2869,8 @@
 				B1000000000000000000000F /* LaneManageSheet.swift in Sources */,
 				C1AE00000000000000B00012 /* LaneMoveSheet.swift in Sources */,
 				7C0FFEE00000000000005A06 /* LaneShareSheet.swift in Sources */,
+				7C0FFEE00000000000005A0E /* LaneShareRows.swift in Sources */,
+				7C0FFEE00000000000005A10 /* LaneSharePersonScreen.swift in Sources */,
 				7C0FFEE00000000000005A0A /* LaneShareRightsEditor.swift in Sources */,
 				7C0FFEE00000000000005A0C /* LaneSharePreviews.swift in Sources */,
 				C1AE00000000000000B00013 /* LaneMoveModel.swift in Sources */,
@@ -2928,6 +3029,8 @@
 				CB3C00000000000000000008 /* CloudQueuedMessages.swift in Sources */,
 				AB4E00000000000000000002 /* MachineMemoryStressViews.swift in Sources */,
 				CB3C00000000000000000006 /* CloudLaneStatusSheet.swift in Sources */,
+				CB3C000000000000000000DB /* CloudLaneStatusRows.swift in Sources */,
+				CB3C000000000000000000D9 /* CloudLaneHeaderStateButton.swift in Sources */,
 				CB3C00000000000000000004 /* CloudLaneStatusModel.swift in Sources */,
 				CB3C00000000000000000002 /* CloudSignInSteps.swift in Sources */,
 				C15C00000000000000B00002 /* WorkSponsoredCards.swift in Sources */,
@@ -2976,6 +3079,10 @@
 				E10000000000000000000049 /* TerminalSessionScreen.swift in Sources */,
 				E1000000000000000000004A /* SwiftTermSessionView.swift in Sources */,
 				E1000000000000000000003C /* WorkSessionGrouping.swift in Sources */,
+				E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */,
+				E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */,
+				E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */,
+				E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */,
 				E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */,
 				E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */,
 				E10000000000000000000F01 /* WorkLaneOrder.swift in Sources */,
@@ -2986,6 +3093,7 @@
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,
 				E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */,
 				E1000000000000000000002D /* WorkChatRichCardViews.swift in Sources */,
+				E10000000000000000007B01 /* WorkTeamBoardView.swift in Sources */,
 				E20000000000000000000F06 /* WorkTurnWorkDisclosure.swift in Sources */,
 				F10000000000000000000103 /* WorkRemoteToolResultAffordance.swift in Sources */,
 				E10000000000000000000055 /* WorkChatPrViews.swift in Sources */,
@@ -2993,6 +3101,7 @@
 				E10000000000000000000050 /* WorkChatAttachmentTray.swift in Sources */,
 				E1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift in Sources */,
 				E1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift in Sources */,
+				E1000000000000000000AA06 /* WorkChatMediaTile.swift in Sources */,
 				E1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift in Sources */,
 				E1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift in Sources */,
 				E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */,
@@ -3030,6 +3139,8 @@
 				E10000000000000000000030 /* WorkMarkdownViews.swift in Sources */,
 				E1000000000000000000E84E /* WorkThreadEntityRules.swift in Sources */,
 				E1000000000000000000F5A1 /* WorkSettingsCatalog.swift in Sources */,
+				E1000000000000000000F5B2 /* WorkComposerMessageActions.swift in Sources */,
+				E1000000000000000000F5B1 /* WorkMessageActionsCatalog.swift in Sources */,
 				E10000000000000000000031 /* WorkModels.swift in Sources */,
 				E10000000000000000000601 /* WorkDraftPersistence.swift in Sources */,
 				E10000000000000000000032 /* WorkTranscriptParser.swift in Sources */,
@@ -3139,6 +3250,7 @@
 				FB000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift in Sources */,
 				A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */,
 				A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */,
+				E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */,
 				A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */,
 				A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */,
 				C5B00000000000000000000E /* SSHBootstrapTests.swift in Sources */,
@@ -3353,7 +3465,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Owholemodule";
 				SWIFT_VERSION = 5.0;
@@ -3410,7 +3522,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = singlefile;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -3539,7 +3651,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -3636,7 +3748,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3669,7 +3781,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3703,7 +3815,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.13;
+				MARKETING_VERSION = 1.1.15;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

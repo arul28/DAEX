@@ -1,3 +1,4 @@
+import { parseGithubResponseText } from "../../../shared/githubConditionalRequestCache";
 import fs from "node:fs";
 import { createGithubIssueOps } from "./githubIssueOps";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
@@ -63,7 +64,7 @@ import {
   resolveGithubCreateRepositoryRoute,
 } from "../../../shared/githubApiPath";
 import { codedError } from "../../../shared/codedError";
-import { createGithubConditionalRequestCache } from "../../../shared/githubConditionalRequestCache";
+import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "./githubConditionalRequestStore";
 import { mergePathEntries, resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { fetchAppInstallationStatusForRepo, type GitHubRelaySecretReader } from "./githubRelayConfig";
 import { createGitHubAppUserAuthService } from "./githubAppUserAuthService";
@@ -87,14 +88,17 @@ import {
   type GithubRequestTokenSource,
 } from "./githubRequestAccounting";
 import { readGitTransportStatus, runGitWithGithubAuthFallback, setGitTransportTokenReader } from "../git/gitTransportAuth";
-import { acquireGithubRequestSlot } from "./githubRequestGate";
+import { admitGithubRequest } from "./githubRequestGate";
+import { isCallerStoppedWaiting, startSharedWork } from "../runtime/callerScope";
 import { attachGitHubServiceHealth } from "./githubStatusPage";
 import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
+  withGithubRateLimitResource,
   isTransientGithubProbeFailure,
   readGitHubRateLimitState,
 } from "./githubRateLimit";
@@ -199,7 +203,7 @@ type ProcessGithubAuthState = {
   authCache: (GitHubCliAuthResult & { expiresAt: number }) | null;
   authInFlight: Promise<GitHubCliAuthResult> | null;
   statusCache: Map<string, { expiresAt: number; result: SharedGithubStatusProbeResult }>;
-  statusInFlight: Map<string, Promise<SharedGithubStatusProbeResult>>;
+  statusInFlight: Map<string, { promise: Promise<SharedGithubStatusProbeResult>; join(): Promise<SharedGithubStatusProbeResult> }>;
   credentialInventoryRevision: number;
   /** Spaces out `gh auth token` while it keeps failing; see readGhAuthToken. */
   authFailureBackoff: FailureBackoff;
@@ -538,20 +542,22 @@ async function fetchGitHub(
    */
   beforeSend?: () => void,
 ): Promise<Response> {
+  // A read stops when the caller waiting on it has gone (`callerScope.ts`).
   // Waiting for a slot happens before the timeout starts: the timeout is for
   // GitHub's answer, not for ADE's own queue.
-  const releaseSlot = await acquireGithubRequestSlot(init.signal);
+  const admission = await admitGithubRequest(input, init);
+  const upstreamSignal = admission.signal;
   if (beforeSend) {
     try {
       beforeSend();
     } catch (error) {
-      releaseSlot();
+      admission.unanswered();
       throw error;
     }
   }
   const controller = new AbortController();
-  const upstreamSignal = init.signal;
-  const onUpstreamAbort = (): void => controller.abort(upstreamSignal?.reason);
+  // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
+  const onUpstreamAbort = (): void => controller.abort(admission.callerGone());
   if (upstreamSignal?.aborted) onUpstreamAbort();
   else upstreamSignal?.addEventListener("abort", onUpstreamAbort, { once: true });
   const cleanupUpstreamAbort = (): void => {
@@ -566,6 +572,7 @@ async function fetchGitHub(
   try {
     const response = await fetch(input, { ...init, signal: controller.signal });
     clearTimeout(timer);
+    admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
       context: accounting,
@@ -579,10 +586,13 @@ async function fetchGitHub(
     });
   } catch (error) {
     cleanupUpstreamAbort();
+    admission.unanswered();
     recordGithubRequestTransportFailure({ url: input, context: accounting });
     if (headerTimedOut) {
       throw githubRequestTimeoutError("request");
     }
+    const gone = admission.callerGone();
+    if (gone) throw gone;
     if (controller.signal.aborted && controller.signal.reason instanceof Error) {
       throw controller.signal.reason;
     }
@@ -590,7 +600,6 @@ async function fetchGitHub(
     throw error;
   } finally {
     clearTimeout(timer);
-    releaseSlot();
   }
 }
 
@@ -1564,19 +1573,22 @@ export function createGithubService({
     const key = githubStatusProbeKey(candidate.token, repo);
     if (forceRefresh) {
       const existing = sharedGhAuth.statusInFlight.get(key);
-      if (existing) await existing.catch(() => {});
+      if (existing) await existing.join().catch(() => {});
       const newer = sharedGhAuth.statusInFlight.get(key);
-      if (newer && newer !== existing) return await newer;
+      if (newer && newer !== existing) return await newer.join();
       sharedGhAuth.statusCache.delete(key);
     } else {
       const cached = sharedGhAuth.statusCache.get(key);
       if (cached && cached.expiresAt > Date.now()) return cached.result;
       const inFlight = sharedGhAuth.statusInFlight.get(key);
-      if (inFlight) return await inFlight;
+      if (inFlight) return await inFlight.join();
     }
 
-    const work = computeGithubStatusProbe(candidate, repo, forceRefresh);
-    sharedGhAuth.statusInFlight.set(key, work);
+    // Shared and cached: it runs to its end whoever stopped waiting, so an
+    // abandoned caller can never leave a cached "unreachable" behind.
+    const shared = startSharedWork(() => computeGithubStatusProbe(candidate, repo, forceRefresh));
+    const work = shared.promise;
+    sharedGhAuth.statusInFlight.set(key, shared);
     try {
       const result = await work;
       let isNetworkFailure = false;
@@ -1604,7 +1616,7 @@ export function createGithubService({
       }
       return result;
     } finally {
-      if (sharedGhAuth.statusInFlight.get(key) === work) {
+      if (sharedGhAuth.statusInFlight.get(key) === shared) {
         sharedGhAuth.statusInFlight.delete(key);
       }
     }
@@ -1612,7 +1624,9 @@ export function createGithubService({
 
   // ETag cache for conditional GET requests. Responses that return 304 Not Modified
   // don't count against GitHub's rate limit, so this dramatically reduces API usage.
-  const conditionalRequestCache = createGithubConditionalRequestCache();
+  // One per process, shared by every project's service and every credential
+  // of one GitHub user; the brain keeps it across starts (`githubConditionalRequestStore.ts`).
+  const conditionalRequestCache = sharedGithubConditionalRequestCache();
 
   const requestRawWithCredentialFallback = async (
     args: GithubRawRequestArgs,
@@ -1749,7 +1763,7 @@ export function createGithubService({
         continue;
       }
 
-      const cacheKey = `${githubCredentialTokenDigest(candidate.token)}:${accept}:${url.toString()}`;
+      const cacheKey = githubConditionalRequestKey(candidate, accept, url.toString());
       const headers: Record<string, string> = {
         accept,
         authorization: `Bearer ${candidate.token}`,
@@ -1758,11 +1772,15 @@ export function createGithubService({
         "x-github-api-version": GITHUB_REST_API_VERSION,
       };
       let releaseConditionalRequest: (() => void) | null = null;
+      // What a 304 answers with: the entry whose ETag was sent, this
+      // credential's own or one borrowed from another credential.
+      let conditionalEntry: { data: unknown; linkHeader: string | null } | null = null;
       if (args.method === "GET") {
         const conditional = conditionalRequestCache.begin(cacheKey);
         if (conditional) {
           headers["if-none-match"] = conditional.entry.etag;
           releaseConditionalRequest = conditional.release;
+          conditionalEntry = conditional.entry;
         }
       }
 
@@ -1776,6 +1794,8 @@ export function createGithubService({
       // carry no cooldown, so it can never park a credential the user's next
       // action needs.
       const recordTransportFailure: (error: unknown) => never = (error) => {
+        // The caller stopped waiting: GitHub did nothing wrong.
+        if (isCallerStoppedWaiting(error)) throw error;
         recordGithubOperationFailure(
           candidate,
           classifyGitHubAuthFailure({
@@ -1814,7 +1834,7 @@ export function createGithubService({
       releaseConditionalRequest?.();
 
       if (response.status === 304) {
-        const cached = conditionalRequestCache.get(cacheKey);
+        const cached = conditionalEntry;
         if (cached) {
           recordGithubCredentialSuccess(candidate, response.headers);
           repositoryFallback.recordSuccess(candidate);
@@ -1837,23 +1857,25 @@ export function createGithubService({
       // The body has its own timeout, so a response that stalls mid-stream
       // fails here rather than above — same shape, same record.
       const text = await response.text().catch(recordTransportFailure);
-      let data: unknown = text;
-      try {
-        data = text.trim().length ? JSON.parse(text) : {};
-      } catch {
-        // Keep non-JSON response bodies for callers and error messages.
-      }
+      // Non-JSON bodies are kept as text for callers and error messages.
+      const data = parseGithubResponseText(text);
 
       if (!response.ok) {
         const { message, detailed } = githubApiErrorMessage(
           data,
           `GitHub API request failed (HTTP ${response.status})`,
         );
-        const failure = classifyGitHubAuthFailure({
+        const classified = classifyGitHubAuthFailure({
           status: response.status,
           message,
           headers: response.headers,
         });
+        // A primary refusal names the bucket the request spent, even when
+        // GitHub's headers did not, so it does not park the credential's other
+        // bucket. A secondary one stays shared (withGithubRateLimitResource).
+        const failure = classified.authFailure.kind === "rate_limited"
+          ? { ...classified, rateLimit: withGithubRateLimitResource(classified.rateLimit, rateLimitResource, classified.authFailure.message) }
+          : classified;
         const { repositoryNotFound, ambiguousRepositoryNotFound } =
           repositoryFallback.classifyFailure(candidate, response.status);
         if (!repositoryNotFound) {
@@ -1893,11 +1915,8 @@ export function createGithubService({
         }
         if (attemptError.authFailure.kind === "rate_limited") {
           const resetAtMs = githubRateLimitRetryAtMs(attemptError.authFailure, attemptError.rateLimit);
-          const resetDetail = resetAtMs == null
-            ? "rate limit exceeded"
-            : `rate limit exceeded; resets at ${new Date(resetAtMs).toLocaleString()}`;
           throw new GitHubRateLimitError(
-            `${attemptError.message} (${resetDetail})`,
+            githubRateLimitErrorMessage(attemptError.message, resetAtMs, attemptError.rateLimit?.resource ?? rateLimitResource),
             resetAtMs,
             attemptError.rateLimit,
           );
@@ -1905,9 +1924,12 @@ export function createGithubService({
         throw attemptError;
       }
 
-      const graphqlFailure = rateLimitResource === "graphql"
+      const graphqlClassified = rateLimitResource === "graphql"
         ? classifyGitHubGraphqlCredentialFailure(data, response.headers)
         : null;
+      const graphqlFailure = graphqlClassified?.authFailure.kind === "rate_limited"
+        ? { ...graphqlClassified, rateLimit: withGithubRateLimitResource(graphqlClassified.rateLimit, rateLimitResource, graphqlClassified.message) }
+        : graphqlClassified;
       if (graphqlFailure) {
         const { repositoryNotFound } = repositoryFallback.classifyFailure(
           candidate,
@@ -1935,7 +1957,11 @@ export function createGithubService({
         if (canTryNext) continue;
         if (attemptError.authFailure.kind === "rate_limited") {
           const resetAtMs = githubRateLimitRetryAtMs(attemptError.authFailure, attemptError.rateLimit);
-          throw new GitHubRateLimitError(attemptError.message, resetAtMs, attemptError.rateLimit);
+          throw new GitHubRateLimitError(
+            githubRateLimitErrorMessage(attemptError.message, resetAtMs, attemptError.rateLimit?.resource ?? rateLimitResource),
+            resetAtMs,
+            attemptError.rateLimit,
+          );
         }
         throw attemptError;
       }
@@ -1953,7 +1979,7 @@ export function createGithubService({
       if (args.method === "GET") {
         const etag = response.headers.get("etag");
         if (etag) {
-          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text.length);
+          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text);
         }
       }
       return { data: data as T, response, linkHeader };
@@ -1972,11 +1998,8 @@ export function createGithubService({
       ?? unavailableError;
     if (exhausted?.authFailure.kind === "rate_limited") {
       const resetAtMs = githubRateLimitRetryAtMs(exhausted.authFailure, exhausted.rateLimit);
-      const resetDetail = resetAtMs == null
-        ? "rate limit exceeded"
-        : `rate limit exceeded; resets at ${new Date(resetAtMs).toLocaleString()}`;
       throw new GitHubRateLimitError(
-        `${exhausted.message} (${resetDetail})`,
+        githubRateLimitErrorMessage(exhausted.message, resetAtMs, exhausted.rateLimit?.resource ?? rateLimitResource),
         resetAtMs,
         exhausted.rateLimit,
       );
@@ -2472,7 +2495,7 @@ export function createGithubService({
         is_alphanumeric: args.isAlphanumeric === true,
       },
     });
-    conditionalRequestCache.deleteWhere((cacheKey) => cacheKey.includes(autolinksPath));
+    conditionalRequestCache.deleteContaining(autolinksPath);
     return normalizeAutolink(data);
   };
 

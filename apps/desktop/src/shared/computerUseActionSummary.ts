@@ -96,6 +96,12 @@ export type ComputerUseActionSummary = {
   device: { name: string | null; os: string | null } | null;
   /** Which lane screen the command named: `ade mac-desktop` or `ade windows-desktop`; null for `ade screen`. */
   screenProduct: "mac" | "windows" | null;
+  /**
+   * The computer a global `--machine` named, before or after the domain. The
+   * action ran on that machine's screen, so its label replaces "the lane
+   * screen". Absent on older summaries and when no machine was named.
+   */
+  machine?: string | null;
   outcome: ComputerUseActionOutcome;
   /** Why it failed, or why the effect is unconfirmed, as the CLI said it. */
   reason: string | null;
@@ -178,6 +184,12 @@ type ParsedInvocation = {
   domain: ComputerUseDomain;
   /** The domain word as typed: `mac-desktop`, `windows-desktop`, `screen`, … */
   alias: string;
+  /**
+   * The computer a global `--machine` named. Kept apart from `flags` so a flag
+   * written before the domain survives (`ade --machine "filming mac" screen
+   * screenshot`), where the global-option loop would otherwise eat it.
+   */
+  machine: string | null;
   /** Sub-command words after the domain (`record`, `start`), lowercased. */
   words: string[];
   /** Positional arguments after the verb. */
@@ -387,15 +399,25 @@ function parseInvocation(tokens: readonly string[], aliasVars: ReadonlySet<strin
   const executable = tokens[index];
   if (!executable || !isAdeExecutable(executable, aliasVars)) return null;
   index += 1;
-  // Global options before the domain.
+  // Global options before the domain. `--machine` names the computer the
+  // action ran on, so it must survive into the summary.
+  let machine: string | null = null;
   while (index < tokens.length && tokens[index]!.startsWith("-")) {
     const flag = tokens[index]!;
     index += 1;
+    const eq = flag.indexOf("=");
+    if (eq > 0) {
+      if (flag.slice(0, eq) === "--machine") machine = flag.slice(eq + 1).trim() || null;
+      continue;
+    }
     const next = tokens[index];
-    if (!flag.includes("=") && next !== undefined && !next.startsWith("-")) {
+    if (next !== undefined && !next.startsWith("-")) {
       const takesValue = GLOBAL_VALUE_FLAGS.has(flag)
         || (flag === "--socket" && !(next.toLowerCase() in DOMAIN_ALIASES));
-      if (takesValue) index += 1;
+      if (takesValue) {
+        if (flag === "--machine") machine = next.trim() || null;
+        index += 1;
+      }
     }
   }
   const domainToken = tokens[index]?.toLowerCase();
@@ -434,7 +456,20 @@ function parseInvocation(tokens: readonly string[], aliasVars: ReadonlySet<strin
     }
     positionals.push(token);
   }
-  return { domain, alias: domainToken!, words, positionals, flags, conditional: null, outputFilter: "none" };
+  return {
+    domain,
+    alias: domainToken!,
+    machine: machine ?? flagValueText(flags.get("--machine")),
+    words,
+    positionals,
+    flags,
+    conditional: null,
+    outputFilter: "none",
+  };
+}
+
+function flagValueText(value: string | true | undefined): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /** The second word of a two-word verb (`record start`, `proof capture`). */
@@ -983,6 +1018,7 @@ function buildSummary(invocations: ParsedInvocation[], output: string, input: Co
     hostLabel,
     device,
     screenProduct: /^windows/.test(invocation.alias) ? "windows" : /^(mac|desk)/.test(invocation.alias) ? "mac" : null,
+    machine: invocation.machine,
     outcome,
     reason: reason ? clip(reason, 240) : null,
     proof: verb.key.startsWith("proof")

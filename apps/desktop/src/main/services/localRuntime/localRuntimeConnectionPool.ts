@@ -57,10 +57,18 @@ import type {
 import { isBackgroundItemBlocked } from "../../../shared/types/core";
 import { APP_FALLBACK_REFUSED_FAILURES, appFallbackReason, type AppFallbackReason } from "./appFallbackPolicy";
 import {
+  resolveMachineAdeDir,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
   resolveReachableMachineRuntimeSocketPath,
 } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  resolveLayerRuntime,
+} from "../shared/layers";
+import { isLayerApplied, shellAppVersion } from "../updates/effectiveAppVersion";
+import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { requestAdeRuntimeShutdown } from "../../../../../ade-cli/src/serviceManager/runtimeShutdownRequest";
 import {
@@ -74,6 +82,8 @@ import type { Logger } from "../logging/logger";
 import {
   getRuntimeServiceStatus,
   getRuntimeServiceStatusAsync,
+  kickstartRuntimeServiceImmediateAsync,
+  type LaunchdKickstartRestartResult,
   type ServiceManagerStatusResult,
 } from "../../../../../ade-cli/src/serviceManager";
 import { ADE_RUNTIME_SERVICE_NAME as RUNTIME_SERVICE_NAME, isPidAlive } from "../../../../../ade-cli/src/serviceManager/common";
@@ -107,7 +117,8 @@ import {
   localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
 import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
-import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError } from "../../../shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
 import { defaultHomeSpellings } from "../../../shared/adeDirNames";
@@ -179,6 +190,8 @@ type RuntimeServiceManagerOutput = {
   restarted: boolean;
   /** The installer's typed failure stage; see `ServiceManagerResult.failureStep`. */
   failureStep: string | null;
+  /** macOS `launchctl kickstart -k` path outcome when applicable. */
+  kickstartMode?: "kickstart_k" | "kickstart_k_fallback" | null;
 };
 
 /**
@@ -213,6 +226,16 @@ type LocalRuntimeConnectionPoolOptions = {
    * "isolated" fires once per degradation, "primary" once per recovery.
    */
   onRuntimeModeChange?: (mode: "primary" | "isolated") => void;
+  /**
+   * Non-blocking macOS `launchctl kickstart -k` seam used after intentional
+   * takeover/retirement so launchd bypasses its 10s `ThrottleInterval`.
+   */
+  kickstartMacServiceAsync?: () => Promise<LaunchdKickstartRestartResult>;
+  /**
+   * Bounded telemetry callback for macOS intentional `launchctl kickstart -k`
+   * restarts (`completed`, `fallback`, or `failed`).
+   */
+  onBrainKickstartRestart?: (outcome: "completed" | "fallback" | "failed") => void;
 };
 
 /** Brain lifecycle steps an error report keeps (`diagnosticSnapshot().history`). */
@@ -1023,9 +1046,41 @@ function isRuntimePidAlive(pid: number | null): boolean {
   }
 }
 
-export function computeLocalRuntimeBuildHash(cliPath = resolveCliScriptPath()): string | null {
+function resolveActiveBrainLayerIdentity(): { layerId: string; version: string } | null {
   try {
-    const content = fs.readFileSync(cliPath);
+    const isPackaged = Boolean(app?.isPackaged);
+    const shellVersion = typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
+    const layerRuntime = resolveLayerRuntime({
+      isPackaged,
+      env: process.env,
+      shellVersion,
+      resourcesDir: isPackaged && process.resourcesPath ? process.resourcesPath : null,
+    });
+    const adeHome = resolveMachineAdeDir(process.env);
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(adeHome),
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
+      onEvent: reportLayerTelemetryToSentry,
+    });
+    return active ? { layerId: active.layerId, version: active.version } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeLocalRuntimeBuildHash(cliPath = resolveCliScriptPath()): string | null {
+  const activeBrain = resolveActiveBrainLayerIdentity();
+  if (activeBrain) return activeBrain.layerId;
+  // Packaged installs ship a permanent `cli.cjs` stub beside `cli-impl.cjs`;
+  // hash `cli-impl.cjs` when present so Desktop agrees with the in-process
+  // `ADE_RUNTIME_BUILD_HASH` set by `brainStubEntry.ts` and detects shell swaps.
+  const implCandidate = path.basename(cliPath).toLowerCase() === "cli.cjs"
+    ? path.join(path.dirname(cliPath), "cli-impl.cjs")
+    : null;
+  const targetPath = implCandidate && fs.existsSync(implCandidate) ? implCandidate : cliPath;
+  try {
+    const content = fs.readFileSync(targetPath);
     return createHash("sha256").update(content).digest("hex");
   } catch {
     return null;
@@ -1037,9 +1092,31 @@ function isCompatibleRuntimeVersion(args: {
   appVersion: string;
   runtimeBuildHash: string | null;
   expectedBuildHash: string | null;
+  protocolCompatible?: boolean;
+  activeBrainLayer?: { layerId: string; version: string } | null;
+  desktopLayerApplied?: boolean;
+  desktopShellVersion?: string | null;
 }): boolean {
   if (!args.runtimeVersion) return true;
   if (args.runtimeVersion === args.appVersion) return true;
+  if (args.protocolCompatible === true) {
+    if (args.activeBrainLayer && args.runtimeBuildHash === args.activeBrainLayer.layerId) {
+      return true;
+    }
+    // Desktop-only layer (effective appVersion > shellVersion) with no active
+    // brain layer: accept the bundled built-in brain when it reports the
+    // immutable shell version, matches `cli-impl.cjs`, and has a compatible protocol.
+    if (
+      args.desktopLayerApplied === true
+      && !args.activeBrainLayer
+      && args.desktopShellVersion != null
+      && args.runtimeVersion === args.desktopShellVersion
+      && args.expectedBuildHash != null
+      && args.runtimeBuildHash === args.expectedBuildHash
+    ) {
+      return true;
+    }
+  }
   return (
     args.runtimeVersion === PLACEHOLDER_RUNTIME_VERSION &&
     args.expectedBuildHash != null &&
@@ -1285,6 +1362,10 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
+  const kickstartMode =
+    record.kickstartMode === "kickstart_k" || record.kickstartMode === "kickstart_k_fallback"
+      ? record.kickstartMode
+      : null;
   return {
     ok: typeof record.ok === "boolean" ? record.ok : null,
     path: typeof record.path === "string" && record.path.trim() ? record.path.trim() : null,
@@ -1292,6 +1373,7 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
     starting: record.starting === true,
     restarted: record.restarted === true,
     failureStep: typeof record.failureStep === "string" && record.failureStep.trim() ? record.failureStep.trim() : null,
+    ...(kickstartMode ? { kickstartMode } : {}),
   };
 }
 
@@ -2333,8 +2415,16 @@ export class LocalRuntimeConnectionPool {
       };
       this.logger.info(
         parsed?.starting ? "local_runtime.service_install_starting" : "local_runtime.service_install_succeeded",
-        payload,
+        {
+          ...payload,
+          ...(parsed?.kickstartMode ? { kickstartMode: parsed.kickstartMode } : {}),
+        },
       );
+      if (parsed?.kickstartMode) {
+        this.options.onBrainKickstartRestart?.(
+          parsed.kickstartMode === "kickstart_k" ? "completed" : "fallback",
+        );
+      }
       this.noteBrainHistory("install_succeeded", {
         restarted: parsed?.restarted === true,
         starting: parsed?.starting === true,
@@ -2352,6 +2442,9 @@ export class LocalRuntimeConnectionPool {
         failureStep: parsed?.failureStep ?? null,
       };
       this.logger.warn("local_runtime.service_install_failed", payload);
+      if (forceRestart && process.platform === "darwin") {
+        this.options.onBrainKickstartRestart?.("failed");
+      }
       this.noteBrainHistory("install_failed", {
         exitCode: code,
         failureStep: parsed?.failureStep ?? null,
@@ -3244,6 +3337,23 @@ export class LocalRuntimeConnectionPool {
     if (child && !hasChildExited(child)) signalRuntimeChildProcess(child, "SIGKILL");
   }
 
+  /**
+   * Tell an already-connected shared Brain that the desktop app is explicitly
+   * quitting (never called on window reload), so idle provider runtimes and
+   * heap caches reclaim immediately instead of waiting for the unattended idle
+   * grace window. Never spawns or reconnects a Brain if none is connected.
+   */
+  async notifyDesktopQuitting(timeoutMs = 500): Promise<void> {
+    if (this.disposed || this.stopping || this.ownedRuntimeChild) return;
+    const entry = this.activeConnection;
+    if (!entry) return;
+    try {
+      await entry.client.call("runtime/desktopQuitting", {}, { timeoutMs });
+    } catch {
+      // Older brains return methodNotFound, or the link closed mid-quit.
+    }
+  }
+
   async stopOwnedRuntimeCooperatively(options: { closeAdmission?: boolean } = {}): Promise<void> {
     if (process.platform !== "win32") {
       // The kill timer `dispose()` leaves behind dies with this process, so a
@@ -3508,13 +3618,19 @@ export class LocalRuntimeConnectionPool {
     socketPath: string,
     runtimeInfo: ReturnType<typeof readLocalRuntimeInfo>,
   ): LocalRuntimeCompatibilityError | null {
-    const expectedBuildHash = computeLocalRuntimeBuildHash();
+    const activeBrainLayer = resolveActiveBrainLayerIdentity();
+    const expectedBuildHash = activeBrainLayer?.layerId ?? computeLocalRuntimeBuildHash();
+    const protocolCompatible = isRuntimeProtocolCompatible(runtimeInfo);
     let acceptedNewerRuntime = false;
     if (!isCompatibleRuntimeVersion({
       runtimeVersion: runtimeInfo.version,
       appVersion: this.appVersion,
       runtimeBuildHash: runtimeInfo.buildHash,
       expectedBuildHash,
+      protocolCompatible,
+      activeBrainLayer,
+      desktopLayerApplied: isLayerApplied(),
+      desktopShellVersion: shellAppVersion(this.appVersion),
     })) {
       this.logger.info("local_runtime.version_mismatch_detected", {
         socketPath,
@@ -4375,6 +4491,50 @@ export class LocalRuntimeConnectionPool {
     });
     if (!result.requested) return refuse(result.reason);
     this.logger.warn("local_runtime.older_brain_shutdown_requested", logFields);
+    // On macOS, launchd's plist keeps `ThrottleInterval 10` as crash-loop
+    // protection; letting KeepAlive respawn the service after an intentional
+    // older-brain takeover stalls handover for ~10s. Immediately invoke
+    // `launchctl kickstart -k` (non-blocking) to spawn the replacement now,
+    // falling back cleanly to KeepAlive/repair if kickstart fails.
+    if (process.platform === "darwin" || this.options.kickstartMacServiceAsync) {
+      const kickstart = this.options.kickstartMacServiceAsync ?? kickstartRuntimeServiceImmediateAsync;
+      try {
+        const kick = await kickstart();
+        if (kick.ok) {
+          this.logger.info("local_runtime.mac_kickstart_after_retire_succeeded", {
+            domain: kick.domain,
+            retiredPid: decision.pid,
+          });
+          this.options.onBrainKickstartRestart?.("completed");
+        } else {
+          const detail = scrubFreeTextThenCut(kick.error ?? "launchctl kickstart -k failed", 200);
+          this.logger.warn("local_runtime.mac_kickstart_after_retire_failed", {
+            retiredPid: decision.pid,
+            error: detail,
+          });
+          captureError(new Error(`macOS launchctl kickstart -k after retire failed: ${detail}`), {
+            handled: true,
+            level: "warning",
+            fingerprint: ["local_runtime", "mac_kickstart_after_retire_failed"],
+            tags: { area: "local_runtime", platform: "darwin", step: "retire_older_brain" },
+          });
+          this.options.onBrainKickstartRestart?.("fallback");
+        }
+      } catch (error) {
+        const detail = scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200);
+        this.logger.warn("local_runtime.mac_kickstart_after_retire_failed", {
+          retiredPid: decision.pid,
+          error: detail,
+        });
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["local_runtime", "mac_kickstart_after_retire_failed"],
+          tags: { area: "local_runtime", platform: "darwin", step: "retire_older_brain" },
+        });
+        this.options.onBrainKickstartRestart?.("fallback");
+      }
+    }
   }
 
   private async retryServiceInstallForIsolatedRecovery(): Promise<void> {

@@ -1,4 +1,5 @@
 import type { AdeQuotaBurnRate, AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import { localUsageAccountId } from "./usageAccountId";
 
 /**
@@ -29,8 +30,12 @@ type WindowSpan = {
 };
 
 /** One quota window of one account: the key both the ledger writer and this estimator group readings by. */
-export function quotaSampleKey(sample: Pick<AdeQuotaSample, "provider" | "accountId" | "windowType">): string {
-  return `${sample.provider}|${sample.accountId}|${sample.windowType}`;
+export function quotaSampleKey(
+  sample: Pick<AdeQuotaSample, "provider" | "accountId" | "windowType" | "bucket">,
+): string {
+  // A split type has one history per bucket; without the bucket Antigravity's
+  // Gemini and Claude/GPT weeklies would read as one window whose fill jumps.
+  return `${sample.provider}|${sample.accountId}|${sample.windowType}|${sample.bucket ?? ""}`;
 }
 
 /** True when two readings name the same window instance (the same reset, give or take the jitter). */
@@ -57,14 +62,34 @@ function windowSpans(samples: AdeQuotaSample[]): WindowSpan[] {
 }
 
 /**
+ * Whether a turn's model belongs to a split bucket's family. Antigravity's
+ * buckets are model families ("Gemini", "Claude & GPT"), so without this both
+ * buckets would count every ADE turn on the provider and report twice the
+ * dollars. A model the bucket does not name is left out, never guessed: a
+ * missing estimate is safer than a doubled rate.
+ */
+function turnDrawsOnBucket(turn: AdeTurnUsageRecord, bucket: string): boolean {
+  const model = (turn.servedModel ?? turn.requestedModel ?? "").trim().toLowerCase();
+  if (!model) return false;
+  const family = bucket.toLowerCase();
+  if (family.includes("gemini")) return model.includes("gemini");
+  if (family.includes("claude") || family.includes("gpt")) {
+    return model.includes("claude") || model.includes("gpt") || model.includes("oss");
+  }
+  return false;
+}
+
+/**
  * The turns that paid into a quota window. A turn with the same account key
  * always counts. When the provider has one account in the readings, every turn
  * of that provider counts, because older hosts and single-login providers do
  * not name the account on either side. This includes a turn keyed
- * `<provider>:local` when the one account has a name.
+ * `<provider>:local` when the one account has a name. A window that is one of
+ * several named buckets counts only turns on that bucket's model family.
  */
 function turnMatchesWindow(turn: AdeTurnUsageRecord, sample: AdeQuotaSample, singleAccountProvider: boolean): boolean {
   if (turn.provider !== sample.provider) return false;
+  if (sample.bucket && !turnDrawsOnBucket(turn, sample.bucket)) return false;
   if (turn.accountKey === sample.accountId) return true;
   return singleAccountProvider;
 }
@@ -165,19 +190,23 @@ export function estimateQuotaBurnRates(args: {
       const toMs = Date.parse(span.last.at);
       let spanUsd = 0;
       let spanTurns = 0;
+      let spanRows = 0;
       let spanHasUnpricedTurn = false;
       for (const { turn, atMs } of turns) {
         if (atMs <= fromMs || atMs > toMs) continue;
         if (!turnMatchesWindow(turn, span.first, singleAccountProvider)) continue;
-        spanTurns += 1;
+        // A helper side call (`helperTask`) drew on the quota, so its dollars
+        // count, but it is not a turn.
+        spanRows += 1;
+        if (!isTurnUsageSideCall(turn)) spanTurns += 1;
         if (turn.apiEquivalentUsd != null) spanUsd += turn.apiEquivalentUsd;
         else if (turnHasTokens(turn)) spanHasUnpricedTurn = true;
       }
-      // A span with no ADE turn moved for reasons ADE cannot see, and a span
-      // with a turn that used tokens at no known price has an unknown dollar
+      // A span with no ADE row moved for reasons ADE cannot see, and a span
+      // with a row that used tokens at no known price has an unknown dollar
       // figure. Counting either would drag the rate toward zero for no
       // information. A turn with no tokens at all cost $0 and still counts.
-      if (spanTurns === 0 || spanHasUnpricedTurn) continue;
+      if (spanRows === 0 || spanHasUnpricedTurn) continue;
       observedPercent += moved;
       observedUsd += spanUsd;
       observedTurns += spanTurns;
@@ -190,6 +219,7 @@ export function estimateQuotaBurnRates(args: {
       provider: head.provider,
       accountId: head.accountId,
       windowType: head.windowType,
+      ...(head.bucket ? { bucket: head.bucket } : {}),
       usdPerPercent: usdPerPercent != null ? Math.round(usdPerPercent * 10_000) / 10_000 : null,
       turnsPerPercent: observedPercent > 0 ? Math.round((observedTurns / observedPercent) * 100) / 100 : null,
       observedPercent: Math.round(observedPercent * 100) / 100,
@@ -203,5 +233,8 @@ export function estimateQuotaBurnRates(args: {
       confidence: usdPerPercent == null ? "none" : confidenceFor(observedPercent, observedTurns),
     });
   }
-  return rates.sort((a, b) => a.provider.localeCompare(b.provider) || a.accountId.localeCompare(b.accountId) || a.windowType.localeCompare(b.windowType));
+  return rates.sort((a, b) => a.provider.localeCompare(b.provider)
+    || a.accountId.localeCompare(b.accountId)
+    || a.windowType.localeCompare(b.windowType)
+    || (a.bucket ?? "").localeCompare(b.bucket ?? ""));
 }

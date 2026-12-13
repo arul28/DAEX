@@ -1,62 +1,140 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   AdeTurnUsageLedgerSummary,
   AdeTurnUsageSummaryRow,
   GetTurnUsageSummaryArgs,
 } from "../../../shared/types";
-import { formatTurnUsageShare, turnUsageRowTokens } from "../../../shared/turnUsagePresentation";
+import {
+  formatTurnUsageShare,
+  SCOUT_WORD,
+  turnUsageRowRole,
+  turnUsageRowTokens,
+  turnUsageSessionKind,
+  turnUsageSessionLabel,
+  turnUsageSessionSubtitle,
+  turnUsageTokenSplit,
+} from "../../../shared/turnUsagePresentation";
+import { buildDeeplink } from "../../../shared/deeplinks";
 import { focusWorkSession, openChatInWork } from "../../lib/workSessionRequests";
-import { navigateToAppTarget } from "../../lib/openExternal";
+import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
+import { formatSpend, formatTokens } from "../../lib/format";
+import { ensureBotsLoaded, useBotsById } from "../../state/botsStore";
 
-export { formatTurnUsageShare, turnUsageRowTokens };
+export { formatTurnUsageShare, turnUsageRowTokens, turnUsageSessionKind, turnUsageSessionLabel, turnUsageSessionSubtitle };
 
-/** Turns past the long-context tier, as a share of a chat's turns, that earn the `2× ctx` mark. */
+/** Turns past the long-context tier, as a share of a chat's turns, worth a warning in the row's detail. */
 const LONG_CONTEXT_MARK_SHARE = 0.25;
 /** A computer's share of the tokens worth naming beside this one. */
 const MACHINE_SPLIT_MIN_SHARE = 0.05;
 
-/** A chat's name in a usage list: its title, else what kind of chat it was. */
-export function turnUsageSessionLabel(row: AdeTurnUsageSummaryRow): string {
-  if (row.sessionTitle) return row.sessionTitle;
-  const shortId = (row.sessionId ?? "").slice(0, 8);
-  const kind = row.identityKey === "cto"
-    ? "CTO chat"
-    : row.isSubagent
-      ? "Subagent"
-      : row.surface === "automation"
-        ? "Automation run"
-        : row.inProject
-          ? "Untitled chat"
-          : "Chat in another project";
-  return shortId ? `${kind} · ${shortId}` : kind;
+/** The hover text for a row's numbers: its dollars, then its tokens split into fresh and cached. */
+export function turnUsageRowNumbersTitle(row: AdeTurnUsageSummaryRow): string {
+  const { fresh, cached } = turnUsageTokenSplit(row);
+  const lines = [
+    row.pricedTurns > 0 ? `${formatSpend(row.apiEquivalentUsd)} at API list prices` : "No list price for this model",
+    `${formatTokens(turnUsageRowTokens(row))} tokens: ${formatTokens(fresh)} fresh, ${formatTokens(cached)} read from cache`,
+    `${row.turns} ${row.turns === 1 ? "turn" : "turns"}`,
+  ];
+  const helpers = row.helperCalls ?? 0;
+  if (helpers > 0) {
+    lines.push(`${helpers} background helper ${helpers === 1 ? "call" : "calls"} (titles, suggestions, summaries)${row.helperUsd ? `: ${formatSpend(row.helperUsd)}` : ""}`);
+  }
+  return lines.join("\n");
 }
 
-export type TurnUsageSessionMark = { key: string; label: string; title: string; tone?: "warn" };
+/** One line of a usage row's expanded detail. */
+export type TurnUsageRowDetail = { key: string; label: string; value: string; tone?: "warn" };
 
-/** The role and long-context marks a usage row shows beside a chat's name. */
-export function turnUsageSessionMarks(row: AdeTurnUsageSummaryRow): TurnUsageSessionMark[] {
-  const marks: TurnUsageSessionMark[] = [];
-  if (row.identityKey === "cto") marks.push({ key: "cto", label: "CTO", title: "A scout's own chat" });
-  if (row.isSubagent) {
-    const parent = row.parentSessionTitle?.trim() || null;
-    const shortParent = parent && parent.length > 22 ? `${parent.slice(0, 21)}…` : parent;
-    marks.push({
-      key: "subagent",
-      label: shortParent ? `by ${shortParent}` : "Subagent",
-      title: parent ? `Started by ${parent}` : "Started by another chat",
-    });
-  }
-  if (row.surface === "automation") marks.push({ key: "automation", label: "Automation", title: "Run by an automation" });
+/**
+ * What a usage row says when opened: who started it, what its turns cost and
+ * why, its tokens and its helper calls, in words instead of marks.
+ */
+export function turnUsageRowDetails(row: AdeTurnUsageSummaryRow, target: Pick<TurnUsageRowTarget, "scoutName">): TurnUsageRowDetail[] {
+  const details: TurnUsageRowDetail[] = [];
+  const role = turnUsageRowRole(row);
+  const via = row.rootSessionTitle?.trim() || row.parentSessionTitle?.trim() || null;
+  if (role === "subagent" && via) details.push({ key: "via", label: "Started from", value: via });
+  if (target.scoutName && (role === "subagent" || role === "chat")) details.push({ key: "scout", label: SCOUT_WORD, value: target.scoutName });
   const longTurns = row.longContextTurns ?? 0;
-  if (row.turns > 0 && longTurns / row.turns > LONG_CONTEXT_MARK_SHARE) {
-    marks.push({
-      key: "long-context",
-      label: "2× ctx",
-      tone: "warn",
-      title: `${longTurns} of ${row.turns} turns ran past the long-context tier, where input costs about twice as much`,
+  const turnsText = `${row.turns} ${row.turns === 1 ? "turn" : "turns"}`;
+  details.push(longTurns > 0
+    ? {
+        key: "turns",
+        label: "Turns",
+        value: `${turnsText} · ${longTurns} ran with a context past the long-context tier, where input costs about twice as much`,
+        ...(row.turns > 0 && longTurns / row.turns > LONG_CONTEXT_MARK_SHARE ? { tone: "warn" as const } : {}),
+      }
+    : { key: "turns", label: "Turns", value: turnsText });
+  const { fresh, cached } = turnUsageTokenSplit(row);
+  details.push({ key: "tokens", label: "Tokens", value: `${formatTokens(fresh)} new · ${formatTokens(cached)} read from cache` });
+  const helpers = row.helperCalls ?? 0;
+  if (helpers > 0) {
+    details.push({
+      key: "helpers",
+      label: "Helper calls",
+      value: `${helpers} in the background (titles, suggestions, summaries)${row.helperUsd ? ` · ${formatSpend(row.helperUsd)}` : ""}`,
     });
   }
-  return marks;
+  if (row.model) details.push({ key: "model", label: "Model", value: row.model });
+  return details;
+}
+
+/** Where a usage row goes when clicked, and the link it copies. */
+export type TurnUsageRowTarget = {
+  label: string;
+  subtitle: string;
+  /** The row's one-line kind for a compact list ("Subagent · acme-web"). */
+  kind: string;
+  /** The scout this row belongs to, when known. */
+  scoutName: string | null;
+  /** Whether opening the row goes to its scout's page rather than a chat. */
+  opensScout: boolean;
+  /** Null when nothing can open the row. */
+  open: (() => void) | null;
+  /** The shareable link, when one exists. */
+  link: string | null;
+};
+
+/**
+ * Resolves each usage row's name and click target. A scout's chat opens its
+ * scout's page (its id from the ledger, else the scout whose chat it is); a
+ * chat of the open project opens in Work; any other chat opens through its
+ * owned link, in its own project.
+ */
+export function useTurnUsageRowTargets(): (row: AdeTurnUsageSummaryRow) => TurnUsageRowTarget {
+  const bots = useBotsById();
+  useEffect(() => {
+    ensureBotsLoaded();
+  }, []);
+  return useCallback((row: AdeTurnUsageSummaryRow) => {
+    const role = turnUsageRowRole(row);
+    let scout = row.botId ? bots.get(row.botId) ?? null : null;
+    if (!scout && (role === "scout" || role === "subagent" || row.projectKind === "scouts")) {
+      const ids = new Set([row.sessionId, row.rootSessionId].filter(Boolean));
+      for (const bot of bots.values()) {
+        if (bot.status?.sessionId && ids.has(bot.status.sessionId)) {
+          scout = bot;
+          break;
+        }
+      }
+    }
+    const scoutName = scout?.name?.trim() || null;
+    const botId = row.botId ?? scout?.id ?? null;
+    const label = turnUsageSessionLabel(row, scoutName);
+    const subtitle = turnUsageSessionSubtitle(row, scoutName);
+    const scoutLink = botId && (role === "scout" || row.projectKind === "scouts")
+      ? buildDeeplink({ kind: "bot", botId })
+      : null;
+    const link = scoutLink ?? row.link ?? null;
+    let open: (() => void) | null = null;
+    if (scoutLink) open = () => openAdeDeeplink(scoutLink);
+    else if (row.inProject && row.sessionId) open = () => openTurnUsageSession(row);
+    else if (row.link) {
+      const owned = row.link;
+      open = () => openAdeDeeplink(owned);
+    }
+    return { label, subtitle, kind: turnUsageSessionKind(row), scoutName, opensScout: scoutLink != null, open, link };
+  }, [bots]);
 }
 
 /**

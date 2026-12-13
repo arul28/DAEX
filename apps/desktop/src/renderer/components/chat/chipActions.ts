@@ -310,6 +310,10 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     return;
   }
   if (source.origin === "browser_tab") {
+    if (!scope.online || scope.machineRests) {
+      requestWorkTool("browser");
+      return;
+    }
     void window.ade?.builtInBrowser?.switchTab({ tabId: source.tabId }, scope.pin)
       .then(() => requestWorkTool("browser"))
       .catch(() => undefined);

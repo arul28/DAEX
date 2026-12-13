@@ -211,6 +211,7 @@ export function latestContextUsageInput(
       protectedCompactionTurnId = null;
     }
     if (event.type === "codex_token_usage") {
+      if (!event.usage) continue;
       if (event.turnId) turnsWithExactOccupancy.add(event.turnId);
       if (positive(event.usage.modelContextWindow) != null) {
         lastRuntimeWindow = positive(event.usage.modelContextWindow);
@@ -221,6 +222,7 @@ export function latestContextUsageInput(
       continue;
     }
     if (event.type === "context_usage") {
+      if (!event.usage) continue;
       if (event.turnId) turnsWithExactOccupancy.add(event.turnId);
       lastRuntimeWindow = positive(event.usage.maxTokens) ?? lastRuntimeWindow;
       // Surface the same breakdown the old inline card showed, so the composer

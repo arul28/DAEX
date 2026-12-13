@@ -391,6 +391,17 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
   };
 }
 
+/**
+ * The chat that started a chat, from its stored metadata column: its
+ * orchestration parent, else (also when that is blank) its launcher. Null when
+ * unknown or unreadable.
+ */
+export function spawnParentOfStoredMetadata(json: string | null | undefined): string | null {
+  if (!json) return null;
+  const lineage = normalizeSpawnLineage(JSON.parse(json) as unknown);
+  return lineage.orchestrationParentSessionId ?? lineage.launchedBySessionId ?? null;
+}
+
 /** A row's own lineage, to carry across a metadata write that does not name one. */
 function sessionSpawnLineage(session: TerminalSessionSummary | null | undefined): SessionSpawnLineage {
   return normalizeSpawnLineage(session ?? null);

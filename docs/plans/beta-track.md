@@ -82,15 +82,24 @@ Asset `release-manifest.json`, written by
 - The feed relies on immutable releases staying off for the repository; with
   them on, its assets cannot be replaced.
 
-### Track selection on a machine
+### Track selection on an account and machine
 
-- `~/.ade/update-track.json`: `{ "track": "stable" | "beta", "updatedAt" }`.
-  It is the one source for the app, the brain and the CLI. Absent means the
-  track of the running version.
-- Updates are offered only from the selected track and only when newer than
-  the running build. Crossing tracks happens only through the guarded switch
+- **Signed-in accounts**: one canonical account-wide choice
+  (`account_update_tracks`, switched via `PUT /updates/track` and read via
+  `GET /updates/policy`) governs every signed-in computer and DAEX Cloud. Each
+  computer syncs that choice into `~/.ade/update-track.json` once `dbCompat`
+  allows (holding safely on Beta when a local database's compat level is still
+  above Stable).
+- **Signed-out machines**: `~/.ade/update-track.json`
+  (`{ "track": "stable" | "beta", "updatedAt" }`) is the local source for the
+  app, the brain and the CLI. Absent means the track of the running version.
+- Updates are offered only from the selected track, only when newer than the
+  running build, and never when revoked (`410`), halted (`503`), or listed in
+  `~/.ade/update-policy.json` (`skippedVersions`). Crossing tracks happens only
+  through the guarded switch
   (`apps/desktop/src/main/services/updates/trackSwitchGuard.ts`). Remote
-  "Update & restart" and `daex brain update` never cross a machine's track.
+  "Update & restart" and `daex brain update` never cross a machine's track
+  without a DB compatibility check.
 
 ### Additive wire rule
 
@@ -200,14 +209,22 @@ build it left, so the confirmation says not to install it until a newer
 version is out. A build newer than the one left turns automatic install back
 on and drops `wentBackFrom`.
 
-Known gaps:
+Resolved gaps (Chapters 1 & 2):
 
-- The download and install of an older release has not run on a packaged
-  build, on macOS or Windows.
-- Another machine's "Update & restart" could install the build a machine went
-  back from.
-- A desktop main process that crashes before its first window is not caught
-  (a launch marker would risk blocking normal starts after a force-quit).
+- **Remote "Update & restart" respecting Go back**: resolved —
+  `~/.ade/update-policy.json` (`skippedVersions`, shared across Desktop, Brain,
+  CLI, and remote "Update & restart") refuses re-installing any rolled-back or
+  quarantined version until a newer release lands.
+- **Pre-window desktop main-process crash loop**: resolved —
+  `crashReferee.ts` + `externalCrashRescue.ts` + `desktopCrashReferee.ts` track
+  a durable launch marker, count strikes only on concrete post-boot crash
+  evidence (Crashpad `.dmp` / macOS `.ips`, ignoring OS reboots and force-quits),
+  quarantine on 2 consecutive crashes, and roll back atomically from the
+  verified rescue cache outside the app bundle.
+- **Packaged Go-back / rollback verification**: automated via the external
+  crash rescue verifier, `windows-update-over-stable-smoke.ps1`,
+  `old-database-launch-check.mjs`, and post-update database health checks
+  (`verifyRegisteredDatabasesHealth`).
 
 ## Parts
 

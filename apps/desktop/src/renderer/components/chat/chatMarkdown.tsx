@@ -14,6 +14,7 @@ import { useSelectionSafeOpen } from "./useSelectionSafeOpen";
 import { parseProofCitationUrl } from "../../../shared/proofCitation";
 import { hasAdeDeeplinkScheme, parseDeeplink } from "../../../shared/deeplinks";
 import { cn } from "../ui/cn";
+import { isSwarmBoardLink } from "./teamBoard/teamBoardModel";
 import {
   isWindowsAbsolutePath,
 } from "../../lib/pathUtils";
@@ -56,6 +57,7 @@ export const SAFE_PREVIEW_SCHEMA = {
     "ul",
     "ol",
     "li",
+    "input",
     "strong",
     "em",
     "code",
@@ -96,6 +98,8 @@ export function chatMarkdownUrlTransform(value: string): string {
   // A proof citation names an artifact id, not a location. Only the answer
   // renderer's image override reads it; nothing opens it as a URL.
   if (parseProofCitationUrl(value)) return value;
+  // Antigravity's Swarm UI link opens DAEX's team board (`chatMarkdownBlock`).
+  if (isSwarmBoardLink(value)) return value;
   // An `ade://` (or `daex://`) link is a typed pointer the renderers draw as a chip; the
   // default transform blanks the unknown scheme. Only a link that parses passes.
   if (hasAdeDeeplinkScheme(value) && parseDeeplink(value).ok) return value;
@@ -201,7 +205,7 @@ function ChatMarkdownAnchor({
 
   return (
     <>
-      <a
+      <ChatExternalLink
         href={href}
         target="_blank"
         rel="noopener noreferrer"
@@ -213,8 +217,23 @@ function ChatMarkdownAnchor({
         onContextMenu={(event) => onLinkContextMenu(event, href)}
       >
         {children}
-      </a>
+      </ChatExternalLink>
       {linkContextMenu}
+    </>
+  );
+}
+
+/** The same handoff for assistant replies and read-only previews. */
+export function ChatExternalLink({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) {
+  const appDrop = /^https:\/\/appdrop\.app\/d\/[a-z0-9_-]+\/?(?:\?[^#]*)?$/i.test(href ?? "");
+  return (
+    <>
+      <a {...props} href={href}>{appDrop ? "Open in AppDrop ↗" : children}</a>
+      {appDrop && (
+        <span className="block text-sm text-muted-fg">
+          AppDrop guides you through setup. Enable Developer Mode, pair your iPhone and allow the AppDrop VPN. With a free Apple ID, refresh every 7 days.
+        </span>
+      )}
     </>
   );
 }
@@ -239,7 +258,12 @@ export function buildChatMarkdownComponents(tone: Tone = "sky", overrides: Overr
     ),
     ul: ({ children }) => <ul className={`mb-3 list-disc space-y-1 ps-5 last:mb-0 ${RTL_FOLLOWS_FIRST_BLOCK_CLASS}`}>{children}</ul>,
     ol: ({ children }) => <ol className={`mb-3 list-decimal space-y-1 ps-5 last:mb-0 ${RTL_FOLLOWS_FIRST_BLOCK_CLASS}`}>{children}</ol>,
-    li: ({ children }) => <li dir="auto" className="break-words [overflow-wrap:anywhere]">{children}</li>,
+    li: ({ children, className }) => <li dir="auto" className={cn("break-words [overflow-wrap:anywhere]", className === "task-list-item" && "list-none")}>{children}</li>,
+    input: ({ checked }) => (
+      <span role="img" aria-label={checked ? "Completed" : "Incomplete"} className={cn("-ms-5 inline-block w-5", checked && "text-emerald-600 dark:text-emerald-400")}>
+        {checked ? "☑" : "☐"}
+      </span>
+    ),
     h1: ({ children }) => (
       <h1 dir="auto" className="mb-2 mt-5 font-sans text-[length:calc(var(--chat-font-size)*19/14)] font-semibold leading-snug tracking-[-0.015em] text-fg/92 first:mt-0">
         {children}

@@ -1,125 +1,66 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-import {
-  defaultHomeSpellings,
-  isRealDirectory,
-  resolveDefaultAdeHome,
-} from "../../../shared/adeDirNames";
 import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../shared/types/core";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import {
   bareSemverOrNull,
   normalizeUpdateTrack,
-  parseUpdatePolicy,
   updateTrackOfVersion,
-  upsertSkippedVersionInPolicy,
-  type UpdatePolicyRecord,
   type UpdateTrack,
 } from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
-import { pathsEqual } from "../shared/pathCompare";
-import {
-  readJsonWithRecovery,
-  writeFileAtomic,
-  writeJsonWithPrevious,
-} from "../state/durableFile";
+import { writeFileAtomic } from "../state/durableFile";
 import { readGlobalStateForUpdate, writeGlobalState } from "../state/globalState";
+import {
+  readUpdatePolicy,
+  recordWentBackInUpdatePolicy,
+  updatePolicyFilePath,
+  updateTrackFilePath,
+} from "./updatePolicyCore";
+
+// The pure `update-policy.json` read and write live in `updatePolicyCore.ts`
+// so the boot shim can use them without `globalState.ts`; this module
+// re-exports them for every other caller.
+export {
+  readUpdatePolicy,
+  recordWentBackInUpdatePolicy,
+  UPDATE_POLICY_FILE,
+  updatePolicyFilePath,
+  writeUpdatePolicy,
+} from "./updatePolicyCore";
 
 /**
- * Shared machine-level update deny-list and rollback metadata, stored beside
- * `update-track.json` at `~/.ade/update-policy.json` (with `.lkg` backup).
- *
- * Schema matches the cross-lane contract shared with Desktop, Brain, and CLI:
- * `{ schema: 1, skippedVersions: [{ version, reason, recordedAt, toVersion? }],
- *    lastKnownGoodVersion?, minCompatLevel?, recentlyInstalledUpdate?, updatedAt? }`.
+ * Reads every version this machine refuses to re-install: `~/.ade/update-policy.json`
+ * `skippedVersions` merged with legacy desktop `ade-state.json` `wentBackFrom`.
  */
-export const UPDATE_POLICY_FILE = "update-policy.json";
-const UPDATE_TRACK_FILE = "update-track.json";
-
-/**
- * Matches `resolveMachineAdeDir` in `machineLayout.ts` (including mapping an
- * explicit legacy `~/.ade` / `~/.ade-alpha` `ADE_HOME` onto its moved `~/.daex`
- * spelling when present), without crossing the desktop → ade-cli import boundary.
- */
-function resolveAdeHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  const fromEnv = env.ADE_HOME?.trim();
-  if (!fromEnv) return resolveDefaultAdeHome(null);
-  const explicit = path.resolve(fromEnv);
-  const home = os.homedir();
-  for (const channel of [null, "alpha"] as const) {
-    const [current, legacy] = defaultHomeSpellings(channel, home);
-    if (pathsEqual(explicit, legacy)) {
-      return isRealDirectory(current) ? current : explicit;
+export function readMachineSkippedVersions(args: {
+  env?: NodeJS.ProcessEnv;
+  globalStatePath?: string;
+  logger?: Pick<Logger, "warn">;
+  onPolicyReadError?: (error: unknown) => void;
+} = {}): string[] {
+  const env = args.env ?? process.env;
+  const skipped = new Set<string>();
+  try {
+    for (const entry of readUpdatePolicy(env, args.logger).skippedVersions) {
+      if (entry.version) skipped.add(entry.version);
+    }
+  } catch (error) {
+    args.logger?.warn("autoUpdate.update_policy_read_failed", {
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+    });
+    args.onPolicyReadError?.(error);
+  }
+  if (args.globalStatePath) {
+    try {
+      const wentBack = readGlobalStateForUpdate(args.globalStatePath).wentBackFrom?.version;
+      if (typeof wentBack === "string" && wentBack.trim()) skipped.add(wentBack.trim());
+    } catch {
+      // Best effort: update-policy.json is the primary store.
     }
   }
-  return explicit;
-}
-
-export function updatePolicyFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(resolveAdeHomeDir(env), UPDATE_POLICY_FILE);
-}
-
-function updateTrackPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(resolveAdeHomeDir(env), UPDATE_TRACK_FILE);
-}
-
-function isPolicyObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-export function readUpdatePolicy(
-  env: NodeJS.ProcessEnv = process.env,
-  logger?: Pick<Logger, "warn">,
-): UpdatePolicyRecord {
-  const recovered = readJsonWithRecovery(updatePolicyFilePath(env), isPolicyObject);
-  if (recovered.source === "previous") {
-    logger?.warn("startupRecovery.update_policy_recovered_from_lkg", {});
-  } else if (recovered.source === "unrecoverable") {
-    logger?.warn("startupRecovery.update_policy_unrecoverable", {});
-  }
-  if (recovered.value === null) return { schema: 1, skippedVersions: [] };
-  return parseUpdatePolicy(recovered.value);
-}
-
-export function writeUpdatePolicy(
-  policy: UpdatePolicyRecord,
-  env: NodeJS.ProcessEnv = process.env,
-): UpdatePolicyRecord {
-  const filePath = updatePolicyFilePath(env);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeJsonWithPrevious(filePath, policy, { fsync: true });
-  return policy;
-}
-
-export function recordWentBackInUpdatePolicy(args: {
-  fromVersion: string;
-  toVersion: string;
-  minCompatLevel?: number;
-  reason?: string;
-  env?: NodeJS.ProcessEnv;
-  logger?: Pick<Logger, "warn">;
-  now?: () => Date;
-}): UpdatePolicyRecord {
-  const env = args.env ?? process.env;
-  const nowIso = (args.now ?? (() => new Date()))().toISOString();
-  const current = readUpdatePolicy(env, args.logger);
-  const next = upsertSkippedVersionInPolicy(
-    current,
-    {
-      version: args.fromVersion,
-      reason: args.reason ?? "went_back",
-      recordedAt: nowIso,
-      toVersion: args.toVersion,
-    },
-    {
-      lastKnownGoodVersion: args.toVersion,
-      ...(args.minCompatLevel !== undefined ? { minCompatLevel: args.minCompatLevel } : {}),
-      updatedAt: nowIso,
-    },
-  );
-  return writeUpdatePolicy(next, env);
+  return [...skipped];
 }
 
 type SavedTrackSnapshot = {
@@ -226,7 +167,7 @@ export function recordMachineWentBack(args: {
   const toVersion = bareSemverOrNull(args.toVersion) ?? args.toVersion.trim();
   const env = args.env ?? process.env;
   const now = args.now ?? (() => new Date());
-  const trackPath = updateTrackPath(env);
+  const trackPath = updateTrackFilePath(env);
   const policyPath = updatePolicyFilePath(env);
 
   const modifiedFiles: Array<{ path: string; snapshot: RawFileSnapshot }> = [];
@@ -237,7 +178,9 @@ export function recordMachineWentBack(args: {
   // 1. ade-state.json (`wentBackFrom` + `automaticInstall: false`)
   try {
     const state = readGlobalStateForUpdate(globalStatePath);
-    const automaticInstall = state.autoUpdatePreferences?.automaticInstall === true;
+    const automaticInstall =
+      (state.autoUpdatePreferences?.automaticInstall ?? DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall)
+      || state.wentBackFrom?.pausedAutomaticInstall === true;
     captureBeforeWrite(globalStatePath);
     writeGlobalState(globalStatePath, {
       ...state,

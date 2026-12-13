@@ -31,6 +31,8 @@ Detail docs:
 - [mcp-servers.md](./mcp-servers.md): account MCP servers.
 - [composio-connections.md](./composio-connections.md): connected third-party
   apps (Composio) and "This Mac" native apps.
+- [app-store-connect.md](./app-store-connect.md): the account's App Store
+  Connect key, `daex asc`, and the vault contract with cloud release builds.
 - [project-health.md](./project-health.md), [project-move.md](./project-move.md):
   project checks and moving a project folder.
 
@@ -85,6 +87,18 @@ Renderer components are under `renderer/components/`.
 
 **Projects and home**
 
+- `main/services/projects/templates/`: bundled offline starters
+  (`scaffoldProjectTemplate`: `blank`, `expo` (Expo SDK 58 blank TypeScript),
+  `swiftui` (a ready Xcode 16 `.xcodeproj` with a synchronized app folder and a
+  shared scheme)). Plain text compiled into the app, so a new project needs no
+  network; files that already exist are never overwritten (`skipped`).
+  `projectTemplateNames.ts` turns one typed name into a display name, slug,
+  Swift module name and placeholder bundle ID.
+  New Project in the app always makes a blank project (no starter picker).
+  `createLocalProject` writes the `expo` / `swiftui` starter only for a
+  programmatic caller that names `template`. Agents write one with
+  `daex expo init <dir>` / `daex apple scaffold --template expo|swiftui`
+  (`ios_simulator.scaffoldStarter`).
 - `main/services/onboarding/onboardingService.ts`,
   `onboardingSuggestedConfig.ts`: onboarding status, stack detection, suggested
   config from GitHub Actions.
@@ -148,6 +162,9 @@ Renderer components are under `renderer/components/`.
   `main/services/projects/desktopProjectRecords.ts`: one display name and icon
   per repository across the account (`repo:<origin>` rows; last writer wins).
 - `projects/CreateProjectForm.tsx`: new empty project.
+- `apps/ade-cli/src/services/projects/projectRegistry.ts`,
+  `projectRegistrationRefusal.ts`: the machine registry and the
+  `project_not_registered` refusal (see [Where state lives](#where-state-lives)).
 - Opening a project with no own computer online binds the tab to DAEX Cloud
   (`openAdeCloudProject` in `renderer/state/appStore.ts`; tab helpers in
   `renderer/state/adeCloudTabs.ts`).
@@ -357,6 +374,26 @@ Renderer components are under `renderer/components/`.
   project move all write `projects.json`. Each write
   (`ProjectRegistry.mutate`) holds `projects.json.lock`, reads fresh and
   appends to `projects.journal.jsonl`.
+- **Only a person adds a project.** Add project in the app and `daex projects
+  add <path>` (`cli-explicit`, the same settings) are the only ways. The CLI's
+  own lookup of the folder it runs in sends `projects.add` with
+  `requireRegistered: true`; the brain answers a registered folder (a lane
+  worktree folds into its project) and refuses any other with
+  `project_not_registered`, registering nothing. The CLI prints how to add it
+  and never retries on an in-process brain. With `--socket` and an inherited
+  `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
+  warns which one it uses.
+- **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
+  real folders (a move that failed on Windows), the brain at start copies the
+  other name's `projects.json` records this list lacks, whole, with their
+  database records, and touches no project folder
+  (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
+  makes it once, so a project removed later stays removed.
+- **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
+  every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
+  installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
+  `projects.json` (`chooseMachineHomeDirName`). The model manifest cache is
+  written in `ADE_HOME`, so it no longer makes a stray `~/.daex`.
 - **Project ids** hash the folder as this machine resolves it. When that
   differs from the stored id, the stored id becomes an alias in
   `project-aliases.json`.
@@ -655,8 +692,10 @@ their own value on their own line. A project's value beats a computer's, and
   quitting, and the browser's tab limit, downloads and search engine. The brain
   reaches them over the desktop bridge (`shared/desktopAppSettings.ts`).
 - **Settings holds the project sidebar open**: its toggle is disabled and
-  Mod+B does nothing; leaving restores the saved preference. A machine-scoped
-  page is never kept as a project's start page (`isMachineScopedSettingsRoute`).
+  Mod+B does nothing; leaving restores the saved preference. Leaving Settings
+  and returning restores the last Settings page and sub-page (including
+  Providers and machine-scoped pages), while explicit deeplinks still open
+  their target.
 
 **General** has Needs attention, the You and This machine cards, and the DAEX
 card (version, track, the one restart action, automatic installs, an update

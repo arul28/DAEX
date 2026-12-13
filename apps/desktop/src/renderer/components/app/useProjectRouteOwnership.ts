@@ -1,7 +1,6 @@
 import React from "react";
 import type { Location, NavigateFunction } from "react-router-dom";
-import { isMachineScopedSettingsRoute } from "../settings/settingsManifest";
-import { readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
+import { onStoredProjectRouteWrite, readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
 import { setBounded } from "../../../shared/boundedMap";
 
 /** The project route of a location (`/lanes/<id>`, `/prs?pr=…`, a file, a chat), or null for a page that is not a project's. */
@@ -23,11 +22,10 @@ export function serializeProjectRoute(location: Pick<Location, "pathname" | "sea
   return `${pathname}${location.search ?? ""}${location.hash ?? ""}`;
 }
 
-/** The route a project remembers for a location: no machine page, no one-shot external file. */
+/** The route a project remembers for a location: no one-shot external file. */
 export function serializeStoredProjectRoute(location: Pick<Location, "pathname" | "search" | "hash">): string | null {
   const route = serializeProjectRoute(location);
-  // A machine page is never the project's remembered route; the last project route stays.
-  if (!route || isMachineScopedSettingsRoute(route)) return null;
+  if (!route) return null;
   if (location.pathname !== "/files") return route;
   const params = new URLSearchParams(location.search ?? "");
   if (!params.has("externalPath") && !params.has("externalOpen")) return route;
@@ -141,6 +139,10 @@ export function useProjectRouteOwnership(args: {
     writeStoredProjectRoute(surfaceKey, route);
     setRoutesBySurfaceKey((prev) => (prev[surfaceKey] === route ? prev : { ...prev, [surfaceKey]: route }));
   }, []);
+
+  React.useEffect(() => onStoredProjectRouteWrite((surfaceKey, route) => {
+    setRoutesBySurfaceKey((prev) => (prev[surfaceKey] === route ? prev : { ...prev, [surfaceKey]: route }));
+  }), []);
 
   // A switch: store the leaving project's route, restore the incoming one's.
   React.useEffect(() => {

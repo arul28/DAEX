@@ -57,6 +57,7 @@ import type {
   AgentChatSession,
   AgentChatSessionSummary,
   AutomationRuleSummary,
+  AutomationRunRequester,
   AutomationRun,
   AutomationRunListArgs,
   GitPullArgs,
@@ -80,6 +81,7 @@ import type {
   TerminalWatchResult,
 } from "../../../../shared/terminalWatch";
 import type { IssueTracker } from "../../cto/issueTracker";
+import { assertLinearCommentNotMirrored } from "../../cto/linearGithubSyncGuard";
 import { extractLinearImageRefs, isLinearUploadUrl } from "../../cto/linearImages";
 import { resolveAdeLayout } from "../../../../shared/adeLayout";
 import type { createFileService } from "../../files/fileService";
@@ -169,7 +171,7 @@ export interface CtoOperatorToolDeps {
   } | null;
   automationService?: {
     list: () => AutomationRuleSummary[];
-    triggerManually: (args: { id: string; dryRun?: boolean }) => Promise<AutomationRun>;
+    triggerManually: (args: { id: string; dryRun?: boolean; requestedBy?: AutomationRunRequester }) => Promise<AutomationRun>;
     listRuns: (args?: AutomationRunListArgs) => AutomationRun[];
   } | null;
   gitService?: {
@@ -2329,15 +2331,18 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   }));
 
   defineLazyTool(tools, "commentOnLinearIssue", () => linear({
-    description: "Post a comment to a Linear issue.",
+    description: "Post a comment to a Linear issue. An issue synced to GitHub mirrors the comment there; set allowPublic only when the comment is fit for that GitHub issue.",
     inputSchema: z.object({
       issueId: z.string(),
       body: z.string(),
+      allowPublic: z.boolean().optional(),
     }),
-    execute: async ({ issueId, body }) => {
+    execute: async ({ issueId, body, allowPublic }) => {
       if (!deps.issueTracker) return { success: false, error: "Linear issue tracker is not available." };
       try {
-        const comment = await deps.issueTracker.createComment(issueId, body);
+        const issueTracker = deps.issueTracker;
+        await assertLinearCommentNotMirrored(() => issueTracker.fetchIssueGithubSync(issueId), allowPublic === true);
+        const comment = await issueTracker.createComment(issueId, body);
         return { success: true, comment };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
@@ -2958,7 +2963,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     execute: async ({ automationId, dryRun }) => {
       if (!deps.automationService) return { success: false, error: "Automation service is not available." };
       try {
-        const run = await deps.automationService.triggerManually({ id: automationId, dryRun });
+        // The CTO is an agent: its Run now is held to the unattended bounds.
+        const run = await deps.automationService.triggerManually({
+          id: automationId,
+          dryRun,
+          requestedBy: { by: "agent", chatSessionId: deps.currentSessionId },
+        });
         return { success: true, run };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };

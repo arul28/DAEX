@@ -689,7 +689,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
 
     XCTAssertEqual(plan.map(\.endpoint), [lastGood, tailnet, relay])
     XCTAssertEqual(plan.map(\.delayNanoseconds), [0, 250_000_000, 500_000_000])
-    XCTAssertEqual(SyncConnectionRaceTiming.overallBudgetNanoseconds, 10_000_000_000)
+    XCTAssertEqual(SyncConnectionRaceTiming.overallBudgetNanoseconds, 14_000_000_000)
   }
 
   func testAuthenticatedRaceAcceptsOneWinnerAndRejectsSlowLoser() {
@@ -794,6 +794,22 @@ final class SyncRecoveryPolicyTests: XCTestCase {
       ),
       .tailnet
     )
+  }
+
+  func testConnectionRaceTextMailboxDoesNotHangWhenAlreadyCancelled() async {
+    let mailbox = SyncConnectionRaceTextMailbox()
+    let task = Task<String, Error> {
+      try await mailbox.next()
+    }
+    task.cancel()
+    do {
+      _ = try await task.value
+      XCTFail("Expected CancellationError for cancelled mailbox waiter")
+    } catch is CancellationError {
+      // Expected: cancelled task must resume promptly without hanging.
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
   }
 
   @MainActor

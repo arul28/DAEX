@@ -141,6 +141,9 @@ function useMcpAppDocument(
   wanted: boolean,
 ): { load: LoadState; reload: () => void } {
   const cacheKey = sessionId && itemId ? `${sessionId}:${itemId}` : null;
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [load, setLoad] = useState<LoadState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -158,7 +161,7 @@ function useMcpAppDocument(
         let app = cached?.app ?? null;
         let url = cached?.url ?? null;
         if (!app) {
-          const result: McpAppGetResult = await withChatPin(pin, (chatPin) => window.ade.agentChat.getMcpApp({ sessionId, itemId }, chatPin));
+          const result: McpAppGetResult = await withChatPin(pinRef.current, (chatPin) => window.ade.agentChat.getMcpApp({ sessionId, itemId }, chatPin));
           if (cancelled) return;
           if (!result || result.status !== "ready") {
             setLoad({ status: "unavailable", reason: result?.reason ?? "This app could not be loaded." });
@@ -175,7 +178,7 @@ function useMcpAppDocument(
       }
     })();
     return () => { cancelled = true; };
-  }, [cacheKey, sessionId, itemId, pin, wanted, attempt]);
+  }, [cacheKey, sessionId, itemId, pinKey, wanted, attempt]);
   const reload = useCallback(() => {
     if (cacheKey) appCache.delete(cacheKey);
     setAttempt((value) => value + 1);

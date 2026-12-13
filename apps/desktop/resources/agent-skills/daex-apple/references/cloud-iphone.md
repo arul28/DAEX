@@ -1,7 +1,12 @@
 # DAEX Cloud iPhone: abilities, routing, Duo, landscape, limits
 
 Read with the **DAEX Cloud iPhone** section of `SKILL.md`. Everything here is
-for `ios@cloud` (or one command with `--machine cloud`).
+for `ios@cloud` (or one command with `--machine cloud`). Use
+`"$DAEX_CLI_PATH"` for `daex`. Run `daex apple status --machine cloud --text`
+before using credits. Keep the same `--slot <name>` on each phone command,
+including status, tunnels, captures and stop. A slot name takes 1–16 lowercase
+letters, digits, hyphens or underscores. Check live account limits before
+opening another slot. Never stop a phone held by someone else.
 
 ## Models
 
@@ -31,21 +36,73 @@ The rest depends on which kind of phone it is:
 | --- | --- | --- | --- |
 | `tests` | `daex apple test` | yes | no |
 | `uninstall` | `daex apple uninstall --bundle-id <id>` | yes | yes |
-| `storekit` | `control storekit <file.storekit>` | yes | no |
+| `storekit` | `control storekit <file.storekit>` | yes | yes |
 | `locale` | `control locale <id>` | yes | no |
 | `timezone` | `control timezone <tz>` | yes | no |
 | `statusBar` | `control status_bar` | yes | no |
 | `perf` | `daex apple perf [--seconds N]` | no | yes |
+| `network` | `daex apple network [--limit N] [--filter <text>]` | no | yes |
+| `a11yAudit` | `daex apple a11y-audit` | no | yes |
+| `a11ySettings` | `daex apple a11y-settings [get\|set\|reset]` | no | yes |
+| `deviceState` | `daex apple device-state <list\|snapshot\|diff\|userdefaults\|sqlite>` | no | yes |
 | `shake` | `control shake` | no | yes |
 | `orientation` | `control orientation landscape\|portrait` | no | yes |
 | `pinch` | `daex apple pinch 2 --label "Map"`, step `pinch @x,y 0.5` | no | yes |
 | `foldBook` (a Duo half open) | `daex apple fold book` | yes | no (closed and open only) |
+| `tunnel` | `daex apple tunnel <port>`, `daex expo preview` | yes | yes |
 | Key chords and arrows | `daex apple key k --cmd`, `key left` | its own answer | yes |
 | `snapshot --full` | the whole tree | a file link | elements off the screen too, marked `offscreen` |
 | Builds | `launch` | on the phone itself (minutes count) | before the phone starts (a failed build costs no minutes) |
 
 `daex apple status --text` names these in words; it never names who runs the
 phone.
+
+## Debug a running app
+
+Keep the machine and slot from the preview. Check live abilities before
+requesting a diagnostic. Never post raw network data or private app state.
+
+```bash
+daex apple network --limit 20 --filter api --machine cloud
+daex apple a11y-audit --machine cloud
+daex apple a11y-settings get --machine cloud
+daex apple a11y-settings set --increase-contrast --machine cloud
+daex apple a11y-settings reset --machine cloud
+daex apple device-state list --machine cloud
+daex apple device-state snapshot --machine cloud
+daex apple device-state diff <snapshot-id> --machine cloud
+daex apple control storekit ./Products.storekit --machine cloud
+```
+
+Cloud iOS simulators support `--increase-contrast` here (plus `content-size`
+and `appearance`); `--bold-text`, `--reduce-motion`, and `--display-size` are
+Android-only and refused on iOS simulators (use a Mac simulator's
+`daex apple accessibility` for reduced motion). Restore
+the prior settings after checking. For a listed app file, use `device-state
+userdefaults --plist <path> [--key <key>]` or `device-state sqlite --db <path>
+--sql "<read query>"`. StoreKit simulation never validates live purchases.
+
+## Tunnel to a local server
+
+Both Kind A and Kind B (Revyl) support tunnels. A tunnel exposes only the
+selected local development server to the phone. Keep credentials out of it.
+
+Run `daex apple tunnel 3000 --machine cloud --text` to reach a development
+server listening on this machine's loopback. Use the returned
+`http://127.0.0.1:<phonePort>` inside the phone. The phone port can differ
+from the local port. `daex apple tunnel status --machine cloud` lists the
+tunnels on this machine. Use `daex apple tunnel stop 3000 --machine cloud`
+for one or omit the port for all.
+
+With no phone running, the tunnel starts a capable phone on Free or paid plans.
+If a running phone lacks the ability, use `daex apple stop --machine cloud`
+and rerun the command. The tunnel reconnects while the phone is running.
+Check the status for the current port after a reconnect. HTTP and WebSockets
+both pass through, and both leave the phone's idle stop timer in effect (see
+`daex apple status --text`).
+
+`daex expo preview --machine cloud` sets up this tunnel for Metro and opens
+Expo Go. See **daex-expo** for setup and cleanup.
 
 ## Routing: which phone you get
 
@@ -55,8 +112,11 @@ phone.
   it: Kind A when it can, else Kind B. `daex apple start --needs a,b` picks
   ahead for several. A need no one phone does (`tests` with `perf`) is
   refused: do them on separate phones.
-- **Free plan:** Kind A only. A command that needs Kind B is refused (402)
-  with what a paid plan does and what to try instead (below). Don't retry it.
+- **Free plan** includes ordinary SwiftUI builds, XCTest with a test target,
+  and Expo Go with Fast Refresh on Kind A. Native Expo compilation and
+  signed release require a paid plan. A command that needs Kind B is refused
+  (402) with what a paid plan does and what to try instead (below). Don't retry
+  it.
 - **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
   B start answers "busy for this account right now".
 - **A running phone never changes.** A command it can't do is refused with
@@ -107,10 +167,15 @@ phone.
 
 ## Limits
 
-- One phone per account, shared by every chat and machine.
-- Credits count from start to stop, idle minutes included; it stops by itself
-  after 2 minutes with no input, about 30 seconds after an agent's turn ends
-  (when no person opened its controls), at 2 hours, or when the credits run out.
+- The default slot is shared across chats and machines. Keep an approved
+  session alive with `daex apple extend --minutes 5 --machine cloud` (the
+  /extend operation). Check the new limit in the answer. Idle stops and
+  credit limits still apply.
+- Credits count from start to stop at the live rate shown in `daex cloud
+  status --text`, idle minutes included; the phone stops by itself after its
+  idle timeout (shown in `daex apple status --text`), shortly after an agent's
+  turn ends (when no person opened its controls), at the session cap, or when
+  the credits run out.
 - `record`: Kind B ends a recording by itself after 3 minutes (sooner, about
   a minute, on a busy screen: about 160 MB); `record stop` then saves what it
   has. Keep takes short.
@@ -118,5 +183,43 @@ phone.
   arguments after `--`.
 - `content-size` takes iOS's sizes: `xs` … `xxxl`, `ax-m` … `ax-xxxl`, or the
   Mac's names (`accessibility-large`); no numeric scale.
-- Screenshots and recordings are filed to the proof drawer; a link from Kind
-  A lasts 7 days.
+- Launch first and confirm the app with `daex apple snapshot --machine cloud`.
+  Use `daex apple screenshot --machine cloud --caption "Home"` or
+  `daex apple record start --machine cloud` then `daex apple record stop --machine cloud`.
+  Review the returned artifact in the proof drawer. A temporary link can expire.
+
+## Spend discipline & working fast
+
+The phone bills for active run time from start to stop, idle time included
+(check live rates, usage, and idle stop timers with `daex cloud status --text`
+and `daex apple status --text`).
+
+1. **Budget first.** Decide how many minutes the check needs (usually 2–5) and
+   report minutes used at the end (`daex apple stop` prints them).
+2. **Build before starting a phone.** Where `daex apple status` reports builds
+   run before the phone starts, use `daex apple build` to fix compile errors
+   at zero phone minutes; `launch` installs the unchanged build without
+   rebuilding. A failed build prints first errors; `daex apple build-log <id>
+   --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
+3. **One visit for every look.** Drive every state in one session via launch
+   arguments (`daex apple relaunch --bundle-id <id> -- -Flag YES`), deep links
+   (`daex apple open-url`), `appearance`, `content-size`, and `control location`,
+   then run `daex apple stop` immediately.
+4. **Stop between looks.** Run `daex apple stop` while editing code or reading
+   screenshots. A stopped phone drops its installed apps; `daex apple state
+   save <name>` / `restore <name>` / `list` / `delete <name>` persists signed-in
+   app state across phones (only worth saving when restoring many times).
+5. **Read with `snapshot`, batch with `act`.** Prefer `snapshot` (text) over
+   screenshots except for visual checks/proof, and chain steps in one `act`
+   call (`act 'tap "Sign In"' 'fill #email a@b.c' 'tap "Continue"'`).
+6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders may
+   automatically route to a build host with the Metal Toolchain; `test` does not
+   move — build on a Mac and send `daex apple install --app <path>`.
+7. **Cloud TestFlight release (paid plan, no Mac):**
+   `daex apple release --machine cloud` archives an Xcode or Expo app, signs
+   with the default team’s account-vault App Store Connect key (`daex integrations connect appstore`,
+   Admin role), and uploads to TestFlight without starting a phone. Flags:
+   `--build-number <n>`, `--team-id <Developer-team-ID>`, `--bundle-id <id>`, `--path`,
+   `--scheme`, `--configuration`, `--xcode`, `--clean`. For another ASC team,
+   run `daex apple release --machine "<Mac>" --team <issuer>`. Never change
+   `daex cloud phone-provider` (testers only).

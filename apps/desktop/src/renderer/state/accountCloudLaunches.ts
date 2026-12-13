@@ -18,6 +18,7 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { accountProjectListUserId, onAccountProjectListAccountChange } from "./accountProjectListClient";
 import { BRAND } from "../../shared/brand";
+import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../onboarding/onboardingAnalytics";
 
 /**
  * Chats started on ADE Cloud from the account server (`window.ade.cloudLaunches`),
@@ -235,18 +236,22 @@ function signatureOf(record: CloudLaunchRecord | null): string {
 async function readInProgress(): Promise<boolean> {
   const api = bridge();
   if (!api) return false;
+  const epoch = accountEpoch;
   let changed = false;
   for (const entry of snapshot.entries.filter(launchNeedsRead)) {
+    if (accountEpoch !== epoch) return false;
     // A start still on its way has nothing to read yet (one whose answer was lost is read by id).
     if ((entry.startedHere && !entry.record && !entry.answerLost) || startsInFlight.has(entry.launchId)) continue;
     let read = "status";
     try {
       if (launchInProgress(entry)) {
         const record = await api.status(entry.launchId);
+        if (accountEpoch !== epoch) return false;
         // A start refused with a 5xx (the owner's pause is a 503) puts a launch
         // with files back to `draft`: that start ended, so its error and Retry.
         if (entry.answerLost && !entry.record && record.state === "draft") {
           changed = true;
+          captureCloudComputerCreate({ outcome: "failed", reason: "unavailable" });
           patchEntry(entry.launchId, { startError: entry.answerLost, answerLost: null });
           continue;
         }
@@ -254,6 +259,9 @@ async function readInProgress(): Promise<boolean> {
         const current = snapshot.entries.find((candidate) => candidate.launchId === entry.launchId);
         if (current?.record === entry.record && !startsInFlight.has(entry.launchId) && signatureOf(record) !== signatureOf(entry.record)) {
           changed = true;
+          if (entry.startedHere && record.state === "failed" && entry.record?.state !== "failed") {
+            captureCloudComputerCreate({ outcome: "failed", reason: "start_failed" });
+          }
           patchEntry(entry.launchId, { record, answerLost: null });
         }
       }
@@ -261,6 +269,7 @@ async function readInProgress(): Promise<boolean> {
       if (messagesWaiting(entry) || messagesUnread.has(entry.launchId)) {
         read = "messages";
         const { messages } = await api.messages(entry.launchId);
+        if (accountEpoch !== epoch) return false;
         messagesUnread.delete(entry.launchId);
         const local = snapshot.entries.find((candidate) => candidate.launchId === entry.launchId)?.messages ?? entry.messages;
         const merged = mergeMessages(local, messages);
@@ -270,9 +279,11 @@ async function readInProgress(): Promise<boolean> {
         }
       }
     } catch (error) {
+      if (accountEpoch !== epoch) return false;
       // A start whose answer was lost and that the server doesn't have never landed: its error and Retry.
       if (read === "status" && entry.answerLost && !entry.record && statusOf(error) === 404) {
         changed = true;
+        captureCloudComputerCreate({ outcome: "failed", reason: "network" });
         patchEntry(entry.launchId, { startError: entry.answerLost, answerLost: null });
         continue;
       }
@@ -432,13 +443,17 @@ async function sendLaunchFiles(launchId: string, files: readonly AccountCloudLau
 async function withSentFiles(launchId: string, request: CloudLaunchStartRequest): Promise<CloudLaunchStartRequest | null> {
   const files = unsentFiles.get(launchId);
   if (!files?.length || !request.chat) return request;
+  const epoch = accountEpoch;
   try {
     const attachments = await sendLaunchFiles(launchId, files);
+    if (accountEpoch !== epoch) return null;
     unsentFiles.delete(launchId);
     const next: CloudLaunchStartRequest = { ...request, chat: { ...request.chat, attachments } };
     patchEntry(launchId, { request: next });
     return next;
   } catch (error) {
+    if (accountEpoch !== epoch) return null;
+    captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
     patchEntry(launchId, { startError: error instanceof Error ? error.message : String(error) });
     return null;
   }
@@ -489,6 +504,7 @@ export async function startAccountCloudChat(input: StartAccountCloudChat): Promi
     updatedAt: now,
   };
   setEntries([{ launchId, record: null, messages: [firstMessage], startError: null, request, startedHere: true, origin: input.origin }, ...snapshot.entries]);
+  captureCloudComputerCreate({ outcome: "started" });
   if (input.files?.length) unsentFiles.set(launchId, input.files);
   const ready = await withSentFiles(launchId, request);
   if (ready) await runStart(launchId, ready);
@@ -504,13 +520,16 @@ function statusOf(error: unknown): number | null {
 async function runStart(launchId: string, request: CloudLaunchStartRequest, retry = false): Promise<void> {
   const api = bridge();
   if (!api) return;
+  const epoch = accountEpoch;
   startsInFlight.add(launchId);
   try {
     const record = await api.start(retry ? { ...request, retry: true } : request);
     startsInFlight.delete(launchId);
+    if (accountEpoch !== epoch) return;
     patchEntry(launchId, { record, startError: null, answerLost: null });
   } catch (error) {
     startsInFlight.delete(launchId);
+    if (accountEpoch !== epoch) return;
     const message = error instanceof Error ? error.message : String(error);
     // No answer, or a server error (a tab that went away, a gateway timeout): the
     // server may have kept the start and makes the computer without this tab.
@@ -519,6 +538,7 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     if (status !== null && (status === 0 || status >= 500)) {
       patchEntry(launchId, { answerLost: message, startError: null });
     } else {
+      captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
       patchEntry(launchId, { startError: message, answerLost: null });
     }
   }

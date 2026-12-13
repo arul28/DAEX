@@ -35,17 +35,41 @@ const spawnSyncCalls = vi.hoisted(() => [] as Array<{ command: string; args: str
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   const nodeFs = await import("node:fs");
+  const { EventEmitter } = await import("node:events");
+  const writeFakeCapture = (command: string, args: string[]) => {
+    spawnSyncCalls.push({ command, args });
+    const target = args[args.length - 1];
+    if (target) {
+      nodeFs.default.writeFileSync(target, "fake-capture-bytes");
+    }
+  };
+  const mockSpawn = (command: string, args: string[] = []) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: Object.assign(new EventEmitter(), { setEncoding: () => {} }),
+      stderr: Object.assign(new EventEmitter(), { setEncoding: () => {} }),
+      kill: () => true,
+    });
+    setImmediate(() => {
+      writeFakeCapture(command, args);
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+  const mockSpawnSync = (command: string, args: string[] = []) => {
+    writeFakeCapture(command, args);
+    return { status: 0, stdout: "", stderr: "" };
+  };
   return {
     ...actual,
-    default: actual,
+    default: {
+      ...actual,
+      spawn: mockSpawn,
+      spawnSync: mockSpawnSync,
+    },
     // Stand in for `screencapture`: write the bytes the real binary would to the
     // output path (always the last argument) without touching the display.
-    spawnSync: (command: string, args: string[]) => {
-      spawnSyncCalls.push({ command, args });
-      const target = args[args.length - 1]!;
-      nodeFs.default.writeFileSync(target, "fake-capture-bytes");
-      return { status: 0, stdout: "", stderr: "" };
-    },
+    spawn: mockSpawn,
+    spawnSync: mockSpawnSync,
   };
 });
 
@@ -84,6 +108,7 @@ function createRuntime() {
         ingestAsync: ingest,
         getBackendStatus: vi.fn(() => ({ backends: [], localFallback: { available: true } })),
         listArtifacts: vi.fn(() => []),
+        resolveArtifactFilePath: vi.fn(() => null),
       },
     } as any,
   };

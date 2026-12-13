@@ -23,6 +23,8 @@ struct ConnectionSettingsView: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var signInPresented = false
+  /// The invite result that arrived while the sign-in sheet showed.
+  @State private var heldInviteToast: ADEToastMessage?
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
   @State private var ownOpenPage: String?
@@ -33,6 +35,7 @@ struct ConnectionSettingsView: View {
   @State private var presentedSheet: SettingsPairSheetRoute?
   @State private var pinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
+  @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
 
   init(syncService: SyncService, pairingOnly: Bool = false, openPage: Binding<String?>? = nil) {
     self.syncService = syncService
@@ -75,7 +78,6 @@ struct ConnectionSettingsView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 36)
                 }
-                .background(ADEColor.pageBackground.ignoresSafeArea())
               } else {
                 settingsList
                   .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
@@ -132,6 +134,18 @@ struct ConnectionSettingsView: View {
     }
     .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .adeToast($machineController.toast)
+    // Settings is a sheet over the app root, which hides the root's toast: a
+    // sign-up from Settings › Account says what happened to its invite here.
+    // Held while the sign-in sheet covers this page, so it is seen.
+    .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+      guard let outcome else { return }
+      if signInPresented { heldInviteToast = .inviteAtSignIn(outcome) } else { machineController.toast = .inviteAtSignIn(outcome) }
+    }
+    .onChange(of: signInPresented) { _, presented in
+      guard !presented, let held = heldInviteToast else { return }
+      heldInviteToast = nil
+      machineController.toast = held
+    }
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: connectToAccountMachine)
     }
@@ -161,19 +175,38 @@ struct ConnectionSettingsView: View {
       guard syncService.connectionState == .connected else { return }
       await syncService.refreshCloudAvailability()
     }
+    .confirmationDialog(
+      pendingPairingConfirmation?.title ?? "",
+      isPresented: Binding(
+        get: { pendingPairingConfirmation != nil },
+        set: { if !$0 { pendingPairingConfirmation = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: pendingPairingConfirmation
+    ) { pending in
+      Button(pending.confirmLabel) {
+        pendingPairingConfirmation = nil
+        routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
+      }
+      Button("Cancel", role: .cancel) {
+        pendingPairingConfirmation = nil
+      }
+    } message: { pending in
+      Text(pending.message)
+    }
     .onAppear {
       machineController.bind(syncService: syncService, fleet: machineFleet)
       MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
       presentationModel.bind(to: syncService)
       if let request = syncService.requestedPairingQrNavigation {
         syncService.requestedPairingQrNavigation = nil
-        handleScannedPairingCode(request.raw)
+        handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
       }
     }
     .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
       guard let request = syncService.requestedPairingQrNavigation else { return }
       syncService.requestedPairingQrNavigation = nil
-      handleScannedPairingCode(request.raw)
+      handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
     }
   }
 
@@ -182,6 +215,7 @@ struct ConnectionSettingsView: View {
   /// the Duo's list column, whose page column has it.
   private func settingsRootBar<Content: View>(_ content: Content) -> some View {
     content
+      .adeAtmosphericBackground(.ambient)
       .adeNavigationGlass()
       .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
       // Inline, as on every settings page: a large title spent ~90pt on the name.
@@ -242,7 +276,6 @@ struct ConnectionSettingsView: View {
         grouped: { groupedCardList(grouped) }
       )
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 
   /// The split view's list column: flat rows, no cards.
@@ -275,10 +308,8 @@ struct ConnectionSettingsView: View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       // A build with no account directory draws no header at all, so the
       // card would be an empty box.
-      if account.isConfigured {
+      if accountHeaderShows {
         accountHeader
-          // Apple's own profile row stands taller than the rows under it.
-          .padding(.vertical, 3)
           .adeKitCard(padding: nil)
       }
       ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
@@ -501,13 +532,25 @@ struct ConnectionSettingsView: View {
       switch account.phase {
       case .signedIn:
         if let identity = account.identity {
-          SettingsAccountHeaderLink(identity: identity) {
+          SettingsAccountHeaderLink(
+            identity: identity,
+            plan: syncService.cloudSettingsOffered ? rowValue(.adeCloud) : nil
+          ) {
             accountPage
           }
         }
       case .loading:
-        ProgressView()
-          .frame(maxWidth: .infinity, minHeight: 64)
+        HStack(spacing: 12) {
+          ADESkeletonView(width: 50, height: 50, cornerRadius: 25)
+          VStack(alignment: .leading, spacing: 8) {
+            ADESkeletonView(height: 15).frame(maxWidth: 112)
+            ADESkeletonView(height: 11).frame(maxWidth: 164)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Checking your account…")
       default:
         Button {
           signInPresented = true
@@ -546,7 +589,7 @@ struct ConnectionSettingsView: View {
     case .scan:
       SettingsPairingScannerSheet { payload in
         presentedSheet = nil
-        routePairingQr(payload)
+        routePairingQr(payload, isFromDeepLink: false)
       }
 
     case .ssh:
@@ -590,22 +633,40 @@ struct ConnectionSettingsView: View {
 
   /// Parses a scanned/deep-linked pairing code and dispatches it. Unparseable
   /// strings (e.g. an unrelated deep link) are ignored.
-  private func handleScannedPairingCode(_ raw: String) {
+  private func handleScannedPairingCode(_ raw: String, isFromDeepLink: Bool) {
     guard let payload = PairingQrPayload.parse(raw) else { return }
-    routePairingQr(payload)
+    routePairingQr(payload, isFromDeepLink: isFromDeepLink)
   }
 
-  /// Already paired → refresh routes and reconnect silently. New machine → open
-  /// PIN entry pre-filled from the payload (the user only types the PIN).
-  private func routePairingQr(_ payload: PairingQrPayload) {
+  /// Already paired → refresh routes and reconnect (with explicit confirmation
+  /// when arriving from an external link or carrying a non-DAEX relay URL).
+  /// New machine → open PIN entry pre-filled from the payload.
+  private func routePairingQr(
+    _ payload: PairingQrPayload,
+    isFromDeepLink: Bool,
+    userConfirmed: Bool = false
+  ) {
+    let trustedRelayCandidates = payload.relayCandidateHosts.filter(syncIsTrustedRelayRoute)
+    let untrustedRelayHosts: [String] = payload.relayCandidateHosts
+      .filter { !syncIsTrustedRelayRoute($0) }
+      .compactMap { URLComponents(string: $0)?.host ?? $0 }
+    let isKnownMachine = syncService.hasSavedProfileForPairingQr(hostIdentity: payload.hostIdentity.deviceId)
+    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && isKnownMachine)) {
+      pendingPairingConfirmation = PendingPairingQrConfirmation(
+        payload: payload,
+        isFromDeepLink: isFromDeepLink,
+        isKnownMachine: isKnownMachine,
+        untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
+      )
+      return
+    }
     let directCandidates = payload.directCandidateHosts
-    let relayCandidates = payload.relayCandidateHosts
     Task { @MainActor in
       let reconnected = await syncService.reconnectUsingPairingQr(
         hostIdentity: payload.hostIdentity.deviceId,
         port: payload.port,
         directCandidates: directCandidates,
-        relayCandidates: relayCandidates
+        relayCandidates: trustedRelayCandidates
       )
       if reconnected {
         ADEHaptics.medium()
@@ -613,6 +674,33 @@ struct ConnectionSettingsView: View {
         pinPreset = .qr(payload)
       }
     }
+  }
+}
+
+private struct PendingPairingQrConfirmation {
+  let payload: PairingQrPayload
+  let isFromDeepLink: Bool
+  let isKnownMachine: Bool
+  let untrustedRelayHosts: [String]
+
+  var title: String {
+    if !untrustedRelayHosts.isEmpty {
+      return "Unverified relay in pairing code"
+    }
+    return "Reconnect to \(payload.hostIdentity.name)?"
+  }
+
+  var confirmLabel: String {
+    if isKnownMachine { return "Update routes & reconnect" }
+    return "Continue to PIN entry"
+  }
+
+  var message: String {
+    if !untrustedRelayHosts.isEmpty {
+      let hosts = untrustedRelayHosts.joined(separator: ", ")
+      return "This pairing code for \(payload.hostIdentity.name) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
+    }
+    return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
   }
 }
 

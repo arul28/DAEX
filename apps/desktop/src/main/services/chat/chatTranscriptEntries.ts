@@ -457,17 +457,29 @@ export function chatEventsPage(
   since: number | null,
   limit: number,
   reachedSince: boolean,
+  sinceAtMs: number | null = null,
+  sessionId?: string,
 ): Pick<ChatEventsResult, "cursor" | "events" | "truncated" | "gap"> {
+  const hasFilter = since !== null || sinceAtMs !== null;
   const newer = since === null ? envelopes : envelopes.filter((entry) => (entry.sequence ?? -1) > since);
-  // Read from everything on hand, then cut at the cursor: a turn's end reported
-  // twice (its status, then its done) straddling the cursor is still one event.
-  const events = chatLifecycleEvents(envelopes).filter((event) => since === null || event.sequence > since);
-  const returned = since === null ? events.slice(-limit) : events.slice(0, limit);
-  // Without a cursor the newest events come back and older ones are not "more to read".
-  const truncated = since !== null && returned.length < events.length;
+  // Read from everything on hand, then cut at the cursor or ISO time: a turn's
+  // end reported twice (its status, then its done) straddling the cut is still one event.
+  const events = chatLifecycleEvents(envelopes)
+    .filter((event) => {
+      if (since !== null) return event.sequence > since;
+      if (sinceAtMs !== null) {
+        const at = Date.parse(event.at);
+        return Number.isFinite(at) && at >= sinceAtMs;
+      }
+      return true;
+    })
+    .map((event) => (sessionId ? { eventId: `cevt_${sessionId}_${event.sequence}`, ...event } : event));
+  const returned = hasFilter ? events.slice(0, limit) : events.slice(-limit);
+  // Without a cursor or `since`, the newest events come back and older ones are not "more to read".
+  const truncated = hasFilter && returned.length < events.length;
   const newest = newer.reduce((max, entry) => Math.max(max, entry.sequence ?? -1), since ?? -1);
   return {
-    cursor: truncated && since !== null ? returned[returned.length - 1]!.sequence : newest,
+    cursor: truncated && hasFilter ? returned[returned.length - 1]!.sequence : newest,
     events: returned,
     truncated,
     ...(reachedSince ? {} : { gap: true as const }),

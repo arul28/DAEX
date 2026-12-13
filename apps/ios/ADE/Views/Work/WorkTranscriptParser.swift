@@ -1345,6 +1345,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         if (metadata["kind"] as? String) == "continuity_recovery" {
           parsed.userMessageIsRecoveryHandOff = true
         }
+        if let cardAnswer = metadata["pendingInputAnswer"], !(cardAnswer is NSNull) {
+          parsed.userMessageIsCardAnswer = true
+        }
         if let wake = metadata["scheduledWake"] as? [String: Any] {
           if workIsRestartResumeScheduleId(wake["scheduleId"] as? String) {
             parsed.userMessageIsRestartResume = true

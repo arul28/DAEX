@@ -1,3 +1,4 @@
+import { steerNoticeMovesSteer, steerNoticeResolvesSteer } from "./steerOrder";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatUserMessageDeliveryState } from "./types";
 
 const MATERIAL_WORKER_EVENT_TYPES = new Set<AgentChatEvent["type"]>([
@@ -285,6 +286,77 @@ export function isDroppedSteerDeliveryState(
       return false;
     }
   }
+}
+
+/**
+ * True when a steer row says its message went to the agent, so it left the
+ * queue: a resend of the same message must not queue it again.
+ */
+function steerLeftQueueDeliveryState(
+  state: AgentChatUserMessageDeliveryState | undefined,
+): boolean {
+  switch (state) {
+    case "accepted":
+    case "inline":
+    case "delivered":
+    case "processed":
+    case "unprocessed":
+      return true;
+    case "queued":
+    case "failed":
+    case undefined:
+      return false;
+    default: {
+      const _exhaustive: never = state;
+      void _exhaustive;
+      return false;
+    }
+  }
+}
+
+/** What a chat's transcript last said about one queued message (`readSteerQueueStanding`). */
+export type SteerQueueStanding = {
+  /** Its latest row or notice says it left the queue (sent, delivering, cancelled). */
+  left: boolean;
+  /** Its latest word is that it moved off this chat (to another machine or a new chat): not sent, and its queued row no longer shows. */
+  movedAway: boolean;
+  /** A queued or sent row for it is in the transcript. */
+  shown: boolean;
+};
+
+/**
+ * Per steer id, what the transcript says about it, latest word winning: the
+ * one reading every resend or restore of a queued message checks, so a
+ * message that already went is never queued again.
+ */
+export function readSteerQueueStanding(events: Iterable<AgentChatEvent>): Map<string, SteerQueueStanding> {
+  const standing = new Map<string, SteerQueueStanding>();
+  const of = (steerId: string): SteerQueueStanding => {
+    let entry = standing.get(steerId);
+    if (!entry) {
+      entry = { left: false, movedAway: false, shown: false };
+      standing.set(steerId, entry);
+    }
+    return entry;
+  };
+  for (const event of events) {
+    if (event.type === "user_message" && event.steerId) {
+      const entry = of(event.steerId);
+      entry.shown = true;
+      entry.movedAway = false;
+      if (event.deliveryState === "queued") entry.left = false;
+      else if (steerLeftQueueDeliveryState(event.deliveryState)) entry.left = true;
+    } else if (event.type === "system_notice" && event.steerId) {
+      if (steerNoticeResolvesSteer(event.message)) {
+        const entry = of(event.steerId);
+        entry.left = true;
+        entry.movedAway = false;
+      } else if (steerNoticeMovesSteer(event.message)) {
+        of(event.steerId).movedAway = true;
+      }
+    }
+  }
+  return standing;
 }
 
 /**

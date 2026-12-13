@@ -39,6 +39,7 @@ import {
 } from "../../../shared/composioConnections";
 import { cardWasDeclined, type CardRequestChatInput } from "../chat/chatCardRequest";
 import { writeComposioActiveCache } from "./composioAppsCache";
+import { compactComposioMcpResponse } from "./composioMcpCompact";
 
 export type ComposioAppsDomainDeps = {
   adeHome: string;
@@ -403,7 +404,8 @@ export function buildComposioAppsDomain(deps: ComposioAppsDomainDeps) {
         isPersonalChat,
       });
       if (first.kind === "rpc") {
-        return first.payload;
+        // Short tool entries and one set of instructions (composioMcpCompact.ts).
+        return compactComposioMcpResponse(rpcBody.method, first.payload);
       }
 
       // Server returned 202 approval_required -> raise/reuse the user-only card and wait up to 45 s!

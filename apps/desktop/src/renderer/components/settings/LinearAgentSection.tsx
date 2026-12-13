@@ -21,6 +21,7 @@ import { IntegrationCard } from "./integrations/IntegrationChrome";
 import { useThisComputerCopyPin } from "./ProjectCopyScope";
 import { requirePin } from "../../state/repositoryScope";
 import { showToast } from "../app/toast/toastStore";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 const INSTALL_POLL_MS = 1_500;
@@ -119,8 +120,9 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   }, [connected, load]);
 
 
+  const pageShown = useProjectPageShown();
   useEffect(() => {
-    if (!installing) return;
+    if (!installing || !pageShown) return;
     const timer = window.setInterval(() => {
       const sessionId = installSessionRef.current;
       const cto = window.ade?.cto;
@@ -134,7 +136,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
       }).catch(() => {});
     }, INSTALL_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [installing, load, pin]);
+  }, [installing, load, pageShown, pin]);
 
   const handleInstall = useCallback(async () => {
     const cto = window.ade?.cto;

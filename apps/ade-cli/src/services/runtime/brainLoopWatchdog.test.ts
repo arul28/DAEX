@@ -632,7 +632,7 @@ describe("brainLoopWatchdog", () => {
     }
   });
 
-  it("grants post-wake thaw grace after sleep, clears it on heartbeat, and kills once expired", () => {
+  it("grants full post-wake thaw grace after sleep even across early heartbeats, and kills once expired", () => {
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-loop-watchdog-grace-"));
     try {
       const runHarness = () => {
@@ -722,18 +722,22 @@ describe("brainLoopWatchdog", () => {
         };
       };
 
-      // Case 1: sleep arms grace, a queued pre-sleep heartbeat does not clear
-      // it, a stall inside grace waits without killing, and a fresh post-wake
-      // heartbeat clears grace so a subsequent self-freeze kills.
+      // Case 1: sleep arms full 90s thaw grace; a post-wake heartbeat that lands
+      // right before post-wake onWoke/reconnect/GC work does NOT strip the grace,
+      // and a real self-freeze after the 90s grace window still kills.
       const recovered = runHarness();
       const preSleepSentAt = recovered.now();
       recovered.heartbeat(preSleepSentAt);
-      recovered.advance(60_000, 50_000); // VM sleeps 60s (pre-sleep CPU baseline reset)
-      recovered.heartbeat(preSleepSentAt); // stale heartbeat queued before suspend
-      for (let i = 0; i < 35; i += 1) recovered.advance(1_000, 1_000); // 35s post-wake stall
+      recovered.advance(60_000, 50_000); // VM sleeps 60s (arms 90s grace, resets CPU baseline)
+      recovered.heartbeat(); // early post-wake heartbeat before thaw burst
+      for (let i = 0; i < 35; i += 1) recovered.advance(1_000, 1_000); // 35s post-wake thaw stall (still inside 90s)
       expect(recovered.kills).toEqual([]);
-      recovered.heartbeat(); // fresh post-wake beat -> grace cleared
-      for (let i = 0; i < 31; i += 1) recovered.advance(1_000, 1_000); // real self-freeze
+      // Advance past the 90s thaw window with healthy beats, then wedge.
+      for (let i = 0; i < 60; i += 1) {
+        recovered.advance(1_000, 100);
+        recovered.heartbeat();
+      }
+      for (let i = 0; i < 31; i += 1) recovered.advance(1_000, 1_000); // real self-freeze after thaw window
       expect(recovered.kills).toContain("SIGKILL");
 
       // Case 2: stuck brain that never beats past the 90s grace window is killed.

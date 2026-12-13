@@ -42,6 +42,7 @@ import {
   type JobContext,
   type JobRow,
   type StepResult,
+  tryExecIfRunning,
 } from "./jobs";
 import { machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
@@ -775,7 +776,7 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
     // A mark this misses (the computer was asleep) expires as the hold does; meanwhile a refused send goes
     // to the queue, which no longer holds it, and the computer sends it from there.
     const unpause = facts.pausedAt != null ? `${MOVE_UNPAUSE_COMMAND}\n` : "";
-    await tryExec(ctx, job.source_instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS);
+    await tryExecIfRunning(ctx, job.source_instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS, "cloud.move_exec_failed");
   }
   let targetId = job.target_instance_id;
   if (job.target_launch_id) {

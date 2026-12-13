@@ -1,4 +1,5 @@
 import type { OpenProjectBinding } from "../../../../shared/types/core";
+import { deleteAccountOwnedKeys, registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import type {
   FileChangeEvent,
   FileContent,
@@ -91,6 +92,8 @@ export type PinnedFilesApi = {
  * built before the preload bridge is installed still works.
  */
 const apiByPinKey = new Map<string, PinnedFilesApi>();
+
+registerAccountOwnedCache("files: pinned files api", () => deleteAccountOwnedKeys(apiByPinKey));
 
 export function createPinnedFilesApi(pin: OpenProjectBinding): PinnedFilesApi {
   const cached = apiByPinKey.get(pin.key);

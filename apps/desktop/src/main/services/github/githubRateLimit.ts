@@ -304,3 +304,73 @@ export function githubRateLimitResourceForPath(path: string): string {
   if (path.startsWith("/search/")) return "search";
   return "core";
 }
+
+/**
+ * Whether a rate-limit refusal is GitHub's PRIMARY limit: one bucket's hourly
+ * quota spent (`x-ratelimit-remaining: 0`, or GitHub's "API rate limit
+ * [already] exceeded for …" wording). A SECONDARY limit (concurrency, content
+ * creation, abuse detection; usually `Retry-After` with quota left) is shared
+ * by REST and GraphQL, so switching APIs does not get around it.
+ */
+export function isGithubPrimaryRateLimit(
+  message: string,
+  rateLimit: GitHubRateLimitState | null,
+): boolean {
+  if (/secondary rate limit|abuse detection/i.test(message)) return false;
+  if (rateLimit?.remaining != null) return rateLimit.remaining === 0;
+  return /API rate limit (?:already )?exceeded for /i.test(message);
+}
+
+/** `isGithubPrimaryRateLimit` for a thrown `GitHubRateLimitError` (duck-typed: two GitHub services throw it). */
+export function isGithubPrimaryRateLimitError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const rateLimit = (error as { rateLimit?: GitHubRateLimitState | null }).rateLimit ?? null;
+  return isGithubPrimaryRateLimit(error.message, rateLimit);
+}
+
+/**
+ * The rate limit GitHub answered with, naming the bucket the request spent.
+ * A primary refusal without `x-ratelimit-resource` was otherwise recorded
+ * under `unknown`, which parks the credential for every bucket: a spent REST
+ * quota then refused GraphQL calls GitHub would still have answered. A
+ * secondary refusal keeps `unknown`: it is shared by every bucket.
+ */
+export function withGithubRateLimitResource(
+  rateLimit: GitHubRateLimitState | null,
+  resource: string,
+  message: string,
+): GitHubRateLimitState | null {
+  if (rateLimit?.resource?.trim()) return rateLimit;
+  if (!isGithubPrimaryRateLimit(message, rateLimit)) return rateLimit;
+  return {
+    limit: rateLimit?.limit ?? null,
+    remaining: rateLimit?.remaining ?? null,
+    used: rateLimit?.used ?? null,
+    resetAt: rateLimit?.resetAt ?? null,
+    resource,
+  };
+}
+
+/** The bucket a rate limit belongs to, in words an agent can act on. */
+export function githubRateLimitBucketLabel(resource: string | null | undefined): string {
+  const bucket = resource?.trim().toLowerCase() || "core";
+  if (bucket === "core") return "GitHub REST API";
+  if (bucket === "graphql") return "GitHub GraphQL API";
+  return `GitHub ${bucket} API`;
+}
+
+/**
+ * The message of a thrown `GitHubRateLimitError`: what GitHub said, then which
+ * bucket is spent and when it resets. Keeps the `rate limit exceeded; resets
+ * at <time>)` tail the PR tab reads the reset time from.
+ */
+export function githubRateLimitErrorMessage(
+  detail: string,
+  resetAtMs: number | null,
+  resource: string | null | undefined,
+): string {
+  const reset = resetAtMs == null
+    ? "reset time unknown"
+    : `resets at ${new Date(resetAtMs).toLocaleString()}`;
+  return `${detail} (${githubRateLimitBucketLabel(resource)} rate limit exceeded; ${reset})`;
+}

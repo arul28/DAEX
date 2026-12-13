@@ -30,6 +30,13 @@ import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, 
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
+  LaneShareApproveResult,
+  LaneShareCreateLinkResult,
+  LaneShareLaneSettings,
+  LaneShareLinkKind,
+  LaneShareLinkView,
+  LaneShareLinksResult,
+  LaneShareRequestsResult,
   LaneShareCreateArgs,
   LaneShareCreateResult,
   LaneShareEvent,
@@ -161,6 +168,8 @@ import type {
   XcodeDerivedDataArgs,
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
+  AppleExpoPreviewServer,
+  AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
   AppleDeviceDeleteInstalledArgs,
@@ -527,6 +536,8 @@ import type {
   AgentChatClaudeSessionMessagesArgs,
   AgentChatMainTranscriptArgs,
   AgentChatSubagentTranscriptArgs,
+  TeamBoardArgs,
+  TeamBoardSnapshot,
   AgentChatSubagentTranscriptMessage,
   AgentChatContextUsage,
   AgentChatContextUsageArgs,
@@ -1377,6 +1388,8 @@ declare global {
          * is off. Absent on the web client, which records no replay.
          */
         getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
+        setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };
       app: {
         /**
@@ -1495,8 +1508,12 @@ declare global {
         resolveOnboardingFolder?: (folder: string) => Promise<OnboardingProjectCandidate | null>;
         /** True when main already verified onboarding + signed-in session before creating the window. */
         initialLaunchGateResolved?: boolean;
+        /** True when the legacy `file://` -> `daex-ui://app/` migration failed/timed out on this boot and will retry next launch. */
+        originMigrationPending?: boolean;
         /** Tell main that the window's initial interactive surface has painted so it can show. */
         notifyRendererReady?: () => void;
+        /** Tell main once after React root mounts and IPC round-trip succeeds that the UI layer is healthy. */
+        notifyLayerHealthy?: () => Promise<{ ok: true }>;
         getLaunchGateState: () => Promise<{ resolved: boolean }>;
         resolveLaunchGate: () => Promise<{ resolved: true }>;
         setWindowProjectTabs: (
@@ -3457,6 +3474,10 @@ declare global {
           args: AgentChatSubagentTranscriptArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatSubagentTranscriptMessage[] | null>;
+        getTeamBoard: (
+          args: TeamBoardArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<TeamBoardSnapshot | null>;
         getContextUsage: (
           args: AgentChatContextUsageArgs,
           pin: OpenProjectBinding,
@@ -3906,6 +3927,16 @@ declare global {
           args: XcodeDerivedDataDeleteArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<XcodeDerivedDataDeleteResult>;
+        /** The lane's running Expo previews (no link), on the lane's machine. */
+        expoPreviewStatus: (
+          args: { laneId: string },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ servers: AppleExpoPreviewServer[] }>;
+        /** Person-only: publish the lane's running preview for the person's phone. Never returns the link. */
+        expoSendToPhone: (
+          args: { laneId: string; previewId?: string | null },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<AppleExpoSendToPhoneResult>;
         frame: (
           args: AppleFrameArgs | undefined,
           pin: OpenProjectBinding,
@@ -3963,6 +3994,20 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AppleDevicePosture>;
         getDuoModel: (pin?: OpenProjectBinding | null) => Promise<AppleDuoModelResult>;
+        clearSpendConsent?: (
+          args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+          pin: OpenProjectBinding,
+        ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
+        setPlanPreference?: (
+          args: {
+            slot: string;
+            value: string;
+            laneId?: string | null;
+            label?: string | null;
+            writer?: "device-picker" | "question-card" | "plan-ask-card";
+          },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;
         renderComplete: (
           args: { requestId: string; filed: number; error: string | null; proofArtifactIds?: string[] },
@@ -5084,6 +5129,10 @@ declare global {
           args: FilesReadFileRangeArgs,
           pin: OpenProjectBinding,
         ) => Promise<FilesReadFileRangeResult>;
+        readHarnessArtifact?: (
+          args: import("../shared/harnessArtifactPaths").FilesReadHarnessArtifactArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/harnessArtifactPaths").HarnessArtifactContent>;
         gitBlame: (
           args: FilesGitBlameArgs,
           pin: OpenProjectBinding,
@@ -5386,7 +5435,7 @@ declare global {
         signOutAccountApp?: () => Promise<GitHubAccountAppSignOutResult>;
         // Optional: an older remote runtime does not implement the budget read.
         // Callers must feature-detect and fall back to their own local backoff.
-        getRequestBudget?: (pin: OpenProjectBinding) => Promise<GitHubRequestBudget>;
+        getRequestBudget?: (pin?: OpenProjectBinding | null) => Promise<GitHubRequestBudget>;
         // Optional for the same reason: an older runtime lacks the star check.
         isRepoStarred?: (pin: OpenProjectBinding) => Promise<GitHubRepoStarState>;
         detectRepo: (pin: OpenProjectBinding) => Promise<{ owner: string; name: string } | null>;
@@ -5439,7 +5488,7 @@ declare global {
         listRepoCollaborators: (args: {
           owner: string;
           name: string;
-        }, pin: OpenProjectBinding) => Promise<Array<{ login: string; avatarUrl?: string }>>;
+        }, pin: OpenProjectBinding) => Promise<Array<{ login: string; id?: number; avatarUrl?: string; avatar_url?: string }>>;
         listMyRepos: (
           input?: ListMyGitHubReposInput,
           pin?: OpenProjectBinding | null,
@@ -5890,6 +5939,28 @@ declare global {
           patch: Partial<import("../shared/types/macAppsIntegration").MacAppSettings>,
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/types/macAppsIntegration").MacAppStatus>;
+      };
+      /**
+       * The account's App Store Connect key: status, connect (checked with
+       * Apple first), verify, disconnect, and which computers get it. No
+       * method returns the key. Absent on a client that cannot reach a brain.
+       */
+      appStoreConnect?: {
+        getStatus: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        connect: (args: import("../shared/appStoreConnect").AppStoreConnectConnectArgs) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        verify: (args?: { teamId?: string }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        disconnect: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
+        appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSubmitCode?: (args: { sessionId: string; code: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSelectTeam?: (args: { sessionId: string; publicProviderId: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdConfirmCreate?: (args: { sessionId: string; keyName?: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdCancel?: (sessionId: string) => Promise<{ ok: true }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {
@@ -6374,6 +6445,27 @@ declare global {
         resendInvite: (args: { grantId: string }, pin: OpenProjectBinding) => Promise<LaneShareResendResult>;
         listReceived: (pin: OpenProjectBinding) => Promise<LaneShareReceivedResult>;
         leave: (args: { grantId: string }, pin: OpenProjectBinding) => Promise<LaneShareLeaveResult>;
+        /** The lane's knock link and live one-use links. */
+        links: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<LaneShareLinksResult>;
+        /** Makes (or resets) the knock link, or makes a one-use link whose address is shown only now. Person only. */
+        createLink: (
+          args: { laneId: string; kind: LaneShareLinkKind; preset?: string; endsAt?: number | null; reset?: boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareCreateLinkResult>;
+        revokeLink: (args: { linkId: string }, pin: OpenProjectBinding) => Promise<{ link: LaneShareLinkView | null }>;
+        /** Open join, more-access and wake requests for this machine's lanes. */
+        listRequests: (pin: OpenProjectBinding) => Promise<LaneShareRequestsResult>;
+        /** Person only. The machine stores the rights, then the directory approves. */
+        approveRequest: (
+          args: { requestId: string; preset?: string; rights?: unknown; endsAt?: number | null; confirmHighRisk?: boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareApproveResult>;
+        denyRequest: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ requestId: string }>;
+        laneSettings: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<LaneShareLaneSettings>;
+        setLaneSettings: (
+          args: { laneId: string; guestWake: boolean; guestWakeMinutes?: number },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareLaneSettings>;
         /** A step of a chat move (`LaneShareMoveAction`), on the pinned machine. */
         move: <T = unknown>(action: LaneShareMoveAction, args: Record<string, unknown>, pin: OpenProjectBinding) => Promise<T>;
         /** `lane_share_event` from the pinned machine, else the bound one. */
@@ -6403,7 +6495,8 @@ declare global {
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
       updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
-      updateQuitAndInstall: (options?: { resumeChats?: boolean }) => Promise<boolean>;
+      /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
+      updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;
       updateCancelAutoApply: () => Promise<boolean>;
       updateDismissInstalledNotice: () => Promise<void>;
       /** Quits and reopens ADE after the usual quit warnings. False when unavailable. */

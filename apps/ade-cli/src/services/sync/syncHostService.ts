@@ -4,6 +4,7 @@ import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 import { REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES } from "../../../../desktop/src/shared/projectIcons";
 import { readRecentHostStall } from "../runtime/hostStallRecord";
 import { onHostUpdatingChange, readHostUpdatingState } from "../runtime/hostUpdatingState";
+import { onHostGoingAwayChange, readHostGoingAwayState } from "../runtime/hostGoingAwayState";
 import {
   onProjectRootStorageWaitChange,
   readProjectRootStorageWait,
@@ -527,6 +528,36 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   // counters come from the host over `usage.getAdeStats`, which reads this
   // table locally.
   "lane_usage_tombstones",
+  // Desktop/runtime-only CRR tables with zero Swift read paths anywhere in
+  // `apps/ios/` (verified across the full iOS tree). Outbound filter only:
+  // ack watermarks still advance through filtered versions and older iOS
+  // builds stay compatible without touching CRR metadata.
+  "agent_identities",
+  "conflict_proposals",
+  "cto_flow_policies",
+  "cto_flow_policy_revisions",
+  "cto_identity_state",
+  "cursor_cloud_ingress_events",
+  "lane_branch_profiles",
+  "linear_dispatch_queue",
+  "linear_ingress_state",
+  "linear_issue_claims",
+  "linear_issue_snapshots",
+  "linear_sync_state",
+  "linear_workflow_run_steps",
+  "linear_workpads",
+  "model_picker_favorites",
+  "model_picker_recents",
+  "pack_heads",
+  "pack_versions",
+  "packs_index",
+  "phase_cards",
+  "phase_profiles",
+  "runtime_processes",
+  "test_runs",
+  "test_suites",
+  "worker_agent_revisions",
+  "worker_agent_task_sessions",
 ]);
 
 // Tables the host alone is authoritative for. `sync_cluster_state` is the
@@ -889,6 +920,7 @@ const CONCURRENT_READ_FILE_ACTIONS: ReadonlySet<string> = new Set<SyncFileReques
   "refreshGitDecorations",
   "readFile",
   "readFileRange",
+  "readHarnessArtifact",
   "gitBlame",
   "quickOpen",
   "searchText",
@@ -1934,6 +1966,7 @@ export function buildSyncHostHelloOkPayload(args: {
   const recentHostStall = readRecentHostStall();
   const storageWait = readProjectRootStorageWait();
   const updating = readHostUpdatingState();
+  const goingAway = readHostGoingAwayState();
   const actionsDigest = syncCommandRoutingDigest(actions);
   const actionsUnchanged = typeof args.knownCommandRoutingDigest === "string"
     && args.knownCommandRoutingDigest === actionsDigest;
@@ -1980,12 +2013,13 @@ export function buildSyncHostHelloOkPayload(args: {
     ...(args.projectHost ? { projectHost: args.projectHost } : {}),
     // Only while there is something to say: a device that reconnects after
     // this machine froze learns why instead of blaming its network.
-    ...(recentHostStall || storageWait || updating
+    ...(recentHostStall || storageWait || updating || goingAway
       ? {
         hostHealth: {
           ...(recentHostStall ? { lastStall: recentHostStall } : {}),
           ...(storageWait ? { storageWait } : {}),
           ...(updating ? { updating } : {}),
+          ...(goingAway ? { goingAway } : {}),
         },
       }
       : {}),
@@ -2018,6 +2052,7 @@ export function buildSyncHostHelloOkPayload(args: {
         : {}),
       openCodeInboxSteer: true as const,
       prsStackLayeredBypass: true as const,
+      rosterFocusV1: true as const,
       ...(args.macDesktopStreamEnabled
         ? {
             macDesktopStream: true as const,
@@ -2575,6 +2610,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     ?? (macDesktopService ? createMacDesktopSyncStreamFor(macDesktopService, args.logger) : null);
   const remoteCommandService = args.remoteCommandService ?? createSyncRemoteCommandService({
     attachmentUploads,
+    runtimeProjectId: args.projectId ?? null,
     db: args.db,
     productAnalyticsService: args.productAnalyticsService,
     projectRoot: args.projectRoot,
@@ -6105,6 +6141,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const payload: SyncHostHealth = {
       storageWait: readProjectRootStorageWait(),
       updating: readHostUpdatingState(),
+      goingAway: readHostGoingAwayState(),
     };
     for (const peer of peers) {
       if (!peer.authenticated || peer.ws.readyState !== WebSocket.OPEN) continue;
@@ -6113,6 +6150,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   };
   const stopStorageWaitListener = onProjectRootStorageWaitChange(broadcastHostHealth);
   const stopHostUpdatingListener = onHostUpdatingChange(broadcastHostHealth);
+  const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
    * `periodic` is the 5 s timer. It paces relay peers: a frame through the
@@ -9879,10 +9917,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         break;
       }
       case "roster_subscribe": {
+        const rosterPayload = envelope.payload as SyncRosterSubscribePayload | null;
         await rosterFanout.subscribe(
           peer,
           envelope.requestId,
-          (envelope.payload as SyncRosterSubscribePayload | null)?.sinceSeq,
+          rosterPayload?.sinceSeq,
+          rosterPayload?.focusProjectId,
         );
         break;
       }
@@ -10314,6 +10354,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       terminalStreams.releaseAll();
       stopStorageWaitListener();
       stopHostUpdatingListener();
+      stopHostGoingAwayListener();
       // Never dispose a shared listener's registry: it outlives this host and
       // still serves the next project's uploads.
       if (ownsAttachmentUploadRegistry) attachmentUploads.dispose();

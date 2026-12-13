@@ -23,6 +23,10 @@ struct SettingsProvidersPage: View {
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var logins: ProviderLoginsModel
   @StateObject private var model = SettingsEverywhereProvidersModel()
+  /// Latched once this page has mounted a live machine's provider list so a
+  /// brief WebSocket reconnect (e.g. >10 s in Safari mid-sign-in) never
+  /// replaces the list or destroys an open `ProviderSignInSheet`.
+  @State private var keepLiveProvidersMounted = false
 
   /// The id the cloud place carries: the reserved id every ADE picker uses for
   /// it, so it can never collide with a machine key.
@@ -45,10 +49,21 @@ struct SettingsProvidersPage: View {
 
   var body: some View {
     let computers = self.computers
-    // Wider than a reading column: the open Duo lays the providers out two
-    // cards across.
-    ADESettingsPage(route: .providers, maxWidth: 860) {
-      if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
+    let canShowLiveList = connected && syncService.supportsRemoteAction("ai.getStatus")
+    let showLiveList = canShowLiveList || (keepLiveProvidersMounted && syncService.hasPairedHost)
+    ADESettingsPage(route: .providers) {
+      if showLiveList {
+        if !connected {
+          ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
+        }
+        SettingsEverywhereProvidersList(
+          syncService: syncService,
+          computers: computers,
+          model: model,
+          logins: logins,
+          cloudOffered: cloudOffered
+        )
+      } else if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
         // No computer of the person's own: the providers on the cloud.
         SettingsCloudAccountProviders(syncService: syncService)
       } else if !connected {
@@ -58,19 +73,23 @@ struct SettingsProvidersPage: View {
           ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
           SettingsCloudAccountProviders(syncService: syncService)
         } else {
-          ADESettingsNotice(message: SettingsPageCopy.connectMachine)
+          ADEEmptyStateView(symbol: "desktopcomputer", title: "No computer connected", message: SettingsPageCopy.connectMachine)
         }
-      } else if !syncService.supportsRemoteAction("ai.getStatus") {
-        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       } else {
-        SettingsEverywhereProvidersList(
-          syncService: syncService,
-          computers: computers,
-          model: model,
-          logins: logins,
-          cloudOffered: cloudOffered
-        )
+        ADEEmptyStateView(symbol: "arrow.down.circle", title: "Update \(Brand.name)", message: SettingsPageCopy.updateADE(on: machine))
       }
+    }
+    .onAppear {
+      if canShowLiveList { keepLiveProvidersMounted = true }
+    }
+    .onChange(of: canShowLiveList) { _, live in
+      if live { keepLiveProvidersMounted = true }
+    }
+    .onChange(of: syncService.hasPairedHost) { _, paired in
+      if !paired { keepLiveProvidersMounted = false }
+    }
+    .onChange(of: syncService.focusedMachineKey) { _, _ in
+      keepLiveProvidersMounted = canShowLiveList
     }
     .task(id: connected) {
       guard connected else { return }
@@ -255,6 +274,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   @Published private(set) var reprobing = false
   /// The Custom harness presets the account saved. Nil while unread.
   @Published private(set) var presets: [SyncMachineInventoryPreset]?
+  @Published private(set) var presetsError: String?
   /// Per-provider account counts reported by `account.getMachineInventory`.
   @Published private(set) var inventoryProviderCounts: [String: Int] = [:]
   /// The focused computer predates `account.getMachineInventory`.
@@ -364,13 +384,22 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   /// Best effort, and silent against a host that never registered the
   /// command: the section then says where Custom providers come from.
   private func loadPresets(syncService: SyncService, generation: Int) async {
+    guard loadGeneration == generation else { return }
+    presetsError = nil
     guard syncService.supportsRemoteAction("account.getMachineInventory"),
           let key = syncService.focusedHostInventoryMachineKey else {
       if loadGeneration == generation { presetsUnsupported = true }
       return
     }
-    guard let detail = try? await syncService.fetchMachineInventory(machineKey: key),
-          loadGeneration == generation else { return }
+    let detail: SyncMachineInventoryDetail
+    do {
+      detail = try await syncService.fetchMachineInventory(machineKey: key)
+    } catch {
+      guard loadGeneration == generation, !Task.isCancelled else { return }
+      presetsError = SyncUserFacingError.message(for: error)
+      return
+    }
+    guard loadGeneration == generation else { return }
     presets = detail.presets
     if let providers = detail.providers {
       var counts: [String: Int] = [:]
@@ -686,13 +715,18 @@ struct SettingsEverywhereProvidersList: View {
     let unset = providers.filter(\.isUnset)
     let unchecked = settingsProviderUncheckedNames(providers)
 
-    // No heading: the page's own line already says "Your accounts, on every
-    // computer", and the desktop puts nothing above its grid either.
-    ADESettingsSection {
-      Group {
-        if set.isEmpty && unset.isEmpty {
-          ADESettingsRows { ADESettingsLoadingRow(title: "Checking your computers…") }
-        } else if showsGrid {
+    // The catalogue exists before any computer answers. Keep last-known
+    // sign-ins visible, but avoid a spinner for every unanswered provider.
+    let hasResults = providers.contains { $0.answeredLive > 0 || !$0.places.isEmpty }
+    let checking = providers.contains { !$0.checking.isEmpty }
+    if let computer = focused, let error = model.read(for: computer.id)?.error {
+      SettingsReadErrorCard(title: "Couldn't read the providers on \(computer.name).", message: error, retry: reload)
+    }
+    if !hasResults && checking {
+      ADELoadingStateView(title: "Checking your computers…").adeKitCard(padding: nil)
+    } else if !set.isEmpty {
+      ADESettingsSection {
+        if showsGrid {
           grid(set)
         } else {
           ADESettingsRows {
@@ -728,16 +762,9 @@ struct SettingsEverywhereProvidersList: View {
           }
         }
       }
-    } else if !unchecked.isEmpty {
+      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
+    } else if !unchecked.isEmpty && hasResults {
       ADESettingsNotice(message: settingsProviderUncheckedNote(unchecked), tone: .neutral)
-    }
-
-    if let computer = focused, let error = model.read(for: computer.id)?.error {
-      ADESettingsNotice(
-        message: "Couldn't read the providers on \(computer.name). \(error)",
-        actionTitle: "Retry",
-        action: { reload() }
-      )
     }
 
     if cloudOffered {
@@ -753,15 +780,15 @@ struct SettingsEverywhereProvidersList: View {
       }
     }
 
-    SettingsCustomProvidersSection(model: model)
-    .sheet(item: $signingIn) { provider in
-      makeProviderSignInSheet(
-        provider: provider,
-        machineName: focused?.name ?? syncService.machineDisplayName,
-        syncService: syncService,
-        onDone: { reload() }
-      )
-    }
+    SettingsCustomProvidersSection(model: model, retry: reload)
+      .sheet(item: $signingIn) { provider in
+        makeProviderSignInSheet(
+          provider: provider,
+          machineName: focused?.name ?? syncService.machineDisplayName,
+          syncService: syncService,
+          onDone: { reload() }
+        )
+      }
   }
 
   /// Two cards across, each row as tall as its taller card.
@@ -788,7 +815,7 @@ struct SettingsEverywhereProvidersList: View {
       NavigationLink { detail(provider) } label: {
         SettingsProviderEverywhereCard(provider: provider)
       }
-      .buttonStyle(ADEKitRowButtonStyle())
+      .buttonStyle(ADEPressableCardStyle())
       Spacer(minLength: 0)
       if canSignIn(provider) {
         ADESettingsHairline()
@@ -796,7 +823,7 @@ struct SettingsEverywhereProvidersList: View {
           if let line = provider.problemLine {
             Text(line.text)
               .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(line.tone.color)
+              .foregroundStyle(line.tone.textColor)
               .lineLimit(1)
               .truncationMode(.middle)
           }
@@ -996,7 +1023,7 @@ private struct SettingsProviderStateLine: View {
     if let line = provider.problemLine {
       Text(line.text)
         .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(line.tone.color)
+        .foregroundStyle(line.tone.textColor)
         .lineLimit(2)
         .fixedSize(horizontal: false, vertical: true)
     } else if provider.isUnset {
@@ -1005,13 +1032,7 @@ private struct SettingsProviderStateLine: View {
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
     } else if provider.answeredLive == 0, !provider.checking.isEmpty, provider.signedInPlaces.isEmpty {
-      HStack(spacing: 5) {
-        ProgressView().controlSize(.mini)
-        Text("Checking your computers…")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-      }
+      SettingsConnectionPill(text: "Checking your computers…", tone: .neutral)
     }
   }
 }
@@ -1027,7 +1048,7 @@ struct SettingsProviderEverywhereRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      ADEBrandTile(brand: .provider(provider.id), size: 32, dimmed: provider.isUnset)
+      ADEBrandTile(brand: .provider(provider.id), size: 36, dimmed: provider.isUnset)
       VStack(alignment: .leading, spacing: 5) {
         SettingsProviderNameLine(provider: provider)
         SettingsProviderStateLine(provider: provider)
@@ -1058,8 +1079,8 @@ struct SettingsProviderEverywhereCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .top, spacing: 10) {
-        ADEBrandTile(brand: .provider(provider.id), size: 34, dimmed: provider.isUnset)
+      HStack(alignment: .top, spacing: 12) {
+        ADEBrandTile(brand: .provider(provider.id), size: 36, dimmed: provider.isUnset)
           .padding(.top, 1)
         VStack(alignment: .leading, spacing: 3) {
           HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1226,7 +1247,7 @@ struct SettingsMachineIdentityTile: View {
 struct SettingsCloudProvidersRow: View {
   var body: some View {
     HStack(spacing: 12) {
-      SettingsMachineIdentityTile(colorKey: SettingsProvidersPage.cloudScopeId, symbol: "cloud", size: 32, isCloud: true)
+      SettingsMachineIdentityTile(colorKey: SettingsProvidersPage.cloudScopeId, symbol: "cloud", size: 36, isCloud: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(Brand.cloudName)
           .font(.system(size: 15, weight: .semibold))
@@ -1273,6 +1294,7 @@ struct SettingsCloudProvidersPage: View {
 /// the phone shows them and says where they come from.
 struct SettingsCustomProvidersSection: View {
   @ObservedObject var model: SettingsEverywhereProvidersModel
+  let retry: () -> Void
 
   var body: some View {
     ADESettingsSection(
@@ -1281,17 +1303,21 @@ struct SettingsCustomProvidersSection: View {
       symbol: "slider.horizontal.3",
       tint: .teal
     ) {
-      ADESettingsRows {
-        if let presets = model.presets, !presets.isEmpty {
+      if let error = model.presetsError {
+        SettingsReadErrorCard(title: "Couldn't load custom providers", message: error, retry: retry)
+      }
+      if let presets = model.presets, !presets.isEmpty {
+        ADESettingsRows {
           ForEach(presets) { preset in SettingsCustomProviderRow(preset: preset) }
-        } else if model.presets == nil, !model.presetsUnsupported {
-          ADESettingsLoadingRow(title: "Reading your custom providers…")
+        }
+      } else if model.presetsError == nil {
+        if model.presets == nil, !model.presetsUnsupported {
+          ADELoadingStateView(title: "Reading your custom providers…").adeKitCard(padding: nil)
         } else {
-          ADESettingsRow(
-            "None saved yet",
-            hint: "Make one in \(Brand.name) on your computer, in Settings › Providers › Custom. It saves to your account, so every machine has it.",
+          ADEEmptyStateView(
             symbol: "slider.horizontal.3",
-            tint: .teal
+            title: "None saved yet",
+            message: "Create a custom provider in \(Brand.name) on your computer under Settings › Providers › Custom. It syncs to every machine."
           )
         }
       }
@@ -1308,7 +1334,7 @@ struct SettingsCustomProviderRow: View {
     let harness = workHarnessPresetBodyLabel(preset.harness)
     let modelName = workPrettyModelNameFromId(preset.model) ?? preset.model
     HStack(spacing: 12) {
-      WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 26)
+      WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 36)
       VStack(alignment: .leading, spacing: 2) {
         Text(preset.name)
           .font(.system(size: 15, weight: .medium))
@@ -1322,10 +1348,11 @@ struct SettingsCustomProviderRow: View {
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
-      ADESettingsStatus(
+      SettingsConnectionPill(
         text: preset.bound ? "Ready" : "Needs sign-in",
         tone: preset.bound ? .ok : .warn
       )
+      .layoutPriority(2)
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
@@ -1354,6 +1381,8 @@ struct SettingsProviderDetailPage: View {
   var cloudOffered = false
   let onChanged: () -> Void
   @EnvironmentObject private var fleet: MachineFleet
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   @StateObject private var directory = ProviderAccountsMachineDirectory()
   /// Which computer's logins the Accounts section shows. Nil takes the first.
   @State private var accountsComputerId: String?
@@ -1396,7 +1425,7 @@ struct SettingsProviderDetailPage: View {
       ) {
         ADESettingsRows {
           if provider.places.isEmpty, provider.unchecked.isEmpty {
-            ADESettingsLoadingRow(title: "Checking your computers…")
+            ADELoadingStateView(title: "Checking your computers…")
           }
           ForEach(provider.places) { place in placeRow(place) }
           ForEach(provider.unchecked) { computer in uncheckedRow(computer) }
@@ -1474,7 +1503,9 @@ struct SettingsProviderDetailPage: View {
       return (provider.signsInAgain ? "Sign in again" : "Sign in needed", problem.state == .attention ? .crit : .warn, false)
     }
     if !provider.signedInPlaces.isEmpty { return ("Ready", .ok, false) }
-    if provider.answeredLive == 0 { return ("Checking…", .neutral, true) }
+    if provider.answeredLive == 0 {
+      return provider.checking.isEmpty ? ("Not checked", .warn, false) : ("Checking…", .neutral, true)
+    }
     if provider.isUnset { return ("Not set up", .neutral, false) }
     return ("No sign-in found", .warn, false)
   }
@@ -1494,7 +1525,9 @@ struct SettingsProviderDetailPage: View {
       parts.append("\(provider.signsInAgain ? "Sign in again" : "Needs sign-in") on \(problem.computer.name)")
     }
     if parts.isEmpty {
-      if provider.answeredLive == 0 { return "Checking your computers…" }
+      if provider.answeredLive == 0 {
+        return provider.checking.isEmpty ? "Re-check your computers to see sign-ins." : "Checking your computers…"
+      }
       parts.append(provider.isUnset
         ? "Not on your computers yet"
         : "No sign-in found on your computers")
@@ -1522,7 +1555,7 @@ struct SettingsProviderDetailPage: View {
       }
     } label: {
       HStack(spacing: 5) {
-        if model.reprobing {
+        if model.reprobing && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           ProgressView().controlSize(.mini)
         } else {
           Image(systemName: "arrow.clockwise")
@@ -1682,7 +1715,7 @@ struct SettingsProviderDetailPage: View {
         trailing: {
           if folds {
             Button(modelsExpanded ? "Show fewer" : "Show all \(models.count)") {
-              withAnimation(.snappy(duration: 0.22)) {
+              withAnimation(ADEMotion.animation(.snappy(duration: 0.22), reduceMotion: reduceMotion, scenePhase: scenePhase)) {
                 modelsExpanded.toggle()
                 if !modelsExpanded { modelQuery = "" }
               }
@@ -1691,11 +1724,23 @@ struct SettingsProviderDetailPage: View {
           }
         }
       ) {
-        if folds && modelsExpanded { modelSearchField }
-        ADESettingsRows {
-          ForEach(shown) { descriptor in modelRow(descriptor) }
-          if shown.isEmpty {
-            ADESettingsRow("No models match \u{201C}\(query)\u{201D}")
+        if folds && modelsExpanded {
+          SettingsConnectionSearchField(
+            placeholder: "Search \(provider.label) models", text: $modelQuery, clearLabel: "Clear the search"
+          )
+        }
+        if shown.isEmpty {
+          ADEEmptyStateView(
+            symbol: "magnifyingglass",
+            title: "No models match “\(query)”",
+            message: "Try a different model name or ID."
+          ) {
+            Button("Clear the search") { modelQuery = "" }
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        } else {
+          SettingsLazyRows(items: shown, id: \.id) { descriptor in
+            modelRow(descriptor)
           }
         }
       }
@@ -1703,32 +1748,6 @@ struct SettingsProviderDetailPage: View {
   }
 
   private static let modelsFolded = 6
-
-  private var modelSearchField: some View {
-    HStack(spacing: 8) {
-      Image(systemName: "magnifyingglass")
-        .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(ADEColor.textMuted)
-      TextField("Search \(provider.label) models", text: $modelQuery)
-        .font(.system(size: 14.5))
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .submitLabel(.search)
-      if !modelQuery.isEmpty {
-        Button {
-          modelQuery = ""
-        } label: {
-          Image(systemName: "xmark.circle.fill")
-            .foregroundStyle(ADEColor.textMuted)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear the search")
-      }
-    }
-    .padding(.horizontal, 12)
-    .frame(minHeight: 40)
-    .adeKitCard(padding: nil, radius: 12)
-  }
 
   private func modelRow(_ descriptor: SettingsAiStatus.ModelDescriptor) -> some View {
     let isDefault = descriptor.isDefault == true
@@ -1813,7 +1832,7 @@ struct SettingsProviderDetailPage: View {
       SettingsMachineIdentityTile(
         colorKey: computer.identityColorKey,
         symbol: computer.symbol,
-        size: 30,
+        size: 36,
         dimmed: !computer.isLive && computer.kind != .cloud,
         isCloud: computer.kind == .cloud
       )
@@ -1824,7 +1843,7 @@ struct SettingsProviderDetailPage: View {
           .lineLimit(1)
         Text(line.text)
           .font(.system(size: 12.5))
-          .foregroundStyle(line.tone == .ok ? ADEColor.textSecondary : line.tone.color)
+          .foregroundStyle(line.tone.textColor)
           .lineLimit(2)
           .truncationMode(.middle)
           .fixedSize(horizontal: false, vertical: true)
@@ -1895,7 +1914,7 @@ struct SettingsProviderDetailPage: View {
         // picker at the top, which is what the old machine strip was.
         if hosts.count > 1 {
           ADESettingsRows {
-            ADESettingsRow(title: "Logins on", symbol: "desktopcomputer", tint: .blue) {
+            SettingsIconRow(title: "Logins on", symbol: "desktopcomputer", tint: .blue) {
               ADEMenu {
                 ForEach(hosts, id: \.computer.id) { entry in
                   Button {
@@ -2108,6 +2127,8 @@ struct SettingsProviderHeroBanner: View {
   var dimmed = false
   var action: Action? = nil
   @State private var width: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   private var brand: SettingsProviderBrand { .of(providerId) }
   /// Room for the usage panel beside the name rather than under it.
@@ -2139,8 +2160,7 @@ struct SettingsProviderHeroBanner: View {
     .foregroundStyle(brand.ink)
     .background { SettingsProviderBannerBackground(brand: brand) }
     .clipShape(shape)
-    .overlay(shape.strokeBorder(settingsProviderHexColor(brand.accentHex, 0.30), lineWidth: 0.75))
-    .shadow(color: settingsProviderHexColor(brand.accentHex, 0.28), radius: 18, x: 0, y: 12)
+    .overlay(ADEKitRim(shape: shape, tint: brand.ink))
     .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
     .accessibilityElement(children: .contain)
   }
@@ -2157,7 +2177,6 @@ struct SettingsProviderHeroBanner: View {
               .tracking(-0.3)
               .lineLimit(2)
               .minimumScaleFactor(0.8)
-              .shadow(color: brand.lightBanner ? .clear : .black.opacity(0.22), radius: 8, y: 1)
               .accessibilityAddTraits(.isHeader)
             if preview { SettingsProviderPreviewBadge(onBanner: true, light: brand.lightBanner) }
           }
@@ -2176,7 +2195,7 @@ struct SettingsProviderHeroBanner: View {
           if let status {
             SettingsProviderHeroChip(light: brand.lightBanner) {
               HStack(spacing: 6) {
-                if status.checking {
+                if status.checking && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
                   ProgressView().controlSize(.mini).tint(brand.ink)
                 } else {
                   Circle()
@@ -2195,7 +2214,7 @@ struct SettingsProviderHeroBanner: View {
       if let summary {
         Text(summary)
           .font(.system(size: 13))
-          .opacity(0.82)
+          .opacity(0.95)
           .fixedSize(horizontal: false, vertical: true)
       }
       if let action {
@@ -2279,7 +2298,7 @@ struct SettingsProviderHeroChip<Label: View>: View {
       .font(.system(size: 11.5, weight: .semibold))
       .padding(.horizontal, 10)
       .frame(height: 25)
-      .background(light ? Color.white.opacity(0.55) : Color.white.opacity(0.16), in: Capsule(style: .continuous))
+      .background(light ? Color.white.opacity(0.68) : Color.black.opacity(0.30), in: Capsule(style: .continuous))
       .overlay(
         Capsule(style: .continuous)
           .strokeBorder(light ? Color.black.opacity(0.10) : Color.white.opacity(0.24), lineWidth: 0.75)
@@ -2289,8 +2308,7 @@ struct SettingsProviderHeroChip<Label: View>: View {
 }
 
 /// The maker's tile standing on the banner as a solid block: its side in a
-/// dark shade of the maker's color, a gloss across the face, and a shadow
-/// under it (`.ade-pv-logo3d`).
+/// dark shade of the maker's color and a gloss across the face (`.ade-pv-logo3d`).
 struct SettingsProviderStandingMark: View {
   let providerId: String
   let side: Color
@@ -2332,8 +2350,6 @@ struct SettingsProviderStandingMark: View {
       height: size + CGFloat(Self.depth) * 0.9,
       alignment: .topLeading
     )
-    .compositingGroup()
-    .shadow(color: .black.opacity(0.32), radius: 10, x: 4, y: 9)
     .saturation(dimmed ? 0.25 : 1)
     .opacity(dimmed ? 0.75 : 1)
     .accessibilityHidden(true)

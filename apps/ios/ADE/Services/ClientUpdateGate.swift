@@ -393,13 +393,17 @@ final class ClientUpdateGateStore: ObservableObject {
 
   // MARK: Reads
 
-  /// `GET /client/minimum`, public: no bearer, so a signed-out phone reads it too.
+  /// `GET /client/minimum`, public when signed out; attaches Bearer auth when
+  /// signed in so ring-scoped `latest` answers match the account's ring.
   private func readMinimum() async -> ClientMinimum? {
     guard let baseURL = AccountConfig.directoryBaseURL else { return nil }
     var request = URLRequest(url: baseURL.appendingPathComponent("client/minimum"))
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.timeoutInterval = 10
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let token = await AccountService.shared.sessionToken(), !token.isEmpty {
+      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
     do {
       let (data, response) = try await session.data(for: request)
       guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

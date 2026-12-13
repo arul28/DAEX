@@ -23,6 +23,9 @@ let laneShareToolReads: [String: [String]] = [
   "pr": ["Read the lane's pull request"],
 ]
 
+/// Tool domains with a guest viewer surface today (`LANE_SHARE_GUEST_UI_TOOL_DOMAINS`).
+let laneShareGuestUIToolDomains: Set<String> = ["diff"]
+
 let laneShareToolTitles: [String: String] = [
   "file": "Files", "git": "Git history", "diff": "Changes", "pr": "Pull request",
   "terminal": "Terminals", "built_in_browser": "Built-in browser", "ios_simulator": "iOS simulator",
@@ -50,7 +53,8 @@ let laneShareReasoningTitles: [String: String] = [
 /// The most guests one lane can have (`LANE_SHARE_MAX_GUESTS_PER_LANE`).
 let laneShareMaxGuests = 5
 
-private struct LaneShareKey: CodingKey {
+/// A coding key by name, for the lossy decoders here and in `LaneShareLinkModels.swift`.
+struct LaneShareKey: CodingKey {
   var stringValue: String
   var intValue: Int? { nil }
   init(_ string: String) { stringValue = string }
@@ -242,9 +246,10 @@ enum LaneSharePreset: String, CaseIterable, Identifiable {
 
   var title: String {
     switch self {
-    case .watch: return "Watch"
+    // The words people see, the same on the computer: View, Feedback, Collaborate.
+    case .watch: return "View"
     case .comment: return "Comment"
-    case .suggest: return "Suggest"
+    case .suggest: return "Feedback"
     case .collaborate: return "Collaborate"
     }
   }
@@ -386,9 +391,12 @@ extension LaneShareRights {
     LaneSharePreset.allCases.reversed().first { covers($0.rights) } ?? .watch
   }
 
-  /// `withLaneSharePreset`: a preset's rights; privacy and the end date stay.
+  /// `withLaneSharePreset`: a preset's rights; privacy, end date, and picked Collaborate models stay.
   func withPreset(_ preset: LaneSharePreset) -> LaneShareRights {
     var next = preset.rights
+    if preset == .collaborate, !run.models.isEmpty {
+      next.run.models = run.models
+    }
     next.privacy = privacy
     next.limits.endsAt = limits.endsAt
     return next
@@ -397,7 +405,10 @@ extension LaneShareRights {
   /// `laneShareRightsPreset`: the preset these rights match, or nil (Custom).
   var matchingPreset: LaneSharePreset? {
     let label = presetLabel
-    return withPreset(label).modesAsSet == modesAsSet ? label : nil
+    var expected = withPreset(label)
+    // Picking allowed models on Collaborate is expected so "New chat" works out of the box.
+    if label == .collaborate { expected.run.models = run.models }
+    return expected.modesAsSet == modesAsSet ? label : nil
   }
 
   /// Permission modes compared as a set: turning Ask first off and on keeps Collaborate.
@@ -484,6 +495,12 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
   var grantId: String
   var laneId: String
   var receiverEmail: String?
+  /// Their account name, once they accepted (the directory's).
+  var receiverLabel: String? = nil
+  /// A GitHub-bound invite's handle.
+  var receiverGithubLogin: String? = nil
+  /// When they were last connected (ms), for "Last seen".
+  var lastSeenAt: Double? = nil
   /// `pending`, `active`, `revoked`, `left`, `expired`, `ended`.
   var state: String
   var endsAt: Double?
@@ -510,8 +527,16 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
 
   var id: String { grantId }
 
+  /// Display name first, else email, else GitHub handle, else `fallback` (`laneShareGuestLabel`).
+  func guestLabel(fallback: String = "Guest") -> String {
+    if let label = receiverLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { return label }
+    if let email = receiverEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty { return email }
+    if let login = receiverGithubLogin?.trimmingCharacters(in: .whitespacesAndNewlines), !login.isEmpty { return "@\(login)" }
+    return fallback
+  }
+
   init(
-    grantId: String, laneId: String, receiverEmail: String?, state: String,
+    grantId: String, laneId: String, receiverEmail: String?, receiverLabel: String? = nil, state: String,
     endsAt: Double? = nil, createdAt: Double? = nil, acceptedAt: Double? = nil, inviteExpiresAt: Double? = nil,
     link: String? = nil, repoKey: String? = nil, projectLabel: String? = nil, laneLabel: String? = nil,
     preset: String? = nil, directoryRisk: LaneShareRiskLevel? = nil, machineKey: String? = nil,
@@ -521,6 +546,7 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     self.grantId = grantId
     self.laneId = laneId
     self.receiverEmail = receiverEmail
+    self.receiverLabel = receiverLabel
     self.state = state
     self.endsAt = endsAt
     self.createdAt = createdAt
@@ -557,6 +583,9 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     self.grantId = grantId
     laneId = string("laneId") ?? ""
     receiverEmail = string("receiverEmail")
+    receiverLabel = string("receiverLabel")
+    receiverGithubLogin = string("receiverGithubLogin")
+    lastSeenAt = number("lastSeenAt")
     state = string("state") ?? "unknown"
     endsAt = number("endsAt")
     createdAt = number("createdAt")
@@ -607,10 +636,14 @@ private struct LaneShareLossyEntry: Decodable {
 
 /// The directory's answer to an invite (`LaneShareInviteDirectoryBody`).
 struct LaneShareInviteDirectoryBody: Decodable, Equatable {
+  struct GrantState: Decodable, Equatable {
+    var state: String?
+  }
   var refreshed: Bool?
   var emailSent: Bool?
   var emailNotSentReason: String?
   var link: String?
+  var grant: GrantState?
 }
 
 struct LaneShareCreateResult: Decodable {
@@ -730,8 +763,8 @@ enum LaneShareQuickEnd: String, CaseIterable, Identifiable {
 
 /// A short line about the invite email of a create or re-send (`laneShareEmailNote`).
 func laneShareEmailNote(_ directory: LaneShareInviteDirectoryBody?) -> String? {
-  guard let directory, directory.emailSent == false else { return nil }
-  switch directory.emailNotSentReason {
+  guard let directory, directory.emailSent == false, let reason = directory.emailNotSentReason else { return nil }
+  switch reason {
   case "not_configured":
     return "No email went out: invite emails are not set up yet. Copy the link and send it yourself."
   case "rate_limited":

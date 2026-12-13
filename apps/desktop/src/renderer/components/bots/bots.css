@@ -423,7 +423,12 @@
 .ade-bot-setup-grid--single {
   grid-template-columns: minmax(0, 1fr);
 }
+.ade-bot-setup-card {
+  container-type: inline-size;
+}
 .ade-bot-setup-stage {
+  min-width: 0;
+  overflow: hidden;
   padding: 16px 14px 18px;
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--scout-tint, var(--color-accent)) 22%, var(--kit-panel-edge));
@@ -620,5 +625,11 @@
   .ade-bot-setup-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
+  }
+}
+@container (max-width: 590px) {
+  .ade-bot-setup-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
 }

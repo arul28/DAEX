@@ -434,11 +434,15 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
+| `POST /updates/health` | Required account bearer + `x-ade-machine-key` of a registered machine | One machine's update health check-in (`healthy`, `rolled_back`, `failed`, closed `failureReason` slug). Deduplicated per machine; a failing check-in runs the auto-brake at once. |
+| `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
+| `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
+| `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -447,6 +451,57 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
+- **Health check-ins, auto-brake and auto-promotion** (migration
+  `0120_update_health_rollout_policies.sql`, `src/updates/healthReports.ts`,
+  `src/updates/rolloutGuard.ts`):
+  - `update_health_reports` keeps one row per machine per
+    `(app, track, version, platform)`; `machine_hash` is SHA-256 of
+    `(app, account, machine key)` made on the server, and `ring_name` is the
+    account's ring read on the server. Only machines the version was served
+    to (`in_audience`: their ring's full-update pin or layer offer, or
+    `default`'s when the ring pins nothing for the platform; when neither
+    pins it, the version GitHub currently serves on that track; a late
+    report counts while the version is still pinned somewhere and the ring
+    has since moved past it) drive the brake and promotion; others show as `outsideAudience`. A crash-looping machine
+    counts once. A failure sticks over a later `healthy` (which only sets `recovered`).
+    `failure_reason` is a closed slug (anything else is stored as `other`);
+    the wire lists live in `apps/desktop/src/shared/updateHealth.ts`. The
+    version must belong to the reported track. The host only counts machines
+    registered to the account (`machines`), and one account may touch 50 rows
+    an hour (429 after). Rows not touched for 30 days are pruned (cron minute
+    23, 500 a tick).
+  - `update_rollout_policies` (per `(app, track)`) starts **observe-only**:
+    `auto_brake_enabled = 0`, `auto_promote_enabled = 0`. Defaults: brake at
+    `>= 2` failing accounts and `>= 10%` of the accounts that reported the
+    version on one platform (distinct accounts, so one account cannot trip it
+    by registering machines; `brake_founder_single_failure` trips on any
+    failing machine of the owner-assigned founder ring); promote `founder ->
+    friends` at 2 healthy founder machines after a 2 h soak and `friends ->
+    default` at 5 healthy friends machines after 6 h, with zero failing
+    machines anywhere for that version.
+  - **Auto-brake**: when on and tripped, revokes the version on that platform
+    (`revoked_releases`, reason `auto_brake:<failing>/<total accounts>_failed_on_<platform>`)
+    and records it in `update_auto_brakes`, in one batch. Only versions pinned
+    in a ring of that track (`unpinned` otherwise); the cron sweeps every
+    pinned version. Never twice for the same count; while revoked the ledger
+    follows the count, so a revocation the owner removed (the brake's, or the
+    owner's own, recorded as `owner_revoked:`) stays removed until a new
+    account fails. Ledger rows are pruned with the check-ins. Observe mode reports
+    `would_trip` and writes nothing.
+  - **Auto-promotion** runs at cron minute 3 of every ten (only for policies
+    with a switch on) and on `evaluate-rollouts`. It never promotes a halted,
+    revoked or auto-braked version, never backwards, never into an unpinned
+    `default` (that ring follows GitHub). Into `default` it copies only the
+    platforms `default` already pins; into another ring the source must pin
+    every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
+    (refusing if the source pin or a halt changed since the checks), which
+    drops layer offers, so `default` never gets one. The healthy count is
+    across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
+    `ready_to_promote`.
+  - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
+    `policy --track beta --auto-brake on --auto-promote on ...`, and
+    `evaluate --track beta [--apply]`; `status` shows the policy and
+    auto-brake alerts.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
   accept optional `runningVersion`, stored on `machines.running_version`.
 - **DAEX Cloud safe return & `/booted` health:** `cloud/updates.ts` reads
@@ -614,7 +669,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -774,7 +829,13 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
   `build.upload_url|start|status|logs|install` build the brain's packed source
-  (or a prebuilt `.app`) on Revyl's runners into the workspace's app.
+  (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
+  Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
+  register a prebuilt `.app` by its content digest with no runner. A new
+  app counts against 50 different apps an account a UTC day
+  (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
+  that day counts once (up to 3 upload sessions), a session registers only
+  its own digest, and a digest lookup never counts.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -1174,11 +1235,12 @@ answer `free_models_off`.
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
 serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity's capacity refuses, or an older yes's, gets the
+`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
-stretch), any refusal there sends the call on to Gravity; after Gravity's
-capacity refused the call, only a refusal of the request itself (400, 413,
-422) reaches the person. A call it never answered counts nowhere. Configuration: the
+stretch), any refusal there sends the call on to Gravity; after Gravity
+couldn't answer the call (its capacity, a call still uncovered after the
+server's card request, unreachable, or a 5xx), only a refusal of the request
+itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`
@@ -1241,7 +1303,7 @@ The machine side is `apps/desktop/src/main/services/usage/spendCapAccount.ts`.
 
 One account (the giver) gives another account (the receiver) limited access
 to one lane on one of the giver's machines (`src/laneShares/routes.ts`,
-migrations 0023–0025, shapes in `src/laneShares/contract.ts`). This Worker is
+migrations 0023–0025 and 0113, shapes in `src/laneShares/contract.ts`). This Worker is
 only the index and the revocation list. It holds no detailed rights, and a
 grant here never opens a machine: the host keeps the rights and redeems the
 guest's ticket on each guest connection. A guest's account token goes only to
@@ -1290,7 +1352,12 @@ the owner, so the host turns off each interpretation it does for the owner:
 
 - Every route takes the account bearer and checks the caller against the row.
   A pending invite matches only an address Clerk VERIFIED for the caller, read
-  on each call with `CLERK_SECRET_KEY` (without it, invitee routes answer 503).
+  via `CLERK_SECRET_KEY` behind a short-TTL D1 cache (`lane_share_clerk_cache`,
+  migration 0113, updated by Clerk `user.created`/`user.updated` webhooks;
+  open/accept re-check live on cache miss; without `CLERK_SECRET_KEY`, invitee
+  routes answer 503).
+- A share-back (`shareBackOf`) resolves the other party directly from the active
+  grant's user ID server-side without probing caller-supplied emails.
 - A grant the caller may not see answers 404, as an unknown id does.
 - At most 5 guests (pending and active) per lane. An invite lasts 24 h. A
   second invite to the same address refreshes the pending one.
@@ -1308,7 +1375,9 @@ the owner, so the host turns off each interpretation it does for the owner:
   at accept, `receiver_label`). The host drops a cached grant not in the list
   and uses only this name as the guest's author. `closed` lists final grants.
 - `POST /lane-shares/:id/connect` gives the receiver of an ACTIVE grant the
-  relay address (`wss://…/connect/<machineKey>`, never LAN or tailnet), the
+  relay address (sealed as `wss://…/connect/g1.<token>` when
+  `GUEST_RELAY_ADMISSION_SECRET` is configured so guests never learn the raw
+  `machineKey`, else `wss://…/connect/<machineKey>`, never LAN or tailnet), the
   host's last report, and a one-use ticket bound to the guest's DPoP key
   (`dpopThumbprint`). The giver gets 404; a closed grant 410. The ticket is 32
   random bytes, lives 2 minutes, is stored as a hash, and a grant mints at most
@@ -1316,12 +1385,57 @@ the owner, so the host turns off each interpretation it does for the owner:
 - `POST /lane-shares/host/redeem` (a giver's machine only, no browser Origin)
   spends the ticket in one conditional UPDATE and answers the receiver, lane,
   DPoP key and the grant list. Every failure is the same 404. The host admits
-  only a hello signed by that key.
-- A revoked guest still knows the relay address, but the host drops a hello
-  without a valid ticket and DPoP proof before it calls the directory.
+  only a hello signed by that key. `POST /lane-shares/host` supports conditional
+  `sinceEtag` polling (returning `notModified: true` when no grant changed or
+  expired).
+- With `GUEST_RELAY_ADMISSION_SECRET` configured, expired tokens (2-minute TTL)
+  are rejected at the relay edge before reaching the Durable Object, and a
+  revoked guest cannot mint new tokens (while any in-window token is still
+  refused at host ticket redemption); without it, the host drops a hello without
+  a valid ticket and DPoP proof before calling the directory.
 - Clerk `user.deleted` closes every live grant given by or to the account.
 - The cron writes the clock-derived states, deletes rows closed 90 days ago,
   budget rows older than a week and tickets older than an hour.
+
+### Share links, join requests and guest wakes
+
+Routes and shapes: `src/laneShares/linksContract.ts` (migration 0114);
+handlers: `src/laneShares/links.ts`.
+
+- **No grant without the owner.** A knock link (`lk_` + 32 hex, one per lane,
+  reusable; a reset makes a new id and the old one stops) only lets a signed-in
+  account ask to join. A one-use link (`lo_` + 43 base64url, only its SHA-256
+  kept, shown once, 24 h, at most 5 live per lane) gives its preset to the
+  first account that opens it; its rights were stored on the owner's machine
+  when it was made. Visiting a link shows the owner's name, the lane label and
+  the role, never the machine or the rights.
+- **Requests** (`lr_` + 32 hex) are `join`, `upgrade` (a guest asks for a
+  bigger role, through its grant) or `wake`. 20 asks per account per UTC day,
+  20 open per lane, a 280-character note, a 24 h wait after a deny for the
+  same ask, and an unanswered request closes after 7 days. The owner sees the
+  requester's name, verified address and GitHub login from Clerk.
+- **Approve** goes through the lane's machine (`approve` needs the caller's
+  `machineKey`): that machine stores the rights first, then the directory makes
+  or changes the grant (`origin: "request"`, also for an ask made through a
+  knock link). `origin: "link"` is a one-time link claimed with no approve. An
+  upgrade that finds the guest gone, or a wake for a guest who left, answers
+  `410`; a wake the cloud refused stays open to approve again. A `wake` stores no
+  rights and its lane's computer is the one asleep: `?machineKey=` lists every
+  wake ask of the account, and any machine of the owner may approve one.
+  Deny needs no machine.
+- **GitHub-bound invites** (`receiverGithub: { id, login }` on
+  `POST /lane-shares`, no `receiverEmail`): stored as `github:<id>`. Only an
+  account Clerk VERIFIED for that GitHub id can open or accept it; no email is
+  sent (the owner sends the link). Grants bound to an account with no address
+  to show (`account:<userId>`, from a link, a request or a share-back) show
+  `receiverEmail: ""`.
+- **Guest wake** (`POST /lane-shares/:grantId/wake`): only for a lane on a
+  DAEX Cloud computer whose owner turned on "Guests can wake" (lane settings,
+  default 120 minutes a UTC day, at most 12 h, at most 12 wakes a day per
+  lane). Otherwise it files a `wake` request for the owner. A lane on a
+  personal computer answers `not_cloud`.
+- **Account deletion** closes the account's links and open requests with its
+  grants.
 
 ### Moving a chat to the other person
 
@@ -1458,8 +1572,14 @@ with the secret `CLERK_WEBHOOK_SIGNING_SECRET`). `user.created` and
 `user.deleted` send one PostHog event each, `ade_signed_up` or
 `ade_account_deleted`, with the secret-free project token
 `POSTHOG_PROJECT_TOKEN`. `session.revoked` and `session.removed` clean up
-device OAuth grants associated with that Clerk session. Subscribe the Clerk
-webhook endpoint to all five event types. The event uuid comes from the Clerk
+device OAuth grants associated with that Clerk session. The minute cron also
+reads each such session from Clerk's Backend API (`GET /v1/sessions/:id`,
+`CLERK_SECRET_KEY`) every 6 hours while it is open, and a revoked or removed
+session (or one Clerk no longer has, for a user that still exists) gets the
+same cleanup, so the result does not depend on the delivery
+(`clerk_session_checks`, migration 0115). An ended or expired session leaves
+the grant alone. Subscribe the Clerk webhook endpoint to all five event types.
+The event uuid comes from the Clerk
 user id, so
 a retry, or the weekly backfill, never makes a second copy. An account whose
 Clerk private or public metadata holds `ade_internal: true` (tests, smoke

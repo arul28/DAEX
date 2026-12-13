@@ -12,10 +12,17 @@ import "../../desktop/src/shared/envAliasesInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 // Then: bootstrap is loaded only on demand, and this flag must not wait for it.
 import "./lib/packagedRuntimeFlag";
+import {
+  asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, BUNDLED_VERSION, buildInitializeParams, PLACEHOLDER_VERSION,
+  proofCallerRootArgs, PROTOCOL_VERSION, resolveCliPathArg, VERSION,
+} from "./lib/cliRequest";
+export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
+import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
@@ -81,11 +88,13 @@ import {
   extractMachineTargeting,
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
+  wordIndexOutsideFreeText,
   formatMachineFanOut,
   formatMachinesRoster,
   isCloudLaneMachineSelector,
   isMachineFanOutResult,
   locateChatOnOtherMachines,
+  otherMachinesForRefusalHint,
   runCloudLaneLaunch,
   withMachineColumns,
 } from "./cliMachineTargeting";
@@ -96,13 +105,47 @@ import {
   describeUnasked,
   formatChatLocate,
   locateChatOnAccount,
+  routedFromForeignChatId,
   routedToLocation,
   routedToScout,
   restingCloudChatLocation,
+  linkOwnershipForMatches,
   type ChatLocateReport,
 } from "./cliChatLocate";
-import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
-import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand } from "./cliCloudIphone";
+// Lazy loaders for heavy CLI-only subcommand modules so `cli.cjs serve` (DAEX Brain)
+// skips evaluating them at startup.
+let cliDevicesModPromise: Promise<typeof import("./cliDevices")> | null = null;
+function loadCliDevices(): Promise<typeof import("./cliDevices")> {
+  return (cliDevicesModPromise ??= import("./cliDevices").catch((error: unknown) => {
+    cliDevicesModPromise = null;
+    throw error;
+  }));
+}
+let cliCloudIphoneModPromise: Promise<typeof import("./cliCloudIphone")> | null = null;
+function loadCliCloudIphone(): Promise<typeof import("./cliCloudIphone")> {
+  return (cliCloudIphoneModPromise ??= import("./cliCloudIphone").catch((error: unknown) => {
+    cliCloudIphoneModPromise = null;
+    throw error;
+  }));
+}
+let proofPublishMod: typeof import("./proofPublish") | null = null;
+let proofPublishModPromise: Promise<typeof import("./proofPublish")> | null = null;
+async function loadProofPublish(): Promise<typeof import("./proofPublish")> {
+  if (proofPublishMod) return proofPublishMod;
+  const pending = (proofPublishModPromise ??= import("./proofPublish").catch((error: unknown) => {
+    proofPublishModPromise = null;
+    throw error;
+  }));
+  proofPublishMod = await pending;
+  return proofPublishMod;
+}
+function requireLoadedProofPublish(): typeof import("./proofPublish") {
+  if (!proofPublishMod) {
+    throw new Error("Proof publish module was not loaded before execution.");
+  }
+  return proofPublishMod;
+}
+import { assertAppleReleasePlatform, formatAppleReleaseText, parseAppleReleaseFlags } from "./cliAppleRelease";
 import {
   isNoneValue,
   linearLookupNeeds,
@@ -120,7 +163,7 @@ import { buildGithubIssuePlan } from "./cliGithubIssue";
 import { buildJiraPlan } from "./cliJira";
 import { decodeTerminalInputEscapes } from "./terminalInputEscapes";
 import { buildIssuePlan } from "./cliIssue";
-import { buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec } from "./cliPasswords";
+import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec, secretsExecExitCode, secretsExecRawOutput } from "./cliPasswords";
 import { buildAppsPlan, buildMacAppPlan, runAppsMcpStdio } from "./cliApps";
 import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerbs";
 import fs from "node:fs";
@@ -135,6 +178,12 @@ import {
 } from "../../desktop/src/main/services/chat/sdkWorkerProcess";
 import { PROXY_HEALTH_PROBE_COMMAND, probeProxyHealthOnce } from "./services/proxy/cliProxyApiSupervisor";
 import { computeRuntimeBuildHash, computeRuntimeBuildStamp } from "./services/runtime/runtimeBuildIdentity";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  brainBootLayerRuntime,
+  resolveLayerRuntime,
+} from "../../desktop/src/main/services/shared/layers";
 import YAML from "yaml";
 import {
   CURSOR_CLOUD_HELP,
@@ -145,12 +194,10 @@ import {
   CliDeeplinkUsageError,
   openUrlViaOs,
   runDeeplinkCommandAsync,
+  type DeeplinkOwnershipHint,
   type LinkEnvelopeContext,
 } from "./commands/deeplinks";
-import {
-  CliSkillUsageError,
-  runSkillCommand,
-} from "./commands/skill";
+// `./commands/skill` and `./commands/reportIssue` are loaded lazily inside their command handlers.
 import {
   readInstalledDesktopVersion,
   resolveDefaultDesktopAppName,
@@ -158,15 +205,7 @@ import {
   type DoctorRow,
 } from "./commands/doctor";
 import { formatProxyStatus } from "./commands/proxy";
-import {
-  buildCliDiagnosticReport,
-  buildReportIssuePayload,
-  describeDiagnosticUpload,
-  openPublicIssue,
-  publicIssueUrlForSend,
-  saveDiagnosticReportCopy,
-  sendDiagnosticReport,
-} from "./commands/reportIssue";
+
 import {
   formatTriageText,
   parseTriageProviderName,
@@ -188,6 +227,8 @@ import {
 import { DEMO_STEP_MAX_CHARS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
 import { SCENE_PREVIEW_WIDTH } from "../../desktop/src/shared/scenePreview";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
+import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
@@ -215,6 +256,8 @@ import {
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
 import { initBrainSentry } from "./sentry/initBrain";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
+import { callerSignal, treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
+import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
@@ -270,16 +313,10 @@ import { buildWebClientPairUrl, withSiteAttributionHop, withWebSignInSurface } f
 import { abbreviatePathTail } from "../../desktop/src/shared/pathDisplay";
 import { isUuid } from "../../desktop/src/shared/uuid";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import {
-  publishProofIntoPullRequestBody,
-  publishProofToPullRequest,
-  readPullRequestBody,
-  resolveProofUploadPlan,
-  uploadArtifactsForHostedPrProof,
-  uploadProofFileToDaexCloud,
-  type HostedPrProofUploader,
-  type ProofPublishResult,
-  type ProofUploadPlan,
+import type {
+  HostedPrProofUploader,
+  ProofPublishResult,
+  ProofUploadPlan,
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
@@ -305,7 +342,9 @@ import {
 } from "../../desktop/src/shared/machinePresence";
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
-import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
+import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
@@ -424,6 +463,8 @@ import {
   IOS_SIMULATOR_NO_BUILDABLE_TARGET_CODE,
   IOS_SIMULATOR_OUT_PATH_OUTSIDE_ROOT_CODE,
   APPLE_DEVICE_ALREADY_RECORDING_CODE,
+  APPLE_NO_INSTALLED_SIMULATORS_CODE,
+  APPLE_RUNTIME_NOT_INSTALLED_CODE,
   IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE,
   IOS_SIMULATOR_PRIVACY_SERVICES,
   IOS_SIMULATOR_TARGET_ROOT_MISMATCH_CODE,
@@ -462,7 +503,14 @@ import {
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
-import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
+import {
+  clipTurnUsageText,
+  formatTurnUsageShare,
+  turnUsageRowRole,
+  turnUsageRowTokens,
+  turnUsageSessionLabel,
+  turnUsageTokenSplit,
+} from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -499,6 +547,7 @@ import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/lin
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
+import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -586,6 +635,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
+import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
   generateRpcAuthToken,
@@ -695,9 +745,34 @@ import {
   formatAppleLease,
   formatAppleTests,
   formatAppleWindow,
+  formatAppleScaffoldText,
+  formatExpoPreviewText,
+  formatExpoSkillsText,
   shapeAppleLeaseAnswer,
   xcodeGenNote,
 } from "./cliAppleFormat";
+import {
+  applePlanHelpText,
+  extractApplePlanSubArgs,
+  formatApplePlanText,
+  isApplePlanCommand,
+  parseApplePlanArgs,
+  applePlanActionArgs,
+  applePlanExitCode,
+  stripApplePlanMachineFlags,
+} from "./cliApplePlan";
+import {
+  formatApplePhysicalDevicesText,
+  formatApplePhysicalRunText,
+  tryBuildApplePhysicalDevicePlan,
+} from "./cliAppleDevice";
+import {
+  formatAppleShareCrashesText,
+  formatAppleShareDryRunText,
+  formatAppleShareRevokeText,
+  formatAppleShareText,
+  tryBuildAppleSharePlan,
+} from "./cliAppleShare";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -860,7 +935,7 @@ import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/s
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
-import { CLEANUP_ADE_TOOLS, isAdeToolWrite } from "./adeToolAccess";
+import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -888,11 +963,11 @@ import {
   dropLiveTurnProjectsAfterCrash,
   enableLiveTurnProjectsRecord,
   noteBrainStopIntent,
-  noteLiveTurnProjectOpening,
   recordPlannedBrainStop,
-  settleLiveTurnProjectAfterCrash,
   takeLiveTurnProjectsFromStoppedBrains,
 } from "../../desktop/src/main/services/runtime/liveTurnProjects";
+import { openLiveTurnScopesAfterStop } from "./services/runtime/liveTurnProjectsOpen";
+import { isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../desktop/src/shared/chatAutoResume";
 import type { UpdateRequestedBy } from "../../desktop/src/shared/types/remoteRuntime";
 import {
@@ -901,7 +976,7 @@ import {
   resolveBrainLoopWatchdogThresholdMs,
   startBrainLoopWatchdog,
 } from "./services/runtime/brainLoopWatchdog";
-import { primeMachineUpdateBlock } from "./lib/hostUpdateFacts";
+import { primeMachineAutomaticInstall, primeMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { createBrainStallProfiler, type BrainStallProfiler } from "./services/runtime/brainStallProfiler";
 import { recordHostStall } from "./services/runtime/hostStallRecord";
 import { installSyncFsCallTracker, isStallCapablePath } from "./services/runtime/syncFsCallTracker";
@@ -925,7 +1000,7 @@ import { DOCTOR_HELP, SETTINGS_HELP, STATUS_HELP, SYNC_HELP } from "./help/syste
 import { createHelpCatalog, filterHelpTextForScope } from "./help/catalog";
 import { remoteCommandAvailability } from "./services/remoteMcp/remoteMcpCommandPolicy";
 import { runMcpStdioBridge } from "./cliMcpBridge";
-import { isSyntheticCallerId, syntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
+import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { formatProofDuration, hasDrawerOwner, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 
@@ -975,6 +1050,8 @@ export type GlobalOptions = {
    * flags are tracked separately.
    */
   json: boolean;
+  /** Both `--json` and `--text` were passed (the last one wins, except where a command refuses the pair). */
+  outputConflict?: boolean;
   timeoutMs: number;
   /**
    * Run the command on another machine on the account (`--machine <name>`).
@@ -1182,9 +1259,20 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-release"
   | "apple-lease"
   | "apple-install"
+  | "apple-physical-devices"
+  | "apple-physical-run"
+  | "apple-share"
+  | "apple-share-crashes"
+  | "apple-share-dry-run"
+  | "apple-share-revoke"
+  | "apple-scaffold"
+  | "expo-preview"
+  | "expo-skills"
   | "apple-window"
+  | "apple-plan"
   | "ios-sim-snapshot"
   | "ios-sim-selection"
   | "ios-sim-preview"
@@ -1445,6 +1533,13 @@ export type CliPlan =
        */
       exitCodeFromResult?: (result: unknown) => number;
       /**
+       * Print the result as plain streams in every output mode: `stdout` on
+       * stdout as is (no JSON, no added newline), `stderr` on stderr
+       * (`ade secrets exec --raw`). The exit code still comes from
+       * `exitCodeFromResult`.
+       */
+      rawOutput?: (result: unknown) => { stdout: string; stderr: string };
+      /**
        * After the call, run `plan` every `intervalMs` until `done` says the
        * result is final, and print each new `progress` line to stderr
        * (`ade android sdk install --wait`). The last result is the command's.
@@ -1491,7 +1586,8 @@ export type CliPlan =
        * The text a PR command sent, and the PR it named, for the notes the
        * summary prints for the reader. `ref` is absent for a PR being made.
        */
-      prText?: { body: string; ref?: string | null };
+      /** `labels`: what `prs create --label` asked for, so a brain that ignored them is caught. */
+      prText?: { body: string; ref?: string | null; labels?: string[] };
       /**
        * Run a recovery step and re-execute the plan once, when the first result
        * says the command cannot succeed without it. Returning false leaves the
@@ -1512,9 +1608,11 @@ export type CliPlan =
   | { kind: "runtime"; rest: string[] }
   | { kind: "brain"; rest: string[] }
   | { kind: "tools"; rest: string[] }
+  | { kind: "asc"; rest: string[] }
   | { kind: "setup"; rest: string[] }
   | { kind: "connect"; rest: string[] }
   | { kind: "doctor"; online: boolean }
+  | MachineHealthPlan
   | { kind: "report-issue"; open: boolean; send: boolean }
   | {
     kind: "reset";
@@ -1589,6 +1687,13 @@ export type CliConnection = {
 export class CliUsageError extends Error {}
 
 /**
+ * The brain does not have this folder as a project and was asked only to look
+ * it up (`requireRegistered`). Never retried on an in-process runtime, which
+ * would make the folder a project anyway.
+ */
+export class CliProjectNotRegisteredError extends CliUsageError {}
+
+/**
  * Re-dress an error a shared validator threw as the usage error the CLI answers
  * with, so a rule enforced by `@ade/shared` reads like every other usage error.
  * Anything that is not an `Error` carries no message worth showing and is a
@@ -1602,10 +1707,13 @@ export function asCliUsageError(error: unknown): CliUsageError {
 
 export class CliToolError extends Error {
   details: unknown;
+  /** The details go to stdout, not stderr: a caller that captures only stdout still reads the failure. */
+  detailsOnStdout: boolean;
 
-  constructor(message: string, details: unknown) {
+  constructor(message: string, details: unknown, options: { detailsOnStdout?: boolean } = {}) {
     super(message);
     this.details = details;
+    this.detailsOnStdout = options.detailsOnStdout === true;
   }
 }
 
@@ -1626,17 +1734,6 @@ type ReadinessCheck = {
   details?: JsonObject;
 };
 
-declare const __ADE_VERSION__: string | undefined;
-
-const BUNDLED_VERSION =
-  typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__.trim() : "";
-const ENV_VERSION = process.env.ADE_CLI_VERSION?.trim() ?? "";
-const VERSION =
-  BUNDLED_VERSION && BUNDLED_VERSION !== "0.0.0"
-    ? BUNDLED_VERSION
-    : ENV_VERSION || BUNDLED_VERSION || "0.0.0";
-const PLACEHOLDER_VERSION = "0.0.0";
-const PROTOCOL_VERSION = "2025-06-18";
 const SOURCE_FALLBACK_ENV = "ADE_CLI_SOURCE_FALLBACK_ACTIVE";
 const CLI_ENTRY_PATH =
   typeof process.argv[1] === "string" ? path.resolve(process.argv[1]) : "";
@@ -1865,6 +1962,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the ${BRAND.NAME} brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to ${BRAND.NAME} privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1932,7 +2030,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex code --site <host>                         A site's current sign-in code
     $ daex messages recent | send                     The person's texts, on their Mac
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
-    $ daex integrations status | connect <provider>   See and connect GitHub, Linear and Jira
+    $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
+    $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
@@ -2509,6 +2608,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --query <text>         Search issue titles and descriptions.
     --limit <count>        Limit list results (default 25, maximum 100).
     --body-file <path>     Read a comment or issue description from a file.
+    --allow-public         Comment on a Linear issue synced to GitHub (the comment posts there too).
 `,
   github: `${ADE_BANNER}
   ${BRAND.NAME} GitHub
@@ -2989,6 +3089,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     More rights: the share sheet in the ${BRAND.NAME} app
     $ daex lanes share --lane <lane> --remove <email|grant id>
                                                     Stop a share of this lane
+    $ daex lanes share --lane <lane> --requests --text
+                                                    Open asks to join, for more access or to wake (read only)
+    $ daex lanes share --lane <lane> --link --text  The lane's share link, when it has one (read only)
     $ daex lanes actions --text                     List callable lane service methods
 `,
   git: `${ADE_BANNER}
@@ -3092,11 +3195,14 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs show <pr> --text                     One PR: state, branch, checks and reviews
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + ${BRAND.NAME} URLs
+                                                    --lane takes the lane's id or name; inside a lane it defaults to it
     $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes
+    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs create --lane <lane> --label ready --label ship
+                                                    Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
     $ daex prs create --lane <lane> --no-daex-link  Omit the "Open in ${BRAND.NAME}" footer for this PR (--daex-link forces it on)
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
@@ -3136,7 +3242,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a ${BRAND.NAME} PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
-    $ daex prs labels set <pr> ready-to-merge       Replace labels
+    $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
+    $ daex prs labels set <pr> ready-to-merge       Replace every label
     $ daex prs assignees <pr> --add alice --remove bob
                                                     Add or remove assignees; anyone not named is kept
     $ daex prs reviewers request <pr> alice bob     Request reviewers
@@ -3524,20 +3631,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat scheduled-work pause <session>       Pause this agent session's durable wakeups/cron/loops
-    $ daex chat scheduled-work resume <session>      Re-arm them
-    $ daex chat scheduled-work status <session>      Inspect pause state + next armed wake (resume to re-arm)
-    $ daex chat scheduled-work list [session]        List durable jobs (--all includes recent history)
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
-                                                    Relative one-shot; supports s, m, h, d, w
-    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
-                                                    Absolute one-shot; offset or Z is required
-    $ daex chat scheduled-work create --cron "<expr>" --prompt "<text>" [--once]
-                                                    Cron uses the brain machine's local timezone
-                                                    Optional: --reason "<text>" --session <id>
-    $ daex chat scheduled-work cancel <session> <id>  Cancel one job; Claude crons also request CronDelete
-                                                    <session> is the chat that owns the job (first), <id> the job id;
-                                                    also --session <s> --id <id>. Inside a chat, 'cancel <id>' is enough.
+                                                    Wake a chat later; also list, cancel, status, pause, resume
+                                                    (daex chat scheduled-work --help)
     $ daex new chat --mode cli --lane <lane> --provider claude --model claude-opus-5-5 --parent <session> --type subagent --reasoning-effort ultracode --prompt "fix"
                                                     Start a tracked provider CLI session
     $ daex chat attach-linear-issue <session> --issue-id ENG-431
@@ -3735,6 +3831,41 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                        --approve-session or --deny press Claude Code's, Codex's or
                        Cursor's own key; other CLIs are answered in the terminal.
 `,
+  "prs labels": `${ADE_BANNER}
+  PR labels
+
+    $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the ones already there
+    $ daex prs labels add <pr> bug,ui --label p1    Several: words, a,b, or --label (repeatable)
+    $ daex prs labels set <pr> ready-to-merge       Replace every label with these
+    $ daex prs labels set <pr> --clear              Remove every label
+    $ daex prs create --lane <lane> --label ready   Label a new PR
+
+  <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL. Prefer add: set
+  drops labels another tool or person just added.
+`,
+  "chat scheduled-work": `${ADE_BANNER}
+  Scheduled work: wake a chat later
+
+  Durable: survives restarts and runs on the brain machine. Inside a chat the
+  session defaults to that chat ($DAEX_CHAT_SESSION_ID); outside one, pass
+  --session <id>. A chat can create or cancel only its own jobs.
+
+    $ daex chat scheduled-work create --in 12m --prompt "<text>"
+                                                    One-shot after s, m, h, d or w
+    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
+                                                    One-shot at a time (offset or Z required)
+    $ daex chat scheduled-work create --cron "*/30 * * * *" --prompt "<text>" [--once]
+                                                    Repeats in the brain machine's timezone
+                                                    Optional: --reason "<text>"
+    $ daex chat scheduled-work list [session] [--all]
+                                                    Jobs (--all adds finished ones); shows each id
+    $ daex chat scheduled-work cancel <id>           Cancel one of this chat's jobs (Claude crons
+                                                    also request CronDelete)
+    $ daex chat scheduled-work cancel <session> <id> Or name the chat (also --session <s> --id <id>)
+    $ daex chat scheduled-work status <session>      Pause state and the next armed wake
+    $ daex chat scheduled-work pause|resume <session>
+                                                    Pause a chat's wakeups, crons and loops, or re-arm them
+`,
   "chat recover": `${ADE_BANNER}
   Chat recovery
 
@@ -3810,8 +3941,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Can fall FROM: Claude, Codex, Cursor, OpenCode, Copilot, Droid, Antigravity.
   Pi, Muse, Qwen, Kimi, Grok and Devin report no usage limit: a chain can fall
   TO them, not past them. On the CTO's chat, steps must be Claude, Codex,
-  Cursor, OpenCode or Copilot models (the CTO runs only there). Not for
-  subagents, side chats, or provider CLIs in a terminal.
+  Cursor, OpenCode or Copilot models (the CTO runs only there). A chat that
+  reports back to another chat carries its own chain. Not for side chats or
+  provider CLIs in a terminal.
 `,
   "chat resolve-unprocessed": `${ADE_BANNER}
   Resolve an unprocessed chat message
@@ -3901,6 +4033,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat group "<group-name-or-id>" [--session <id>] [--icon <icon>] [--color <color>]
     $ daex chat group --clear [--session <id>]
 
+  On another machine: add --machine <name> to any groups command (or chat group).
+  A name that machine lacks reuses this machine's group id, so both stay one group.
+    $ daex groups list --machine <name> --text
+    $ daex groups add "<group-name>" <session-id> --machine <name>
+
   Colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb)
   Icons:  ${WORK_GROUP_ICON_KEYS.join(", ")}
 `,
@@ -3978,8 +4115,28 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
+  // `daex expo` is `daex apple` in Expo's words (see expoArgsAsApple).
+  "expo": IOS_SIMULATOR_SUBCOMMAND_HELP.expo!,
   "apple": `${ADE_BANNER}
   Apple Development
+
+  Plan first. Planning never starts a phone or uploads. Save a choice only when asked.
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--path <dir>] [--ask]
+    $ daex apple devices --physical              Check USB and Wi-Fi iPhones and setup hints
+    $ daex apple launch --here                   Use this Mac once without changing the chat default
+    $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
+    $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+
+  Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple extend --minutes 5 --machine cloud
+    $ daex apple network --limit 20 --machine cloud
+    $ daex apple a11y-audit --machine cloud
+    $ daex apple a11y-settings get --machine cloud
+    $ daex apple device-state list --machine cloud
+    $ daex apple control storekit <file> --machine cloud
+    $ daex apple screenshot --machine cloud      Verify the app and screen first
+    $ daex apple record start --machine cloud    Begin recording the selected phone
+    $ daex apple record stop --machine cloud     Finish on the same target and slot
 
   Apple device commands build, launch, stream, inspect, and control a per-lane
   iOS simulator through ${BRAND.NAME}'s vendored helper. \`daex ios-sim\` is a deprecated
@@ -3993,7 +4150,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Every rooted subcommand builds and captures in the lane worktree: an explicit
   --project-root wins, else --lane/ADE_LANE_ID, else the worktree the shell is
-  in. Pass --project-root to target the primary checkout from inside a lane.
+  in. A chat stays bound to its own lane. Use --path to select the app within it.
 
   A launched simulator session belongs to one chat at a time. Run
   "apple shutdown" from the owning chat before launching it from a different
@@ -4068,6 +4225,29 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
+  Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
+    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --export-only --text    Export signed .ipa locally without uploading
+    $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
+
+  Share to an iPhone with no Apple developer account (AppDrop, $0):
+    $ daex apple share --dry-run --text          What a share would build and publish; builds and uploads nothing
+    $ daex apple share --text                    Build an unsigned .ipa and publish or update this lane's AppDrop link
+    $ daex apple share revoke --text             Delete the link on AppDrop and drop DAEX's saved key (--dry-run, --all, --forget)
+    $ daex apple share crashes --text            Testers' crash reports for the link
+
+  Expo and new apps:
+    $ daex apple scaffold my-app                 Offline SwiftUI starter (--template expo for Expo), in milliseconds
+    $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo --phone --text             Also open it on your iPhone from ${BRAND.NAME} Mobile (publishes a temporary relay link)
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro
+    $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
+    $ daex expo preview --machine cloud         Expo Go and Fast Refresh on the DAEX Cloud iPhone
+    $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
+
   Recording:
     $ daex apple record-start --text             Start a manual recording
     $ daex apple record-stop --keep --text       Stop and keep (or --discard)
@@ -4127,6 +4307,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple fill-element --identifier email --value ada@example.com
     $ daex apple wait-for-element --label Welcome --timeout-ms 8000
     $ daex apple wait-for-element --label Spinner --gone
+    $ daex apple wait-for-element --text "Hello v2" --exact  Whole text only (a Fast Refresh check)
     $ daex apple assert-visible --label "Order confirmed"
     $ daex apple proof-bundle --caption "<what>"  Screenshot plus proof metadata
 
@@ -4932,6 +5113,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser type --tab <tab-id> "hello"
     $ daex browser key --tab <tab-id> Enter
     $ daex browser scroll --tab <tab-id> --dy 700
+    $ daex browser scroll --tab <tab-id> --selector ".sidebar" --dy 400
     $ daex browser hover --tab <tab-id> --selector ".menu"
     $ daex browser drag --tab <tab-id> --handle obs-...:e:1 --to-selector ".dropzone"
     $ daex browser select-option --tab <tab-id> --selector "select#plan" --value pro
@@ -5467,11 +5649,16 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`copy\` are the person's (or an app the person gave full ${BRAND.NAME} MCP access);
   export is in the
   ${BRAND.NAME} desktop app (Settings › Passwords & Secrets).
-  --env NAME (repeatable) passes only those; --timeout 10m.
+  --env NAME (repeatable or A,B) passes only those; any other option before
+  \`--\` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
+  (inside this project or a lane only). --raw prints just its masked stdout
+  (stderr to stderr), no JSON.
+  It exits with the command's own exit code (124 if it timed out).
 
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
+    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only, run in apps/web
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
     $ printf %s "$TOKEN" | daex secrets set TOKEN --stdin
@@ -5601,12 +5788,15 @@ ${SCOUTS_HELP_BODY}`,
 
     $ daex location --text                           Read this Mac's current location
 `,
+  asc: `${ADE_BANNER}
+${ASC_HELP}`,
   integrations: `${ADE_BANNER}
   ${BRAND.NAME} integrations
 
-  GitHub, Linear and Jira. Status never shows a key or token.
+  GitHub, Linear, Jira and App Store Connect. Status never shows a key or token.
 
     $ daex integrations status --text                Which are connected here, and as whom
+    $ daex integrations status appstore --text       One integration
 
   Asking the person to connect one (agents: use this, never ask them to paste
   a key into chat). The chat shows a connect card with the provider's own
@@ -5615,6 +5805,7 @@ ${SCOUTS_HELP_BODY}`,
   machine that runs this chat. Only the outcome comes back:
 
     $ daex integrations connect linear --reason "To read and update the issues you mentioned"
+    $ daex integrations connect appstore --reason "To upload this build to TestFlight"
       --timeout 30m (default, 2h at most). Returns at once if it is already connected.
       GitHub counts as connected only with a token that can push and open PRs;
       ${BRAND.NAME}'s GitHub app alone only reads.
@@ -5676,6 +5867,11 @@ ${SCOUTS_HELP_BODY}`,
                                                     Agents start a lane with the size it needs (--machine cloud --size).
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
+    $ daex cloud wake <machine> --wait [--timeout 5m]
+                                                    Wake, then wait until its brain answers over sync; says
+                                                    resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
+                                                    answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
     $ daex cloud resize --request --size large --reason "Android needs it"
                                                     An agent asks the person (a card in its chat); nothing changes until they confirm
@@ -5796,6 +5992,8 @@ ${SCOUTS_HELP_BODY}`,
   the Linear credentials — the CLI never needs a Linear token. When ${BRAND.NAME} launches
   an agent with an attached issue it injects \$ADE_CHAT_SESSION_ID and
   \$ADE_LINEAR_ISSUE_IDS, so the agent can read and write its issue with no ids.
+  Without \$ADE_LINEAR_ISSUE_IDS, the chat's one attached issue is used; with
+  several attached, pass --issue-id.
 
     $ daex linear attach --this-session --issue-id ENG-431
                                                     Attach an issue to the current CLI session
@@ -5806,6 +6004,8 @@ ${SCOUTS_HELP_BODY}`,
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
     $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+      An issue synced to GitHub mirrors comments there (\`linear issue\` shows
+      \`github sync\`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
     $ daex linear assign ENG-431 me                 Assign: me, none, a name, an email, or a user id
     $ daex linear label ENG-431 "needs-review"      Add a label to an issue
@@ -5991,8 +6191,11 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   restart for it in the ${BRAND.NAME} app or on the phone.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
-  updates the runtime without the brain. Agents: update a machine only when the
-  person asks, because the restart stops its running turns until they continue.
+  updates the runtime without the brain.
+
+  Agents cannot run \`daex update\`: it is the person's, and a chat's call is
+  refused. Ask the person to run it in their own terminal, or to press Update &
+  restart in the ${BRAND.NAME} app.
 
   On a machine with the ${BRAND.NAME} app open, \`daex update status\` also shows the
   app's updater: idle, checking, downloading (with progress), ready,
@@ -6007,12 +6210,6 @@ ${CURSOR_CLOUD_HELP.cloud}`,
 
 export function isRecord(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-export function asString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : null;
 }
 
 function parseBooleanEnv(value: string | undefined): boolean {
@@ -6643,6 +6840,11 @@ function buildCursorHelp(args: string[]): string {
   return `${ADE_BANNER}${CURSOR_CLOUD_HELP.cloud}`;
 }
 
+function buildExpoHelp(args: string[]): string {
+  const { apple } = expoCommandAsApple(args);
+  return buildIosSimulatorHelp([apple === "scaffold" ? "expo-init" : apple ?? "expo"]);
+}
+
 function buildIosSimulatorHelp(args: string[]): string {
   const rawSubcommand = peekFirstPositional(args)?.toLowerCase() ?? "";
   const canonical = rawSubcommand
@@ -6723,6 +6925,34 @@ function envLaneIdForLaneCommand(): string | null {
 
 function readLaneId(args: string[]): string | null {
   return readValue(args, ["--lane", "--lane-id"]) ?? null;
+}
+
+/**
+ * The lane worktree the caller works in, for a command that defaults to the
+ * current lane when $ADE_LANE_ID is not set (a plain shell opened there): the
+ * named root, else $ADE_WORKSPACE_ROOT, else the cwd. Null in the project's
+ * own checkout: that is the primary lane, never a guess.
+ */
+function callerLaneWorktreeRoot(explicitRoot: string | null = null): string | null {
+  const start = explicitRoot?.trim() || process.env.ADE_WORKSPACE_ROOT?.trim() || process.cwd();
+  const roots = findProjectRoots(path.resolve(start));
+  return pathsEqual(roots.workspaceRoot, roots.projectRoot) ? null : roots.workspaceRoot;
+}
+
+/** The id of the one non-primary lane whose worktree is `worktree`, from a `list_lanes` answer. */
+function laneIdForWorktree(lanesResult: unknown, worktree: string): string {
+  const value = unwrapActionEnvelope(lanesResult);
+  const lanes = firstArray(isRecord(value) ? value : {}, ["lanes"]);
+  const target = realpathIfExists(worktree);
+  const matches = lanes.filter((lane) => {
+    const lanePath = asString(lane.worktreePath);
+    return lane.laneType !== "primary" && lanePath != null && pathsEqual(realpathIfExists(lanePath), target);
+  });
+  const id = matches.length === 1 ? asString(matches[0]!.id) : null;
+  if (!id) {
+    throw new CliUsageError(`No single ${BRAND.NAME} lane owns ${worktree}. Pass --lane <id or name> (\`daex lanes list --text\`).`);
+  }
+  return id;
 }
 
 function normalizeChatStopMode(value: unknown): AgentChatStopMode {
@@ -7419,6 +7649,23 @@ function isCommandTextValue(
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
 
+/** `a,b` lists (as `gh pr edit --add-label` takes them), trimmed and deduped. */
+function splitCommaList(values: readonly string[]): string[] {
+  return [...new Set(values.flatMap((value) => value.split(",")).map((label) => label.trim()).filter(Boolean))];
+}
+
+/** `--label a --label b,c`: the names, or null when the flag is absent. A flag that names nothing is refused. */
+function readPrLabelValues(args: string[], names: readonly string[]): string[] | null {
+  // `--label --draft` is a missing label, not a label named "--draft" (and no draft).
+  const swallowed = args.findIndex((arg, at) => names.includes(arg) && (args[at + 1] ?? "").startsWith("-"));
+  if (swallowed >= 0) throw new CliUsageError(`${args[swallowed]} needs a label name.`);
+  const values = readRepeatedValues(args, names);
+  if (!values.length) return null;
+  const labels = splitCommaList(values);
+  if (!labels.length) throw new CliUsageError(`${names[0]} needs a label name.`);
+  return labels;
+}
+
 function maybePut(target: JsonObject, key: string, value: unknown): void {
   if (value !== undefined && value !== null && value !== "") {
     target[key] = value;
@@ -7511,8 +7758,8 @@ function parseLinearIssuesInput(args: string[], label = "--linear-issue-json"): 
   return issues;
 }
 
-/** First Linear issue id ADE injected into the session via $ADE_LINEAR_ISSUE_IDS. */
-function sessionLinearIssueId(): string | null {
+/** First Linear issue id DAEX injected into the session via $ADE_LINEAR_ISSUE_IDS. */
+function envLinearIssueId(): string | null {
   const envIds = asString(process.env.ADE_LINEAR_ISSUE_IDS);
   return (
     envIds
@@ -7520,6 +7767,88 @@ function sessionLinearIssueId(): string | null {
       .map((entry) => entry.trim())
       .find(Boolean) ?? null
   );
+}
+
+/**
+ * The issues attached to this chat, read from DAEX when the command needed
+ * one and $ADE_LINEAR_ISSUE_IDS was not set. Null until read
+ * (`buildCliPlanReadingSessionLinearIssues`).
+ */
+let sessionLinearIssuesRead: string[] | null = null;
+
+/** A plan needs this chat's attached Linear issue, and only DAEX knows it. */
+class SessionLinearIssuesNeeded extends Error {
+  constructor(readonly chatSessionId: string) {
+    super("This chat's Linear issues have not been read yet.");
+  }
+}
+
+/**
+ * The session's Linear issue: $ADE_LINEAR_ISSUE_IDS, else the one issue
+ * attached to this chat. Several attached is refused with their ids and the
+ * flag that names one (`optional` answers null instead, for a link that can
+ * be left out).
+ */
+function sessionLinearIssueId(options: { optional?: boolean; flag?: string } = {}): string | null {
+  const fromEnv = envLinearIssueId();
+  if (fromEnv) return fromEnv;
+  const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID);
+  if (!chatSessionId) return null;
+  if (sessionLinearIssuesRead == null) throw new SessionLinearIssuesNeeded(chatSessionId);
+  if (sessionLinearIssuesRead.length === 1) return sessionLinearIssuesRead[0]!;
+  if (sessionLinearIssuesRead.length > 1 && !options.optional) {
+    throw new CliUsageError(
+      `This chat has ${sessionLinearIssuesRead.length} Linear issues attached (${sessionLinearIssuesRead.join(", ")}). Pass ${options.flag ?? "--issue-id"} <id>.`,
+    );
+  }
+  return null;
+}
+
+const LINEAR_ISSUE_ID_REQUIRED =
+  "Linear issue id is required. Pass --issue-id <id>, or attach one to this chat: daex linear attach --this-session --issue-id <id>.";
+
+/** The identifiers of the Linear issues attached to a chat; a read that fails says so. */
+async function readSessionLinearIssueIds(options: GlobalOptions, chatSessionId: string): Promise<string[]> {
+  let connection: CliConnection | null = null;
+  try {
+    connection = await createConnection({ ...options, machine: null, machineProject: null });
+    const raw = unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: LINEAR_ATTACH_ACTIONS.domain, action: LINEAR_ATTACH_ACTIONS.listSession, args: { chatSessionId } },
+    })));
+    const links = Array.isArray(raw) ? raw : firstArray(isRecord(raw) ? raw : {}, ["links", "issues"]);
+    const ids = links
+      .map((link) => (isRecord(link) && isRecord(link.issue) ? asString(link.issue.identifier) ?? asString(link.issue.id) : null))
+      .filter((id): id is string => Boolean(id));
+    return [...new Set(ids)];
+  } catch (error) {
+    throw new CliUsageError(
+      `${BRAND.NAME} could not read this chat's Linear issues (${error instanceof Error ? error.message : String(error)}). Pass --issue-id <id>.`,
+    );
+  } finally {
+    await connection?.close();
+  }
+}
+
+/**
+ * `buildCliPlan`, reading this chat's attached Linear issues first when a
+ * Linear command needs one and $ADE_LINEAR_ISSUE_IDS was not set. Every other
+ * command builds once, with no extra request.
+ */
+async function buildCliPlanReadingSessionLinearIssues(parsed: { command: string[]; options: GlobalOptions }): Promise<CliPlan> {
+  try {
+    return buildCliPlan(parsed.command, parsed.options);
+  } catch (error) {
+    if (!(error instanceof SessionLinearIssuesNeeded)) throw error;
+    // Held for this one rebuild only: a process that runs many commands
+    // (tests, ADE MCP) must never reuse another command's chat issues.
+    sessionLinearIssuesRead = await readSessionLinearIssueIds(parsed.options, error.chatSessionId);
+    try {
+      return buildCliPlan(parsed.command, parsed.options);
+    } finally {
+      sessionLinearIssuesRead = null;
+    }
+  }
 }
 
 /** Consume the single-issue-id flag (`--issue-id`/`--linear-issue-id`/`--issue`) from args. */
@@ -7569,9 +7898,7 @@ function requireLinearIssueId(args: string[]): string {
   if (positional) return positional;
   const fromSession = sessionLinearIssueId();
   if (fromSession) return fromSession;
-  throw new CliUsageError(
-    `Linear issue id is required. Pass --issue-id <id> or run inside a session with an attached issue (${BRAND.NAME} sets $ADE_LINEAR_ISSUE_IDS).`,
-  );
+  throw new CliUsageError(LINEAR_ISSUE_ID_REQUIRED);
 }
 
 /**
@@ -7586,38 +7913,47 @@ function resolveLinearWriteCommand(
   args: string[],
   valueFlagNames: string[],
 ): { issueId: string; value: string | null } {
+  // Everything after `--` is the value as typed, words that look like flags included.
+  const literalTail = takeArgsAfterTerminator(args);
   const explicitIssueId = asString(readIssueIdFlag(args));
-  const explicitValue = asString(readValue(args, valueFlagNames));
+  const explicitValue = asString(readValue(args, valueFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
   const positionals: string[] = [];
   let next = firstPositional(args);
   while (next != null) {
     positionals.push(next);
     next = firstPositional(args);
   }
-  const sessionId = sessionLinearIssueId();
 
   let issueId = explicitIssueId;
   let value = explicitValue;
 
   if (!issueId) {
-    // With no explicit id: if the session injected one and exactly one positional
+    // With no explicit id: if the session has one and exactly one positional
     // remains for the value, treat that positional as the value. Otherwise the
-    // first positional is the issue id.
-    if (sessionId && (positionals.length <= 1 || explicitValue)) {
-      issueId = sessionId;
-    } else {
-      issueId = asString(positionals.shift() ?? null);
-    }
+    // first positional is the issue id, also beside a value flag
+    // (`comment ENG-22 -m "…"` must not land on the session's issue).
+    // A lone `ENG-22` is the issue, never a one-word comment on another one.
+    const positionalIsValue = !explicitValue && positionals.length <= 1
+      && !(positionals.length === 1 && /^[A-Z][A-Z0-9]*-\d+$/.test(positionals[0]!));
+    const sessionId = positionalIsValue || positionals.length === 0 ? sessionLinearIssueId() : null;
+    issueId = sessionId ?? asString(positionals.shift() ?? null);
   }
-  if (!issueId) {
-    throw new CliUsageError(
-      `Linear issue id is required. Pass --issue-id <id> or run inside a session with an attached issue (${BRAND.NAME} sets $ADE_LINEAR_ISSUE_IDS).`,
-    );
-  }
+  if (!issueId) throw new CliUsageError(LINEAR_ISSUE_ID_REQUIRED);
   if (!value) {
     value = positionals.length ? positionals.join(" ").trim() : null;
   }
   return { issueId, value };
+}
+
+/**
+ * A consent switch (`--allow-public`) typed as its own word: never after `--`
+ * (literal text) and never as a value flag's value (`-m --allow-public`).
+ */
+export function readConsentFlag(args: string[], name: string): boolean {
+  const index = wordIndexOutsideFreeText(args, name);
+  if (index < 0) return false;
+  args.splice(index, 1);
+  return true;
 }
 
 /** Shared link/attachment flags (source, include-in-pr, close-on-merge, role). */
@@ -7684,6 +8020,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
+    // `daex asc …`: every word after `asc` is asc's own (`--pretty`, `--output json`).
+    if (command.length === 1 && command[0]?.toLowerCase() === "asc") {
+      command.push(...argv.slice(index));
+      break;
+    }
     const inGlobalPrefix = command.length === 0;
     if (token === "--") {
       const rest = argv.slice(index + 1);
@@ -7719,6 +8060,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
         ? readRootValueFlag(argv, index)
         : null;
     if (valueFlag) {
+      // `--workspace-root --env=X` must not take the next flag as its value:
+      // the flag would vanish (for `secrets exec`, every secret went in).
+      if (valueFlag.consumed === 1 && valueFlag.value?.startsWith("-")) {
+        throw new CliUsageError(`${valueFlag.flag} needs a value.`);
+      }
       GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag));
       index += valueFlag.consumed;
       continue;
@@ -7756,11 +8102,13 @@ function parseCliArgs(argv: string[]): ParsedCli {
       continue;
     }
     if (token === "--text") {
+      if (options.json) options.outputConflict = true;
       options.text = true;
       options.json = false;
       continue;
     }
     if (token === "--json") {
+      if (options.text) options.outputConflict = true;
       options.text = false;
       options.json = true;
       continue;
@@ -7780,6 +8128,8 @@ const FUSED_TARGET_FLAG = /^--(machine|lane|project|project-root|workspace-root|
  * with `-` is the output switch, not text.
  */
 const PARSED_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty", "--headless", "--no-socket"]);
+/** The output switches `parseCliArgs` takes anywhere in the command (the rest only before it). */
+const ANYWHERE_OUTPUT_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty"]);
 
 /**
  * `"--machine X --lane Y"` or `"--device iPhone 17 Pro"` quoted as one word (a
@@ -7873,20 +8223,11 @@ function readGlobalValueFlag(
  * `path.resolve` alone turns it into `<cwd>/~/app`: a folder that does not
  * exist, or a project under the current directory picked by mistake.
  */
-function resolveCliPathArg(value: string): string {
-  // The home the shell means by `~`: Git Bash on Windows sets HOME, which can
-  // differ from the profile folder Node reads.
-  const home = process.platform === "win32" ? process.env.HOME?.trim() || os.homedir() : os.homedir();
-  if (value === "~") return home;
-  const homeRelative = process.platform === "win32" ? /^~[\\/]/ : /^~\//;
-  if (homeRelative.test(value)) return path.join(home, value.slice(2));
-  return path.resolve(value);
-}
-
 const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string) => void> = {
   "--project-root": (options, value) => {
     const resolved = resolveCliPathArg(value);
-    // A folder always wins, so `--project-root src/app` keeps working; an
+    // A folder always wins (it must be a project here: the brain never adds
+    // one on its own), so `--project-root src/app` names that folder; an
     // account project id or `owner/name` with no such folder names the
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
@@ -8653,6 +8994,70 @@ function formatLaneShareEnd(endsAt: unknown): string {
 }
 
 /**
+ * `daex lanes share --requests`: open asks for the lane (join, more access,
+ * wake). Read only: approving and denying are a person's, in the app or on
+ * the phone.
+ */
+function buildLaneShareRequestsPlan(laneId: string): CliPlan {
+  return {
+    kind: "execute",
+    label: "lane share requests",
+    steps: [actionStep("result", "lane_share", "listRequests", { laneId })],
+    shapeResult: (values) => {
+      const result = shareObject(unwrapActionEnvelope(values.result));
+      const requests = (Array.isArray(result.requests) ? result.requests : [])
+        .filter(isRecord)
+        .filter((request) => request.laneId === laneId)
+        .map((request) => ({
+          requestId: asString(request.id),
+          kind: asString(request.kind),
+          who: asString(request.requesterLabel) ?? asString(request.requesterEmail) ?? (asString(request.requesterGithubLogin) ? `@${asString(request.requesterGithubLogin)}` : null),
+          email: asString(request.requesterEmail),
+          wantedPreset: asString(request.wantedPreset),
+          note: asString(request.note),
+          createdAt: typeof request.createdAt === "number" ? request.createdAt : null,
+        }));
+      return { laneId, requests };
+    },
+    formatText: (value) => {
+      const requests = Array.isArray(shareObject(value).requests) ? (shareObject(value).requests as unknown[]).filter(isRecord) : [];
+      if (requests.length === 0) return "No open requests for this lane.";
+      const lines = requests.map((request) => {
+        const kind = request.kind === "wake" ? "asks to wake the computer" : request.kind === "upgrade" ? `asks for ${asString(request.wantedPreset) ?? "more access"}` : "asks to join";
+        const note = asString(request.note) ? ` "${asString(request.note)}"` : "";
+        return `${asString(request.who) ?? "Someone"} ${kind}.${note}`;
+      });
+      return [...lines, `Approve or deny in the ${BRAND.NAME} app or on your phone; agents can't.`].join("\n");
+    },
+  };
+}
+
+/** `daex lanes share --link`: the lane's knock link, when it has one. Agents never make links. */
+function buildLaneShareLinkPlan(laneId: string): CliPlan {
+  return {
+    kind: "execute",
+    label: "lane share link",
+    steps: [actionStep("result", "lane_share", "links", { laneId })],
+    shapeResult: (values) => {
+      const result = shareObject(unwrapActionEnvelope(values.result));
+      const knock = shareObject(result.knock);
+      return {
+        laneId,
+        link: asString(knock.url),
+        startsAs: asString(knock.preset),
+        oneTimeLinksOpen: Array.isArray(result.once) ? result.once.length : 0,
+      };
+    },
+    formatText: (value) => {
+      const result = shareObject(value);
+      const link = asString(result.link);
+      if (!link) return `This lane has no share link. Make one from the lane's Share button in the ${BRAND.NAME} app.`;
+      return [link, `Anyone signed in to ${BRAND.NAME} who opens it asks to join; the owner approves each person.`].join("\n");
+    },
+  };
+}
+
+/**
  * `ade lanes share`: the shares of one lane, a new Watch share (`--add`), or
  * stopping one (`--remove`). The machine that holds the lane decides: from
  * the CLI, an agent's shell or ADE MCP it makes only a Watch share, at most 5
@@ -8666,11 +9071,17 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   const endsValue = readValue(args, ["--ends"]);
   const hideMachines = readFlag(args, ["--hide-machines"]);
   const hideModels = readFlag(args, ["--hide-models"]);
+  const requests = readFlag(args, ["--requests"]);
+  const linkOnly = readFlag(args, ["--link"]);
   // One flag per meaning: an unknown word is refused, never read as a list.
   const unknown = args.find((word) => !PARSED_SWITCHES.has(word));
   if (unknown !== undefined) {
-    throw new CliUsageError(`daex lanes share does not take ${unknown}. Use --lane, --add <email>, --remove <email|grant id>, --ends, --access watch, --hide-machines or --hide-models.`);
+    throw new CliUsageError(`daex lanes share does not take ${unknown}. Use --lane, --add <email>, --remove <email|grant id>, --ends, --access watch, --hide-machines, --hide-models, --requests or --link.`);
   }
+  if ((requests || linkOnly) && (add || remove)) throw new CliUsageError("--requests and --link only read; pass them without --add or --remove.");
+  if (requests && linkOnly) throw new CliUsageError("Pass --requests or --link, not both.");
+  if (requests) return buildLaneShareRequestsPlan(laneId);
+  if (linkOnly) return buildLaneShareLinkPlan(laneId);
   if (add && remove) throw new CliUsageError("Pass --add or --remove, not both.");
   if (!add && (preset != null || endsValue != null || hideMachines || hideModels)) {
     throw new CliUsageError("--access, --ends, --hide-machines and --hide-models go with --add <email>.");
@@ -8745,7 +9156,7 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "lane share list",
-    steps: [actionStep("result", "lane_share", "list", {})],
+    steps: [actionStep("result", "lane_share", "list", { laneId })],
     shapeResult: (values) => {
       const result = shareObject(unwrapActionEnvelope(values.result));
       const shares = (Array.isArray(result.shares) ? result.shares : [])
@@ -11324,10 +11735,13 @@ async function createHostedPrProofUploader(): Promise<HostedPrProofUploader | nu
         return null;
       }
     })() ?? resolveTrustedAccountDirectoryBaseUrl(process.env.DAEX_ACCOUNT_DIRECTORY_URL ?? process.env.ADE_ACCOUNT_DIRECTORY_URL) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
-    return (filePath, contentType) => uploadProofFileToDaexCloud(filePath, contentType, {
-      baseUrl,
-      getAccessToken: () => getSignedInAccountAccessToken(auth),
-    });
+    return async (filePath, contentType) => {
+      const { uploadProofFileToDaexCloud } = await loadProofPublish();
+      return uploadProofFileToDaexCloud(filePath, contentType, {
+        baseUrl,
+        getAccessToken: () => getSignedInAccountAccessToken(auth),
+      });
+    };
   } catch (error) {
     // The upload still falls back to the usual "needs a gh login" refusal;
     // report the cause so a broken account sign-in doesn't look like one.
@@ -11407,6 +11821,7 @@ function proofIntoPrBodySteps(options: {
       unwrapToolResult: true,
       optional: options.optional,
       prepare: async (values) => {
+        const { resolveProofUploadPlan } = await loadProofPublish();
         const uploadHostedFile = await createHostedPrProofUploader();
         const prArg = (() => {
           try {
@@ -11426,7 +11841,7 @@ function proofIntoPrBodySteps(options: {
         let ids = options.ids ?? [];
         if (!options.ids) {
           try {
-            ids = prBodyProofIds(readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
+            ids = prBodyProofIds(requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
           } catch (error) {
             fail(error);
           }
@@ -11448,6 +11863,7 @@ function proofIntoPrBodySteps(options: {
       // hide that; the summary reports it as a warning instead.
       optional: true,
       prepare: async (values) => {
+        const { uploadArtifactsForHostedPrProof } = await loadProofPublish();
         if (uploadPlan.mode !== "hosted") return;
         if (isRecord(values.proofList) && values.proofList.ok === false) return;
         const listed = firstArray(unwrapActionEnvelope(values.proofList) as JsonObject, ["artifacts"]);
@@ -11466,7 +11882,7 @@ function proofIntoPrBodySteps(options: {
         const listed = firstArray(unwrapActionEnvelope(values.proofList) as JsonObject, ["artifacts"]);
         let published: ProofPublishResult;
         try {
-          published = publishProofIntoPullRequestBody({
+          published = requireLoadedProofPublish().publishProofIntoPullRequestBody({
             pr: options.pr(values),
             ...roots(),
             env: uploadPlan.env,
@@ -11565,13 +11981,22 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       ],
     };
   if (sub === "create") {
-    const laneId = readLaneId(args) ?? readValue(args, ["--lane-id"]);
+    // --lane takes an id or a name (the host resolves names); inside a lane's
+    // worktree it defaults to that lane: $ADE_LANE_ID, else the lane whose
+    // worktree the shell sits in.
+    const laneId = readLaneId(args) ?? envLaneIdForLaneCommand();
+    const cwdWorktree = laneId ? null : callerLaneWorktreeRoot(explicitProjectRoot);
+    if (!laneId && !cwdWorktree) {
+      throw new CliUsageError("prs create needs a lane. Pass --lane <id or name>, or run it inside the lane's worktree.");
+    }
     const input: JsonObject = {};
-    input.laneId = requireValue(laneId, "laneId");
+    if (laneId) input.laneId = laneId;
     maybePut(input, "baseBranch", readValue(args, ["--base", "--base-branch"]));
     maybePut(input, "title", readValue(args, ["--title"]));
     const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
     maybePut(input, "body", body);
+    const labels = readPrLabelValues(args, ["--label", "--labels"]);
+    if (labels) input.labels = labels;
     input.draft = readFlag(args, ["--draft"]);
     input.closeLinearIssueOnMerge = readFlag(args, [
       "--close-linear-issue-on-merge",
@@ -11588,9 +12013,21 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     return {
       kind: "execute",
       label: "PR create",
-      prText: { body: body ?? "" },
+      prText: { body: body ?? "", ...(labels ? { labels } : {}) },
       steps: [
-        actionCallStep("result", "create_pr_from_lane", createArgs),
+        ...(cwdWorktree
+          ? [
+            actionCallStep("lanes", "list_lanes", { includeArchived: false }),
+            {
+              ...actionCallStep("result", "create_pr_from_lane", createArgs),
+              calls: { name: "create_pr_from_lane" },
+              params: (values: JsonObject) => ({
+                name: "create_pr_from_lane",
+                arguments: { ...createArgs, laneId: laneIdForWorktree(values.lanes, cwdWorktree) },
+              }),
+            },
+          ]
+          : [actionCallStep("result", "create_pr_from_lane", createArgs)]),
         // Proof the text cites goes up after the PR exists. A failed upload
         // leaves a made PR; the summary says how to run the upload again.
         ...(citedProof.length
@@ -11721,10 +12158,22 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       ],
     };
   if (sub === "body" || sub === "update-body") {
+    // One source of text: a second one would be dropped without a word.
+    // Count the flags, not their values: `--body "--file"` is one source.
+    const textFlags = ["--body", "--body-file", "--file"];
+    let sources = 0;
+    for (let at = 0; at < args.length; at += 1) {
+      const arg = args[at]!;
+      if (textFlags.includes(arg)) { sources += 1; at += 1; } else if (textFlags.some((flag) => arg.startsWith(`${flag}=`))) sources += 1;
+    }
+    if (sources > 1) {
+      throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
+    }
+    // The text first, so a file path is never read as the PR.
+    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"]);
     const target = prId ?? firstPositional(args);
-    const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
     // A missing flag must not replace the text with nothing. `--body ""` still clears it.
-    if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|->.");
+    if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|-> (--file works too).");
     const updateArgs = withPr({ prId: target, body });
     const citedProof = prBodyProofIds(body);
     return {
@@ -11960,23 +12409,39 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "labels") {
-    const mode = firstPositional(args) ?? "set";
-    if (mode !== "set") throw new CliUsageError("prs labels supports set.");
+    const mode = firstPositional(args);
+    if (mode !== "set" && mode !== "add") {
+      throw new CliUsageError("prs labels needs add or set: daex prs labels add <pr> <label>... (see daex prs labels --help).");
+    }
+    // Flags and their values first, so `--label 88 123` never reads 88 as the PR.
+    const flagged = readPrLabelValues(args, ["--label", "--labels"]) ?? [];
+    const clear = readFlag(args, ["--clear"]);
+    // `--arg key=value` too: its value is not a label.
+    const extra = collectGenericObjectArgs(args);
+    // The typed words decide the labels: a generic override could clear them without --clear.
+    if ("labels" in extra || "prId" in extra) throw new CliUsageError("prs labels: pass labels and the PR as words, not --arg/--input-json.");
     const id = requireValue(prId ?? firstPositional(args), "prId");
+    // A typo (`--lable=x`) must not read as "no labels" and clear them all.
+    const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(entry));
+    if (unknown) throw new CliUsageError(`prs labels: unknown option ${unknown}. Labels go as words, a,b, or --label <name>.`);
+    const positional = args.filter((entry) => entry !== "--" && !entry.startsWith("-"));
+    const labels = [...new Set([...flagged, ...splitCommaList(positional)])];
+    // `add` keeps every label already there; `set` replaces them, and
+    // removing every label takes --clear.
+    if (clear && (mode !== "set" || labels.length)) throw new CliUsageError("prs labels: --clear goes alone with set: daex prs labels set <pr> --clear.");
+    if (mode === "set" && !labels.length && !clear) throw new CliUsageError("prs labels set needs labels; to remove every label, pass --clear.");
+    if (mode === "add") {
+      if (!labels.length) throw new CliUsageError("prs labels add needs at least one label.");
+      return {
+        kind: "execute",
+        label: "PR labels add",
+        steps: [actionStep("result", "pr", "addLabels", { prId: id, labels, ...extra })],
+      };
+    }
     return {
       kind: "execute",
       label: "PR labels set",
-      steps: [
-        actionStep(
-          "result",
-          "pr",
-          "setLabels",
-          collectGenericObjectArgs(args, {
-            prId: id,
-            labels: args.filter((entry) => !entry.startsWith("-")),
-          }),
-        ),
-      ],
+      steps: [actionStep("result", "pr", "setLabels", { prId: id, labels, ...extra })],
     };
   }
   if (sub === "assignees") {
@@ -12310,9 +12775,15 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
     };
   }
   if (sub === "start" || sub === "create") {
+    // Separate arguments at `--` BEFORE parsing any DAEX shell/provider flags so flags belonging to
+    // the remote/child command (e.g. `daex asc ... --profile foo`) are never parsed as DAEX options.
+    const startupCommandArgs = takeArgsAfterTerminator(args);
     const provider = readValue(args, ["--provider", "--profile"]);
     if (provider) {
-      return buildCliSessionStartPlan(args, provider);
+      return buildCliSessionStartPlan(
+        startupCommandArgs ? [...args, "--", ...startupCommandArgs] : args,
+        provider,
+      );
     }
     const laneId = readLaneId(args);
     const chatSessionId = asString(
@@ -12323,7 +12794,6 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         "--session-id",
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
-    const startupCommandArgs = takeArgsAfterTerminator(args);
     const startupCommand = startupCommandArgs
       ? startupCommandArgs.map(shellEscapeToken).join(" ")
       : readValue(args, ["--command", "-c"]);
@@ -12473,6 +12943,7 @@ function buildCliSessionStartPlan(
   args: string[],
   providerArg?: string,
 ): CliPlan {
+  const promptArgs = takeArgsAfterTerminator(args);
   const laneId = requireValue(readLaneId(args), "laneId");
   const rawProvider = requireValue(
     providerArg ??
@@ -12483,7 +12954,6 @@ function buildCliSessionStartPlan(
   const launchOpts = { allowShell: true };
   const provider = requireLaunchProfile(rawProvider, launchOpts);
   if (!provider) throw new CliUsageError(`Pass ${REQUIRED_VALUE_HINTS.launchProvider}.`);
-  const promptArgs = takeArgsAfterTerminator(args);
   const initialInput = promptArgs
     ? promptArgs.join(" ").trim()
     : readValue(args, ["--message", "--prompt", "--initial-input"]);
@@ -14784,14 +15254,30 @@ function buildChatPlan(args: string[]): CliPlan {
     return { kind: "execute", label: "chat waits", steps: [actionStep("result", "chat", "listWaits", input)] };
   }
   if (sub === "events") {
-    const since = readNumberOption(args, ["--since", "--cursor"]);
+    const cursor = readNumberOption(args, ["--cursor"]);
+    const sinceRaw = readValue(args, ["--since"]);
+    if (cursor != null && sinceRaw != null) {
+      throw new CliUsageError("Pass --since or --cursor, not both.");
+    }
+    let since: number | string | undefined;
+    if (sinceRaw != null) {
+      const trimmed = sinceRaw.trim();
+      if (/^\d+$/.test(trimmed)) {
+        since = Number(trimmed);
+      } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed) && Number.isFinite(Date.parse(trimmed))) {
+        since = trimmed;
+      } else {
+        throw new CliUsageError("--since must be an ISO 8601 timestamp with timezone (e.g. 2026-12-09T22:30:00Z) or an integer cursor.");
+      }
+    }
     const limit = readIntOption(args, ["--limit"], undefined);
     return {
       kind: "execute",
       label: "chat events",
       steps: [actionStep("result", "chat", "getChatEvents", {
         sessionId: requireValue(sessionId, "sessionId"),
-        ...(since != null ? { since } : {}),
+        ...(cursor != null ? { cursor } : {}),
+        ...(since !== undefined ? { since } : {}),
         ...(limit !== undefined ? { limit } : {}),
       })],
     };
@@ -17395,44 +17881,6 @@ export function readProofOwnerBase(args: string[]): JsonObject {
 }
 
 /**
- * Where `ade proof` resolves relative paths from, and the root the runtime
- * authorizes the ingest against.
- *
- * `process.cwd()` alone was wrong for agents. A coordinator that runs
- * `ade proof attach` from a shell parked outside the lane worktree still
- * carries the lane's environment, and the runtime rejected the cwd the caller
- * never meant to claim — six attaches in a row failed that way while the loop
- * read the exit status of the wrong thing. The env-provided worktree is the
- * agent's real workspace, so it wins; the runtime still validates it against
- * the lane worktree it authorized, and its rejection now names both paths.
- *
- * With only `ADE_LANE_ID` there is no path to send: a lane's worktree is
- * something only the runtime can resolve. Omitting `callerRoot` so it uses that
- * authorized root *is* the env-derived answer, not a fallback to cwd.
- */
-function proofCallerRoot(): { path: string | null; source: string } {
-  const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
-  if (workspaceFromEnv) {
-    return { path: path.resolve(workspaceFromEnv), source: "env DAEX_WORKSPACE_ROOT" };
-  }
-  const laneFromEnv = process.env.ADE_LANE_ID?.trim();
-  if (laneFromEnv) {
-    return { path: null, source: `env DAEX_LANE_ID=${laneFromEnv} (runtime-resolved lane worktree)` };
-  }
-  return { path: process.cwd(), source: "cwd" };
-}
-
-/** `callerRoot` + its provenance, as the ingest tool wants them. `ade
- * mac-desktop` sends the same pair on its `run_ade_action` calls. */
-export function proofCallerRootArgs(): JsonObject {
-  const callerRoot = proofCallerRoot();
-  return {
-    ...(callerRoot.path ? { callerRoot: callerRoot.path } : {}),
-    callerRootSource: callerRoot.source,
-  };
-}
-
-/**
  * Re-read step every filing command runs before reporting success.
  *
  * Ingest returning a row is not proof that the drawer has one: the record has
@@ -17652,6 +18100,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
           optional: true,
           prepare: async (values) => {
             try {
+              const { resolveProofUploadPlan, uploadArtifactsForHostedPrProof } = await loadProofPublish();
               const uploadHostedFile = await createHostedPrProofUploader();
               const proofRoots = findProjectRoots(process.cwd());
               uploadPlan = await resolveProofUploadPlan(process.env, {
@@ -17694,7 +18143,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
             const projectRoot = explicitProjectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || roots.projectRoot);
             let published: ProofPublishResult;
             try {
-              published = publishProofToPullRequest({
+              published = requireLoadedProofPublish().publishProofToPullRequest({
                 pr,
                 projectRoot,
                 heading,
@@ -18076,7 +18525,9 @@ async function runChatHereThenElsewhere(
     try {
       local = await runParsedCli(parsed);
     } catch (error) {
-      if (!isChatNotFoundError(error)) {
+      // A folder that is no project here (a clone with a committed `.ade`) may
+      // still name a chat that lives elsewhere: look it up before refusing.
+      if (!isChatNotFoundError(error) && !(error instanceof CliProjectNotRegisteredError)) {
         chatLookupPending = false;
         throw error;
       }
@@ -18219,6 +18670,31 @@ async function chatNotFoundHintNamingMachine(
 }
 
 /**
+ * The line naming the person's machines that can run a command this machine
+ * refused for its OS (`otherMachinesForRefusalHint`). Never throws: a hint
+ * that fails is left out, and the refusal stands alone.
+ */
+async function otherSystemRefusalHint(message: string, refusedOn: string | null): Promise<string | null> {
+  try {
+    // `--machine` stays among the command's arguments until machine targeting
+    // reads it out, so read it the way the command itself did.
+    const parsed = parseCliArgs(process.argv.slice(2));
+    let options = parsed.options;
+    try {
+      options = extractMachineTargeting(parsed).options;
+    } catch {
+      // A refused verb was already reported; the hint still runs without a target.
+    }
+    // A wrapped failure (`CliExecutionError`) loses which machine refused; the
+    // command's own `--machine` names it, so this computer still counts.
+    const target = options.machine?.trim() || null;
+    return await otherMachinesForRefusalHint(message, options, refusedOn ?? (options.allMachines ? null : target));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The one home for "what command do I run next" on iOS simulator failures.
  *
  * Service messages state the fact and the code and stop there — they are shared
@@ -18274,6 +18750,9 @@ function iosSimulatorErrorHint(
   }
   if (message.includes(APPLE_DEVICE_ALREADY_RECORDING_CODE)) {
     return "Another lane is recording this device — stop it there with: daex apple record-stop --lane <lane named above>";
+  }
+  if (message.includes(APPLE_RUNTIME_NOT_INSTALLED_CODE) || message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE)) {
+    return "See runtimes: daex apple runtimes · install one (a large download; ask the person first): daex apple runtimes install [--version <v>]";
   }
   return null;
 }
@@ -18441,10 +18920,141 @@ function readIosSimulatorElementQuery(args: string[]): JsonObject {
   return query;
 }
 
+/**
+ * `daex expo <verb>` is `daex apple <subcommand>` in Expo's words: `init`
+ * writes the offline Expo starter, `preview` (also no verb, `start`, `run`)
+ * opens the app on the lane's simulator, `status` / `stop` manage its Metro,
+ * `skills` syncs Expo's agent skills. `cliMachineTargeting` reads the same
+ * table to decide which verbs run code on another machine.
+ */
+const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
+  "": "expo",
+  preview: "expo",
+  start: "expo",
+  run: "expo",
+  open: "expo",
+  init: "scaffold",
+  create: "scaffold",
+  new: "scaffold",
+  status: "expo-status",
+  stop: "expo-stop",
+  skills: "expo-skills",
+  plan: "plan",
+};
+
+/** Flags of `daex expo` that take a value, so the value is never read as the verb. */
+const EXPO_EXTRA_VALUE_FLAGS = ["--template", "-t", "--dir", "--app-dir", "--bundle-id-prefix", "--bundle-prefix"];
+
+/**
+ * The `daex apple` subcommand a `daex expo …` command line runs (its words
+ * after `expo`), or null for an unknown verb. Flag values are never read as
+ * the verb; `rest` gets the words without it.
+ */
+export function expoCommandAsApple(args: readonly string[], rest: string[] = [...args]): { verb: string; apple: string | null } {
+  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  return { verb, apple: Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null };
+}
+
+export function expoArgsAsApple(args: string[]): string[] {
+  const rest = [...args];
+  const { verb, apple } = expoCommandAsApple(args, rest);
+  if (verb === "help") return ["help", "expo"];
+  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use plan, init, preview, status, stop or skills (see 'daex expo help').`);
+  const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
+  return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
+}
+
+/** The shared options `apple share|release` read before their own strict parser. */
+const APPLE_PUBLISH_SHARED_VALUE_FLAGS = [
+  "--lane", "--lane-id", "--chat-session", "--chat-session-id", "--session", "--session-id", "--project-root", "--root",
+];
+
+/** Each shared value flag has a real value: present, not blank, and not another flag. */
+export function assertSharedOptionValues(args: readonly string[], command: string): void {
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (token === "--") break;
+    const eq = token.indexOf("=");
+    const name = eq >= 0 ? token.slice(0, eq) : token;
+    if (!APPLE_PUBLISH_SHARED_VALUE_FLAGS.includes(name)) continue;
+    const value = eq >= 0 ? token.slice(eq + 1) : args[index + 1];
+    if (value === undefined || !value.trim() || (eq < 0 && value.startsWith("-"))) {
+      throw new CliUsageError(`${command}: ${name} requires a value.`);
+    }
+    if (eq < 0) index += 1;
+  }
+}
+
+/** The generic object-arg flags (`collectGenericObjectArgs`) a strict Apple verb still takes. */
+const GENERIC_OBJECT_ARG_FLAGS: Readonly<Record<string, string>> = {
+  "--input-json": "input", "--json-input": "input", "--input": "input",
+  "--arg": "arg", "--set": "arg", "--arg-json": "argJson", "--set-json": "argJson",
+};
+
+/** `--arg` / `--set` and their JSON forms repeat, one assignment each. */
+const GENERIC_OBJECT_ARG_KEYS: ReadonlySet<string> = new Set(["input", "arg", "argJson"]);
+
+/**
+ * `expo preview|stop|status|init` (and their `apple expo*` / `apple scaffold`
+ * spellings): every remaining word is a known flag, its value, or the one
+ * positional the verb takes. `--totally-bogus`, `--instal` or `--prot 9999`
+ * used to run anyway (the typo dropped, or `9999` read as the app's folder);
+ * now they stop with exit 2, a did-you-mean and the verb's own help.
+ * Checked on a copy: the verb's own readers still take the values.
+ */
+function assertStrictAppleVerbArgs(
+  command: string,
+  helpTopic: string,
+  args: readonly string[],
+  spec: StrictFlagSpec,
+  positional: "one" | "none",
+): StrictFlagResult {
+  return parseStrictFlags(command, args, spec, {
+    createUsageError: (message) => new CliUsageError(message),
+    positional,
+    helpTopic,
+    positionalHint: `Run \`${BRAND.CLI} help ${helpTopic}\` for its flags.`,
+    onValue: (key, value, flag) => {
+      if (key === "port" && !(/^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65_535)) {
+        throw new CliUsageError(`${command}: ${flag} must be a port number from 1 to 65535 (got "${value}").`);
+      }
+      return value;
+    },
+  });
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
+  targetMachine: string | null = null,
 ): CliPlan {
+  const planSubArgs = extractApplePlanSubArgs(args);
+  if (planSubArgs !== null) {
+    let parsedPlan;
+    try {
+      if (targetMachine) throw new CliUsageError("Apple plan runs here. Omit --machine.");
+      parsedPlan = parseApplePlanArgs(planSubArgs);
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (parsedPlan.help) return { kind: "help", text: applePlanHelpText() };
+    return {
+      kind: "execute",
+      label: `apple plan ${parsedPlan.intent}`,
+      formatter: "apple-plan",
+      exitCodeFromResult: applePlanExitCode,
+      ...(parsedPlan.ask ? { minTimeoutMs: 2 * 60 * 60_000 + 60_000 } : {}),
+      steps: [
+        actionStep(
+          "result",
+          "ios_simulator",
+          "plan",
+          applePlanActionArgs(parsedPlan, globalProjectRoot),
+          proofCallerRootArgs(),
+        ),
+      ],
+    };
+  }
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
     return { kind: "help", text: buildIosSimulatorHelp(args) };
@@ -18464,12 +19074,30 @@ function buildIosSimulatorPlan(
   // every other subcommand the claim args are consumed once here so the lane
   // is available to the shared root defaults below without double-reading the
   // flags out of `args`.
+  // `share` and `release` publish: the shared readers below take the next
+  // token as a value without looking, so `--session --dry-run` would swallow
+  // the `--dry-run` and the strict parser would see a real upload. Refused here.
+  if (sub === "share" || sub === "release") assertSharedOptionValues(args, `apple ${sub}`);
+  // The strict `expo` verbs too: `--session --instal` must not swallow the typo as a session id.
+  if (["expo", "expo-preview", "expo-status", "expo-stop", "scaffold", "starter"].includes(sub)) {
+    assertSharedOptionValues(args, sub.startsWith("expo") ? "expo" : "apple scaffold");
+  }
+  const hasExplicitLaneFlag = args.some(
+    (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
+  );
+  if (sub === "share") {
+    for (const [index, token] of args.entries()) {
+      if (!/^--(?:lane|(?:chat-)?session)(?:-id)?(?:=|$)/.test(token)) continue;
+      const value = token.includes("=") ? token.slice(token.indexOf("=") + 1) : args[index + 1];
+      if (!value?.trim() || value.startsWith("-")) throw new CliUsageError(`${token.split("=")[0]} requires a value.`);
+    }
+  }
   const claimArgs: ToolClaimArgs = sub === "claim" ? {} : readToolClaimArgs(args);
   const laneId = asString(claimArgs.laneId);
   // `--no-record` on any input verb (tap, type, swipe, tap-element, …): this
   // call never STARTS an automatic recording. Read once here, before the
   // verb's own flags, and carried on every step of the call.
-  const noRecord = readFlag(args, ["--no-record"]);
+  const noRecord = sub !== "share" && readFlag(args, ["--no-record"]);
   const rootArgs = (): JsonObject =>
     iosSimulatorRootArgs(args, laneId, globalProjectRoot);
   const numericPositionals = () =>
@@ -18523,6 +19151,44 @@ function buildIosSimulatorPlan(
     };
   if (sub === "status")
     return iosAction("iOS simulator status", "getStatus");
+  const appleDeviceHelperPlan = tryBuildApplePhysicalDevicePlan(
+    sub,
+    args,
+    { readFlag, readValue, readNumberOption, firstPositional, rootArgs, laneId },
+    { runOnPhysicalDeviceMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.runOnPhysicalDevice") },
+  );
+  if (appleDeviceHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleDeviceHelperPlan.label,
+      ...(appleDeviceHelperPlan.formatter ? { formatter: appleDeviceHelperPlan.formatter } : {}),
+      ...(appleDeviceHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleDeviceHelperPlan.minTimeoutMs } : {}),
+      ...(appleDeviceHelperPlan.exitCodeFromResult ? { exitCodeFromResult: appleDeviceHelperPlan.exitCodeFromResult } : {}),
+      steps: [iosStep("result", appleDeviceHelperPlan.method, appleDeviceHelperPlan.payload)],
+    };
+  }
+  const appleShareHelperPlan = tryBuildAppleSharePlan(
+    sub,
+    args,
+    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message) },
+    {
+      shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp"),
+      shareRevokeMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareRevoke"),
+    },
+  );
+  if (appleShareHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleShareHelperPlan.label,
+      formatter: appleShareHelperPlan.formatter,
+      ...(appleShareHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleShareHelperPlan.minTimeoutMs } : {}),
+      // `share --dry-run` that found something a real share would stop on exits 1.
+      ...(appleShareHelperPlan.formatter === "apple-share-dry-run"
+        ? { exitCodeFromResult: (result: unknown) => ((unwrapActionEnvelope(result) as { ready?: unknown } | null)?.ready === false ? 1 : 0) }
+        : {}),
+      steps: [iosStep("result", appleShareHelperPlan.method, appleShareHelperPlan.payload)],
+    };
+  }
   if (sub === "devices" || sub === "list" || sub === "ls")
     return iosAction("iOS simulator devices", "listDevices");
   if (sub === "claim") {
@@ -18550,6 +19216,203 @@ function buildIosSimulatorPlan(
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
     });
+  }
+  if (sub === "expo" || sub === "expo-preview") {
+    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install] [--phone]`:
+    // the lane's Expo app on its simulator, in Expo Go when it can run there.
+    // The strict parse is the reading: a repeated flag or a second folder is
+    // never left over for a positional reader to take (`--port 1 --port 1`
+    // made the second `1` the app's folder).
+    const strict = assertStrictAppleVerbArgs("expo preview", "expo", args, {
+      repeatable: GENERIC_OBJECT_ARG_KEYS,
+      values: {
+        ...GENERIC_OBJECT_ARG_FLAGS,
+        "--path": "path", "--app-dir": "path", "--port": "port", "--device": "device", "--udid": "device",
+        "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: {
+        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+        "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
+        "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
+      },
+    }, "one");
+    if (strict.values.path && strict.positional) {
+      throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+    }
+    const appFolder = strict.values.path ?? strict.positional;
+    const expoGo = strict.flags.expoGo === true;
+    const build = strict.flags.build === true;
+    if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
+    const phone = strict.flags.phone === true;
+    if (phone && process.platform !== "darwin" && !targetMachine) {
+      if (build || strict.flags.install) {
+        throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
+      }
+      if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      return buildIosSimulatorPlan([
+        "expo-tunnel-start",
+        ...(laneId ? ["--lane", laneId] : []),
+        ...(appFolder ? ["--path", appFolder] : []),
+        ...(strict.values.port ? ["--port", strict.values.port] : []),
+        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+      ], globalProjectRoot);
+    }
+    const port = strict.values.port ? Number(strict.values.port) : null;
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
+    return {
+      kind: "execute",
+      label: "Expo preview",
+      formatter: "expo-preview" as const,
+      // `--phone` asked for a phone link: one that was not published is a failure, not a quiet note.
+      ...(phone ? {
+        exitCodeFromResult: (result: unknown) => {
+          const value = unwrapActionEnvelope(result) as { phonePreview?: { ready?: unknown } } | null;
+          return value?.phonePreview?.ready === false ? 1 : 0;
+        },
+      } : {}),
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      steps: [
+        iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
+          deviceUdid: strict.values.device ?? null,
+          ...rootArgs(),
+          chatSessionId: claimArgs.chatSessionId,
+          // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
+          path: appFolder?.split(path.sep).join("/") ?? null,
+          mode: expoGo ? "expo-go" : build ? "build" : "auto",
+          ...(port != null ? { port } : {}),
+          ...(strict.flags.install ? { install: true } : {}),
+          ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
+          ...(strict.flags.force ? { force: true } : {}),
+          // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
+          ...(phone ? { physicalPreview: true } : {}),
+        })),
+      ],
+    };
+  }
+  if (sub === "expo-status") {
+    assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
+    return iosAction("Expo Metro servers", "expoPreviewStatus");
+  }
+  if (sub === "expo-stop") {
+    // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
+    assertStrictAppleVerbArgs("expo stop", "expo", args, { values: {}, booleans: { "--all": "all", "--here": "here" } }, "none");
+    const all = readFlag(args, ["--all"]);
+    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+  }
+  if (sub === "expo-skills") {
+    // Its own `--text`: the generic table cut the skill names.
+    const skillsAction = (payload: JsonObject) => ({ ...iosAction("Expo agent skills", "expoSkillsSync", payload), formatter: "expo-skills" as const });
+    // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
+    // Accepts a positional folder path (matching `daex expo init <dir>`) as well as
+    // `--path`/`--app-dir`/`--dir`, and respects `--project-root`, `--lane`, or caller `cwd`
+    // cleanly in `--no-code` shells instead of silently falling back to a synthetic lane root.
+    const explicitRoot = readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
+    const appPath = readValue(args, ["--path", "--app-dir", "--dir"]) ?? firstPositional(args);
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+    const resolvedWorkspaceFromEnv = workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const normalizeRelPath = (value: string): string => (path.isAbsolute(value) ? value : value.split(path.sep).join("/"));
+    const relativeInside = (candidate: string, root: string): string | null => {
+      const rel = path.relative(root, candidate);
+      if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+      return rel.split(path.sep).join("/") || ".";
+    };
+    const realOrResolved = (target: string): string => {
+      const resolved = path.resolve(target);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
+    if (explicitRoot) {
+      const resolvedRoot = resolveCliPathArg(explicitRoot);
+      return skillsAction({
+        projectRoot: resolvedRoot,
+        ...(laneId ? { laneId } : {}),
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    // An explicit `--lane <id>` owns the root; never override it with a local cwd-resolved projectRoot.
+    if (hasExplicitLaneFlag && laneId) {
+      return skillsAction({
+        laneId,
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    const roots = rootArgs();
+    const serviceRoot = typeof roots.projectRoot === "string"
+      ? roots.projectRoot
+      : resolvedWorkspaceFromEnv;
+    // A folder outside the current workspace (a `--no-code` shell, a standalone
+    // app): inside a git monorepo the repo root is `projectRoot` and the app is
+    // `path` (the service accepts only a repository's top); otherwise the folder itself.
+    const standaloneSkills = (absoluteTarget: string) => {
+      let gitRoot: string | null = null;
+      for (let cursor = absoluteTarget; ; cursor = path.dirname(cursor)) {
+        if (fs.existsSync(path.join(cursor, ".git"))) {
+          gitRoot = cursor;
+          break;
+        }
+        if (path.dirname(cursor) === cursor) break;
+      }
+      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
+      return gitRoot && nestedRel && nestedRel !== "."
+        ? skillsAction({ projectRoot: gitRoot, path: nestedRel, ...(laneId ? { laneId } : {}) })
+        : skillsAction({ projectRoot: absoluteTarget, ...(laneId ? { laneId } : {}) });
+    };
+    if (appPath) {
+      const absoluteTarget = path.resolve(appPath);
+      const rel = serviceRoot
+        ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(serviceRoot))
+        : null;
+      if (rel !== null) {
+        return skillsAction({ ...roots, path: rel });
+      }
+      return standaloneSkills(path.resolve(appPath));
+    }
+    const cwd = path.resolve(process.cwd());
+    const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
+      && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;
+    if (cwdOutsideWorkspace && !hasExplicitLaneFlag) {
+      return standaloneSkills(cwd);
+    }
+    return skillsAction({ ...roots });
+  }
+  if (sub === "scaffold" || sub === "starter") {
+    // `daex apple scaffold [--template swiftui|expo] <dir> [--name "My App"]`:
+    // a bundled offline starter, written in milliseconds with no prompts.
+    // Under `apple` the starter is SwiftUI unless named (`daex expo init` passes expo).
+    assertStrictAppleVerbArgs("apple scaffold", "apple scaffold", args, {
+      values: {
+        "--template": "template", "-t": "template", "--name": "name",
+        "--bundle-id-prefix": "bundleIdPrefix", "--bundle-prefix": "bundleIdPrefix",
+        "--dir": "dir", "--path": "dir", "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: { "--here": "here" },
+    }, "one");
+    const template = readValue(args, ["--template", "-t"]) ?? "swiftui";
+    const name = readValue(args, ["--name"]);
+    const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    // The root first: its value must never be read as the new folder.
+    const roots = rootArgs();
+    const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
+    // Relative to where the command runs, as any shell path is. Inside the
+    // root the service resolves against (the one sent here, else the
+    // workspace), it travels relative to that root, so on another machine
+    // (`--machine`) it lands in that machine's copy, not at this path.
+    const absoluteTarget = path.resolve(targetDir);
+    // With only a lane sent, its worktree is known here only from the workspace env.
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
+    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const fromRoot = serviceRoot ? path.relative(serviceRoot, absoluteTarget) : "..";
+    return { ...iosAction("Apple starter", "scaffoldStarter", {
+      ...roots,
+      template,
+      // `/` on the wire: a Mac reads `apps\\my-app` as one folder name.
+      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot.split(path.sep).join("/") || "." : absoluteTarget,
+      ...(name ? { name } : {}),
+      ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
+    }), formatter: "apple-scaffold" as const };
   }
   if (sub === "launch" || sub === "open") {
     // Simulator.app stays closed (the device runs inside ADE) unless
@@ -18709,7 +19572,7 @@ function buildIosSimulatorPlan(
                 backendStyle: "manual",
                 backendName: "ade-ios-simulator",
                 toolName: "ios-sim proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {
@@ -18777,7 +19640,10 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
-    return iosAction("iOS simulator preview render", "renderPreview", {
+    return {
+      // A render that did not happen (Xcode not ready, no preview image) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator preview render", "renderPreview", {
       ...rootArgs(),
       sourceFilePath: requireValue(
         readValue(args, ["--source", "--file"]),
@@ -18790,7 +19656,8 @@ function buildIosSimulatorPlan(
       ),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    });
+    }),
+    };
   }
   if (
     sub === "preview-current" ||
@@ -18818,7 +19685,8 @@ function buildIosSimulatorPlan(
       ...rootArgs(),
     });
   }
-  if (sub === "snapshot" || sub === "screen" || sub === "elements") {
+  // `look` is the Cloud iPhone's word for the same read.
+  if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
@@ -19402,7 +20270,15 @@ function buildIosSimulatorPlan(
   if (sub === "wait-for-element" || sub === "wait-for") {
     const timeoutMs = readNumberOption(args, ["--timeout-ms"]);
     const gone = readFlag(args, ["--gone", "--hidden"]);
+    // `--label` is already the whole label here; `--exact` makes `--text` one
+    // too, so the Cloud iPhone's spelling of the check works on this Mac.
+    const exact = readFlag(args, ["--exact"]);
     const target = elementTargetArgs();
+    const query = isRecord(target.query) ? target.query : null;
+    if (exact && query && typeof query.text === "string" && query.label == null) {
+      query.label = query.text;
+      delete query.text;
+    }
     // A miss (`ok: false`: it never appeared, or never went) exits 1, so
     // `wait-for-element … && tap-element …` stops there.
     return {
@@ -19485,7 +20361,9 @@ function buildIosSimulatorPlan(
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
     const targetId = readValue(args, ["--target"]);
     const scheme = readValue(args, ["--scheme"]);
-    const projectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    // `/` on the wire, as for the starter: a Mac reads `apps\\ios\\X.xcodeproj` as one name.
+    const rawProjectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    const projectPath = rawProjectPath && !path.isAbsolute(rawProjectPath) ? rawProjectPath.split(path.sep).join("/") : rawProjectPath;
     const testPlan = readValue(args, ["--test-plan"]);
     const onlyTesting = readList(["--only", "--only-testing"]);
     const skipTesting = readList(["--skip", "--skip-testing"]);
@@ -19498,6 +20376,8 @@ function buildIosSimulatorPlan(
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
       progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes.",
       formatter: "apple-tests" as const,
+      // A failed, timed-out or empty run (no test matched --only) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { passed?: unknown } | null)?.passed === true ? 0 : 1,
       steps: [
         iosStep("result", "runTests", collectGenericObjectArgs(args, {
           ...(laneId ? { laneId } : {}),
@@ -19512,6 +20392,50 @@ function buildIosSimulatorPlan(
           ...(buildOnly ? { buildOnly: true } : {}),
           ...(timeoutMs == null ? {} : { timeoutMs }),
         })),
+      ],
+    };
+  }
+  if (sub === "release") {
+    // A folder of this computer never reaches another Mac's release: it signed
+    // that Mac's copy of this checkout instead. Refused, not dropped.
+    if (targetMachine && args.some((token) => /^--(?:project-root|root)(?:=|$)/.test(token))) {
+      throw new CliUsageError(
+        `apple release --machine "${targetMachine}": --project-root names a folder on this computer, which the other Mac doesn't have. `
+          + "Run it from that folder's own project, or pass --path <app folder inside this project>.",
+      );
+    }
+    // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
+    const scopedRoot = rootArgs();
+    // Flags first, on every OS: `--dryrun` or `--build-number` with no value is
+    // the answer, not "requires macOS".
+    const releaseArgs = parseAppleReleaseFlags(args, {
+      targetMachine,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    assertAppleReleasePlatform({
+      targetMachine,
+      dryRun: releaseArgs.dryRun === true,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.release");
+    return {
+      kind: "execute",
+      label: "Apple release",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      progressNotice: releaseArgs.dryRun
+        ? "apple release: inspecting project and signing plan…"
+        : releaseArgs.exportOnly
+          ? "apple release: archiving and exporting signed .ipa…"
+          : "apple release: archiving, signing, and uploading to App Store Connect…",
+      formatter: "apple-release" as const,
+      // A dry run that found a problem a real release would stop on exits 1.
+      ...(releaseArgs.dryRun ? { exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0 } : {}),
+      steps: [
+        iosStep("result", "release", {
+          ...(laneId ? { laneId } : {}),
+          ...scopedRoot,
+          ...releaseArgs,
+        }),
       ],
     };
   }
@@ -21931,6 +22855,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
           "scroll",
           collectGenericObjectArgs(args, {
             ...readBrowserAgentActionArgs(args),
+            // `--selector` & co.: scroll the element (or the scrollable box around it).
+            ...readBrowserClickTargetArgs(args),
             x: readNumberOption(args, ["--x"]),
             y: readNumberOption(args, ["--y"]),
             deltaX,
@@ -22282,7 +23208,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ? firstBrowserPositional(args)
       : null;
     if (value == null && label == null && index == null && !positional) {
-      throw new CliUsageError("browser select-option requires --value, --label, or --index.");
+      throw new CliUsageError("browser select-option requires --option-value, --option-label, --option-index, or a positional option value.");
     }
     return {
       kind: "execute",
@@ -22528,7 +23454,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                   backendStyle: "manual",
                   backendName: "ade-browser",
                   toolName: "browser record",
-                  callerRoot: process.cwd(),
+                  ...proofCallerRootArgs(),
                   ...ownerBase,
                   inputs: shouldIngest
                     ? [
@@ -22624,7 +23550,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                 backendStyle: "manual",
                 backendName: "ade-browser",
                 toolName: "browser proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {
@@ -23686,11 +24612,15 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
   }
   const sub = firstPositional(args) ?? "status";
   if (sub === "status" || sub === "list" || sub === "ls") {
+    const named = args.filter((arg) => !arg.startsWith("-") && arg !== sub)[0]?.trim().toLowerCase();
+    if (named && !isConnectProviderId(named)) {
+      throw new CliUsageError(`Unknown integration "${named}". Use one of: ${CONNECT_PROVIDER_IDS.join(", ")}.`);
+    }
     return {
       kind: "execute",
       label: "integrations status",
       formatter: "integrations",
-      steps: [actionStep("result", "integration_connect", "status", {})],
+      steps: [actionStep("result", "integration_connect", "status", named ? { provider: named } : {})],
     };
   }
   if (sub === "connect" || sub === "request" || sub === "add") {
@@ -23934,8 +24864,19 @@ function buildCloudPlan(args: string[]): CliPlan {
     case "sleep":
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
-    case "start":
-      return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
+    case "start": {
+      // `--wait`: wake, then read until its brain answers over sync (`cliCloudHealth.ts`).
+      const waitRaw = readValue(args, ["--timeout"]);
+      const wait = readFlag(args, ["--wait"]);
+      if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
+      if (!wait) return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
+      const waitMs = waitRaw == null ? MACHINE_HEALTH_DEFAULT_WAIT_MS : parseSnoozeDurationMs(waitRaw);
+      if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
+      return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
+    }
+    case "health":
+    case "doctor":
+      return machineHealthPlan(target(), "cloud-health");
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat, nothing installed.
     case "recommend": {
       const need = readValue(args, ["--need"]) ?? firstPositional(args);
@@ -24090,8 +25031,13 @@ function buildCloudPlan(args: string[]): CliPlan {
       // Ready machines are gone: a new lane gets its own computer when it starts.
       throw new CliUsageError(`daex cloud ready no longer exists: ${BRAND.NAME} makes a computer for each new lane. Use daex chat create --machine cloud --provider <p> --model <id> --prompt \"…\".`);
     default:
-      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, snapshots, jobs, project, list, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
+      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, snapshots, jobs, project, list, health, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
   }
+}
+
+/** `cloud health`, `cloud wake --wait` and `doctor --machine`: one read of another computer; `waitMs` only for a wake. */
+function machineHealthPlan(machine: string, source: MachineHealthSource, waitMs = 0): MachineHealthPlan {
+  return { kind: "machine-health", machine, source, waitMs };
 }
 
 /** The lane verbs: `ade cloud lanes` lists; `show|delete|free|start|keep|git <lane>`; a lane alone is `show`. */
@@ -24386,20 +25332,48 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     if (!execTail?.length) {
       throw new CliUsageError("secrets exec needs the command after `--`: daex secrets exec [--env NAME] -- npm run deploy");
     }
-    const names = readRepeatedValues(args, ["--env", "--name"]);
+    const nameValues = readRepeatedValues(args, ["--env", "--name"]);
+    // An empty selector must never widen to "every secret", or drop silently.
+    if (nameValues.some((value) => !splitCommaList([value]).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
+    const names = splitCommaList(nameValues);
     const timeoutValue = readValue(args, ["--timeout"]);
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
+    // `--cwd <dir>`: where the command runs (relative to here). The brain still
+    // refuses any folder outside this project and its lanes, symlinks resolved.
+    const cwdValue = readValue(args, ["--cwd"]);
+    if (cwdValue != null && !cwdValue.trim()) throw new CliUsageError("secrets exec --cwd needs a folder.");
+    // `--raw`: print only the command's own stdout (masked as always), its
+    // stderr to stderr, and exit with its code: no JSON or status line to unwrap.
+    const rawOutput = readFlag(args, ["--raw", "--stdout-only"]);
+    // Anything else before `--` is refused: a typo such as `--only NAME` was
+    // skipped and the command got every secret.
+    const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
+    if (leftover !== undefined) {
+      throw new CliUsageError(
+        leftover.startsWith("-")
+          ? `secrets exec: unknown option ${leftover}. Pick secrets with --env NAME (or --name); the command goes after \`--\`.`
+          : `secrets exec: unexpected "${leftover}" before \`--\`. Pick secrets with --env NAME; the command goes after \`--\`.`,
+      );
+    }
+    const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
+    // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
+    const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
     return {
       kind: "execute",
       label: "secrets exec",
       formatter: "secrets-exec",
       steps: [actionStep("result", "project_secret", "exec", {
         command: execTail,
-        cwd: process.cwd(),
+        cwd: cwdValue != null ? resolveCliPathArg(cwdValue.trim()) : process.cwd(),
         ...(names.length ? { names } : {}),
         timeoutMs,
       })],
+      ...(rawOutput ? { rawOutput: secretsExecRawOutput } : {}),
       minTimeoutMs: timeoutMs + 30_000,
+      ...(askedTimeoutMs > timeoutMs
+        ? { progressNotice: `secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.` }
+        : {}),
+      // The command's own exit code, in --json and --text alike (124 timed out, 128+n signal).
+      exitCodeFromResult: secretsExecExitCode,
     };
   }
   if (sub === "list" || sub === "ls") {
@@ -25829,6 +26803,16 @@ function formatLinearIssueText(result: unknown, fallbackId: string): string {
   const comments = isRecord(issue.raw) && isRecord(issue.raw.comments) ? issue.raw.comments : null;
   const commentNodes = comments && Array.isArray(comments.nodes) ? comments.nodes.length : null;
   const moreComments = comments && isRecord(comments.pageInfo) && comments.pageInfo.hasNextPage === true;
+  // Linear mirrors comments to a synced GitHub issue: say so before anyone comments.
+  const githubSync = Array.isArray(issue.githubSync)
+    ? issue.githubSync
+      .filter(isRecord)
+      .map((sync) => {
+        // A sync Linear reports without its repo is still a mirror.
+        const repo = asString(sync.repo);
+        return repo ? (typeof sync.number === "number" ? `${repo}#${sync.number}` : repo) : "an unknown repo";
+      })
+    : [];
   const facts = renderKeyValues(
     `${asString(issue.identifier) ?? fallbackId}  ${asString(issue.title) ?? ""}`.trimEnd(),
     [
@@ -25841,8 +26825,9 @@ function formatLinearIssueText(result: unknown, fallbackId: string): string {
       ["comments", commentNodes == null ? null : moreComments ? `${commentNodes}+` : commentNodes],
       ["archived", asString(issue.archivedAt)],
       ["url", asString(issue.url)],
+      ["github sync", githubSync.length ? `${githubSync.join(", ")} (comments post there too; --allow-public to comment)` : null],
     ],
-    ["labels", "parent", "url"],
+    ["labels", "parent", "url", "github sync"],
   );
   const childLines = children.map((line) => `  ${line}`);
   const description = asString(issue.description)?.trim() ?? "";
@@ -25951,6 +26936,9 @@ function formatLinearImagesText(result: unknown, options: { hintCommand: string 
   return count > 0 ? `\n${count} Linear picture${count === 1 ? "" : "s"} in the description: \`${options.hintCommand}\` saves them here.` : null;
 }
 
+/** `daex linear edit` and the names agents guess for it (`issue-update`). */
+const LINEAR_EDIT_VERBS = new Set(["edit", "update", "issue-update", "update-issue", "issue-edit", "edit-issue"]);
+
 /** `ade linear set-<field> <id> <value>`: the field each shorthand edits. */
 const LINEAR_SET_FIELD_COMMANDS: Record<string, { field: keyof LinearFieldInput; flags: string[]; noun: string }> = {
   "set-priority": { field: "priority", flags: ["--priority"], noun: "priority" },
@@ -26024,7 +27012,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     // Omitting an issue id detaches every issue from the session; default a
     // positional / the session's injected issue when one is available.
     const issueId = asString(
-      readIssueIdFlag(args) ?? firstPositional(args) ?? sessionLinearIssueId(),
+      readIssueIdFlag(args) ?? firstPositional(args) ?? envLinearIssueId(),
     );
     const input: JsonObject = { chatSessionId };
     maybePut(input, "issueId", issueId);
@@ -26063,12 +27051,15 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment") {
+    // An issue synced to GitHub mirrors the comment there; the brain refuses
+    // it unless the caller opts in.
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"]);
     const body = requireValue(value, "comment body");
     return {
       kind: "execute",
       label: "linear comment",
-      steps: [actionArgsListStep("result", "linear_issue_tracker", "createComment", [issueId, body])],
+      steps: [actionArgsListStep("result", "linear_issue_tracker", "createComment", [issueId, body, ...(allowPublic ? [{ allowPublic: true }] : [])])],
     };
   }
   if (sub === "set-state" || sub === "status" || sub === "state") {
@@ -26126,12 +27117,13 @@ function buildLinearPlan(args: string[]): CliPlan {
       formatText: formatLinearIssueWrite("Updated", issueId),
     };
   }
-  if (sub === "edit" || sub === "update") {
+  if (LINEAR_EDIT_VERBS.has(sub)) {
     const input = readLinearFieldFlags(args, "update");
     const issueId = requireLinearIssueId(args);
     if (!hasLinearFieldInput(input)) {
       throw new CliUsageError(
-        "linear edit needs at least one field to change, like --title, --description, --state, or --priority.",
+        "linear edit needs a field to change, like --title, --description, --state, or --priority. "
+          + "To move the state: daex linear set-state <id> \"<state>\".",
       );
     }
     return {
@@ -26197,6 +27189,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment-edit" || sub === "edit-comment") {
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const commentId = requireValue(asString(readValue(args, ["--comment-id", "--comment"]) ?? firstPositional(args)), "comment id (`daex linear issue-comments <issue> --json` lists them)");
     let body = asString(readTextOrFileOption(args, ["--body", "-m", "--message"], ["--body-file"]) ?? null);
     if (!body) {
@@ -26207,7 +27200,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "linear comment-edit",
-      steps: [actionArgsListStep("result", LINEAR_TRACKER, "updateComment", [commentId, requireValue(body, "new comment text")])],
+      steps: [actionArgsListStep("result", LINEAR_TRACKER, "updateComment", [commentId, requireValue(body, "new comment text"), ...(allowPublic ? [{ allowPublic: true }] : [])])],
       formatText: () => `Updated comment ${commentId}.`,
     };
   }
@@ -26230,6 +27223,11 @@ function buildLinearPlan(args: string[]): CliPlan {
     // `--images` downloads the issue's Linear-hosted pictures into this
     // project's cache. Off by default: a plain read stays one request.
     const withImages = readFlag(args, ["--images", "--with-images"]);
+    // `linear issue update ENG-1 --state Done` reads an issue named "update".
+    const verb = peekFirstPositional(args);
+    if (verb === "update" || verb === "edit" || verb === "set-state") {
+      throw new CliUsageError(`'linear issue' only reads. Change an issue: daex linear set-state <id> "<state>", or daex linear edit <id> --title … --state ….`);
+    }
     const issueId = requireLinearIssueId(args);
     return {
       kind: "execute",
@@ -26364,10 +27362,6 @@ function buildLinearPlan(args: string[]): CliPlan {
     // (`--team ADE`) is never taken for the title.
     const fields = readLinearFieldFlags(args, "create");
     const base: JsonObject = {};
-    const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
-      ? null
-      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId();
-    if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const relationFlags: Array<[string[], string]> = [
       [["--blocks"], "blocks"],
       [["--blocked-by"], "blocked_by"],
@@ -26376,6 +27370,11 @@ function buildLinearPlan(args: string[]): CliPlan {
     ];
     const relationFlag = relationFlags.find(([flags]) => readFlag(args, flags))?.[1];
     if (relationFlag) base.relation = relationFlag;
+    // A named relation needs its source issue; a plain "related" link can be left out.
+    const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
+      ? null
+      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: !relationFlag, flag: "--from" });
+    if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const teamKey = asString(readValue(args, ["--team", "--team-key"]))
       ?? teamKeyFromIdentifier(sourceIssueId)
       ?? teamKeyFromIdentifier(fields.parent);
@@ -26447,7 +27446,7 @@ function buildLinearPlan(args: string[]): CliPlan {
   }
   throw new CliUsageError(
     `Unknown linear command '${sub}'. Supported: quick-view, picker-data, issues, my-issues, `
-      + `search-issues, issue, comments, attach, detach, create, edit, comment, assign, label, unlabel, set-state, `
+      + `search-issues, issue, comments, attach, detach, create, edit (issue-update), comment, assign, label, unlabel, set-state, `
       + `set-priority, set-estimate, set-cycle, set-project, set-milestone, set-due, set-parent, relate, inbox, `
       + `archive, restore, delete, cancel, reopen, duplicate, comment-edit, comment-delete, project-update, graphql.`,
   );
@@ -26512,8 +27511,8 @@ function buildUpdatePlan(args: string[]): CliPlan {
   }
   // This machine's update state (and its open app's updater), with or without a brain.
   if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
-  if (typed === "check") return { kind: "brain", rest: ["update", ...args] };
-  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check.`);
+  if (typed === "check" || typed === "track") return { kind: "brain", rest: ["update", ...args] };
+  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
 }
 
 /**
@@ -26685,6 +27684,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   // after them must not be read as their value.
   "--item",
   "--item-id",
+  "--body-file",
   // `chat read --tool <n>`: a session after it is not its value.
   "--tool",
   "--tool-output",
@@ -27053,6 +28053,11 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "-h" || primary === "--help") {
     return buildHelpPlan(topLevelHelpText(), null, options);
   }
+  // asc's own flags, `--help` included, are asc's: `daex help asc` is ours.
+  // (`firstPositional` took "asc" out of `args`: the rest is asc's.)
+  if (primary.toLowerCase() === "asc" && command[0]?.toLowerCase() === "asc") {
+    return { kind: "asc", rest: args };
+  }
   const primaryHelpKey = CLI_COMMAND_ALIASES[primary] ?? primary;
   // The browser grammar carries values the global table does not, and a `--`
   // that belongs to one of them must not fence `--help` out of the scan.
@@ -27066,6 +28071,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
           : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
+    if (primaryHelpKey === "expo") {
+      return buildHelpPlan(buildExpoHelp(args), helpCatalogTopic(helpKey), options);
+    }
     if (primaryHelpKey === "apple") {
       return buildHelpPlan(buildIosSimulatorHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -27087,6 +28095,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     const subtopic = topics[1];
     const helpKey = subtopic ? helpKeyWithSubcommand(key, [subtopic]) : key;
     const nestedHelpArgs = subtopic ? topics.slice(1) : [];
+    if (key === "expo") {
+      return buildHelpPlan(buildExpoHelp(nestedHelpArgs), helpCatalogTopic(helpKey), options);
+    }
     if (key === "apple") {
       return buildHelpPlan(
         buildIosSimulatorHelp(nestedHelpArgs),
@@ -27340,6 +28351,13 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     };
   }
   if (primary === "doctor") {
+    // `--machine <name>`: another computer's health, read-only (`cliCloudHealth.ts`). One machine at a time.
+    if (readFlag(args, ["--all-machines"])) throw new CliUsageError("daex doctor reads one other machine: daex doctor --machine <name>.");
+    const machine = readValue(args, ["--machine"]);
+    if (machine != null) {
+      if (!machine.trim() || machine.includes(",")) throw new CliUsageError("daex doctor --machine <name> (one machine, as daex machines list names it).");
+      return machineHealthPlan(machine.trim(), "doctor");
+    }
     return {
       kind: "doctor",
       online: readFlag(args, ["--online"]),
@@ -27497,7 +28515,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "ios"
     || primary === "simulator"
   )
-    return buildIosSimulatorPlan(args, options.projectRoot ?? null);
+    return buildIosSimulatorPlan(args, options.projectRoot ?? null, options.machine ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null, options.machine ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.
@@ -28621,7 +29640,11 @@ class SocketJsonRpcClient {
   }
 
   /** `requestOptions.timeoutMs` overrides the connection's wait for this one call. */
-  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number }): Promise<unknown> {
+  /**
+   * `requestOptions.signal`: the caller stopped waiting (the stdio bridge's
+   * own client sent `ade/requests/cancel`): the brain is told to stop too.
+   */
+  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<unknown> {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId;
     this.nextId += 1;
@@ -28635,11 +29658,37 @@ class SocketJsonRpcClient {
     const body = `${JSON.stringify(payload)}\n`;
     return new Promise((resolve, reject) => {
       const pendingKey = String(id);
-      const timer = setTimeout(() => {
-        this.pending.delete(pendingKey);
-        reject(new Error(`Timed out waiting for ${method}.`));
-      }, requestOptions?.timeoutMs ?? this.timeoutMs);
-      this.pending.set(pendingKey, { resolve, reject, timer });
+      const signal = requestOptions?.signal ?? null;
+      // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+      const giveUp = (error: unknown): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (!this.pending.delete(pendingKey)) return;
+        try {
+          this.notify(REQUEST_CANCEL_METHOD, { ids: [id] });
+        } catch {
+          // The connection is failing; its close stops the call on the brain.
+        }
+        reject(error);
+      };
+      const onAbort = (): void => giveUp(signal?.reason ?? new Error(`Stopped waiting for ${method}.`));
+      const timer = setTimeout(
+        () => giveUp(new Error(`Timed out waiting for ${method}.`)),
+        requestOptions?.timeoutMs ?? this.timeoutMs,
+      );
+      this.pending.set(pendingKey, {
+        resolve: (value: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        timer,
+      });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.write(body, "utf8", (error) => {
         if (!error) return;
         clearTimeout(timer);
@@ -29120,6 +30169,14 @@ function installRuntimeProcessErrorBoundary(label: string): () => void {
       return;
     }
     write("fatal uncaught exception", error);
+    // Record a pre-ready startup strike for an active signed `brain` layer
+    // (automatically a no-op once the RPC socket has bound and marked healthy).
+    try {
+      (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+        .__daexBrainBoot?.recordFailure?.("serve_uncaught_exception");
+    } catch {
+      // Best-effort strike recording before process exit.
+    }
     // Sentry captured this already (its handler runs first); give the report
     // a moment to leave before the process does.
     // The exit must not depend on the flush: a brain that just threw is not
@@ -29369,19 +30426,72 @@ export function shouldAutoRegisterProjectForPlan(
   return plan.steps.some((step) => !isMachineRuntimeScopedMethod(step.method));
 }
 
-export function automaticProjectRegistrationParams(rootPath: string): {
-  rootPath: string;
-  catalogVisibility: "system";
-  registrationSource: "runtime-auto";
-  withoutIcon: true;
-} {
-  return {
-    rootPath,
-    catalogVisibility: "system",
-    registrationSource: "runtime-auto",
-    // The CLI only wants the id; an icon costs the brain a worker process.
-    withoutIcon: true,
-  };
+/** A step that only reads: a machine-scoped method, a declared-read action, or a read-only tool. Unknown is not a read. */
+function stepOnlyReads(step: InvocationStep): boolean {
+  if (isMachineRuntimeScopedMethod(step.method)) return true;
+  if (step.method !== "ade/actions/call" || typeof step.params !== "object" || step.params === null) return false;
+  const name = asString(step.params.name);
+  if (name === "run_ade_action") {
+    const call = isRecord(step.params.arguments) ? step.params.arguments : null;
+    const domain = asString(call?.domain);
+    const action = asString(call?.action);
+    return Boolean(domain && action && adeActionAccess(domain, action) === "read");
+  }
+  return Boolean(name && READ_ONLY_ADE_TOOLS.has(name));
+}
+
+/**
+ * A read-only command in a plain folder, refused before any brain is asked
+ * (the brain refuses every folder no person added anyway: `requireRegistered`).
+ * Reading never made a project, and a hidden one left behind broke later
+ * commands when its `.daex` was deleted.
+ */
+export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, projectRoot: string): string | null {
+  if (!shouldAutoRegisterProjectForPlan(plan)) return null;
+  if (!plan.steps.every(stepOnlyReads)) return null;
+  if (!isPlainStandaloneFolder(projectRoot)) return null;
+  return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
+}
+
+/**
+ * The refusal for a folder the brain does not have as a project: how to add
+ * it, by hand's same steps. When the folder came from an inherited
+ * `ADE_PROJECT_ROOT` and the caller named another brain (`--socket`), says
+ * that too: the usual cause is a lane shell pointed at a dev brain.
+ */
+function projectNotRegisteredMessage(input: {
+  projectRoot: string;
+  endpoint: string | null;
+  inheritedRoot: boolean;
+}): string {
+  // A `tcp://…?token=…` endpoint carries its bearer token: never print it.
+  const endpoint = input.endpoint?.replace(/[?#].*$/, "").replace(/\/\/[^/@]*@/, "//") || null;
+  const add = `${BRAND.CLI}${endpoint ? ` --socket ${quoteShellArg(endpoint)}` : ""} projects add ${quoteShellArg(input.projectRoot)}`;
+  if (input.inheritedRoot && endpoint) {
+    return `ADE_PROJECT_ROOT (inherited from this shell) names ${input.projectRoot}, which the ${BRAND.NAME} brain at ${endpoint} does not have as a project, so ${BRAND.NAME} did not register it there. `
+      + `Run from the project you mean (or pass --project-root <folder>), or add it there on purpose: ${add}`;
+  }
+  // The home folder is never a project: there is nothing to add.
+  if (pathsEqual(input.projectRoot, os.homedir())) {
+    return `${input.projectRoot} is your home folder, not a ${BRAND.NAME} project. Run this from a project folder (or pass --project-root <folder>).`;
+  }
+  return `${input.projectRoot} is not a ${BRAND.NAME} project yet, and ${BRAND.NAME} only adds a project when you ask. `
+    + `Add it (the same steps as in the app): ${add}, or run this from a project folder (--project-root <folder>).`;
+}
+
+/**
+ * `ADE_PROJECT_ROOT` this shell inherited, when the folder the command runs
+ * in belongs to a different project: the command uses the inherited one,
+ * which a caller pointing `--socket` at another brain rarely means.
+ */
+function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+  if (options.projectRoot != null) return null;
+  const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
+  if (!envRoot) return null;
+  const inherited = path.resolve(envRoot);
+  const here = findProjectRoots(cwd).projectRoot;
+  return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
 }
 
 function buildMachinesPlan(args: string[]): CliPlan {
@@ -30150,6 +31260,9 @@ async function resolveDesktopSocketProjectId(
     );
     return isRecord(registered) ? asString(registered.projectId) : null;
   } catch (error) {
+    if (isProjectNotRegisteredError(error)) {
+      throw new CliProjectNotRegisteredError(projectNotRegisteredMessage({ projectRoot, endpoint: connection.socketPath ?? null, inheritedRoot: false }));
+    }
     // A genuinely legacy desktop socket has no `projects.add` at all, and
     // staying a pass-through is correct there. Anything else — a permission
     // refusal, a stale registry, a disk error — means `activeProjectId` is
@@ -30244,10 +31357,26 @@ async function createConnection(
         close: () => socketClient?.close(),
       };
       if (autoRegisterProject) {
+        // `--socket` at another brain with an inherited root that is not this
+        // folder's project: say which one the command uses.
+        const conflict = explicitEndpoint ? inheritedProjectRootConflict(options) : null;
+        if (conflict) {
+          process.stderr.write(
+            `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
+            + `Pass --project-root ${quoteShellArg(conflict.here)} to use this folder.\n`,
+          );
+        }
         const registered = await connection.request(
           "projects.add",
           automaticProjectRegistrationParams(roots.projectRoot),
-        );
+        ).catch((error: unknown) => {
+          if (!isProjectNotRegisteredError(error)) throw error;
+          throw new CliProjectNotRegisteredError(projectNotRegisteredMessage({
+            projectRoot: roots.projectRoot,
+            endpoint: explicitEndpoint ? machineSocketPath : null,
+            inheritedRoot: options.projectRoot == null && Boolean(process.env.ADE_PROJECT_ROOT?.trim()),
+          }));
+        });
         const registeredProjectId = isRecord(registered)
           ? asString(registered.projectId)
           : null;
@@ -30263,6 +31392,9 @@ async function createConnection(
       try {
         socketClient?.close();
       } catch {}
+      // The brain does not have this folder as a project: running it on an
+      // in-process runtime instead would make the folder a project anyway.
+      if (error instanceof CliProjectNotRegisteredError) throw error;
       if (args.machineRuntimeOnly) throw error;
       // A brain answered and was refused (a newer or foreign build, a role it
       // cannot serve, a repair blocked from inside it). Running this command
@@ -30317,11 +31449,15 @@ async function createConnection(
         activeProjectId = await resolveDesktopSocketProjectId(
           connection,
           roots.projectRoot,
-        );
+        ).catch((error: unknown) => {
+          connection.close();
+          throw error;
+        });
       }
       return connection;
     } catch (error) {
-      if (options.requireSocket) throw error;
+      // A brain that refused this folder: an in-process runtime must not open it instead.
+      if (options.requireSocket || error instanceof CliProjectNotRegisteredError) throw error;
     }
   }
 
@@ -30440,43 +31576,6 @@ async function createConnection(
     restoreRole();
     throw error;
   }
-}
-
-function buildInitializeParams(
-  options: GlobalOptions,
-  clientName: string,
-): JsonObject {
-  const envChatSessionId = asString(process.env.ADE_CHAT_SESSION_ID);
-  const envRunId = asString(process.env.ADE_RUN_ID);
-  const envStepId = asString(process.env.ADE_STEP_ID);
-  const envAttemptId = asString(process.env.ADE_ATTEMPT_ID);
-  const envOwnerId = asString(process.env.ADE_OWNER_ID);
-  const envChatScope = asString(process.env.ADE_CHAT_SCOPE);
-  return {
-    protocolVersion: PROTOCOL_VERSION,
-    clientInfo: { name: clientName, version: VERSION },
-    identity: {
-      callerId:
-        envChatSessionId ?? envAttemptId ?? syntheticCallerId(clientName),
-      role: options.role,
-      // The remote MCP runner launches this CLI for an outside AI app; the
-      // browser gate has to know that even when the call has no chat.
-      ...(asString(process.env.ADE_REMOTE_MCP_CONNECTION_ID)
-        ? { remoteMcpConnectionId: asString(process.env.ADE_REMOTE_MCP_CONNECTION_ID) }
-        : {}),
-      ...(envChatSessionId ? { chatSessionId: envChatSessionId } : {}),
-      ...(envRunId ? { runId: envRunId } : {}),
-      ...(envStepId ? { stepId: envStepId } : {}),
-      ...(envAttemptId ? { attemptId: envAttemptId } : {}),
-      ...(envOwnerId ? { ownerId: envOwnerId } : {}),
-      ...(envChatScope === "personal" ? { chatScope: "personal" } : {}),
-      computerUsePolicy: {
-        mode: "auto",
-        allowLocalFallback: options.role !== "external",
-        retainArtifacts: true,
-      },
-    },
-  };
 }
 
 function parseOptionalPort(value: string | null, label: string): number | null {
@@ -30813,6 +31912,38 @@ function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
   return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
+function isPackagedCliScriptPath(filePath: string | null): boolean {
+  if (!filePath) return false;
+  const dir = path.dirname(path.resolve(filePath));
+  if (path.basename(dir).toLowerCase() !== "ade-cli") return false;
+  const resourcesDir = path.dirname(dir);
+  return (
+    fs.existsSync(path.join(resourcesDir, "app.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+  );
+}
+
+function resolveActiveBrainLayerHashForCli(cliFilePath: string | null): string | null {
+  try {
+    const packaged = isPackagedCliScriptPath(cliFilePath);
+    const layerRuntime = brainBootLayerRuntime() ?? resolveLayerRuntime({
+      isPackaged: packaged,
+      env: process.env,
+      shellVersion: BUNDLED_VERSION || VERSION,
+      resourcesDir: packaged && cliFilePath ? path.dirname(path.dirname(path.resolve(cliFilePath))) : null,
+    });
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(resolveMachineAdeDir(process.env)),
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
+    });
+    return active?.layerId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {
   args: string[];
   buildHash: string | null;
@@ -30831,10 +31962,10 @@ function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): 
   ) {
     args.splice(0, 1, CLI_DIST_PATH, "serve");
     filePath = CLI_DIST_PATH;
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (runsThisNode && args[0]) {
     filePath = path.resolve(args[0]);
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (fs.existsSync(serviceCommand.command)) {
     filePath = path.resolve(serviceCommand.command);
     buildHash = computeRuntimeBuildHash(filePath);
@@ -32531,7 +33662,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw new Error(`${BRAND.NAME} runtime is not connected.`);
       }
       try {
-        const result = await client.request(method, request.params);
+        // A cancel from the bridge's own client reaches the brain too.
+        const result = await client.request(method, request.params, { signal: callerSignal() });
         if (method === "ade/initialize" && isRecord(result) && isRecord(result.runtimeInfo)) {
           const pid = result.runtimeInfo.pid;
           if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) brainPid = pid;
@@ -32566,8 +33698,13 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         void (stop?.waitForIdle() ?? Promise.resolve()).finally(finish);
       };
       client?.onClose(finishAfterActiveDispatches);
+      // Input ending is a half-close: a piped client still reads the answers.
       process.stdin.once("end", finishAfterActiveDispatches);
       process.stdin.once("close", finishAfterActiveDispatches);
+      // Output gone means nobody reads them: finish now, and closing the
+      // brain connection below cancels the reads still running for it.
+      process.stdout.once("error", finish);
+      process.stdout.once("close", finish);
     });
   } finally {
     unsubscribeNotifications?.();
@@ -32700,6 +33837,19 @@ async function runServe(
   // A brain starts with the desktop app on a cold launch: its background
   // provider CLI work waits out the launch (`launchQuiet.ts`).
   armLaunchQuiet();
+  // Work outside any client's request is the brain's own (pollers, timers):
+  // its GitHub requests share the background ceiling (`githubRequestGate.ts`).
+  treatUnscopedWorkAsBackground();
+  // ETags outlive a brain start, so its first reads are free 304s, not a
+  // counted re-read of everything (`githubConditionalRequestStore.ts`).
+  keepGithubConditionalRequestsIn(path.join(resolveMachineAdeLayout().adeDir, "cache"), {
+    warn: (event, meta) => {
+      try {
+        process.stderr.write(`${event} ${JSON.stringify(meta ?? {})}
+`);
+      } catch {}
+    },
+  });
   // Below the owner's minimum: one stderr line, and no Sentry errors from
   // this build. Never blocks the brain (a cloud computer's account updates it).
   startBrainClientUpdateCheck({ version: BUNDLED_VERSION || null });
@@ -32863,6 +34013,7 @@ async function runServe(
   let brainStallProfiler: BrainStallProfiler | null = null;
   let stopBrainHeartbeat: (() => void) | null = null;
   let stopBrainFreshnessMonitor: (() => void) | null = null;
+  let stopBrainQuietAutoUpdater: (() => void) | null = null;
   // Built much later than the watchdog that feeds it: the memory mitigation may
   // only restart a brain the service manager owns, and whether this one is that
   // brain is not known until the service command has been resolved.
@@ -32941,7 +34092,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry },
+    { ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -32950,7 +34101,6 @@ async function runServe(
       readMachineRuntimeActivitySummary,
       readMachineBusyFacts,
       readMachineNextScheduledWakeAt,
-      readMachineActivePrWatches,
       readMachineUpdateImpact,
       rearmMachineTimersAfterWake,
     },
@@ -33109,6 +34259,7 @@ async function runServe(
   const stallProfiler = brainStallProfiler;
   // After a failed Windows update, the handshakes that follow name what blocked it.
   primeMachineUpdateBlock((event, meta) => headlessProjectLogger.warn(event, meta));
+  primeMachineAutomaticInstall((event, meta) => headlessProjectLogger.warn(event, meta));
   stopBrainLoopWatchdog = startBrainLoopWatchdog({
     runtimeDir: layout.runtimeDir,
     thresholdMs: freezeThresholdMs,
@@ -33335,6 +34486,17 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // DAEX-WINDOW: projects a failed home move left in the list under the
+  // home's other name come back once, before any client asks for the list.
+  try {
+    const recovered = projectRegistry.importStrandedSiblingList();
+    if (recovered > 0) headlessProjectLogger.info("project_registry.sibling_list_imported", { projects: recovered });
+  } catch (error) {
+    headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
+  // Machine-wide readers (the usage list's chat titles) use this list, with
+  // refused projects left out, never a registry of their own.
+  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not read for account settings, nor counted
   // for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
@@ -33547,6 +34709,7 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
+  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -33623,6 +34786,21 @@ async function runServe(
         path: os.homedir(),
         // The storage guard's refusal reads what it writes there (`cloudDiskGuardOptions` in bootstrap).
         adeHome: layout.adeDir,
+        // Safe package/build cache cleanup before requesting a restart-grow (Linux only).
+        clearCaches: isAdeCloudMac()
+          ? undefined
+          : async () => {
+              const { clearCloudDiskCaches, cloudDiskReporter } = await import("../../desktop/src/main/services/adeCloud/cloudDiskUsage");
+              const result = await clearCloudDiskCaches();
+              if (result.freedGb > 0) {
+                void cloudDiskReporter()?.reportNow().catch((error: unknown) => {
+                  headlessProjectLogger.warn("cloud.disk_report_after_clear_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }
+              return result;
+            },
         logger: headlessProjectLogger,
       })
     : null;
@@ -34166,7 +35344,6 @@ async function runServe(
   const syncTunnelModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/sync/syncTunnelClientService") : null;
   // Whether the last rest save's PR wake step left the PRs to the server (`cloudRestSave.ts`); false before it, or while a save runs.
   let cloudPrWakesServerWatched = false;
-  const cloudRestWakeModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/power/cloudRestWake") : null;
   const readyProjectScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
     getIfBooted: (projectId) => {
       const scope = scopeRegistry.getIfReady(projectId);
@@ -34195,39 +35372,33 @@ async function runServe(
         },
         // A DAEX Cloud Mac's drive has one size: it never grows.
         growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle) ?? false),
-        diskGrowDueNow: () => (isAdeCloudMac() ? false : cloudDiskGrower?.growDueNow() ?? false),
+        diskGrowUrgency: () => (isAdeCloudMac() ? "none" : cloudDiskGrower?.growUrgency() ?? "none"),
+        pruneDiskCachesIfNeeded: async () => (isAdeCloudMac() ? false : await cloudDiskGrower?.pruneCachesIfNeeded() ?? false),
         reportUse: async (lastWorkAt, stillIdle) => await cloudDiskUsageReporter?.report(lastWorkAt, stillIdle),
         // Copies and Git summaries before the sleep: the lane reads the same with no computer awake.
         saveForRest: async (stillIdle: () => boolean): Promise<string | null> => {
           cloudPrWakesServerWatched = false;
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
-        // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
-        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
-        restWakeAfterMs: async () => {
-          const onMac = isAdeCloudMac();
-          const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
-            watches: prWatches.watches,
-            readFailed: prWatches.failed,
-            serverWatched: cloudPrWakesServerWatched,
-            onMac,
-          }) ?? null;
-          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
-            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
-            onMac,
-          }) ?? null;
-          if (prWake == null) return outboxWake;
-          if (outboxWake == null) return prWake;
-          return Math.min(prWake, outboxWake);
-        },
+        // Blind resting self-wake polling for PR watches and offline-laptop outbox
+        // retries is disabled (server-side ETag PR watches wake only on real GitHub
+        // changes; offline recipients sync on next live connection).
+        restWakeAfterMs: async () => null,
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
         relayLink: {
-          pause: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason),
-          resume: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason),
+          pause: (reason) => {
+            if (reason === "idle_sleep") setHostGoingAwayState("cloud_rest");
+            (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason);
+          },
+          resume: (reason) => {
+            setHostGoingAwayState(null);
+            (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason);
+          },
         },
+        // Right after a wake, the links from before the sleep close and memory comes back slowly:
+        // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
+        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
@@ -34315,11 +35486,20 @@ async function runServe(
   // goes only when the last of them ends.
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
-    ? async <T>(reason: string, ttlMs: number, run: () => Promise<T>): Promise<T> => {
+    ? async <T>(
+        reason: string,
+        ttlMs: number,
+        run: () => Promise<T>,
+        options?: { noteUse?: boolean | ((result: T) => boolean) },
+      ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
+        let ranOk = false;
+        let outcome: T;
         try {
-          return await run();
+          outcome = await run();
+          ranOk = true;
+          return outcome;
         } finally {
           const left = (cloudWorkRunning.get(reason) ?? 1) - 1;
           if (left > 0) cloudWorkRunning.set(reason, left);
@@ -34327,9 +35507,16 @@ async function runServe(
             cloudWorkRunning.delete(reason);
             release();
           }
-          void cloudKeepAwake.noteUse().catch((error: unknown) => {
-            headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
-          });
+          const shouldNoteUse = options?.noteUse === undefined
+            ? true
+            : typeof options.noteUse === "function"
+              ? (ranOk ? options.noteUse(outcome!) : false)
+              : options.noteUse;
+          if (shouldNoteUse) {
+            void cloudKeepAwake.noteUse().catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
+            });
+          }
         }
       }
     : null;
@@ -34873,6 +36060,7 @@ async function runServe(
     // "published" answer gets returned for a publish that never ran.
     const publisher = accountMachinePublisher;
     if (input.kind === "resume") {
+      setHostGoingAwayState(null);
       // A wake has all the time in the world, so it rides the publisher's own
       // subscription (which republishes "awake" at once) rather than blocking
       // the caller on a write.
@@ -34882,6 +36070,10 @@ async function runServe(
       // delivered by the desktop's next attempt.
       return publisher ? { accepted: true } : { accepted: false, reason: "unsupported" };
     }
+    // Tell every connected desktop, web client, and phone over their live link
+    // BEFORE waiting on the account directory HTTP write so they learn in one
+    // RTT instead of sitting on a half-open socket for 22-30 s.
+    setHostGoingAwayState("sleep");
     monitor.noteAnnouncedSuspend();
     if (!publisher) return { accepted: false, reason: "unsupported" };
     // The announcement above already asks the publisher for the pre-suspend
@@ -35348,6 +36540,16 @@ async function runServe(
       requestAccountMachinePublish: () =>
         accountMachinePublisher?.requestPublishAfterCurrentAttempt(),
       projectCatalogProvider: machineProjectCatalogProvider,
+      // The phone's Approve on a lane share request reaches the project it has
+      // open; the request's own project answers it (only projects already open).
+      otherLaneShareServices: async () => {
+        const services = [];
+        for (const scope of scopeRegistry.listReady()) {
+          const service = scope.runtime.syncService?.getLaneShareService?.() ?? null;
+          if (service) services.push(service);
+        }
+        return services;
+      },
       // All-projects chat roster (mobile hub). Closes over `scopeRegistry`,
       // which is assigned by this very `new ProjectScopeRegistry(...)` call —
       // safe because `buildSnapshot` only runs later (on `roster_subscribe`),
@@ -35488,14 +36690,25 @@ async function runServe(
       "./services/runtime/desktopAppUpdateBridge"
     );
     const socketPath = desktopBridgeSocketPath();
-    let routing = await requestDesktopAppUpdate({ socketPath, targetVersion, requestedBy });
+    let routing = await requestDesktopAppUpdate({
+      socketPath,
+      targetVersion,
+      requestedBy,
+      logger: headlessProjectLogger,
+    });
     const closedAppPath = routing.attached ? null : hostAppPath();
     if (closedAppPath && !routing.attached) {
       headlessProjectLogger.info("brain.remote_update_opening_app", {
         appPath: closedAppPath,
         detail: routing.detail,
       });
-      routing = await requestUpdateThroughClosedApp({ appPath: closedAppPath, socketPath, targetVersion, requestedBy });
+      routing = await requestUpdateThroughClosedApp({
+        appPath: closedAppPath,
+        socketPath,
+        targetVersion,
+        requestedBy,
+        logger: headlessProjectLogger,
+      });
     }
     const requester = {
       requestedByKind: requestedBy?.clientKind ?? "unknown",
@@ -35507,6 +36720,7 @@ async function runServe(
         outcome: routing.result.outcome,
         version: routing.result.version,
         openedClosedApp: closedAppPath != null,
+        ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
         ...requester,
       }
       : { route: "standalone", detail: routing.detail, ...requester });
@@ -35575,17 +36789,33 @@ async function runServe(
           const { hostAppPath, requestDesktopAppTrackSwitch, requestTrackSwitchThroughClosedApp } =
             await import("./services/runtime/desktopAppUpdateBridge");
           const socketPath = desktopBridgeSocketPath();
-          let routing = await requestDesktopAppTrackSwitch({ socketPath, track: target, requestedBy });
+          let routing = await requestDesktopAppTrackSwitch({
+            socketPath,
+            track: target,
+            requestedBy,
+            logger: headlessProjectLogger,
+          });
           if (!routing.attached) {
             const { readInstalledDesktopApp } = await import("../../desktop/src/main/services/native/nativeHelperPaths");
             const installed = readInstalledDesktopApp();
             const appPath = hostAppPath() ?? (installed?.updatable ? installed.path : null);
             if (appPath) {
-              routing = await requestTrackSwitchThroughClosedApp({ appPath, socketPath, track: target, requestedBy });
+              routing = await requestTrackSwitchThroughClosedApp({
+                appPath,
+                socketPath,
+                track: target,
+                requestedBy,
+                logger: headlessProjectLogger,
+              });
             }
           }
           headlessProjectLogger.info("brain.remote_track_switch_route", routing.attached
-            ? { route: "desktop_app", target, outcome: routing.result.outcome }
+            ? {
+              route: "desktop_app",
+              target,
+              outcome: routing.result.outcome,
+              ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
+            }
             : { route: "standalone", target, detail: routing.detail });
           return routing;
         },
@@ -35861,7 +37091,7 @@ async function runServe(
       import("../../desktop/src/main/services/chat/externalChats"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
-    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"));
+    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
       scopeRegistry: {
@@ -36455,7 +37685,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -36468,6 +37698,40 @@ async function runServe(
         return normalizeGitRemoteIdentity(readGitOriginUrl(root)) || null;
       } catch {
         return null;
+      }
+    };
+    // One wake to the account's queue, or a question about one it holds: a rest's
+    // hand-off and the awake asks below send the same thing.
+    const enqueueCloudQueueWake = (
+      api: import("../../desktop/src/shared/cloudApiClient").CloudApiClient,
+      deadline: number,
+    ) => async (
+      target: import("./services/chat/crossScopeChats").CloudQueueWakeHandoffTarget,
+    ): Promise<import("./services/chat/crossScopeChats").CloudQueueWakeHandoffResult> => {
+      const timeLeft = deadline - Date.now();
+      if (timeLeft <= 0) return "failed";
+      try {
+        const answer = await api.sendChatWakeMessage(
+          target.machineKey,
+          target.parentChatSessionId,
+          { messageId: target.messageId, remoteWake: target.payload },
+          { timeoutMs: timeLeft },
+        );
+        // A message id the account already keeps is answered with that
+        // stored message, and nothing is queued or woken: how a later ask
+        // learns what became of a wake. An answer without a state: as before.
+        const state = answer?.message?.state;
+        if (state === "delivered") return "delivered";
+        if (state === "failed" || state === "cancelled") {
+          return { undelivered: readRemoteWakeUndeliveredReason(answer.message.error) };
+        }
+        return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
+      } catch (error) {
+        const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+        if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
+          return "not_cloud";
+        }
+        return "failed";
       }
     };
     const restSave = createCloudRestSave({
@@ -36498,27 +37762,11 @@ async function runServe(
       },
       ...(crossScopeChats
         ? {
-            handoffRemoteWakes: async (api, { deadline, stillIdle }) => {
-              const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
-              return await crossScopeChats.handoffRemoteToCloudQueue(async (target) => {
-                const timeLeft = deadline - Date.now();
-                if (timeLeft <= 0) return "failed";
-                try {
-                  await api.sendChatWakeMessage(
-                    target.machineKey,
-                    target.parentChatSessionId,
-                    { messageId: target.messageId, remoteWake: target.payload },
-                    { timeoutMs: timeLeft },
-                  );
-                  return "queued";
-                } catch (error) {
-                  if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
-                    return "not_cloud";
-                  }
-                  return "failed";
-                }
-              }, { shouldContinue: () => stillIdle() && Date.now() < deadline });
-            },
+            handoffRemoteWakes: async (api, { deadline, stillIdle }) =>
+              await crossScopeChats.handoffRemoteToCloudQueue(
+                enqueueCloudQueueWake(api, deadline),
+                { shouldContinue: () => stillIdle() && Date.now() < deadline },
+              ),
           }
         : {}),
       backupLanes: laneBackup.createBackupLaneLister({
@@ -36605,14 +37853,37 @@ async function runServe(
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
     cloudRest.attach({ save: restSave, queue: chatQueue });
-    // Messages queued while the brain was down go once the account is signed in.
+    // Wakes an earlier rest handed to the account's queue: asked about at start
+    // and hourly while awake, as each rest asks, so a computer that woke and
+    // stays up past the ask window still learns of a report that never arrived.
+    // Only while one is held and the account is signed in: otherwise nothing is sent.
+    let askingHandedOffWakes = false;
+    const askHandedOffWakes = async (): Promise<void> => {
+      const scoped = crossScopeChats;
+      if (!scoped || askingHandedOffWakes || !scoped.hasHandedOffWakes()) return;
+      askingHandedOffWakes = true;
+      try {
+        const api = await accountCloudApi();
+        if (!api) return;
+        const deadline = Date.now() + 60_000;
+        await scoped.askAboutHandedOffWakes(enqueueCloudQueueWake(api, deadline), { shouldContinue: () => Date.now() < deadline });
+      } catch (error) {
+        headlessProjectLogger.warn("cross_scope_chats.cloud_queue_ask_failed", { error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        askingHandedOffWakes = false;
+      }
+    };
+    // Messages queued while the brain was down go once the account is signed
+    // in, and the handed-off wakes are asked about then too.
     const drainAtStart = () => {
       if (!brainAccountAuthService.getStatus().signedIn) return;
       cloudRest.drain("start");
+      void askHandedOffWakes();
     };
     const drainTimer = setTimeout(drainAtStart, 15_000);
     drainTimer.unref?.();
     brainAccountAuthService.onSignedIn(drainAtStart);
+    if (crossScopeChats) setInterval(() => { void askHandedOffWakes(); }, 60 * 60_000).unref?.();
   }
 
   // Every brain: the account lane index (accountLaneIndexPublisher.ts). Each
@@ -36764,7 +38035,7 @@ async function runServe(
         : null;
       const deliverWakeInner = deliverWakePayload && isRecord(deliverWakePayload.wake) ? deliverWakePayload.wake : null;
       const deliverWakeWakesParent = request.method === "machines.deliverWake"
-        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true);
+        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true || deliverWakeInner?.notice === "awaiting_user");
       // A personal chat's turn or terminal (`personalChats.call`), a scout write
       // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
       // work by the same rule (`cloudRemoteUseKind`).
@@ -36832,13 +38103,18 @@ async function runServe(
             const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
-            return await holdCloudWork("push_work", 10 * 60_000, () => pushCloudComputerWork({
-              check,
-              message,
-              ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-              projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-              logger: headlessProjectLogger,
-            }));
+            return await holdCloudWork(
+              "push_work",
+              10 * 60_000,
+              () => pushCloudComputerWork({
+                check,
+                message,
+                ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
+                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
+                logger: headlessProjectLogger,
+              }),
+              { noteUse: !check },
+            );
           }
         : null,
       saveCloudForRest: holdCloudWork && cloudRest
@@ -37225,10 +38501,15 @@ async function runServe(
   let serveShutdownStarted = false;
   const disposeServeResources = async () => {
     serveShutdownStarted = true;
+    // Notify connected desktops/phones/web synchronously over live `host_health`
+    // before tearing down the tunnel and sync hosts so they learn immediately.
+    setHostGoingAwayState("quit");
     // A stopped brain must not describe itself in later reports from this process.
     for (const unregister of unregisterBrainDiagnostics) unregister();
     keepAwakeService?.dispose();
     cloudKeepAwake?.dispose();
+    const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
+    disposeCloudPhoneService();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
@@ -38202,28 +39483,20 @@ async function runServe(
       } else {
         void (async () => {
           const startedMs = Date.now();
-          let opened = 0;
-          for (const root of roots) {
-            if (serveShutdownStarted) break;
-            const record = projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root));
-            if (!record) {
-              settleLiveTurnProjectAfterCrash(root);
-              continue;
-            }
-            noteLiveTurnProjectOpening(root);
-            try {
-              await scopeRegistry.get(record.projectId);
-              opened += 1;
-              settleLiveTurnProjectAfterCrash(root);
-            } catch (error) {
-              // Kept on disk: if this brain crashes too, the next one tries it again.
-              noteLiveTurnProjectOpening(null);
-              headlessProjectLogger.warn("brain.project_after_crash_open_failed", {
-                projectId: record.projectId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-          }
+          // A scout cut off mid-turn ran in the bots scope, whose root is no registered project.
+          const botsScope = scouts
+            ? {
+                isRoot: (root: string) => isBotsScopeRoot(root, scouts.botsStateRoot),
+                open: () => scouts.botsScope.runtimeForDelivery(),
+              }
+            : null;
+          const { opened } = await openLiveTurnScopesAfterStop(roots, {
+            projectIdAt: (root) => projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
+            openProject: (projectId) => scopeRegistry.get(projectId),
+            botsScope,
+            stopping: () => serveShutdownStarted,
+            logger: headlessProjectLogger,
+          });
           headlessProjectLogger.info("brain.projects_opened_after_crash", {
             projects: roots.length,
             opened,
@@ -38417,9 +39690,12 @@ async function runServe(
     });
     const freshnessMonitor = createBrainFreshnessMonitor({
       filePath: preparedServiceCommand.filePath,
+      // Compare matching file-byte hash identities (never a Brain layer ID
+      // against computeRuntimeBuildHashAsync(filePath), which would trigger
+      // spurious restarts after timestamp-only file changes).
       runningHash:
-        process.env.ADE_RUNTIME_BUILD_HASH?.trim()
-        || preparedServiceCommand.buildHash,
+        computeRuntimeBuildHash(preparedServiceCommand.filePath)
+        ?? preparedServiceCommand.buildHash,
       isIdle: isBrainIdle,
       logger: {
         warn: (event, fields) =>
@@ -38429,6 +39705,53 @@ async function runServe(
     });
     freshnessMonitor.start();
     stopBrainFreshnessMonitor = () => freshnessMonitor.stop();
+    const { createBrainQuietAutoUpdater } = await import(
+      "./services/runtime/brainQuietAutoUpdater"
+    );
+    const { readLocalAccountMachineKey } = await import(
+      "./services/account/accountMachineSignOut"
+    );
+    const { getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } = await import(
+      "./services/account/sharedAccountAuthService"
+    );
+    const brainQuietAutoUpdater = createBrainQuietAutoUpdater({
+      currentVersion: VERSION,
+      readActivity: async () => {
+        const { activeRemoteRunCount } = await import("./services/remoteMcp/remoteMcpRunner");
+        if (activeRemoteRunCount() > 0 || currentBrainLoopWatchdogCommand() !== "idle") {
+          return { idle: false };
+        }
+        const summary = await readMachineRuntimeActivitySummary({
+          projectRegistry,
+          scopeRegistry,
+          personalChatScope,
+          botsScope: botsScopeForTimers,
+          readLastRemoteInteractionAtMs: () => lastRemoteInteractionAtMs,
+          includeNextScheduledWake: true,
+        });
+        return {
+          idle: summary.idle,
+          lastRemoteInteractionAtMs: summary.lastRemoteInteractionAtMs ?? null,
+          nextScheduledWakeAtMs: summary.nextScheduledWakeAtMs ?? null,
+        };
+      },
+      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
+      getTrafficCopAuth: async () => {
+        const tc = await resolveSharedTrafficCopContext({
+          secretsDir: layout.secretsDir,
+          authService: brainAccountAuthService,
+          readMachineKey: (dir) => readLocalAccountMachineKey(dir),
+        });
+        return tc.auth;
+      },
+      logger: {
+        info: (event, data) => headlessProjectLogger.info(event, data),
+        warn: (event, data) => headlessProjectLogger.warn(event, data),
+      },
+      captureAnalytics: (input) => brainProductAnalytics.captureInternal(input),
+    });
+    brainQuietAutoUpdater.start();
+    stopBrainQuietAutoUpdater = () => brainQuietAutoUpdater.stop();
     const { createBrainMemoryRestartGuard } = await import(
       "./services/runtime/brainMemoryRestart"
     );
@@ -38500,6 +39823,14 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // All fatal Brain startup initialization steps completed cleanly and the
+  // daemon is ready to serve: declare the active signed `brain` layer healthy
+  // (clears startup strikes and ratchets floor/minSeq).
+  try {
+    (globalThis as { __daexBrainBoot?: { markHealthy?: () => void } }).__daexBrainBoot?.markHealthy?.();
+  } catch {
+    // Non-fatal: floor ratchet failure must not interrupt a serving Brain.
+  }
   try {
     await new Promise<void>((resolve) => {
       if (done) {
@@ -38597,6 +39928,7 @@ async function runServe(
     throw error;
   } finally {
     stopBrainFreshnessMonitor?.();
+    stopBrainQuietAutoUpdater?.();
     brainMemoryRestartGuard?.stop();
     stopBrainHeartbeat?.();
     stopBrainLoopWatchdog?.();
@@ -38908,20 +40240,15 @@ function renderLaneGraph(result: unknown): string {
     isRecord(result) && Array.isArray(result.lanes) ? result.lanes : [];
   const lanes = lanesRaw.filter(isRecord);
   if (lanes.length === 0) return `${BRAND.NAME} lanes\n(no lanes)`;
-  if (lanes.some((lane) => MACHINE_ROW_KEY in lane)) {
-    // `--all-machines`: lanes on different machines have no shared graph.
-    const table = withMachineColumns(["lane", "name", "branch"], lanes, (lane) => [
-      lane.id,
-      lane.name,
-      lane.branchRef ?? lane.branch,
-    ]);
-    return renderTable(table.headers, table.rows, `${BRAND.NAME} lanes\n(no lanes)`, { fullColumns: ["lane"] });
-  }
-
-  return [`${BRAND.NAME} lanes`, ...lanes.map((lane) => {
-    const issues = linearIssueIdentifiers(lane);
-    return `${asString(lane.name) ?? asString(lane.id) ?? "(unknown)"} (id: ${asString(lane.id) ?? ""}) [${asString(lane.branchRef) ?? ""}]${issues.length > 0 ? ` {${issues.join(", ")}}` : ""}`;
-  })].join("\n");
+  // One table for this machine and `--all-machines`: the full lane id is its
+  // own column, so `grep`/`awk` find it the same way in both.
+  const table = withMachineColumns(["lane", "name", "branch", "issues"], lanes, (lane) => [
+    lane.id,
+    lane.name,
+    lane.branchRef ?? lane.branch,
+    linearIssueIdentifiers(lane).join(", "),
+  ]);
+  return renderTable(table.headers, table.rows, `${BRAND.NAME} lanes\n(no lanes)`, { fullColumns: ["lane"] });
 }
 
 /**
@@ -39305,17 +40632,18 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
-/** The role a `usage turns --group-by session` row ran as. */
+/** The facts of a session row the shared usage presentation reads. */
+type TurnUsageRowFacts = Parameters<typeof turnUsageSessionLabel>[0];
+
+/** The role a `usage turns --group-by session` row ran as, with the chat a subagent works for. */
 function turnUsageRoleText(row: Record<string, unknown>): string {
-  const roles: string[] = [];
-  if (row.identityKey === "cto") roles.push("cto");
-  if (row.isSubagent === true) {
-    const parent = asString(row.parentSessionTitle);
-    roles.push(parent ? `subagent (by ${parent})` : "subagent");
-  }
-  const surface = asString(row.surface);
-  if (surface && surface !== "work") roles.push(surface);
-  return roles.join(", ") || surface || "chat";
+  const role = turnUsageRowRole(row as TurnUsageRowFacts);
+  const parts: string[] = [role === "scout" ? BRAND.BOT_NOUN : role];
+  const via = asString(row.rootSessionTitle) ?? asString(row.parentSessionTitle);
+  if (role === "subagent" && via) parts.push(`via ${clipTurnUsageText(via, 32)}`);
+  const helpers = Number(row.helperCalls) || 0;
+  if (helpers > 0) parts.push(`+${helpers} helper ${helpers === 1 ? "call" : "calls"}`);
+  return parts.join(", ");
 }
 
 /** `daex usage turns --text`: the per-turn ledger grouped, with each computer's share. */
@@ -39342,18 +40670,25 @@ export function formatUsageTurns(value: unknown): string {
   lines.push("");
   if (groupBy === "session") {
     lines.push(renderTable(
-      ["session", "role", "model", "turns", "tokens", "2x ctx", "value", "share"],
+      ["session", "project", "role", "model", "turns", "fresh", "cached", "2x ctx", "value", "share"],
       rows.map((row) => {
-        const id = asString(row.sessionId) ?? "";
+        const split = turnUsageTokenSplit({
+          inputTokens: Number(row.inputTokens) || 0,
+          outputTokens: Number(row.outputTokens) || 0,
+          cacheReadTokens: Number(row.cacheReadTokens) || 0,
+          cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+        });
         return [
-          asString(row.sessionTitle) ?? (id ? `${id.slice(0, 8)}${row.inProject === true ? "" : " (other project)"}` : "?"),
+          turnUsageSessionLabel(row as TurnUsageRowFacts),
+          asString(row.projectName) ?? "-",
           turnUsageRoleText(row),
           asString(row.model) ?? "-",
           String(row.turns ?? 0),
-          tokensText(tokensOf(row)),
+          tokensText(split.fresh),
+          tokensText(split.cached),
           Number(row.longContextTurns) > 0 ? String(row.longContextTurns) : "-",
           Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
-          shareText(row.shareOfTokens),
+          shareText(row.shareOfUsd ?? row.shareOfTokens),
         ];
       }),
       `No ${BRAND.NAME} chat turns in this range.`,
@@ -39380,7 +40715,9 @@ export function formatUsageTurns(value: unknown): string {
   if (priced.length) {
     lines.push("", ...priced.map((rate) => `${asString(rate.provider) ?? ""} ${asString(rate.windowType) ?? ""}: ${usdText(rate.usdPerPercent)} per 1% · ${asString(rate.confidence) ?? "low"} confidence`));
   }
-  lines.push("", `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
+  lines.push("", groupBy === "session"
+    ? `Value is at API list prices; share is of the value. Fresh is new input, cache writes and output; cached is input read back from the cache. Turns are this computer's ${BRAND.NAME} chats (helper calls count toward their chat); the computer split also counts work outside ${BRAND.NAME}. Each row's link is in --json.`
+    : `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
   return lines.join("\n");
 }
 
@@ -39605,6 +40942,7 @@ export function formatUsageSnapshot(value: unknown): string {
       windowType: asString(window.windowType) ?? "",
       windowDurationMs:
         typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : null,
+      label: asString(window.label),
     });
     const resetsAt = asString(window.resetsAt);
     const accountId = asString(window.accountId);
@@ -39670,6 +41008,10 @@ export function formatUsageSnapshot(value: unknown): string {
       ["provider", "window", "left", "used", "resets", "account"],
       windowRows,
       "No quota windows were reported.",
+      // A split provider names each bucket in full ("Weekly · Claude & GPT").
+      // Two names can share their first 25 characters, so a shortened window
+      // column would print two different quotas as the same one.
+      { fullColumns: ["window"] },
     ),
   ];
   if (accountLines.length) {
@@ -41193,21 +42535,27 @@ function formatPrList(value: unknown): string {
       pr.title,
     ]),
     `${BRAND.NAME} pull requests\n(no PRs)`,
+    { fullColumns: ["PR", "lane"] },
   );
 }
 
 function formatPrCreate(value: unknown): string {
   const { pr, githubUrl, adeUrl } = getPrCreateLinks(value);
   const prNumber = positiveInteger(pr.githubPrNumber ?? pr.prNumber ?? pr.number);
+  const record = isRecord(value) ? value : {};
+  const labels = Array.isArray(record.labels) ? record.labels.filter((label): label is string => typeof label === "string") : [];
+  const labelsError = asString(record.labelsError);
   return renderKeyValues(`${BRAND.NAME} pull request created`, [
     ["id", pr.id],
     ["number", prNumber ? `#${prNumber}` : null],
     ["title", pr.title],
     ["state", pr.state ?? pr.status],
     ["lane", pr.laneId],
+    ["labels", labels.length ? labels.join(", ") : null],
     ["GitHub URL", githubUrl],
     [`${BRAND.NAME} URL`, adeUrl],
-  ]) + formatPrTextNotes(value, prNumber ? String(prNumber) : null);
+  ]) + (labelsError ? `\nlabels: not added (${labelsError}). Retry: daex prs labels add ${prNumber ?? "<pr>"} <label>...` : "")
+    + formatPrTextNotes(value, prNumber ? String(prNumber) : null);
 }
 
 /**
@@ -41304,6 +42652,20 @@ function formatPrComments(value: unknown): string {
   const threads = firstArray(value, ["reviewThreads", "threads"]);
   const comments = firstArray(value, ["comments", "issueComments"]);
   const lines = [`${BRAND.NAME} PR comments`];
+  // A failed thread read must never print as "no comments": an open review
+  // thread GitHub would not show blocks the merge all the same.
+  const threadsUnavailable = isRecord(value) ? asString(value.reviewThreadsUnavailable) : null;
+  if (threadsUnavailable) {
+    const retryAt = isRecord(value) ? asString(value.reviewThreadsRetryAt) : null;
+    const rateLimited = isRecord(value) && value.reviewThreadsRateLimited === true;
+    lines.push(
+      "",
+      rateLimited
+        ? `REVIEW THREADS NOT READ: GitHub's rate limit refused the read${retryAt ? ` (resets ${retryAt})` : ""}. Open threads may exist; do not merge on this answer.`
+        : "REVIEW THREADS NOT READ: GitHub refused the read. Open threads may exist; do not merge on this answer.",
+      `  GitHub said: ${threadsUnavailable}`,
+    );
+  }
   if (threads.length > 0) {
     lines.push(
       "",
@@ -41314,14 +42676,19 @@ function formatPrComments(value: unknown): string {
             ? thread.comments.filter(isRecord)
             : [];
           const first = threadComments[0] ?? {};
+          // Outdated unresolved threads still block "all conversations
+          // resolved"; they are listed so they can be resolved here too.
+          const state = thread.isResolved ? "resolved" : "open";
           return [
             thread.id,
-            thread.isResolved ? "resolved" : "open",
+            thread.isOutdated === true ? `${state} (outdated)` : state,
             `${cell(thread.path, 34)}${thread.line ? `:${thread.line}` : ""}`,
             first.body ?? thread.body,
           ];
         }),
         "(no review threads)",
+        // `prs resolve-thread` takes the id; a shortened one names nothing.
+        { fullColumns: ["thread"] },
       ),
     );
   }
@@ -41339,7 +42706,7 @@ function formatPrComments(value: unknown): string {
       ),
     );
   }
-  if (threads.length === 0 && comments.length === 0)
+  if (threads.length === 0 && comments.length === 0 && !threadsUnavailable)
     lines.push("(no comments)");
   // ADE shows every open thread as work that waits for a person. Say how to
   // close one out where the agent that handles it will read it.
@@ -42550,9 +43917,10 @@ function formatProofList(value: unknown): string {
         artifact.createdAt,
         proofArtifactOwnerCell(artifact),
         artifact.title ?? artifact.name,
-        artifact.path ?? artifact.uri,
+        artifact.filePath ?? artifact.path ?? artifact.uri,
       ]),
       "(no artifacts)",
+      { fullColumns: ["path"] },
     ),
   ].join("\n");
 }
@@ -43381,7 +44749,7 @@ function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number } {
+): { savedPath: string; width: number | null; height: number | null; bytes: number; warning?: string } {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -43406,11 +44774,15 @@ function saveScreenshotResult(
   // `--out` is the caller's own path and keeps the default mode.
   if (outPath) fs.writeFileSync(savedPath, bytes);
   else fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
+  // A blank capture of a hidden tab says so; dropping it here left the agent
+  // reviewing a white image with no reason why.
+  const warning = asString(shot.warning);
   return {
     savedPath,
     width: typeof shot.width === "number" ? shot.width : null,
     height: typeof shot.height === "number" ? shot.height : null,
     bytes: bytes.length,
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -44198,6 +45570,8 @@ function formatBrowserObservation(value: unknown): string {
   // row would cut it short.
   const narrowPageHint = asString(observation.narrowPageHint);
   if (narrowPageHint) sections.push("", `note: ${narrowPageHint}`);
+  const screenshotWarning = asString(observation.screenshotWarning);
+  if (screenshotWarning) sections.push("", `warning: ${screenshotWarning}`);
   if (elements.length) sections.push("", domElementTable(elements));
   if (consoleDiagnostics.length) {
     sections.push(
@@ -45588,12 +46962,34 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "expo-preview":
+      return formatExpoPreviewText(value);
+    case "apple-release":
+      return formatAppleReleaseText(value);
     case "apple-lease":
       return formatAppleLease(value);
     case "apple-install":
       return formatAppleInstall(value);
+    case "apple-physical-devices":
+      return formatApplePhysicalDevicesText(value);
+    case "apple-physical-run":
+      return formatApplePhysicalRunText(value);
+    case "apple-share":
+      return formatAppleShareText(value);
+    case "apple-share-crashes":
+      return formatAppleShareCrashesText(value);
+    case "apple-share-dry-run":
+      return formatAppleShareDryRunText(value);
+    case "apple-share-revoke":
+      return formatAppleShareRevokeText(value);
+    case "apple-scaffold":
+      return formatAppleScaffoldText(value);
+    case "expo-skills":
+      return formatExpoSkillsText(value);
     case "apple-window":
       return formatAppleWindow(value);
+    case "apple-plan":
+      return formatApplePlanText(value);
     case "apple-device-promote":
       return formatAppleDevicePromote(value);
     case "apple-derived-data":
@@ -46153,11 +47549,15 @@ function summarizeProofFiling(
   const raw = unwrapActionEnvelope(values.result);
   const record = isRecord(raw) ? raw : {};
   const artifacts = firstArray(record, ["artifacts"]);
+  // The JSON after the stderr line says the same (ok: false, then the reason
+  // last), so a caller that keeps only the output's tail still sees it failed.
   const fail = (reason: string): never => {
     throw new CliToolError(`${spec.command} failed — ${reason}`, {
+      ok: false,
       command: spec.command,
       result: raw ?? null,
-    });
+      error: `${spec.command} failed — ${reason}`,
+    }, { detailsOnStdout: true });
   };
   if (!artifacts.length) {
     const note = asString(record.note);
@@ -46240,7 +47640,11 @@ function summarizeProofFiling(
   const title = asString(artifacts[0]?.title) ?? "untitled";
   // The broker's own notes, e.g. a video recorded before this request. The
   // agent has to repeat these to the user, so they travel with the result.
-  const warnings = readProofWarnings(record);
+  const observed = unwrapActionEnvelope(values.observation);
+  // `browser proof` of a capture that came back flat (a hidden tab that drew
+  // nothing): filed as asked, but the caller is told to capture again.
+  const screenshotWarning = isRecord(observed) ? asString(observed.screenshotWarning) : null;
+  const warnings = [...readProofWarnings(record), ...(screenshotWarning ? [screenshotWarning] : [])];
   // `proof capture` / `proof record` name the lane display they used, so the
   // caller can see it was the lane's screen and not the user's.
   const source = isRecord(record.capturedFrom) ? record.capturedFrom : null;
@@ -46253,7 +47657,6 @@ function summarizeProofFiling(
       ].filter(Boolean).join(" ")
     : null;
   // Proof of a page in the user's own browser says so, like every command there.
-  const observed = unwrapActionEnvelope(values.observation);
   const userBrowserTarget = isRecord(observed) ? asString(observed.userBrowserTarget) : null;
   const owner = [
     `lane ${laneId ? shortProofOwnerId(laneId) : "none"}`,
@@ -46276,6 +47679,9 @@ function summarizeProofFiling(
     ...(warnings.length ? { warnings } : {}),
     ...(capturedFrom ? { capturedFrom } : {}),
     ...(userBrowserTarget ? { userBrowserTarget } : {}),
+    // The cite lines and the confirmation close the JSON, so its tail alone
+    // reads as a success (a failure ends on `ok: false` and its reason).
+    cite: artifacts.map((artifact) => proofArtifactCitation(artifact)).filter(Boolean),
     confirmation:
       `Attached ${artifacts.length} artifact${artifacts.length === 1 ? "" : "s"} `
       + `to ${owner} (${title})`,
@@ -46392,9 +47798,13 @@ function summarizeExecution(args: {
 
   if (plan.label === "PR create" || plan.label === "PR update body") {
     // The body update keeps the result it always returned, with the notes added.
-    const summary = plan.label === "PR create"
+    const created = plan.label === "PR create"
       ? summarizePrCreateResult(values.result ?? values)
       : values.result;
+    // A brain from before `--label` makes the PR and drops the labels without a word.
+    const summary = isRecord(created) && plan.prText?.labels?.length && created.labels === undefined && created.labelsError === undefined
+      ? { ...created, labelsError: `this ${BRAND.NAME} brain does not apply labels at create; update it` }
+      : created;
     if (!isRecord(summary) || !plan.prText) return summary;
     const proofFailure = [values.proofList, values.proofLink]
       .map((step) => (isRecord(step) && step.ok === false ? asString(step.error) : null))
@@ -47180,6 +48590,18 @@ async function connectForLink(
     { ...options, headless: false, requireSocket: true },
     { autoRegisterProject: false },
   );
+  // With `--machine`, `createMachineRemoteConnection` already scopes every
+  // `ade/actions/call` to the target project on that machine (`machines.call`),
+  // so matching local paths against the remote machine's `projects.list` would
+  // both waste a round trip and fail across differing paths/OSes.
+  if (options.machine?.trim()) {
+    const call = (name: string, args: JsonObject = {}) =>
+      connection.request("ade/actions/call", {
+        name,
+        arguments: args,
+      });
+    return { connection, call };
+  }
   // Both socket kinds can serve several projects; a legacy one without a
   // project list answers for its single project with no id.
   const listed = await connection.request("projects.list", {}).catch(() => null);
@@ -47296,7 +48718,8 @@ function createLinkEnvelopeResolver(
       if (prNumber && prNumber > 0) envelope.prNumber = prNumber;
       if (linearIssue) envelope.linearIssue = linearIssue;
       return Object.keys(envelope).length > 0 ? envelope : null;
-    } catch {
+    } catch (error) {
+      if (options.machine?.trim()) throw error;
       return null;
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
@@ -47307,8 +48730,9 @@ function createLinkEnvelopeResolver(
 /** This computer's account machine key and the project's id, from the brain that serves the project. */
 function createLinkOwnershipResolver(
   options: GlobalOptions,
-): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | null> {
+): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null> {
   return async (target) => {
+    const targetedMachine = options.machine?.trim() || null;
     // A run link names this project only through its chat; the brain has no
     // other check for a run, so one without a chat stays unowned.
     if (target.kind === "automation-run" && !target.sessionId) return null;
@@ -47324,13 +48748,40 @@ function createLinkOwnershipResolver(
           : target.kind === "automation-run"
             ? { sessionId: target.sessionId ?? "" }
             : target.repoOwner && target.repoName ? { repo: `${target.repoOwner}/${target.repoName}` } : {};
-      return parseDeeplinkOwnership(unwrapToolResult(await linked.call("get_link_ownership", subject)));
-    } catch {
-      return null;
+      const rawOwnership = targetedMachine
+        ? await linked.call("get_link_ownership", subject)
+        : await linked.call("get_link_ownership", subject).catch(() => null);
+      const own = parseDeeplinkOwnership(unwrapToolResult(rawOwnership));
+      if (own) return own;
+      if (targetedMachine) {
+        const projectHint = options.machineProject?.trim() ? ` (project "${options.machineProject.trim()}")` : "";
+        throw new CliExecutionError(
+          `Could not resolve link ownership on machine "${targetedMachine}"${projectHint}: target was not found in that project.`,
+          { machine: targetedMachine },
+        );
+      }
+    } catch (error) {
+      if (targetedMachine) throw error;
+      // No brain for this folder: the chat may still be found below.
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
     }
+    // Account-wide fallback is disabled when `--machine` explicitly targets a machine.
+    if (targetedMachine) return null;
+    // A chat this folder's project does not hold (another project here, or
+    // another machine): its machine and project from where it lives, so the
+    // link opens it in the app instead of as a web page.
+    const sessionId = target.kind === "session" || target.kind === "automation-run" ? target.sessionId?.trim() : null;
+    if (!sessionId) return null;
+    return await chatLinkOwnershipFromAccount(options, sessionId).catch(() => null);
   };
+}
+
+/** Where a link to a chat found on the account opens (`linkOwnershipForMatches`). */
+async function chatLinkOwnershipFromAccount(options: GlobalOptions, sessionId: string): Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null> {
+  const report = await locateChatOnAccount(options, sessionId);
+  const { localLinkOwnership, accountProjectIdForCopy, localAccountMachineKey } = await import("./services/projects/localLinkOwnership");
+  return linkOwnershipForMatches(report.matches, { localMachineKey: localAccountMachineKey, accountProjectIdForCopy, localLinkOwnership });
 }
 
 /** The first `runtimeOwnedElsewhere` / `ownedElsewhere` record in a result, two levels deep. */
@@ -47490,6 +48941,16 @@ const FOLLOW_SHELL_QUIET_NOTICE_MS = 2 * 60_000;
  * ends; the other machine starts the command with no pager or git prompt.
  */
 const FOLLOW_SHELL_QUIET_LIMIT_MS = 30 * 60_000;
+/**
+ * How long `--wait` keeps retrying a read that failed on the way (the
+ * machine directory timed out, the link to the other machine dropped) before
+ * it gives up. The command keeps running there either way.
+ */
+const FOLLOW_SHELL_RETRY_BUDGET_MS = 3 * 60_000;
+const FOLLOW_SHELL_RETRY_MAX_DELAY_MS = 15_000;
+/** A read failure that a retry can get past: the way there, not the terminal. */
+const FOLLOW_SHELL_TRANSIENT_ERROR =
+  /machine directory timed out|couldn't reach the machine directory|timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|connection (?:closed|lost|reset|dropped)|not connected|offline|unreachable|try again/i;
 /** A screen code cut off at the end of a read: a lone ESC, a CSI with no final byte, an unterminated OSC. */
 // eslint-disable-next-line no-control-regex
 const FOLLOW_SHELL_PARTIAL_CODE = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[ -/]*)$/;
@@ -47508,8 +48969,56 @@ async function followShellToExit(
   const created = isRecord(createdValue) ? createdValue : {};
   const terminalId = asString(created.sessionId);
   if (!terminalId) throw new CliExecutionError(`The shell started, but ${BRAND.NAME} did not say which terminal it is.`, { result: created });
-  const call = async (domain: string, action: string, args: JsonObject): Promise<unknown> =>
+  // The commands that read or stop the shell, on the machine it runs on.
+  const onMachine = options.machine?.trim()
+    ? ` --machine ${quoteShellArg(options.machine.trim())}${options.machineProject?.trim() ? ` --machine-project ${quoteShellArg(options.machineProject.trim())}` : ""}`
+    : "";
+  const ptyId = asString(created.ptyId);
+  const readAndStop = `Read it: daex terminal read --terminal ${terminalId}${onMachine} --text`
+    + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
+  const once = async (domain: string, action: string, args: JsonObject): Promise<unknown> =>
     unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", { name: "run_ade_action", arguments: { domain, action, args } })));
+  const gaveUp = (why: string, message: string): CliToolError => new CliToolError(
+    `${why} (${message}), so ${BRAND.NAME} stopped waiting. `
+      + `It may still be running. ${readAndStop} · follow it: daex terminal watch ${terminalId}${onMachine} --text`,
+    { terminalId, ...(ptyId ? { ptyId } : {}), status: "unknown", error: message },
+  );
+  // A read that fails on the way (a directory lookup timing out mid-run) is
+  // retried with backoff for a while: the command runs on regardless, and
+  // dropping the wait over one slow lookup left the caller with no exit code.
+  // The budget runs from the start of the first failed attempt, and no retry
+  // (its wait or its call) runs past it.
+  const call = async (domain: string, action: string, args: JsonObject): Promise<unknown> => {
+    let firstFailureAt: number | null = null;
+    let delayMs = 1_000;
+    for (;;) {
+      const attemptStartedAt = Date.now();
+      const remainingMs = firstFailureAt === null ? null : FOLLOW_SHELL_RETRY_BUDGET_MS - (attemptStartedAt - firstFailureAt);
+      try {
+        const value = remainingMs === null
+          ? await once(domain, action, args)
+          : await withTimeout(once(domain, action, args), remainingMs, `Timed out reading terminal ${terminalId}.`);
+        if (firstFailureAt !== null) process.stderr.write("· reconnected; still following the command.\n");
+        return value;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // This CLI's own socket to its brain closed: the client never
+        // reconnects, so every retry would fail at once. Say how to reattach.
+        if (isRuntimeShutdownCloseError(error) || message.includes(BRAIN_CONNECTION_LOST_CODE)) {
+          throw gaveUp(`Lost the connection to this computer's ${BRAND.NAME} brain`, message);
+        }
+        if (!FOLLOW_SHELL_TRANSIENT_ERROR.test(message)) throw error;
+        firstFailureAt ??= attemptStartedAt;
+        const leftMs = FOLLOW_SHELL_RETRY_BUDGET_MS - (Date.now() - firstFailureAt);
+        if (leftMs <= 0) {
+          throw gaveUp(`Lost touch with the command for ${Math.round(FOLLOW_SHELL_RETRY_BUDGET_MS / 60_000)} minutes`, message);
+        }
+        if (delayMs === 1_000) process.stderr.write(`\n· ${message} Retrying; the command keeps running there.\n`);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, leftMs)));
+        delayMs = Math.min(delayMs * 2, FOLLOW_SHELL_RETRY_MAX_DELAY_MS);
+      }
+    }
+  };
   let since: number | undefined;
   let output = "";
   // When the shell last printed something (the start counts).
@@ -47551,13 +49060,6 @@ async function followShellToExit(
     return read;
   };
   let quietNoticeSent = false;
-  // The commands that read or stop the shell, on the machine it runs on.
-  const onMachine = options.machine?.trim()
-    ? ` --machine ${quoteShellArg(options.machine.trim())}${options.machineProject?.trim() ? ` --machine-project ${quoteShellArg(options.machineProject.trim())}` : ""}`
-    : "";
-  const ptyId = asString(created.ptyId);
-  const readAndStop = `Read it: daex terminal read --terminal ${terminalId}${onMachine} --text`
-    + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
   for (;;) {
     const read = await readMore();
     // A brain older than the read's status falls back to the terminal list.
@@ -47699,6 +49201,14 @@ async function executePlan(
   const connectionOptions = timedConnectionOptions.machine?.trim() && !timedConnectionOptions.machineNoWake && await commandStartsComputer(plan.steps)
     ? { ...timedConnectionOptions, machineCommandWakes: true }
     : timedConnectionOptions;
+  // The brain keeps a registered folder for good; an in-process (headless) run does not.
+  // A caller that names its endpoint (`--socket`, `ADE_RPC_URL`/`ADE_RPC_SOCKET_PATH`) chose the target itself.
+  const namesEndpoint = Boolean(connectionOptions.requireSocket || connectionOptions.socketPath?.trim()
+    || process.env.ADE_RPC_URL?.trim() || process.env.ADE_RPC_SOCKET_PATH?.trim());
+  if (!connectionOptions.headless && !connectionOptions.machine?.trim() && !namesEndpoint) {
+    const refusal = readOnlyPlainFolderRefusal(plan, resolveRoots(options).projectRoot);
+    if (refusal) throw new CliUsageError(refusal);
+  }
   try {
     connection = await createConnection(connectionOptions, {
       autoRegisterProject: shouldAutoRegisterProjectForPlan(plan),
@@ -47706,7 +49216,7 @@ async function executePlan(
       ...(plan.needsLiveRuntime ? { needsLiveRuntime: plan.needsLiveRuntime } : {}),
     });
   } catch (error) {
-    if (error instanceof CliToolError) throw error;
+    if (error instanceof CliToolError || error instanceof CliProjectNotRegisteredError) throw error;
     const roots = resolveRoots(options);
     let socketPath = path.join(resolveProjectAdeDir(roots.projectRoot), "ade.sock");
     try {
@@ -47824,12 +49334,17 @@ async function executePlan(
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know
             // which layer said no.
-            throw new CliToolError(
-              `${plan.proofFiling.command} failed — ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-              { command: plan.proofFiling.command, step: step.key },
-            );
+            const failure = `${plan.proofFiling.command} failed — ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+            // The JSON details end on the reason, not a bare `step`, so the
+            // tail of the output alone reads as a failure.
+            throw new CliToolError(failure, {
+              ok: false,
+              command: plan.proofFiling.command,
+              step: step.key,
+              error: failure,
+            }, { detailsOnStdout: true });
           }
           throw error;
         }
@@ -48413,38 +49928,108 @@ export function deviceShowCommandHere(command: readonly string[]): string[] | nu
   return kept;
 }
 
+/**
+ * `daex --project-root <dir> apple|expo …` from a lane shell, where `<dir>` is
+ * a person's own app folder outside this project (`/tmp/x/tiny-expo`, a
+ * folder under `%TEMP%`): the folder is the app, not a project to open.
+ *
+ * Read as the project, the brain refused it (it adds no folder on its own),
+ * and an older brain registered it as a new hidden project whose lanes did
+ * not exist. The shell's own project (`ADE_PROJECT_ROOT`) stays the project;
+ * the folder moves to the command's own `--project-root`, which the brain
+ * checks against the caller's lane (`resolveAppleNamedFolder`). A folder in
+ * the shell's project, or in any DAEX project, keeps the old meaning, as does
+ * a shell with no project, a remote `--machine` and an account project id.
+ */
+function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
+  const folder = parsed.options.projectRoot;
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
+  if (!folder || !isApple || !shellProject || remote) return parsed;
+  // A network path is never read here (reading one can start an SMB sign-in):
+  // it goes to the command as the app's folder, and the brain refuses it in one line.
+  if (!isNetworkPath(folder)) {
+    const real = realpathIfExists(folder);
+    if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
+    // In a DAEX project (its own, or one it sits in): a project, as before.
+    if (findEnclosingDaexProject(real)) return parsed;
+  }
+  const fence = parsed.command.indexOf("--");
+  const command = fence >= 0
+    ? [...parsed.command.slice(0, fence), "--project-root", folder, ...parsed.command.slice(fence)]
+    : [...parsed.command, "--project-root", folder];
+  return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
+}
+
 async function runCli(
   argv: string[],
 ): Promise<{ output: string; exitCode: number }> {
-  const typed = parseCliArgs(argv);
+  const typed = appleAppFolderRoot(parseCliArgs(argv));
   const showHere = deviceShowCommandHere(typed.command);
+  // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
+  let planHere: boolean;
+  try {
+    planHere = isApplePlanCommand(typed.command);
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (planHere && typed.options.outputConflict) {
+    throw new CliUsageError(`apple plan: pass --json or --text, not both. Run \`${BRAND.CLI} help apple plan\` for its flags.`);
+  }
   // A device command with no --machine and no --lane follows the chat's
-  // device choice (`ade devices use`), exactly as --machine would; `show` stays here.
+  // device choice (`ade devices use`), exactly as --machine would; `show` and `plan` stay here.
+  const cliDevices = await loadCliDevices();
   const { parsed: chosen, cloudIphone } = showHere
     ? { parsed: { ...typed, command: showHere, options: { ...typed.options, machine: null, allMachines: false } }, cloudIphone: false }
-    : await withChatDeviceChoice(typed);
+    : planHere
+      ? {
+          parsed: {
+            ...typed,
+            command: stripApplePlanMachineFlags(typed.command),
+            options: { ...typed.options, machine: null, allMachines: false },
+          },
+          cloudIphone: false,
+        }
+      : await cliDevices.withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudCommand = cloudIphone ? chosen.command.slice(1) : cloudMachineAppleCommand(chosen.command);
-  if (cloudCommand) {
+  const chosenPrimary = (chosen.command[0] ?? "").toLowerCase();
+  const isAppleOrExpoCommand = chosenPrimary === "expo" || (CLI_COMMAND_ALIASES[chosenPrimary] ?? chosenPrimary) === "apple";
+  const cloudIphoneMod = !planHere && (cloudIphone || isAppleOrExpoCommand)
+    ? await loadCliCloudIphone()
+    : null;
+  const cloudVerbCommand = planHere
+    ? null
+    : cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosenPrimary))
+      ? chosen.command.slice(1)
+      : cloudIphoneMod?.cloudMachineAppleCommand(chosen.command) ?? null;
+  if (cloudVerbCommand) {
+    const { cloudIphoneHelpTail, runCloudIphoneCommand, takeCloudRootFlags } = cloudIphoneMod ?? await loadCliCloudIphone();
+    // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
+    const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
-      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: ["apple", ...cloudCommand] }));
+      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
       return { ...help, output: `${help.output}${await cloudIphoneHelpTail(chosen)}` };
     }
+    const deviceCommand = chosenPrimary === "expo" ? expoArgsAsApple(cloudCommand) : cloudCommand;
     // A cloud Mac runs its own simulator: `--machine cloud` would charge the cloud iPhone on top. A read or a stop still goes.
-    const refusal = cloudIphoneCommandRefusal(cloudCommand);
+    const refusal = cliDevices.cloudIphoneCommandRefusal(deviceCommand);
     if (refusal) throw new CliUsageError(refusal);
     await applyAccountProjectSelector(chosen.options);
-    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, cloudCommand));
+    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
-  const parsed = extractMachineTargeting(chosen);
+  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
+  const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
-    if (isDevicesCommand(parsed.command)) return await runDevicesCommand(parsed);
+    if (cliDevices.isDevicesCommand(parsed.command)) return await cliDevices.runDevicesCommand(parsed);
     if (!parsed.options.machine) {
       // `parsed.command` is the argv the plan reads: machine targeting puts
       // first a read's verb that a value flag hid, so a chat found elsewhere
@@ -48709,7 +50294,7 @@ async function runParsedCli(
     warnDeprecatedIosSimAlias();
   }
   await resolveCliCloudEnabled(parsed);
-  const plan = buildCliPlan(parsed.command, parsed.options);
+  const plan = await buildCliPlanReadingSessionLinearIssues(parsed);
   if (plan.kind === "help") {
     let output: string;
     if (parsed.options.json && plan.catalogTopic !== undefined) {
@@ -48922,6 +50507,7 @@ async function runParsedCli(
         const result = await runDeeplinkCommandAsync(plan.rest, {
           resolveEnvelope: createLinkEnvelopeResolver(parsed.options),
           resolveOwnership: createLinkOwnershipResolver(parsed.options),
+          strictResolution: Boolean(parsed.options.machine?.trim()),
         });
         return { output: result.output, exitCode: result.exitCode };
       } catch (error) {
@@ -48932,6 +50518,7 @@ async function runParsedCli(
       }
     }
     if (plan.kind === "skill") {
+      const { CliSkillUsageError, runSkillCommand } = await import("./commands/skill");
       try {
         // The global parser folds --text/--json into parsed.options.text;
         // forward that choice to the local skill command (default = JSON).
@@ -48946,6 +50533,15 @@ async function runParsedCli(
       }
     }
     if (plan.kind === "report-issue") {
+      const {
+        buildCliDiagnosticReport,
+        buildReportIssuePayload,
+        describeDiagnosticUpload,
+        openPublicIssue,
+        publicIssueUrlForSend,
+        saveDiagnosticReportCopy,
+        sendDiagnosticReport,
+      } = await import("./commands/reportIssue");
       const { projectRoot } = resolveRoots(parsed.options);
       const built = buildCliDiagnosticReport({
         surface: "cli",
@@ -49033,6 +50629,28 @@ async function runParsedCli(
         exitCode,
       };
     }
+    if (plan.kind === "machine-health") {
+      const { formatMachineHealth, runMachineHealth } = await import("./cliCloudHealth");
+      // A wake may wait for the person's yes on a card: an agent keeps the command running.
+      if (plan.source === "cloud-wake" && process.env.ADE_CHAT_SESSION_ID?.trim() && !parsed.options.json) {
+        process.stderr.write(`${CLOUD_PERSON_WAIT_NOTICE}\n`);
+      }
+      const client = await connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null);
+      try {
+        const report = await runMachineHealth(plan, {
+          request: (method, params, requestOptions) => client.request(method, params, requestOptions),
+          unwrap: (value) => unwrapActionEnvelope(unwrapToolResult(value)),
+          progress: parsed.options.json ? null : (line) => process.stderr.write(`${line}\n`),
+        });
+        return {
+          output: parsed.options.text ? `${formatMachineHealth(report)}\n` : formatOutput(report, parsed.options, undefined),
+          // A read answers 0 whatever it found; a wait or a doctor check fails when the brain doesn't answer.
+          exitCode: plan.source === "cloud-health" || report.ready ? 0 : 1,
+        };
+      } finally {
+        client.close();
+      }
+    }
     if (plan.kind === "doctor") {
       const result = await runDoctorCommand(plan.online, parsed.options, {
         resolveMachineRuntimeSocketPath,
@@ -49068,6 +50686,41 @@ async function runParsedCli(
         output: formatOutput(result, parsed.options, brainStatusFormatter(plan.rest)),
         exitCode: isRecord(result) && result.ok === false ? 1 : 0,
       };
+    }
+    if (plan.kind === "asc") {
+      const remoteMachine = parsed.options.machine?.trim() || null;
+      if (remoteMachine) {
+        const ascArgv = [BRAND.CLI, "asc", ...plan.rest];
+        if (ascArgv.length > 1_000) {
+          throw new CliUsageError(`Remote ${BRAND.CLI} asc command exceeds the 1,000-argument limit.`);
+        }
+        const shellPlan = buildShellPlan(
+          ["start", "--wait", "--", ...ascArgv],
+          true,
+          { machine: remoteMachine, project: parsed.options.machineProject?.trim() || null },
+        );
+        if (shellPlan.kind !== "execute") {
+          throw new CliExecutionError(`Could not build remote shell plan for ${BRAND.CLI} asc.`, { machine: remoteMachine });
+        }
+        const remoteOptions: GlobalOptions = {
+          ...parsed.options,
+          text: true,
+          json: false,
+          machineWorkCopy: {
+            sync: null,
+            argv: ascArgv,
+            scratch: true,
+          },
+        };
+        const result = await executePlan(shellPlan, remoteOptions);
+        const exitCode = shellPlan.exitCodeFromResult ? shellPlan.exitCodeFromResult(result) : 0;
+        return { output: "", exitCode };
+      }
+      const { runAscCli } = await import("./cliAsc");
+      return await runAscCli(plan.rest, {
+        projectRoot: parsed.options.projectRoot,
+        projectSelector: parsed.options.projectSelector,
+      });
     }
     if (plan.kind === "tools") {
       const { ToolsUsageError, runToolsCommand } = await import("./commands/tools");
@@ -49107,7 +50760,25 @@ async function runParsedCli(
           process.stderr.write(`${BRAND.NAME}: cli.daex_alias_failed ${JSON.stringify({ binaryPath: process.execPath, error: alias.error })}\n`);
         }
       }
-      const result = await runServe(plan.rest, parsed.options);
+      let result: Awaited<ReturnType<typeof runServe>>;
+      try {
+        result = await runServe(plan.rest, parsed.options);
+      } catch (error) {
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        const isExpectedRefusal =
+          error instanceof CliUsageError
+          || errorCode === "socket_owned_by_other"
+          || errorCode === "EADDRINUSE";
+        if (!isExpectedRefusal) {
+          try {
+            (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+              .__daexBrainBoot?.recordFailure?.("serve_startup_failed");
+          } catch {
+            // Preserve original serve startup error.
+          }
+        }
+        throw error;
+      }
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),
@@ -49174,9 +50845,17 @@ async function runParsedCli(
             ["saved", saved.savedPath],
             ["size", saved.width && saved.height ? `${saved.width}x${saved.height}` : null],
             ["bytes", saved.bytes],
-          ])}\n`
+          ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),
         exitCode: 0,
+      };
+    }
+    if (plan.rawOutput && !isMachineFanOutResult(result)) {
+      const streams = plan.rawOutput(result);
+      if (streams.stderr) process.stderr.write(streams.stderr);
+      return {
+        output: streams.stdout,
+        exitCode: plan.exitCodeFromResult ? plan.exitCodeFromResult(result) : 0,
       };
     }
     const formatter = inferFormatter(plan);
@@ -49232,6 +50911,61 @@ async function writeProcessOutput(
   await new Promise<void>((resolve) => {
     stream.write(output, () => resolve());
   });
+}
+
+/** True when the CLI caller requested human-readable `--text` output, using the real CLI parser. */
+function wantsTextErrorOutput(argv: readonly string[]): boolean {
+  try {
+    return parseCliArgs([...argv]).options.text;
+  } catch {
+    return false;
+  }
+}
+
+/** Formats safe human-readable recovery fields from error `details` for `--text` mode without internal `frames`. */
+function formatTextErrorRecoveryLines(errorMessage: string, details: unknown): string[] {
+  if (!isRecord(details)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>([errorMessage.trim()]);
+  const pushLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    if (errorMessage.includes(trimmed)) return;
+    seen.add(trimmed);
+    lines.push(trimmed);
+  };
+  if (typeof details.cause === "string" && details.cause.trim()) {
+    pushLine(details.cause);
+  }
+  if (typeof details.hint === "string" && details.hint.trim()) {
+    pushLine(details.hint);
+  }
+  if (typeof details.nextAction === "string" && details.nextAction.trim()) {
+    pushLine(details.nextAction);
+  }
+  const sessionId = typeof details.sessionId === "string" ? details.sessionId.trim()
+    : typeof details.chatSessionId === "string" ? details.chatSessionId.trim() : "";
+  if (sessionId && !lines.some((line) => line.includes(sessionId))) {
+    pushLine(`Session ID: ${sessionId}`);
+  }
+  if (Array.isArray(details.availableLanes) && details.availableLanes.length > 0) {
+    const laneNames = details.availableLanes
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (isRecord(item)) {
+          const id = typeof item.id === "string" ? item.id.trim() : "";
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          if (name && id && name !== id) return `${name} (${id})`;
+          return name || id;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (laneNames.length > 0) {
+      pushLine(`Available lanes: ${laneNames.join(", ")}`);
+    }
+  }
+  return lines;
 }
 
 /**
@@ -49364,6 +51098,8 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliToolError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       // Mac Desktop errors arrive as `MAC_DESKTOP_*: sentence`; the code is the
       // hint table's key, not something a reader needs to see twice.
       await writeProcessOutput(
@@ -49372,7 +51108,7 @@ async function main(): Promise<void> {
       );
       const iosHint = iosSimulatorErrorHint(
         error.message,
-        iosSimulatorSubcommandFromArgv(process.argv.slice(2)),
+        iosSimulatorSubcommandFromArgv(rawArgs),
       );
       if (iosHint) await writeProcessOutput(process.stderr, `${iosHint}\n`);
       // A refusal from another machine (`--machine`) is about that machine,
@@ -49382,28 +51118,51 @@ async function main(): Promise<void> {
       if (desktopHint) await writeProcessOutput(process.stderr, `${desktopHint}\n`);
       const androidHint = androidEmulatorErrorHint(error.message);
       if (androidHint) await writeProcessOutput(process.stderr, `${androidHint}\n`);
-      const machineHint = await chatNotFoundHintNamingMachine(error.message, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(error.message, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
+      const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
+      if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
-        await writeProcessOutput(
-          process.stderr,
-          `${JSON.stringify(error.details, null, 2)}\n`,
-        );
+        if (error.detailsOnStdout || !textMode) {
+          // Even if a command explicitly writes structured details to stdout under `--text`,
+          // keep internal brain stack frames (`function:line`) out of text output.
+          const details = textMode && isRecord(error.details) && "frames" in error.details
+            ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
+            : error.details;
+          await writeProcessOutput(
+            error.detailsOnStdout ? process.stdout : process.stderr,
+            `${JSON.stringify(details, null, 2)}\n`,
+          );
+        } else {
+          for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+            await writeProcessOutput(process.stderr, `${line}\n`);
+          }
+        }
       }
       process.exitCode = 1;
       return;
     }
     if (error instanceof CliExecutionError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       await writeProcessOutput(process.stderr, `daex: ${error.message}\n`);
       // `executePlan` wraps a raw failure as "Failed while running …" and keeps
       // the original text in `details.cause`.
       const cause = typeof error.details.cause === "string" ? error.details.cause : "";
-      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
-      await writeProcessOutput(
-        process.stderr,
-        `${JSON.stringify(error.details, null, 2)}\n`,
-      );
+      const systemHint = await otherSystemRefusalHint(`${error.message}\n${cause}`, null);
+      if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
+      if (textMode) {
+        for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+          await writeProcessOutput(process.stderr, `${line}\n`);
+        }
+      } else {
+        await writeProcessOutput(
+          process.stderr,
+          `${JSON.stringify(error.details, null, 2)}\n`,
+        );
+      }
       process.exitCode = 1;
       return;
     }

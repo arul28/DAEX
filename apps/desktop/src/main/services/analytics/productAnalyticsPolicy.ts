@@ -172,7 +172,7 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
 };
 
 const STRING_PROPERTIES = new Set([
-  "screen", "feature", "action", "outcome", "app_version", "runtime_mode", "provider", "model_family",
+  "screen", "feature", "action", "outcome", "app_version", "shell_version", "runtime_mode", "provider", "model_family",
   "duration_bucket", "error_kind", "route_kind", "connection_state", "drop_reason", "source", "mode",
   "entry_point", "release_channel", "summary_kind", "reason", "last_command", "leg", "code",
   "escalation_reason", "handoff_step", "blocked_by", "install_source", "trigger", "from_version", "to_version", "user_action",
@@ -195,7 +195,7 @@ const NUMBER_PROPERTIES = new Set([
 ]);
 const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
-  "dev_brain_running", "replay_active",
+  "dev_brain_running", "replay_active", "layer_applied",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -252,6 +252,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // `daex update` in its terminal (surface `cli`), recorded by the brain that
   // ran it (feature "updates"). completed | failed.
   "remote_machine_update",
+  // Canary-first "Update all" from this computer (feature "updates", mode
+  // manual, renderer): one machine updates first and the rest wait until it is
+  // back healthy. completed | canary_failed | canary_timeout | cancelled, once
+  // per outcome an hour; never a machine, a version or the reason.
+  "canary_fleet_update",
   "machine_reconnect",
   // Feature "connections". `remote_connect`: an automatic or manual dial to
   // another machine failed, or came back after failing. `work_first_load`: the
@@ -273,6 +278,36 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Closed `defer_*` outcome only; deduped to once per outcome every four hours.
   "auto_apply_deferred",
   "install_on_quit_deferred",
+  // Feature "updates": Chapter 2B rollout, crash-referee, and closed-app quiet
+  // update outcomes. Closed allowlisted outcomes only; never versions or paths.
+  "crash_referee",
+  "update_blocked",
+  "account_track_switch",
+  "brain_quiet_auto_update",
+  // Feature "updates": Chapter 3 Wave 1 macOS instant `launchctl kickstart -k`
+  // restart outcomes (`completed` | `fallback` | `failed`) and quiet automatic
+  // What's New pill (`suppressed` | `opened` | `dismissed`). Closed enums only.
+  "brain_kickstart_restart",
+  "automatic_whats_new",
+  // Feature "updates": Chapter 3 Wave 2 one-time `file://` -> `daex-ui://app/`
+  // renderer storage migration outcomes (`migrated` | `fresh_profile` |
+  // `failed` | `timed_out`). Closed enums only; never keys, paths or errors.
+  "ui_origin_migration",
+  // Feature "updates": Chapter 3 Wave 2A signed layer boot-shim safety
+  // outcomes (`layer_boot_fallback`: `to_previous_good` | `to_builtin` | `fallback`;
+  // `layer_quarantined`: `pre_window_boot_failure` | `boot_exception` | `native_crash` | `quarantined`).
+  // Closed enums only; never layer IDs, paths, or error messages.
+  "layer_boot_fallback",
+  "layer_quarantined",
+  // Feature "updates": Chapter 3 Wave 3 macOS fast signed-layer updates
+  // (`layer_staged` / `layer_applied`: `renderer_only` | `desktop_and_brain` |
+  // `brain_only`; `layer_fallback_to_full`: `gate_rejected` | `download_failed` |
+  // `verify_failed` | `stage_failed` | `apply_failed`; `layer_reverted`:
+  // `revoked` | `halted`). Closed enums only; never versions, layer IDs or URLs.
+  "layer_staged",
+  "layer_applied",
+  "layer_fallback_to_full",
+  "layer_reverted",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -321,6 +356,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // settles it. Never the login, the account, or an error.
   "github_app_connected",
   "github_app_disconnected",
+  // The account's App Store Connect key (feature "connections"): a connect or
+  // a check with Apple (completed | failed) and a disconnect (completed).
+  // Never the Key ID, the Issuer ID, the team, or Apple's answer.
+  "app_store_connect_connected",
+  "app_store_connect_verified",
+  "app_store_connect_disconnected",
   // Passwords (feature "passwords"): turned on or off here (enabled |
   // disabled), a CSV import, and an agent's sign-in, sign-up or
   // `secrets exec` (completed | failed), and a secret or sign-in card the
@@ -574,6 +615,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // widget's settings; once a day per value.
   "project_page_layout",
   "project_widget_added",
+  // A chat's team board (feature "work") was opened, by the kind of team.
+  // Never the team, the chat, a member, or a post; once a day per kind.
+  "team_board_opened",
   // The composer's model hint: what the user did with a chip, by the kind of
   // suggestion. Never the prompt, the models, or the efforts. `hint_newer_version`
   // is the "A newer version is out" strip (ADE-300): Switch or ×.
@@ -631,7 +675,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // clicked, dismissed (outcome: which showing, prompt_first | prompt_second |
   // prompt_third). The invite link copied (outcome: where, from_pill |
   // from_settings | from_dashboard). A friend's code entered (outcome: accepted,
-  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable).
+  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable;
+  // the code held through sign-up and entered right after it adds `_at_sign_in`:
+  // accepted_at_sign_in, refused_at_sign_in_<reason>).
   // Never the code, the link, the friend, or an email. The reward itself is
   // counted on the server (`ade_cloud_referral`), where it is decided.
   "invite_pill_shown",
@@ -654,6 +700,17 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // The in-project tour: its finish card closed, or Skip tour.
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
+  // Onboarding & activation funnel telemetry:
+  // - `provider_setup` (feature "onboarding"): provider/model setup shown,
+  //   completed, or failed (with `provider` and coarse `reason`/`error_code`,
+  //   never prompts or keys).
+  // - `cloud_computer_create` (feature "connections"): cloud computer creation
+  //   started (clicked) or failed (with coarse `reason`/`error_code`).
+  // - `free_plan_github_connect` (feature "onboarding"): GitHub connect
+  //   started, returned, or failed from the free-plan hold flow (with coarse `reason`).
+  "provider_setup",
+  "cloud_computer_create",
+  "free_plan_github_connect",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -668,6 +725,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "feature", "action", "outcome", "source", "mode", "provider", "model_family", "duration_bucket", "connection_state",
     // Coarse buckets only (`coarseErrorKind`); the account sign-in funnel's failures.
     "error_kind",
+    // Closed onboarding/activation failure reason (`FEATURE_FAILURE_REASONS`) and structured slug error code.
+    "reason", "error_code",
     "bytes_freed", "files_compressed", "count_bucket",
     // Why the account directory refused to register this machine. Its own key
     // rather than `code`, which is unallowlisted free-slug shared with the
@@ -869,6 +928,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
+    "shown", "returned",
     "partial", "failed", "idle_only", "immediate",
     // An account sign-in the app quit in the middle of, reported by the next
     // launch (`accountSignInAnalytics.ts`): the browser was open, no end came.
@@ -894,6 +954,26 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
     "defer_scheduled_work", "defer_power_event", "defer_safety_check",
     "defer_agents_running", "defer_work_unknown",
+    // Crash referee (`crash_referee`), server kill switch (`update_blocked`),
+    // and closed-app always-on Brain quiet auto-updates (`brain_quiet_auto_update`).
+    "crash_strike", "quarantined", "rolled_back", "rollback_failed",
+    "revoked", "halted",
+    "skipped_compat", "skipped_halted", "skipped_revoked",
+    // Canary-first "Update all" stopped by its first machine (`canary_fleet_update`).
+    "canary_failed", "canary_timeout",
+    // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
+    // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
+    "fallback", "suppressed", "dismissed",
+    // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
+    // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
+    "migrated", "fresh_profile", "timed_out",
+    // Signed JS layer boot-shim fallback & quarantine (`layer_boot_fallback`,
+    // `layer_quarantined`, feature "updates"). Closed values only.
+    "to_previous_good", "to_builtin", "pre_window_boot_failure", "boot_exception", "native_crash",
+    // macOS fast signed-layer updates (`layer_staged`, `layer_applied`,
+    // `layer_fallback_to_full`, `layer_reverted`, feature "updates").
+    "renderer_only", "desktop_and_brain", "brain_only",
+    "gate_rejected", "download_failed", "verify_failed", "stage_failed", "apply_failed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the
@@ -996,6 +1076,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // be confused with the home widgets. Closed to `PROJECT_WIDGET_TYPES` in
     // `renderer/components/projectDashboard/projectDashboardLayout.ts`.
     "layout_focus", "layout_top", "layout_bottom",
+    // The kind of team whose board was opened (action "team_board_opened").
+    "team_antigravity", "team_claude",
     "pw_working_now", "pw_lanes", "pw_issues", "pw_needs_review", "pw_pull_requests", "pw_ci_health", "pw_scouts",
     "pw_running_here", "pw_machine_health", "pw_latest_proof", "pw_feed", "pw_activity_usage", "pw_shipped_week",
     "pw_contributions",
@@ -1139,7 +1221,25 @@ function coarseErrorKind(value: ProductAnalyticsPropertyValue): string | null {
   return "other";
 }
 
-function safeStringProperty(key: string, value: ProductAnalyticsPropertyValue): string | null {
+/**
+ * Closed coarse failure reasons allowed on `ade_feature_used` (`provider_setup`,
+ * `cloud_computer_create`, `free_plan_github_connect`). Kept separate from
+ * `ade_update_install_aborted`'s `AUTO_UPDATE_INSTALL_ABORT_REASONS` so the
+ * update-abort event keeps its exact guarantee.
+ */
+export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
+  "cancelled", "timeout", "expired", "denied", "refused", "network", "auth", "permission",
+  "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
+  "github_missing", "github_too_new", "github_used", "github_checking",
+  "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
+  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "other",
+]);
+
+function safeStringProperty(
+  event: ProductAnalyticsEventName,
+  key: string,
+  value: ProductAnalyticsPropertyValue,
+): string | null {
   if (key === "action") {
     if (typeof value !== "string" || value.length > 256) return null;
     const raw = value.trim();
@@ -1158,6 +1258,9 @@ function safeStringProperty(key: string, value: ProductAnalyticsPropertyValue): 
   }
   const safe = safeProductAnalyticsString(value);
   if (!safe) return null;
+  if (key === "reason" && event === "ade_feature_used") {
+    return FEATURE_FAILURE_REASONS.has(safe) ? safe : null;
+  }
   const allowlist = SAFE_STRING_VALUES[key];
   return !allowlist || allowlist.has(safe) ? safe : null;
 }
@@ -1223,7 +1326,7 @@ export function sanitizeProductAnalyticsProperties(
     if (!EVENT_PROPERTY_KEYS[event].has(key)) continue;
     const value = properties[key];
     if (STRING_PROPERTIES.has(key)) {
-      const safe = safeStringProperty(key, value);
+      const safe = safeStringProperty(event, key, value);
       if (safe != null) sanitized[key] = safe;
     } else if (NUMBER_PROPERTIES.has(key) && typeof value === "number" && Number.isFinite(value)) {
       sanitized[key] = Math.max(0, Math.min(1_000_000_000_000, Math.round(value)));

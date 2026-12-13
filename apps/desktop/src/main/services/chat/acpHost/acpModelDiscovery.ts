@@ -42,6 +42,7 @@ import {
   getLiveAcpModelDescriptors,
   hasLiveAcpModelCatalog,
   mergeDynamicAcpModelDescriptors,
+  modelRegistryGeneration,
   replaceDynamicAcpModelDescriptors,
   resolveAcpModelDescriptor,
   type AcpModelProviderGroup,
@@ -100,15 +101,23 @@ export type LiveAcpModelEntry = { id: string; name?: string | null };
  * current model takes the listed efforts; any other model keeps what the
  * registry already holds for it (a curated row's researched tiers, or what it
  * had when it was current). A model with neither:
- * - Antigravity: no efforts. Its models differ (Claude and GPT-OSS take
- *   none) and `agy --effort` on such a model runs another model.
+ * - Antigravity: no efforts (its models differ — an Orchestrator takes none —
+ *   and `agy --effort` on such a model runs another model). Its dialect
+ *   normally supplies `effortsByModel`, so this is the no-catalog fallback.
  * - Others: the session's listed efforts, the only evidence there is.
+ *
+ * `effortsByModel` is the exception that comes before all of that: a dialect
+ * that reads each model's own levels from the entry call's model catalog
+ * (Antigravity's `models.availableModels`) names every model at once, so no
+ * model waits to be selected to get its picker. An empty list there is a known
+ * answer ("this model takes no effort"), not a missing one.
  */
 export function buildLiveAcpModelDescriptors(args: {
   provider: AcpModelProviderGroup;
   models: readonly LiveAcpModelEntry[];
   currentModelId?: string | null;
   advertisedEffortValues?: readonly string[];
+  effortsByModel?: ReadonlyMap<string, readonly string[]>;
 }): ModelDescriptor[] {
   const advertised = acpAdvertisedReasoningTiers(args.advertisedEffortValues ?? []);
   const seen = new Set<string>();
@@ -119,8 +128,10 @@ export function buildLiveAcpModelDescriptors(args: {
     seen.add(modelId);
     // Read before the merge replaces it.
     const learned = resolveAcpModelDescriptor(args.provider, modelId)?.reasoningTiers ?? [];
+    const known = args.effortsByModel?.get(modelId);
     let reasoningTiers: string[];
-    if (modelId === args.currentModelId) reasoningTiers = advertised;
+    if (known) reasoningTiers = [...known];
+    else if (modelId === args.currentModelId) reasoningTiers = advertised;
     else if (learned.length) reasoningTiers = [...learned];
     else reasoningTiers = args.provider === "antigravity" ? [] : advertised;
     const name = entry.name?.trim();
@@ -144,8 +155,11 @@ type PersistedFile = { version: number; providers: Partial<Record<AcpModelProvid
  * Antigravity 3: the list came from `agy models`, which named every model's
  * efforts. It now comes from `session/new` (ACP only); a revision 3 list is
  * kept, and its per-model efforts carry over into the next probe's rows.
+ * Antigravity 4: each model's efforts come from the entry call's own catalog
+ * (`models.availableModels`), so Claude Opus and Sonnet get their low/medium/
+ * high pickers instead of none; a revision 3 list had them empty.
  */
-const CATALOG_REVISION: Partial<Record<AcpModelProviderGroup, number>> = { antigravity: 3 };
+const CATALOG_REVISION: Partial<Record<AcpModelProviderGroup, number>> = { antigravity: 4 };
 let fileMemo: PersistedFile | null = null;
 let appliedFromDisk = false;
 
@@ -228,6 +242,9 @@ function signature(models: readonly ModelDescriptor[]): string {
   return JSON.stringify(models.map((model) => [model.id, model.displayName, model.reasoningTiers ?? []]));
 }
 
+/** The last report each provider's registry took, and the registry generation it left. */
+const lastRecorded = new Map<AcpModelProviderGroup, { key: string; generation: number }>();
+
 /**
  * Record what a chat session's agent reported, then persist it.
  *
@@ -244,8 +261,21 @@ export function recordAcpSessionModelCatalog(provider: AcpModelProviderGroup, de
   const saved = readFile().providers[provider];
   const partial = provider === "devin";
   const keepsAge = partial;
+  // A resumed chat replays its history, and with it the same report thousands
+  // of times in one burst; rebuilding the registry for each one froze a cloud
+  // brain for 3 s (ADE-BRAIN-B9). A report is skipped only while the registry
+  // is as this same report left it (a probe, a manifest or another chat's
+  // report changes the generation) and the saved list would not be rewritten.
+  const key = JSON.stringify(descriptors);
+  const last = lastRecorded.get(provider);
+  if (
+    last?.key === key
+    && last.generation === modelRegistryGeneration()
+    && (keepsAge || (saved && Date.now() - saved.savedAt < SESSION_REWRITE_MIN_MS))
+  ) return;
   if (partial) mergeDynamicAcpModelDescriptors(provider, descriptors);
   else replaceDynamicAcpModelDescriptors(provider, descriptors);
+  lastRecorded.set(provider, { key, generation: modelRegistryGeneration() });
   const live = getLiveAcpModelDescriptors(provider);
   // An unchanged list is not written again: within 30 minutes of the last
   // complete list, and never for an update whose age does not move.
@@ -264,6 +294,7 @@ export function markAcpModelCatalogStale(provider: AcpModelProviderGroup): void 
   signInGeneration.set(provider, currentSignInGeneration(provider) + 1);
   const saved = readFile().providers[provider];
   lastEmptyAt.delete(provider);
+  lastRecorded.delete(provider);
   failureBackoff.delete(provider);
   if (saved && saved.savedAt !== 0) persist(provider, saved.models, 0);
 }
@@ -307,8 +338,11 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
     const modelOption = options.find((option) => option.id === (dialect.modelConfigOptionId ?? "model"));
     let models: LiveAcpModelEntry[] = (modelOption?.options ?? []).map((entry) => ({ id: entry.id, name: entry.name }));
     let currentModelId = typeof modelOption?.value === "string" ? modelOption.value : null;
-    // The older `models` session field, for an agent that lists models there only.
-    const legacy = created?.models as { availableModels?: unknown; currentModelId?: unknown } | undefined;
+    // The older `models` session field: every model variant with its own
+    // effort levels (`claude-opus-5-5-high`), for an agent that lists models
+    // there, and the per-model effort source for `dialect.modelEfforts`.
+    const sessionModels = created?.models ?? null;
+    const legacy = sessionModels as { availableModels?: unknown; currentModelId?: unknown } | null;
     if (!models.length && Array.isArray(legacy?.availableModels)) {
       models = legacy.availableModels.flatMap((entry) => {
         const row = entry as { modelId?: unknown; name?: unknown } | null;
@@ -318,6 +352,11 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
       });
       currentModelId = typeof legacy?.currentModelId === "string" ? legacy.currentModelId : null;
     }
+    // Every model's own effort levels, from the session's catalog (Antigravity
+    // names them there because `thought_level` describes one model at a time).
+    const effortsByModel = dialect.modelEfforts && models.length
+      ? dialect.modelEfforts({ models: models.map((model) => model.id), sessionModels })
+      : undefined;
     const effortConfigId = dialect.reasoningEffortOption?.configId;
     const effortOption = effortConfigId ? options.find((option) => option.id === effortConfigId) : undefined;
     const sessionId = typeof created?.sessionId === "string" ? created.sessionId : null;
@@ -329,6 +368,7 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
       models,
       currentModelId,
       advertisedEffortValues: (effortOption?.options ?? []).map((entry) => entry.id),
+      ...(effortsByModel ? { effortsByModel } : {}),
     });
   } finally {
     connection.dispose("model discovery finished");

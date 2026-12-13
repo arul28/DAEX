@@ -4,8 +4,10 @@ import {
   CONNECTION_ID_PATTERN,
   CONTROL_EPOCH_PATTERN,
   constantTimeEqual,
+  DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE,
   DEFAULT_MAX_TUNNELS_PER_MACHINE,
   generateConnectionId,
+  GUEST_ADMISSION_HEADER,
   importHmacKey,
   jsonResponse,
   MACHINE_KEY_PATTERN,
@@ -29,6 +31,15 @@ import {
   handleMcpEndpoint,
   type McpMount,
 } from "./mcpMachineForwarding";
+import {
+  answerExpoHttp,
+  createExpoMetroForwarding,
+  failExpoForControl,
+  forwardExpoHttp,
+  handleExpoTunnelControl,
+  hydrateExpoTokensFromAttachment,
+  isExpoTunnelTokenActive,
+} from "./expoMetroForwarding";
 
 // Application close codes must live in 4000-4999. Documented in the README.
 export const CLOSE_PARTNER_CLOSED = 4000; // the other end closed without an application code
@@ -76,6 +87,11 @@ const MAX_BUFFERED_CLIENT_BYTES = 256 * 1024;
 const MAX_BUFFERED_PIPE_FRAMES = 64;
 const MAX_BUFFERED_PIPE_BYTES = 4 * 1024 * 1024;
 const MAX_BUFFERED_PIPE_BYTES_PER_OBJECT = 16 * 1024 * 1024;
+/** Maximum byte size of a single forwarded WebSocket frame on an established tunnel (16 MiB). */
+const MAX_ESTABLISHED_FRAME_BYTES = 16 * 1024 * 1024;
+/** Maximum request body size for `POST /machines/:key/claim` (secret is 32-128 chars). */
+const MAX_CLAIM_BODY_BYTES = 4 * 1024;
+const CLOSE_MESSAGE_TOO_BIG = 1009;
 export const RELAY_READY_VERSION = 2;
 export const LEGACY_CONTROL_EPOCH = "legacy-v1";
 /**
@@ -137,6 +153,9 @@ type SocketRole = "control" | "client" | "pipe";
  * path on the brain's sync listener; anything else is refused brain-side.
  */
 export const APPLE_STREAM_PIPE_KIND = "apple-stream";
+/** Ephemeral Metro HMR/inspector WebSocket pipe (`/e/<machineKey>/<token>/<wsPath>`). */
+export const EXPO_METRO_PIPE_KIND = "expo-metro";
+export type RelayPipeKind = typeof APPLE_STREAM_PIPE_KIND | typeof EXPO_METRO_PIPE_KIND;
 
 type SocketAttachment = {
   role: SocketRole;
@@ -147,6 +166,8 @@ type SocketAttachment = {
   established?: boolean;
   /** Legacy pre-ready bytes exist only in this instance's bounded memory. */
   legacyBuffered?: true;
+  /** Client IP recorded at `/connect` (from `cf-connecting-ip`) for per-IP slot isolation. */
+  clientIp?: string;
   /** Pipe sockets only: pre-ready host bytes exist only in this instance's memory. */
   pipeBuffered?: true;
   /** Pre-deploy data socket whose volatile pre-ready state cannot be proven. */
@@ -168,11 +189,17 @@ type SocketAttachment = {
   /** Ready-v2 client waiting hibernated for a waking host to register its control socket. */
   waitingHostUntil?: number;
   /** Non-sync pipe kind requested by a waiting client, forwarded on host connect. */
-  pipeKind?: typeof APPLE_STREAM_PIPE_KIND;
+  pipeKind?: RelayPipeKind;
   /** Non-sync pipe path requested by a waiting client, forwarded on host connect. */
   pipePath?: string;
   /** When the socket was accepted; absent on sockets that predate the field. */
   openedAt?: number;
+  /** Control sockets only: active ephemeral Expo Metro preview tokens persisted across hibernation. */
+  expoTokens?: string[];
+  /** Expo WS client sockets only: the ephemeral token this socket is bound to, for instant revocation. */
+  expoToken?: string;
+  /** Lane-share guest grant id (set only for edge-verified `/connect/g1.<token>` sockets). */
+  guestGrantId?: string;
   ts: number;
 };
 
@@ -204,6 +231,7 @@ export class TunnelDurableObject implements DurableObject {
   private readonly cachedAttachments = new WeakMap<WebSocket, SocketAttachment>();
   private readonly cachedPartners = new WeakMap<WebSocket, WebSocket>();
   private readonly mcp = createMcpForwarding();
+  private readonly expo = createExpoMetroForwarding();
   // Account membership changes run one at a time, in the order the brain sent
   // them: each awaits another object, which lets the next message in.
   private mcpAccountSync: Promise<void> = Promise.resolve();
@@ -285,8 +313,74 @@ export class TunnelDurableObject implements DurableObject {
     if (route.kind === "host") return this.handleHost(request, url, route.machineKey);
     if (route.kind === "pipe") return this.handlePipe(request, url, route.machineKey, route.id);
     if (route.kind === "connect") return this.handleConnect(request, url);
+    if (route.kind === "expo") return this.handleExpo(request, url, route.token, route.path);
     if (route.kind === "prewarm") return this.handlePrewarm(request);
     return new Response("not found", { status: 404 });
+  }
+
+  /** Ephemeral Expo Metro preview route: WebSocket upgrades bridge over a pipe, HTTP streams over control. */
+  private async handleExpo(request: Request, url: URL, token: string, subPath: string): Promise<Response> {
+    const control = this.currentControl();
+    const controlAtt = control ? this.normalizedAttachment(control) : null;
+    if (control && controlAtt?.expoTokens?.length) {
+      hydrateExpoTokensFromAttachment(this.expo, control, controlAtt.expoTokens);
+    }
+    const pathWithQuery = `${subPath}${url.search}`;
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      if (!control || !isExpoTunnelTokenActive(this.expo, control, token)) {
+        return new Response("Expo preview tunnel not found or offline", { status: control ? 404 : 503 });
+      }
+      const targetEpoch = this.epochOf(controlAtt);
+      // Legacy control sockets strip `kind`/`path`, which would misroute Expo WS pipes into sync.
+      if (!controlAtt || !targetEpoch || targetEpoch === LEGACY_CONTROL_EPOCH) {
+        return new Response("Expo preview host requires ready-v2 relay", { status: 503 });
+      }
+      const normalizedToken = token.toLowerCase();
+      const pipePath = `/${normalizedToken}${pathWithQuery}`;
+      if (pipePath.length > MAX_PIPE_PATH_LENGTH) {
+        return new Response("path too long", { status: 400 });
+      }
+      // Separate bounded Expo preview pool so HMR/Metro sockets can never crowd out
+      // owner phones or guest clients, and guests cannot crowd out Expo previews.
+      const activeExpoClients = this.openSocketsForRole("client").filter((ws) => Boolean(this.normalizedAttachment(ws)?.expoToken)).length;
+      const maxExpoTunnels = Math.min(16, Math.max(4, this.maxTunnels() * 2));
+      if (activeExpoClients >= maxExpoTunnels) {
+        return new Response("too many tunnels", { status: 429 });
+      }
+      const id = generateConnectionId();
+      const correlationId = relayCorrelationId(url);
+      const { response, negotiated } = await this.acceptReadyClient({
+        role: "client",
+        id,
+        epoch: targetEpoch,
+        correlationId,
+        pipeKind: EXPO_METRO_PIPE_KIND,
+        pipePath,
+        expoToken: normalizedToken,
+      });
+      if (!negotiated) return response;
+      try {
+        this.sendControlOpen(control, targetEpoch, { id, pipeKind: EXPO_METRO_PIPE_KIND, pipePath });
+      } catch {
+        const client = this.clientForId(id, targetEpoch);
+        this.safeClose(client, CLOSE_HOST_OFFLINE, "host offline");
+        return response;
+      }
+      await this.ensureSweepScheduled();
+      return response;
+    }
+    return forwardExpoHttp(this.expo, request, token, pathWithQuery, control);
+  }
+
+  /** Closes every open Expo WebSocket client pair bound to a revoked token. */
+  private closeExpoWebSocketsForToken(token: string): void {
+    const normalized = token.toLowerCase();
+    for (const ws of this.openSocketsForRole("client")) {
+      const att = this.normalizedAttachment(ws);
+      if (att?.expoToken === normalized) {
+        this.closePair(ws, att, CLOSE_BRIDGE_REJECTED, "expo preview tunnel closed");
+      }
+    }
   }
 
   /** ADE MCP on this machine's control socket (see forwardMcp). */
@@ -444,9 +538,38 @@ export class TunnelDurableObject implements DurableObject {
 
   private async handleClaim(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+    const rawLength = request.headers.get("content-length");
+    if (rawLength !== null) {
+      const parsedLength = Number(rawLength.trim());
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_CLAIM_BODY_BYTES) {
+        return jsonResponse({ ok: false, error: "payload too large" }, { status: 413 });
+      }
+    }
     let secret = "";
     try {
-      const parsed = (await request.json()) as unknown;
+      const stream = request.body;
+      if (!stream) return jsonResponse({ ok: false, error: "invalid json" }, { status: 400 });
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_CLAIM_BODY_BYTES) {
+          await reader.cancel().catch(() => {});
+          return jsonResponse({ ok: false, error: "payload too large" }, { status: 413 });
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const parsed = JSON.parse(textDecoder.decode(merged)) as unknown;
       if (parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>).secret === "string") {
         secret = ((parsed as Record<string, unknown>).secret as string).trim();
       }
@@ -531,6 +654,7 @@ export class TunnelDurableObject implements DurableObject {
         );
       }
       failMcpForControl(this.mcp, existing);
+      failExpoForControl(this.expo, existing);
       try {
         existing.close(CLOSE_CONTROL_REPLACED, "replaced by newer host");
       } catch {
@@ -573,7 +697,7 @@ export class TunnelDurableObject implements DurableObject {
     args: {
       id: string;
       readyVersion?: typeof RELAY_READY_VERSION;
-      pipeKind?: typeof APPLE_STREAM_PIPE_KIND;
+      pipeKind?: RelayPipeKind;
       pipePath?: string;
     },
   ): void {
@@ -720,17 +844,13 @@ export class TunnelDurableObject implements DurableObject {
   private async handleConnect(request: Request, url: URL): Promise<Response> {
     const notWs = await this.requireWebSocket(request);
     if (notWs) return notWs;
+    const guestGrantId = request.headers.get(GUEST_ADMISSION_HEADER)?.trim() || undefined;
     const correlationId = relayCorrelationId(url);
     const readyVersion = url.searchParams.get("ready") === String(RELAY_READY_VERSION)
       ? RELAY_READY_VERSION
       : undefined;
-    // Pipe kind. The brain-side bridge dials the sync listener's root path by
-    // default; the Apple device video pipe is a second socket on that same
-    // listener at a ticketed path, so the client names the local path it wants
-    // and the brain validates it against a strict shape before dialing. The DO
-    // never interprets it — the ticket is opaque here and the bytes stay
-    // verbatim in both directions.
-    const pipeKind = url.searchParams.get("kind") === APPLE_STREAM_PIPE_KIND
+    // Pipe kind. Guests never open non-sync pipes (`apple-stream`) or park with `waitMs`.
+    const pipeKind = !guestGrantId && url.searchParams.get("kind") === APPLE_STREAM_PIPE_KIND
       ? APPLE_STREAM_PIPE_KIND
       : undefined;
     const rawPipePath = pipeKind ? url.searchParams.get("path") ?? undefined : undefined;
@@ -738,7 +858,7 @@ export class TunnelDurableObject implements DurableObject {
       return new Response("path too long", { status: 400 });
     }
     const pipePath = rawPipePath;
-    const waitForHostMs = readyVersion === RELAY_READY_VERSION
+    const waitForHostMs = !guestGrantId && readyVersion === RELAY_READY_VERSION
       ? parseWaitForHostMs(url.searchParams.get("waitMs"))
       : 0;
     const waitingHostUntil = waitForHostMs > 0 ? Date.now() + waitForHostMs : undefined;
@@ -757,13 +877,28 @@ export class TunnelDurableObject implements DurableObject {
       return this.rejectSocket({ role: "client", epoch: "offline", correlationId }, CLOSE_HOST_OFFLINE, "host offline");
     }
 
-    const activeClients = this.openSocketsForRole("client").length;
-    const maxTunnels = this.maxTunnels();
-    if (activeClients >= maxTunnels) {
+    // Separate guest and Expo preview tunnel quotas from owner tunnels so neither
+    // guests nor Expo HMR sockets can crowd out the owner's phone (`CLOSE_TOO_MANY`).
+    const clientIp = request.headers.get("cf-connecting-ip")?.trim() || undefined;
+    const allClients = this.openSocketsForRole("client");
+    const activePoolClients = allClients.filter((ws) => {
+      const att = this.normalizedAttachment(ws);
+      return !att?.expoToken && Boolean(att?.guestGrantId) === Boolean(guestGrantId);
+    });
+    const maxPoolTunnels = guestGrantId ? this.maxGuestTunnels() : this.maxTunnels();
+    // Prevent a single remote IP observing a non-secret `machineKey` from starving
+    // all 16 owner tunnel slots (`CLD-008`), while still allowing up to half the
+    // pool (default 8) concurrent sockets per NATted user IP.
+    const maxPerIpTunnels = !guestGrantId && clientIp ? Math.max(4, Math.floor(maxPoolTunnels / 2)) : null;
+    const sameIpClients = maxPerIpTunnels !== null
+      ? activePoolClients.filter((ws) => this.normalizedAttachment(ws)?.clientIp === clientIp).length
+      : 0;
+    if (activePoolClients.length >= maxPoolTunnels || (maxPerIpTunnels !== null && sameIpClients >= maxPerIpTunnels)) {
       logTunnel("connect_rejected", {
-        reason: "too_many",
-        activeClients,
-        maxTunnels,
+        reason: maxPerIpTunnels !== null && sameIpClients >= maxPerIpTunnels ? "too_many_per_ip" : "too_many",
+        pool: guestGrantId ? "guest" : "owner",
+        activeClients: activePoolClients.length,
+        maxTunnels: maxPoolTunnels,
         correlationId,
       });
       return this.rejectSocket(
@@ -782,6 +917,7 @@ export class TunnelDurableObject implements DurableObject {
         correlationId,
         readyVersion,
         waitingHostUntil,
+        ...(clientIp ? { clientIp } : {}),
         ...(pipeKind ? { pipeKind, pipePath } : {}),
       });
       if (!negotiated) return response;
@@ -796,6 +932,8 @@ export class TunnelDurableObject implements DurableObject {
       id,
       epoch: targetEpoch,
       correlationId,
+      ...(clientIp ? { clientIp } : {}),
+      ...(guestGrantId ? { guestGrantId } : {}),
       ...(readyVersion ? { readyVersion } : {}),
       // Preserve waitMs even when a control socket appears open: suspended cloud
       // VMs leave half-open control sockets at the edge until wake or TCP timeout.
@@ -953,9 +1091,17 @@ export class TunnelDurableObject implements DurableObject {
     return migratedSource;
   }
 
+  private parseTunnelLimit(raw: string | undefined, fallback: number): number {
+    const parsed = Number(raw ?? fallback);
+    return Number.isFinite(parsed) ? Math.max(1, Math.trunc(parsed)) : fallback;
+  }
+
   private maxTunnels(): number {
-    const raw = Number(this.env.MAX_TUNNELS_PER_MACHINE ?? DEFAULT_MAX_TUNNELS_PER_MACHINE);
-    return Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : DEFAULT_MAX_TUNNELS_PER_MACHINE;
+    return this.parseTunnelLimit(this.env.MAX_TUNNELS_PER_MACHINE, DEFAULT_MAX_TUNNELS_PER_MACHINE);
+  }
+
+  private maxGuestTunnels(): number {
+    return this.parseTunnelLimit(this.env.MAX_GUEST_TUNNELS_PER_MACHINE, DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE);
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -979,6 +1125,29 @@ export class TunnelDurableObject implements DurableObject {
             ws.send(JSON.stringify({ t: "pong" }));
           } else if (parsed?.t === "http_res") {
             answerMcp(this.mcp, ws, parsed as Record<string, unknown>);
+          } else if (parsed?.t === "expo_tunnel_probe") {
+            ws.send(JSON.stringify({ t: "expo_tunnel_ack" }));
+          } else if (parsed?.t === "expo_tunnel") {
+            if (att.expoTokens?.length) {
+              hydrateExpoTokensFromAttachment(this.expo, ws, att.expoTokens);
+            }
+            const res = handleExpoTunnelControl(this.expo, ws, parsed as Record<string, unknown>);
+            if (res.changed) {
+              const { expoTokens: _oldTokens, ...restAtt } = this.normalizedAttachment(ws) ?? att;
+              att = res.activeTokens.length > 0 ? { ...restAtt, expoTokens: res.activeTokens } : restAtt;
+              this.writeAttachment(ws, att);
+            }
+            if (res.revokedToken) {
+              this.closeExpoWebSocketsForToken(res.revokedToken);
+            }
+            ws.send(JSON.stringify({ t: "expo_tunnel_ack" }));
+          } else if (
+            parsed?.t === "expo_http_head"
+            || parsed?.t === "expo_http_chunk"
+            || parsed?.t === "expo_http_end"
+            || parsed?.t === "expo_http_err"
+          ) {
+            answerExpoHttp(this.expo, ws, parsed as Record<string, unknown>);
           } else if (parsed?.t === "mcp_state") {
             const enabled = (parsed as { enabled?: unknown }).enabled === true;
             if (att.mcp !== enabled) {
@@ -1054,6 +1223,11 @@ export class TunnelDurableObject implements DurableObject {
       partner = this.partnerOf(ws, att);
     }
     if (att.established) {
+      if (bufferedFrameBytes(message) > MAX_ESTABLISHED_FRAME_BYTES) {
+        logTunnel("frame_too_large", { role: att.role, bytes: bufferedFrameBytes(message), correlationId: att.correlationId ?? null });
+        this.closePair(ws, att, CLOSE_MESSAGE_TOO_BIG, "frame exceeds relay limit");
+        return;
+      }
       if (!partner) {
         this.closePair(ws, att, CLOSE_FORWARD_FAILED, "relay partner unavailable");
         return;
@@ -1234,6 +1408,7 @@ export class TunnelDurableObject implements DurableObject {
     if (!att) return Number.POSITIVE_INFINITY;
     if (att.role === "control") {
       failMcpForControl(this.mcp, ws);
+      failExpoForControl(this.expo, ws);
       const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
       // If another open control socket already owns this epoch (legacy-v1),
       // do not disturb clients already paired onto the live replacement.
@@ -1402,7 +1577,11 @@ export class TunnelDurableObject implements DurableObject {
         this.markPairReady(attachment.id, epoch);
         attachment = this.normalizedAttachment(client);
       }
-      if (!attachment || this.epochOf(attachment) !== epoch || attachment.established) continue;
+      if (!attachment || this.epochOf(attachment) !== epoch) continue;
+      // Established Expo preview pairs are bound to the departing control's ephemeral
+      // preview tokens and must close with the control; established sync pairs remain
+      // under their existing policy.
+      if (attachment.established && !attachment.expoToken) continue;
       if (attachment.waitingHostUntil != null && attachment.waitingHostUntil > now) {
         this.parkClientForHost(client, attachment, epoch, code, reason, now);
         earliestWaitUntil = Math.min(earliestWaitUntil, attachment.waitingHostUntil);

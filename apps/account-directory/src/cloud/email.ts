@@ -121,6 +121,15 @@ function warnEmailSkipped(meta: { target: string; email: string; reason: "no_res
   console.warn(JSON.stringify({ ts: new Date().toISOString(), svc: "ade-account-directory", kind: "cloud.email_skipped", level: "warn", ...meta }));
 }
 
+const CLERK_GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const CLERK_POSITIVE_INT = /^[1-9]\d{0,15}$/;
+
+/** A verified GitHub external account on a Clerk user. Never holds an OAuth token. */
+export type ClerkGithubAccount = {
+  id: number;
+  login: string | null;
+};
+
 /** What ADE reads about an account from Clerk's Backend API. The email is never logged. */
 export type ClerkUserFacts = {
   email: string | null;
@@ -130,7 +139,31 @@ export type ClerkUserFacts = {
   firstName: string | null;
   /** ADE's own account (`hasInternalFlag`). */
   internal: boolean;
+  /** First verified `oauth_github` external account with a numeric GitHub user id, if any. */
+  githubAccount: ClerkGithubAccount | null;
 };
+
+function parseVerifiedClerkGithubAccount(externalAccounts: unknown): ClerkGithubAccount | null {
+  if (!Array.isArray(externalAccounts)) return null;
+  for (const raw of externalAccounts) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as Record<string, unknown>;
+    if (entry.provider !== "oauth_github") continue;
+    if ((entry.verification as { status?: unknown } | null | undefined)?.status !== "verified") continue;
+    const rawId = entry.provider_user_id;
+    let id = NaN;
+    if (typeof rawId === "number") {
+      id = rawId;
+    } else if (typeof rawId === "string" && CLERK_POSITIVE_INT.test(rawId.trim())) {
+      id = Number(rawId.trim());
+    }
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const rawLogin = typeof entry.username === "string" ? entry.username.trim() : "";
+    const login = CLERK_GITHUB_LOGIN.test(rawLogin) ? rawLogin : null;
+    return { id, login };
+  }
+  return null;
+}
 
 /**
  * Whether a Clerk account is ADE's own (tests, smoke users, the team):
@@ -171,13 +204,16 @@ export async function lookupClerkUser(env: Pick<CloudEmailEnv, "CLERK_SECRET_KEY
   if (response.status === 404) return { kind: "missing" };
   if (!response.ok) return { kind: "unavailable" };
   const user = await response.json() as {
+    id?: unknown;
     primary_email_address_id?: unknown;
     email_addresses?: unknown;
+    external_accounts?: unknown;
     created_at?: unknown;
     first_name?: unknown;
     private_metadata?: unknown;
     public_metadata?: unknown;
   };
+  if (user.id !== undefined && user.id !== userId) return { kind: "unavailable" };
   const addresses = Array.isArray(user.email_addresses) ? user.email_addresses as Array<Record<string, unknown>> : [];
   const primary = addresses.find((address) => address.id === user.primary_email_address_id) ?? addresses[0];
   return {
@@ -190,6 +226,7 @@ export async function lookupClerkUser(env: Pick<CloudEmailEnv, "CLERK_SECRET_KEY
       createdAt: typeof user.created_at === "number" ? user.created_at : null,
       firstName: typeof user.first_name === "string" ? user.first_name.trim().split(/\s+/)[0]?.slice(0, 40) || null : null,
       internal: hasInternalFlag(user),
+      githubAccount: parseVerifiedClerkGithubAccount(user.external_accounts),
     },
   };
 }

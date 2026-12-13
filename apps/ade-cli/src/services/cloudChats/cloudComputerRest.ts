@@ -28,7 +28,12 @@ type Logger = {
   warn: (event: string, meta?: Record<string, unknown>) => void;
 };
 
-type HoldFor = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
+type HoldFor = <T>(
+  reason: string,
+  ttlMs: number,
+  run: () => Promise<T>,
+  options?: { noteUse?: boolean | ((result: T) => boolean) },
+) => Promise<T>;
 
 /** The server's idle cleanup runs on the computer for at most this long after its push or save. */
 const CLEANUP_WINDOW_MS = 10 * 60_000;
@@ -169,7 +174,7 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
       return await holdFor("save_for_rest", CLEANUP_SAVE_HOLD_MS, () => current.save({
         budgetMs: CLEANUP_SAVE_BUDGET_MS,
         reason: capsules ? "cleanup" : "command",
-      }));
+      }), { noteUse: false });
     },
     drain(reason) {
       startDrain(reason);

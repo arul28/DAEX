@@ -1,4 +1,5 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
+import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
 import {
   clampCliNativePermissionModes,
@@ -37,8 +38,9 @@ import { COPILOT_SHELL_AUTH_ACTION_NAMES } from "../../desktop/src/shared/copilo
 import { COPILOT_AUTO_TIER_INPUT_VALUES } from "../../desktop/src/shared/copilotAutoTier";
 import { demoTrackRegistry } from "../../desktop/src/main/services/demoVideo/demoTrackRegistry";
 import { DIRTY_WORKTREE_PREFIX } from "../../desktop/src/main/services/prs/prService";
+import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/githubRateLimit";
 import { createHash, randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import {
   createRemoteCallerCaptures,
@@ -130,7 +132,7 @@ import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -178,6 +180,7 @@ import {
   type ExternalSessionProvider,
   type ExternalSessionSummary,
   type ComputerUseArtifactOwner,
+  type ComputerUseArtifactRecord,
   type LaneCreator,
   type LaneLinearIssue,
   type LaneLinearIssueLink,
@@ -1394,12 +1397,17 @@ const TOOL_SPECS: ToolSpec[] = [
       required: ["laneId"],
       additionalProperties: false,
       properties: {
-        laneId: { type: "string", minLength: 1 },
+        laneId: { type: "string", minLength: 1, description: "The lane's id, or its name as `lanes list` prints it." },
         baseBranch: { type: "string", minLength: 1 },
         title: { type: "string", minLength: 1 },
         body: { type: "string" },
         draft: { type: "boolean", default: false },
         closeLinearIssueOnMerge: { type: "boolean", default: true },
+        labels: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          description: "Labels to add once the PR exists. The PR is made even if GitHub refuses them; `labelsError` says why.",
+        },
         sessionId: { type: "string", minLength: 1 },
         allowDirtyWorktree: {
           type: "boolean",
@@ -2704,9 +2712,13 @@ function summarizePrReviewComments(
   reviews: Array<{ reviewer: string; reviewerAvatarUrl: string | null; state: string; body: string | null; submittedAt: string | null }>,
   checks: PrCheck[],
   reviewThreads: PrReviewThread[],
+  reviewThreadsUnavailable: string | null = null,
 ) {
   const actionableIssueComments = comments.filter(isActionablePrIssueComment);
-  const unresolvedThreads = reviewThreads.filter((thread) => !thread.isResolved && !thread.isOutdated);
+  // Outdated threads stay in: GitHub still counts an unresolved outdated
+  // thread against "all conversations resolved", so an agent must see (and
+  // resolve) every one through `ade prs`, not only the current-diff ones.
+  const unresolvedThreads = reviewThreads.filter((thread) => !thread.isResolved);
   const actionableThreadCommentCount = unresolvedThreads.reduce((acc, thread) => acc + thread.comments.length, 0);
   const pendingReviews = reviews.filter((review) => review.state === "changes_requested" || review.state === "commented");
   const checkSummary = summarizePrChecks(checks);
@@ -2716,7 +2728,12 @@ function summarizePrReviewComments(
     summary: {
       totalComments: comments.length,
       actionableComments: actionableIssueComments.length + actionableThreadCommentCount,
-      actionableReviewThreadCount: unresolvedThreads.length,
+      // Null, not 0, when the threads could not be read: an unknown count must
+      // not read as "no open threads" right before a merge decision.
+      actionableReviewThreadCount: reviewThreadsUnavailable ? null : unresolvedThreads.length,
+      outdatedReviewThreadCount: reviewThreadsUnavailable
+        ? null
+        : unresolvedThreads.filter((thread) => thread.isOutdated).length,
       reviewsRequiringChanges: pendingReviews.filter((review) => review.state === "changes_requested").length,
       checksStatus: checkSummary.overall,
     },
@@ -3614,15 +3631,28 @@ async function prepareRemoteWorkShell(
   const remoteWork = ptyArgs.remoteWork as Record<string, unknown>;
   const command = typeof ptyArgs.startupCommand === "string" ? ptyArgs.startupCommand.trim() : "";
   // The command's argv when the caller had one (`-- npm test`): rendered here,
-  // for this machine's shell.
-  const argv = Array.isArray(remoteWork.argv)
-    && remoteWork.argv.length > 0
-    && remoteWork.argv.length <= 1_000
-    && remoteWork.argv.every((part) => typeof part === "string")
-    ? remoteWork.argv as string[]
-    : null;
+  // for this machine's shell. Reject oversized, null, or malformed argv explicitly so
+  // an argv-based request can never downgrade silently to a POSIX shell string (#34).
+  let argv: string[] | null = null;
+  if ("argv" in remoteWork && remoteWork.argv !== undefined) {
+    if (
+      !Array.isArray(remoteWork.argv)
+      || remoteWork.argv.length === 0
+      || !remoteWork.argv.every((part) => typeof part === "string" && !part.includes("\0"))
+      || (remoteWork.argv[0] as string).trim().length === 0
+    ) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv must be a non-empty array of NUL-free strings with a non-empty executable.", { code: "invalid_argv" });
+    }
+    if (remoteWork.argv.length > 1_000) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv exceeds the 1,000-argument limit.", { code: "argv_too_long" });
+    }
+    if (remoteWork.exitWhenDone !== true) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Structured remoteWork.argv requires exitWhenDone: true.", { code: "invalid_argv" });
+    }
+    argv = remoteWork.argv as string[];
+  }
   let launch: Record<string, unknown> = command ? { startupCommand: command } : {};
-  if (remoteWork.exitWhenDone === true && command) {
+  if (remoteWork.exitWhenDone === true && (argv || command)) {
     let preferredShellPath: string | null = null;
     try {
       const settings = await runtime.ptyService.getShellSettings();
@@ -3852,6 +3882,31 @@ function branchNameForPrTitle(ref: string | null | undefined): string {
   value = value.replace(/^refs\/remotes\//, "");
   value = value.replace(/^origin\//, "");
   return value;
+}
+
+const LANE_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A lane id, or a lane's name as `lanes list` prints it (exact, any case).
+ * An id-shaped ref skips the lane list, which runs git per lane. A name two
+ * lanes share is refused with both, and a ref that matches nothing is handed
+ * on unchanged so the service's own "Lane not found" answers it.
+ */
+async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<string> {
+  const trimmed = ref.trim();
+  if (LANE_ID_SHAPE.test(trimmed)) return trimmed;
+  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => []);
+  if (lanes.some((lane) => lane.id === trimmed)) return trimmed;
+  const needle = trimmed.toLowerCase();
+  const named = lanes.filter((lane) => asOptionalTrimmedString(lane.name)?.toLowerCase() === needle);
+  if (named.length === 1) return named[0]!.id;
+  if (named.length > 1) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      `${named.length} lanes are named "${trimmed}": ${named.map((lane) => `${lane.name} (${lane.id})`).join(", ")}. Pass the lane id.`,
+    );
+  }
+  return trimmed;
 }
 
 async function defaultPrTitleForLane(runtime: AdeRuntime, laneId: string, baseBranch?: string | null): Promise<string> {
@@ -4468,7 +4523,7 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
  * (`build`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend", "buildUnsignedIpa"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -5465,30 +5520,62 @@ export function scopeTrustedChatlessMacDesktopAdeActionArgs(
 /** `ios_simulator` reads an agent may make without a lane: listings and status. */
 const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
+  "listPhysicalDevices",
+  "expoCheckPhysicalCompat",
+  "shareCrashes",
   "listLaunchTargets",
   "deviceList",
   "getStreamStatus",
   // Machine-wide: Xcode's DerivedData belongs to the Mac, not a lane.
   "derivedDataList",
+  // Local/peer Mac release works both inside a lane worktree and from a standalone project root.
+  "release",
 ]);
 
-function appleMissingLaneMessage(action: string): string | null {
-  return APPLE_LANE_FREE_ACTIONS.has(action)
-    ? null
-    : `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
+/**
+ * Actions that need no lane when they name a folder (`projectRoot`): the
+ * folder is the project, and the service checks it is the agent's own lane or
+ * a folder outside this project (`daex expo skills <standalone folder>`).
+ */
+const APPLE_FOLDER_SCOPED_ACTIONS: ReadonlySet<string> = new Set(["expoSkillsSync"]);
+
+function appleMissingLaneMessage(action: string, args: Record<string, unknown> = {}): string | null {
+  if (APPLE_LANE_FREE_ACTIONS.has(action)) return null;
+  if (APPLE_FOLDER_SCOPED_ACTIONS.has(action) && typeof args.projectRoot === "string" && args.projectRoot.trim()) return null;
+  return `ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`;
+}
+
+/**
+ * An agent caller on this computer: not a chat on another machine
+ * (`remote:<device>:<chat>`) and not an outside AI app through DAEX MCP. Only
+ * such a caller may name an Apple or Expo folder outside its lane (a person's
+ * own app folder, `resolveAppleNamedFolder`): it can read that folder from its
+ * own shell anyway, and a caller from elsewhere must not read this one's.
+ */
+function isAgentCallerOnThisComputer(session: SessionState): boolean {
+  if (session.identity.remoteMcpConnectionId) return false;
+  const caller = resolveCallerContext(session);
+  return [session.identity.chatSessionId, caller.chatSessionId, caller.callerId]
+    .every((id) => parseForeignCallerSessionId(id) === null);
 }
 
 function withAppleAgentCaller(
+  session: SessionState,
   rest: Record<string, unknown>,
   laneId: string | null,
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
+  // `localCaller` is set here, never taken from the caller.
+  const { localCaller: _callerSupplied, ...args } = rest;
   return {
-    ...rest,
+    ...args,
     ...(laneId ? { laneId } : {}),
     ...(callerChatSessionId ? { chatSessionId: callerChatSessionId } : {}),
     agentCaller: true,
+    ...(isAgentCallerOnThisComputer(session) ? { localCaller: true } : {}),
   };
 }
 
@@ -5566,9 +5653,9 @@ export function scopeAppleAdeActionArgs(
     method,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
     device: "Apple device",
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, callerChatSessionId ?? null);
+  return withAppleAgentCaller(session, rest, laneId, callerChatSessionId ?? null);
 }
 
 /**
@@ -5587,9 +5674,9 @@ export async function scopeUnboundAppleAdeActionArgs(
     method: `run_ade_action:ios_simulator.${action}`,
     callerRoot: callerRootRaw,
     requestedLaneId: asOptionalTrimmedString(rest.laneId),
-    missingLaneMessage: appleMissingLaneMessage(action),
+    missingLaneMessage: appleMissingLaneMessage(action, rest),
   });
-  return withAppleAgentCaller(rest, laneId, null);
+  return withAppleAgentCaller(session, rest, laneId, null);
 }
 
 /** `android_emulator` actions about the machine, not a lane: status, the AVD list and the SDK setup. */
@@ -6454,8 +6541,18 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
  * (`daex lanes create` / `lane.create`). Closes the bypass where a CTO or
  * worker shell skips `ctoSpawnGuard` and fans out dozens of worktrees.
  * Never applies to the person (`person`) or an unbound human terminal (`cli`).
+ * One per project db, whose kv keeps the hourly times across a restart.
  */
-const agentLaneCreateGuard = createAgentLaneCreateGuard();
+const agentLaneCreateGuards = new WeakMap<object, ReturnType<typeof createAgentLaneCreateGuard>>();
+function agentLaneCreateGuardFor(runtime: AdeRuntime): ReturnType<typeof createAgentLaneCreateGuard> {
+  const scopeKey: object = runtime.db ?? runtime;
+  let guard = agentLaneCreateGuards.get(scopeKey);
+  if (!guard) {
+    guard = createAgentLaneCreateGuard({ db: runtime.db ?? null });
+    agentLaneCreateGuards.set(scopeKey, guard);
+  }
+  return guard;
+}
 type LaunchLaneAdmissionScope = {
   /** In-flight lane-create admission promises keyed by normalized launchId so overlapping agent requests await the same decision. */
   pending: Map<string, Promise<void>>;
@@ -6488,7 +6585,7 @@ async function reserveAgentLaneCreate(
   const nowMs = Date.now();
   const projectKey = runtime.projectRoot;
   const callerKey = `${projectKey}\0${creator.chatSessionId ?? "agent"}`;
-  const reserved = agentLaneCreateGuard.reserve({ projectKey, callerKey, nowMs });
+  const reserved = agentLaneCreateGuardFor(runtime).reserve({ projectKey, callerKey, nowMs });
   if (!reserved.ok) {
     runtime.logger.warn("rpc.agent_lane_guard.refused", {
       callerSessionId: creator.chatSessionId ?? null,
@@ -7024,38 +7121,68 @@ async function runTool(args: {
   if (isToolHiddenForStandaloneChat(name, callerCtx)) {
     throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
   }
-  const runLocalCommand = (
+  const DEFAULT_LOCAL_COMMAND_TIMEOUT_MS = 15_000;
+  const runLocalCommand = async (
     command: string,
     commandArgs: string[],
-    options?: { env?: NodeJS.ProcessEnv }
-  ): { stdout: string; stderr: string } => {
-    const result = spawnSync(command, commandArgs, {
-      cwd: runtime.projectRoot,
-      encoding: "utf8",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ...(options?.env ?? {}),
-      },
+    options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }
+  ): Promise<{ stdout: string; stderr: string }> => {
+    const timeoutMs = Math.max(1_000, options?.timeoutMs ?? DEFAULT_LOCAL_COMMAND_TIMEOUT_MS);
+    return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(command, commandArgs, {
+        cwd: runtime.projectRoot,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          ...(options?.env ?? {}),
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finishError = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new JsonRpcError(JsonRpcErrorCode.toolFailed, message));
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finishError(`${command} timed out after ${timeoutMs}ms`);
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
+      child.once("error", (error) => {
+        finishError(`${command} failed: ${error.message || "unknown error"}`);
+      });
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          const detail = (stderr || stdout || (signal ? `terminated by ${signal}` : "unknown error")).trim() || "unknown error";
+          reject(new JsonRpcError(JsonRpcErrorCode.toolFailed, `${command} failed: ${detail}`));
+          return;
+        }
+        resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+      });
     });
-    if (result.status !== 0) {
-      throw new JsonRpcError(
-        JsonRpcErrorCode.toolFailed,
-        `${command} failed: ${(result.stderr || result.stdout || "unknown error").trim() || "unknown error"}`,
-      );
-    }
-    return {
-      stdout: typeof result.stdout === "string" ? result.stdout.trim() : "",
-      stderr: typeof result.stderr === "string" ? result.stderr.trim() : "",
-    };
   };
-  const tryLocalCommand = (
+  const tryLocalCommand = async (
     command: string,
     commandArgs: string[],
-    options?: { env?: NodeJS.ProcessEnv }
-  ): { stdout: string; stderr: string } | null => {
+    options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }
+  ): Promise<{ stdout: string; stderr: string } | null> => {
     try {
-      return runLocalCommand(command, commandArgs, options);
+      return await runLocalCommand(command, commandArgs, options);
     } catch {
       return null;
     }
@@ -7176,10 +7303,15 @@ async function runTool(args: {
     };
   };
   const activateApp = async (app: string): Promise<void> => {
-    runLocalCommand("open", ["-a", app]);
+    await runLocalCommand("open", ["-a", app]);
     const capabilities = getLocalComputerUseCapabilities();
     if (capabilities.environmentInfo.available) {
-      tryLocalCommand("osascript", ["-e", `tell application ${JSON.stringify(app)} to activate`]);
+      await tryLocalCommand("osascript", [
+        "-e",
+        "on run argv\ntell application (item 1 of argv) to activate\nend run",
+        "--",
+        app,
+      ]);
     }
     await sleep(250);
   };
@@ -7473,6 +7605,13 @@ async function runTool(args: {
       : baseObjectArgs;
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
+    // `localCaller` (may name an Apple folder outside its lane) is set only by
+    // the agent scoping below (`withAppleAgentCaller`), never by any caller:
+    // not a person's client, not an outside AI app at the cto role.
+    if (domain === "ios_simulator" && "localCaller" in scopedObjectArgs) {
+      const { localCaller: _claimed, ...appleArgs } = scopedObjectArgs;
+      scopedObjectArgs = appleArgs;
+    }
     // `terminal.write { fromUser }` claims an agent's shell for the person (it is
     // then never auto-archived). Only a user client may say that.
     if (domain === "terminal" && action === "write" && "fromUser" in scopedObjectArgs && !isUserClientSession(session)) {
@@ -7621,6 +7760,34 @@ async function runTool(args: {
       const { config: _ignoredDraftConfig, ...testArgs } = rawObjectArgs;
       scopedObjectArgs = testArgs;
     }
+    // Who asked, for a Run now: only a person's own client with no chat is the
+    // person; anyone else (an agent's chat, a scout, a shell) is an agent.
+    const stampRequester = (): { byPerson: boolean; chatSessionId: string | null } => {
+      const chatSessionId = stampedChatSessionIdOf(session, callerCtx) ?? asOptionalTrimmedString(trustedChatSessionId) ?? null;
+      return { byPerson: mayUseUserOnlyActions(session) && !chatSessionId, chatSessionId };
+    };
+    if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action)) {
+      // Stamped, never taken from the arguments: a person's Run now runs
+      // unguarded; an agent's is held to the event ceilings and refused from
+      // the rule's own chats.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+      }
+      const { requestedBy: _ignoredRequester, ...startArgs } = scopedObjectArgs;
+      const requester = stampRequester();
+      scopedObjectArgs = {
+        ...startArgs,
+        requestedBy: requester.byPerson ? { by: "person" } : { by: "agent", chatSessionId: requester.chatSessionId },
+      };
+    }
+    if (domain === "chat" && action === "runScheduledWorkNow") {
+      // A person's Run now never counts toward a scout's wake chain; an agent's does.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chat.runScheduledWorkNow requires object arguments.");
+      }
+      const { requestedBy: _ignoredRequester, ...runArgs } = scopedObjectArgs;
+      scopedObjectArgs = { ...runArgs, requestedBy: stampRequester().byPerson ? "person" : "agent" };
+    }
     if ((domain === "cloud" && CLOUD_APPROVED_ACTIONS.has(action)) || (domain === "cloud_phone" && CLOUD_PHONE_SPEND_ACTIONS.has(action))) {
       if (argsList || hasScalarArg) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action} requires object arguments.`);
@@ -7687,6 +7854,16 @@ async function runTool(args: {
       const chatSessionId = stampedChatSessionIdOf(session, callerCtx)
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
+      const callerIsPerson = mayUseUserOnlyActions(session) && !chatSessionId;
+      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `build`, `release`).
+      if (!callerIsPerson && (action === "extend" || action === "build" || action === "release")) {
+        const ceiling = chatSessionId
+          ? runtime.agentChatService?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null
+          : null;
+        if (ceiling === "plan") {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "This chat is in plan mode, so it doesn't use the DAEX Cloud iPhone.");
+        }
+      }
       scopedObjectArgs = { ...phoneArgs, ...(chatSessionId ? { approval: { chatSessionId } } : {}) };
     }
     if (domain === "chat" && CROSS_MACHINE_MOVE_ACTIONS.has(action)) {
@@ -9472,14 +9649,14 @@ async function runTool(args: {
     }
     const capabilities = getLocalComputerUseCapabilities();
     const frontmostApp = capabilities.environmentInfo.available
-      ? tryLocalCommand("osascript", [
+      ? (await tryLocalCommand("osascript", [
           "-e",
           "tell application \"System Events\" to get name of first application process whose frontmost is true",
-        ])?.stdout || null
+        ]))?.stdout || null
       : null;
     let displays: unknown = [];
     if (includeDisplays && capabilities.environmentInfo.available) {
-      const displayResult = tryLocalCommand("system_profiler", ["SPDisplaysDataType", "-json"]);
+      const displayResult = await tryLocalCommand("system_profiler", ["SPDisplaysDataType", "-json"]);
       if (displayResult?.stdout) {
         try {
           displays = JSON.parse(displayResult.stdout);
@@ -9506,7 +9683,7 @@ async function runTool(args: {
     if (activate) {
       await activateApp(app);
     } else {
-      runLocalCommand("open", ["-a", app]);
+      await runLocalCommand("open", ["-a", app]);
     }
     if (waitMs > 0) {
       await sleep(waitMs);
@@ -9536,31 +9713,37 @@ async function runTool(args: {
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "click requires numeric x and y coordinates.");
       }
-      runLocalCommand("swift", [
-        "-e",
+      await runLocalCommand(
+        "swift",
         [
-          "import CoreGraphics",
-          "let x = Double(CommandLine.arguments[1]) ?? 0",
-          "let y = Double(CommandLine.arguments[2]) ?? 0",
-          "let point = CGPoint(x: x, y: y)",
-          "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
-          "move.post(tap: .cghidEventTap)",
-          "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
-          "down.post(tap: .cghidEventTap)",
-          "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
-          "up.post(tap: .cghidEventTap)",
-        ].join("\n"),
-        String(x),
-        String(y),
-      ]);
+          "-e",
+          [
+            "import CoreGraphics",
+            "let x = Double(CommandLine.arguments[1]) ?? 0",
+            "let y = Double(CommandLine.arguments[2]) ?? 0",
+            "let point = CGPoint(x: x, y: y)",
+            "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
+            "move.post(tap: .cghidEventTap)",
+            "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
+            "down.post(tap: .cghidEventTap)",
+            "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
+            "up.post(tap: .cghidEventTap)",
+          ].join("\n"),
+          String(x),
+          String(y),
+        ],
+        { timeoutMs: 60_000 },
+      );
       return { action, x, y, app };
     }
     if (action === "type") {
       ensureLocalComputerUse(name, "guiInteraction");
       const text = assertNonEmptyString(toolArgs.text, "text");
-      runLocalCommand("osascript", [
+      await runLocalCommand("osascript", [
         "-e",
-        `tell application "System Events" to keystroke ${JSON.stringify(text)}`,
+        "on run argv\ntell application \"System Events\" to keystroke (item 1 of argv)\nend run",
+        "--",
+        text,
       ]);
       return { action, textLength: text.length, app };
     }
@@ -9569,14 +9752,16 @@ async function runTool(args: {
       const key = assertNonEmptyString(toolArgs.key, "key").trim().toLowerCase();
       const keyCodeMap: Record<string, number> = { enter: 36, return: 36, tab: 48, escape: 53, esc: 53, space: 49 };
       if (keyCodeMap[key] != null) {
-        runLocalCommand("osascript", [
+        await runLocalCommand("osascript", [
           "-e",
           `tell application "System Events" to key code ${keyCodeMap[key]}`,
         ]);
       } else {
-        runLocalCommand("osascript", [
+        await runLocalCommand("osascript", [
           "-e",
-          `tell application "System Events" to keystroke ${JSON.stringify(key)}`,
+          "on run argv\ntell application \"System Events\" to keystroke (item 1 of argv)\nend run",
+          "--",
+          key,
         ]);
       }
       return { action, key, app };
@@ -9606,7 +9791,7 @@ async function runTool(args: {
     const commandArgs = ["-x"];
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
-    runLocalCommand("screencapture", commandArgs);
+    await runLocalCommand("screencapture", commandArgs);
     await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
@@ -9642,7 +9827,7 @@ async function runTool(args: {
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
     const recordedFrom = new Date().toISOString();
-    runLocalCommand("screencapture", commandArgs);
+    await runLocalCommand("screencapture", commandArgs, { timeoutMs: (durationSec + 30) * 1_000 });
     const recordedTo = new Date().toISOString();
     await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
     return await ingestLocalComputerUseArtifact({
@@ -9971,6 +10156,13 @@ async function runTool(args: {
     ) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "The requested proof owner is not authorized for this caller.");
     }
+    // The stored file on this host, for rows the caller may already see. The
+    // broker confines it to the project's artifacts folder; a missing file or
+    // a hosted URL gets no path.
+    const withFilePath = <T extends ComputerUseArtifactRecord>(artifact: T): T & { filePath?: string } => {
+      const filePath = runtime.computerUseArtifactBrokerService.resolveArtifactFilePath(artifact);
+      return filePath && fs.existsSync(filePath) ? { ...artifact, filePath } : artifact;
+    };
     // Named ids are read one by one, so an old item is not lost behind the
     // newest `limit` (`ade proof publish` posts the items the agent names).
     const requestedIds = Array.isArray(toolArgs.artifactIds)
@@ -10006,7 +10198,8 @@ async function runTool(args: {
         scope: { projectWide: false, owners: owners.map((owner) => ({ kind: owner.kind, id: owner.id })) },
         artifacts: [...artifacts.values()]
           .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-          .slice(0, limit),
+          .slice(0, limit)
+          .map(withFilePath),
       };
     }
     return {
@@ -10025,7 +10218,7 @@ async function runTool(args: {
           // Same exclusion as the scoped branch above, for the same reason.
           ...PROOF_LISTING_ARTIFACT_FILTER,
           limit: asNumber(toolArgs.limit, 50),
-        })),
+        }).map(withFilePath)),
     };
   }
 
@@ -10560,7 +10753,11 @@ async function runTool(args: {
   }
 
   if (name === "create_pr_from_lane") {
-    const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
+    // A lane name works like its id.
+    const laneId = await resolveLaneRefForTool(
+      runtime,
+      requireLaneIdForTool(runtime, session, toolArgs, "create_pr_from_lane"),
+    );
     const baseBranch = asOptionalTrimmedString(toolArgs.baseBranch);
     const prSvc = requirePrService(runtime);
     let title = asOptionalTrimmedString(toolArgs.title);
@@ -10571,6 +10768,9 @@ async function runTool(args: {
     const draft = asBoolean(toolArgs.draft, false);
     const allowDirtyWorktree = asBoolean(toolArgs.allowDirtyWorktree, false);
     const includeAdeLink = typeof toolArgs.includeAdeLink === "boolean" ? toolArgs.includeAdeLink : undefined;
+    const labels = [...new Set((Array.isArray(toolArgs.labels) ? toolArgs.labels : [])
+      .map((label) => (typeof label === "string" ? label.trim() : ""))
+      .filter(Boolean))];
     // The authenticated chat identity is authoritative: an agent must not be
     // able to forge `sessionId` and link this PR to an unrelated chat. Only
     // fall back to the tool argument when the caller has no chat identity.
@@ -10595,7 +10795,21 @@ async function runTool(args: {
       }
       throw error;
     });
-    return { pr, ...prLinkUrls(pr) };
+    // After the PR exists, so a refused label says so instead of a silent log
+    // line, and never costs the PR.
+    let labelsError: string | null = null;
+    if (labels.length) {
+      try {
+        await prSvc.addLabels({ prId: pr.id, labels });
+      } catch (error) {
+        labelsError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    return {
+      pr,
+      ...prLinkUrls(pr),
+      ...(labels.length ? (labelsError ? { labelsError } : { labels }) : {}),
+    };
   }
 
   if (name === "pr_update_title") {
@@ -10667,19 +10881,30 @@ async function runTool(args: {
     // let "GitHub refused" render as "No actionable PR comments." — the same
     // failure-reads-as-empty conflation this lane removed from `getChecks`, and
     // the one an agent reads right before deciding a PR is clean.
-    let reviewThreadsUnavailable: string | null = null;
+    let threadReadError: unknown = null;
     const [comments, reviews, checks, reviewThreads] = await Promise.all([
       prSvc.getComments(prId),
       prSvc.getReviews(prId),
       prSvc.getChecks(prId),
       prSvc.getReviewThreads(prId).catch((error: unknown) => {
-        reviewThreadsUnavailable = error instanceof Error ? error.message : String(error);
+        threadReadError = error ?? new Error("unknown error");
         return [];
       }),
     ]);
+    const reviewThreadsUnavailable = threadReadError
+      ? (threadReadError instanceof Error ? threadReadError.message : String(threadReadError))
+      : null;
+    const rateLimited = threadReadError != null && githubAuthFailureKindOf(threadReadError) === "rate_limited";
+    const resetAtMs = (threadReadError as { rateLimitResetAtMs?: unknown } | null)?.rateLimitResetAtMs;
     return {
-      ...summarizePrReviewComments(prId, comments, reviews, checks, reviewThreads),
-      ...(reviewThreadsUnavailable ? { reviewThreadsUnavailable } : {}),
+      ...summarizePrReviewComments(prId, comments, reviews, checks, reviewThreads, reviewThreadsUnavailable),
+      ...(reviewThreadsUnavailable ? {
+        reviewThreadsUnavailable,
+        reviewThreadsRateLimited: rateLimited,
+        reviewThreadsRetryAt: typeof resetAtMs === "number" && Number.isFinite(resetAtMs)
+          ? new Date(resetAtMs).toISOString()
+          : null,
+      } : {}),
     };
   }
 
@@ -11348,7 +11573,11 @@ export function createAdeRpcRequestHandler(args: {
       );
       try {
         const trustedChatSessionId = TRUSTED_CTO_CHAT_SESSION_BY_REQUEST.get(request) ?? null;
-        const result = await callAction(actionName, actionArgs, trustedChatSessionId);
+        // Only a read stops when its caller stops waiting (`callerScope.ts`);
+        // a write runs to its real outcome, as it always has.
+        const result = await (isCancellableReadAction(actionName === "run_ade_action" && domainAction ? domainAction : actionName)
+          ? callAction(actionName, actionArgs, trustedChatSessionId)
+          : runWithCaller({ signal: null }, () => callAction(actionName, actionArgs, trustedChatSessionId)));
         noteFileWatchAction(actionName, actionArgs, result);
         return result;
       } catch (error) {
@@ -11585,6 +11814,17 @@ export function createAdeRpcRequestHandler(args: {
   };
 
   return handler;
+}
+
+/**
+ * Actions that only read (`getX`, `listX`, `searchX`, `readX`, `preflightX`, a
+ * PR `refresh`): when the client sends `ade/requests/cancel` or drops the
+ * connection, the GitHub reads they started stop. Any other action is treated
+ * as a write and keeps running to its real outcome. `resolveX` is not here:
+ * `resolveReviewThread`, `resolveApproval` and `resolveBranchDrift` write.
+ */
+function isCancellableReadAction(action: string): boolean {
+  return /^(get|list|search|read|preflight)[A-Z]/.test(action) || action === "refresh";
 }
 
 export type CtoActionCaller = (

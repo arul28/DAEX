@@ -141,9 +141,9 @@ export function useSiteOffer(): SiteOffer {
   return useSyncExternalStore(subscribe, () => state.offer, () => OFF);
 }
 
-/** Whether the answer is in, or the short hold for it is over. A page with prices at the top hides them until then. */
+/** Whether the answer is in, or the short hold for it is over. False in the prerendered page, which shows placeholders for the ad prices. */
 export function useSiteOfferSettled(): boolean {
-  return useSyncExternalStore(subscribe, () => state.settled, () => true);
+  return useSyncExternalStore(subscribe, () => state.settled, () => false);
 }
 
 /**

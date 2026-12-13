@@ -24,6 +24,68 @@ private struct WorkPersistedProjectionLoad {
 }
 
 extension WorkRootListScreen {
+  /// Put one chat in a Workstream Group, or take it out with `nil`. Optimistic
+  /// locally, then the host command; a failure restores the row and says why.
+  @MainActor
+  func assignWorkGroup(_ session: TerminalSessionSummary, group: SessionWorkGroup?) {
+    Task {
+      do {
+        try await syncService.setSessionWorkGroup([session.id], group: group)
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Save the create/edit sheet: a new group joins every chat the sheet was
+  /// opened for; an edit renames or recolours the group on every member row.
+  @MainActor
+  func saveWorkGroupEditor(_ target: WorkStreamGroupEditorTarget, group: SessionWorkGroup) {
+    Task {
+      do {
+        switch target {
+        case .create(let sessionIds, _):
+          try await syncService.setSessionWorkGroup(sessionIds, group: group)
+        case .edit(_, let sessionIds, let groupIds):
+          try await syncService.updateWorkGroup(
+            group,
+            groupIds: groupIds,
+            memberSessionIds: sessionIds
+          )
+        }
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Ungroup every member. Chats and their history stay; only the heading goes.
+  @MainActor
+  func dissolveWorkGroup(_ target: WorkStreamGroupDissolveTarget) {
+    Task {
+      do {
+        try await syncService.dissolveWorkGroup(
+          target.group,
+          groupIds: target.groupIds,
+          memberSessionIds: target.sessionIds
+        )
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
   @MainActor
   func scheduleSessionPresentationRebuild() {
     sessionPresentationRebuildTask?.cancel()
@@ -797,9 +859,9 @@ extension WorkRootListScreen {
   func goToLane(_ session: TerminalSessionSummary) {
     let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
     Task { @MainActor in
-      // Context-menu actions fire before iOS fully dismisses the menu. Publish
-      // the cross-tab request after that dismissal so Lanes can present detail.
-      try? await Task.sleep(for: .milliseconds(450))
+      // Context-menu actions fire before iOS finishes dismissing the menu. Wait
+      // briefly so Lanes can present detail without feeling sluggish.
+      try? await Task.sleep(for: .milliseconds(200))
       syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
     }
   }
@@ -850,7 +912,7 @@ extension WorkRootListScreen {
       return
     }
     // The saved copy of an ADE Cloud CLI or shell: read-only, never a terminal.
-    if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: session.id, laneId: session.laneId) {
       cloudSessionCopyRow = copy
       return
     }
@@ -931,8 +993,16 @@ extension WorkRootListScreen {
     // The request decides whether its session id may be used that way — this
     // handler also runs for the cold-launch restore, where resolving an owner
     // would turn a plain relaunch into a machine transition.
-    guard await syncService.ensureAccountMachineForNavigation(for: request),
-    syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    // A resting DAEX Cloud chat opens directly from its saved copy without
+    // prompting or waking its computer.
+    let restingCloud = syncService.navigationMachineKey(
+      rawMachineKey: request.accountMachineKey,
+      sessionId: request.ownerResolutionSessionId
+    ).map { syncService.isCloudMachineResting(accountMachineKey: $0) } ?? false
+    if !restingCloud {
+      guard await syncService.ensureAccountMachineForNavigation(for: request),
+      syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    }
     // Scoped links are machine-wide identities, not requests against whichever
     // project happens to own this mounted Work view. Leave the request intact
     // and hand it to Hub's roster resolver, including on a cold app launch
@@ -953,6 +1023,10 @@ extension WorkRootListScreen {
         syncService.requestedWorkSessionNavigation = nil
         navigationMutationPending = false
         let session = row ?? rosterChat?.asTerminalSessionSummary(laneName: "")
+        if let copy = restingCloudSessionCopyRow(session: session, sessionId: request.sessionId, laneId: laneId) {
+          cloudSessionCopyRow = copy
+          return
+        }
         guard let remote = remoteTerminalContextOrOpen(
           session: session,
           sessionId: request.sessionId,
@@ -1068,9 +1142,48 @@ extension WorkRootListScreen {
     )
   }
 
+  /// The saved CLI/shell row for a resting DAEX Cloud computer, or nil when
+  /// the session is on a live computer (or non-cloud machine). Never wakes a
+  /// sleeping cloud computer just to view a cached CLI/shell row.
+  func restingCloudSessionCopyRow(
+    session: TerminalSessionSummary?,
+    sessionId: String,
+    laneId: String
+  ) -> CloudSessionRow? {
+    if let copy = CloudAtRestStore.shared.session(rowId: sessionId) {
+      return copy
+    }
+    guard let parsed = workParseRemoteLaneId(laneId),
+          syncService.isCloudFleetMachineResting(parsed.machineKey)
+    else { return nil }
+    // Only CLI / shell rows (chats open their saved transcript directly).
+    if let session, isChatSession(session) { return nil }
+    guard let accountKey = syncService.cloudAccountMachineKey(fleetKey: parsed.machineKey) else { return nil }
+    if let cached = CloudAtRestStore.shared.sessions(machineKey: accountKey).first(where: { $0.sessionId == sessionId }) {
+      return cached
+    }
+    let toolType = session?.toolType
+    return CloudSessionRow(
+      machineKey: accountKey,
+      sessionId: sessionId,
+      kind: toolType == "shell" ? "shell" : "cli",
+      title: session?.title,
+      laneId: parsed.laneId,
+      laneName: session?.laneName,
+      toolType: toolType,
+      projectKey: syncService.cloudProjectOrigin,
+      parentChatId: nil,
+      status: "exited",
+      lastActivityAt: session?.lastActivityAt,
+      lineCount: 0,
+      updatedAt: Date().timeIntervalSince1970 * 1000
+    )
+  }
+
   /// The light-link context of another machine's CLI or shell row. When the
   /// link cannot stream it, this starts the focus-and-open fallback instead and
-  /// returns nil, so the caller returns.
+  /// returns nil, so the caller returns. A resting DAEX Cloud computer never
+  /// wakes here: it opens its saved read-only copy instead.
   func remoteTerminalContextOrOpen(
     session: TerminalSessionSummary?,
     sessionId: String,
@@ -1078,6 +1191,10 @@ extension WorkRootListScreen {
   ) -> WorkRemoteTerminalContext? {
     if let session, let remote = remoteTerminalContext(for: session, laneId: laneId) {
       return remote
+    }
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: sessionId, laneId: laneId) {
+      cloudSessionCopyRow = copy
+      return nil
     }
     openRemoteMachineTerminal(sessionId: sessionId, laneId: laneId)
     return nil
@@ -1204,6 +1321,20 @@ extension WorkRootListScreen {
       )
       scrollTarget = shelf.id
       // A short wait for the opened shelves' rows to lay out before the scroll.
+      try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled else { return }
+      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+    } else if !sessionPresentation.sessionGroups.contains(where: { $0.id == sectionId }),
+              let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
+                bucket.members.contains { $0.laneId == request.laneId }
+              })
+    {
+      // Every row of the lane moved into a Workstream Group: open that group
+      // (and its quiet tails, which may hold the lane's rows) and land on it.
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
+        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
+      )
+      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
       try? await Task.sleep(for: .milliseconds(100))
       guard !Task.isCancelled else { return }
       guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
@@ -1390,7 +1521,13 @@ extension WorkRootListScreen {
       // Presenting a sheet into that dismissal drops it silently.
       try? await Task.sleep(for: .milliseconds(450))
       do {
-        let snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+        let snapshots: [LaneListSnapshot]
+        if let remoteRef = workParseRemoteLaneId(lane.id),
+           let repo = inputs.remoteMachineRepos.first(where: { $0.machineKey == remoteRef.machineKey }) {
+          snapshots = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+        } else {
+          snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+        }
         guard let snapshot = snapshots.first(where: { $0.lane.id == lane.id }) else {
           actionErrorMessage = "That lane is no longer on this machine."
           return

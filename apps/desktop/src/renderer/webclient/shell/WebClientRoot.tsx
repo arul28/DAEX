@@ -1,4 +1,5 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
@@ -36,6 +37,13 @@ import {
   takeCloudLink,
 } from "./cloudPlanLink";
 import {
+  githubReturnFromSearch,
+  hasGithubCloudConnectIntent,
+  peekGithubReturn,
+  stashGithubReturn,
+  stripGithubReturnParams,
+} from "../../lib/githubCloudReturn";
+import {
   findOwnerMachine,
   isOwnedOrAccountLink,
   matchOwnedProject,
@@ -58,7 +66,17 @@ import { clearWebAppNavigation } from "../adapter/appNavigation";
 import { showToast } from "../../components/app/toast/toastStore";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
-import { captureWebClientOpened, captureWebPreConnectStep, webGravityAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
+import {
+  captureWebClientOpened,
+  captureWebPreConnectStep,
+  identifyWebClientAccount,
+  resetWebClientAnalyticsIdentity,
+  webGravityAttribution,
+  webSignupAnonId,
+  webSignupAttribution,
+  webSignupEntry,
+  webSignupSource,
+} from "../preConnectAnalytics";
 
 async function loadFederatedAdapter(
   manager: WebMachineSessionManager,
@@ -166,7 +184,14 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
     landingUrl,
-    signupOrigin: { surface: "web_client", source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() },
+    signupOrigin: {
+      surface: "web_client",
+      source: webSignupSource(),
+      entry: webSignupEntry(),
+      attribution: webSignupAttribution(),
+      anonId: webSignupAnonId(),
+      gravity: webGravityAttribution(),
+    },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
     },
@@ -325,6 +350,18 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
+  useEffect(() => accountClient.onSessionCleared(() => {
+    // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
+    // account switch). Initial anonymous -> signed-in bootstrap also clears
+    // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
+    if (browserAccountIsSignedIn(accountRef.current.state)) {
+      resetWebClientAnalyticsIdentity();
+    }
+  }), [accountClient]);
+  useEffect(() => {
+    const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
+    if (signedInUserId) void identifyWebClientAccount(signedInUserId);
+  }, [account.state, account.userId]);
   // Every surface's "Updating <machine>…" follows the directory's install
   // announcements from this list too (a machine updated from the phone).
   // Loaded after the first screen: the module brings the account and machine
@@ -598,9 +635,11 @@ export function WebClientRoot({
     // A chat link takes the shared saved-chat route, as Activity rows do.
     const { openSavedChatOnWeb, webSavedChatReads } = await import("../adapter/savedChatOnWeb");
     let readFailed = false;
+    const ownerMachine = findOwnerMachine(currentMachines(), ownership.accountMachineKey);
+    const ownerRestingCloud = isRestingAdeCloudMachine(ownership.accountMachineKey, ownerMachine?.status === "offline");
     return await resolveChatLink(ownedTarget, ownership, {
       ...webSavedChatReads(accountClient, () => { readFailed = true; }),
-      machineOnline: (findOwnerMachine(currentMachines(), ownership.accountMachineKey)?.status ?? "offline") !== "offline",
+      machineOnline: !ownerRestingCloud && (ownerMachine?.status ?? "offline") !== "offline",
       openOwned,
       openSavedChat: (copy) => openSavedChatOnWeb(accountClient, copy, { laneId: ownedTarget.laneId ?? null, source: "deeplink" }),
       readFailed: () => readFailed,
@@ -621,6 +660,11 @@ export function WebClientRoot({
       removedMachines: accountRef.current.removed,
     }).find((entry) => entry.key === machineKey);
     if (!machine || machine.session) return;
+    const accountKey = machine.accountMachine?.machineKey ?? machineKey;
+    // Never auto-dial a resting/offline DAEX Cloud computer on page reload.
+    if (isRestingAdeCloudMachine(accountKey, machine.status === "offline")) {
+      return;
+    }
     try {
       await connectMachineEntry(machine);
     } catch {
@@ -784,6 +828,9 @@ export function WebClientRoot({
         const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
         if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
         stripCloudLinkParams();
+        const githubReturnInUrl = githubReturnFromSearch(window.location.search);
+        if (githubReturnInUrl) stashGithubReturn(githubReturnInUrl);
+        stripGithubReturnParams();
         if (LEGACY_PATHS.has(window.location.pathname)) {
           window.history.replaceState(null, "", "/");
         }
@@ -823,7 +870,7 @@ export function WebClientRoot({
                 fresh: handoff.fresh,
                 oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
                 resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() } } : {}),
+                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution(), gravity: webGravityAttribution() } } : {}),
                 finish: (decorate) => {
                   window.location.assign(decorate(handoff.continueUrl));
                 },
@@ -864,6 +911,7 @@ export function WebClientRoot({
       setAccount(snapshot);
       const signedInUserId = browserAccountIsSignedIn(snapshot.state) ? snapshot.userId : null;
       // Sent from this page itself: no computer may be connected yet (`preConnectAnalytics.ts`).
+      void identifyWebClientAccount(signedInUserId);
       captureWebClientOpened(signedInUserId);
       if (wasCallback && signedInUserId) captureWebPreConnectStep("signed_in", signedInUserId);
       // A callback that lands signed-out means the sign-in genuinely failed.
@@ -901,7 +949,7 @@ export function WebClientRoot({
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
           },
         });
         return;
@@ -924,7 +972,14 @@ export function WebClientRoot({
       // A chat, lane or PR link goes first: a plan link waiting beside it would start a checkout away from it.
       if (ownedLinkTarget) takeCloudLink();
       const cloudLink = ownedLinkTarget ? null : peekCloudLink();
-      if (ownedLinkTarget) {
+      const githubReturn = peekGithubReturn();
+      const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent();
+      if (githubCloudReturn) {
+        // Returning from GitHub App OAuth after a free-plan cloud hold: land
+        // directly on Home's cloud-launch surface rather than staying in Settings.
+        clearPendingTarget();
+        initialPath = WELCOME_PATH;
+      } else if (ownedLinkTarget) {
         // A chat, lane or PR link names its machine and project: go there, not
         // to whatever this browser had open last.
         const runId = ++ownedLinkRunRef.current;
@@ -960,7 +1015,9 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
-        const machineFreeTarget = restoredTarget?.kind === "lane-share" || restoredTarget?.kind === "bot"
+        const machineFreeTarget = restoredTarget?.kind === "lane-share"
+          || restoredTarget?.kind === "lane-share-link"
+          || restoredTarget?.kind === "bot"
           || restoredTarget?.kind === "settings"
           || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit;
         initialPath = restored || machineFreeTarget
@@ -1142,6 +1199,7 @@ export function WebClientRoot({
       dismissOwnedLink,
       signIn,
       async signOut() {
+        resetWebClientAnalyticsIdentity();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);
         for (const session of sessionManager.getSnapshot().sessions) {

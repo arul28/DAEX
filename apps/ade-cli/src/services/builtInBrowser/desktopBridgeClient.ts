@@ -44,7 +44,12 @@ async function raceWithTimeout<T>(
 ): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<T>((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+    // The rejection waits one turn of the event loop. After a stall (the brain
+    // logged 36 s of event-loop lag under memory pressure on 2026-12-09, the
+    // night a `getStatus` "timed out"), libuv runs due timers BEFORE it polls
+    // sockets, so an answer that arrived during the stall lost to the timer.
+    // `setImmediate` runs after the poll phase: a reply already waiting wins.
+    timeoutId = setTimeout(() => setImmediate(() => reject(new Error(timeoutMessage))), timeoutMs);
   });
   try {
     return await Promise.race([operation, timeout]);

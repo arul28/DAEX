@@ -227,7 +227,9 @@ export function parseRemoteWake(raw: unknown): CloudRemoteWakeEnvelope | null {
     ? wake.spawnCompletion as Record<string, unknown>
     : null;
   if (!childSessionId || childSessionId.length > 200) return null;
-  if (wake.spawnKind !== "subagent" && wake.spawnKind !== "peer") return null;
+  // Peers, quiet deliveries, and "awaiting_user" notices never wake a resting cloud parent.
+  if (wake.spawnKind !== "subagent") return null;
+  if (wake.routeQuietly === true || wake.notice === "awaiting_user") return null;
   if (typeof wake.resultStatus !== "string" || !REMOTE_WAKE_STATUSES.has(wake.resultStatus)) return null;
   if (!completion || completion.childSessionId !== childSessionId) return null;
   try {

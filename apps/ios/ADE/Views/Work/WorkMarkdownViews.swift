@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVKit
+import Synchronization
 
 /// The one definition of chat text sizes. Every size is a Dynamic Type text
 /// style, so accessibility sizes keep scaling; the chat simply sits one step
@@ -14,8 +15,8 @@ enum WorkChatTypography {
   static let inlineCode: Font = .system(.subheadline, design: .monospaced)
   static let inlineCodeBackground: Color = ADEColor.textPrimary.opacity(0.07)
   /// Markdown table cells (dense by design).
-  static let tableCell: Font = .caption
-  static let tableHeader: Font = .caption.weight(.semibold)
+  static let tableCell: Font = .footnote
+  static let tableHeader: Font = .footnote.weight(.semibold)
   /// Chips an agent's text names: one fixed size and weight, never bold,
   /// italic or heading-sized from the text around them (desktop: medium,
   /// not-italic, 11/14 of the chat size).
@@ -73,6 +74,8 @@ struct WorkInlineMarkdownText: View {
   @State private var entityVersion = 0
   @Environment(\.workMarkdownForeground) private var foregroundOverride
   @Environment(\.workSkillInstructions) private var skillInstructions
+  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
+  @State private var teamBoardPresented = false
 
   var body: some View {
     let _ = entityVersion
@@ -87,7 +90,7 @@ struct WorkInlineMarkdownText: View {
     )
     Text(rendered.attributed)
       .foregroundStyle(foregroundOverride ?? ADEColor.textPrimary)
-      .tint(foregroundOverride ?? ADEColor.accent)
+      .tint(foregroundOverride ?? ADEColor.accentText)
       .frame(maxWidth: .infinity, alignment: .leading)
       .textSelection(.enabled)
       .background {
@@ -111,8 +114,18 @@ struct WorkInlineMarkdownText: View {
           skillInstructions?.present(name: name)
           return .handled
         }
+        // Antigravity's own Swarm UI link opens the chat's team board.
+        if workIsSwarmBoardLink(url) {
+          if let teamBoardSessionId, workTeamBoardServed(sessionId: teamBoardSessionId) { teamBoardPresented = true }
+          return .handled
+        }
         return workOpenChipURL(url)
       })
+      .sheet(isPresented: $teamBoardPresented) {
+        if let teamBoardSessionId {
+          WorkTeamBoardView(sessionId: teamBoardSessionId, syncService: SyncMenuSafePublisher.shared.service)
+        }
+      }
   }
 }
 
@@ -211,7 +224,7 @@ func workFormatThreadTimestamp(_ date: Date, end: Date? = nil, now: Date = Date(
     : workThreadTimeOtherDayFormatter.string(from: date)
 }
 
-private final class WorkThreadEntityCacheBox {
+private final class WorkThreadEntityCacheBox: Sendable {
   let value: AttributedString
   /// Lane/chat keys (`"lane:<id>"`, `"chat:<id>"`) referenced in this render.
   /// Empty for negative matches and static chips (PRs, commits, skills, etc.).
@@ -236,26 +249,27 @@ struct WorkThreadEntityRenderResult {
 /// Decorated renders of completed blocks, keyed by text and structural lookup
 /// revision, so a transcript pass re-runs neither markdown parsing nor entity
 /// regexes for a block it already drew.
-private let workThreadEntityCache: NSCache<NSString, WorkThreadEntityCacheBox> = {
+private let workThreadEntityCache: Mutex<NSCache<NSString, WorkThreadEntityCacheBox>> = {
   let cache = NSCache<NSString, WorkThreadEntityCacheBox>()
   cache.countLimit = 1024
   cache.totalCostLimit = 8 * 1024 * 1024
-  return cache
+  return Mutex(cache)
 }()
 
 func workPurgeThreadEntityCache() {
-  workThreadEntityCache.removeAllObjects()
+  workThreadEntityCache.withLock { $0.removeAllObjects() }
 }
 
 #if DEBUG
 /// Counts full cache-miss parses (markdown + entity scan) in
 /// `workThreadEntityRenderResult` so tests can assert zero redundant parses on
 /// cache hits and across unrelated `session.live` changes.
-private(set) var workThreadEntityParseMissCount = 0
+private let workThreadEntityMisses = Mutex(0)
+var workThreadEntityParseMissCount: Int { workThreadEntityMisses.withLock { $0 } }
 
 func workResetThreadEntityCacheForTesting() {
-  workThreadEntityCache.removeAllObjects()
-  workThreadEntityParseMissCount = 0
+  workThreadEntityCache.withLock { $0.removeAllObjects() }
+  workThreadEntityMisses.withLock { $0 = 0 }
 }
 
 func workThreadEntityCacheHolds(
@@ -270,7 +284,7 @@ func workThreadEntityCacheHolds(
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
-  return workThreadEntityCache.object(forKey: key) != nil
+  return workThreadEntityCache.withLock { $0.object(forKey: key) != nil }
 }
 #endif
 
@@ -321,13 +335,14 @@ func workThreadEntityRenderResult(
   }
   // Check the decorated entity cache BEFORE parsing inline markdown so cache
   // hits do zero `markdownAttributedString` work and zero regex matching.
-  let key = workThreadEntityCacheKey(
+  // Streaming revisions bypass the cache, including the body digest and local-day lookup.
+  let key = intermediate ? nil : workThreadEntityCacheKey(
     text,
     lookupRevision: lookupRevision,
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
-  if !intermediate, let cached = workThreadEntityCache.object(forKey: key) {
+  if let key, let cached = workThreadEntityCache.withLock({ $0.object(forKey: key) }) {
     if cached.referencedFacts.isEmpty
       || cached.referencedFacts.allSatisfy({ lookup.facts(forKey: $0.key) == $0.value }) {
       return WorkThreadEntityRenderResult(
@@ -339,7 +354,7 @@ func workThreadEntityRenderResult(
   }
 
   #if DEBUG
-  workThreadEntityParseMissCount &+= 1
+  workThreadEntityMisses.withLock { $0 &+= 1 }
   #endif
   let base = markdownAttributedString(text, intermediate: intermediate)
   let cacheCost = max(1, text.utf8.count * 4)
@@ -400,12 +415,9 @@ func workThreadEntityRenderResult(
     }
   }
   guard changed else {
-    if !intermediate {
-      workThreadEntityCache.setObject(
-        WorkThreadEntityCacheBox(base, referencedFacts: [:]),
-        forKey: key,
-        cost: cacheCost
-      )
+    if let key {
+      let entry = WorkThreadEntityCacheBox(base, referencedFacts: [:])
+      workThreadEntityCache.withLock { $0.setObject(entry, forKey: key, cost: cacheCost) }
     }
     return WorkThreadEntityRenderResult(
       attributed: base,
@@ -421,7 +433,7 @@ func workThreadEntityRenderResult(
     defer { index += 1 }
     guard case .entity(let first) = pieces[index], let entityKey = first.key,
           let open = pieces[index + 1].plain,
-          open.range(of: "^\\s*\\($", options: .regularExpression) != nil,
+          open.last == "(", open.dropLast().allSatisfy(\.isWhitespace),
           case .entity(let echo) = pieces[index + 2], echo.key == entityKey,
           case .keep(let close) = pieces[index + 3], close.characters.first == ")"
     else { continue }
@@ -468,13 +480,13 @@ func workThreadEntityRenderResult(
       out.append(run)
     }
   }
-  let referencedKeys = Set(referencedFacts.keys)
-  if !intermediate {
-    workThreadEntityCache.setObject(
-      WorkThreadEntityCacheBox(out, referencedFacts: referencedFacts),
-      forKey: key,
-      cost: cacheCost
-    )
+  let referencedKeys: Set<String>
+  if let key {
+    let entry = WorkThreadEntityCacheBox(out, referencedFacts: referencedFacts)
+    workThreadEntityCache.withLock { $0.setObject(entry, forKey: key, cost: cacheCost) }
+    referencedKeys = entry.referencedEntityKeys
+  } else {
+    referencedKeys = Set(referencedFacts.keys)
   }
   return WorkThreadEntityRenderResult(
     attributed: out,
@@ -551,18 +563,7 @@ struct WorkMarkdownBlockView: View {
         }
       }
     case .blockquote(let lines):
-      HStack(alignment: .top, spacing: 10) {
-        Rectangle()
-          .fill(ADEColor.accent.opacity(0.55))
-          .frame(width: 3)
-        VStack(alignment: .leading, spacing: 4) {
-          ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-            WorkInlineMarkdownText(text: line, isStreamingTail: isStreamingTail)
-          }
-        }
-      }
-      .padding(10)
-      .background(ADEColor.surfaceBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      WorkMarkdownQuote(lines: lines, isStreamingTail: isStreamingTail)
     case .table(let headers, let rows, let alignments):
       WorkMarkdownTable(headers: headers, rows: rows, alignments: alignments, isStreamingTail: isStreamingTail)
     case .code(let language, let code):
@@ -582,6 +583,28 @@ struct WorkMarkdownBlockView: View {
         .id(artifactId)
     case .proofCompare(let compare):
       WorkProofCompareView(compare: compare)
+    }
+  }
+}
+
+private struct WorkMarkdownQuote: View {
+  let lines: [String]
+  let isStreamingTail: Bool
+  @Environment(\.workMarkdownForeground) private var foreground
+
+  var body: some View {
+    let tint = foreground ?? ADEColor.accentText
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(lines.indices, id: \.self) { index in
+        WorkInlineMarkdownText(text: lines[index], isStreamingTail: isStreamingTail)
+      }
+    }
+    .padding(.leading, 16)
+    .padding(.trailing, 12)
+    .padding(.vertical, 11)
+    .background(tint.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(alignment: .leading) {
+      Capsule().fill(tint).frame(width: 3).padding(.vertical, 5)
     }
   }
 }
@@ -622,7 +645,7 @@ struct WorkMarkdownListMarkerView: View {
         if let label {
           Text(label)
             .monospacedDigit()
-            .foregroundStyle(foregroundOverride ?? ADEColor.accent)
+            .foregroundStyle(foregroundOverride ?? ADEColor.accentText)
             .fixedSize()
         }
       }
@@ -760,33 +783,41 @@ private struct WorkMarkdownTableGrid: View {
   /// Widest a column may grow before its cells wrap. A cell with a long
   /// sentence would otherwise lay out on one line as wide as the sentence.
   private let maxColumnWidth: CGFloat = 260
+  @Environment(\.pixelLength) private var pixel
 
   var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     WorkMarkdownTableLayout(columns: max(1, headers.count), maxColumnWidth: maxColumnWidth) {
       ForEach(headers.indices, id: \.self) { index in
         cell(headers[index], font: WorkChatTypography.tableHeader, isHeader: true)
       }
-      ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+      ForEach(rows.indices, id: \.self) { rowIndex in
+        let row = rows[rowIndex]
         ForEach(headers.indices, id: \.self) { index in
           cell(index < row.count ? row[index] : "", font: WorkChatTypography.tableCell, isHeader: false)
         }
       }
     }
-    .background(ADEColor.surfaceBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    // The table has its own opaque surface even inside a tinted user bubble.
+    .environment(\.workMarkdownForeground, nil)
+    // Preserve intrinsic width for both the scroller and the PNG renderer.
+    .background(ADEKit.surface)
+    .clipShape(shape)
+    .overlay(ADEKitRim(shape: shape))
   }
 
   private func cell(_ text: String, font: Font, isHeader: Bool) -> some View {
     WorkInlineMarkdownText(text: text, isStreamingTail: isStreamingTail)
       .font(font)
-      .padding(10)
+      .padding(.horizontal, 12)
+      .padding(.vertical, isHeader ? 10 : 9)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(isHeader ? ADEColor.surfaceBackground.opacity(0.7) : Color.clear)
+      .background(isHeader ? ADEColor.accentText.opacity(0.085) : Color.clear)
       .overlay(alignment: .top) {
         if !isHeader {
           Rectangle()
-            .fill(ADEColor.glassBorder.opacity(0.6))
-            .frame(height: 0.5)
+            .fill(ADEColor.textPrimary.opacity(0.14))
+            .frame(height: pixel)
         }
       }
   }
@@ -806,6 +837,7 @@ struct WorkMarkdownTableLayout: Layout {
   struct Cache {
     var widths: [CGFloat] = []
     var rowHeights: [CGFloat] = []
+    var size: CGSize = .zero
   }
 
   func makeCache(subviews: Subviews) -> Cache {
@@ -817,7 +849,7 @@ struct WorkMarkdownTableLayout: Layout {
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
-    CGSize(width: cache.widths.reduce(0, +), height: cache.rowHeights.reduce(0, +))
+    cache.size
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
@@ -860,7 +892,8 @@ struct WorkMarkdownTableLayout: Layout {
       }
       heights.append(height)
     }
-    return Cache(widths: widths, rowHeights: heights)
+    let size = CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+    return Cache(widths: widths, rowHeights: heights, size: size)
   }
 }
 
@@ -894,7 +927,6 @@ struct WorkCodeBlockView: View {
   /// it is done, so a half-written block never flashes rendered.
   var isStreaming = false
 
-  @State private var copied = false
   @State private var showsPreview = false
   @Environment(\.workMarkdownPreviewDepth) private var previewDepth
 
@@ -902,35 +934,38 @@ struct WorkCodeBlockView: View {
     FilesLanguage.detect(languageId: language, filePath: "snippet.\(language ?? "txt")")
   }
 
-  private var label: String {
-    (language?.isEmpty == false ? language : detectedLanguage.displayName)
-      .map { $0.uppercased() } ?? detectedLanguage.displayName.uppercased()
-  }
-
   private var offersPreview: Bool {
     workIsMarkdownFenceLanguage(language) && previewDepth < workMarkdownPreviewMaxDepth
   }
 
-  private var previewShown: Bool { showsPreview && offersPreview && !isStreaming }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let detected = detectedLanguage
+    let label = (language.flatMap { $0.isEmpty ? nil : $0 } ?? detected.displayName).uppercased()
+    let canPreview = !isStreaming && offersPreview
+    let previewShown = canPreview && showsPreview
+
+    VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
         Text(label)
-          .font(.caption2.weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted)
-        Spacer()
-        if offersPreview && !isStreaming {
+          .font(.caption2.monospaced().weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 4)
+          .background(ADEKit.track, in: Capsule())
+        Spacer(minLength: 0)
+        if canPreview {
           Button {
             showsPreview.toggle()
           } label: {
             Text(previewShown ? "Code" : "Preview")
-              .font(.caption2.weight(.semibold))
+              .font(.caption.weight(.semibold))
               .foregroundStyle(ADEColor.accentText)
-              .frame(minHeight: 44)
+              .frame(minWidth: 44, minHeight: 44)
               .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableCardStyle())
           .accessibilityLabel(previewShown ? "Show Markdown source" : "Show rendered Markdown")
         }
         WorkOpenFullOutputButton(
@@ -939,41 +974,57 @@ struct WorkCodeBlockView: View {
           kind: .code,
           languageId: language
         )
-        Button {
-          // Always the source, in either view.
-          UIPasteboard.general.string = code
-          copied = true
-          Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            copied = false
-          }
-        } label: {
-          Text(copied ? "Copied" : "Copy")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(copied ? ADEColor.successText : ADEColor.accentText)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copied ? "Copied to clipboard" : "Copy code")
+        WorkCodeCopyButton(code: code)
       }
+      .padding(.leading, 12)
+      .padding(.trailing, 6)
+      Divider()
       if previewShown {
         WorkMarkdownRenderer(markdown: code)
           .environment(\.workMarkdownPreviewDepth, previewDepth + 1)
+          .environment(\.workMarkdownForeground, nil)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(12)
-          .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       } else {
         ScrollView(.horizontal, showsIndicators: false) {
-          Text(SyntaxHighlighter.highlightedAttributedString(code, as: detectedLanguage))
-            .frame(maxWidth: .infinity, alignment: .leading)
+          Text(SyntaxHighlighter.highlightedAttributedString(code, as: detected))
+            .lineSpacing(2)
             .textSelection(.enabled)
+            .padding(12)
         }
-        .padding(12)
-        .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ADEColor.recessedBackground)
       }
     }
-    .padding(12)
-    .background(ADEColor.surfaceBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .adeKitCard(padding: nil)
+  }
+}
+
+/// Keep clipboard feedback local so it never re-highlights the snippet.
+private struct WorkCodeCopyButton: View {
+  let code: String
+  @State private var copied = false
+
+  var body: some View {
+    Button {
+      // Always the source, in either view.
+      UIPasteboard.general.string = code
+      guard !copied else { return }
+      copied = true
+      Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(1_400))
+        copied = false
+      }
+    } label: {
+      Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(copied ? ADEColor.successText : ADEColor.accentText)
+        .frame(width: 32, height: 30)
+        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(ADEPressableCardStyle())
+    .accessibilityLabel(copied ? "Copied to clipboard" : "Copy code")
   }
 }

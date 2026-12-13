@@ -1,3 +1,4 @@
+import AuthenticationServices
 import ClerkKit
 import Foundation
 import SwiftUI
@@ -948,6 +949,8 @@ final class AccountService: ObservableObject {
   @Published var lastError: String?
 
   private var didConfigure = false
+  private var isClerkConfigured = false
+  private var pendingOAuthCallbackURL: URL?
   private var eventTask: Task<Void, Never>?
   private var emailVerificationKind: AccountEmailVerificationKind?
   private let directory = AccountDirectoryClient()
@@ -1015,11 +1018,32 @@ final class AccountService: ObservableObject {
 
   // MARK: - Lifecycle
 
+  /// Active initial bootstrap task so concurrent callers (for example a cold
+  /// silent push racing the root view's `.task`) await restoration completion
+  /// instead of returning immediately while `phase` is still `.loading`.
+  private var bootstrapTask: Task<Void, Never>?
+
   /// Configure ClerkKit once, restore any cached session, and begin observing
   /// auth events. Idempotent — safe to call from `.task` on every appearance.
   func bootstrap() async {
+    if let bootstrapTask {
+      await bootstrapTask.value
+      return
+    }
     guard !didConfigure else { return }
     didConfigure = true
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.performBootstrap()
+    }
+    bootstrapTask = task
+    await task.value
+    if bootstrapTask == task {
+      bootstrapTask = nil
+    }
+  }
+
+  private func performBootstrap() async {
 #if DEBUG
     // `-adeLiveAccountFixture <state>`: the full app (live pairing and sync)
     // over a fixture account, so a paired dev test machine can be checked
@@ -1043,9 +1067,25 @@ final class AccountService: ObservableObject {
 
     // `configure` hydrates any cached client/session synchronously and kicks a
     // background refresh; we still explicitly refresh so the first-run flow has
-    // a determinate signed-in / signed-out state.
-    Clerk.configure(publishableKey: key)
+    // a determinate signed-in / signed-out state. Explicit `redirectConfig`
+    // matches the registered `$(PRODUCT_BUNDLE_IDENTIFIER)` URL scheme in Info.plist.
+    Clerk.configure(
+      publishableKey: key,
+      options: Clerk.Options(
+        redirectConfig: .init(
+          redirectUrl: Self.clerkOAuthRedirectUrl,
+          callbackUrlScheme: Self.clerkOAuthCallbackScheme
+        )
+      )
+    )
+    isClerkConfigured = true
     observeAuthEvents()
+    if let pendingURL = pendingOAuthCallbackURL {
+      pendingOAuthCallbackURL = nil
+      Task { @MainActor in
+        _ = try? await Clerk.shared.handle(pendingURL)
+      }
+    }
     // A sign-out an app kill stopped finishes before anything reads the
     // account's data (SyncService's init ran it already when it could).
     finishInterruptedSignOutIfNeeded()
@@ -1124,11 +1164,14 @@ final class AccountService: ObservableObject {
         accountRegistrationQueue.discardPending()
         accountPreferencesQueue.discardPending()
         cancelAttentionRefresh()
+        machines = []
+        machineWipes = []
+        forgottenMachines = []
+        removedMachines = []
+        machinesState = .idle
+        purgeOwnerSessionData(previousOwnerId)
         LiveActivityService.shared.prepareForAccountSignOut()
-        // Cached chat logs belong to the previous account (edge case 19).
-        SyncService.shared?.chatThreadRegistry.purgeAll()
-        // Other machines' roster connections belong to that account too.
-        SyncService.shared?.machineFleet?.reset()
+        PushNotificationService.shared.handleAccountSignOut()
       }
       deviceOwnershipStore.transition(to: nextIdentity.userId)
       // The data on disk is another account's (a sign-out that never
@@ -1282,6 +1325,18 @@ final class AccountService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
     SyncService.shared?.chatThreadRegistry.purgeAll()
     SyncService.shared?.machineFleet?.reset()
+    // Reset account-owned caches directly even if `machineFleet` is not yet
+    // attached (e.g., cold-launch race) or `SyncService.shared` is nil.
+    SyncService.shared?.clearCloudServerCache()
+    AccountCloudLaunchStore.shared.reset()
+    AccountCloudStore.shared.reset()
+    CloudAtRestStore.shared.reset()
+    AccountLinearCache.shared.reset()
+    BotsStore.shared.reset()
+    LaneMoveRuns.shared.reset()
+    WorkMcpAppCache.reset()
+    WorkFreeModelsStatusStore.shared.reset()
+    HubPhoneHiddenList.shared.clear(scope: ownerId)
     UserDefaults.standard.removeObject(forKey: CloudLaneComputerLabels.defaultsKey)
     UserDefaults.standard.removeObject(forKey: StartOnMemory.defaultsKey)
     ADESharedContainer.defaults.removeObject(forKey: HubInlineComposer.lastDestinationKey)
@@ -1519,16 +1574,59 @@ final class AccountService: ObservableObject {
     }
   }
 
-  /// Native Sign in with Apple. Requires the Sign-in-with-Apple capability and
-  /// the Clerk associated domain (see the app entitlements); works on device
-  /// and in a simulator signed into an Apple ID.
+  /// Custom URL scheme and redirect URL Clerk OAuth uses (`com.ade.ios://callback`
+  /// on stable, `com.ade.ios.beta://callback` on beta), registered in `Info.plist`.
+  static var clerkOAuthCallbackScheme: String {
+    Bundle.main.bundleIdentifier ?? "com.ade.ios"
+  }
+
+  static var clerkOAuthRedirectUrl: String {
+    "\(clerkOAuthCallbackScheme)://callback"
+  }
+
+  /// Forwards Clerk OAuth callbacks delivered via `.onOpenURL` (e.g., when
+  /// GitHub auth hands off through Safari or GitHub Mobile 2FA) to ClerkKit.
+  /// Queues callbacks that arrive before `Clerk.configure(...)` completes so
+  /// cold-launch OAuth redirects are never dropped.
+  func handleOAuthCallbackURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme,
+          scheme.caseInsensitiveCompare(Self.clerkOAuthCallbackScheme) == .orderedSame else {
+      return false
+    }
+    guard isClerkConfigured else {
+      pendingOAuthCallbackURL = url
+      return true
+    }
+    Task { @MainActor in
+      _ = try? await Clerk.shared.handle(url)
+    }
+    return true
+  }
+
+  /// Native Sign in with Apple. Uses DAEX's scene-aware presentation anchor
+  /// (`NativeAppleSignInCoordinator`) to avoid ClerkKit's deprecated
+  /// `UIApplication.shared.windows` anchor lookup (which triggers
+  /// `ASAuthorizationError.unknown` / code 1000 in multi-scene SwiftUI apps),
+  /// then completes Clerk's transfer flow with the Apple identity token.
   func signInWithApple() async throws {
     lastError = nil
     do {
+      let requestedScopes = Self.normalizedAppleScopes([.email, .fullName])
       let result = try await signInStep {
-        try await Self.finishSignUp(in: try await Clerk.shared.auth.signInWithApple(
-          unsafeMetadata: Self.signUpMetadata
-        ))
+        let credential = try await NativeAppleSignInCoordinator.requestCredential(
+          requestedScopes: requestedScopes
+        )
+        guard let tokenData = credential.identityToken,
+              let idToken = String(data: tokenData, encoding: .utf8),
+              !idToken.isEmpty else {
+          throw AccountError.message("Unable to retrieve the Apple identity token.")
+        }
+        let transferResult = try await Self.completeAppleIdTokenSignIn(
+          idToken: idToken,
+          firstName: credential.fullName?.givenName,
+          lastName: credential.fullName?.familyName
+        )
+        return try await Self.finishSignUp(in: transferResult)
       }
       authenticationOutcome = Self.outcome(from: result)
       finishInteractiveSignIn()
@@ -1540,6 +1638,55 @@ final class AccountService: ObservableObject {
       recordSignInFailure(provider: .apple, error: error)
       throw error
     }
+  }
+
+  private static let appleSignUpRestrictionErrorCodes: Set<String> = [
+    "sign_up_mode_restricted",
+    "sign_up_restricted_waitlist",
+  ]
+
+  private static func normalizedAppleScopes(_ requestedScopes: [ASAuthorization.Scope]) -> [ASAuthorization.Scope] {
+    guard requestedScopes.contains(.fullName) else { return requestedScopes }
+    let attributes = Clerk.shared.environment?.userSettings.attributes
+    let firstNameEnabled = attributes?["first_name"]?.enabled ?? true
+    let lastNameEnabled = attributes?["last_name"]?.enabled ?? true
+    return firstNameEnabled || lastNameEnabled
+      ? requestedScopes
+      : requestedScopes.filter { $0 != .fullName }
+  }
+
+  /// Mirrors ClerkKit's `Auth.completeAppleSignIn` transfer flow: starts via
+  /// `signUpWithIdToken` so Apple's first-authorization name is preserved, and
+  /// falls back to `signInWithIdToken` when sign-up is restricted.
+  private static func completeAppleIdTokenSignIn(
+    idToken: String,
+    firstName: String?,
+    lastName: String?
+  ) async throws -> TransferFlowResult {
+    let result: TransferFlowResult
+    do {
+      result = try await Clerk.shared.auth.signUpWithIdToken(
+        idToken,
+        provider: .apple,
+        firstName: firstName,
+        lastName: lastName,
+        unsafeMetadata: Self.signUpMetadata
+      )
+    } catch let signUpError as ClerkAPIError
+      where Self.appleSignUpRestrictionErrorCodes.contains(signUpError.code)
+    {
+      return try await Clerk.shared.auth.signInWithIdToken(
+        idToken,
+        provider: .apple,
+        transferable: false,
+        unsafeMetadata: Self.signUpMetadata
+      )
+    }
+    if case .signIn(let signIn) = result,
+       let error = signIn.firstFactorVerification?.error {
+      throw error
+    }
+    return result
   }
 
   /// A failed sign-in, with a closed reason and Clerk's code when it has one.

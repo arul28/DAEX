@@ -78,6 +78,20 @@ describe("scrubAgentLedgerText", () => {
     expect(scrubbed).toContain("[code omitted]");
     expect(scrubbed).toContain("https://docs.daex.dev/cli/prs");
   });
+
+  it("keeps a generic OS username like `node` as a word but still scrubs its home paths and emails", () => {
+    const scrubbed = scrubAgentLedgerText(
+      "6 GB node heap; see /home/node/work/secret.ts, ~/x/y.ts and node@acme.io",
+      400,
+      { homeDir: "/home/node", username: "node", hostname: null },
+    );
+    expect(scrubbed).toContain("6 GB node heap");
+    expect(scrubbed).not.toContain("<user>");
+    expect(scrubbed).not.toContain("/home/node");
+    expect(scrubbed).not.toContain("secret.ts");
+    expect(scrubbed).not.toContain("~/x");
+    expect(scrubbed).not.toContain("node@acme.io");
+  });
 });
 
 describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {

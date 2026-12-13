@@ -284,6 +284,7 @@ function windowFromUsageNode(
   node: Record<string, unknown> | null,
   nowMs: number,
   windowDurationMs?: number,
+  email?: string | null,
 ): UsageWindow | null {
   if (!node) return null;
   const percent = wholePercent(node.percent)
@@ -292,7 +293,7 @@ function windowFromUsageNode(
   if (percent == null) return null;
   const resetsAt = isoField(node, "resetsAt", "resets_at")
     ?? resetFromSeconds(node.resetInSec ?? node.reset_in_sec, nowMs);
-  return quotaWindow({ provider, windowType, percentUsed: percent, resetsAt, nowMs, windowDurationMs });
+  return quotaWindow({ provider, windowType, percentUsed: percent, resetsAt, nowMs, windowDurationMs, email });
 }
 
 export function parseCursorUsageSummary(payload: unknown, nowMs: number): {
@@ -414,7 +415,7 @@ export function parseGrokCredits(payload: unknown, nowMs: number, email?: string
   };
 }
 
-export function parseOpenCodeGoUsage(payload: unknown, nowMs: number): UsageWindow[] {
+export function parseOpenCodeGoUsage(payload: unknown, nowMs: number, email?: string | null): UsageWindow[] {
   const root = asRecord(payload);
   const usage = asRecord(root?.usage) ?? root;
   if (!usage) return [];
@@ -422,9 +423,9 @@ export function parseOpenCodeGoUsage(payload: unknown, nowMs: number): UsageWind
   const weekly = asRecord(usage.weekly) ?? asRecord(usage.weeklyUsage);
   const monthly = asRecord(usage.monthly) ?? asRecord(usage.monthlyUsage);
   return [
-    windowFromUsageNode("opencode", "five_hour", rolling, nowMs, 5 * 3_600_000),
-    windowFromUsageNode("opencode", "weekly", weekly, nowMs),
-    windowFromUsageNode("opencode", "monthly", monthly, nowMs),
+    windowFromUsageNode("opencode", "five_hour", rolling, nowMs, 5 * 3_600_000, email),
+    windowFromUsageNode("opencode", "weekly", weekly, nowMs, undefined, email),
+    windowFromUsageNode("opencode", "monthly", monthly, nowMs, undefined, email),
   ].filter((window): window is UsageWindow => window != null);
 }
 

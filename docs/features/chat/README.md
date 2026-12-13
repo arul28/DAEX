@@ -54,6 +54,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
+| `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
 | `main/services/chat/draftService.ts`, `draftDelivery.ts`, `draftScheduler.ts` | Drafts and scheduled sends ([doc](drafts-and-scheduled-send.md)). |
 | `main/services/chat/sessionNaming.ts`, `sessionMetadataService.ts`, `selfHostedModel.ts` | Titles, lane names, status lines; no automatic call on a self-hosted model. |
 | `main/services/chat/chatMentionService.ts`, `shared/chatMentions.ts`, `shared/chips.ts` | `@` mentions and chips. |
@@ -81,9 +82,10 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/cursorResumableTurn.ts` | The interrupted Cursor turn `resume_turn` can continue, and when a failure offers it. |
 | `main/services/chat/droidSdk*.ts`, `piSdk*.ts`, `piSession*.ts`, `copilotSdk*.ts`, `acpHost/`, `main/services/opencode/*` | Other provider adapters (see provider docs). |
 | `main/services/chat/museSdkHost.ts`, `museSdkEventMapper.ts` | Muse adapter. Chat renames reach Muse only when the host grants `sessionRename` (Windows hosts do not). The mapper tells narration from the answer by `messagePhase` and shows Muse's settled-only kinds (`systemNotice`, `earlierHistory`, `backgroundTerminalCompletion`) as quiet notices or as updates to the row they belong to. |
-| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image IPC, orphan sweeps. |
+| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `workerAttachmentDocuments.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image and PDF IPC, orphan sweeps. |
 | `main/services/ai/pinnedProviderTools.ts`, `shared/pinnedToolSpawnEnv.ts`, `main/services/ai/providerFallForward.ts` | Pinned provider binaries and fall-forward. |
 | `main/services/chat/providerInlineImage.ts`, `attachmentInlineGuard.ts`, `clipboardImageEncoding.ts`, `claudeInlineDocument.ts`, `shared/chatAttachmentStagingFs.ts` | Attachment fitting and staging. |
+| `shared/attachmentMedia.ts`, `main/services/chat/attachmentMediaRouting.ts`, `renderer/components/chat/MediaAttachmentTile.tsx`, `mediaAttachmentThumbnails.ts`, `chatAttachmentTileParts.tsx` | Audio, video and PDF attachments: kind and type, inline-or-path routing per provider, composer tiles (see [Audio, video and PDF attachments](#audio-video-and-pdf-attachments)). |
 | `main/services/builtInBrowser/*`, `shared/types/builtInBrowser.ts`, `renderer/components/browser/*`, `renderer/components/chat/ChatBuiltInBrowserPanel.tsx` | The DAEX browser (Work tool and Browser top tab). |
 | `main/services/devServers/*`, `renderer/lib/laneDevServers.ts` | Dev-server discovery and stop. |
 | `renderer/components/work/WorkLiveCornerCard.tsx`, `renderer/components/terminals/useNativeToolSessions.ts` | Corner card and native tool feeds. |
@@ -137,8 +139,15 @@ files are listed in the provider docs; renderer chat files in
 - **Interrupt idempotency:** each adapter guards repeat `interrupt()`.
 - **Steer delivery:** `deliverNextQueuedSteer()` runs on every turn-end path;
   rows being dispatched sit in `dispatchingSteerIds` so a completing turn cannot
-  push them. Claude's `pendingSteers` persist (`MAX_PENDING_STEERS`), paths
-  re-resolved within the lane root.
+  push them. Every runtime that drains its own queue (all but OpenCode and
+  Copilot) persists `pendingSteers` (`MAX_PENDING_STEERS`), paths re-resolved
+  within the lane root. Claude's runtime reads them back when it is made; any
+  other chat moves them to its held queue at load, which the next turn start
+  puts back ahead of later messages. A brain shutdown (`forceDisposeAll`)
+  keeps every such queue; closing the chat cancels it. A cancelled message
+  leaves the saved queue too (a teardown that cancels saves once its runtime is
+  gone), and a load skips any entry the transcript already shows as sent or
+  cancelled.
 - **Auto-resume after a brain restart** retries only when its wake message is
   definitely absent and no turn started (60 s settling window).
 
@@ -152,8 +161,12 @@ files are listed in the provider docs; renderer chat files in
   because the opposite bias wedges a chat with no card while sends are refused.
   iOS mirrors this split (`workPendingInputSweepState`); change both together.
 - **Answering a card whose asker is gone still writes a receipt**
-  (`settleUnclaimedPendingInput`: `pending_input_resolved` plus "That request is
-  no longer active."), recorded as `cancel`.
+  (`settleUnclaimedPendingInput`). A question's answer, and an answer to an
+  approval or question a restart cut off, goes to the agent as a hidden
+  message (`metadata.pendingInputAnswer`) with no notice, and the card keeps
+  the person's choice. Plan cards, cancels and subagents' cards have their
+  own outcomes ([agent cards](agent-cards.md)). A card nothing can act on
+  gets "That request is no longer active.", recorded as `cancel`.
 - **An unanswered `approval_request` is never trimmed out of history**
   (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
@@ -706,6 +719,20 @@ does not run to the owner or the machine brain. A refused wake (signed out,
 blocked) completes as `Not delivered: <reason>`; disk pressure and ownership
 refusals release the claim.
 
+### Unattended cap
+
+Runs in a row with nobody answering pause a chat's schedule
+(`autoPauseReason: "unattended_cap"`) past 120 fires, or past 30 fires each
+under 5 minutes after the last; a 6-hour gap starts a new streak and a reply,
+the person's Run now or un-pausing clears it (an agent's Run now does not).
+A recurring cron whose runs are at least 5 minutes apart (5-minute, hourly,
+daily) never counts toward the 120 (`isSteadyRecurringCron`); one-shot and
+`loop` wakes do. Into a scout thread, scheduled wakes also follow the CTO's
+[unattended wake chain](../cto/README.md#unattended-wake-chain): while that
+chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
+retry timer, and the person's next message there lifts it
+(`noteHumanActivity`).
+
 ### Schedule teardown
 
 Deleting or archiving a chat cancels its schedules. Claude-owned jobs get an
@@ -870,6 +897,13 @@ it moved on.
   step's new index; it resets only when that step is gone.
 - **End:** `wait` arms today's auto-resume; `stop` records the limit as
   `opted_out` (nothing armed; the person turns auto-resume on or switches).
+- **A chat that reports back** (`spawnKind: "subagent"`): while its chain move
+  still owns a failed turn, the parent's report is held
+  (`fallbackChainHeldReportTurnId`), never "failed" mid-move: it is dropped
+  when the chain's next turn starts and that turn reports, or sent once
+  (`releaseFallbackChainHeldReport` through the engine's `onChainMoveSettled`)
+  when the move settles without continuing — no step left, a failed or
+  superseded move, a dropped queue, or the child ending.
 - **Return:** with `returnWhenReset`, the next send after the left model's
   reset (30 minutes when unknown) starts on it again, only between turns and
   never while a limit holds the chat. A person's account switch drops the
@@ -878,11 +912,13 @@ it moved on.
   `updateSession` returns `fallbackChainRemoved` (the old chain), emits one
   quiet notice, and `daex chat update --model … --text` prints the same line.
   Effort-only updates, account switches, and the chain's own moves keep it.
-- Not on subagents, side chats (`fallbackChainUnsupportedReason`, the one
-  rule the host, the chat view and the session menu use), or provider CLIs
-  in a terminal. Don't continue does not stop the chain (as with Smart
-  balance); a `wait` end then records the limit as `opted_out`, as the
-  ordinary arm does.
+- Not on side chats (`fallbackChainUnsupportedReason`, the one rule the
+  host, the chat view and the session menu use) or provider CLIs in a
+  terminal. A chat that reports back to another chat carries its own chain,
+  but never an ADE Free Model step (`fallbackStepModelRefusal`: refused on
+  save, skipped at run time — a free model runs only in a chat of its own).
+  Don't continue does not stop the chain (as with Smart balance); a `wait` end
+  then records the limit as `opted_out`, as the ordinary arm does.
 - **The CTO** carries a chain like any chat (its settings' Fallback chain
   opens the same editor; the CTO chat shows the same mark). Its steps must be
   on `CTO_LIVE_REDIRECT_PROVIDERS` (`fallbackStepProviderRefusal`: refused on
@@ -971,12 +1007,13 @@ DAEX owns the record and the UI; the vendor's goal mechanism is the engine.
   the phone. The brain refuses an op the profile does not offer. `daex chat
   goal` uses them; `--status blocked|complete` stays Codex's
   `setCodexGoalStatus`.
-- **Card:** `GoalCard` in the actions drawer. The profile's `goals` row
-  (`GoalControls`: `edit`, `pauseResume`, `clear`, `markOutcome`,
-  `betweenTurns`, `status`) decides each control; no provider names. With no
-  goal set, a "Set a goal" row shows when the drawer has other content. A
-  `betweenTurns` provider's controls lock while a turn runs. A `status: "sent"`
-  provider shows what DAEX sent and says its status isn't reported.
+- **Card:** `GoalCard` at the top of the actions drawer while a goal is live,
+  and `GoalFooterRow` in the drawer footer beside Side chat and Fallback chain
+  when no goal is set. The profile's `goals` row (`GoalControls`: `edit`,
+  `pauseResume`, `clear`, `markOutcome`, `betweenTurns`, `status`) decides each
+  control; no provider names. A `betweenTurns` provider's controls lock while a
+  turn runs. A `status: "sent"` provider shows what DAEX sent and says its
+  status isn't reported.
 
 | Provider | Engine | Card |
 |---|---|---|
@@ -1103,11 +1140,14 @@ turn with a credit posts `reset_credit_available` with **Use reset**.
 
 ## Codex models and runtime
 
-DAEX pins Codex app-server 0.172.0 (`@openai/codex` in
+DAEX pins Codex app-server 0.177.1 (`@openai/codex` in
 `apps/desktop/package.json`) for chats and terminals. New Codex chats default to
 the model the manifest names (`defaults.providers.codex` in
-`shared/model-manifest.json`). The registry records a model's maximum context;
-the running thread's reported limit is authoritative. See
+`shared/model-manifest.json`, currently GPT-6.3 Astra). Codex realtime voice
+writes the selected voice via `account/voiceSettings/write` on app-server
+0.174+ (omitting `voice` from `thread/realtime/start`) and falls back to the
+legacy `voice` parameter on older servers. The registry records a model's
+maximum context; the running thread's reported limit is authoritative. See
 [agent routing](agent-routing.md#codex-thread-behavior).
 
 ## Key concepts
@@ -1163,6 +1203,39 @@ the running thread's reported limit is authoritative. See
   row by id (`chatRowsHiddenAfterFailedRead`). A row stays listed unless its
   check finds an identity session or a side chat; a row whose check fails
   also stays.
+
+### Audio, video and PDF attachments
+
+The composer takes audio, video and PDF files for every provider; they show
+as tiles beside the image tiles (`MediaAttachmentTile`, thumbnails made in the
+renderer by `mediaAttachmentThumbnails.ts` for files up to 25 MB, 15 MB for a
+PDF, and a waveform only for recordings up to 5 minutes; the phone has its own
+tiles in `WorkChatMediaTile.swift`). The kind and
+MIME type come from `shared/attachmentMedia.ts`. A file goes inline only when
+the model takes that kind natively, its bytes match the kind, it is 10 MB or
+less, and the message holds no more than 20 MB of inline media as base64
+(`decideMediaInline`; OpenCode checks the same in `openCodeMediaFiles`). A
+Claude or Droid PDF must also fit the session's retained-media budget
+(`readRetainedPdf`, reset on compaction). Every other file goes as a path hint
+that names the type and the reason, so the agent opens it with its own tools.
+An inline audio block also carries its path. A media file is never dropped.
+
+| Provider | PDF | Audio | Video |
+|---|---|---|---|
+| Claude | `document` block | path | path |
+| ACP (Antigravity 1.5.27+) | resource blob | `audio` block | resource blob |
+| ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
+| Droid on a Claude model | native `files` document | path | path |
+| Copilot | Copilot's own file attachment | path | path |
+| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | path hint (`OPENCODE_DROPS_MEDIA`: OpenCode 2.4.3 drops audio file parts for every provider, checked 2026-12-10) | path hint (the same, for video) |
+| Muse | path | path | `media/upload` (MP4, MOV) |
+| Codex | path | `localAudio` on audio-capable models (e.g. GPT-6.3 Astra) for WAV, MP3, M4A, OGG and WebM up to 50 MB, else path hint | path |
+| Cursor, Pi, other ACP agents | path | path | path |
+
+ACP has a capability flag for audio only, so video and PDF go inline only for
+a dialect that lists them in `embeddedMediaKinds`. An agent that refuses a
+media prompt with -32602 gets the same prompt once more with path hints
+(`AcpPromptArgs.pathOnlyBlocks`); the turn had not started.
 
 ### Plan handoff
 
@@ -1837,7 +1910,11 @@ Unfinished state is recovered and cleaned on reload.
   [Switching models and providers](#switching-models-and-providers)).
 - **Unattended release:** with no client connected, the brain releases quiet
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
-  live turns, pending sends, pending input and claimed background work.
+  live turns, pending sends, pending input and claimed background work. On a
+  DAEX Cloud computer, every idle release waits two minutes after a wake
+  (`holdIdleReleaseAfterWake`, fed by the keep-awake's `onWakeSign`): the
+  links that close then died in the sleep, and the message that woke the
+  computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`
   stages a continuity block.
 - **Close guards:** `hasActiveWorkloads()` guards close and quit;
@@ -2123,12 +2200,63 @@ written after, since the notice is the dedupe anchor.
   peer with one `spawn_parent_gone` notice.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
+- **Through the account queue:** before a DAEX Cloud computer rests, reports
+  for another cloud computer go to the account's queue
+  (`handoffRemoteToCloudQueue`) carrying their give-up time (`wake.giveUpAt`).
+  The receiver takes each wake on its own, so one held for its child's
+  handshake never holds up the rest, and fails it unsent past that time (at
+  most a day after the account took it). The sender keeps it and asks again at
+  each later rest, and while awake at start and hourly
+  (`askAboutHandedOffWakes`; the same message id queues nothing new), for up to
+  7 days from first queue, while the account still keeps the row; one that
+  never arrived is noted on the child and the forwarding copy.
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+  `external-chats.json` are shared by every brain on the home. Each write
+  merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
+  lock it can't take, or a file it can't read, leaves the file as it is and the
+  save reports failure). One that reads but does not parse is kept as
+  `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
+  again; an `external-chats.json` lookup that misses reads it again at most
+  every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and
   loops. An agent may move only its own chat, adopt an orphan, or release its
   own child (`actingAgentSessionId`).
 - **Cross-machine moves keep the tree:** the capsule carries the parent and
-  kind; the destination relinks local children of the moved chat.
+  kind; the destination relinks local children of the moved chat, on a move
+  back home too.
+- **Reports follow a moved chat:** reports, scout answers and "awaiting you"
+  notices reaching the old copy go on with the move's token
+  (`forwardToMovedParent`, accepted through the destination's moved-parent
+  grant). A forward counts only once the outbox saved it (`route` with
+  `durable`). The old copy's own notice (`spawnCompletionMovedAway`) never
+  counts as delivered. Deliveries wait while the move is `sending`. A forward
+  that never arrives leaves a warning with the report on the old copy. A
+  queued forward keeps the move's token on its outbox entry. A moved chat's own
+  remote child on its old machine tries its own token when the move's is
+  refused or held.
+  A moved tracked CLI forwards the same way: its capsule carries the token,
+  the destination records the grant, and the report is typed at the CLI's
+  prompt there. Deleting the old copy keeps its forwarding
+  (`rememberDeletedMovedCopy`): its children relink to the moved chat
+  (`remote:<machine>:<chat>`), and the brain passes on reports still headed
+  for the copy. On arrival, chats that reported to the copy the move left
+  relink to the arrived chat. Chats that reported to an earlier copy keep
+  that link: the copy may be live again ("Work here instead"), and when it is
+  not, its forwarding passes their reports on.
+- **Waits and automation steps follow a moved chat:** waits stay on the old
+  machine. One whose chat moved still fires and times out there, and its wake
+  goes on to the moved chat (`passMessageToMovedChat` in
+  `movedChatForwarding.ts`). It travels as a notice (`hostMessageWake`) under
+  `host.<reason>.<id>` with `hostReason` (`chat_wait`, `automation_message`),
+  so the destination labels it and delivers it once. Text longer than the wire
+  keeps is never cut: it stays whole on the old copy with a warning.
+  Every notice dedupes on arrival by the ids on its `hostContinuation`, so a
+  cloud queue replays notices after a restart. A wait target that moved never
+  reads as idle. Waits hold while a move is `sending`. An automation's
+  message step to a moved chat goes on the same way, and one sent while the move
+  is `sending` waits in the outbox until it ends; any other step on a moved
+  chat fails and says so. A message that can't go on is left on the old copy.
 
 #### Mission ownership decides the wake
 
@@ -2147,7 +2275,8 @@ is rejected. An `agentRelay` message reaches the model with one line naming the
 sending agent and chat (`agentRelaySenderNote`, `chat/agentRelayNote.ts`);
 slash commands get no note. The transcript never shows that note: it strips
 the note (`withoutMessageSourceNote`, `shared/messageSourceNote.ts`, only on
-a message whose metadata names another sender: `hasMessageSource`) and
+a message whose metadata names another sender, or one DAEX passed on to a
+moved chat, whose note travels in its text: `hasMessageSource`) and
 names the sender on the message's own row from the metadata instead (see the scouts
 doc, "Handoff rows and who sent a message"). `messageClearsAttentionMarkers(metadata)` is the one
 predicate for whether a send clears attention markers. iOS mirrors the key list
@@ -2173,9 +2302,22 @@ Stopped cards keep the host's stop source and cause.
 
 Every spawn surface routes through `navigateToSpawnedChat`
 (`spawnNavigation.ts`). `spawnKind` and the parent are projected onto
-`TerminalSessionSummary`; the Work sidebar shows a type pill, a live-children
-badge and a lineage identicon. A spawned chat's header has one back control to
-the parent; its actions pane leads with the parent's roster. Takeover controls:
+`TerminalSessionSummary`. Words: "Subagent" means only an agent filed inside
+its parent's thread (a native subagent, or a subagent chat in the parent's
+lane). A chat in another lane that reports back is "managed":
+
+- The parent's actions pane lists every managed chat under **Managing**
+  (`buildChatChildRoster` / iOS `workChatChildRoster`), not only those the
+  transcript names.
+- The child shows one **Reporting to <parent>** link, in its header and in
+  its actions pane. A CTO or scout parent opens its own page. A parent that is
+  gone shows the link dimmed with the reason.
+- Its Work row carries a small "reporting" arrow (no word chip). The tooltip
+  and hover card name the parent.
+- A peer (`spawnKind: "peer"`) shows no parent link. Its hover card says who
+  started it.
+
+Takeover controls:
 the composer banner (**Take over** / **Keep reporting**), the Work context menu,
 the iOS long-press menu.
 
@@ -2208,6 +2350,10 @@ knowing:
   or Codex chat between accounts (owner-only; refused mid-turn).
 - `ade.agentChat.modelCatalog({ mode?, refreshProvider? }, pin?)` answers for the
   machine that served it; composers pass their machine's pin.
+  Opening the OpenAI list rechecks stale Codex models on that machine. Refresh
+  asks again immediately. When Codex reports a revoked or expired sign-in,
+  its bundled list cannot establish which models the account can use. Sign
+  back in to Codex on the affected computer and refresh the list.
 - `ade.agentChat.saveTempAttachment` (base64, 10 MB) /
   `copyTempAttachment` (local copy, 50 MB) /
   `ade.remoteRuntime.uploadChatAttachment` (streamed upload).

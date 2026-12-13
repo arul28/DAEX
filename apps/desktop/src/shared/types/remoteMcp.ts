@@ -14,6 +14,21 @@ export function isRemoteMcpScope(value: unknown): value is RemoteMcpScope {
 
 export type RemoteMcpConnectionKind = "app" | "token";
 
+export type RemoteMcpWebhookAuthMode = "standard_webhooks" | "bearer" | "none";
+
+export function isRemoteMcpWebhookAuthMode(value: unknown): value is RemoteMcpWebhookAuthMode {
+  return value === "standard_webhooks" || value === "bearer" || value === "none";
+}
+
+/** Public summary of a connection's push webhook callback (never carries the secret). */
+export type RemoteMcpConnectionWebhook = {
+  url: string;
+  host: string;
+  authMode: RemoteMcpWebhookAuthMode;
+  hasSecret: boolean;
+  failingSince: string | null;
+};
+
 /** A connection belongs to the account: its token works on every included computer. */
 export type RemoteMcpConnectionSummary = {
   id: string;
@@ -38,6 +53,8 @@ export type RemoteMcpConnectionSummary = {
    * Settings can show its logo. Null for tokens and apps ADE does not know.
    */
   app: RemoteMcpKnownApp | null;
+  /** Optional push webhook configured for this connection's `follow` events. */
+  webhook?: RemoteMcpConnectionWebhook | null;
 };
 
 /** Apps ADE MCP has setup steps and a logo for. */
@@ -215,6 +232,7 @@ export const REMOTE_MCP_ACTIONS = [
   "setMachineIncluded",
   "createToken",
   "updateConnection",
+  "setConnectionWebhook",
   "removeConnection",
 ] as const;
 

@@ -3,6 +3,7 @@ import { hasCloudAccountHours, type CloudAccountState, type CloudFreeModelsState
 import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The ADE Cloud account (plan, hours, disk, referral) for the always-on
@@ -61,6 +62,15 @@ function publish(next: CloudAccountState | null): void {
   for (const listener of listeners) listener();
   publishRoutedParents(next);
 }
+
+registerAccountOwnedCache("cloud: account store", () => {
+  generation += 1;
+  lastAccountAt = 0;
+  reading = false;
+  readAgain = false;
+  readFailed = false;
+  publish(null);
+});
 
 /**
  * The chats the account server names as ones that made a lane on DAEX Cloud
@@ -122,6 +132,26 @@ export function noteCloudSponsoredState(next: CloudSponsoredState | null | undef
 /** Reads the account again, for a rate the server just moved. (Lazy: the shared list's module imports this one.) */
 export function refreshCloudAccount(): void {
   void import("../components/remoteTargets/useCloudMachines").then(({ refreshCloudMachines }) => refreshCloudMachines());
+}
+
+/**
+ * Fetches a fresh cloud account snapshot directly from the server, updates
+ * this store, and returns it (or null if unavailable, signed out, or the
+ * account changed mid-request).
+ */
+export async function refreshCloudAccountNow(): Promise<CloudAccountState | null> {
+  const listMachines = window.ade?.cloud?.listMachines;
+  if (!listMachines) return null;
+  const current = generation;
+  try {
+    const result = await listMachines();
+    if (current !== generation) return null;
+    take(result);
+    refreshCloudAccount();
+    return result?.state === "ok" && hasCloudAccountHours(result.account) ? result.account : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, confirmed = false, since = generation, noticeSeen = false): Promise<void> {

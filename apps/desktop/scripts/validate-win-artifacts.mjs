@@ -6,7 +6,6 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import packagedAdeCliResourcesModule from "./packaged-ade-cli-resources.cjs";
-import runtimeResourceTargets from "./runtime-resource-targets.cjs";
 import { AUTHENTICODE_PROBE_ERROR_STATUS, createAuthenticodeProbe } from "./windows-authenticode.mjs";
 import {
   matchesRuntimeFetchedToolPackage,
@@ -30,7 +29,6 @@ const {
   missingRequiredPackagedAdeCliPayloadPaths,
   packagedAdeCliPayloadFiles,
 } = packagedAdeCliResourcesModule;
-const { RUNTIME_TARGETS, runtimeBinaryNameForTarget } = runtimeResourceTargets;
 const packageIdentity = resolveWindowsPackageIdentity(process.env.ADE_PACKAGE_CHANNEL);
 const productName = packageIdentity.productName;
 const DEFAULT_MAX_APP_ASAR_BYTES = 900 * 1024 * 1024;
@@ -41,18 +39,10 @@ const DEFAULT_MAX_APP_ASAR_BYTES = 900 * 1024 * 1024;
 // looser than the current payload rather than retuned by guess, since the actual
 // Windows number is only measurable on a Windows package host.
 const DEFAULT_MAX_UNPACKED_BYTES = 1000 * 1024 * 1024;
-// A Windows bundle carries ONLY the win32-x64 sidecar. It used to carry all
-// five targets, which is most of why the installer reached 1716 MB.
-const REMOTE_RUNTIME_TARGETS = ["win32-x64"];
-const EXCLUDED_REMOTE_RUNTIME_TARGETS = RUNTIME_TARGETS.filter(
-  (target) => !REMOTE_RUNTIME_TARGETS.includes(target),
-);
 
-const remoteRuntimeBinaryName = runtimeBinaryNameForTarget;
 const isLocalWindowsTestBuild =
   process.platform === "win32" &&
-  process.env.ADE_WINDOWS_TEST_BUILD === "1" &&
-  process.env.ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY === "1";
+  process.env.ADE_WINDOWS_TEST_BUILD === "1";
 
 // The cross-platform half of this validator. `fail` is injected so the shared
 // assertions keep this file's "[validate-win-artifacts]" prefix.
@@ -190,16 +180,6 @@ async function assertFetchedToolResolution(label, source, executablePath, packag
   return executablePath;
 }
 
-async function assertExecutable(targetPath, description) {
-  if (process.platform === "win32") {
-    return;
-  }
-  const stat = await fsp.stat(targetPath);
-  if ((stat.mode & 0o111) !== 0o111) {
-    fail(`Expected ${description} to be executable: ${targetPath}`);
-  }
-}
-
 function requireFile(relativePath, label) {
   const absolutePath = path.join(desktopRoot, relativePath);
   if (!fs.existsSync(absolutePath)) {
@@ -238,13 +218,6 @@ function resolveExpectedReleaseRepository() {
   return { owner: match[1], repo: match[2] };
 }
 
-function runtimeResourceFilter() {
-  return [
-    ...(Array.isArray(pkg.build?.extraResources) ? pkg.build.extraResources : []),
-    ...(Array.isArray(pkg.build?.win?.extraResources) ? pkg.build.win.extraResources : []),
-  ].filter((entry) => entry?.to === "runtime")
-    .flatMap((entry) => Array.isArray(entry?.filter) ? entry.filter : []);
-}
 function validatePreflight() {
   requireFile("build/icon.ico", "Windows app icon");
   requireFile("scripts/ade-cli-windows-wrapper.cmd", "Windows ADE CLI wrapper");
@@ -366,23 +339,15 @@ function validatePreflight() {
     fail("package.json scripts.dist:win must validate the packaged Windows release output");
   }
 
-  const runtimeFilter = new Set(runtimeResourceFilter());
-  for (const target of REMOTE_RUNTIME_TARGETS) {
-    for (const fileName of [remoteRuntimeBinaryName(target), `ade-${target}.native.tar.gz`]) {
-      if (!runtimeFilter.has(fileName)) {
-        fail(`package.json build.win.extraResources runtime filter must include ${fileName}`);
-      }
-    }
-  }
-  for (const target of EXCLUDED_REMOTE_RUNTIME_TARGETS) {
-    for (const fileName of [remoteRuntimeBinaryName(target), `ade-${target}.native.tar.gz`]) {
-      if (runtimeFilter.has(fileName)) {
-        fail(
-          `package.json runtime filter must not ship ${fileName} in the Windows bundle; `
-          + "foreign-platform sidecars are published as standalone release assets instead",
-        );
-      }
-    }
+  const runtimeResources = [
+    ...(Array.isArray(pkg.build?.extraResources) ? pkg.build.extraResources : []),
+    ...(Array.isArray(pkg.build?.win?.extraResources) ? pkg.build.win.extraResources : []),
+  ].filter((entry) => entry?.to === "runtime" || entry?.from === "resources/runtime");
+  if (runtimeResources.length > 0) {
+    fail(
+      "package.json must not bundle resources/runtime into the Windows installer; "
+      + "standalone runtime sidecars are published as release assets and downloaded on demand for SSH setup",
+    );
   }
 
   const staticUpdateResource = pkg.build?.extraResources?.find((entry) => entry?.to === "app-update.yml");
@@ -510,30 +475,15 @@ function runCommand(command, args, options = {}) {
   });
 }
 
-async function assertRemoteRuntimeBundle(resourcesPath) {
-  const runtimeRoot = path.join(resourcesPath, "runtime");
-  await assertPathExists(runtimeRoot, "remote runtime bundle directory");
-  for (const target of REMOTE_RUNTIME_TARGETS) {
-    const binaryPath = path.join(runtimeRoot, remoteRuntimeBinaryName(target));
-    const nativeArchivePath = path.join(runtimeRoot, `ade-${target}.native.tar.gz`);
-    await assertPathExists(binaryPath, `remote runtime binary ${target}`);
-    await assertExecutable(binaryPath, `remote runtime binary ${target}`);
-    await assertPathExists(nativeArchivePath, `remote runtime native dependency archive ${target}`);
-    const { stdout } = await runCommand("tar", ["-tzf", nativeArchivePath]);
-    if (!stdout.split(/\r?\n/).some((entry) => entry.startsWith("./node_modules/"))) {
-      fail(`Remote runtime native archive for ${target} does not contain ./node_modules/: ${nativeArchivePath}`);
-    }
-  }
-  for (const target of EXCLUDED_REMOTE_RUNTIME_TARGETS) {
-    await assertPathMissing(
-      path.join(runtimeRoot, runtimeBinaryNameForTarget(target)),
-      `non-target remote runtime binary ${target}`,
-    );
-    await assertPathMissing(
-      path.join(runtimeRoot, `ade-${target}.native.tar.gz`),
-      `non-target remote runtime native archive ${target}`,
-    );
-  }
+// Windows desktop bundles never carry `resources/runtime/`: local runs use
+// `ADE.exe` (ELECTRON_RUN_AS_NODE) + `resources/ade-cli/cli.cjs`, and remote
+// SSH bootstrap downloads standalone release sidecars on demand via
+// `remoteSidecarCache.ts`.
+async function assertNoBundledRemoteRuntime(resourcesPath) {
+  await assertPathMissing(
+    path.join(resourcesPath, "runtime"),
+    "bundled remote runtime directory",
+  );
 }
 
 function createNodePathValue(paths, options = {}) {
@@ -701,13 +651,7 @@ async function validatePackagedRuntime(appDir) {
       }
     }
   }
-  if (isLocalWindowsTestBuild) {
-    console.warn(
-      "[validate-win-artifacts] Local test build: skipping the remote runtime sidecar assertion.",
-    );
-  } else {
-    await assertRemoteRuntimeBundle(resourcesPath);
-  }
+  await assertNoBundledRemoteRuntime(resourcesPath);
   await validatePackagedUpdateAuthority(resourcesPath);
   await validatePackageHygiene(resourcesPath);
 

@@ -8,8 +8,10 @@
 
 import type { RemoteRuntimeTarget } from "../../../shared/types/remoteRuntime";
 import type { WokeForUse } from "../../../shared/wokenMachine";
+import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 
 /**
+ * `reason`: required wake reason (`user_button`, `user_message`, `user_command`, `agent_work`).
  * `adProof`: a person's message is why it wakes (Pricing v3, `POST .../start`).
  * `cause: "machine_call"`: no person's act in a window asked for it (an
  * agent's pinned write, DAEX's own call); the power log says so, nothing else.
@@ -19,13 +21,14 @@ import type { WokeForUse } from "../../../shared/wokenMachine";
  * waited for too.
  */
 export type CloudWakeUse = {
+  reason: CloudWakeReason;
   adProof?: { chatId: string; messageId: string } | null;
   cause?: "machine_call";
   onStarting?: (start: { mac: boolean }) => void;
   notConnected?: boolean;
 };
 
-type WakeForUse = (target: RemoteRuntimeTarget, use?: CloudWakeUse) => Promise<WokeForUse>;
+type WakeForUse = (target: RemoteRuntimeTarget, use: CloudWakeUse) => Promise<WokeForUse>;
 
 let hook: WakeForUse | null = null;
 
@@ -33,7 +36,7 @@ export function setCloudWakeForUse(next: WakeForUse | null): void {
   hook = next;
 }
 
-export async function cloudWakeForUse(target: RemoteRuntimeTarget, use?: CloudWakeUse): Promise<WokeForUse> {
+export async function cloudWakeForUse(target: RemoteRuntimeTarget, use: CloudWakeUse): Promise<WokeForUse> {
   return hook ? await hook(target, use) : false;
 }
 

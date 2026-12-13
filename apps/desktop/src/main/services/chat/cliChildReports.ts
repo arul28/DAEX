@@ -43,6 +43,13 @@ export type ChildCompletionDelivery = {
   onDeliveryFailed: (lastError: unknown) => void;
   /** The parent has the completion (now, or already from an earlier try). */
   onDelivered?: () => void;
+  /**
+   * The parent's move to another machine is being sent: nothing was written,
+   * and the caller tries again later. Without it, the report goes to the
+   * brain's outbox, which holds it through the move; with no outbox either,
+   * the delivery fails.
+   */
+  onHeldForMove?: () => void;
 };
 
 /**

@@ -10,9 +10,20 @@ import {
 } from "../account/client";
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { createAccountNamespace } from "../adapter/account";
-import { captureWebClientOpened, captureWebPreConnectStep, webGravityAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
+import {
+  captureWebClientOpened,
+  captureWebPreConnectStep,
+  webGravityAttribution,
+  webSignupAnonId,
+  webSignupAttribution,
+  webSignupEntry,
+  webSignupSource,
+} from "../preConnectAnalytics";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
+import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
+import { holdPendingInvite } from "../../lib/pendingInvite";
+import { parseCloudInviteCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 
@@ -52,7 +63,14 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
     landingUrl,
-    signupOrigin: { surface: "web_client", source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() },
+    signupOrigin: {
+      surface: "web_client",
+      source: webSignupSource(),
+      entry: webSignupEntry(),
+      attribution: webSignupAttribution(),
+      anonId: webSignupAnonId(),
+      gravity: webGravityAttribution(),
+    },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
     },
@@ -105,9 +123,17 @@ export function WebClientBoot() {
     let disposed = false;
 
     void (async () => {
+      // `?invite=<CODE>` (the website's invite page). Held only for a signed-out
+      // visit (below): the sign-in card's box shows it and it is entered after
+      // sign-in. Signed in, the visit opens Settings › Account with it in the
+      // box, which asks before an invite is added.
+      const inviteInUrl = new URLSearchParams(window.location.search).get("invite");
       const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
       if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
       stripCloudLinkParams();
+      const githubReturnInUrl = githubReturnFromSearch(window.location.search);
+      if (githubReturnInUrl) stashGithubReturn(githubReturnInUrl);
+      stripGithubReturnParams();
       if (LEGACY_PATHS.has(window.location.pathname)) {
         window.history.replaceState(null, "", "/");
       }
@@ -140,7 +166,18 @@ export function WebClientBoot() {
               fresh: handoff.fresh,
               oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
               resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-              ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() } } : {}),
+              ...(handoffSurface
+                ? {
+                    signupOrigin: {
+                      surface: handoffSurface,
+                      source: webSignupSource(),
+                      entry: webSignupEntry(),
+                      attribution: webSignupAttribution(),
+                      anonId: webSignupAnonId(),
+                      gravity: webGravityAttribution(),
+                    },
+                  }
+                : {}),
               finish: (decorate) => {
                 window.location.assign(decorate(handoff.continueUrl));
               },
@@ -190,6 +227,7 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
+        if (inviteInUrl) holdPendingInvite(inviteInUrl);
         captureWebClientOpened(null);
         // Prune any previous account's cached catalogs and account-owned
         // environments in parallel with loading the sign-in screen, without
@@ -209,12 +247,14 @@ export function WebClientBoot() {
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
           },
         });
         return;
       }
 
+      const signedInInvite = parseCloudInviteCode(inviteInUrl);
+      if (signedInInvite) window.history.replaceState(null, "", `/settings?tab=account&invite=${signedInInvite}`);
       setPhase({ kind: "booting", message: "Opening your projects…" });
       const [{ WebClientRoot }, { AdeSyncClient, bindProjectHostRecoveryClient }] = await Promise.all([
         import("./WebClientRoot"),

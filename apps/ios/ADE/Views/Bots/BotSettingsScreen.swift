@@ -458,11 +458,16 @@ struct BotWakeLine: View {
           waking = true
           error = nil
           defer { waking = false }
-          do {
-            _ = try await syncPublishes.service.botsCall(bot, method: "getState")
+          let sync = syncPublishes.service
+          guard let fleetKey = sync.botHomeView(bot).fleetKey else {
+            error = "\(bot.name)'s \(Brand.cloudName) computer is still starting. Try again in a minute."
+            return
+          }
+          let woke = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton)
+          if woke || sync.botHomeView(bot).live {
             await onAwake()
-          } catch let failure {
-            error = failure.localizedDescription
+          } else {
+            error = sync.cloudWakeFailure(fleetKey: fleetKey) ?? "\(bot.name)'s \(Brand.cloudName) computer didn't come up. Try again."
           }
         }
       } label: {

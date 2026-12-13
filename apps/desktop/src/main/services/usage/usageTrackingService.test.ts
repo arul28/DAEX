@@ -85,6 +85,8 @@ import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/serv
 import type { AdeUsageRollup, UsageSnapshot } from "../../../shared/types/usage";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
+import type { AntigravityQuotaReader } from "./antigravityLiveQuota";
+import type { UsageProviderPollContext } from "./usageProviderStrategies";
 import { _testing as _pricingTesting } from "./usagePricing";
 // A trimmed extract of https://models.dev/api.json (id + cost only).
 import MODELS_DEV_FIXTURE from "./__fixtures__/models-dev-pricing.json";
@@ -919,6 +921,55 @@ describe("createUsageTrackingService", () => {
     scanDroidLogs: vi.fn(async () => [] as never[]),
     scanCopilotLogs: vi.fn(async () => [] as never[]),
     scanGeminiLogs: vi.fn(async () => [] as never[]),
+  });
+
+  it("answers a peer's quota pull at once, naming the Antigravity read it started, without a Claude/Codex demand lease", async () => {
+    let release: () => void = () => {};
+    const contexts: UsageProviderPollContext[] = [];
+    let readDue = true;
+    let reading = false;
+    const antigravityQuota: AntigravityQuotaReader = {
+      wantsRead: () => readDue,
+      noteActivity: vi.fn(),
+      invalidate: vi.fn(),
+      isReading: () => reading,
+      // The reader's contract: true once per cache window (antigravityLiveQuota.test.ts).
+      requestRead: vi.fn(() => {
+        const started = readDue;
+        readDue = false;
+        return started;
+      }),
+      poll: vi.fn(async (context: UsageProviderPollContext) => {
+        contexts.push(context);
+        reading = true;
+        try {
+          // agy is slow: the pull must not wait for it.
+          await new Promise<void>((resolve) => { release = resolve; });
+        } finally {
+          reading = false;
+        }
+        return { disposition: "preserve_previous" as const, windows: [] as [], errors: [] as [] };
+      }),
+    };
+    const service = createUsageTrackingService({
+      logger: createLogger(),
+      dependencies: { ...createFastDependencies(), antigravityQuota },
+    });
+    try {
+      const first = service.getOwnLiveQuota({ triggerDemand: true });
+      expect(first.pending).toEqual(["antigravity"]);
+      expect(service.getOwnLiveQuota().pending).toBeUndefined();
+      await vi.waitFor(() => expect(antigravityQuota.poll).toHaveBeenCalledTimes(1));
+      // While the slow read is still running, a second peer or follow-up still sees pending without starting a second read.
+      expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toEqual(["antigravity"]);
+      expect(antigravityQuota.poll).toHaveBeenCalledTimes(1);
+      expect(contexts[0]?.onScreen).toBe(false);
+      release();
+      await vi.waitFor(() => expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toBeUndefined());
+    } finally {
+      release();
+      service.dispose();
+    }
   });
 
   it("adds changed quota readings to the turn ledger and answers the router summary from it", async () => {

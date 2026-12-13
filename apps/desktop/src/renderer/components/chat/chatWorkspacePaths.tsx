@@ -9,6 +9,8 @@ import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { cacheScopeKey } from "../../lib/tabBindingKey";
 import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
+import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
+import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -166,8 +168,9 @@ function singleSegmentLooksLikeProse(path: string): boolean {
   return NON_FILE_SINGLE_SEGMENT_SUFFIXES.has(suffix.toLowerCase());
 }
 
-/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open. */
+/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
 function namesNoWorkspaceFile(path: string): boolean {
+  if (isLikelyHarnessArtifactPath(path)) return false;
   if (path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
   return path.split("/").some((segment) => segment === "..." || segment === "…");
 }
@@ -215,6 +218,7 @@ export function inlineCodeWorkspacePath(value: string): WorkspacePathLocation | 
   if (/^[-@]/.test(text) || LEADING_HOST.test(text)) return null;
   const candidate = parseWorkspacePathLocation(text);
   if (!candidate || namesNoWorkspaceFile(candidate.path)) return null;
+  if (isLikelyHarnessArtifactPath(candidate.path)) return candidate;
   const path = candidate.path.replace(/^[A-Za-z]:\//, "/");
   // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
   if (path.includes(":")) return null;
@@ -649,6 +653,7 @@ export async function probeTerminalPath(args: {
 export const FilesPanelBesideChatContext = createContext(true);
 
 export function useWorkspacePathOpener(args: {
+  sessionId?: string | null;
   /**
    * The chat's lane. The router's `location.state.laneId` is folded in here
    * rather than at one call site, so the pane-level and list-level providers
@@ -666,7 +671,7 @@ export function useWorkspacePathOpener(args: {
   runtimePin?: OpenProjectBinding | null;
   onOpened?: (openFilePath: string, laneId: string | null) => void;
 }): ChatWorkspacePathContextValue {
-  const { laneId: laneIdArg, navigate, onOpened, runtimePin = null } = args;
+  const { laneId: laneIdArg, sessionId, navigate, onOpened, runtimePin = null } = args;
   const location = useLocation();
   const routeState = location.state as { laneId?: unknown } | null;
   const laneId = laneIdArg
@@ -677,6 +682,8 @@ export function useWorkspacePathOpener(args: {
   const filesPanelBeside = useContext(FilesPanelBesideChatContext);
   const inWorkSurface = filesPanelBeside && location.pathname.startsWith("/work");
   const runsOnTab = usePinTargetsTab(runtimePin);
+  const runtimePinRef = React.useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
   const [workspaces, setWorkspaces] = React.useState<FilesWorkspace[]>(
     () => cachedFilesWorkspaces.get(machineCacheKey(runtimePin)) ?? [],
   );
@@ -694,10 +701,32 @@ export function useWorkspacePathOpener(args: {
     // the cache was warmed would otherwise stay empty for its whole lifetime
     // and keep rendering raw absolute paths. `loadFilesWorkspaces` already
     // short-circuits on a warm cache, so this costs a microtask.
-    void loadFilesWorkspaces(runtimePin).then((next) => setWorkspaces(next));
-  }, [runtimePin]);
+    void loadFilesWorkspaces(runtimePinRef.current).then((next) => setWorkspaces(next));
+  }, []);
 
   const openWorkspacePath = React.useCallback(async (path: string | WorkspacePathLocation) => {
+    const pin = runtimePinRef.current;
+    const rawPath = typeof path === "string" ? path : path.path;
+    const trimmedRawPath = rawPath.trim();
+    // Home-relative (`~/...`) allowlisted harness artifacts are resolved directly
+    // to the read-only preview modal so `~/` is never misclassified as a relative
+    // workspace path. Absolute paths (e.g. `<repo>/.claude/plans/*.md`) resolve
+    // against known workspaces first, falling back to the harness artifact preview
+    // only when outside every workspace root.
+    if (
+      (trimmedRawPath.startsWith("~/") || trimmedRawPath.startsWith("~\\"))
+      && isLikelyHarnessArtifactPath(trimmedRawPath)
+    ) {
+      openHarnessArtifactPreview({
+        sessionId,
+        workspaceId: laneId,
+        path: rawPath,
+        pin,
+        line: typeof path === "string" ? undefined : path.startLine,
+      });
+      return;
+    }
+
     // NAVIGATION always resolves against a fresh read, never the cache.
     // `listWorkspaces` is project-scoped, and nothing invalidates the module
     // cache on a project switch — so a stale root that still *matches* (local
@@ -707,7 +736,7 @@ export function useWorkspacePathOpener(args: {
     // runs and the error is silent. One IPC on an explicit click is the right
     // price for that; DISPLAY formatting keeps using the cache, where a stale
     // root only costs a longer-looking path.
-    const resolvedWorkspaces = await loadFilesWorkspaces(runtimePin, true);
+    const resolvedWorkspaces = await loadFilesWorkspaces(pin, true);
     setWorkspaces(resolvedWorkspaces);
     const target = resolveFilesNavigationTarget({
       path,
@@ -715,12 +744,22 @@ export function useWorkspacePathOpener(args: {
       fallbackLaneId: laneId,
     });
     if (!target) {
+      if (isLikelyHarnessArtifactPath(rawPath)) {
+        openHarnessArtifactPreview({
+          sessionId,
+          workspaceId: laneId,
+          path: rawPath,
+          pin,
+          line: typeof path === "string" ? undefined : path.startLine,
+        });
+        return;
+      }
       // An absolute path under no known root. Before this, the click was a
       // deliberate no-op and the user got no feedback at all — which read as
       // "the link is broken" rather than "that file is somewhere I can't see".
       showToast({
         title: "Can't open that file",
-        message: `${typeof path === "string" ? path : path.path} isn't inside this project.`,
+        message: `${rawPath} isn't inside this project.`,
         tone: "error",
       });
       return;
@@ -730,12 +769,12 @@ export function useWorkspacePathOpener(args: {
       ? resolvedWorkspaces.find((candidate) => candidate.laneId === target.laneId) ?? null
       : null;
     let probe: WorkspacePathProbe = workspace
-      ? await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin: runtimePin })
+      ? await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin })
       : { kind: "file", path: target.openFilePath };
     // A bare name has nothing else to read, so a file an agent just created is
     // only found by walking the workspace again, once, on this click.
     if (probe.kind === "missing" && workspace && !target.openFilePath.includes("/")) {
-      probe = await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin: runtimePin, refreshIndex: true });
+      probe = await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin, refreshIndex: true });
     }
 
     if (probe.kind === "missing") {
@@ -751,7 +790,7 @@ export function useWorkspacePathOpener(args: {
       const hasDirectory = target.openFilePath.includes("/");
       if (
         !hasDirectory
-        || (workspace && await workspaceFileIsMissing({ workspaceId: workspace.id, path: target.openFilePath, pin: runtimePin }))
+        || (workspace && await workspaceFileIsMissing({ workspaceId: workspace.id, path: target.openFilePath, pin }))
       ) {
         showToast({
           title: "Can't find that file",
@@ -767,7 +806,7 @@ export function useWorkspacePathOpener(args: {
     // Key order matches what the Files route has always received; only the two
     // new optional keys are appended.
     const laneState = target.laneId ? { laneId: target.laneId } : {};
-    const pinState = runtimePin ? { filesPin: runtimePin } : {};
+    const pinState = pin ? { filesPin: pin } : {};
 
     if (probe.kind === "ambiguous") {
       // Several files share that name. Guessing one would open the wrong file
@@ -790,7 +829,7 @@ export function useWorkspacePathOpener(args: {
       requestFilesOpenInTools({
         path: resolvedPath,
         laneId: target.laneId,
-        pin: runtimePin,
+        pin,
         pathType: probe.kind === "directory" ? "directory" : "file",
         line: openLine,
         column: openColumn,
@@ -811,7 +850,7 @@ export function useWorkspacePathOpener(args: {
       },
     });
     onOpened?.(resolvedPath, target.laneId);
-  }, [inWorkSurface, laneId, navigate, onOpened, runsOnTab, runtimePin]);
+  }, [inWorkSurface, laneId, sessionId, navigate, onOpened, runsOnTab]);
 
   const formatWorkspaceDisplayPath = React.useCallback((path: string): string => (
     resolveFilesNavigationTarget({ path, workspaces, fallbackLaneId: laneId })?.openFilePath ?? path

@@ -818,6 +818,7 @@ enum WorkModelMentionDetector {
     "max": "Max",
     "ultra": "Ultra",
     "ultracode": "Ultracode",
+    "persistent": "Persistent",
   ]
 
   static func permissionLabel(_ mode: String?) -> String {

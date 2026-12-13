@@ -4,14 +4,13 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { resolveModelDescriptor } from "../../../shared/modelRegistry";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import {
-  LANE_SHARE_PRESET_NAMES,
+  LANE_SHARE_GUEST_UI_TOOL_DOMAINS,
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
   laneShareLowRiskSummary,
   laneShareRiskLevel,
   type LaneShareCliTyping,
   type LaneShareCliTypingUnavailableReason,
-  type LaneSharePresetName,
   type LaneShareRights,
   type LaneShareToolDomain,
 } from "../../../shared/laneShareRights";
@@ -19,7 +18,6 @@ import { AGENT_CHAT_PERMISSION_MODE_VALUES } from "../../../shared/types/chat";
 import { SettingsToggle } from "../settings/primitives/SettingsControls";
 import { ModernRow, ModernRows } from "../settings/primitives/SettingsModern";
 import {
-  LANE_SHARE_PRESET_LABELS,
   LANE_SHARE_RISK_LABELS,
   formatLaneShareEnd,
   laneShareQuickEnds,
@@ -52,47 +50,16 @@ const TOOL_TITLES: Record<LaneShareToolDomain, string> = {
 /** Why the lane's machine cannot offer "Type into CLI sessions", as the owner reads it. */
 const CLI_TYPING_UNAVAILABLE_HINTS: Record<LaneShareCliTypingUnavailableReason, string> = {
   windows_host: `Not on a Windows computer: ${BRAND.NAME} cannot tell a CLI from the shell behind it there.`,
+  unavailable: "Typing into a CLI is not available on this computer.",
 };
+
+function toolDomainHint(reads: readonly string[], hasUi: boolean): string | undefined {
+  if (reads.length === 0) return "Gives nothing yet. Turn it off to tidy up.";
+  return hasUi ? reads[0] : "Not shown in the guest view yet. Turn it off to tidy up.";
+}
 
 /** The reasoning levels ADE's providers name. A saved level outside this list still shows. */
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
-
-/**
- * Watch / Comment / Suggest / Collaborate as one segmented control. A rights
- * object that matches none reads as Custom (shown, not pickable).
- */
-export function LaneSharePresetPicker({
-  value,
-  disabled,
-  onChange,
-  label = "Access level",
-}: {
-  value: LaneSharePresetName | "custom";
-  disabled?: boolean;
-  onChange: (preset: LaneSharePresetName) => void;
-  label?: string;
-}) {
-  return (
-    <div className="kit-seg ade-ls-preset" data-case="sentence" role="group" aria-label={label} data-testid="lane-share-preset">
-      {LANE_SHARE_PRESET_NAMES.map((name) => (
-        <button
-          key={name}
-          type="button"
-          aria-pressed={value === name}
-          disabled={disabled}
-          onClick={() => onChange(name)}
-        >
-          {LANE_SHARE_PRESET_LABELS[name]}
-        </button>
-      ))}
-      {value === "custom" ? (
-        <button type="button" aria-pressed disabled>
-          Custom
-        </button>
-      ) : null}
-    </div>
-  );
-}
 
 /** The risk of a rights object as one line: a status dot, the level, and what it means in plain words. */
 export function LaneShareRiskSummary({ rights }: { rights: LaneShareRights }) {
@@ -231,6 +198,7 @@ export function LaneShareRightsPanel({
   detailsOpen: detailsOpenInitial = false,
   folded = false,
   runtimePin = null,
+  afterEnd = null,
 }: {
   rights: LaneShareRights;
   endsAt: number | null;
@@ -255,6 +223,8 @@ export function LaneShareRightsPanel({
   folded?: boolean;
   /** The lane's machine, whose models the Models picker lists. Null: this window's machine (the saved defaults). */
   runtimePin?: OpenProjectBinding | null;
+  /** A row right under "Ends": another way the share ends (a share's own). */
+  afterEnd?: React.ReactNode;
 }) {
   const set = <G extends "see" | "speak" | "run" | "decide" | "privacy">(group: G, patch: Partial<LaneShareRights[G]>) =>
     onChange({ ...rights, [group]: { ...rights[group], ...patch } });
@@ -316,12 +286,13 @@ export function LaneShareRightsPanel({
             )}
           />
         ) : null}
+        {showEnd ? afterEnd : null}
         <ToggleRow
           title="Hide my machines"
           hint="They see no machine name or kind." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"
-          hint="They see only the models you allow." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
+          hint="They don't see which models run." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
       </ModernRows>
 
       {folded ? null : disclosure("All rights", "lane-share-all-rights")}
@@ -397,16 +368,17 @@ export function LaneShareRightsPanel({
           </Group>
 
           <Group id="tools" title="What they can read">
-            {LANE_SHARE_TOOL_DOMAINS.filter((domain) => LANE_SHARE_TOOL_READS[domain].length > 0 || rights.tools[domain]).map((domain) => {
+            {LANE_SHARE_TOOL_DOMAINS.filter((domain) => (LANE_SHARE_GUEST_UI_TOOL_DOMAINS.has(domain) && LANE_SHARE_TOOL_READS[domain].length > 0) || rights.tools[domain]).map((domain) => {
               const reads = LANE_SHARE_TOOL_READS[domain];
+              const hasUi = LANE_SHARE_GUEST_UI_TOOL_DOMAINS.has(domain) && reads.length > 0;
               return (
                 <ToggleRow
                   key={domain}
                   title={TOOL_TITLES[domain]}
-                  hint={reads.length === 0 ? "Gives nothing yet. Turn it off to tidy up." : reads[0]}
+                  hint={toolDomainHint(reads, hasUi)}
                   checked={rights.tools[domain]}
-                  // A switch with no reads gives nothing: it shows only while on, so it can be turned off.
-                  disabled={disabled || (reads.length === 0 && !rights.tools[domain])}
+                  // A switch with no guest UI shows only while on, so it can be turned off.
+                  disabled={disabled || (!hasUi && !rights.tools[domain])}
                   onChange={(value) => onChange({ ...rights, tools: { ...rights.tools, [domain]: value } })}
                 />
               );

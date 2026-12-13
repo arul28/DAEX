@@ -55,6 +55,16 @@ Use `https://eu.i.posthog.com` for an EU Cloud project. With no project token or
 
 Never put a personal `phx_` API key in either `VITE_` variable. Personal keys are server-side management credentials used only by `scripts/posthog/provision.mjs`; Vite variables are bundled into the public site. Analytics remains network-inert after an opt-out.
 
+### X ads conversions
+
+Each X conversion event has its own oct.js website tag id, read at build time; an unset id turns that event off. `src/lib/xConversions.ts` loads `platform.twitter.com/oct.js` on the first conversion and follows the PostHog rules above (off after an opt-out or for a bot, and only once the visit is a person's):
+
+- `VITE_X_PIXEL_SITE_VISIT`: the landing page view (once per page load).
+- `VITE_X_PIXEL_DOWNLOAD`: the download buttons (`X_DOWNLOAD_CTAS`), from the same click that sends `ade_marketing_cta_clicked`.
+- `VITE_X_PIXEL_SIGNUP` is the web app's (set on the `deploy-web.yml` web client build as the `VITE_X_PIXEL_SIGNUP` repository variable): sent when the web app's sign-in card completes a new account, as the tag's no-script request, with the web app's analytics consent.
+
+An ad's campaign rides to sign-up as a slug: a landing `?daex_src=free-machines-ad` (or `utm_campaign`) becomes `daex_campaign` on links into the web app, with the first touch's `utm_*`, and reaches `ade_signed_up` as `signup_campaign` and `first_utm_*`.
+
 Run the focused tests with:
 
 ```bash

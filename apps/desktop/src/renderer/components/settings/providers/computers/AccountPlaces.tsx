@@ -14,7 +14,7 @@ import { useSettingsMachines } from "../../machines/settingsMachinesContext";
 import { useProvidersPlace } from "../../SettingsMachineScope";
 import { HintDot } from "../accounts/HintDot";
 import { AccountComputersMenu, CheckMark, picksComputers, signInOnEachWords, SignInOnPicked } from "./AccountComputersMenu";
-import { computerLabel, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
+import { computerLabel, isLocalOnlyAccount, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
 import type { ComputerSignIns } from "./useComputerSignIns";
 import "../../machines/machinesPage.css";
 import "./computerSignIns.css";
@@ -143,6 +143,8 @@ export function AccountPlaces({
   provider,
   account,
   title = null,
+  subtitle = null,
+  unused = false,
   places,
   note = null,
   badge = null,
@@ -156,6 +158,10 @@ export function AccountPlaces({
   account: string;
   /** Shown before the chips; a usage card has its own title. */
   title?: string | null;
+  /** Optional quiet sub-line under the title (e.g. local-only login explanation). */
+  subtitle?: string | null;
+  /** Visually quieter treatment for saved-only accounts currently on no computer. */
+  unused?: boolean;
   places: readonly AccountPlace[];
   /** In place of the chips, on one computer's own page. */
   note?: string | null;
@@ -170,10 +176,16 @@ export function AccountPlaces({
   const openOn = useOpenOnComputer(provider);
   if (!title && !places.length && !choose) return null;
   const chips = places.length > CHIPS_SHOWN ? places.slice(0, CHIPS_SHOWN - 1) : places;
+  const hasDetails = (places.length > 0 && !choose && (!subtitle || places.length > 1)) || lines != null;
   return (
-    <div className="ade-onpc-account" data-row={title ? "true" : undefined} data-open={open || undefined}>
+    <div className="ade-onpc-account" data-row={title ? "true" : undefined} data-open={(open && hasDetails) || undefined} data-unused={unused ? "true" : undefined}>
       <div className="ade-onpc-line">
-        {title ? <span className="ade-onpc-title" data-ph-mask="" title={title}>{title}</span> : null}
+        {title ? (
+          <span className="ade-onpc-head">
+            <span className="ade-onpc-title" data-ph-mask="" title={title}>{title}</span>
+            {subtitle ? <span className="ade-onpc-sub" data-ph-mask="">{subtitle}</span> : null}
+          </span>
+        ) : null}
         {badge}
         <span className="ade-onpc-chips">
           {note && !choose ? <span className="ade-onpc-note" data-ph-mask="">{note}</span> : null}
@@ -196,14 +208,14 @@ export function AccountPlaces({
           })}
           {!choose && places.length > chips.length ? <span className="ade-onpc-note">+{places.length - chips.length}</span> : null}
         </span>
-        {(places.length && !choose) || lines != null ? (
+        {hasDetails ? (
           <button type="button" className="ade-onpc-more" aria-expanded={open} aria-controls={detailsId} aria-label={`${account}: details`} title="Details" onClick={() => setOpen((value) => !value)}>
             <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
           </button>
         ) : null}
         {actions}
       </div>
-      {open ? (
+      {open && hasDetails ? (
         <div id={detailsId} className="ade-onpc-details">
           {places.map((entry) => (
             <div key={entry.computer.id} className="ade-onpc-detail">
@@ -294,17 +306,21 @@ export function AccountRows({ provider, accounts, where, choose = null, children
   return (
     <div className="ade-onpc-rest">
       {children}
-      {accounts.map((account) => (
-        <AccountPlaces
-          key={account.id}
-          provider={provider}
-          account={account.title}
-          title={account.group ? (account.named ? `${account.title} · ${account.group}` : account.group) : account.title}
-          places={account.places}
-          note={account.places.length ? null : SAVED_ONLY}
-          choose={chooseAccount(account)}
-        />
-      ))}
+      {accounts.map((account) => {
+        const subtitle = isLocalOnlyAccount(account) ? (account.places[0]?.note ?? "Not synced to your account") : null;
+        return (
+          <AccountPlaces
+            key={account.id}
+            provider={provider}
+            account={account.title}
+            title={account.group ? (account.named ? `${account.title} · ${account.group}` : account.group) : account.title}
+            subtitle={subtitle}
+            places={account.places}
+            note={account.places.length ? null : SAVED_ONLY}
+            choose={chooseAccount(account)}
+          />
+        );
+      })}
       {where?.passes.length ? (
         <AccountPlaces
           provider={provider}

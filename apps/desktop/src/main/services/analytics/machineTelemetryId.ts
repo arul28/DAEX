@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   canonicalAdeHomePath,
+  hasCachedHardwareAnchorUuid,
   readHardwareAnchorUuid,
   readHardwareAnchorUuidAsync,
 } from "../../../../../ade-cli/src/services/account/hardwareAnchor";
@@ -86,7 +87,15 @@ export function loadMachineTelemetryId(adeHome: string): Promise<string | null> 
   let pending = loading.get(adeHome);
   if (!pending) {
     pending = readHardwareAnchorUuidAsync()
-      .then((rawUuid) => remember(adeHome, rawUuid), () => remember(adeHome, null))
+      .then(
+        (rawUuid) => {
+          if (rawUuid) return remember(adeHome, rawUuid);
+          // Only cache a negative answer when the underlying OS probe settled
+          // (not on a transient timeout or spawn error), so a later probe can succeed.
+          return hasCachedHardwareAnchorUuid() ? remember(adeHome, null) : null;
+        },
+        () => null,
+      )
       .finally(() => loading.delete(adeHome));
     loading.set(adeHome, pending);
   }

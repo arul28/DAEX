@@ -17,7 +17,7 @@ import { TopBar } from "./TopBar";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { useProjectSidebarShortcuts } from "./projectSidebar/useProjectSidebarShortcuts";
 import { isSettingsRoute } from "./projectSidebar/settingsReturnRoute";
-import { isMachineScopedSettingsRoute, settingsRouteFor } from "../settings/settingsManifest";
+import { settingsRouteFor } from "../settings/settingsManifest";
 import { useProjectTabShortcuts } from "./useProjectTabShortcuts";
 import { ProjectTransitionErrorAlert } from "./ProjectTransitionErrorAlert";
 import { TabBackground } from "../ui/TabBackground";
@@ -329,7 +329,6 @@ function serializeLocationRoute(location: ReturnType<typeof useLocation>): strin
   if (!allowedRoots.some((root) => pathname === root || pathname.startsWith(`${root}/`))) {
     return null;
   }
-  if (isMachineScopedSettingsRoute(route)) return null;
   return route;
 }
 

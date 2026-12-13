@@ -858,6 +858,8 @@ final class CloudAtRestStore: ObservableObject {
 
   /// The overview of each project the phone read, by origin.
   @Published private(set) var overviews: [String: CloudProjectOverview] = [:]
+  /// Last overview read failure by origin, cleared once an overview succeeds.
+  @Published private(set) var overviewFailures: [String: String] = [:]
   /// Lane Git summaries by `machineKey|laneId`.
   @Published private(set) var summaries: [String: Read<CloudGitSummary>] = [:]
   private var overviewReadAt: [String: Date] = [:]
@@ -875,6 +877,7 @@ final class CloudAtRestStore: ObservableObject {
   func reset() {
     generation += 1
     overviews = [:]
+    overviewFailures = [:]
     summaries = [:]
     overviewReadAt = [:]
     summaryReadAt = [:]
@@ -977,9 +980,15 @@ final class CloudAtRestStore: ObservableObject {
       let overview = try await client.projectOverview(origin: origin)
       guard started == generation else { return }
       overviews[origin] = overview
+      overviewFailures.removeValue(forKey: origin)
     } catch CloudServerClient.Failure.noAccess {
+      guard started == generation else { return }
+      overviewFailures.removeValue(forKey: origin)
       // An older server: nothing new to show, and nothing taken away.
     } catch {
+      guard started == generation else { return }
+      overviewReadAt.removeValue(forKey: origin)
+      overviewFailures[origin] = cloudServerFailureMessage(error)
       cloudAtRestLog.error("cloud_at_rest read=overview failed error=\(String(describing: error), privacy: .public)")
     }
   }
@@ -994,9 +1003,12 @@ final class CloudAtRestStore: ObservableObject {
     summaryReadAt[key] = Date()
     let started = generation
     guard let client = await sync.cloudServerClient() else {
+      guard started == generation else { return }
+      summaryReadAt.removeValue(forKey: key)
       summaries[key] = .failed("Sign in to \(Brand.name) to read this lane's saved Git state.")
       return
     }
+    guard started == generation else { return }
     do {
       let summary = try await client.gitSummary(machineKey: machineKey, laneId: laneId)
       guard started == generation else { return }
@@ -1006,6 +1018,7 @@ final class CloudAtRestStore: ObservableObject {
       summaries[key] = .missing
     } catch {
       guard started == generation else { return }
+      summaryReadAt.removeValue(forKey: key)
       cloudAtRestLog.error("cloud_at_rest read=git_summary failed error=\(String(describing: error), privacy: .public)")
       if case .loaded = summaries[key] { return }
       summaries[key] = .failed(cloudServerFailureMessage(error))
@@ -1058,6 +1071,9 @@ extension SyncService {
   var cloudProjectOrigin: String? {
     if let project = activeAccountProjectForCloud {
       return "\(project.host)/\(project.owner)/\(project.name)".lowercased()
+    }
+    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin)?.lowercased() {
+      return resting
     }
     guard let owner = nonEmptyTrimmed(activeProject?.repoOwner), let name = nonEmptyTrimmed(activeProject?.repoName) else { return nil }
     return "github.com/\(owner)/\(name)".lowercased()

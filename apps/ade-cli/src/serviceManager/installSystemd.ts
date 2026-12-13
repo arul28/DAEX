@@ -8,9 +8,11 @@ import {
   isPidAlive,
   processOutputRaw,
   readPidElapsedMs,
-  renderCommand,
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
+  runtimeServiceMutationRefusal,
+  runtimeServiceMutationsDisabled,
+  runtimeServiceMutationsDisabledByTestRunner,
   serviceManagerResultText,
   type ServiceManagerResult,
   type ServiceManagerSpawnSync,
@@ -80,6 +82,11 @@ function escapeSystemdQuotedValue(value: string): string {
     .replace(/%/g, "%%");
 }
 
+function renderSystemdExecStart(command: AdeServiceCommand): string {
+  const argv = [command.command, ...command.args];
+  return argv.map((part) => `"${escapeSystemdQuotedValue(part)}"`).join(" ");
+}
+
 export function renderSystemdEnvironment(key: string, value: string): string {
   return `Environment="${key}=${escapeSystemdQuotedValue(value)}"`;
 }
@@ -113,7 +120,7 @@ Description=${BRAND.NAME} runtime service
 
 [Service]
 Type=simple
-ExecStart=${renderCommand(command)}
+ExecStart=${renderSystemdExecStart(command)}
 Restart=always
 RestartSec=2${outputLines}
 ${envLines}
@@ -266,6 +273,11 @@ export async function installSystemdService(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
   const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
+  // A test run must not reach a supervised brain or the unit. The install hint
+  // alone is narrower (after the entrypoint/detached branches below).
+  if (!deps.spawnSync && runtimeServiceMutationsDisabledByTestRunner()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: targetPath });
+  }
   const command = deps.command ?? resolveAdeServeCommand();
   const adeHome = command.env?.ADE_HOME?.trim() || env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
   const socketPath = path.join(adeHome, "sock", "ade.sock");
@@ -377,6 +389,13 @@ export async function installSystemdService(
   if (young.kind === "died") {
     // The young child died while we waited: fall through and (re)start it.
     state = getSystemdUnitState(run, unitName);
+  }
+
+  // Everything below rewrites and restarts the unit. A process told not to
+  // manage a login service stops here; the entrypoint and detached branches
+  // above never touch systemd's unit.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: targetPath });
   }
 
   // From here the unit's brain is restarted. systemd stops its whole cgroup,
@@ -529,11 +548,22 @@ export async function uninstallSystemdService(
   const run = deps.spawnSync ?? spawnSync;
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
+  const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
+  // A test run must not stop ADE's supervised fallback either.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabledByTestRunner()) {
+    return runtimeServiceMutationRefusal({ action: "uninstall", path: targetPath });
+  }
   if (!isSystemdUserManagerUsable(run)) {
+    // No unit to boot out: ADE's own supervised fallback is not a login
+    // service, so the install hint does not stop this.
     // `stopUnsupervised` always yields a result.
     return (await uninstallDetachedRuntimeService({ env, homeDir, spawnSync: run, stopUnsupervised: true }))!;
   }
-  const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
+  // `disable --now` stops the unit. A caller with no injected runner is the
+  // real one: never boot the service down from a test.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "uninstall", path: targetPath });
+  }
   const unitName = serviceUnitName();
   // `disable --now` stops the unit's whole cgroup, this command included when it runs inside that brain.
   const selfBlock = systemdSelfMutationRefusal({

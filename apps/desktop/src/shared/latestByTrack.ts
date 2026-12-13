@@ -5,6 +5,12 @@ import {
   updateTrackOfVersion,
   type UpdateTrack,
 } from "./updateTrack";
+import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "../../../account-directory/src/latestReleasesContract";
+import {
+  buildTrafficCopHeaders,
+  normalizeTrafficCopBaseUrl,
+  type TrafficCopAuthContext,
+} from "./trafficCopClient";
 import type { AutoUpdateLatestByTrack } from "./types/core";
 
 /**
@@ -100,4 +106,124 @@ export function validVersionOn(track: UpdateTrack, version: string | null | unde
   const trimmed = version?.trim().replace(/^v/i, "") ?? "";
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(trimmed)) return null;
   return updateTrackOfVersion(trimmed) === track ? trimmed : null;
+}
+
+/**
+ * Parses `GET /releases/latest` payload (shared by Desktop and Web).
+ * When a track is explicitly marked `blocked: { stable|beta: true }` (revoked
+ * or halted by Traffic Cop), clears that track to `null` instead of retaining
+ * a stale cached version.
+ */
+export function parseLatestReleasesPayload(
+  body: unknown,
+  previous?: AutoUpdateLatestByTrack | null,
+): LatestReleasesResponse | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const record = body as Record<string, unknown>;
+  const blockedRaw = record.blocked && typeof record.blocked === "object" && !Array.isArray(record.blocked)
+    ? (record.blocked as Record<string, unknown>)
+    : null;
+  const stableBlocked = blockedRaw?.stable === true;
+  const betaBlocked = blockedRaw?.beta === true;
+  const read = (raw: unknown) => (typeof raw === "string" ? raw : null);
+  return {
+    stable: stableBlocked ? null : (validVersionOn("stable", read(record.stable)) ?? previous?.stable ?? null),
+    beta: betaBlocked ? null : (validVersionOn("beta", read(record.beta)) ?? previous?.beta ?? null),
+    ...(stableBlocked || betaBlocked ? { blocked: { stable: stableBlocked, beta: betaBlocked } } : {}),
+  };
+}
+
+/**
+ * Ring-aware `LatestByTrackReader` for Desktop's "Update other machines" list.
+ *
+ * Queries `GET /releases/latest` WITHOUT `?platform=` so the server resolves
+ * conservatively across all platforms (`matchAnyPlatformRevocation = true`,
+ * `lowest_version`), ensuring a Mac never offers a Windows-revoked build to
+ * a remote Windows machine. Enforces explicit `410`/`503` kill-switch responses
+ * without falling back to GitHub, coalesces concurrent refreshes, and enforces
+ * `minIntervalMs` throttling identically to `createLatestByTrackReader`.
+ */
+export function createRingAwareLatestByTrackReader(args: {
+  directoryBaseUrl: () => string | null | undefined;
+  getAuthContext: () => Promise<TrafficCopAuthContext | null>;
+  fetchJson: (url: string) => Promise<unknown | null>;
+  fetchStableFallback?: () => Promise<string | null>;
+  fetchImpl?: typeof fetch;
+  logger?: { warn(event: string, data: Record<string, unknown>): void };
+  minIntervalMs?: number;
+  nowMs?: () => number;
+}): LatestByTrackReader {
+  const minIntervalMs = args.minIntervalMs ?? 60_000;
+  const nowMs = args.nowMs ?? (() => Date.now());
+  const githubFallback = createLatestByTrackReader({
+    fetchJson: args.fetchJson,
+    fetchStableFallback: args.fetchStableFallback,
+    logger: args.logger,
+    minIntervalMs: 0,
+    nowMs,
+  });
+  let latest: AutoUpdateLatestByTrack = { stable: null, beta: null };
+  let lastReadAtMs: number | null = null;
+  let inFlight: Promise<AutoUpdateLatestByTrack> | null = null;
+
+  async function doRefresh(): Promise<AutoUpdateLatestByTrack> {
+    const base = normalizeTrafficCopBaseUrl(args.directoryBaseUrl());
+    const auth = base ? await args.getAuthContext().catch(() => null) : null;
+    if (base && auth?.accessToken) {
+      try {
+        const response = await (args.fetchImpl ?? fetch)(`${base}${LATEST_RELEASES_PATH}`, {
+          method: "GET",
+          headers: buildTrafficCopHeaders(auth, { accept: "application/json" }),
+          cache: "no-store",
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (response.status === 410 || response.headers.get("x-daex-update-revoked") === "1") {
+          await response.body?.cancel().catch(() => undefined);
+          latest = { stable: null, beta: null };
+          lastReadAtMs = nowMs();
+          return { ...latest };
+        }
+        if (response.status === 503 && response.headers.get("x-daex-update-halted") === "1") {
+          await response.body?.cancel().catch(() => undefined);
+          latest = { stable: null, beta: null };
+          lastReadAtMs = nowMs();
+          return { ...latest };
+        }
+        if (response.ok) {
+          const parsed = parseLatestReleasesPayload(await response.json().catch(() => null), latest);
+          if (parsed) {
+            latest = { stable: parsed.stable, beta: parsed.beta };
+            lastReadAtMs = nowMs();
+            return { ...latest };
+          }
+          args.logger?.warn("autoUpdate.latest_releases_traffic_cop_unreadable", { status: response.status });
+        } else {
+          await response.body?.cancel().catch(() => undefined);
+          args.logger?.warn("autoUpdate.latest_releases_traffic_cop_http_error", { status: response.status });
+        }
+      } catch (error) {
+        args.logger?.warn("autoUpdate.latest_releases_traffic_cop_fallback", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    latest = await githubFallback.refresh();
+    lastReadAtMs = nowMs();
+    return { ...latest };
+  }
+
+  return {
+    current: () => ({ ...latest }),
+    refresh() {
+      if (inFlight) return inFlight;
+      if (lastReadAtMs != null && nowMs() - lastReadAtMs < minIntervalMs) {
+        return Promise.resolve({ ...latest });
+      }
+      inFlight = doRefresh().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    },
+  };
 }

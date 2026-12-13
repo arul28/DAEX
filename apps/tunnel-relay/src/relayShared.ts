@@ -1,4 +1,5 @@
 import type { SentryEnv } from "./sentry";
+import { GUEST_RELAY_TOKEN_PATTERN } from "./guestToken";
 
 /**
  * Leaf helpers shared by the Worker (relay.ts) and the Durable Object
@@ -11,19 +12,39 @@ export type TunnelRelayEnv = SentryEnv & {
   TUNNEL: DurableObjectNamespace;
   /** Safe deployment identity exposed by Cloudflare's version metadata binding. */
   CF_VERSION_METADATA: WorkerVersionMetadata;
-  /** Optional override for the max concurrent tunnels per machine. */
+  /** Optional override for the max concurrent owner tunnels per machine. */
   MAX_TUNNELS_PER_MACHINE?: string;
+  /** Optional override for the max concurrent lane-share guest tunnels per machine. */
+  MAX_GUEST_TUNNELS_PER_MACHINE?: string;
+  /** Optional override for per-IP `/claim` requests per minute. */
+  CLAIM_RATE_LIMIT_PER_MIN?: string;
+  /**
+   * Shared secret with `ade-account-directory` for sealing/verifying opaque
+   * lane-share guest relay admission tokens (`/connect/g1.<token>`).
+   */
+  GUEST_RELAY_ADMISSION_SECRET?: string;
 };
 
 // A machineKey is an unguessable per-machine identifier the brain generates and
 // claims; phones learn it out-of-band (QR). 32-64 hex keeps it copy-paste safe.
 export const MACHINE_KEY_PATTERN = /^[a-f0-9]{32,64}$/i;
+/** Ephemeral CSPRNG token for an active Expo Metro preview tunnel (`/e/<machineKey>/<token>`). */
+export const EXPO_TUNNEL_TOKEN_PATTERN = /^[a-f0-9]{32,64}$/i;
 // Connection ids are minted by the relay, never trusted from a peer; keep them
 // short and hex so they round-trip cleanly through the signed pipe path.
 export const CONNECTION_ID_PATTERN = /^[a-f0-9]{8,32}$/i;
 export const CONTROL_EPOCH_PATTERN = /^[a-f0-9]{32}$/i;
 export const SIGNATURE_TIMESTAMP_SKEW_SECONDS = 5 * 60;
 export const DEFAULT_MAX_TUNNELS_PER_MACHINE = 16;
+export const DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE = 8;
+/**
+ * Internal header set by the Worker after verifying a `/connect/g1.<token>`
+ * admission token at the edge (stripped from incoming client requests). Tells
+ * the DO to isolate this socket into the guest tunnel quota and disallow
+ * owner-only options (`apple-stream`, `waitMs`).
+ */
+export const GUEST_ADMISSION_HEADER = "x-ade-relay-guest";
+export const GUEST_TOKEN_PATTERN = GUEST_RELAY_TOKEN_PATTERN;
 
 const encoder = new TextEncoder();
 
@@ -189,7 +210,10 @@ export type TunnelRoute =
   | { kind: "host"; machineKey: string }
   | { kind: "pipe"; machineKey: string; id: string }
   | { kind: "connect"; machineKey: string }
-  | { kind: "prewarm"; machineKey: string };
+  | { kind: "guest"; token: string }
+  | { kind: "prewarm"; machineKey: string }
+  /** Ephemeral HTTPS/WSS Expo Metro preview tunnel (`/e/<machineKey>/<token>[/<subpath>]`). */
+  | { kind: "expo"; machineKey: string; token: string; path: string };
 
 /**
  * Pure path router. Returns the matched tunnel route or null; the machineKey
@@ -215,10 +239,22 @@ export function routeTunnelPath(pathname: string): TunnelRoute | null {
       : null;
   }
   if (parts.length === 2 && parts[0] === "connect") {
-    return validKey(parts[1]) ? { kind: "connect", machineKey: parts[1] } : null;
+    const segment = parts[1];
+    if (segment && GUEST_TOKEN_PATTERN.test(segment)) return { kind: "guest", token: segment };
+    return validKey(segment) ? { kind: "connect", machineKey: segment } : null;
   }
   if (parts.length === 2 && parts[0] === "prewarm") {
     return validKey(parts[1]) ? { kind: "prewarm", machineKey: parts[1] } : null;
+  }
+  if (parts.length >= 3 && parts[0] === "e") {
+    // Parse raw pathname once so double slashes (`//`) after the token never disagree with host validation.
+    const match = /^\/e\/([a-f0-9]{32,64})\/([a-f0-9]{32,64})(\/.*)?$/i.exec(pathname);
+    if (!match) return null;
+    const machineKey = match[1]!;
+    const token = match[2]!;
+    const subPath = match[3] ?? "/";
+    if (!validKey(machineKey) || !EXPO_TUNNEL_TOKEN_PATTERN.test(token) || subPath.startsWith("//")) return null;
+    return { kind: "expo", machineKey, token, path: subPath };
   }
   return null;
 }
@@ -323,7 +359,7 @@ export const MCP_MOUNT_HEADER = "x-ade-mcp-mount";
  * account, or none). Never returned to a client.
  */
 export const MCP_UNDELIVERED_HEADER = "x-ade-mcp-undelivered";
-export type McpUndeliveredReason = "offline" | "ade_mcp_off" | "not_member";
+export type McpUndeliveredReason = "offline" | "ade_mcp_off" | "not_member" | "vault_unavailable";
 /**
  * Set on an answer for a request a machine's control socket took with it when
  * it closed (a laptop that slept with its link open). The brain may or may not

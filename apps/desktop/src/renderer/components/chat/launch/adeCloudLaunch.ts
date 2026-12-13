@@ -14,6 +14,7 @@ import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { startChatLaunch, type StartChatLaunchOutcome } from "./chatLaunchActions";
 import { BRAND } from "../../../../shared/brand";
+import { captureCloudComputerCreate } from "../../../onboarding/onboardingAnalytics";
 
 /**
  * Every renderer place that makes a lane on ADE Cloud (the composer, the new
@@ -175,5 +176,10 @@ export function startAdeCloudLaunch(input: {
     input.binding,
     adeCloudOptimisticSnapshot(args, input.sizeId, adeCloudProjectOrigin(input.originUrl)),
   );
-  return startChatLaunch(args.launchId, { onUnsupported: input.onUnsupported ?? null });
+  captureCloudComputerCreate({ outcome: "started" });
+  return startChatLaunch(args.launchId, { onUnsupported: input.onUnsupported ?? null }).then((outcome) => {
+    if (outcome === "failed") captureCloudComputerCreate({ outcome: "failed", reason: "start_failed" });
+    else if (outcome === "unsupported") captureCloudComputerCreate({ outcome: "failed", reason: "unsupported" });
+    return outcome;
+  });
 }

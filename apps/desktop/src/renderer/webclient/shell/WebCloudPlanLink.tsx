@@ -6,6 +6,16 @@ import { READABLE_TOAST_DURATION_MS, showToast, type ToastInput } from "../../co
 import type { BrowserAccountClient } from "../account/client";
 import { createWebCloudBilling, type WebCloudBilling } from "../adapter/cloudBilling";
 import { takeCloudLink, type WebCloudLink } from "./cloudPlanLink";
+import {
+  clearGithubCloudConnectIntent,
+  hasGithubCloudConnectIntent,
+  setGithubCloudReady,
+  takeGithubReturn,
+  type GithubOAuthReturn,
+} from "../../lib/githubCloudReturn";
+import { refreshGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { refreshCloudAccount } from "../../state/cloudAccountStore";
+import { freePlanGithubHold } from "../../components/settings/cloudDashboard/CloudFreeGithubNotice";
 import { BRAND } from "../../../shared/brand";
 
 /** What the web app says when Stripe sends the person back (the account server's own page says the same). */
@@ -35,8 +45,59 @@ export function WebCloudPlanLink({ accountClient }: { accountClient: BrowserAcco
     ran.current = true;
     const link = takeCloudLink();
     if (link) void finishCloudLink(link, createWebCloudBilling(accountClient), accountClient);
+    const githubReturn = takeGithubReturn();
+    if (githubReturn) void finishGithubReturn(githubReturn, createWebCloudBilling(accountClient));
   }, [accountClient]);
   return null;
+}
+
+async function finishGithubReturn(returned: GithubOAuthReturn, billing: WebCloudBilling): Promise<void> {
+  const hadCloudIntent = hasGithubCloudConnectIntent();
+  clearGithubCloudConnectIntent();
+  if (returned.status === "ok") {
+    void refreshGithubAccountApp();
+    refreshCloudAccount();
+    if (hadCloudIntent) {
+      const account = await billing.readAccount().catch(() => null);
+      if (account && freePlanGithubHold(account) == null) {
+        setGithubCloudReady(true);
+        showToast({
+          tone: "success",
+          title: "GitHub connected — your free cloud computer is ready",
+          message: `Pick a project on Home to launch your free ${BRAND.CLOUD_NAME} computer.`,
+          durationMs: READABLE_TOAST_DURATION_MS,
+        });
+      } else {
+        showToast({
+          tone: "success",
+          title: "GitHub connected",
+          message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
+        });
+      }
+    } else {
+      showToast({
+        tone: "success",
+        title: "GitHub connected",
+        message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
+      });
+    }
+    return;
+  }
+  if (returned.status === "denied") {
+    showToast({
+      title: "GitHub wasn't connected",
+      message: "You cancelled on GitHub, so nothing changed.",
+    });
+    return;
+  }
+  showToast({
+    tone: "warning",
+    title: "GitHub didn't finish connecting",
+    message: returned.status === "expired"
+      ? "The GitHub sign-in link expired. Connect GitHub again to try once more."
+      : "Try connecting GitHub again in a moment.",
+    durationMs: READABLE_TOAST_DURATION_MS,
+  });
 }
 
 async function finishCloudLink(link: WebCloudLink, billing: WebCloudBilling, accountClient: BrowserAccountClient): Promise<void> {

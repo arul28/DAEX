@@ -11,9 +11,11 @@ import { carryExpected, expectedErrorKind, type ExpectedErrorKind } from "../../
 import { brainStackFrames } from "../../desktop/src/shared/runtimeActionReplyError";
 import {
   readRequestStatusIds,
+  REQUEST_CANCEL_METHOD,
   REQUEST_STATUS_METHOD,
   type RequestStatusReply,
 } from "../../desktop/src/shared/runningRequests";
+import { callerStoppedWaitingError, runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
 
 export type JsonRpcId = string | number | null;
 
@@ -427,6 +429,8 @@ async function handleSingleMessage(
   handler: JsonRpcHandler,
   onError?: JsonRpcServerErrorReporter,
   onInternalError?: JsonRpcInternalErrorReporter,
+  /** Aborts when the client cancels this request or its connection closes (`callerScope.ts`). */
+  signal?: AbortSignal | null,
 ): Promise<JsonRpcResponse | null> {
   if (!isValidRequest(message)) {
     return {
@@ -473,8 +477,10 @@ async function handleSingleMessage(
     return null;
   }
 
+  // The scope is live only until the answer: a timer the handler starts
+  // outlives it as the brain's own work (`callerScope.ts`).
   try {
-    const result = await handler(request);
+    const result = await runClientRequest(signal ?? null, () => handler(request));
     return {
       jsonrpc: "2.0",
       id,
@@ -611,34 +617,99 @@ function takeNextPayload(buffer: Buffer): ParsedPayload {
  */
 class InFlightRequests {
   private readonly counts = new Map<string | number, number>();
+  /**
+   * One abort controller per request still being answered, by id: what
+   * `ade/requests/cancel` and a closed connection abort. A reused id holds
+   * one per copy, and a cancel aborts them all.
+   */
+  private readonly controllers = new Map<string | number, Set<AbortController>>();
 
-  /** Registers each request (not notification) in `message`; returns what to release. */
-  track(message: unknown): Array<string | number> {
+  /**
+   * Registers each request (not notification) in `message`. Returns what to
+   * release, and each entry's signal (by position; null for a notification).
+   */
+  track(message: unknown): { ids: Array<string | number>; controllers: AbortController[]; signals: Array<AbortSignal | null> } {
     const ids: Array<string | number> = [];
+    const controllers: AbortController[] = [];
+    const signals: Array<AbortSignal | null> = [];
     for (const entry of Array.isArray(message) ? message : [message]) {
       const id = entry && typeof entry === "object" ? (entry as { id?: unknown }).id : undefined;
-      if (typeof id !== "string" && typeof id !== "number") continue;
+      if (typeof id !== "string" && typeof id !== "number") {
+        signals.push(null);
+        continue;
+      }
       this.counts.set(id, (this.counts.get(id) ?? 0) + 1);
       ids.push(id);
+      const controller = new AbortController();
+      controllers.push(controller);
+      signals.push(controller.signal);
+      const set = this.controllers.get(id) ?? new Set<AbortController>();
+      set.add(controller);
+      this.controllers.set(id, set);
     }
-    return ids;
+    return { ids, controllers, signals };
   }
 
-  release(ids: Array<string | number>): void {
-    for (const id of ids) {
+  release(tracked: { ids: Array<string | number>; controllers: AbortController[] }): void {
+    tracked.ids.forEach((id, index) => {
       const count = (this.counts.get(id) ?? 0) - 1;
       if (count > 0) this.counts.set(id, count);
       else this.counts.delete(id);
-    }
+      const set = this.controllers.get(id);
+      const controller = tracked.controllers[index];
+      if (set && controller) {
+        set.delete(controller);
+        if (set.size === 0) this.controllers.delete(id);
+      }
+    });
   }
 
   has(id: unknown): boolean {
     return (typeof id === "string" || typeof id === "number") && this.counts.has(id);
   }
 
+  /** Aborts the listed requests' signals; returns the ids it found running. */
+  cancel(ids: unknown[], reason: Error): Array<string | number> {
+    const cancelled: Array<string | number> = [];
+    for (const id of ids) {
+      if (typeof id !== "string" && typeof id !== "number") continue;
+      const set = this.controllers.get(id);
+      if (!set) continue;
+      for (const controller of set) controller.abort(reason);
+      cancelled.push(id);
+    }
+    return cancelled;
+  }
+
+  /** The connection is gone: every request still running loses its caller. */
+  abortAll(reason: Error): void {
+    for (const set of this.controllers.values()) {
+      for (const controller of set) controller.abort(reason);
+    }
+  }
+
   clear(): void {
     this.counts.clear();
+    this.controllers.clear();
   }
+}
+
+/**
+ * `ade/requests/cancel` (`shared/runningRequests.ts`): the client stopped
+ * waiting on these ids. Answered here, beside the status check, so it reaches
+ * the request whatever its method. Only ids the same connection sent. As a
+ * request (with an id) it is answered with the ids it found running.
+ */
+function requestCancelResponse(message: unknown, inFlight: InFlightRequests): { response: JsonRpcResponse | null } | null {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null;
+  const request = message as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+  if (request.method !== REQUEST_CANCEL_METHOD || request.jsonrpc !== "2.0") return null;
+  const cancelled = inFlight.cancel(
+    readRequestStatusIds(request.params),
+    callerStoppedWaitingError(null),
+  );
+  if (typeof request.id !== "string" && typeof request.id !== "number") return { response: null };
+  return { response: { jsonrpc: "2.0", id: request.id, result: { cancelled } } };
 }
 
 /**
@@ -665,10 +736,14 @@ function requestStatusResponse(message: unknown, inFlight: InFlightRequests): Js
  * released only after the reply is written: a status check that reads an id
  * as gone must find its reply already on the connection ahead of it.
  */
-async function whileInFlight(inFlight: InFlightRequests, message: unknown, answer: () => Promise<void>): Promise<void> {
+async function whileInFlight(
+  inFlight: InFlightRequests,
+  message: unknown,
+  answer: (signals: Array<AbortSignal | null>) => Promise<void>,
+): Promise<void> {
   const tracked = inFlight.track(message);
   try {
-    await answer();
+    await answer(tracked.signals);
   } finally {
     inFlight.release(tracked);
   }
@@ -728,9 +803,9 @@ async function dispatchPayload(args: {
       return;
     }
 
-    await whileInFlight(inFlight, parsed, async () => {
+    await whileInFlight(inFlight, parsed, async (signals) => {
       const results = (
-        await Promise.all(parsed.map((entry) => handleSingleMessage(entry, handler, onError, onInternalError)))
+        await Promise.all(parsed.map((entry, index) => handleSingleMessage(entry, handler, onError, onInternalError, signals[index])))
       ).filter((entry): entry is JsonRpcResponse => entry != null);
 
       if (results.length) {
@@ -745,9 +820,14 @@ async function dispatchPayload(args: {
     writeMessage(statusResponse, transport, writeFn);
     return;
   }
+  const cancelAnswer = requestCancelResponse(parsed, inFlight);
+  if (cancelAnswer) {
+    if (cancelAnswer.response) writeMessage(cancelAnswer.response, transport, writeFn);
+    return;
+  }
 
-  await whileInFlight(inFlight, parsed, async () => {
-    const response = await handleSingleMessage(parsed, handler, onError, onInternalError);
+  await whileInFlight(inFlight, parsed, async (signals) => {
+    const response = await handleSingleMessage(parsed, handler, onError, onInternalError, signals[0]);
     if (response) {
       writeMessage(response, transport, writeFn);
     }
@@ -932,6 +1012,8 @@ export function startJsonRpcServer(handler: JsonRpcHandler, transport: JsonRpcTr
   const stop = (() => {
     skippedDroppable.clear();
     activeDispatches.clear();
+    // The client is gone: the reads its requests started have nobody to answer.
+    inFlight.abortAll(callerStoppedWaitingError(new Error("The connection that sent this request closed.")));
     inFlight.clear();
     resolveIdleWaiters();
     closeTransport();

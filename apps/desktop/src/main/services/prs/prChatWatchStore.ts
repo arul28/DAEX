@@ -206,8 +206,9 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
    * Start, switch, or restart a watch. Switching Watch ↔ Ship keeps what the
    * agent was already told, so the switch itself is not news. `carry` is the
    * same chat's watch on the same PR under another id (a `gh:` watch the PR's
-   * new row replaces): the new record starts from what that one had told,
-   * and DAEX's own comments recorded under that id.
+   * new row replaces, or the watch a moved chat brought): the new record
+   * starts from what that one had told, and DAEX's own comments recorded
+   * under that id.
    */
   const arm = (input: {
     prId: string;
@@ -215,7 +216,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     mode: PrWatchMode;
     armedBy: PrWatchArmedBy;
     headSha: string | null;
-    carry?: PrChatWatchRecord | null;
+    carry?: Pick<PrChatWatchRecord, "prId" | "sessionId" | "state" | "startedAt" | "lastToldAt" | "lastToldSummary"> | null;
   }): PrChatWatchRecord => {
     const now = nowIso();
     const existing = getForPair(input.prId, input.sessionId);

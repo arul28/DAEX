@@ -28,6 +28,10 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
+
+/** Read-only and non-waking `bots.call` methods: never wake a resting DAEX Cloud scout. */
+const BOT_NON_WAKING_METHODS = BOTS_CALL_NON_WAKING_METHODS;
 
 /** The brain's machine method (W2, `multiProjectRpcServer.ts`). */
 export const BOTS_CALL_METHOD = "bots.call";
@@ -275,6 +279,15 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
       // screens stop with its brain, so the answer never wakes it to say so.
       if (cloud && req.method === "computerView" && (!targetId || !deps.isConnected(targetId))) {
         return restingComputerView(req.botId);
+      }
+      // Reads and non-waking actions on a resting/disconnected cloud scout must
+      // never wake its computer or trigger a waking account pairing.
+      if (cloud && BOT_NON_WAKING_METHODS.has(req.method) && (!targetId || !deps.isConnected(targetId))) {
+        const name = (targetId ? deps.targetName(targetId) : null) || `your ${BRAND.CLOUD_NAME} computer`;
+        throw new AdeExpectedError(
+          `${name} is asleep. Send a message or wake it to reach this ${BRAND.BOT_NOUN} live.`,
+          "environment",
+        );
       }
       if (targetId) {
         if (cloud && !deps.isConnected(targetId)) {

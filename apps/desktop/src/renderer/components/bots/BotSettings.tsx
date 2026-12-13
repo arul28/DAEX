@@ -7,6 +7,7 @@ import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot, OpenProjectBind
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { ipcErrorMessage } from "../../lib/format";
 import { ModernRow, ModernRows, ModernSection } from "../settings/primitives";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
@@ -31,9 +32,9 @@ import { botHomeBadgeFor, useBotWorkspaceExtraSections } from "./botSettingsSect
  *   delete are registry rows (account data, no pin): they save from anywhere,
  *   also while the home rests or is off.
  * - What lives on the home (memory, routines, instructions, the live model)
- *   is read and written through the scout's bridge. A resting DAEX Cloud home
- *   is woken for those sections with a short "Waking…", never shown asleep;
- *   an own computer that is off says where they are.
+ *   is read from the saved copy while a DAEX Cloud home rests (with an explicit
+ *   "Wake to change" action to edit); an own computer that is off says where
+ *   they are.
  */
 
 export function BotSettings({
@@ -98,19 +99,34 @@ export function BotSettings({
   }, [fallbackPinKey, sessionId]);
 
   // A section that changes what lives on a resting cloud home: the person
-  // wakes it ("Wake to change"; any call to its computer wakes it). Opening a
-  // section never does.
+  // wakes it explicitly ("Wake to change"). Opening a section never wakes it.
   const [waking, setWaking] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const wake = useCallback(() => {
     if (!home.resting || !home.target || waking) return;
     setWaking(true);
     setWakeError(null);
-    // A failed wake says so and gives the button back; it never stays "Waking…".
-    void window.ade.bots.call({ botId: bot.id, method: "getState" }, home.target)
+    const instanceId = home.target.cloudInstanceId;
+    const machineId = home.target.machineId;
+    // Explicit "Wake to change" press: record person start, start the cloud
+    // computer, AND connect to it so `home.live` transitions to true and
+    // unlocks Settings immediately on both Desktop and Web.
+    void (async () => {
+      if (instanceId) await noteCloudPersonStart(instanceId);
+      if (instanceId && window.ade.cloud?.machineAction) {
+        const res = await window.ade.cloud.machineAction({ instanceId, action: "wake" });
+        if (res && !res.ok) throw new Error(res.message);
+      }
+      if (machineId && window.ade.machines?.connect) {
+        const res = await window.ade.machines.connect(machineId);
+        if (!res.ok) throw new Error(res.message);
+      } else if (!instanceId || !window.ade.cloud?.machineAction) {
+        throw new Error(`Couldn't wake its ${BRAND.CLOUD_NAME} computer.`);
+      }
+    })()
       .catch((err) => setWakeError(ipcErrorMessage(err) || `Couldn't wake its ${BRAND.CLOUD_NAME} computer.`))
       .finally(() => setWaking(false));
-  }, [bot.id, home.resting, home.target, waking]);
+  }, [home.resting, home.target, waking]);
 
   const onIdentityChange = useCallback(async (patch: CtoIdentityPatch) => {
     const { name, avatar: _avatar, personality, ...rest } = patch;

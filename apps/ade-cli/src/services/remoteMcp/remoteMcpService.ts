@@ -10,6 +10,7 @@ import {
 import type { ProductAnalyticsSurface } from "../../../../desktop/src/shared/types/productAnalytics";
 import {
   isRemoteMcpScope,
+  isRemoteMcpWebhookAuthMode,
   type RemoteMcpAction,
   type RemoteMcpActivityEntry,
   type RemoteMcpConnectionSummary,
@@ -18,6 +19,7 @@ import {
   type RemoteMcpScope,
   type RemoteMcpStatus,
   type RemoteMcpVaultHealth,
+  type RemoteMcpWebhookAuthMode,
 } from "../../../../desktop/src/shared/types/remoteMcp";
 import {
   deriveRemoteMcpAccountKey,
@@ -562,36 +564,52 @@ export function createRemoteMcpService(args: {
 
   // ── Connections ───────────────────────────────────────────────────────────
 
-  let missSync: { at: number; inFlight: Promise<unknown> | null } = { at: 0, inFlight: null };
+  type AuthResult =
+    | { kind: "ok"; connection: RemoteMcpConnectionSummary }
+    | { kind: "vault_unavailable" }
+    | { kind: "invalid"; tokenShaped: boolean };
+
+  let missSync: { at: number; inFlight: Promise<"ready" | "unavailable" | "failed"> | null; lastStatus: "ready" | "unavailable" | "failed" } = {
+    at: 0,
+    inFlight: null,
+    lastStatus: "ready",
+  };
   /**
    * The connection a bearer belongs to, from this computer's vault copy.
    *
    * A token made on another computer may not be here yet: a miss pulls the
    * vault (shared by concurrent misses, at most one pull per 15 s whatever
-   * the tokens) and looks again. A hit starts a background pull when the copy is older than a
-   * minute, which is how a revoke on another computer reaches this one.
+   * the tokens) and looks again. If the vault pull fails or is unavailable,
+   * returns `vault_unavailable` (HTTP 503 + relay failover) instead of 401 so
+   * a transient sync hiccup never kicks an MCP client into `needsAuth`.
    */
-  const authenticate = async (token: string): Promise<RemoteMcpConnectionSummary | null> => {
+  const authenticate = async (token: string): Promise<AuthResult> => {
     const hit = store.authenticate(token);
     if (hit) {
       void syncVault({ maxAgeMs: REVOCATION_FRESHNESS_MS });
-      return hit;
+      return { kind: "ok", connection: hit };
     }
-    if (!token.startsWith(REMOTE_MCP_TOKEN_PREFIX) || token.length > 200) return null;
+    const tokenShaped = token.startsWith(REMOTE_MCP_TOKEN_PREFIX) && token.length <= 200;
+    if (!tokenShaped) return { kind: "invalid", tokenShaped: false };
+    let status: "ready" | "unavailable" | "failed";
     if (!missSync.inFlight) {
-      if (now() - missSync.at < AUTH_MISS_SYNC_INTERVAL_MS) return null;
-      missSync = {
-        at: now(),
-        // A forced pull: "fresh within 15 s" would still miss a token made
-        // on another computer just after this one's last pull.
-        inFlight: syncVault()
-          .finally(() => {
-            missSync = { at: missSync.at, inFlight: null };
-          }),
-      };
+      if (now() - missSync.at < AUTH_MISS_SYNC_INTERVAL_MS) {
+        status = missSync.lastStatus === "ready" || vaultHealth().state === "ok" ? "ready" : missSync.lastStatus;
+      } else {
+        const pending = syncVault().then((result) => {
+          missSync = { at: missSync.at, inFlight: null, lastStatus: result };
+          return result;
+        });
+        missSync = { at: now(), inFlight: pending, lastStatus: missSync.lastStatus };
+        status = await pending;
+      }
+    } else {
+      status = await missSync.inFlight;
     }
-    await missSync.inFlight;
-    return store.authenticate(token);
+    const afterSync = store.authenticate(token);
+    if (afterSync) return { kind: "ok", connection: afterSync };
+    if (status !== "ready") return { kind: "vault_unavailable" };
+    return { kind: "invalid", tokenShaped: true };
   };
 
   const recordUse = (id: string): void => {
@@ -649,11 +667,13 @@ export function createRemoteMcpService(args: {
 
   const callReplays = createRemoteMcpReplayGuard<Record<string, unknown> | null>({ ttlMs: CALL_REPLAY_TTL_MS, now });
 
-  const unauthorized = (serverBase: string, presented: boolean): RemoteMcpHttpResponse => json(
+  const unauthorized = (serverBase: string, presented: boolean, tokenShaped = false): RemoteMcpHttpResponse => json(
     401,
     {
       error: presented ? "invalid_token" : "unauthorized",
-      error_description: "Connect this app to DAEX first: sign in with your DAEX account, or send a DAEX MCP token.",
+      error_description: tokenShaped
+        ? "This DAEX MCP token was revoked or belongs to another DAEX account. Create a new token or reconnect in DAEX Settings → DAEX MCP."
+        : "Connect this app to DAEX first: sign in with your DAEX account, or send a DAEX MCP token from DAEX Settings → DAEX MCP.",
     },
     {
       "www-authenticate": `Bearer resource_metadata="${serverBase}/.well-known/oauth-protected-resource"${presented ? ", error=\"invalid_token\"" : ""}`,
@@ -668,8 +688,22 @@ export function createRemoteMcpService(args: {
     const authHeader = header(request, "authorization");
     const match = /^Bearer\s+(\S+)\s*$/i.exec(authHeader);
     const bearer = match ? match[1]! : null;
-    const connection = bearer ? await authenticate(bearer) : null;
-    if (!connection) return unauthorized(serverBase, Boolean(match));
+    const auth = bearer ? await authenticate(bearer) : { kind: "invalid" as const, tokenShaped: false };
+    if (auth.kind === "vault_unavailable") {
+      return json(
+        503,
+        {
+          error: "temporarily_unavailable",
+          error_description: "This computer couldn't sync your DAEX account vault to verify your token right now. Try again shortly.",
+        },
+        {
+          "retry-after": "5",
+          ...(accountMount ? { "x-ade-mcp-undelivered": "vault_unavailable" } : {}),
+        },
+      );
+    }
+    if (auth.kind !== "ok") return unauthorized(serverBase, Boolean(match), auth.tokenShaped);
+    const connection = auth.connection;
     if (request.method === "GET" || request.method === "DELETE") {
       // Stateless server: no server-initiated stream and no session to end.
       return json(405, { error: "This server answers POST only." }, { allow: "POST" });
@@ -800,11 +834,16 @@ export function createRemoteMcpService(args: {
       }
     }
     const rosterNames = new Map(roster.map((machine) => [machine.machineKey, machine.name]));
-    // A connection kept to one computer is shown with that computer's roster name.
+    // A connection kept to one computer is shown with that computer's roster name, plus its push webhook summary.
     const connections = (isSignedIn ? store.list() : []).map((connection) => {
       const only = connection.onlyMachine;
       const name = only ? rosterNames.get(only.machineKey) : undefined;
-      return only && name ? { ...connection, onlyMachine: { ...only, name } } : connection;
+      const webhook = events.connectionWebhook(connection.id);
+      return {
+        ...connection,
+        ...(only && name ? { onlyMachine: { ...only, name } } : {}),
+        webhook,
+      };
     });
     return {
       enabled: accountOn(),
@@ -824,6 +863,12 @@ export function createRemoteMcpService(args: {
     if (value === undefined || value === null || value === "") return fallback;
     if (isRemoteMcpScope(value)) return value;
     throw new Error("Access must be \"read\" or \"write\".");
+  };
+
+  const parseAuthMode = (value: unknown): RemoteMcpWebhookAuthMode | null => {
+    if (value === undefined || value === null || value === "") return null;
+    if (isRemoteMcpWebhookAuthMode(value)) return value;
+    throw new Error("Auth mode must be standard_webhooks, bearer, or none.");
   };
 
   const requireSignedIn = (): void => {
@@ -940,10 +985,29 @@ export function createRemoteMcpService(args: {
     updateConnection(input: { id?: unknown; scope?: unknown; label?: unknown }): RemoteMcpConnectionSummary {
       if (typeof input?.id !== "string") throw new Error("Pass the connection id.");
       requireSignedIn();
-      return store.update(input.id, {
+      const updated = store.update(input.id, {
         ...(input.scope !== undefined ? { scope: parseScope(input.scope, "write") } : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
       });
+      return { ...updated, webhook: events.connectionWebhook(updated.id) };
+    },
+    setConnectionWebhook(input: { id?: unknown; url?: unknown; secret?: unknown; authMode?: unknown }): RemoteMcpConnectionSummary {
+      if (typeof input?.id !== "string" || !input.id.trim()) throw new Error("Pass the connection id.");
+      requireSignedIn();
+      const connection = store.list().find((entry) => entry.id === input.id);
+      if (!connection) throw new Error("That DAEX MCP connection no longer exists.");
+      const authMode = parseAuthMode(input.authMode);
+      const webhook = events.setConnectionWebhook(connection.id, {
+        url: typeof input.url === "string" ? input.url : null,
+        ...(typeof input.secret === "string" ? { secret: input.secret } : {}),
+        authMode,
+      });
+      args.logger?.info?.("remote_mcp.connection_webhook_updated", {
+        connectionId: connection.id,
+        configured: Boolean(webhook),
+        authMode: webhook?.authMode ?? null,
+      });
+      return { ...connection, webhook };
     },
     removeConnection(input: { id?: unknown }, surface: ProductAnalyticsSurface = "desktop"): { removed: boolean } {
       if (typeof input?.id !== "string") throw new Error("Pass the connection id.");
@@ -980,6 +1044,7 @@ export function remoteMcpActionHandlers(
     setMachineIncluded: (args) => service.setMachineIncluded(args),
     createToken: (args) => service.createToken(args, surface),
     updateConnection: (args) => service.updateConnection(args),
+    setConnectionWebhook: (args) => service.setConnectionWebhook(args),
     removeConnection: (args) => service.removeConnection(args, surface),
   };
 }

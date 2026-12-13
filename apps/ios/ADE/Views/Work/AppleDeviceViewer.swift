@@ -141,7 +141,7 @@ struct AppleDeviceViewer: View {
           storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
           symbolName: controlling ? "hand.point.up.left.fill" : "ellipsis",
           alert: controlling,
-          pictureAspect: drawnAspect,
+          pictureAspect: hasRenderedPicture ? drawnAspect : nil,
           pictureGap: presentation.pictureGap,
           note: hintBesideButton ? hint : nil,
           isOpen: $menuOpen
@@ -256,7 +256,7 @@ struct AppleDeviceViewer: View {
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }
       }
-      .notesLaneWatching(laneId: laneId, using: syncService)
+      .notesLaneWatching(laneId: laneId, tool: "ios", using: syncService)
       .onDisappear {
         tracker.cancelTasks()
         model.stop()
@@ -284,6 +284,15 @@ struct AppleDeviceViewer: View {
 
   // MARK: - Stage
 
+  /// True once at least one real frame (or debug fixture) is ready to draw;
+  /// suppresses an empty black handset silhouette while connecting or failed.
+  private var hasRenderedPicture: Bool {
+    #if DEBUG
+    if preview != nil { return true }
+    #endif
+    return model.health.sawFrame
+  }
+
   /// `insets` is what of the stage is the system's: the picture stays out of
   /// it and the page (or full screen, black) runs under it.
   private func stageView(size: CGSize, insets: EdgeInsets) -> some View {
@@ -295,11 +304,11 @@ struct AppleDeviceViewer: View {
       height: max(0, size.height - insets.top - insets.bottom - gap * 2)
     )
     let turn = rotation
-    let rect = AppleDeviceTouchMapping.pictureRect(
+    let rect = hasRenderedPicture ? AppleDeviceTouchMapping.pictureRect(
       container: container,
       content: model.contentPixelSize,
       rotation: turn
-    )?.offsetBy(dx: insets.leading + gap, dy: insets.top + gap)
+    )?.offsetBy(dx: insets.leading + gap, dy: insets.top + gap) : nil
     return ZStack(alignment: .topLeading) {
       if let rect {
         picture(in: rect, rotation: turn)
@@ -436,7 +445,7 @@ struct AppleDeviceViewer: View {
     ZStack {
       VStack(spacing: 0) {
         if showsSpeed {
-          LiveStageSpeedReadout(speed: model.speed)
+          LiveStageSpeedOverlay(store: model.speedStore)
             .padding(.top, insets.top + 10)
             .transition(.opacity)
         }
@@ -465,9 +474,27 @@ struct AppleDeviceViewer: View {
         recording: model.status?.recording?.active == true
       )
 
+      LiveStageSourceSwitcherRow(
+        kind: .ios,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: model.machineName,
+        isAgentActive: model.status?.owner != nil,
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "ios",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onHandBack: { model.endControl() },
+        onActionDone: { menuOpen = false }
+      )
+
       if controlling {
         LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward") {
           model.endControl()
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "ios", laneId: laneId, using: syncService)
           menuOpen = false
         }
         .accessibilityIdentifier("AppleViewer.StopControl")
@@ -486,23 +513,17 @@ struct AppleDeviceViewer: View {
           .accessibilityLabel("Hardware buttons")
         }
         .padding(.vertical, 2)
+      } else if let blocker = model.controlBlocker {
+        LiveStageWatchOnlyNotice(blocker: blocker)
       } else {
         LiveStageMenuRow(
           title: "Take over",
           systemImage: "hand.point.up.left",
-          tint: ADEColor.warning,
-          disabled: model.controlBlocker != nil
+          tint: ADEColor.warning
         ) {
           stageTouch.takeControl()
         }
         .accessibilityIdentifier("AppleViewer.TakeControl")
-        if let blocker = model.controlBlocker {
-          Text(blocker)
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.55))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
-        }
       }
 
       HStack(spacing: 6) {

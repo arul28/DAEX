@@ -1330,10 +1330,12 @@ export function createBrainProjectActionsSyncHandler(
         break;
       }
       case "roster_subscribe": {
+        const rosterPayload = envelope.payload as SyncRosterSubscribePayload | null;
         await rosterFanout.subscribe(
           peer,
           envelope.requestId,
-          (envelope.payload as SyncRosterSubscribePayload | null)?.sinceSeq,
+          rosterPayload?.sinceSeq,
+          rosterPayload?.focusProjectId,
         );
         break;
       }

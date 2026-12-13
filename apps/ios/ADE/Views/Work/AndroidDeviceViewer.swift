@@ -135,7 +135,7 @@ struct AndroidDeviceViewer: View {
           storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
           symbolName: controlling ? "hand.point.up.left.fill" : "ellipsis",
           alert: controlling,
-          pictureAspect: drawnAspect,
+          pictureAspect: hasRenderedPicture ? drawnAspect : nil,
           pictureGap: presentation.pictureGap,
           note: hintBesideButton ? hint : nil,
           isOpen: $menuOpen
@@ -246,7 +246,7 @@ struct AndroidDeviceViewer: View {
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }
       }
-      .notesLaneWatching(laneId: laneId, using: syncService)
+      .notesLaneWatching(laneId: laneId, tool: "android", using: syncService)
       .onDisappear {
         tracker.cancelTasks()
         model.stop()
@@ -275,17 +275,24 @@ struct AndroidDeviceViewer: View {
 
   // MARK: - Stage
 
+  private var hasRenderedPicture: Bool {
+    #if DEBUG
+    if preview != nil { return true }
+    #endif
+    return model.health.sawFrame && !model.deviceOff
+  }
+
   private func stageView(size: CGSize) -> some View {
     // Over the pane the device keeps a little room and its own corners; full
     // screen it runs edge to edge.
     let gap = presentation.pictureGap
     let container = CGSize(width: max(0, size.width - gap * 2), height: max(0, size.height - gap * 2))
     let turn = rotation
-    let rect = AppleDeviceTouchMapping.pictureRect(
+    let rect = hasRenderedPicture ? AppleDeviceTouchMapping.pictureRect(
       container: container,
       content: model.contentPixelSize,
       rotation: turn
-    )?.offsetBy(dx: gap, dy: gap)
+    )?.offsetBy(dx: gap, dy: gap) : nil
     return ZStack(alignment: .topLeading) {
       if let rect {
         picture(in: rect, rotation: turn)
@@ -412,7 +419,7 @@ struct AndroidDeviceViewer: View {
     ZStack {
       VStack(spacing: 0) {
         if showsSpeed {
-          LiveStageSpeedReadout(speed: model.speed)
+          LiveStageSpeedOverlay(store: model.speedStore)
             .padding(.top, insets.top + 10)
             .transition(.opacity)
         }
@@ -518,6 +525,23 @@ struct AndroidDeviceViewer: View {
     LiveStageMenuPanel {
       LiveStageMenuHeader(title: deviceName, detail: ribbon, recording: model.status?.recording?.active == true)
 
+      LiveStageSourceSwitcherRow(
+        kind: .android,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: model.machineName,
+        isAgentActive: model.status?.owner != nil,
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "android",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onHandBack: { model.endControl() },
+        onActionDone: { menuOpen = false }
+      )
+
       if let crash = model.status?.appCrash, crash.id != nil {
         Text(crashLine(crash))
           .font(.caption)
@@ -530,6 +554,7 @@ struct AndroidDeviceViewer: View {
       if controlling {
         LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward") {
           model.endControl()
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "android", laneId: laneId, using: syncService)
           menuOpen = false
         }
         .accessibilityIdentifier("AndroidViewer.StopControl")
@@ -564,23 +589,17 @@ struct AndroidDeviceViewer: View {
           .accessibilityElement(children: .contain)
           .accessibilityLabel("Hinge")
         }
+      } else if let blocker = model.controlBlocker {
+        LiveStageWatchOnlyNotice(blocker: blocker)
       } else {
         LiveStageMenuRow(
           title: "Take over",
           systemImage: "hand.point.up.left",
-          tint: ADEColor.warning,
-          disabled: model.controlBlocker != nil
+          tint: ADEColor.warning
         ) {
           stageTouch.takeControl()
         }
         .accessibilityIdentifier("AndroidViewer.TakeControl")
-        if let blocker = model.controlBlocker {
-          Text(blocker)
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.55))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
-        }
       }
 
       HStack(spacing: 6) {

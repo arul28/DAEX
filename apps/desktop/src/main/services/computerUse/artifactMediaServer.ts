@@ -52,6 +52,8 @@ export type ArtifactMediaServerDeps = {
   warn?: (message: string, details: Record<string, unknown>) => void;
   /** Records a refused local read: reason, project, and the path asked for. */
   onRefused?: ArtifactServeRefusalLogger;
+  /** Optional account scope key so cached remote images cannot leak across accounts. */
+  accountScopeKey?: () => string | null;
   /** Tests pin the token; the app lets the server make one. */
   token?: string;
 };
@@ -59,12 +61,24 @@ export type ArtifactMediaServerDeps = {
 export type ArtifactMediaServer = {
   /** `http://127.0.0.1:<port>/<token>`, starting the server on first use. */
   baseUrl: () => Promise<string>;
+  /** Drop all cached remote images (e.g. on account sign-out or switch). */
+  clearRemoteImageCache: () => void;
   close: () => Promise<void>;
 };
+
+const activeRemoteImageCaches = new Set<RemoteImageCache>();
+
+/** Clear all active main-process remote artifact image caches (invoked on sign-out / account switch). */
+export function clearAllRemoteArtifactImageCaches(): void {
+  for (const cache of activeRemoteImageCaches) {
+    cache.clear();
+  }
+}
 
 const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
 } as const;
 
 function sendText(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}): void {
@@ -287,7 +301,9 @@ type CachedImage = { bytes: Buffer; display: boolean };
 
 type RemoteImageCache = {
   get: (key: string) => CachedImage | null;
-  set: (key: string, image: CachedImage) => void;
+  set: (key: string, image: CachedImage, expectedGeneration?: number) => void;
+  clear: () => void;
+  generation: () => number;
   /**
    * One pull per picture at a time: an answer and the proof drawer often show
    * the same picture at once, and both asked the other machine for every byte.
@@ -303,9 +319,18 @@ type RemoteImageCache = {
 function createRemoteImageCache(maxBytes = REMOTE_IMAGE_CACHE_BYTES): RemoteImageCache {
   const entries = new Map<string, CachedImage>();
   let total = 0;
+  let cacheGeneration = 0;
+  const inFlight = new Map<string, InFlightImagePull>();
   return {
-    inFlight: new Map(),
+    inFlight,
     pullSlots: createSlots(REMOTE_IMAGE_PULLS_AT_ONCE),
+    generation: () => cacheGeneration,
+    clear() {
+      cacheGeneration += 1;
+      entries.clear();
+      inFlight.clear();
+      total = 0;
+    },
     get(key) {
       const image = entries.get(key);
       if (!image) return null;
@@ -313,7 +338,8 @@ function createRemoteImageCache(maxBytes = REMOTE_IMAGE_CACHE_BYTES): RemoteImag
       entries.set(key, image);
       return image;
     },
-    set(key, image) {
+    set(key, image, expectedGeneration) {
+      if (expectedGeneration !== undefined && expectedGeneration !== cacheGeneration) return;
       if (image.bytes.length > maxBytes) return;
       const previous = entries.get(key);
       if (previous) {
@@ -368,6 +394,7 @@ async function pullWholeImage(
   imageCache: RemoteImageCache,
   cacheKey: string,
   abandoned: () => boolean,
+  expectedGeneration?: number,
 ): Promise<WholeImagePull> {
   let failed = false;
   const stopIfAbandoned = () => {
@@ -418,7 +445,7 @@ async function pullWholeImage(
     failed = true;
     throw error;
   })));
-  imageCache.set(cacheKey, { bytes: whole, display: first.display });
+  imageCache.set(cacheKey, { bytes: whole, display: first.display }, expectedGeneration);
   return { kind: "whole", bytes: whole, display: first.display };
 }
 
@@ -450,22 +477,24 @@ async function serveRemote(
   meterFor: (targetId: string) => LinkMeter,
   timing: { sleep: (ms: number) => Promise<void> },
   linkRoundTripMs?: (targetId: string) => number | null,
+  accountScopeKey?: string | null,
 ): Promise<void> {
+  if (!reader) {
+    sendText(res, 503, "Paired computers are not ready yet.");
+    return;
+  }
   const image = isImageFile(target.relativePath);
   // Only a picture has a display copy; a video's URL never asks for one.
   // On a fast link the original is as quick and needs no encode there.
   const slowPath = linkWantsSlowPath(meterFor(target.targetId), linkRoundTripMs?.(target.targetId) ?? null);
   const display = image && target.display === true && slowPath;
-  const cacheKey = `${target.targetId}\u0000${target.projectId}\u0000${target.relativePath}${display ? "\u0000display" : ""}`;
+  const scopePrefix = accountScopeKey ? `${accountScopeKey}\u0000` : "";
+  const cacheKey = `${scopePrefix}${target.targetId}\u0000${target.projectId}\u0000${target.relativePath}${display ? "\u0000display" : ""}`;
   /** The served type follows the bytes: a display copy is a JPEG. */
   const servedName = (displayCopy: boolean) => (displayCopy ? `${target.relativePath}.jpg` : target.relativePath);
   const cached = image ? imageCache.get(cacheKey) : null;
   if (cached) {
     serveBuffer(req, res, cached.bytes, servedName(cached.display));
-    return;
-  }
-  if (!reader) {
-    sendText(res, 503, "Paired computers are not ready yet.");
     return;
   }
   let gone = false;
@@ -514,8 +543,9 @@ async function serveRemote(
     } else {
       // Counted before the pull starts: a free slot runs it at once.
       const created: InFlightImagePull = { promise: Promise.resolve(null as never), viewers: 1 };
+      const pullGeneration = imageCache.generation();
       created.promise = imageCache.pullSlots
-        .run(() => pullWholeImage(read, () => meter.chunkBytes(), imageCache, cacheKey, () => created.viewers === 0))
+        .run(() => pullWholeImage(read, () => meter.chunkBytes(), imageCache, cacheKey, () => created.viewers === 0, pullGeneration))
         .finally(() => {
           if (imageCache.inFlight.get(cacheKey) === created) imageCache.inFlight.delete(cacheKey);
         });
@@ -593,6 +623,8 @@ export function createArtifactMediaServer(deps: ArtifactMediaServerDeps): Artifa
   let generation = 0;
   let hostHeader = "";
   const remoteImageCache = createRemoteImageCache();
+  activeRemoteImageCaches.add(remoteImageCache);
+  let lastAccountScopeKey: string | null | undefined = undefined;
   const meters = new Map<string, LinkMeter>();
   const meterFor = (targetId: string): LinkMeter => {
     let meter = meters.get(targetId);
@@ -625,9 +657,14 @@ export function createArtifactMediaServer(deps: ArtifactMediaServerDeps): Artifa
       sendText(res, 404, "Not found");
       return;
     }
+    const accountScopeKey = deps.accountScopeKey?.() ?? null;
+    if (deps.accountScopeKey && lastAccountScopeKey !== undefined && lastAccountScopeKey !== accountScopeKey) {
+      remoteImageCache.clear();
+    }
+    if (deps.accountScopeKey) lastAccountScopeKey = accountScopeKey;
     const served = target.kind === "project"
       ? serveLocal(req, res, target, deps)
-      : serveRemote(req, res, target, deps.remoteReader(), remoteImageCache, meterFor, timing, deps.linkRoundTripMs);
+      : serveRemote(req, res, target, deps.remoteReader(), remoteImageCache, meterFor, timing, deps.linkRoundTripMs, accountScopeKey);
     served.catch((error: unknown) => {
       deps.warn?.("[artifact-media] request failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -668,8 +705,13 @@ export function createArtifactMediaServer(deps: ArtifactMediaServerDeps): Artifa
       }
       return starting;
     },
+    clearRemoteImageCache() {
+      remoteImageCache.clear();
+    },
     async close() {
       generation += 1;
+      activeRemoteImageCaches.delete(remoteImageCache);
+      remoteImageCache.clear();
       const current = server;
       server = null;
       starting = null;

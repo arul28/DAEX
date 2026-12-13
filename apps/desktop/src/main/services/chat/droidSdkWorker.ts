@@ -36,6 +36,7 @@ import { settleWithin } from "../shared/utils";
 import { summarizeDroidAskUser } from "./droidSdkAskUser";
 import { ensureDroidSpawnsAreWindowless } from "./droidSdkWindowsHide";
 import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
+import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 import { cliSignInTransport } from "./droidSdkCliTransport";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 
@@ -440,6 +441,29 @@ function summarizePermission(params: DroidSdkTypes.RequestPermissionRequestParam
   const toolUseIdList = toolUses
     .map((entry) => entry.toolUse?.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0);
+  const describeBatchEntry = (entry: (typeof toolUses)[number]): { name: string; label: string } => {
+    const entryUse = entry?.toolUse;
+    const entryDetails = entry?.details as Record<string, unknown> | undefined;
+    const entryDetailType = typeof entryDetails?.type === "string" ? entryDetails.type : "";
+    const name = typeof entryUse?.name === "string" && entryUse.name.trim().length
+      ? entryUse.name.trim()
+      : entryDetailType.length
+        ? entryDetailType
+        : "tool";
+    const entryGuard = summarizeDroidGuardDetails(entryDetails);
+    const detail = entryGuard?.summary
+      ?? nonEmptyText(entryDetails?.fullCommand)
+      ?? nonEmptyText(entryDetails?.filePath)
+      ?? nonEmptyText((entryUse?.input as Record<string, unknown> | undefined)?.command)
+      ?? nonEmptyText((entryUse?.input as Record<string, unknown> | undefined)?.file_path)
+      ?? nonEmptyText((entryUse?.input as Record<string, unknown> | undefined)?.path);
+    return {
+      name,
+      label: detail && detail !== name ? `${name}: ${detail}` : name,
+    };
+  };
+  const batchEntries = toolUses.map(describeBatchEntry);
+  const toolNames = batchEntries.map((entry) => entry.name);
 
   // Mission-proposal confirmation: surface the actual plan.
   if (detailType === "propose_mission") {
@@ -486,17 +510,21 @@ function summarizePermission(params: DroidSdkTypes.RequestPermissionRequestParam
     ?? (typeof details?.title === "string" && details.title.trim().length
       ? details.title.trim()
       : toolName);
-  const summary = guard?.summary
+  const baseSummary = guard?.summary
     ?? (typeof details?.fullCommand === "string" && details.fullCommand.trim().length
       ? details.fullCommand.trim()
       : typeof details?.filePath === "string" && details.filePath.trim().length
         ? details.filePath.trim()
         : title);
+  const summary = batchEntries.length > 1
+    ? [baseSummary, ...batchEntries.slice(1).map((entry) => entry.label)].join(" · ")
+    : baseSummary;
   return {
     id: toolUse?.id ?? `droid-permission-${Date.now()}`,
-    title,
+    title: batchEntries.length > 1 ? `${title} (+${batchEntries.length - 1} more)` : title,
     summary,
     toolName,
+    ...(toolNames.length ? { toolNames } : {}),
     toolInput: toolUse?.input,
     toolUseIds: toolUseIdList,
     options: optionList,
@@ -755,9 +783,14 @@ async function sendPrompt(payload: DroidSdkWorkerRequest & { type: "send" }): Pr
       };
     }
     if (!session) throw new Error("Droid SDK worker is not initialized.");
-    const { images: materialized, omittedHints } = await materializeWorkerImages(payload.payload.images, {
+    const { images: materialized, omittedHints: omittedImageHints } = await materializeWorkerImages(payload.payload.images, {
       label: "Droid SDK",
     });
+    const { documents: files, omittedHints: omittedDocumentHints, failures } = materializeWorkerPdfDocuments(payload.payload.documents);
+    for (const failure of failures) {
+      post({ type: "log", level: "warn", message: "Droid PDF attachment could not be read.", detail: failure });
+    }
+    const omittedHints = [...omittedImageHints, ...omittedDocumentHints];
     const images = materialized.map((image) => {
       if (!("data" in image)) {
         throw new Error("Droid SDK image URLs are not supported.");
@@ -776,12 +809,14 @@ async function sendPrompt(payload: DroidSdkWorkerRequest & { type: "send" }): Pr
     // discriminated and needs no casts.
     const streamOptions: {
       images?: DroidSdkTypes.Base64ImageSource[];
+      files?: DroidSdkTypes.DocumentSource[];
       abortSignal: AbortSignal;
       includePartialMessages: true;
     } = {
       abortSignal: controller.signal,
       includePartialMessages: true,
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files: files.map((file) => ({ type: "base64" as const, ...file })) } : {}),
     };
     const turnSession = session;
     watchBackgroundProcesses();
@@ -923,10 +958,18 @@ async function steerRunningTurn(text: string): Promise<{ delivered: boolean }> {
 async function compactSessionLocked(customInstructions: string | undefined): Promise<DroidSdkSessionReplaced> {
   await ensureSession();
   if (!session || !initState) throw new Error("Droid SDK worker is not initialized.");
-  const outcome = await session.compact(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : undefined);
+  const previous = session;
+  const outcome = await previous.compact(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : undefined);
   const next = outcome.session;
   const newSessionId = typeof next?.id === "string" ? next.id.trim() : "";
   if (!newSessionId) throw new Error("Droid compaction returned no session.");
+  if (next !== previous) {
+    stopWatchingBackground?.();
+    stopWatchingBackground = null;
+    watchedSession = null;
+    backgroundProcessIds.clear();
+    await previous.close().catch(() => undefined);
+  }
   session = next;
   await applySettings(latestSettings ?? initState.settings);
   return { newSessionId, removedCount: outcome.removedCount };
@@ -942,7 +985,8 @@ async function rewindSessionLocked(messageId: string, dryRun: boolean): Promise<
   if (!session || !initState) throw new Error("Droid SDK worker is not initialized.");
   const id = messageId.trim();
   if (!id) throw new Error("A Droid message id is required to rewind.");
-  const info = await session.getRewindInfo({ messageId: id });
+  const previous = session;
+  const info = await previous.getRewindInfo({ messageId: id });
   if (dryRun) {
     return {
       restoreFiles: info.availableFiles.map((file) => file.filePath),
@@ -950,7 +994,7 @@ async function rewindSessionLocked(messageId: string, dryRun: boolean): Promise<
       evictedFiles: info.evictedFiles.map((file) => ({ path: file.filePath, reason: file.reason })),
     };
   }
-  const outcome = await session.rewind({
+  const outcome = await previous.rewind({
     messageId: id,
     filesToRestore: info.availableFiles,
     filesToDelete: info.createdFiles,
@@ -959,6 +1003,13 @@ async function rewindSessionLocked(messageId: string, dryRun: boolean): Promise<
   const next = outcome.session;
   const newSessionId = typeof next?.id === "string" ? next.id.trim() : "";
   if (!newSessionId) throw new Error("Droid rewind returned no session.");
+  if (next !== previous) {
+    stopWatchingBackground?.();
+    stopWatchingBackground = null;
+    watchedSession = null;
+    backgroundProcessIds.clear();
+    await previous.close().catch(() => undefined);
+  }
   session = next;
   await applySettings(latestSettings ?? initState.settings);
   return {
@@ -974,6 +1025,9 @@ async function forkSession(): Promise<{ newSessionId: string }> {
 }
 
 async function forkSessionLocked(): Promise<{ newSessionId: string }> {
+  if (activeAborts.size > 0) {
+    throw new Error("Wait for the current Droid turn to finish before forking this chat.");
+  }
   await ensureSession();
   if (!session || !initState) throw new Error("Droid SDK worker is not initialized.");
   const sdk = await getSdk();
@@ -1096,9 +1150,11 @@ process.on("message", (raw: unknown) => {
   void dispatch(req)
     .then((result) => {
       post({ type: "response", requestId: req.requestId, ok: true, result });
+      if (req.type === "dispose") setImmediate(() => process.exit(0));
     })
     .catch((error) => {
       post({ type: "response", requestId: req.requestId, ok: false, error: errorMessage(error) });
+      if (req.type === "dispose") setImmediate(() => process.exit(0));
     });
 });
 

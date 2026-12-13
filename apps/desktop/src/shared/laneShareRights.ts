@@ -54,6 +54,9 @@ export const LANE_SHARE_TOOL_READS: Readonly<Record<LaneShareToolDomain, readonl
   app_control: [],
 });
 
+/** Tool domains that have a visible guest viewer surface in DAEX today (hidden unless already on). */
+export const LANE_SHARE_GUEST_UI_TOOL_DOMAINS: ReadonlySet<LaneShareToolDomain> = new Set(["diff"]);
+
 export type LaneShareRights = {
   /** The rights version that wrote this object. */
   version: number;
@@ -283,9 +286,10 @@ export function parseLaneShareRights(value: unknown): LaneShareRights {
 /**
  * Why a host cannot let a guest type into a CLI. `windows_host`: on Windows
  * ADE starts a CLI inside a shell without exec, the shell stays when the CLI
- * exits, and the host cannot tell which program reads the keys.
+ * exits, and the host cannot tell which program reads the keys. `unavailable`:
+ * host-agnostic form sent to guests when `privacy.hideMachines` is on.
  */
-export type LaneShareCliTypingUnavailableReason = "windows_host";
+export type LaneShareCliTypingUnavailableReason = "windows_host" | "unavailable";
 
 /** Whether the machine of a shared lane can let a guest type into a CLI (`run.typeInCliSessions`). Computed on that machine. */
 export type LaneShareCliTyping =
@@ -504,6 +508,17 @@ export function laneShareMayMove(rights: Pick<LaneShareRights, "speak" | "run"> 
 export function laneShareRightsEnded(rights: Pick<LaneShareRights, "limits">, nowMs: number): boolean {
   return rights.limits.endsAt != null && nowMs >= rights.limits.endsAt;
 }
+
+/**
+ * The names people see for each preset; the Share popover's roles (View,
+ * Feedback, Collaborate) and the phone's request push use the same words.
+ */
+export const LANE_SHARE_PRESET_LABELS: Record<string, string> = {
+  watch: "View",
+  comment: "Comment",
+  suggest: "Feedback",
+  collaborate: "Collaborate",
+};
 
 export function laneSharePresetLabel(rights: LaneShareRights): LaneSharePresetName {
   for (const name of [...LANE_SHARE_PRESET_NAMES].reverse()) {

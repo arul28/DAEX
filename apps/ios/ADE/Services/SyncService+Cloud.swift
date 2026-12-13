@@ -584,8 +584,10 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let freeSmallMilli: Int?
     /// The DAEX Cloud Mac offer; nil (or a rate of 0) shows no Mac anywhere.
     let mac: CloudMacOffer?
+    /// A disk grows in steps of this many GB. Nil from an older server.
+    let diskStepGb: Int?
 
-    private enum CodingKeys: String, CodingKey { case plans, sizes, creditScale, phone, freeSmallMilli, mac }
+    private enum CodingKeys: String, CodingKey { case plans, sizes, creditScale, phone, freeSmallMilli, mac, diskStepGb }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -595,6 +597,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       phone = try c.decodeIfPresent(PhoneRates.self, forKey: .phone)
       freeSmallMilli = try c.decodeIfPresent(Int.self, forKey: .freeSmallMilli)
       mac = c.lenient(CloudMacOffer.self, forKey: .mac).flatMap { $0.creditMilliPerMinute > 0 ? $0 : nil }
+      diskStepGb = c.lenient(Int.self, forKey: .diskStepGb).flatMap { $0 > 0 ? $0 : nil }
     }
   }
 
@@ -867,26 +870,6 @@ extension SyncService {
     return account.currentPlanId != "free"
   }
 
-  /// The account's invite summary (`cloud.read referral`); nil without ADE
-  /// Cloud, on an older machine, or when it can't be read.
-  func readCloudReferral() async -> CloudPhoneReferral? {
-    guard cloudAvailable, cloudSupported else { return nil }
-    return try? await cloudRead("referral", as: CloudPhoneReferral.self)
-  }
-
-  /// Enters someone's invite (a pasted link, an `ade://` link or the bare
-  /// code) for this account. Logs the funnel with no code in it.
-  func redeemCloudInvite(_ code: String) async -> CloudPhoneInviteOutcome {
-    do {
-      let outcome = try await cloudWrite("invite_redeem", args: ["code": code], as: CloudPhoneInviteOutcome.self)
-      ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted" : "refused_\(outcome.reason ?? "unavailable")")
-      return outcome
-    } catch {
-      ProductAnalytics.shared.captureInvite(.codeEntered, outcome: "refused_unavailable")
-      return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: "unavailable", message: "\(Brand.name) couldn't check that code. Try again in a moment.")
-    }
-  }
-
   /// Whether ADE Cloud exists for this account: the connected machine's answer
   /// from the server. Off the list, on an older machine, or with no answer,
   /// it's no, and every cloud entry on the phone is gone.
@@ -919,8 +902,9 @@ extension SyncService {
   /// connected machine that can send cloud commands, else through the
   /// account server itself. `name` is the computer's name for the failure
   /// message.
-  func wakeCloudMachineIfNeeded(machineKey: String?, name: String) async -> CloudWakeResult {
+  func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
+    cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     // Each way is tried in turn: a computer that could not send it (an
     // older one, one whose own server call failed) leaves it to the next.
     if cloudSupported, connectionState == .connected,
@@ -957,9 +941,82 @@ extension SyncService {
       }
     }
     // No connected computer sent it: the phone asks the account server.
-    return await wakeCloudMachineThroughServer(machineKey: machineKey, name: name)
+    return await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
   }
 
+  /// Single wake chokepoint for a DAEX Cloud computer on this phone. Every
+  /// explicit Wake/Start/Try again button, user message fallback, or user
+  /// command that needs a resting cloud computer goes through here with a
+  /// typed `CloudWakeReason`. Reading, browsing, focusing, or tapping cards
+  /// must never call this.
+  @discardableResult
+  func wakeCloudComputer(
+    fleetKey: String,
+    reason: CloudWakeReason,
+    timeout: Duration? = nil,
+    notePersonStart: Bool? = nil
+  ) async -> Bool {
+    cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake chokepoint reason=\(reason.rawValue, privacy: .public) focused=\(fleetKey == self.focusedMachineKey, privacy: .public)")
+    if notePersonStart ?? (reason == .userButton) {
+      await cloudNotePersonStart(fleetKey: fleetKey, sync: self)
+    }
+    if fleetKey == focusedMachineKey {
+      if reason == .userButton {
+        return await wakeFocusedCloudMachineForPerson(reason: reason)
+      }
+      return await wakeFocusedCloudMachineIfAsleep(reason: reason)
+    }
+    return await machineFleet?.connect(
+      machineKey: fleetKey,
+      timeout: timeout ?? cloudWakeWait(fleetKey: fleetKey),
+      wake: true,
+      wakeReason: reason
+    ) ?? false
+  }
+
+  /// Whether `fleetKey` names a resting DAEX Cloud computer that is not live
+  /// and not actively waking. Shared across `SyncService`, `MachineFleet`, and
+  /// resting-row checks so all surfaces agree.
+  func isCloudFleetMachineResting(_ fleetKey: String) -> Bool {
+    guard isCloudFleetKey(fleetKey),
+          !wakingCloudMachineKeys.contains(fleetKey),
+          !(fleetKey == focusedMachineKey && connectionState == .connected),
+          machineFleet?.isLive(fleetKey) != true
+    else { return false }
+    if let instance = cloudServerInstance(fleetKey: fleetKey) {
+      return instance.isResting || instance.isGone
+    }
+    return cloudServerReadFinished && !cloudServerLastReadFailed
+  }
+
+  /// Whether `accountMachineKey` names a DAEX Cloud computer that is currently
+  /// at rest (asleep, stopped, or deleted) with no live link on this phone.
+  func isCloudMachineResting(accountMachineKey: String) -> Bool {
+    let key = accountMachineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !key.isEmpty else { return false }
+    let fleetKey = cloudFleetKey(accountMachineKey: key)
+    if (fleetKey == focusedMachineKey && connectionState == .connected) || machineFleet?.isLive(fleetKey) == true { return false }
+    if wakingCloudMachineKeys.contains(fleetKey) { return false }
+    if let instance = cloudServerInstances.first(where: { $0.machineKey?.lowercased() == key }) {
+      return instance.isResting || instance.isGone
+    }
+    if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key && $0.computer?.isDeleted == true }) {
+      return true
+    }
+    guard cloudServerReadFinished && !cloudServerLastReadFailed else { return false }
+    if isADECloudMachineKey(key) || isCloudFleetKey(fleetKey) { return true }
+    if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key }) { return true }
+    return false
+  }
+
+}
+
+/// Why a DAEX Cloud computer is allowed to wake from this phone. Reading,
+/// opening, browsing, or focusing never carry a wake reason.
+enum CloudWakeReason: String, Equatable {
+  case userMessage = "user_message"
+  case userButton = "user_button"
+  case userCommand = "user_command"
 }
 
 // MARK: - ADE Cloud straight from the account server
@@ -999,6 +1056,8 @@ enum CloudWakeResult: Equatable {
 
 @MainActor
 extension SyncService {
+  private static let cloudRosterISOFormatter = ISO8601DateFormatter()
+
   /// How often the phone asks the account server at most. Asked when the
   /// account's machine list loads (sign-in, the app coming back to the
   /// front), never on a timer.
@@ -1064,6 +1123,9 @@ extension SyncService {
     AccountCloudLaunchStore.shared.reset()
     // And its ADE Cloud account state, held messages and saved transcripts.
     AccountCloudStore.shared.reset()
+    CloudIphoneLiveStore.shared.clear()
+    WorkChatDeviceSourcesStore.shared.clearAll()
+    WorkChatToolHoldsStore.shared.clearAll()
     // And its saved Git summaries, CLI and shell copies, and Linear answers.
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()
@@ -1074,6 +1136,8 @@ extension SyncService {
     // The last account's ADE Cloud computers and wake messages go too.
     setCloudMachines([])
     cloudAccountMachineKeys = nil
+    cloudAccountKeyByFleetKey = [:]
+    DeletedFocusedCloudComputer.left = []
     clearCloudWakeFailures()
   }
 
@@ -1430,7 +1494,8 @@ extension SyncService {
   /// Wakes an ADE Cloud computer through the account server, with no other
   /// computer: finds it by its machine key and asks the server to start it.
   /// `name` is the computer's name for the failure message.
-  func wakeCloudMachineThroughServer(machineKey: String, name: String) async -> CloudWakeResult {
+  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
+    cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
     else { return .failed("Sign in to \(Brand.name) to wake \(name).") }
@@ -1481,6 +1546,7 @@ extension SyncService {
       // The server said no and why (blocked, out of hours, too many awake): its sentence.
       case .refused(_, let message): return .failed(message)
       case .computerLimit(let limit): return .failed(limit.headline)
+      case .inviteRefused(_, let message): return .failed(message)
       case .transport: return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
       case .unreadable: return .failed("\(Brand.cloudName) sent an answer this app can't read.")
       case .server(let status, let message):
@@ -1621,6 +1687,7 @@ extension SyncService {
     chatId: String?,
     origin: String?,
     wake: Bool = false,
+    wakeReason: CloudWakeReason = .userCommand,
     onPhase: @escaping @MainActor (CloudLaunchConnectPhase) -> Void = { _ in }
   ) async -> CloudLaunchConnectOutcome {
     onPhase(.reading)
@@ -1644,7 +1711,7 @@ extension SyncService {
     guard focused || machineFleet != nil else { return finishLaunchGate(.notAnswering, fleetKey: fleetKey, chatId: chatId) }
     let shares = Self.otherLiveMachineShares(fleetKey: fleetKey, accountMachineKey: accountKey)
     let name = machineFleet?.machine(for: fleetKey)?.name ?? "The cloud computer"
-    let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey) : false
+    let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey, reason: wakeReason) : false
     defer { if waking { endCloudWake(fleetKey: fleetKey) } }
     if focused, !shares {
       await dialFocusedLinkForPerson()
@@ -2021,7 +2088,7 @@ extension SyncService {
       }
       if !entry.chats.contains(where: { $0.id == row.chatId }) {
         let activity = nonEmptyTrimmed(row.lastActivityAt)
-          ?? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: row.updatedAt / 1000))
+          ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: row.updatedAt / 1000))
         // It waits on the person's answer, which wakes its computer. A deleted
         // computer took that card with it: the turn was stopped.
         let waiting = row.status == "waiting"
@@ -2090,7 +2157,7 @@ extension SyncService {
           toolType: copy.isShell ? "shell" : (nonEmptyTrimmed(copy.toolType) ?? "cli"),
           status: copy.status == "running" ? .idle : .ended,
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
-            ?? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
+            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
         ))
       }
       projects[origin] = entry

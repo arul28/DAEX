@@ -7,6 +7,8 @@ import artifactSizeBudget from "./artifact-size-budget.cjs";
 import runtimeResourceTargets from "./runtime-resource-targets.cjs";
 
 const {
+  LINUX_APPIMAGE_MAX_BYTES,
+  LINUX_DEB_MAX_BYTES,
   MAC_UPDATE_ARCHIVE_MAX_BYTES,
   WINDOWS_INSTALLER_MAX_BYTES,
   findArtifactSizeViolations,
@@ -135,34 +137,45 @@ test("the macOS zip budget sits below the 1 GiB Squirrel.Mac cliff", () => {
   assert.equal(violations[0].budget.id, "mac-update-archive");
 });
 
-// The CI budget and the runtime guard are the same number declared twice: CI
-// refuses to publish an oversized zip, and the app refuses to download one. If
-// they drift, a build can pass CI and still be refused on users' machines (or
-// worse, the reverse). Read the runtime constant as source text -- this is a
-// `node --test` file and cannot import TypeScript.
-test("the runtime updater guard uses the same archive budget as CI", async () => {
+// CI's tightened macOS update archive budget (720 MiB after dropping
+// `Resources/runtime/`) must stay at or below the runtime Squirrel.Mac guard
+// (800 MiB in autoUpdateErrors.ts): if CI's budget ever exceeded the runtime
+// guard, a build could pass CI and still be refused on users' machines.
+test("the CI macOS archive budget stays at or below the runtime updater guard", async () => {
   const errorsPath = path.join(desktopRoot, "src/main/services/updates/autoUpdateErrors.ts");
   const source = await fs.readFile(errorsPath, "utf8");
   const match = /MAC_UPDATE_ARTIFACT_MAX_BYTES\s*=\s*(\d+)\s*\*\s*MIB/.exec(source);
   assert.ok(match, `could not find MAC_UPDATE_ARTIFACT_MAX_BYTES in ${errorsPath}`);
-  assert.equal(
-    Number(match[1]) * 1024 * 1024,
-    MAC_UPDATE_ARCHIVE_MAX_BYTES,
-    "macOS update archive budget drifted: MAC_UPDATE_ARCHIVE_MAX_BYTES in "
-    + "apps/desktop/scripts/artifact-size-budget.cjs and MAC_UPDATE_ARTIFACT_MAX_BYTES in "
-    + "apps/desktop/src/main/services/updates/autoUpdateErrors.ts must be the same size. "
-    + "Update both.",
+  const runtimeMaxBytes = Number(match[1]) * 1024 * 1024;
+  assert.ok(
+    MAC_UPDATE_ARCHIVE_MAX_BYTES <= runtimeMaxBytes,
+    `CI macOS archive budget (${MAC_UPDATE_ARCHIVE_MAX_BYTES}) exceeds runtime Squirrel.Mac guard (${runtimeMaxBytes}).`,
   );
+  assert.equal(MAC_UPDATE_ARCHIVE_MAX_BYTES, 720 * 1024 * 1024);
+  assert.equal(WINDOWS_INSTALLER_MAX_BYTES, 820 * 1024 * 1024);
+  assert.equal(LINUX_APPIMAGE_MAX_BYTES, 900 * 1024 * 1024);
+  assert.equal(LINUX_DEB_MAX_BYTES, 820 * 1024 * 1024);
 });
 
-test("an in-budget macOS zip and Windows installer pass", () => {
+test("in-budget macOS zip, Windows installer, Linux AppImage, and Linux deb pass", () => {
   assert.deepEqual(
     findArtifactSizeViolations([
-      { name: "ADE-1.2.53-arm64.zip", size: MAC_UPDATE_ARCHIVE_MAX_BYTES },
-      { name: "ADE-1.2.53-win-x64.exe", size: WINDOWS_INSTALLER_MAX_BYTES },
+      { name: "DAEX-1.2.144-arm64.zip", size: MAC_UPDATE_ARCHIVE_MAX_BYTES },
+      { name: "DAEX-1.2.144-win-x64.exe", size: WINDOWS_INSTALLER_MAX_BYTES },
+      { name: "DAEX-1.2.144-linux-x64.AppImage", size: LINUX_APPIMAGE_MAX_BYTES },
+      { name: "DAEX-1.2.144-linux-x64.deb", size: LINUX_DEB_MAX_BYTES },
     ]),
     [],
   );
+});
+
+test("an oversized Linux deb is caught separately from the larger AppImage budget", () => {
+  const violations = findArtifactSizeViolations([
+    { name: "DAEX-1.2.144-linux-x64.deb", size: LINUX_DEB_MAX_BYTES + 1 },
+    { name: "DAEX-1.2.144-linux-x64.AppImage", size: LINUX_DEB_MAX_BYTES + 1 },
+  ]);
+  assert.equal(violations.length, 1);
+  assert.equal(violations[0].budget.id, "linux-deb");
 });
 
 test("an oversized Windows installer is a violation", () => {
@@ -180,43 +193,54 @@ test("the macOS DMG is not size-budgeted; only the updater zip is", () => {
   );
 });
 
-test("the packaged macOS bundle only ever filters in its own arch's sidecar", async () => {
+test("package.json never bundles resources/runtime (only Linux AppImage stages it in afterPack)", async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(desktopRoot, "package.json"), "utf8"));
   const runtimeEntries = [
     ...(pkg.build.extraResources ?? []),
     ...(pkg.build.mac.extraResources ?? []),
     ...(pkg.build.win.extraResources ?? []),
-  ].filter((entry) => entry?.from === "resources/runtime");
+    ...(pkg.build.linux.extraResources ?? []),
+  ].filter((entry) => entry?.from === "resources/runtime" || entry?.to === "runtime");
 
-  // A shared top-level entry is what shipped every platform's runtime to every
-  // platform; the runtime payload must stay per-platform.
-  assert.deepEqual((pkg.build.extraResources ?? []).filter((e) => e?.from === "resources/runtime"), []);
-  assert.equal(runtimeEntries.length, 2);
-  assert.deepEqual(pkg.build.mac.extraResources[0].filter, [
-    "ade-darwin-${arch}",
-    "ade-darwin-${arch}.native.tar.gz",
-  ]);
-  const winRuntime = pkg.build.win.extraResources.find((e) => e.from === "resources/runtime");
-  assert.deepEqual(winRuntime.filter, ["ade-win32-x64.exe", "ade-win32-x64.native.tar.gz"]);
+  assert.deepEqual(runtimeEntries, []);
+  // Only dist:linux still materializes and validates host runtime resources (for AppImage).
+  assert.match(pkg.scripts["dist:linux"], /materialize:runtime-resources/);
+  assert.match(pkg.scripts["dist:linux"], /validate:runtime-resources/);
+  for (const scriptName of [
+    "dist:win",
+    "dist:win:signed",
+    "dist:mac",
+    "dist:mac:dir",
+    "dist:mac:signed",
+    "dist:mac:arm64:signed",
+    "dist:mac:x64:signed",
+  ]) {
+    assert.doesNotMatch(pkg.scripts[scriptName], /materialize:runtime-resources|validate:runtime-resources|sign:mac:runtime-archives/, scriptName);
+  }
 });
 
-test("every release packaging job pins its runtime target and gates before and after the build", async () => {
-  const workflow = await fs.readFile(
+test("only build-linux-release stages resources/runtime; macOS and Windows gate artifact sizes and smoke probes standalone darwin-x64", async () => {
+  const workflow = (await fs.readFile(
     path.resolve(desktopRoot, "../../.github/workflows/release-core.yml"),
     "utf8",
-  );
+  )).replace(/\r\n/g, "\n");
 
-  assert.match(workflow, /ADE_RUNTIME_TARGET: darwin-\$\{\{ matrix\.arch \}\}/);
-  assert.match(workflow, /ADE_RUNTIME_TARGET: win32-x64/);
+  assert.match(workflow, /ADE_RUNTIME_TARGET: linux-\$\{\{ matrix\.arch \}\}/);
+  assert.doesNotMatch(workflow, /ADE_RUNTIME_TARGET: darwin-/);
+  assert.doesNotMatch(workflow, /ADE_RUNTIME_TARGET: win32-x64/);
 
-  // Only the job's own runtime artifact reaches resources/runtime.
-  assert.match(workflow, /name: ade-runtime-darwin-\$\{\{ matrix\.arch \}\}\n\s+path: apps\/desktop\/resources\/runtime/);
-  assert.match(workflow, /name: ade-runtime-win32-x64\n\s+path: apps\/desktop\/resources\/runtime/);
+  // Only Linux downloads its own runtime artifact into resources/runtime (for AppImage).
+  assert.match(workflow, /name: ade-runtime-linux-\$\{\{ matrix\.arch \}\}\n\s+path: apps\/desktop\/resources\/runtime/);
+  assert.doesNotMatch(workflow, /name: ade-runtime-darwin-\$\{\{ matrix\.arch \}\}\n\s+path: apps\/desktop\/resources\/runtime/);
+  assert.doesNotMatch(workflow, /name: ade-runtime-win32-x64\n\s+path: apps\/desktop\/resources\/runtime/);
   assert.doesNotMatch(workflow, /pattern: ade-runtime-\*\n\s+path: apps\/desktop\/resources\/runtime/);
 
+  // smoke-mac-x64 probes the standalone darwin-x64 runtime artifact, not Contents/Resources/runtime/.
+  assert.match(workflow, /name: ade-runtime-darwin-x64\n\s+path: \$\{\{ runner\.temp \}\}\/ade-runtime-darwin-x64/);
+  assert.doesNotMatch(workflow, /Contents\/Resources\/runtime\/ade-darwin-x64/);
+
   for (const gate of [
-    /Gate runtime resources to darwin-\$\{\{ matrix\.arch \}\}[\s\S]*?npm run assert:runtime-target/,
-    /Gate runtime resources to win32-x64[\s\S]*?npm run assert:runtime-target/,
+    /Gate runtime resources to linux-\$\{\{ matrix\.arch \}\}[\s\S]*?npm run assert:runtime-target/,
     /Enforce macOS update artifact size budget[\s\S]*?npm run assert:artifact-size/,
     /Enforce Windows installer size budget[\s\S]*?npm run assert:artifact-size/,
   ]) {
@@ -233,10 +257,10 @@ test("every release packaging job pins its runtime target and gates before and a
 });
 
 test("the standalone runtime proof bundle still stages all five targets, outside the desktop bundle", async () => {
-  const workflow = await fs.readFile(
+  const workflow = (await fs.readFile(
     path.resolve(desktopRoot, "../../.github/workflows/release-core.yml"),
     "utf8",
-  );
+  )).replace(/\r\n/g, "\n");
   assert.match(workflow, /pattern: ade-runtime-\*\n\s+path: \$\{\{ runner\.temp \}\}\/ade-runtime-all/);
   assert.match(workflow, /ADE_RUNTIME_PROOF_DIR: \$\{\{ runner\.temp \}\}\/ade-runtime-all/);
   for (const target of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"]) {

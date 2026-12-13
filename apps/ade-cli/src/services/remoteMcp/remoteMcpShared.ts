@@ -14,6 +14,7 @@ import { getMachineAccountStores } from "../account/machineAccountStores";
 import { accountMachineDisplayName } from "../../../../desktop/src/shared/accountDirectory";
 import { createRemoteMcpService, type RemoteMcpService } from "./remoteMcpService";
 import { remoteMcpAdeVersion } from "./remoteMcpAccount";
+import { configureMcpEventHubStorage } from "./remoteMcpEventHub";
 
 /**
  * The machine's one ADE MCP service. Machine-level like the relay
@@ -47,6 +48,7 @@ export function getSharedRemoteMcpService(logger?: RemoteMcpLogger): RemoteMcpSe
   if (logger && !machineLogger) machineLogger = logger;
   const layout = resolveMachineAdeLayout();
   if (shared && shared.home === layout.adeDir) return shared.service;
+  configureMcpEventHubStorage(path.join(layout.adeDir, "remote-mcp", "events.json"), forwardingLogger);
   const registry = new ProjectRegistry(layout);
   const accountAuth = () => getSharedAccountAuthService({ secretsDir: layout.secretsDir });
   const { settings, vault } = getMachineAccountStores(storeLogger);

@@ -15,15 +15,17 @@ import {
 } from "../../../../../ade-cli/src/lib/releaseAssets";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
+import { captureError } from "../../../shared/sentry/capture";
 
 /**
- * Desktop bundles ship only their own build's runtime sidecar, so a
- * mac desktop provisioning a Linux box (or a Windows desktop provisioning a
- * mac) has no local copy of the runtime it needs to upload over SSH. Every
- * release publishes all five targets as stable-named assets, so we fetch the
- * missing sidecar for *this desktop's exact version* -- never `latest`, so the
- * remote can never skew ahead of or behind the desktop that installed it --
- * verify it against that release's SHA256SUMS, and cache it per version.
+ * macOS, Windows, and Linux `.deb` desktop installers do not bundle
+ * `Resources/runtime/` (only Linux AppImage still bundles its local host
+ * runtime, and local dev builds may stage `resources/runtime/`). Every release
+ * publishes all five targets as standalone assets, so remote SSH bootstrap
+ * fetches the missing sidecar for *this desktop's exact version* -- never
+ * `latest`, so the remote can never skew ahead of or behind the desktop that
+ * installed it -- verifies it against that release's SHA256SUMS, and caches it
+ * per version.
  */
 
 export type RemoteSidecarSource = "bundled" | "cache" | "release";
@@ -112,6 +114,42 @@ async function readCachedSidecars(
   return null;
 }
 
+const TOLERABLE_FS_ERROR_CODES = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
+
+function fsErrorCode(error: unknown): string {
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim()) return code.trim().toUpperCase();
+  }
+  return "UNKNOWN";
+}
+
+function isTolerableSidecarFsError(error: unknown): boolean {
+  return TOLERABLE_FS_ERROR_CODES.has(fsErrorCode(error));
+}
+
+function captureUnexpectedSidecarError(
+  error: unknown,
+  stage: string,
+  options: { archLabel?: string; level?: "warning" | "error"; handled?: boolean } = {},
+): void {
+  const code = fsErrorCode(error);
+  // Build a path-free message so user home/cache paths never leak into Sentry.
+  const scrubbed = new Error(`remote_runtime.sidecar_${stage} failed (${code})`);
+  if (error instanceof Error && error.stack) scrubbed.stack = error.stack;
+  captureError(scrubbed, {
+    tags: {
+      area: "remote_runtime",
+      stage: `sidecar_${stage}`,
+      error_code: code,
+      ...(options.archLabel ? { arch: options.archLabel } : {}),
+    },
+    fingerprint: ["remote_runtime", `sidecar_${stage}`, code],
+    level: options.level ?? "warning",
+    handled: options.handled ?? true,
+  });
+}
+
 /**
  * Drop sidecar caches for every version except `keepTag`. Best effort: a
  * locked or vanished directory just leaves the bytes on disk for next time.
@@ -122,11 +160,20 @@ async function collectSidecarGarbage(cacheRoot: string, keepTag: string): Promis
     entries = (await fsp.readdir(cacheRoot, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && entry.name !== keepTag)
       .map((entry) => entry.name);
-  } catch {
+  } catch (error) {
+    if (!isTolerableSidecarFsError(error)) {
+      captureUnexpectedSidecarError(error, "gc_readdir");
+    }
     return;
   }
   for (const entry of entries) {
-    await fsp.rm(path.join(cacheRoot, entry), { recursive: true, force: true }).catch(() => undefined);
+    try {
+      await fsp.rm(path.join(cacheRoot, entry), { recursive: true, force: true });
+    } catch (error) {
+      if (!isTolerableSidecarFsError(error)) {
+        captureUnexpectedSidecarError(error, "gc_rm");
+      }
+    }
   }
 }
 
@@ -146,9 +193,10 @@ function fetchErrorFor(args: {
   }
   const detail = error instanceof Error ? error.message : String(error);
   return new RemoteSidecarFetchError(
-    `${BRAND.NAME} could not download the ${archLabel} runtime it needs to install on this machine.\n`
+    `First-time remote setup requires an internet connection to download the ${archLabel} ${BRAND.NAME} runtime.\n`
+    + `${BRAND.NAME} could not download the ${archLabel} runtime it needs to install on this machine.\n`
     + `Tried ${url} (${detail}).\n`
-    + `Check this computer's network access to github.com, or run "ade brain update" on the remote machine and reconnect.`,
+    + `Connect this computer to the internet (github.com) and try again, or run "ade brain update" on the remote machine and reconnect.`,
     { kind: "network", url },
   );
 }
@@ -210,7 +258,16 @@ async function promoteStagedSidecars(args: {
     // A half-written directory from an interrupted run (or a Windows file lock
     // that has since cleared) must not wedge every future fetch.
     await fsp.rm(args.cacheDir, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rename(args.stagingDir, args.cacheDir);
+    try {
+      await fsp.rename(args.stagingDir, args.cacheDir);
+    } catch (renameError) {
+      captureUnexpectedSidecarError(renameError, "promote", {
+        archLabel: args.archLabel,
+        level: "error",
+        handled: false,
+      });
+      throw renameError;
+    }
   }
   const cached = await readCachedSidecars(args.cacheDir, args.archLabel);
   if (!cached) {
@@ -316,7 +373,11 @@ export async function resolveRemoteRuntimeSidecars(
     void collectSidecarGarbage(cacheRoot, tag);
     return { binaryPath: promoted.binaryPath, nativeDepsPath: promoted.nativeDepsPath, source: "release" };
   } finally {
-    await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    await fsp.rm(stagingDir, { recursive: true, force: true }).catch((error) => {
+      if (!isTolerableSidecarFsError(error)) {
+        captureUnexpectedSidecarError(error, "cleanup_staging", { archLabel: args.archLabel });
+      }
+    });
   }
 }
 

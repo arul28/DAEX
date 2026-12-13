@@ -63,6 +63,7 @@ export function createRemoteTargetGate(deps: {
       if (isDisconnected) disconnected.add(targetId);
       if (
         isDisconnected
+        || connection.cloudResting === true
         || (connection.state === "error" && connection.recovery != null)
         || (connection.state === "connecting" && wasOffline.has(targetId))
       ) {

@@ -237,6 +237,7 @@ export function UsageLimitsBand({
                   theme={theme}
                   nowMs={nowMs}
                   reducedMotion={reducedMotion}
+                  revealOnMount={expandedProvider === provider}
                   onDismissStatus={() => dismissStatus(provider)}
                   onRefresh={refreshNow}
                   onNavigate={onNavigate}

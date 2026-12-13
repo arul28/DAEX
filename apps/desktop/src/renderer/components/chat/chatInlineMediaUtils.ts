@@ -1,4 +1,5 @@
 import { AUDIO_EXTS, extensionOf, IMAGE_EXTS, VIDEO_EXTS } from "../files/v2/viewerRegistry";
+import { attachmentMediaType } from "../../../shared/attachmentMedia";
 
 export const INLINE_IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 export const INLINE_AUDIO_MAX_BYTES = 100 * 1024 * 1024;
@@ -30,19 +31,18 @@ export function isInlineAudioAttachment(path: string, mimeType?: string): boolea
     || (mediaExtension(path) === "webm" && mimeType?.toLowerCase().startsWith("audio/") === true);
 }
 
-const INLINE_MEDIA_MIMES: Record<string, string> = {
+const INLINE_IMAGE_MIMES: Record<string, string> = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
   bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon", svg: "image/svg+xml",
-  mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", aac: "audio/aac", flac: "audio/flac",
-  ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg", weba: "audio/webm",
-  webm: "video/webm", mp4: "video/mp4", mov: "video/quicktime", m4v: "video/mp4", ogv: "video/ogg",
-  avi: "video/x-msvideo", mkv: "video/x-matroska",
 };
 
-/** Return a browser MIME type for a local media path. */
+/** Return a browser MIME type for a local media path. Audio and video use the shared attachment table. */
 export function inlineMediaMime(path: string, mimeType?: string): string {
   if (mimeType?.trim() && /^(?:audio|video|image)\//i.test(mimeType)) return mimeType;
-  return INLINE_MEDIA_MIMES[mediaExtension(path)] ?? "application/octet-stream";
+  const image = INLINE_IMAGE_MIMES[mediaExtension(path)];
+  if (image) return image;
+  const media = attachmentMediaType(path.split(/[?#]/, 1)[0] ?? path);
+  return media && media !== "application/pdf" ? media : "application/octet-stream";
 }
 
 /** Return the final path segment for a media label. */

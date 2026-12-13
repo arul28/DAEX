@@ -1,6 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowRight, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import { CLERK_CAPTCHA_ELEMENT_ID } from "../../webclient/account/clerkCaptcha";
+import {
+  androidChromeIntentUrl,
+  IN_APP_BROWSER_GOOGLE_HINT,
+  isAndroidUserAgent,
+  isEmbeddedInAppBrowser,
+} from "../../webclient/account/inAppBrowser";
 import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
@@ -69,9 +75,15 @@ export function ClerkSignInPanel({
   const { step, environment, error, busy } = flow;
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
+  const [copiedLink, setCopiedLink] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const codeInputRef = useRef<HTMLInputElement | null>(null);
   const codeKey = step.kind === "code" ? step.attemptId : null;
   const resendLeft = useCountdown(RESEND_COOLDOWN_SEC, step.kind === "code" ? `${step.attemptId}:${step.sends}` : null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (step.kind === "unavailable") onUnavailable();
@@ -86,6 +98,46 @@ export function ClerkSignInPanel({
 
   const anyBusy = busy !== null;
   const providers = PROVIDER_ORDER.filter((strategy) => environment?.socialStrategies.includes(strategy));
+  const inAppBrowser = isEmbeddedInAppBrowser();
+  const showInAppGoogleHint = inAppBrowser && providers.includes("oauth_google");
+  const chromeIntentUrl = showInAppGoogleHint && isAndroidUserAgent() && typeof window !== "undefined"
+    ? androidChromeIntentUrl(window.location.href)
+    : null;
+
+  const onCopyLink = () => {
+    if (typeof window === "undefined") return;
+    noteWebClientHumanInteraction();
+    const href = window.location.href;
+    const markCopied = () => {
+      setCopiedLink(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedLink(false);
+      }, 2_000);
+    };
+    const fallbackCopy = () => {
+      try {
+        const input = document.createElement("textarea");
+        input.value = href;
+        input.setAttribute("readonly", "");
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        input.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(input);
+        if (ok) markCopied();
+      } catch {
+        // Clipboard unavailable in this webview.
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(href).then(markCopied, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  };
 
   const onSubmitEmail = (event: FormEvent) => {
     event.preventDefault();
@@ -188,22 +240,41 @@ export function ClerkSignInPanel({
       <div className="ade-clerk-stack">
         {providers.length > 0 ? (
           <div className="ade-clerk-providers">
-            {providers.map((strategy) => (
-              <button
-                key={strategy}
-                type="button"
-                className="ade-glass-secondary ade-clerk-provider"
-                disabled={anyBusy}
-                onClick={() => { noteWebClientHumanInteraction(); void flow.continueWithProvider(strategy); }}
-              >
-                {busy === `oauth_${strategy}` ? (
-                  <CircleNotch size={16} weight="bold" className="animate-spin" />
-                ) : (
-                  <ProviderIcon strategy={strategy} />
-                )}
-                Continue with {PROVIDER_LABEL[strategy]}
+            {providers.map((strategy) => {
+              const googleBlocked = inAppBrowser && strategy === "oauth_google";
+              return (
+                <button
+                  key={strategy}
+                  type="button"
+                  className="ade-glass-secondary ade-clerk-provider"
+                  disabled={anyBusy || googleBlocked}
+                  aria-describedby={googleBlocked ? "ade-clerk-in-app-hint" : undefined}
+                  onClick={() => { noteWebClientHumanInteraction(); void flow.continueWithProvider(strategy); }}
+                >
+                  {busy === `oauth_${strategy}` ? (
+                    <CircleNotch size={16} weight="bold" className="animate-spin" />
+                  ) : (
+                    <ProviderIcon strategy={strategy} />
+                  )}
+                  Continue with {PROVIDER_LABEL[strategy]}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+        {showInAppGoogleHint ? (
+          <div id="ade-clerk-in-app-hint" className="ade-clerk-in-app-hint" role="note" data-ph-unmask>
+            <p>{IN_APP_BROWSER_GOOGLE_HINT}</p>
+            <div className="ade-clerk-in-app-actions">
+              <button type="button" className="ade-glass-link" onClick={onCopyLink}>
+                {copiedLink ? "Link copied" : "Copy link"}
               </button>
-            ))}
+              {chromeIntentUrl ? (
+                <a className="ade-glass-link" href={chromeIntentUrl}>
+                  Open in Chrome
+                </a>
+              ) : null}
+            </div>
           </div>
         ) : null}
         {environment?.emailCodeEnabled ? (

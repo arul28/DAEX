@@ -32,6 +32,12 @@ export type AgentCliWakeDeps = {
   messageSession: (args: AgentChatMessageSessionArgs, options?: { trustedSpawnCompletion?: boolean }) => Promise<unknown>;
   /** Reopen a resumed CLI child's card on its parent. */
   notifyParentOfCliChildSpawn: (terminalSessionId: string, options: { resumed: true }) => void;
+  /**
+   * Throws a held error (`isHeldForChatMove`) while the CLI's move to another
+   * machine is being sent, or once it continues there: a parent's wake typed
+   * here then reaches the copy the move left, not the one that goes.
+   */
+  assertNotHeldForMove?: (sessionId: string) => void;
   isDisposed: () => boolean;
 };
 
@@ -64,7 +70,12 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     );
   };
 
-  const typeWakeIntoAgentCli = async (sessionId: string, text: string): Promise<"delivered" | "deferred"> => {
+  /** `beforeTyping`: last check, right before the text is typed; it throws to refuse. */
+  const typeWakeIntoAgentCli = async (
+    sessionId: string,
+    text: string,
+    beforeTyping?: () => void,
+  ): Promise<"delivered" | "deferred"> => {
     if (sessionService.get(sessionId)?.archivedAt) {
       throw new Error(`Terminal session '${sessionId}' is archived, so it cannot be woken.`);
     }
@@ -72,6 +83,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     // Checked again here, inside the per-CLI queue: an earlier wake may have
     // just started a turn.
     if (!ptyService || ptyService.canTakeTypedMessage(sessionId) !== true) return "deferred";
+    beforeTyping?.();
     try {
       const sent = await ptyService.sendToSession({ sessionId, text });
       // sendToSession relaunches an ended CLI, as for scheduled work; its own
@@ -105,6 +117,24 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
 
   const cliWakeFlights = new Map<string, Promise<"delivered" | "deferred">>();
 
+  /** Types a wake into a tracked agent CLI, one at a time per CLI, so two never land in one turn. */
+  const typeWakeInTurn = async (
+    sessionId: string,
+    text: string,
+    beforeTyping?: () => void,
+  ): Promise<"delivered" | "deferred"> => {
+    const previous = cliWakeFlights.get(sessionId) ?? Promise.resolve("delivered" as const);
+    const flight = previous
+      .catch(() => "deferred" as const)
+      .then(() => typeWakeIntoAgentCli(sessionId, text, beforeTyping));
+    cliWakeFlights.set(sessionId, flight);
+    try {
+      return await flight;
+    } finally {
+      if (cliWakeFlights.get(sessionId) === flight) cliWakeFlights.delete(sessionId);
+    }
+  };
+
   /**
    * Deliver a wake ADE wrote (a finished wait, a subagent's report, a queued
    * prompt) to the session it is for. An agent chat takes it as a message. A
@@ -121,33 +151,38 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
       await deps.messageSession(args, options);
       return "delivered";
     }
-    const previous = cliWakeFlights.get(sessionId) ?? Promise.resolve("delivered" as const);
-    const flight = previous
-      .catch(() => "deferred" as const)
-      .then(() => typeWakeIntoAgentCli(sessionId, args.text));
-    cliWakeFlights.set(sessionId, flight);
-    try {
-      return await flight;
-    } finally {
-      if (cliWakeFlights.get(sessionId) === flight) cliWakeFlights.delete(sessionId);
-    }
+    return await typeWakeInTurn(sessionId, args.text);
   };
 
   /**
    * Wake a tracked agent CLI parent with a subagent's report, retrying until
-   * the CLI reaches a turn boundary. Gives up after a day, when the CLI is
-   * gone, or when the service shuts down. Nothing here is durable: like a
-   * chat parent's held wake, a brain restart drops it, and never repeats it.
+   * the CLI reaches a turn boundary. Gives up after a day, or at `giveUpAt`
+   * when that is sooner (the sender's own deadline), when the CLI is gone, or
+   * when the service shuts down. Throws a held error (`isHeldForChatMove`)
+   * instead of typing once the CLI's move is being sent or it continues on
+   * another machine: the caller holds or passes it on. Nothing here is
+   * durable: like a chat parent's held wake, a brain restart drops it, and
+   * never repeats it.
    */
-  const wakeAgentCliParent = async (parentSessionId: string, text: string): Promise<void> => {
-    const giveUpAt = Date.now() + CLI_PARENT_WAKE_GIVE_UP_MS;
+  const wakeAgentCliParent = async (
+    parentSessionId: string,
+    text: string,
+    options: { giveUpAt?: number | null } = {},
+  ): Promise<void> => {
+    const sessionId = parentSessionId.trim();
+    const giveUpAt = Math.min(Date.now() + CLI_PARENT_WAKE_GIVE_UP_MS, options.giveUpAt ?? Number.POSITIVE_INFINITY);
+    const gaveUp = (): Error => new Error(`Agent CLI session '${sessionId}' did not reach a turn boundary in time.`);
+    // Checked right before anything is typed: the wake can wait at the CLI's
+    // prompt past its deadline, or into a move that started meanwhile.
+    const beforeTyping = (): void => {
+      if (Date.now() >= giveUpAt) throw gaveUp();
+      deps.assertNotHeldForMove?.(sessionId);
+    };
     for (;;) {
       if (deps.isDisposed()) throw new Error("Chat service is shutting down.");
-      if (!deps.isTrackedAgentCliSession(parentSessionId)) throw new Error("Parent session was deleted.");
-      if (await deliverWakeToSession({ sessionId: parentSessionId, kind: "wake", text }) === "delivered") return;
-      if (Date.now() >= giveUpAt) {
-        throw new Error(`Agent CLI session '${parentSessionId}' did not reach a turn boundary within a day.`);
-      }
+      if (!deps.isTrackedAgentCliSession(sessionId)) throw new Error("Parent session was deleted.");
+      if (await typeWakeInTurn(sessionId, text, beforeTyping) === "delivered") return;
+      if (Date.now() >= giveUpAt) throw gaveUp();
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, CLI_PARENT_WAKE_RETRY_MS);
         timer.unref?.();

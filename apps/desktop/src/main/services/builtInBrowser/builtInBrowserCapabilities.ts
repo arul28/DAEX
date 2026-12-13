@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePathWithinRoot } from "../shared/utils";
@@ -13,7 +14,8 @@ import type {
   BuiltInBrowserNetworkLogEntry,
   BuiltInBrowserRecordingFps,
 } from "../../../shared/types";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { isPathInside } from "../shared/pathCompare";
 
 /**
  * Pure helpers behind the browser capability surface (zoom, the opt-in full
@@ -144,43 +146,51 @@ function stringifyHeaderValue(value: unknown): string {
   return String(value);
 }
 
-/** Bounded per-tab request log. Oldest entries fall off the front. */
+/** Bounded per-tab request log with O(1) push/upsert/lookup. Oldest entries fall off the front. */
 export function createBuiltInBrowserNetworkLog(
   capacity = BUILT_IN_BROWSER_NETWORK_LOG_CAPACITY,
 ) {
-  let entries: BuiltInBrowserNetworkLogEntry[] = [];
+  const cap = Math.max(1, Math.floor(capacity));
+  const entries = new Map<string, BuiltInBrowserNetworkLogEntry>();
   let droppedCount = 0;
   return {
     get size(): number {
-      return entries.length;
+      return entries.size;
     },
     get droppedCount(): number {
       return droppedCount;
     },
     push(entry: BuiltInBrowserNetworkLogEntry): void {
-      entries.push(entry);
-      if (entries.length > capacity) {
-        droppedCount += entries.length - capacity;
-        entries = entries.slice(-capacity);
+      if (entries.has(entry.id)) {
+        entries.delete(entry.id);
+      }
+      entries.set(entry.id, entry);
+      while (entries.size > cap) {
+        const oldest = entries.keys().next();
+        if (oldest.done) break;
+        entries.delete(oldest.value);
+        droppedCount += 1;
       }
     },
     /** Updates an existing entry in place, or appends when it is new. */
     upsert(entry: BuiltInBrowserNetworkLogEntry): void {
-      const index = entries.findIndex((existing) => existing.id === entry.id);
-      if (index >= 0) {
-        entries[index] = entry;
+      if (entries.has(entry.id)) {
+        entries.set(entry.id, entry);
         return;
       }
       this.push(entry);
     },
+    recordDropped(count = 1): void {
+      if (count > 0) droppedCount += Math.floor(count);
+    },
     find(id: string): BuiltInBrowserNetworkLogEntry | null {
-      return entries.find((entry) => entry.id === id) ?? null;
+      return entries.get(id) ?? null;
     },
     list(): BuiltInBrowserNetworkLogEntry[] {
-      return [...entries];
+      return [...entries.values()];
     },
     clear(): void {
-      entries = [];
+      entries.clear();
       droppedCount = 0;
     },
   };
@@ -386,6 +396,32 @@ export function builtInBrowserUploadRoots(args: {
  *
  * Returns the resolved real paths, which are what CDP is handed.
  */
+function realpathOrSelf(candidate: string): string {
+  try {
+    return realpathSync.native(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
+function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readonly string[]): boolean {
+  const segments = resolvedPath.split(/[/\\]+/).filter(Boolean).map((segment) => segment.toLowerCase());
+  const adeDirLower = new Set(ADE_DIR_NAMES.map((name) => name.toLowerCase()));
+  for (let i = 0; i + 1 < segments.length; i += 1) {
+    if (adeDirLower.has(segments[i]!) && segments[i + 1] === "secrets") {
+      return true;
+    }
+  }
+  for (const root of normalizedRoots) {
+    const canonicalRoot = realpathOrSelf(root);
+    for (const adeDirName of ADE_DIR_NAMES) {
+      const secretsDir = realpathOrSelf(path.join(canonicalRoot, adeDirName, "secrets"));
+      if (isPathInside(resolvedPath, secretsDir)) return true;
+    }
+  }
+  return false;
+}
+
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
@@ -409,8 +445,15 @@ export function resolveBuiltInBrowserUploadPaths(
       try {
         // `allowMissing` keeps the "not a readable file" error at the caller,
         // where it names the path; a missing root just fails this root.
-        return resolvePathWithinRoot(root, candidate, { allowMissing: true });
-      } catch {
+        const resolved = resolvePathWithinRoot(root, candidate, { allowMissing: true });
+        if (isDeniedBrowserUploadPath(resolved, normalizedRoots)) {
+          throw new Error(`Browser upload path is in a protected secrets directory: ${resolved}`);
+        }
+        return resolved;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("protected secrets directory")) {
+          throw error;
+        }
         // Outside this root (or the root does not exist) — try the next one.
       }
     }

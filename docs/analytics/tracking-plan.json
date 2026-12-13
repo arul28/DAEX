@@ -8,6 +8,8 @@
       "interactive",
       "is_internal",
       "app_version",
+      "shell_version",
+      "layer_applied",
       "runtime_mode",
       "platform",
       "arch",
@@ -17,6 +19,7 @@
       "machine_id",
       "project_id",
       "session_id",
+      "$session_id",
       "first_open"
     ],
     "ios": [
@@ -38,7 +41,8 @@
       "$referring_domain",
       "utm_source",
       "utm_medium",
-      "utm_campaign"
+      "utm_campaign",
+      "$session_id"
     ]
   },
   "events": [
@@ -137,7 +141,7 @@
       ],
       "owner": "apps/desktop/src/main/services/analytics/featureProductAnalytics.ts",
       "source": "desktop_policy",
-      "purpose": "A product decision or mutation with an allowlisted feature/action/outcome; the main feature-adoption event (also the account_sign_in funnel). The hosted web client's way in, before any computer connects, comes from the browser itself (apps/desktop/src/renderer/webclient/preConnectAnalytics.ts): feature onboarding, action web_gate_viewed, web_signed_in, web_no_machine, web_machine_picked or web_cloud_started, source web_pre_connect, signed_in. Machine membership (feature connections): machine_removed, machine_forgotten (Forget hides a computer, it stays signed in), machine_unforgotten (Show again) and this_computer_removed (Sign out and remove on this computer), each completed | failed and deduped per outcome per hour; feature account, action signed_out_removed (completed): a computer removed from the account signed itself out. Never a machine key, a name or an account id. Scouts (feature cto, from the brain): scout_hosted (started, automatic, once a day: this computer hosts a scout) and scout_ask (completed, mode automatic from an agent or manual from a terminal, once an hour per mode); never the scout, its name, project or model, the question or the asker. New-chat page (feature work, from the renderer, once a day per value): project_page_layout (layout_focus | layout_top | layout_bottom) and project_widget_added (pw_<widget type>); never a project, machine, lane or widget setting. Automatic update deferrals (feature updates, mode automatic, once per outcome every four hours): auto_apply_deferred and install_on_quit_deferred with closed defer_* outcomes (defer_os_active, defer_runtime_busy, defer_unsaved_editors, defer_voice_dictation, defer_recording, defer_remote_interaction, defer_scheduled_work, defer_power_event, defer_safety_check, defer_agents_running, defer_work_unknown).",
+      "purpose": "A product decision or mutation with an allowlisted feature/action/outcome; the main feature-adoption event (also the account_sign_in funnel). The hosted web client's way in, before any computer connects, comes from the browser itself (apps/desktop/src/renderer/webclient/preConnectAnalytics.ts): feature onboarding, action web_gate_viewed, web_signed_in, web_no_machine, web_machine_picked or web_cloud_started, source web_pre_connect, signed_in. Onboarding and activation flows: provider_setup (feature onboarding: shown | completed | failed with provider and coarse reason/error_code, never prompts or keys), cloud_computer_create (feature connections: started | failed with coarse reason/error_code), and free_plan_github_connect (feature onboarding: started | returned | failed with coarse reason from the free-plan hold flow). Machine membership (feature connections): machine_removed, machine_forgotten (Forget hides a computer, it stays signed in), machine_unforgotten (Show again) and this_computer_removed (Sign out and remove on this computer), each completed | failed and deduped per outcome per hour; feature account, action signed_out_removed (completed): a computer removed from the account signed itself out. Never a machine key, a name or an account id. Scouts (feature cto, from the brain): scout_hosted (started, automatic, once a day: this computer hosts a scout) and scout_ask (completed, mode automatic from an agent or manual from a terminal, once an hour per mode); never the scout, its name, project or model, the question or the asker. New-chat page (feature work, from the renderer, once a day per value): project_page_layout (layout_focus | layout_top | layout_bottom) and project_widget_added (pw_<widget type>); never a project, machine, lane or widget setting. Automatic update deferrals (feature updates, mode automatic, once per outcome every four hours): auto_apply_deferred and install_on_quit_deferred with closed defer_* outcomes (defer_os_active, defer_runtime_busy, defer_unsaved_editors, defer_voice_dictation, defer_recording, defer_remote_interaction, defer_scheduled_work, defer_power_event, defer_safety_check, defer_agents_running, defer_work_unknown). Rollout & crash-referee safety (feature updates): crash_referee (mode automatic: crash_strike | quarantined | rolled_back | rollback_failed), update_blocked (mode automatic, 4h dedupe: revoked | halted), account_track_switch (mode manual: to_stable | to_beta), brain_quiet_auto_update (mode automatic, 4h dedupe: completed | failed | skipped_compat | skipped_halted | skipped_revoked), canary_fleet_update (mode manual, renderer, 1h dedupe: completed | canary_failed | canary_timeout | cancelled; canary-first Update all of two or more other machines), brain_kickstart_restart (mode automatic, 1h dedupe: completed | fallback | failed), automatic_whats_new (mode automatic|manual, 1h dedupe: suppressed | opened | dismissed), ui_origin_migration (mode automatic, 24h dedupe: migrated | fresh_profile | failed | timed_out), layer_boot_fallback (mode automatic, 1h dedupe: to_previous_good | to_builtin | fallback), layer_quarantined (mode automatic, 1h dedupe: pre_window_boot_failure | boot_exception | native_crash | quarantined), and macOS/Windows fast signed-layer updates (desktop | cli, 1h dedupe): layer_staged (mode automatic: renderer_only | desktop_and_brain | brain_only), layer_applied (mode automatic|manual: renderer_only | desktop_and_brain | brain_only), layer_fallback_to_full (gate_rejected | download_failed | verify_failed | stage_failed | apply_failed) and layer_reverted (mode automatic: revoked | halted); never versions, layer IDs or URLs. Team board (feature work, from the renderer, once a day per kind): team_board_opened (team_antigravity | team_claude); never the team, chat, member or post.",
       "properties": [
         "feature",
         "action",
@@ -149,6 +153,8 @@
         "duration_bucket",
         "connection_state",
         "error_kind",
+        "reason",
+        "error_code",
         "bytes_freed",
         "files_compressed",
         "count_bucket",
@@ -738,7 +744,7 @@
       ],
       "owner": "apps/web/src/lib/marketingAnalytics.ts",
       "source": "marketing",
-      "purpose": "A call to action was clicked (downloads, get started). cloud_signup is the home page's primary button (hero, footer: the last screen) to sign-up in the web app, from the first site deploy after 2026-11-30; download_on_iphone and download_on_android are the Download button on a phone, which opens the phone dialog (position phone_dialog for its choices). download_for_ios opens the /ios page (from the first site deploy after 2026-12-07; before, it opened TestFlight); on that page (position ios_page), download_ios_app_store opens the App Store and join_ios_beta opens DAEX Beta on TestFlight.",
+      "purpose": "A call to action was clicked (downloads, get started). cloud_signup is the home page's primary button (hero, footer: the last screen) to sign-up in the web app, from the first site deploy after 2026-11-30; download_on_iphone and download_on_android are the Download button on a phone, which opens the phone dialog (position phone_dialog for its choices). download_for_ios opens the /ios page (from the first site deploy after 2026-12-07; before, it opened TestFlight); on that page (position ios_page), download_ios_app_store opens the App Store and join_ios_beta opens DAEX Beta on TestFlight. From the light home page redesign (2026-12): cta_label plus position names each button on its own. Hero on a computer: download_for_mac / download_for_windows / download_for_linux and open_web_client (position hero); hero on a phone: download_for_ios, open_web_client, copy_desktop_link (copies the site link) and email_desktop_link (opens a mailto with it) (position hero); ios_spotlight is the announcement strip above the header (position navbar); cloud_signup also shows in the home page's cloud section (position home_cloud), its last band (position home_final) and /pricing's last band (position pricing_page); home_final is the last band (download_for_*, open_web_client, cloud_signup, view_pricing). The product pages the header menu opens (/desktop, /web, /cloud, /ios-apps, /models, /scouts, /testing, /prs; page views product_desktop, product_web, product_cloud, product_ios_apps, product_models, product_scouts, product_testing, product_prs) use position product_page for their header and last-band buttons; the announcement strip (ios_spotlight) opens /ios-apps.",
       "properties": [
         "action",
         "cta_label",
@@ -794,12 +800,16 @@
       ],
       "owner": "apps/account-directory/src/signupAnalytics.ts",
       "source": "server",
-      "purpose": "A new DAEX account, from Clerk's user.created webhook. Mirrors Clerk (the source of truth for accounts); reconciled weekly by scripts/analytics/reconcile-signups.mjs (backfills read unknown for signup_surface, signup_source and signup_entry). signup_surface (desktop, ios, web_client, site, cli, unknown), signup_source (first touch: google, bing, chatgpt, perplexity, claude, producthunt, github, x, reddit, hn, youtube, linkedin, direct, other, unknown) and signup_entry (site_cloud_cta, unknown) are the client's suggestion in Clerk unsafe_metadata, kept only as values of the server's closed lists.",
+      "purpose": "A new DAEX account, from Clerk's user.created webhook. Mirrors Clerk (the source of truth for accounts); reconciled weekly by scripts/analytics/reconcile-signups.mjs (backfills read unknown for signup_surface, signup_source and signup_entry). signup_surface (desktop, ios, web_client, site, cli, unknown), signup_source (first touch: google, bing, chatgpt, perplexity, claude, producthunt, github, x, reddit, hn, youtube, linkedin, direct, other, unknown) and signup_entry (site_cloud_cta, unknown) are the client's suggestion in Clerk unsafe_metadata, kept only as values of the server's closed lists. signup_campaign (an ad campaign slug from the landing's ?daex_src= or utm_campaign, e.g. free-machines-ad) and first_utm_source, first_utm_medium, first_utm_campaign come from the same metadata and are kept only as lowercase [a-z0-9-] slugs of at most 64 characters; absent otherwise.",
       "properties": [
         "signup_method",
         "signup_surface",
         "signup_source",
         "signup_entry",
+        "signup_campaign",
+        "first_utm_source",
+        "first_utm_medium",
+        "first_utm_campaign",
         "client",
         "interactive",
         "is_internal"
@@ -987,7 +997,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A server-side update rollout, kill-switch, account-wide track switch, or DAEX Cloud safe-return / rollback lifecycle event (track_changed, ring_assigned, ring_removed, release_pinned, release_unpinned, ring_promoted, release_revoked, release_unrevoked, rollout_halted, rollout_resumed, cloud_returned_to_stable, cloud_return_held, cloud_boot_unhealthy, cloud_rollback_blocked, cloud_rolled_back, cloud_rollback_failed). Closed values only; never emails, notes, or free-form messages.",
+      "purpose": "A server-side update rollout, kill-switch, account-wide track switch, or DAEX Cloud safe-return / rollback lifecycle event (track_changed, ring_assigned, ring_removed, release_pinned, release_unpinned, ring_promoted, release_revoked, release_unrevoked, rollout_halted, rollout_resumed, layer_offer_set, layer_offer_cleared, auto_brake_triggered, auto_promoted, cloud_returned_to_stable, cloud_return_held, cloud_boot_unhealthy, cloud_rollback_blocked, cloud_rolled_back, cloud_rollback_failed). Closed values only; never emails, notes, or free-form messages.",
       "properties": [
         "client",
         "action",
@@ -1002,11 +1012,13 @@
       "platforms": [
         "desktop",
         "runtime",
-        "ios"
+        "web",
+        "ios",
+        "server"
       ],
       "owner": "apps/desktop/src/main/services/analytics/productAnalyticsService.ts",
       "source": "system",
-      "purpose": "PostHog identify: merges an install's anonymous id into the account's hashed id after sign-in.",
+      "purpose": "PostHog identify: merges a client's anonymous id (desktop, iOS, hosted web client, or marketing site anonymous id carried via ?daex_aid=) into the account's hashed id (ade_user_<hash>) after sign-in or sign-up.",
       "properties": [
         "$anon_distinct_id",
         "$set.clerk_user_id",

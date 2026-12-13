@@ -20,6 +20,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { resolveVerifiedWorkerSpawnArgs } from "../shared/layers/workerFork";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { ChatRecord, MessageRecord, ReadRecentMessagesOptions } from "./messagesDatabase";
 import { BRAND } from "../../../shared/brand";
@@ -162,7 +163,10 @@ export function readMessagesInWorker(
     try {
       child = spawnWorker(
         process.execPath,
-        [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath],
+        resolveVerifiedWorkerSpawnArgs({
+          entryName: options.workerPath ? null : "messagesReadWorker.cjs",
+          workerPath,
+        }),
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       ) as ChildProcessWithoutNullStreams;
     } catch (error) {

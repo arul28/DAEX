@@ -43,6 +43,7 @@ import { foreignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { writeFileAtomic } from "../state/durableFile";
 import {
+  EXTERNAL_WAKE_TEXT_MAX,
   externalChatContext,
   rememberChildWakeToken,
   rememberExternalChat,
@@ -93,6 +94,8 @@ export type BotAskRelay = {
   noteAsk(sessionId: string, ask: BotAskArgs): boolean;
   /** Takes back an ask `noteAsk` kept, when the chat could not keep its turn after all. */
   forgetAsk(sessionId: string, requestId: string): void;
+  /** Drops every pending ask queued for a chat that was deleted. Returns false if persistence failed. */
+  forgetSession(sessionId: string): boolean;
   /**
    * The scout's turn settled. `requestId` names the ask the turn answered
    * (its `sentBy.requestId`); without it, the oldest pending ask of the session.
@@ -100,6 +103,8 @@ export type BotAskRelay = {
   onTurnSettled(sessionId: string, finalText: string | null, outcome: BotAskOutcome, requestId?: string | null): void;
   /** Pending asks of one scout session (for diagnostics and the status line). */
   pendingFor(sessionId: string): BotAskArgs[];
+  /** The scout sessions that still owe an answer, once each (the chat service drains them at start). */
+  pendingSessionIds(): string[];
   dispose(): void;
 };
 
@@ -164,7 +169,6 @@ const MAX_PENDING = 500;
 /** An ask whose turn never settled (the session was deleted) is dropped after a week. */
 const PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const SUMMARY_MAX_CHARS = 4_000;
-const WAKE_TEXT_MAX_CHARS = 6_000;
 const SEEN_MAX = 4_000;
 
 function readAsk(value: unknown): BotAskArgs | null {
@@ -348,6 +352,16 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     save();
   };
 
+  const forgetSession: BotAskRelay["forgetSession"] = (sessionId) => {
+    const before = state.pending;
+    const left = before.filter((entry) => entry.sessionId !== sessionId);
+    if (left.length === before.length) return true;
+    state.pending = left;
+    if (save()) return true;
+    state.pending = before;
+    return false;
+  };
+
   const buildWake = (ask: BotAskArgs, parentSessionId: string, finalText: string | null, outcome: BotAskOutcome): ExternalParentWake => {
     const childSessionId = botAskChildSessionId(ask.botId, ask.requestId);
     const name = deps.botName(ask.botId).trim() || "Scout";
@@ -355,7 +369,7 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     const status = outcome === "failed" ? "failed" as const : "completed" as const;
     const summary = cutTextAtCodePoint(answer, SUMMARY_MAX_CHARS);
     const wakeText = outcome === "answered"
-      ? cutTextAtCodePoint(`${name} answered your ask:\n\n${answer}`, WAKE_TEXT_MAX_CHARS)
+      ? cutTextAtCodePoint(`${name} answered your ask:\n\n${answer}`, EXTERNAL_WAKE_TEXT_MAX)
       : outcome === "no_reply"
         ? `${name} finished its turn on your ask without a reply.`
         : `${name} could not answer your ask: its turn failed.`;
@@ -432,8 +446,10 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     admit,
     noteAsk,
     forgetAsk,
+    forgetSession,
     onTurnSettled,
     pendingFor: (sessionId) => state.pending.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.ask),
+    pendingSessionIds: () => [...new Set(state.pending.map((entry) => entry.sessionId))],
     dispose: () => {
       disposed = true;
     },

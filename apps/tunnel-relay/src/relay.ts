@@ -1,4 +1,5 @@
 import { TunnelDurableObject } from "./tunnelDo";
+import { openGuestRelayToken } from "./guestToken";
 import {
   cloudflareTransientKind,
   fetchDurableObject,
@@ -6,6 +7,7 @@ import {
   transientUnavailableResponse,
 } from "./cloudflareTransient";
 import {
+  GUEST_ADMISSION_HEADER,
   jsonResponse,
   logTunnel,
   MCP_ACCOUNT_FRONT_PATH,
@@ -26,6 +28,7 @@ import {
   routeTunnelPath,
   validKey,
   type McpAccountState,
+  type McpUndeliveredReason,
   type TunnelRelayEnv,
   type TunnelRoute,
 } from "./relayShared";
@@ -208,12 +211,15 @@ const MCP_ACCOUNT_UNKNOWN_DESCRIPTION =
   "No computer answers this DAEX MCP address. It may be an old address: copy the Server URL from DAEX Settings → DAEX MCP.";
 const MCP_ACCOUNT_OFFLINE_DESCRIPTION =
   "None of your computers with DAEX MCP on are online. Open DAEX on one of them, or try again shortly.";
+const MCP_ACCOUNT_VAULT_UNAVAILABLE_DESCRIPTION =
+  "Your online computers couldn't sync your DAEX account vault to verify your token right now. Try again shortly.";
 
-/** A machine object's answer as a client gets it: without the relay's own lost-request marker. */
+/** A machine object's answer as a client gets it: without the relay's own internal markers. */
 function withoutLostHeader(response: Response): Response {
-  if (!response.headers.has(MCP_LOST_HEADER)) return response;
+  if (!response.headers.has(MCP_LOST_HEADER) && !response.headers.has(MCP_UNDELIVERED_HEADER)) return response;
   const headers = new Headers(response.headers);
   headers.delete(MCP_LOST_HEADER);
+  headers.delete(MCP_UNDELIVERED_HEADER);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -262,7 +268,7 @@ async function handleAccountMcp(
   // run there, so its answer stays final.
   const replaySafe = isReplaySafeMcpBody(body);
   const triedMachines = new Set<string>();
-  const machineOutcomes = new Map<string, "offline" | "ade_mcp_off" | "not_member">();
+  const machineOutcomes = new Map<string, McpUndeliveredReason>();
 
   for (let pass = 0; pass < 2; pass += 1) {
     const currentState = state;
@@ -281,13 +287,15 @@ async function handleAccountMcp(
       const undelivered = response.headers.get(MCP_UNDELIVERED_HEADER);
       const lostReadOnly = response.status === 503 && replaySafe && response.headers.get(MCP_LOST_HEADER) === "1";
       if (
-        (response.status === 503 && undelivered === "offline")
+        (response.status === 503 && (undelivered === "offline" || undelivered === "vault_unavailable"))
         || lostReadOnly
         || (response.status === 404 && (undelivered === "ade_mcp_off" || undelivered === "not_member"))
       ) {
         sawUndeliveredOnCurrentState = true;
         mcpAccountCache.delete(accountKey);
-        if (lostReadOnly || undelivered === "offline") {
+        if (undelivered === "vault_unavailable") {
+          machineOutcomes.set(machineKey, "vault_unavailable");
+        } else if (lostReadOnly || undelivered === "offline") {
           machineOutcomes.set(machineKey, "offline");
         } else if (undelivered === "ade_mcp_off") {
           machineOutcomes.set(machineKey, "ade_mcp_off");
@@ -366,12 +374,17 @@ async function handleAccountMcp(
   // Classify failure strictly against the authoritative `state.members` so
   // machines removed/moved between a cached pass and the fresh DO read cannot
   // report a stale `offline` or `ade_mcp_off` status.
+  let sawVaultUnavailable = false;
   let sawOffline = false;
   let sawOff = false;
   for (const machineKey of state.members) {
     const outcome = machineOutcomes.get(machineKey);
-    if (outcome === "offline") sawOffline = true;
+    if (outcome === "vault_unavailable") sawVaultUnavailable = true;
+    else if (outcome === "offline") sawOffline = true;
     else if (outcome === "ade_mcp_off") sawOff = true;
+  }
+  if (sawVaultUnavailable) {
+    return mcpErrorResponse(503, "temporarily_unavailable", MCP_ACCOUNT_VAULT_UNAVAILABLE_DESCRIPTION, { "retry-after": "10" });
   }
   if (sawOffline) return mcpErrorResponse(503, "offline", MCP_ACCOUNT_OFFLINE_DESCRIPTION, { "retry-after": "30" });
   // Both stay `404 ade_mcp_off` for clients that read the code; `reason` says
@@ -383,6 +396,36 @@ async function handleAccountMcp(
     return mcpErrorResponse(404, "ade_mcp_off", MCP_ACCOUNT_OFF_DESCRIPTION, {}, { reason: "off" });
   }
   return mcpErrorResponse(404, "ade_mcp_off", MCP_ACCOUNT_UNKNOWN_DESCRIPTION, {}, { reason: "unknown_address" });
+}
+
+const DEFAULT_CLAIM_RATE_LIMIT_PER_MIN = 30;
+const CLAIM_RATE_WINDOW_MS = 60_000;
+const MAX_TRACKED_CLAIM_IPS = 4_096;
+const claimRateByIp = new Map<string, { windowStart: number; count: number }>();
+
+/** Test hook: clear in-isolate `/claim` rate-limit buckets. */
+export function resetTunnelClaimRateLimitsForTests(): void {
+  claimRateByIp.clear();
+}
+
+function admitClaimByIp(request: Request, env: TunnelRelayEnv): boolean {
+  const ip = request.headers.get("cf-connecting-ip")?.trim();
+  if (!ip) return true;
+  const parsed = Number(env.CLAIM_RATE_LIMIT_PER_MIN);
+  const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_CLAIM_RATE_LIMIT_PER_MIN;
+  const now = Date.now();
+  let entry = claimRateByIp.get(ip);
+  if (!entry || now - entry.windowStart >= CLAIM_RATE_WINDOW_MS) {
+    if (!entry && claimRateByIp.size >= MAX_TRACKED_CLAIM_IPS) {
+      const oldest = claimRateByIp.keys().next();
+      if (!oldest.done) claimRateByIp.delete(oldest.value);
+    }
+    entry = { windowStart: now, count: 0 };
+    claimRateByIp.set(ip, entry);
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
 }
 
 /**
@@ -421,6 +464,38 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
 
   const route = routeTunnelPath(url.pathname) ?? routeMcpPath(url);
   if (!route) return textResponse("not found", 404);
+  // Strip any client-supplied internal guest admission header before routing.
+  if (request.headers.has(GUEST_ADMISSION_HEADER)) {
+    const headers = new Headers(request.headers);
+    headers.delete(GUEST_ADMISSION_HEADER);
+    request = new Request(request, { headers });
+  }
+  if (route.kind === "guest") {
+    const secret = env.GUEST_RELAY_ADMISSION_SECRET?.trim();
+    if (!secret) return textResponse("guest relay not configured", 503);
+    const admitted = await openGuestRelayToken(secret, route.token);
+    if (!admitted || !validKey(admitted.mk)) {
+      logTunnel("guest_token_rejected", { reason: admitted ? "invalid_machine_key" : "invalid_or_expired" });
+      return textResponse("forbidden", 403);
+    }
+    // Rewrite to `/connect/<machineKey>`, keeping only `ready` and `cid` query
+    // params (never `waitMs`, `kind`, or `path`) and tagging as guest.
+    const forwardedUrl = new URL(request.url);
+    forwardedUrl.pathname = `/connect/${encodeURIComponent(admitted.mk)}`;
+    const nextSearch = new URLSearchParams();
+    const ready = url.searchParams.get("ready");
+    if (ready) nextSearch.set("ready", ready);
+    const cid = url.searchParams.get("cid");
+    if (cid) nextSearch.set("cid", cid);
+    forwardedUrl.search = nextSearch.toString() ? `?${nextSearch.toString()}` : "";
+    const headers = new Headers(request.headers);
+    headers.set(GUEST_ADMISSION_HEADER, admitted.g);
+    // Pass the original `request` as the init base so Cloudflare Workers preserves
+    // the caller's WebSocket upgrade across the URL rewrite and header tag.
+    const guestRequest = new Request(forwardedUrl.toString(), new Request(request, { headers }));
+    const id = env.TUNNEL.idFromName(admitted.mk);
+    return await fetchDurableObject(() => env.TUNNEL.get(id), guestRequest, {});
+  }
   if (isMcpRoute(route) && request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   }
@@ -448,6 +523,16 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     return withoutLostHeader(await fetchDurableObject(() => env.TUNNEL.get(id), request, { retry: "never" }));
   }
 
+  // Rate-limit unauthenticated `/machines/:key/claim` by client IP before touching
+  // Durable Objects so an internet caller cannot mint unbounded SQLite DO instances.
+  if (route.kind === "claim" && !admitClaimByIp(request, env)) {
+    logTunnel("claim_rate_limited", { machineKeyPrefix: route.machineKey.slice(0, 8) });
+    return jsonResponse(
+      { ok: false, error: "rate limited" },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
+  }
+
   // Every route is scoped to a single machine → a single Durable Object
   // instance. The DO owns the claim secret, signature verification, and the
   // per-connection socket pairing; the worker is a thin, stateless router.
@@ -461,6 +546,6 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
   return await fetchDurableObject(
     () => (locationHint ? env.TUNNEL.get(id, { locationHint }) : env.TUNNEL.get(id)),
     request,
-    route.kind === "claim" ? { retry: "replayable" } : {},
+    route.kind === "claim" ? { retry: "replayable" } : route.kind === "expo" ? { retry: "never" } : {},
   );
 }

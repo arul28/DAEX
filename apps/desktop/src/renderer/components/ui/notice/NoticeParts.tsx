@@ -122,6 +122,8 @@ export type NoticeAction = {
   ariaLabel?: string;
   /** For disclosure actions (for example, "Details"), announces open state via `aria-expanded`. */
   expanded?: boolean;
+  /** `menuitem` when the notice sits inside a `role="menu"` popover, so the menu's keys reach the action. */
+  role?: "menuitem";
 };
 
 export type NoticeButtonSize = "sm" | "md";
@@ -190,6 +192,7 @@ export function NoticeButton({
     <button
       type="button"
       className="ade-notice-btn"
+      role={action.role}
       data-variant={variant}
       style={style}
       disabled={disabled}

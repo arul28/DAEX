@@ -240,7 +240,7 @@ describe("createAgentChatService", () => {
       expect(startParams?.reasoning_effort).toBeUndefined();
     });
 
-    it("routes new Codex chats to GPT-6.2 Sol with its low default", async () => {
+    it("routes new Codex chats to GPT-6.3 Astra with its medium default", async () => {
       const { service } = createService();
       const session = await service.createSession({
         laneId: "lane-1",
@@ -249,9 +249,9 @@ describe("createAgentChatService", () => {
       });
 
       expect(session).toMatchObject({
-        model: "gpt-6.2-sol",
-        modelId: "openai/gpt-6.2-sol",
-        reasoningEffort: "low",
+        model: "gpt-6.3-astra",
+        modelId: "openai/gpt-6.3-astra",
+        reasoningEffort: "medium",
       });
       await service.sendMessage({ sessionId: session.id, text: "Reply only OK." });
       await vi.waitFor(() => {
@@ -260,13 +260,13 @@ describe("createAgentChatService", () => {
 
       const threadStart = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
       expect(threadStart?.params).toMatchObject({
-        model: "gpt-6.2-sol",
-        config: { model_reasoning_effort: "low" },
+        model: "gpt-6.3-astra",
+        config: { model_reasoning_effort: "medium" },
       });
       const turnStart = mockState.codexRequestPayloads.find((payload) => payload.method === "turn/start");
       expect(turnStart?.params).toMatchObject({
-        model: "gpt-6.2-sol",
-        effort: "low",
+        model: "gpt-6.3-astra",
+        effort: "medium",
       });
     });
 
@@ -1082,6 +1082,46 @@ describe("createAgentChatService", () => {
       service.setFallbackChain({ sessionId: session.id, chain: null });
       await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
       expect(service.getFallbackChain({ sessionId: session.id }).fallbackChain).toBeNull();
+
+      db.close();
+    });
+
+    // Data-loss path: a chain saved on a machine the CTO moved away from never
+    // reaches its new home, and a chain a move left waiting must not replace
+    // the person's save when the account copy is written right after it.
+    it("refuses a CTO chain save on an old home, and a save here wins over a chain a move left waiting", async () => {
+      const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+      ctoStateService.updateIdentity({
+        modelPreferences: { provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" },
+      });
+      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const session = await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      let homeIsHere = false;
+      const save = vi.fn(async (_reason: string) => undefined);
+      service.setCtoAccountCopyHooks({
+        homeGate: async () => ({ ok: true }),
+        routineHoldReason: () => null,
+        carriedTail: () => null,
+        dropCarriedTail: () => undefined,
+        applyCarriedRoutines: async () => undefined,
+        save,
+        homeIsHereNow: () => homeIsHere,
+      });
+      const personChain = { steps: [{ modelId: "openai/gpt-5.5" }], end: "wait" as const };
+
+      expect(() => service.setFallbackChain({ sessionId: session.id, chain: personChain })).toThrow(/lives on another computer/);
+      expect(service.getFallbackChain({ sessionId: session.id }).fallbackChain).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+
+      homeIsHere = true;
+      ctoStateService.setPendingFallbackChain({ steps: [{ modelId: "openai/gpt-5.5", reasoningEffort: "high" }], end: "stop" });
+      service.setFallbackChain({ sessionId: session.id, chain: personChain });
+      expect(service.getFallbackChain({ sessionId: session.id }).fallbackChain).toMatchObject({
+        end: "wait",
+        steps: [{ modelId: "openai/gpt-5.5", provider: "codex" }],
+      });
+      expect(ctoStateService.readPendingFallbackChain()).toBeNull();
+      expect(save).toHaveBeenCalledWith("fallback_chain_set");
 
       db.close();
     });
@@ -1921,8 +1961,13 @@ describe("createAgentChatService", () => {
      */
     it("stages the CTO's memory on the headless turn path by the same rule", async () => {
       const send = mockClaudeCtoSdk();
+      const events: AgentChatEventEnvelope[] = [];
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
-      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const { service } = createService({
+        ctoStateService,
+        ctoMemoryService,
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
       const session = await service.createSession({
         laneId: "lane-1",
         provider: "claude",
@@ -1933,7 +1978,10 @@ describe("createAgentChatService", () => {
       // Turn one goes through the interactive path and stages everything.
       send.mockClear();
       await service.sendMessage({ sessionId: session.id, text: "What is on fire?" });
-      await vi.waitFor(() => { expect(send).toHaveBeenCalled(); });
+      await vi.waitFor(() => {
+        expect(send).toHaveBeenCalled();
+        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
+      });
       expect(String(send.mock.calls.at(-1)?.[0] ?? "")).toContain("CTO Runtime Identity");
 
       // Turn two is headless, on the same intact thread, after a note changed.

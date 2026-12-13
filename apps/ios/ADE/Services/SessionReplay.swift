@@ -133,7 +133,7 @@ enum SessionReplay {
     // Same person as the product events and the flag evaluation.
     config.bootstrap = PostHogBootstrapConfig(
       distinctId: distinctId,
-      isIdentifiedId: true,
+      isIdentifiedId: distinctId.hasPrefix("ade_user_"),
       featureFlags: [linkedFlagKey: false],
       featureFlagPayloads: nil
     )
@@ -148,9 +148,9 @@ enum SessionReplay {
     config.errorTrackingConfig.autoCapture = false
     config.setDefaultPersonProperties = false
     config.disableGeoIp = true
-    // `.identifiedOnly` only so `identify` can move the SDK to the account
-    // hash; its `$identify` is dropped below and snapshots carry
-    // `$process_person_profile: false`.
+    // `.identifiedOnly` lets signed-in replays link to the identified person
+    // profile while signed-out snapshots stay personless (`$process_person_profile: false`).
+    // Its own `$identify` is dropped below (`ProductAnalytics` owns `$identify`).
     config.personProfiles = .identifiedOnly
     // Flags are fetched for the linked recording condition only.
     config.preloadFeatureFlags = true
@@ -169,7 +169,12 @@ enum SessionReplay {
 
     config.setBeforeSend { event in
       guard event.event == "$snapshot" else { return nil }
-      event.properties["$process_person_profile"] = false
+      let isIdentified = ProductAnalytics.shared.currentDistinctId()?.hasPrefix("ade_user_") == true
+      if isIdentified {
+        event.properties.removeValue(forKey: "$process_person_profile")
+      } else {
+        event.properties["$process_person_profile"] = false
+      }
       event.properties["$geoip_disable"] = true
       return event
     }

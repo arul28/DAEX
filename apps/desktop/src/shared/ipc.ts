@@ -88,6 +88,12 @@ export const IPC = {
    * exposing an empty shell that buffers keystrokes before `<textarea>` exists.
    */
   appRendererReady: "ade.app.rendererReady",
+  /**
+   * The renderer, once per boot after React mounts and completes an IPC
+   * round-trip, confirming the UI layer actually rendered (not just
+   * `did-finish-load` on a blank screen).
+   */
+  layerHealthy: "daex:layer-healthy",
   appRequestWindowClose: "ade.app.requestWindowClose",
   appSetTitleBarOverlay: "ade.app.setTitleBarOverlay",
   appProjectChanged: "ade.app.projectChanged",
@@ -167,6 +173,7 @@ export const IPC = {
   analyticsGetEligibleSurvey: "ade.analytics.getEligibleSurvey",
   analyticsSurveyEvent: "ade.analytics.surveyEvent",
   analyticsGetReplayConfig: "ade.analytics.getReplayConfig",
+  analyticsSetReplaySessionId: "ade.analytics.setReplaySessionId",
   projectOpenRepo: "ade.project.openRepo",
   projectChooseDirectory: "ade.project.chooseDirectory",
   projectBrowseDirectories: "ade.project.browseDirectories",
@@ -608,6 +615,7 @@ export const IPC = {
   agentChatGetClaudeSessionMessages: "ade.agentChat.claudeSessions.messages",
   agentChatGetMainTranscript: "ade.agentChat.getMainTranscript",
   agentChatGetSubagentTranscript: "ade.agentChat.getSubagentTranscript",
+  agentChatGetTeamBoard: "ade.agentChat.getTeamBoard",
   agentChatGetContextUsage: "ade.agentChat.getContextUsage",
   agentChatGetClaudeUsage: "ade.agentChat.getClaudeUsage",
   agentChatRewindFiles: "ade.agentChat.rewindFiles",
@@ -1000,6 +1008,7 @@ export const IPC = {
   filesOpenExternalPath: "ade.files.openExternalPath",
   filesReadFile: "ade.files.readFile",
   filesReadFileRange: "ade.files.readFileRange",
+  filesReadHarnessArtifact: "ade.files.readHarnessArtifact",
   filesGitBlame: "ade.files.gitBlame",
   filesWriteText: "ade.files.writeText",
   filesWatchChanges: "ade.files.watchChanges",
@@ -1286,6 +1295,13 @@ export const IPC = {
   laneShareGuestAccept: "ade.laneShareGuest.accept",
   laneShareGuestLeave: "ade.laneShareGuest.leave",
   laneShareGuestConnect: "ade.laneShareGuest.connect",
+  laneShareGuestOpenLink: "ade.laneShareGuest.openLink",
+  laneShareGuestJoinLink: "ade.laneShareGuest.joinLink",
+  laneShareGuestKnock: "ade.laneShareGuest.knock",
+  laneShareGuestMyRequests: "ade.laneShareGuest.myRequests",
+  laneShareGuestWithdrawRequest: "ade.laneShareGuest.withdrawRequest",
+  laneShareGuestGivenRequests: "ade.laneShareGuest.givenRequests",
+  laneShareGuestWake: "ade.laneShareGuest.wake",
   accountGetMachineInventory: "ade.account.getMachineInventory",
   accountGetConnectionRoutes: "ade.account.getConnectionRoutes",
   accountGetAvatarDataUrl: "ade.account.getAvatarDataUrl",
@@ -1468,6 +1484,12 @@ export const IPC = {
    * person-only writes; it never exposes `resolveForFill` or a value.
    */
   passwordsCall: "ade.passwords.call",
+  /**
+   * Settings › Integrations › App Store Connect on this computer's brain, with
+   * no project bound: `{ action, args }` through the brain's
+   * `appStoreConnect.call`. The status never carries the key.
+   */
+  appStoreConnectCall: "ade.appStoreConnect.call",
   /** Settings › Passwords & Secrets: Reveal / Copy after Touch ID or Windows Hello, on this computer. */
   passwordsReveal: "ade.passwords.reveal",
   /**

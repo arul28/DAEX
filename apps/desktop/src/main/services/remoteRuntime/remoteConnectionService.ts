@@ -77,7 +77,8 @@ import {
   machineUpdateDisconnectMaskMs,
   resolveMachineUpdatingState,
 } from "../../../shared/machineUpdating";
-import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
+import { describeHostGoingAway } from "../../../shared/hostGoingAway";
+import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import type {
   ProjectRemovalOutcome,
   ProjectRemovalReport,
@@ -145,7 +146,9 @@ import {
   describeLinkHeldByOtherAdeApp,
   type HostWentAwayRecovery,
 } from "../../../shared/connectionDiagnosis";
-import { adeActionAccess, isBackgroundAdeWrite, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
+import { actionWakesCloudComputer, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
+import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
+import { isCloudMacId } from "../adeCloud/cloudComputerRules";
 import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE } from "../../../shared/runtimeErrors";
 import { findMachineProject } from "../../../shared/projectIdentity";
 import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDomainAnswered, machineScopeUpdateMessage } from "../../../shared/machineScope";
@@ -214,7 +217,8 @@ type RemoteConnectionServiceOptions = {
    * `onStarting`: told as the start request goes out, with whether the
    * computer is a Mac, before that request answers.
    */
-  wakeForUse?: (target: RemoteRuntimeTarget, use?: {
+  wakeForUse?: (target: RemoteRuntimeTarget, use: {
+    reason: CloudWakeReason;
     adProof?: { chatId: string; messageId: string } | null;
     cause?: "machine_call";
     onStarting?: (start: { mac: boolean }) => void;
@@ -257,9 +261,11 @@ const wokenConnectingDeadlineMs = (mac: boolean): number => wokenMachineConnectW
 /**
  * How long a person's write to a DAEX Cloud computer in its idle sleep's
  * freeze waits for the freeze to end (`waitOutCloudFreeze`): a Mac's stop
- * holds it up to 5 minutes, a Linux sleep seconds. And how often it looks.
+ * holds it up to 5 minutes, while a Linux sleep takes seconds (capped at 45 s
+ * so a crashed/restarting Linux brain never wedges the composer for 5 min).
  */
-const CLOUD_FREEZE_CALL_WAIT_MS = 5 * 60_000;
+const CLOUD_FREEZE_MAC_CALL_WAIT_MS = 5 * 60_000;
+const CLOUD_FREEZE_LINUX_CALL_WAIT_MS = 45_000;
 const CLOUD_FREEZE_RETRY_MS = 4_000;
 /**
  * How often a cloud computer found asleep is asked about again, so one that
@@ -318,6 +324,8 @@ type RemoteConnectionConnectOptions = {
    * wakes a sleeping cloud computer: reading never wakes one.
    */
   wake?: boolean;
+  /** Recorded wake reason when `wake` is enabled (defaults to `"user_button"`). */
+  wakeReason?: CloudWakeReason;
 };
 
 // A machine that restarts for an update is back in one to two minutes; a
@@ -625,7 +633,14 @@ export class RemoteConnectionService {
   /** The connect in flight per machine, and the disconnect generation it started in (`connect`). */
   private readonly connectsInFlightById = new Map<
     string,
-    { generation: number; promise: Promise<RemoteRuntimeConnectResult> }
+    {
+      generation: number;
+      explicit: boolean;
+      background: boolean;
+      wake: boolean;
+      promise: Promise<RemoteRuntimeConnectResult>;
+      resetConnectingDeadline: (() => void) | null;
+    }
   >();
   /** Measured round trips and drops per machine, for slow-connection mode. */
   private readonly slowLinkMeasures = new Map<string, SlowLinkMeasure>();
@@ -707,6 +722,10 @@ export class RemoteConnectionService {
     string,
     Promise<RemoteRuntimeStreamEventsResult>
   >();
+  private readonly handleHostGoingAwayFn: (
+    targetId: string,
+    goingAway: RemoteRuntimeHostGoingAway | null,
+  ) => void;
 
   constructor(
     private readonly registry: RemoteTargetRegistry,
@@ -726,11 +745,65 @@ export class RemoteConnectionService {
       this.dialTelemetry.noteFailed(targetId, error);
     });
     this.pool.setLinkRoundTripReader?.((targetId) => this.linkRoundTripMs(targetId));
+    this.pool.setSlowLinkReader?.((targetId) => this.statusById.get(targetId)?.slowLink?.active === true);
     // A call that finds the machine gone reconnects on its own, without
     // `connect()`. The machine may have restarted on a new version (an update
     // it was just sent), so what it reports now replaces what it reported at
     // the last explicit Connect. Without this the list kept the old version
     // and called a finished update "didn't apply".
+    // The machine announced it is going away (OS sleep, quit, drain, or DAEX
+    // Cloud rest) before its socket dropped or went silent — either over a live
+    // `host_health` push or already carried on `hello_ok.hostHealth`. Close the
+    // stale link immediately so no pending or new read hangs for 22-30 s, and
+    // skip slow-link drop penalties and error-banner noise.
+    const handleHostGoingAway = (targetId: string, goingAway: RemoteRuntimeHostGoingAway | null) => {
+      const target = this.registry.get(targetId);
+      if (!target || this.manuallyDisconnectedTargetIds.has(targetId)) return;
+      if (!goingAway) {
+        this.mergeStatus(targetId, { hostGoingAway: null });
+        return;
+      }
+      this.options.logger?.info("remote.host_going_away", { targetId, reason: goingAway.reason });
+      this.mergeStatus(targetId, { hostGoingAway: goingAway });
+      if (goingAway.reason === "cloud_rest") {
+        this.restAsleep(target);
+        return;
+      }
+      if (goingAway.reason === "sleep") {
+        void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+          this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+        });
+        this.endDropRecovery(targetId);
+        this.automaticReconnectFailuresByTargetId.delete(targetId);
+        this.mergeStatus(targetId, {
+          state: "idle",
+          lastError: null,
+          recovery: null,
+          hostGoingAway: goingAway,
+        });
+        // Leave wake detection to account presence / explicit Connect rather
+        // than starting a 1 s return-watch loop while the host still advertises
+        // `goingAway` on `hello_ok`.
+        return;
+      }
+      // `quit` / `drain`: close the dying link now so pending reads fail fast
+      // and normal recovery watches for the brain's return without counting as
+      // a slow-link network drop.
+      void Promise.resolve(this.pool.disconnect(targetId)).catch((err) => {
+        this.options.logger?.info("remote.host_going_away_disconnect_failed", { targetId, reason: goingAway.reason, error: String(err) });
+      });
+      const { recovery } = this.beginRecoveryAfterDrop(target);
+      this.mergeStatus(targetId, {
+        state: "error",
+        ...errorStatusPatch(
+          new Error(describeHostGoingAway(target.name, goingAway.reason)),
+          describeHostGoingAway(target.name, goingAway.reason),
+        ),
+        lastAttemptedAt: Date.now(),
+        recovery,
+        hostGoingAway: goingAway,
+      });
+    };
     this.pool.onEntryConnected((targetId, result) => {
       this.dialTelemetry.noteConnected(targetId, result.route);
       // The machine is back, whoever dialed it.
@@ -753,6 +826,7 @@ export class RemoteConnectionService {
         hostStartedAt: result.hostStartedAt ?? null,
         hostUpdateBlock: result.hostUpdateBlock ?? null,
         updateInstallMode: result.updateInstallMode,
+        automaticInstall: result.automaticInstall,
         downloadUrl: result.downloadUrl ?? null,
         arch: result.arch,
         ...(result.route ? { route: result.route } : {}),
@@ -764,6 +838,7 @@ export class RemoteConnectionService {
         hostStall: result.hostStall ?? null,
         hostStorageWait: result.hostStorageWait ?? null,
         hostUpdating: this.hostUpdatingAfterConnect(targetId, result),
+        hostGoingAway: result.hostGoingAway ?? null,
         connectedAt: result.target.lastConnectedAt ?? Date.now(),
       });
       this.scheduleHostUpdatingExpiry(targetId);
@@ -791,6 +866,8 @@ export class RemoteConnectionService {
       this.mergeStatus(targetId, { hostUpdating: updating });
       this.scheduleHostUpdatingExpiry(targetId);
     });
+    this.pool.onHostGoingAwayChange?.(handleHostGoingAway);
+    this.handleHostGoingAwayFn = handleHostGoingAway;
     this.pool.onEntryEvicted((targetId, error) => {
       const current = this.statusById.get(targetId);
       if (current?.state !== "connected" && current?.state !== "connecting") {
@@ -994,7 +1071,7 @@ export class RemoteConnectionService {
       if (!target) continue;
       this.bumpDisconnectGeneration(targetId);
       this.clearHostUpdatingExpiry(targetId);
-      this.mergeStatus(targetId, { state: "idle", lastError: null, hostUpdating: null });
+      this.mergeStatus(targetId, { state: "idle", lastError: null, hostUpdating: null, hostGoingAway: null });
       this.clearAutomaticReconnectState(targetId);
       if (
         shouldAutoconnectTarget(target)
@@ -1515,6 +1592,7 @@ export class RemoteConnectionService {
           hostStartedAt: status.version != null ? status.hostStartedAt ?? null : null,
           hostUpdateBlock: status.version != null ? status.hostUpdateBlock ?? null : null,
           updateInstallMode: status.version != null ? status.updateInstallMode : undefined,
+          automaticInstall: status.version != null ? status.automaticInstall : undefined,
           downloadUrl: status.version != null ? status.downloadUrl ?? null : null,
           ...(status.route ? { route: status.route } : {}),
           ...(status.capabilities ? { capabilities: status.capabilities } : {}),
@@ -1531,7 +1609,9 @@ export class RemoteConnectionService {
           ...(status.hostStorageWait && status.state === "connected" ? { hostStorageWait: status.hostStorageWait } : {}),
           // Kept through the drop an update causes, never past its platform limit.
           ...(this.liveHostUpdating(status, target) ? { hostUpdating: status.hostUpdating } : {}),
+          ...(status.hostGoingAway ? { hostGoingAway: status.hostGoingAway } : {}),
           reconnectBlocked: this.isManuallyDisconnected(target) ? "disconnected" : null,
+          ...(this.asleepChecks.isResting(target.id) ? { cloudResting: true as const } : {}),
           ...(status.disconnectedAt != null && !held ? { disconnectedAt: status.disconnectedAt } : {}),
           ...(status.recovery && status.state === "error" && !held ? { recovery: status.recovery } : {}),
           // Live state of this connection, like the route.
@@ -1561,7 +1641,30 @@ export class RemoteConnectionService {
     for (const target of this.registry.list()) {
       if (!shouldAutoconnectTarget(target)) continue;
       if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) continue;
+      if (this.asleepChecks.isResting(target.id)) continue;
       if (!this.automaticReconnectRetryIsDue(target.id)) continue;
+      if (this.options.asleepForUse) {
+        const stamp = this.asleepChecks.aliveStamp(target.id);
+        // Check whether a saved cloud box is resting before dialing on startup
+        // so opening the desktop app never dials or triggers a relay error on sleeping boxes.
+        void Promise.resolve(this.options.asleepForUse(target))
+          .catch(() => null)
+          .then((asleep) => {
+            // A wake, explicit connect, or live reply landed while this startup check was in flight: drop the stale answer.
+            if (this.asleepChecks.aliveStamp(target.id) !== stamp) return;
+            if (this.connectsInFlightById.has(target.id)) return;
+            const currentState = this.statusById.get(target.id)?.state;
+            if (currentState === "connected" || currentState === "connecting") return;
+            if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
+            if (!this.registry.get(target.id)) return;
+            if (asleep === true) {
+              this.asleepChecks.markResting(target);
+              return;
+            }
+            void this.connect(target.id).catch(() => {});
+          });
+        continue;
+      }
       void this.connect(target.id).catch(() => {});
     }
     if (this.autoconnectTimer) return;
@@ -1598,10 +1701,46 @@ export class RemoteConnectionService {
     options: RemoteConnectionConnectOptions = {},
   ): Promise<RemoteRuntimeConnectResult> {
     const inFlight = this.connectsInFlightById.get(targetId);
-    if (options.explicit !== true && inFlight && this.isDisconnectGenerationCurrent(targetId, inFlight.generation)) {
+    const explicit = options.explicit === true;
+    const background = options.background === true;
+    const wake = options.wake !== false;
+    const canJoinInFlight = inFlight != null
+      && this.isDisconnectGenerationCurrent(targetId, inFlight.generation)
+      && (
+        !explicit
+        || background
+        // Two explicit Connect clicks on the same machine join the one wake & dial,
+        // unless the newcomer explicitly wants to wake a machine while a non-waking
+        // connect (`wake: false`) is in flight.
+        || (inFlight.explicit && !inFlight.background && (!wake || inFlight.wake))
+      );
+    if (canJoinInFlight) {
+      if (explicit && !background) {
+        // A second explicit Connect press joins the same wake/dial instead of
+        // spawning a duplicate, while resetting the "still trying" deadline so
+        // the earlier press's timer cannot expire this fresh click early.
+        inFlight.resetConnectingDeadline?.();
+      }
       return await inFlight.promise;
     }
-    const record = { generation: this.getDisconnectGeneration(targetId), promise: this.connectOnce(targetId, options) };
+    const record: {
+      generation: number;
+      explicit: boolean;
+      background: boolean;
+      wake: boolean;
+      promise: Promise<RemoteRuntimeConnectResult>;
+      resetConnectingDeadline: (() => void) | null;
+    } = {
+      generation: this.getDisconnectGeneration(targetId),
+      explicit,
+      background,
+      wake,
+      promise: null as unknown as Promise<RemoteRuntimeConnectResult>,
+      resetConnectingDeadline: null,
+    };
+    record.promise = this.connectOnce(targetId, options, (reset) => {
+      record.resetConnectingDeadline = reset;
+    });
     this.connectsInFlightById.set(targetId, record);
     try {
       return await record.promise;
@@ -1613,6 +1752,7 @@ export class RemoteConnectionService {
   private async connectOnce(
     targetId: string,
     options: RemoteConnectionConnectOptions,
+    registerDeadlineReset?: (reset: () => void) => void,
   ): Promise<RemoteRuntimeConnectResult> {
     const target = this.requireTarget(targetId);
     // Taken before the first await so a cancel (disconnect or remove) that
@@ -1681,26 +1821,42 @@ export class RemoteConnectionService {
       return timer;
     };
     let connectingDeadline = quietRedial || reusesOpenLink ? null : armConnectingDeadline(CONNECTING_STATUS_DEADLINE_MS);
+    let connectingDeadlineEndsAt = connectingDeadline ? Date.now() + CONNECTING_STATUS_DEADLINE_MS : 0;
     // A Mac this connect starts: "connecting" holds for its start request and its minutes to come up.
     let macStartDeadline = false;
     const holdForMacStart = () => {
       if (macStartDeadline || !connectingDeadline) return;
       macStartDeadline = true;
       clearTimeout(connectingDeadline);
-      connectingDeadline = armConnectingDeadline(wokenConnectingDeadlineMs(true) + CLOUD_WAKE_START_MS - (Date.now() - connectingSince));
+      const ms = wokenConnectingDeadlineMs(true) + CLOUD_WAKE_START_MS - (Date.now() - connectingSince);
+      connectingDeadlineEndsAt = Date.now() + ms;
+      connectingDeadline = armConnectingDeadline(ms);
     };
     // A Linux computer this connect woke: "connecting" holds for its minutes to come up, from the wake's answer.
     const holdForWokenComputer = () => {
       if (macStartDeadline || !connectingDeadline) return;
       clearTimeout(connectingDeadline);
-      connectingDeadline = armConnectingDeadline(wokenConnectingDeadlineMs(false));
+      const ms = wokenConnectingDeadlineMs(false);
+      connectingDeadlineEndsAt = Date.now() + ms;
+      connectingDeadline = armConnectingDeadline(ms);
     };
+    registerDeadlineReset?.(() => {
+      if (!connectingDeadline) return;
+      if (!this.isDisconnectGenerationCurrent(target.id, disconnectGeneration)) return;
+      if (this.latestConnectAttemptById.get(target.id) !== attempt) return;
+      clearTimeout(connectingDeadline);
+      this.mergeStatus(target.id, { state: "connecting", lastAttemptedAt: Date.now(), lastError: null });
+      const remainingMs = Math.max(0, connectingDeadlineEndsAt - Date.now());
+      const nextMs = Math.max(CONNECTING_STATUS_DEADLINE_MS, remainingMs);
+      connectingDeadlineEndsAt = Date.now() + nextMs;
+      connectingDeadline = armConnectingDeadline(nextMs);
+    });
     try {
       // Asked even with a pool entry: a sleeping box's relay tunnel can look
       // open until a call times out. Only cloud boxes cost a lookup.
       // No await without a wake hook: a pending connect's timing is part of the disconnect race.
       const woke = explicit && !unattended && options.wake !== false && this.options.wakeForUse
-        ? await this.wakeForUse(target, { via: "connect" }, null, ({ mac }) => { if (mac) holdForMacStart(); })
+        ? await this.wakeForUse(target, { via: "connect", reason: options.wakeReason ?? "user_button" }, null, ({ mac }) => { if (mac) holdForMacStart(); })
         : false;
       // A Mac already coming up (no start request of ours) is told only here.
       if (woke !== true && woke !== false && woke.mac) holdForMacStart();
@@ -1742,6 +1898,14 @@ export class RemoteConnectionService {
               }),
             }
           : result;
+      if (!reusesOpenLink && connectedResult.hostGoingAway) {
+        // The host's `hello_ok` already announced it is going away (sleep,
+        // quit, drain, or cloud rest). Apply the departure transition instead
+        // of writing `state: "connected"` over a dying link.
+        if (connectingDeadline) clearTimeout(connectingDeadline);
+        this.handleHostGoingAwayFn?.(connectedResult.target.id, connectedResult.hostGoingAway);
+        return connectedResult;
+      }
       this.mergeStatus(connectedResult.target.id, {
         state: "connected",
         arch: connectedResult.arch,
@@ -1750,6 +1914,7 @@ export class RemoteConnectionService {
         hostStartedAt: connectedResult.hostStartedAt ?? null,
         hostUpdateBlock: connectedResult.hostUpdateBlock ?? null,
         updateInstallMode: connectedResult.updateInstallMode,
+        automaticInstall: connectedResult.automaticInstall,
         downloadUrl: connectedResult.downloadUrl ?? null,
         route: connectedResult.route,
         capabilities: connectedResult.capabilities,
@@ -2247,6 +2412,7 @@ export class RemoteConnectionService {
   async uploadChatAttachment(args: {
     targetId: string;
     projectId: string;
+    projectRootPath?: string | null;
     sourcePath: string;
     filename: string;
   }): Promise<{ path: string }> {
@@ -2259,7 +2425,7 @@ export class RemoteConnectionService {
         domain: "chat",
         action: "createAttachmentUpload",
         args: { filename: args.filename },
-      });
+      }, { projectRootPath: args.projectRootPath });
       const ticket = parseRemoteAttachmentUploadTicket(minted.result);
       if (!ticket) throw new Error("This machine returned an unusable attachment upload ticket.");
       maxBytes = Math.min(maxBytes, ticket.maxBytes);
@@ -2284,7 +2450,7 @@ export class RemoteConnectionService {
       const saved = await this.callAction(args.targetId, args.projectId, {
         domain: "chat", action: "saveTempAttachment",
         args: { data: Buffer.concat(chunks).toString("base64"), filename: args.filename },
-      });
+      }, { projectRootPath: args.projectRootPath });
       const stagedPath = asRecord(saved.result).path;
       if (typeof stagedPath !== "string" || !stagedPath.trim()) {
         throw new Error("The machine did not return an attachment path.");
@@ -2305,6 +2471,7 @@ export class RemoteConnectionService {
   async uploadChatAttachmentBytes(args: {
     targetId: string;
     projectId: string;
+    projectRootPath?: string | null;
     data: string;
     filename: string;
     maxBytes: number;
@@ -2321,6 +2488,7 @@ export class RemoteConnectionService {
     return await withTempAttachmentFile(bytes, (sourcePath) => this.uploadChatAttachment({
       targetId: args.targetId,
       projectId: args.projectId,
+      projectRootPath: args.projectRootPath,
       sourcePath,
       filename: args.filename,
     }));
@@ -2459,10 +2627,10 @@ export class RemoteConnectionService {
       wakeCause?: "user";
     },
   ): Promise<RemoteRuntimeActionResult> {
-    // Sending to a chat or changing anything on a sleeping cloud machine wakes
-    // it first, and waits for it to come back. The app's own background writes don't.
-    const wakes = adeActionAccess(request.domain, request.action) === "write"
-      && !isBackgroundAdeWrite(request.domain, request.action);
+    // Only explicit user messages/commands wake a sleeping cloud computer;
+    // reads, UI/focus/presence/layout/watch/resize/draft/status/stop calls never wake.
+    const wakeReason = actionWakesCloudComputer(request.domain, request.action);
+    const wakes = wakeReason !== null;
     // Read after any wake: the woken machine's own list, else the last one known.
     let wokenProjects: RemoteRuntimeProjectRecord[] | null = null;
     const routedProjectId = (machine: RemoteRuntimeTarget) =>
@@ -2478,7 +2646,7 @@ export class RemoteConnectionService {
         }
         if (this.isManuallyDisconnected(sleeping)) throw new Error(REMOTE_RUNTIME_MANUALLY_DISCONNECTED_MESSAGE);
       }
-      const woke = sleeping ? await this.wakeForUse(sleeping, { via: "action", action: `${request.domain}.${request.action}`, wakeCause: options?.wakeCause }, personMessageOf(request)) : false;
+      const woke = sleeping ? await this.wakeForUse(sleeping, { via: "action", reason: wakeReason, action: `${request.domain}.${request.action}`, wakeCause: options?.wakeCause }, personMessageOf(request)) : false;
       if (sleeping && woke) {
         this.clearAutomaticReconnectState(targetId);
         wokenProjects = this.noteWokenProjects(targetId, await this.connectWokenMachine(sleeping, woke));
@@ -2506,7 +2674,7 @@ export class RemoteConnectionService {
         // The write went out and its answer was lost: it may have run, so a
         // reconnect that fails keeps that truth, never "nothing was run".
         const outcomeUnknown = error instanceof RemoteActionOutcomeUnknownError;
-        const cause = { via: "action_retry", action: `${request.domain}.${request.action}`, wakeCause: options?.wakeCause } as const;
+        const cause = { via: "action_retry", reason: wakeReason, action: `${request.domain}.${request.action}`, wakeCause: options?.wakeCause } as const;
         const woke = await this.wakeForUse(target, cause, personMessageOf(request));
         if (woke) {
           wokenProjects = this.noteWokenProjects(targetId, await this.connectWokenMachine(target, woke, { outcomeUnknown }));
@@ -2870,6 +3038,13 @@ export class RemoteConnectionService {
           // Only other traffic proved the link: no round trip to sample.
           if (verdict.rttMs == null) return;
           const pong = verdict.reply;
+          const pongAutomaticInstall = (pong as { automaticInstall?: unknown } | null | undefined)?.automaticInstall;
+          if (
+            typeof pongAutomaticInstall === "boolean"
+            && this.statusById.get(target.id)?.automaticInstall !== pongAutomaticInstall
+          ) {
+            this.mergeStatus(target.id, { automaticInstall: pongAutomaticInstall });
+          }
           // A machine whose ADE froze answers late, and says so: that round
           // trip measured the freeze, not the network, so it is not a sample.
           const hostFrozenMs = Number((pong as Partial<RuntimePingReply> | null | undefined)?.hostFrozenMs);
@@ -3119,6 +3294,12 @@ export class RemoteConnectionService {
     if (this.pool.hasEntry(targetId)) return;
     // A stopped machine says why, with the failure that stopped it.
     if (this.pool.needsUserAction(targetId)) this.pool.assertConnectNotBackingOff(targetId);
+    // A resting cloud computer never accepts implicit reconnects/reads, even
+    // after `retryAt` expires (until maintenance explicitly confirms it awake).
+    if (this.asleepChecks.isResting(targetId)) {
+      const retryAt = this.automaticReconnectRetryAtByTargetId.get(targetId) ?? (Date.now() + CLOUD_ASLEEP_RECHECK_MS);
+      throw new RemoteConnectBackoffError("the computer is asleep", retryAt);
+    }
     const retryAt = this.automaticReconnectRetryAtByTargetId.get(targetId);
     if (retryAt != null && retryAt > Date.now()) {
       const status = this.statusById.get(targetId);
@@ -3337,9 +3518,9 @@ export class RemoteConnectionService {
     const startCause: "user" | "machine_call" = cause.via === "connect" || adProof != null || cause.wakeCause === "user" ? "user" : "machine_call";
     const why = adProof ? { adProof } : startCause === "machine_call" ? { cause: "machine_call" as const } : undefined;
     // Not for a call that failed: the computer may have answered it, so only one that rests is waited for.
-    const use = { ...why, ...(onStarting ? { onStarting } : {}), ...(cause.via !== "action_retry" && !this.pool.hasEntry(target.id) ? { notConnected: true } : {}) };
+    const use = { reason: cause.reason, ...why, ...(onStarting ? { onStarting } : {}), ...(cause.via !== "action_retry" && !this.pool.hasEntry(target.id) ? { notConnected: true } : {}) };
     const woke = await this.options.wakeForUse(target, use);
-    if (woke) this.options.logger?.info("remote.cloud_woken_for_use", { targetId: target.id, via: cause.via, action: cause.action ?? null, cause: startCause, mac: woke !== true });
+    if (woke) this.options.logger?.info("remote.cloud_woken_for_use", { targetId: target.id, via: cause.via, reason: cause.reason, action: cause.action ?? null, cause: startCause, mac: woke !== true });
     return woke;
   }
 
@@ -3364,8 +3545,11 @@ export class RemoteConnectionService {
     // Not a cloud computer (null), or the check failed: the failure stands.
     if ((await this.options.asleepForUse?.(target)) == null) return null;
     const generation = this.getDisconnectGeneration(target.id);
-    const deadline = Date.now() + CLOUD_FREEZE_CALL_WAIT_MS;
-    this.options.logger?.info("remote.cloud_freeze_wait", { targetId: target.id, action: cause.action });
+    const arch = (this.statusById.get(target.id)?.arch ?? target.lastSeenArch ?? "").toLowerCase();
+    const isMac = arch.startsWith("darwin") || isCloudMacId(target.hostname);
+    const waitMs = isMac ? CLOUD_FREEZE_MAC_CALL_WAIT_MS : CLOUD_FREEZE_LINUX_CALL_WAIT_MS;
+    const deadline = Date.now() + waitMs;
+    this.options.logger?.info("remote.cloud_freeze_wait", { targetId: target.id, action: cause.action, isMac, waitMs });
     while (Date.now() + CLOUD_FREEZE_RETRY_MS <= deadline) {
       await new Promise((resolve) => setTimeout(resolve, CLOUD_FREEZE_RETRY_MS));
       if (!this.isDisconnectGenerationCurrent(target.id, generation) || this.isManuallyDisconnected(target) || !this.registry.get(target.id)) return null;
@@ -3819,7 +4003,7 @@ export class RemoteConnectionService {
 }
 
 /** What asked for a wake for use, and (`wakeCause`) whether a window asked for it. */
-type WakeForUseCause = { via: "connect" | "action" | "action_retry"; action?: string; wakeCause?: "user" };
+type WakeForUseCause = { via: "connect" | "action" | "action_retry"; reason: CloudWakeReason; action?: string; wakeCause?: "user" };
 
 /**
  * A person's chat message sent from this app's own window, stamped with the

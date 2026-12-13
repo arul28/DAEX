@@ -4,6 +4,7 @@ import { fetchAccountStatus, accountSessionTitle, type AdeAccountSessionState } 
 import { useSignInFlow } from "../account/useSignInFlow";
 import type { ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { ClerkSignInPanel } from "./ClerkSignInPanel";
+import { SignInInviteField } from "./SignInInviteField";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { PRIVACY_URL, TERMS_URL } from "../../../shared/legalLinks";
@@ -64,6 +65,7 @@ export function GlassSignInCard({
   sessionState = "signed_out",
   subtitle,
   clerk,
+  invite = false,
 }: {
   configured: boolean;
   onSignedIn: () => void;
@@ -71,6 +73,12 @@ export function GlassSignInCard({
   /** Replaces the default line under the title (a notice still wins). */
   subtitle?: string;
   clerk?: ClerkSignInSetup;
+  /**
+   * Show the "Invited by a friend?" box (`SignInInviteField`): the desktop gate
+   * and DAEX Web. Not the page a desktop sign-in opens in the browser: a code
+   * held there would never reach the desktop that signs in.
+   */
+  invite?: boolean;
 }) {
   // This card shows the agree line for the current policy, so a sign-in here
   // needs no "We updated our Privacy Policy" notice afterwards.
@@ -174,6 +182,8 @@ export function GlassSignInCard({
           ) : null}
         </div>
       )}
+
+      {invite && configured && !unreadable && !otherDevice.prompt ? <SignInInviteField /> : null}
 
       <LegalAgreementLine />
 

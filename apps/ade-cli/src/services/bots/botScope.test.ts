@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotsScope, type BotsScopeOptions } from "./botScope";
-import { botSettingKey } from "../../../../desktop/src/shared/botRegistry";
+import { BotsScope, purgeBotVaultCopy, type BotsScopeOptions } from "./botScope";
+import { botCopyRef, botSettingKey } from "../../../../desktop/src/shared/botRegistry";
 import type { BotId, BotSummary } from "../../../../desktop/src/shared/types/bots";
 
 const DELETED = "bot_dddddddddddddddddddddddddd" as BotId;
@@ -117,5 +117,40 @@ describe("a computer's bots scope", () => {
     expect(bots.hostsScoutNow(WANTED)).toBe(false);
     await expect(bots.hostScout(WANTED)).rejects.toThrow(/stopped/);
     expect(createRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("purges a deleted scout's cto_copy and archive chunks from the vault without touching other scouts", async () => {
+    const items = [
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}`, revision: "1", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}.archive`, revision: "2", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}.archive:abc`, revision: "3", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${MOVED}`, revision: "4", deleted: false },
+      { scope: "all", kind: "cto_copy", key: "about-you", revision: "5", deleted: false },
+    ];
+    const tryRemove = vi.fn((_scope: string, _kind: string, key: string) => {
+      const target = items.find((entry) => entry.key === key);
+      if (target) target.deleted = true;
+      return "queued" as const;
+    });
+    const sync = vi.fn(async () => "ready" as const);
+    const result = await purgeBotVaultCopy(
+      { list: () => items, tryRemove, sync } as never,
+      botCopyRef({ id: DELETED, kind: "bot" }, null),
+    );
+    expect(result).toEqual({ removed: 3, ok: true });
+    expect(tryRemove.mock.calls).toEqual([
+      ["all", "cto_copy", `bot.${DELETED}`],
+      ["all", "cto_copy", `bot.${DELETED}.archive`],
+      ["all", "cto_copy", `bot.${DELETED}.archive:abc`],
+    ]);
+    // Pulls fresh state (guaranteed post-purge) before listing and pushes the queued removals afterward.
+    expect(sync).toHaveBeenCalledTimes(3);
+
+    // Offline/unavailable pull must not mark cleanup complete so a later pull retries.
+    const offline = await purgeBotVaultCopy(
+      { list: () => [], tryRemove: vi.fn(), sync: vi.fn(async () => "unavailable" as const) } as never,
+      botCopyRef({ id: DELETED, kind: "bot" }, null),
+    );
+    expect(offline).toEqual({ removed: 0, ok: false });
   });
 });

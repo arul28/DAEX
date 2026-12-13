@@ -166,6 +166,7 @@ describe("updatePolicyStore", () => {
         source: "mac_closed_app",
         verified: true,
         verifiedAt: "2026-12-02T09:00:05.000Z",
+        automatic: true,
       },
       env,
       platform: "darwin",
@@ -179,6 +180,7 @@ describe("updatePolicyStore", () => {
         fromVersion: "1.2.140",
         source: "mac_closed_app",
         verified: true,
+        automatic: true,
       },
     });
     const mirrored = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
@@ -186,6 +188,7 @@ describe("updatePolicyStore", () => {
     expect(mirrored.recentlyInstalledUpdate).toMatchObject({
       version: "1.2.142",
       fromVersion: "1.2.140",
+      automatic: true,
       githubReleaseUrl: "https://github.com/arul28/DAEX/releases/tag/v1.2.142",
       serviceUpdatedAt: "2026-12-02T09:00:05.000Z",
     });

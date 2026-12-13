@@ -19,6 +19,7 @@ import {
   nativePermissionToCliMode,
   resolveModelPermissionValue,
 } from "./modelPermissions";
+import type { ThinkingLevel } from "./types/models";
 
 /** Permission modes a model chip can carry. Mirrors `--permissions` on `ade chat create`. */
 export const MODEL_MENTION_PERMISSION_MODES = ["default", "auto", "plan", "edit", "full-auto"] as const;
@@ -47,7 +48,7 @@ export function isModelMentionPermissionMode(value: string | null | undefined): 
   return typeof value === "string" && (MODEL_MENTION_PERMISSION_MODES as readonly string[]).includes(value);
 }
 
-const EFFORT_LABELS: Record<string, string> = {
+const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   none: "None",
   minimal: "Minimal",
   low: "Low",
@@ -57,11 +58,12 @@ const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
   ultra: "Ultra",
   ultracode: "Ultracode",
+  persistent: "Persistent",
 };
 
 export function modelMentionEffortLabel(effort: string | null | undefined): string {
   if (!effort) return "Default";
-  return EFFORT_LABELS[effort] ?? effort;
+  return EFFORT_LABELS[effort as ThinkingLevel] ?? effort;
 }
 
 export type ModelMention = {

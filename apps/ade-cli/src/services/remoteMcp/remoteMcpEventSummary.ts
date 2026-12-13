@@ -40,6 +40,21 @@ const PR_WORDS: Record<string, string> = {
   merge_ready: "is ready to merge",
 };
 
+function prChangeSummary(pr: string, kind: string, data: Record<string, unknown>): string {
+  const word = PR_WORDS[kind];
+  if (word) return `${pr} ${word}.`;
+  switch (kind) {
+    case "checks_changed":
+      return `${pr}: checks are now ${String(data.checksStatus)}.`;
+    case "review_changed":
+      return `${pr}: review is now ${String(data.reviewStatus)}.`;
+    case "conflicts_changed":
+      return `${pr} ${data.mergeConflicts === true ? "now has merge conflicts" : "no longer has merge conflicts"}.`;
+    default:
+      return `${pr} is now ${String(data.state)}.`;
+  }
+}
+
 function turnSummary(chat: string, data: Record<string, unknown>, reply: string | null | undefined): string {
   const scheduled = data.trigger === "schedule";
   const ran = scheduled ? "ran on schedule" : "finished its turn";
@@ -100,12 +115,7 @@ export function eventSummary(name: McpEventName, data: Record<string, unknown>, 
       break;
     case "pr.changed": {
       const pr = `PR #${String(data.prNumber ?? "?")}${text(data.title) ? ` "${text(data.title)}"` : ""}`;
-      const kind = String(data.kind);
-      line = PR_WORDS[kind]
-        ? `${pr} ${PR_WORDS[kind]}.`
-        : kind === "checks_changed" ? `${pr}: checks are now ${String(data.checksStatus)}.`
-          : kind === "review_changed" ? `${pr}: review is now ${String(data.reviewStatus)}.`
-            : `${pr} is now ${String(data.state)}.`;
+      line = prChangeSummary(pr, String(data.kind), data);
       break;
     }
     default: {
