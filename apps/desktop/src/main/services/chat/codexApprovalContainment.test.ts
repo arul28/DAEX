@@ -162,6 +162,17 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd missing/deep ; cat ../../x")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "false && cd app/src ; cat ../../x")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "bash -lc \"sl status -m\"")).toBe(true);
+    // A wrapper is the program that runs, and PowerShell groups keep their Set-Location.
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `${path.join(OUTSIDE, "pwsh")} -NoProfile -Command 'echo ok'`,
+    )).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, path.join(SANDBOX, "app"), null, `pwsh -NoProfile -Command "(Set-Location ..); Set-Content ../pwn x"`,
+    )).toBe(false);
+    // Every cd can double the directories in play; past a bound the check asks instead.
+    const manyCds = Array.from({ length: 8 }, (_, n) => `cd d${n}`).join(" ; ");
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, manyCds)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "pwsh -NoProfile -Command 'echo ok'")).toBe(true);
   });
 
   // The approval does not say which shell runs the command. Bash reads

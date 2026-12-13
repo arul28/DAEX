@@ -221,6 +221,8 @@ const COMMAND_PREFIX_KEYWORDS = new Set([
   "if", "then", "elif", "else", "do", "while", "until", "!", "time", "command", "builtin", "exec", "nohup", "{", "}",
 ]);
 const SEGMENT_SEPARATORS = new Set([";", "|", "&", ")"]);
+/** Directories one command may be in before the check stops tracking and asks instead. */
+const MAX_TRACKED_CWDS = 16;
 /** PowerShell and cmd spellings of `cd`/`pushd`/`popd`. Not in bash, where `sl` is Sapling's CLI. */
 const WINDOWS_CHANGE_DIRECTORY_COMMANDS = new Set(["chdir", "set-location", "sl"]);
 const WINDOWS_PUSH_DIRECTORY_COMMANDS = new Set(["push-location"]);
@@ -312,6 +314,13 @@ function tokenizeCommandWords(
     if (ch === ";" || ch === "|" || ch === "&" || ch === ">" || ch === "<" || ch === "(" || ch === ")") {
       flush();
       words.push(ch);
+      continue;
+    }
+    // A PowerShell script block (`& {Set-Location ..}`, `if (x) {...}`) runs its
+    // body as commands, so its braces end one command and start the next.
+    if (dialect === "powershell" && (ch === "{" || ch === "}")) {
+      flush();
+      words.push(";");
       continue;
     }
     inWord = true;
@@ -547,7 +556,10 @@ function commandTextStaysWithinRootInDialect(
       continue;
     }
     if (word === ")") {
-      cwds = cwdStack.pop() ?? [cwd];
+      // Only a POSIX `( ... )` is a subshell. PowerShell and cmd groups run in
+      // the same shell, so a `Set-Location` inside one outlives the `)`.
+      const saved = cwdStack.pop() ?? [cwd];
+      if (dialect === "posix") cwds = saved;
       atCommandHead = true;
       afterDoubleDash = false;
       redirectTarget = false;
@@ -587,6 +599,8 @@ function commandTextStaysWithinRootInDialect(
       if (powerShellRunsOpaqueScript(words, i)) return false;
       const wrapped = shellWrapperScript(words, i);
       if (wrapped) {
+        // The wrapper is itself the program that runs: `/tmp/pwsh` is not PowerShell.
+        if (!fromEveryCwd(word, true)) return false;
         if (!cwds.every((dir) => commandTextStaysWithinRootInDialect(root, dir, wrapped.script, wrapped.dialect))) {
           return false;
         }
@@ -631,6 +645,7 @@ function commandTextStaysWithinRootInDialect(
           if (!resolvedNext) return false;
           if (!nextCwds.includes(resolvedNext)) nextCwds.push(resolvedNext);
         }
+        if (nextCwds.length > MAX_TRACKED_CWDS) return false;
         cwds = nextCwds;
         atCommandHead = false;
         i = j;
