@@ -134,7 +134,7 @@ export function PrsShowcase({ bare }: { bare?: boolean }) {
   };
 
   const title = !bare && (
-    <div className="dx-glide flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
+    <div className={cn("flex flex-wrap items-end justify-between gap-x-8 gap-y-4", mode === "stack" && "dx-glide")}>
       <h2 className="text-[clamp(32px,3.6vw,52px)] font-semibold leading-[1.02] tracking-[-0.04em] [text-wrap:balance]">
         From chat <span className="dx-accent">to merged PR</span>
       </h2>
@@ -176,7 +176,7 @@ export function PrsShowcase({ bare }: { bare?: boolean }) {
     <div ref={sectionRef} className={cn("relative", pin && "h-[300svh]")}>
       <div className={cn("relative", pin ? "sticky top-0 flex h-[100svh] flex-col justify-start pb-5 pt-[calc(var(--dx-nav-h)+20px)]" : "pb-[clamp(48px,6vw,80px)] pt-[clamp(56px,8vw,112px)]")}>
         <Container>
-          <div ref={headRef}>
+          <div ref={headRef} className={bare ? undefined : "dx-glide"}>
             {title}
             <ol className={cn("grid grid-cols-3 gap-5 lg:gap-8", !bare && "mt-6")}>
               {STEPS.map((step, i) => {
