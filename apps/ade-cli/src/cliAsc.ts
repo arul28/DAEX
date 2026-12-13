@@ -234,8 +234,10 @@ function recordAscActivity(args: readonly string[], issuerId: string): void {
     // loses a line another `daex asc` is appending, and the page reads both.
     const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length;
     if (lines >= APP_STORE_CONNECT_ACTIVITY_KEEP) fs.renameSync(file, `${file}.1`);
-  } catch {
-    // The run already succeeded; the home simply misses this line.
+  } catch (error) {
+    // The run already succeeded; the home simply misses this line. One quiet
+    // stderr line, never the arguments.
+    warnToStderr("app_store_connect.activity_write_failed", { message: error instanceof Error ? error.message : String(error) });
   }
 }
 

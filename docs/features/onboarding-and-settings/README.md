@@ -238,7 +238,14 @@ Renderer components are under `renderer/components/`.
   `UnifiedBuiltInPages.tsx`, `WhereScopePicker.tsx`, `ProjectScopePicker.tsx`,
   `useComposioConnections.ts`, `useAllMacApps.ts`, `useIntegrationScopes.ts`,
   `MachineIntegrationWarning.tsx` for a computer stuck on DAEX MCP,
-  `IntegrationChrome.tsx`; [composio-connections.md](./composio-connections.md)),
+  `IntegrationChrome.tsx` (the page system every integration shares: header,
+  `IntegrationDetails`, `IntegrationDangerZone`, `IntegrationSection`),
+  `integrationStyles.ts`; [composio-connections.md](./composio-connections.md)),
+  App Store Connect: `AppStoreConnectSection.tsx`,
+  `integrations/AppStoreConnectHome.tsx` (apps, activity, prompts),
+  `integrations/AppStoreConnectTeams.tsx`, `integrations/AppleIdSignInFlow.tsx`,
+  brain `main/services/appStoreConnect/` (`appStoreConnectOverview.ts` for the
+  home's reads) ([app-store-connect.md](./app-store-connect.md)),
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
