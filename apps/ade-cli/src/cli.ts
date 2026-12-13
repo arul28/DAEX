@@ -33883,22 +33883,18 @@ async function runServe(
   // is connected.
   const runtimeProfile = parseRuntimeProfile(readValue(args, ["--profile"]));
   const embedded = runtimeProfile === "embedded";
-  // A brain is starting, so the clean idle exit record its predecessor left no
-  // longer describes the service: the watchdog judges this brain from here on.
-  // Cleared first, so a start that dies before its endpoint binds never leaves
-  // the old record behind to keep the watchdog away. (`--install-service`
-  // returned above: an installer must still see a predecessor mid-exit.)
-  if (!embedded && readRuntimeParentPid() == null) {
-    try {
-      clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
-    } catch (error) {
-      // Left behind, it keeps the watchdog from restarting this brain if it stops.
-      captureError(error, {
-        level: "warning",
-        tags: { area: "brain_idle_exit", step: "clear_record" },
-        fingerprint: ["brain_idle_exit", "clear_record_failed"],
-      });
-    }
+  // The launchd job's own brain is starting, so the clean idle exit record its
+  // predecessor left no longer describes the service. Cleared before anything
+  // that can fail, so a start that dies before its endpoint binds never leaves
+  // the record behind to keep the macOS watchdog (the record's only reader
+  // that restarts anything) away. Only that brain: a hand-run or rejected
+  // `serve` against the same home must leave the record alone, and every
+  // other brain clears it once it owns the endpoint (below).
+  // (`--install-service` returned above: an installer must still see a
+  // predecessor mid-exit.)
+  if (!embedded && process.platform === "darwin" && process.ppid === 1 && readRuntimeParentPid() == null) {
+    const { ADE_RUNTIME_SERVICE_NAME } = await import("./serviceManager/common");
+    if (process.env.XPC_SERVICE_NAME === ADE_RUNTIME_SERVICE_NAME) clearIdleExitRecordReported();
   }
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
@@ -38990,6 +38986,8 @@ async function runServe(
     const restartCause = brainRestartCause();
     if (restartCause) headlessProjectLogger.info("brain.restart_cause", restartCauseLogFields(restartCause));
     if (writesBrainRun) enableLiveTurnProjectsRecord({ runtimeDir, socketPath: serveSocketPath });
+    // This brain owns the endpoint now: the watchdog judges it from here on.
+    if (writesBrainRun) clearIdleExitRecordReported();
   }
   // A signal means launchd/systemd or an installer wants this brain gone.
   // Graceful disposal can wedge on live agent/PTY children; a wedged brain
@@ -40097,6 +40095,20 @@ async function runServe(
     stopBrainHeartbeat?.();
     stopBrainLoopWatchdog?.();
     brainStallProfiler?.dispose();
+  }
+}
+
+/** Clears the clean idle exit record; a failure is reported, never thrown (`brainCleanIdleExit.ts`). */
+function clearIdleExitRecordReported(): void {
+  try {
+    clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+  } catch (error) {
+    // Left behind, it keeps the watchdog from restarting this brain if it stops.
+    captureError(error, {
+      level: "warning",
+      tags: { area: "brain_idle_exit", step: "clear_record" },
+      fingerprint: ["brain_idle_exit", "clear_record_failed"],
+    });
   }
 }
 

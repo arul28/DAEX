@@ -220,9 +220,9 @@ export type BrainCleanIdleExitBlocker =
 
 /**
  * Pure: whether the brain may make its clean idle exit now. `retry` false
- * means the brain stops polling: who it is, or a configured reason to stay
+ * means the brain stops polling: who it is, or a confirmed reason to stay
  * (an account, a pairing, an automation, a scout), which only a client can
- * change. The last client leaving still wakes one more look. `retry` true
+ * change; an unreadable one is retried. The last client leaving still wakes one more look. `retry` true
  * means look again later (work finishing, a client leaving).
  */
 export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainCleanIdleExitDecision {
@@ -237,16 +237,16 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
   if (facts.desktopClients > 0 || facts.remoteClients > 0 || facts.openConnections) return hold("client_connected");
   if (facts.wakeHoldLeftMs > 0) return hold("wake_hold");
   if (facts.updateInFlight) return hold("update_in_flight");
-  // Who could reach it after it left: kept alive for them. These are settings,
-  // not activity, so the brain stops polling them (an idle signed-in machine
-  // must not wake every 30 s to re-read its account).
-  if (facts.accountSignedIn !== false) return hold("account_signed_in", false);
-  if (facts.pairedDevices !== 0) return hold("paired_devices", false);
+  // Who could reach it after it left: kept alive for them. A confirmed setting
+  // stops the polling (an idle signed-in machine must not wake every 30 s to
+  // re-read its account); a value that could not be read is looked at again.
+  if (facts.accountSignedIn !== false) return hold("account_signed_in", facts.accountSignedIn == null);
+  if (facts.pairedDevices !== 0) return hold("paired_devices", facts.pairedDevices == null);
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.
-  if (facts.automations !== 0) return hold("automations", false);
-  if (facts.linearIngress !== false) return hold("linear_ingress", false);
-  if (facts.scouts !== 0) return hold("scouts", false);
+  if (facts.automations !== 0) return hold("automations", facts.automations == null);
+  if (facts.linearIngress !== false) return hold("linear_ingress", facts.linearIngress == null);
+  if (facts.scouts !== 0) return hold("scouts", facts.scouts == null);
   if (facts.activityIdle !== true || facts.activeAgentCliSessions !== 0) return hold("work_running");
   if (facts.activeRemoteRuns !== 0 || !facts.commandIdle) return hold("remote_run");
   if (facts.scheduledWakeUnknown || facts.nextScheduledWakeAtMs != null) return hold("scheduled_wake");

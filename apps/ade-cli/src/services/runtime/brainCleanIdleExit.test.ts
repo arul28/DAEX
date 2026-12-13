@@ -97,6 +97,17 @@ describe("brain clean idle exit", () => {
     for (const [patch, blocker] of holds) {
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...patch }), JSON.stringify(patch)).toMatchObject({ exit: false, blocker });
     }
+    // A confirmed setting stops the polling; one that could not be read is looked at again.
+    for (const [confirmed, unknown] of [
+      [{ accountSignedIn: true }, { accountSignedIn: null }],
+      [{ pairedDevices: 1 }, { pairedDevices: null }],
+      [{ automations: 1 }, { automations: null }],
+      [{ linearIngress: true }, { linearIngress: null }],
+      [{ scouts: 1 }, { scouts: null }],
+    ] as Array<[Partial<BrainCleanIdleExitFacts>, Partial<BrainCleanIdleExitFacts>]>) {
+      expect(decideBrainCleanIdleExit({ ...CLEAR, ...confirmed }), JSON.stringify(confirmed)).toMatchObject({ retry: false });
+      expect(decideBrainCleanIdleExit({ ...CLEAR, ...unknown }), JSON.stringify(unknown)).toMatchObject({ retry: true });
+    }
   });
 
   it("exits 0 only from the clean idle exit; every other stop of a service brain asks for a restart", () => {
