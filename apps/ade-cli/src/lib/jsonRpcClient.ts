@@ -270,8 +270,11 @@ export class JsonRpcClient {
     const crlfBoundary = this.buffer.indexOfSequence(CRLF_HEADER_BOUNDARY);
     const lfBoundary = this.buffer.indexOfSequence(LF_HEADER_BOUNDARY);
     let boundary: { index: number; length: number } | null = null;
-    if (crlfBoundary >= 0) boundary = { index: crlfBoundary, length: 4 };
-    else if (lfBoundary >= 0) boundary = { index: lfBoundary, length: 2 };
+    if (crlfBoundary >= 0 && (lfBoundary < 0 || crlfBoundary < lfBoundary)) {
+      boundary = { index: crlfBoundary, length: 4 };
+    } else if (lfBoundary >= 0) {
+      boundary = { index: lfBoundary, length: 2 };
+    }
     if (!boundary && this.buffer.length > MAX_RPC_HEADER_BYTES) {
       throw new Error(`${BRAND.NAME} RPC socket sent an oversized Content-Length header (> ${MAX_RPC_HEADER_BYTES} bytes).`);
     }

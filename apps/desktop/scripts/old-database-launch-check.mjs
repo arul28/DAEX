@@ -182,8 +182,9 @@ function socketFor(name) {
   return isWindows ? `\\\\.\\pipe\\ade-odb-${process.pid}-${name}` : path.join(work, `${name}.sock`);
 }
 
+/** The first lane id in `lanes list --text`: `Primary (id: <id>)` up to 1.2.144, a table row starting with it since. */
 function primaryLaneId(text) {
-  const id = /\(id: ([0-9a-f-]{36})\)/.exec(text)?.[1];
+  const id = /\(id: ([0-9a-f-]{36})\)/.exec(text)?.[1] ?? /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s/m.exec(text)?.[1];
   if (!id) fail(`no lane in the lane list:\n${text}`);
   return id;
 }

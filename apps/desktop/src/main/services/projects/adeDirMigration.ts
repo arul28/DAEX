@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   chooseAdeDirName,
+  chooseMachineHomeDirName,
   dataFolderNames,
   forgetResolvedAdeDirs,
   isRealDirectory,
@@ -411,7 +412,9 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
       }
       return attempt < 2 ? migrateAdeDir(args, attempt + 1) : { action: "kept-legacy", reason: "rename-failed" };
     }
-    const using = chooseAdeDirName(args.parentDir, { current, legacy }, holdsState);
+    const using = args.kind === "home"
+      ? chooseMachineHomeDirName(args.parentDir, args.channel ?? null)
+      : chooseAdeDirName(args.parentDir, { current, legacy }, holdsState);
     logger?.warn?.("daex_dir.both_exist", { parentDir: args.parentDir, using });
     return { action: "both-exist", using };
   }

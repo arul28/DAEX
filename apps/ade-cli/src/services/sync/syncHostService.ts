@@ -532,9 +532,12 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   // `apps/ios/` (verified across the full iOS tree). Outbound filter only:
   // ack watermarks still advance through filtered versions and older iOS
   // builds stay compatible without touching CRR metadata.
+  "agent_identities",
   "conflict_proposals",
   "cto_flow_policies",
   "cto_flow_policy_revisions",
+  "cto_identity_state",
+  "cursor_cloud_ingress_events",
   "lane_branch_profiles",
   "linear_dispatch_queue",
   "linear_ingress_state",

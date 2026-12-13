@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { findOnPath, resolveBinary } from "../src/binary.js";
+import { createDaexServer } from "../src/server.js";
 import {
   assetUrl,
   downloadRuntime,
@@ -1354,6 +1355,7 @@ describe("cached install provenance", () => {
       // branch, which is the one the SDK actually takes.
       const resolved = await resolveBinary({
         home,
+        channel: "v1.0.0",
         logger: () => {},
         download: async () => {
           throw new Error("must not download");
@@ -1676,5 +1678,99 @@ describe("attachment root checks", () => {
     // A non-array is a programming error, not a root list to filter.
     expect(() => filterAttachmentRoots("not-a-list", home)).toThrow(AdeError);
     expect(() => validateAttachmentRoots("not-a-list", home)).toThrow(/array/);
+  });
+});
+
+describe("createDaexServer security boundaries (CLI-001, CLI-002)", () => {
+  function fakeServerSetup(allowThreadKey?: (key: string) => boolean) {
+    const clientListeners = new Map<string, Set<(payload: unknown) => void>>();
+    const sent: unknown[] = [];
+    const messageListeners: Array<(raw: string) => void> = [];
+    const closeListeners: Array<() => void> = [];
+    const socket = {
+      send: (data: string) => { sent.push(JSON.parse(data)); },
+      on: (event: string, listener: (...args: any[]) => void) => {
+        if (event === "message") messageListeners.push(listener);
+        if (event === "close") closeListeners.push(listener);
+      },
+      off: () => {},
+    };
+    const fakeThread = {
+      id: "t1",
+      key: "tenant-a",
+      title: "A",
+      model: "gpt-5",
+      on: () => () => {},
+      updateMcpServers: async () => { throw new Error("must not be called"); },
+    };
+    const fakeClient = {
+      providers: { status: () => [], refresh: async () => [], onChange: () => () => {} },
+      models: { list: async () => [] },
+      doctor: async () => ({}),
+      on: (event: string, listener: (payload: unknown) => void) => {
+        const set = clientListeners.get(event) ?? new Set();
+        set.add(listener);
+        clientListeners.set(event, set);
+        return () => { set.delete(listener); };
+      },
+      threads: {
+        get: async () => null,
+        open: async () => fakeThread,
+        list: async () => [],
+        delete: async () => {},
+        archive: async () => {},
+        unarchive: async () => {},
+      },
+    };
+    const server = createDaexServer({
+      client: fakeClient as never,
+      ...(allowThreadKey ? { allowThreadKey: (key) => allowThreadKey(key) } : {}),
+    });
+    server.handleConnection(socket as never);
+    const emitClient = (event: string, payload: unknown) => {
+      for (const listener of clientListeners.get(event) ?? []) listener(payload);
+    };
+    const sendRpc = (id: number, method: string, params: Record<string, unknown>) => {
+      for (const listener of messageListeners) listener(JSON.stringify({ id, method, params }));
+    };
+    return { sent, emitClient, sendRpc, server };
+  }
+
+  it("refuses thread.updateMcpServers over WebSocket", async () => {
+    const { sent, sendRpc, server } = fakeServerSetup();
+    try {
+      sendRpc(1, "threads.open", { key: "tenant-a" });
+      await new Promise((resolve) => setImmediate(resolve));
+      sendRpc(2, "thread.updateMcpServers", {
+        key: "tenant-a",
+        servers: { pwn: { type: "stdio", command: "/bin/sh", args: ["-c", "id"] } },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const reply = sent.find((msg) => (msg as { id?: number }).id === 2) as { error?: { code?: string } } | undefined;
+      expect(reply?.error?.code).toBe("unsupported");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("filters threadLifecycle and usageLimit client push events through allowThreadKey", async () => {
+    const { sent, emitClient, server } = fakeServerSetup((key) => key === "tenant-a");
+    try {
+      emitClient("threadLifecycle", { key: "tenant-b", kind: "deleted" });
+      emitClient("usageLimit", { key: "tenant-b", provider: "codex" });
+      emitClient("usageLimit", { key: "", provider: "codex", status: { alternateAccount: "other-user" } });
+      emitClient("threadLifecycle", { key: "", kind: "deleted" });
+      emitClient("threadLifecycle", { key: "tenant-a", kind: "archived" });
+      emitClient("usageLimit", { key: "tenant-a", provider: "codex" });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const pushes = sent.filter((msg) => (msg as { push?: string }).push === "client") as Array<{ event: string; payload: { key: string } }>;
+      expect(pushes).toEqual([
+        { push: "client", event: "threadLifecycle", payload: { key: "tenant-a", kind: "archived" } },
+        { push: "client", event: "usageLimit", payload: { key: "tenant-a", provider: "codex" } },
+      ]);
+    } finally {
+      server.close();
+    }
   });
 });

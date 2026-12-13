@@ -351,7 +351,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   project_secret: {
     // The open card lives in the running brain's chat.
-    live: ["answerWithSaved"],
+    live: ["request", "answerWithSaved"],
     read: [
       "list", "get",
     ],
@@ -384,6 +384,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   // Composio Platform app connections, 3-tier approvals, and MCP bridge (account-wide, Where-scoped).
   composio_apps: {
+    live: ["requestConnect"],
     read: ["catalog", "list", "getChatPolicy", "listApprovals"],
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
@@ -399,6 +400,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
   },
   integration_connect: {
+    live: ["request"],
     read: ["status"],
     write: ["request"],
   },
@@ -423,6 +425,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status"],
   },
   mcp_registry: {
+    live: ["request", "remove", "chatStatus"],
     read: ["list", "chatStatus"],
     write: ["request", "remove"],
   },

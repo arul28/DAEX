@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { canonicalizePosixPath, pathsEqual, sameSocketEndpoint } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { isAdeRuntimeNamedPipePath } from "../../../../desktop/src/shared/adeRuntimeIpc";
-import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, defaultHomeSpellings, isRealDirectory, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, chooseMachineHomeDirName, defaultHomeSpellings, isRealDirectory, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
 
 export { canonicalizePosixPath };
 
@@ -94,7 +94,11 @@ function currentSpellingOfDefaultHome(explicit: string): string {
   for (const channel of [null, "alpha"] as const) {
     const [current, legacy] = defaultHomeSpellings(channel, home);
     if (pathsEqual(explicit, legacy)) {
-      answer = isRealDirectory(current) ? current : explicit;
+      // The folder the default home resolves to (`chooseMachineHomeDirName`),
+      // not just any real `.daex`: one a failed move left beside a real
+      // `.ade` that holds the project list is not the home.
+      const moved = isRealDirectory(current) && chooseMachineHomeDirName(home, channel) === path.basename(current);
+      answer = moved ? current : explicit;
       break;
     }
   }
