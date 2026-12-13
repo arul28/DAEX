@@ -4450,10 +4450,20 @@ export async function createAdeRuntime(args: {
           mirrorLook();
           if (skillsMoved) return;
           skillsMoved = true;
+          // The folder's own scope before its first remote: pass it only when
+          // the registry now links that CTO to this project.
+          const localScope = scoutProjectScope?.startsWith("repo:")
+            ? ctoBotScopeFor({ origin: null, deviceId: scoutDeviceId, projectId: scoutRegistryProjectId })
+            : null;
+          const linkedLocalScope = localScope
+            && link.registry.canonicalId(ctoBotIdFor(localScope)) === projectScoutId
+            ? localScope
+            : null;
           runProjectSkillMigration({
             projectCtoDir: path.join(paths.adeDir, "cto"),
             projectOrigin: scoutProjectOrigin,
             projectScope: scoutProjectScope,
+            localScope: linkedLocalScope,
             shelf: link.skillShelf,
             aboutYou: link.aboutYou,
             logger,

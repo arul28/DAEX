@@ -105,16 +105,26 @@ export async function writeProjectCtoRows(args: {
   }
   const addresses = args.keys?.aliasesKnown ? args.keys.read : [];
   const addressIds = new Set<BotId>(addresses.map(ctoBotIdFor));
-  // Oldest first (`list`): the repository's CTO, whichever address made it.
-  const botId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
-  // Either tombstone is final, at any address: a deleted CTO is never made again.
-  if (!args.registry.get(botId) && [botId, ...addressIds].some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId };
-  if (!args.registry.get(botId) && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
-    return { outcome: "unavailable", botId, reason: "addresses_unknown" };
+  const repoScope = accountRepoScopeKey(args.project.origin);
+  // The folder's first origin changes the computed id. Link its original
+  // scout through the same address map as a rename, including when an older
+  // build already made a duplicate. Never match on the project display name.
+  const localScope = repoScope ? ctoBotScopeFor({ ...args.project, origin: null }) : null;
+  const local = localScope ? args.registry.get(ctoBotIdFor(localScope)) : null;
+  const linkLocal = local?.kind === "cto" && local.project && !local.project.origin
+    && !local.project.addresses?.length && local.project.localDeviceId === args.project.deviceId;
+  const repoId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
+  // Either tombstone is final, at every address the CTO now has: the
+  // repository's, its other names, or the folder's own before the link. A
+  // deleted CTO is never made again.
+  const tombstoneIds = [repoId, ...addressIds, ...(localScope ? [ctoBotIdFor(localScope)] : [])];
+  if (!args.registry.get(repoId) && tombstoneIds.some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId: repoId };
+  if (!args.registry.get(repoId) && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
+    return { outcome: "unavailable", botId: repoId, reason: "addresses_unknown" };
   }
+  const botId = linkLocal ? local.id : repoId;
   const missing = (part: BotRegistryWrite["part"]): boolean =>
     args.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey(part, botId)) === undefined;
-  const repoScope = accountRepoScopeKey(args.project.origin);
   const legacyHome = (addresses.length ? addresses : repoScope ? [repoScope] : [])
     .map((scope) => args.registry.readSetting(scope, CTO_HOME_SETTING_KEY))
     .find(isCtoHomeMachineRecord);
@@ -151,7 +161,18 @@ export async function writeProjectCtoRows(args: {
     };
     writes.push({ part: "bot", botId, value: record });
   }
-  if (missing("project")) {
+  if (linkLocal && repoScope && local.project) {
+    writes.push({
+      part: "project",
+      botId,
+      value: {
+        ...local.project,
+        origin: args.project.origin,
+        localDeviceId: null,
+        addresses: [...new Set([repoScope, ...addresses])].sort(),
+      },
+    });
+  } else if (missing("project")) {
     writes.push({
       part: "project",
       botId,
@@ -197,7 +218,7 @@ export async function writeProjectCtoRows(args: {
   }
   if (!writes.length) return { outcome: "present", botId };
   try {
-    await args.registry.write(writes);
+    await args.registry.write(writes, linkLocal ? localScope : null);
   } catch (error) {
     // The account cap (50 live scouts), or a tombstone that arrived meanwhile.
     const message = error instanceof Error ? error.message : String(error);
@@ -205,7 +226,7 @@ export async function writeProjectCtoRows(args: {
     return { outcome: "unavailable", botId, reason: "refused", message };
   }
   args.logger?.info?.("bots.migration_rows_written", { botId, rows: writes.map((entry) => entry.part) });
-  return { outcome: "written", botId, rows: writes.map((entry) => entry.part) };
+  return { outcome: "written", botId: args.registry.canonicalId(botId), rows: writes.map((entry) => entry.part) };
 }
 
 /** The shelf and "about you" half (`migrateProjectToScouts`); never throws. */

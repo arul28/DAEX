@@ -2397,6 +2397,7 @@ import {
   codexApprovalAutoAccepts,
   permissionPolicyDeniesByFallback,
   codexApprovalPathStaysWithinRoot,
+  codexFileApprovalStaysWithinRoot,
   codexCommandApprovalStaysWithinRoot,
   codexPermissionsStayWithinRoot,
   resolveCodexContainmentRoot,
@@ -3825,6 +3826,11 @@ type PendingCodexApproval = {
   elicitationMode?: string;
 };
 
+type CodexFileChanges = {
+  changes: Array<{ path: string; kind: "create" | "modify" | "delete" }>;
+  paths: string[];
+};
+
 type CodexSubagentThreadState = {
   threadId: string;
   parentThreadId: string | null;
@@ -3848,7 +3854,7 @@ type CodexSubagentThreadState = {
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
-  fileChangesByItemId: Map<string, Array<{ path: string; kind: "create" | "modify" | "delete" }>>;
+  fileChangesByItemId: Map<string, CodexFileChanges>;
   transcriptKeys: Set<string>;
   /**
    * The thread's cumulative usage from its latest `thread/tokenUsage/updated`.
@@ -3903,7 +3909,7 @@ type CodexRuntime = {
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
-  fileChangesByItemId: Map<string, Array<{ path: string; kind: "create" | "modify" | "delete" }>>;
+  fileChangesByItemId: Map<string, CodexFileChanges>;
   planTextByItemId: Map<string, string>;
   manualCompactionItemIds: Set<string>;
   manualCompactionPending: boolean;
@@ -9598,6 +9604,29 @@ function mapFileChangeKind(raw: unknown): "create" | "modify" | "delete" {
   if (type === "add") return "create";
   if (type === "delete") return "delete";
   return "modify";
+}
+
+/** Display can skip a malformed change. Approval must account for every
+ * change, including both ends of a move, or fall back to asking. */
+function codexFileChanges(raw: unknown) {
+  const changes: Array<{ path: string; kind: "create" | "modify" | "delete"; diff: string }> = [];
+  const paths: string[] = [];
+  if (!Array.isArray(raw)) return { changes, paths };
+  for (const entry of raw) {
+    const change = asRecord(entry);
+    if (typeof change?.path !== "string" || !change.path) continue;
+    const kind = change.kind ?? change.type;
+    const patch = asRecord(kind);
+    // Both spellings naming different destinations is a patch this build
+    // cannot read: count the item incomplete rather than approve half of it.
+    if (patch?.move_path != null && patch.movePath != null && patch.move_path !== patch.movePath) continue;
+    const move = patch?.move_path ?? patch?.movePath;
+    if (move != null && (typeof move !== "string" || !move)) continue;
+    changes.push({ path: change.path, kind: mapFileChangeKind(kind), diff: typeof change.diff === "string" ? change.diff : "" });
+    paths.push(change.path);
+    if (move) paths.push(move);
+  }
+  return { changes, paths: changes.length === raw.length ? paths : [] };
 }
 
 function mapCodexTurnStatus(raw: unknown): "completed" | "interrupted" | "failed" {
@@ -36044,8 +36073,9 @@ export function createAgentChatService(args: {
         decision: mapApprovalDecisionForCodex("accept"),
       });
     } else if (pending.kind === "file_change") {
-      const grantRoot = typeof metadata.grantRoot === "string" ? metadata.grantRoot : null;
-      if (!codexApprovalPathStaysWithinRoot(codexContainmentRoot(managed), grantRoot)) return;
+      if (!codexFileApprovalStaysWithinRoot(
+        codexContainmentRoot(managed), metadata.grantRoot, metadata.paths, !hasPolicySandboxRoot,
+      )) return;
       runtime.sendResponse(pending.requestId, {
         decision: mapApprovalDecisionForCodex("accept"),
       });
@@ -50149,14 +50179,20 @@ export function createAgentChatService(args: {
         runtime.sendResponse(id, { decision: "decline" });
         return;
       }
-      if (
-        codexSessionAutoAccepts(managed)
-        && codexApprovalPathStaysWithinRoot(codexContainmentRoot(managed), params.grantRoot)
-      ) {
+      const itemId = String(params.itemId ?? randomUUID());
+      const threadId = stringOrNull(asRecord(payload.params)?.threadId);
+      const thread = threadId && threadId !== managed.session.threadId
+        ? runtime.codexSubagentThreads.get(threadId)
+        : runtime;
+      const paths = thread && requestTurnId && thread.itemTurnIdByItemId.get(itemId) === requestTurnId
+        ? thread.fileChangesByItemId.get(itemId)?.paths ?? []
+        : [];
+      if (codexSessionAutoAccepts(managed) && codexFileApprovalStaysWithinRoot(
+        codexContainmentRoot(managed), params.grantRoot, paths, !managed.session.permissionPolicy?.sandboxRoot?.trim(),
+      )) {
         runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
         return;
       }
-      const itemId = String(params.itemId ?? randomUUID());
       const description = params.reason?.trim() || "Approve file changes";
       const request: PendingInputRequest = {
         requestId: String(id),
@@ -50173,10 +50209,7 @@ export function createAgentChatService(args: {
           reason: params.reason ?? null,
           // The files this change touches (from its item, which Codex sends
           // first), so "Accept all" can be remembered for exactly these files.
-          paths: (
-            runtime.fileChangesByItemId.get(itemId)
-            ?? runtime.codexSubagentThreads.get(stringOrNull(asRecord(payload.params)?.threadId) ?? "")?.fileChangesByItemId.get(itemId)
-          )?.map((change) => change.path) ?? [],
+          paths,
         },
         turnId: requestTurnId,
         ...subagentField,
@@ -52101,7 +52134,7 @@ export function createAgentChatService(args: {
       commandOutputByItemId: new Map<string, string>(),
       fileDeltaByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
-      fileChangesByItemId: new Map<string, Array<{ path: string; kind: "create" | "modify" | "delete" }>>(),
+      fileChangesByItemId: new Map<string, CodexFileChanges>(),
       transcriptKeys: new Set<string>(),
       tokenUsage: null,
     };
@@ -52687,7 +52720,7 @@ export function createAgentChatService(args: {
       const turnId = turnIdFromParams ?? state.itemTurnIdByItemId.get(itemId) ?? state.activeTurnId;
       const next = `${state.fileDeltaByItemId.get(itemId) ?? ""}${delta}`;
       state.fileDeltaByItemId.set(itemId, next);
-      const knownChanges = state.fileChangesByItemId.get(itemId) ?? [];
+      const knownChanges = state.fileChangesByItemId.get(itemId)?.changes ?? [];
       const events = knownChanges.length
         ? knownChanges.map((change) => ({
             type: "file_change" as const,
@@ -52730,18 +52763,7 @@ export function createAgentChatService(args: {
         evictOldestEntries(state.agentMessagePhaseByItemId, MAX_SESSION_MAP_ENTRIES);
       }
       if (itemId && itemType === "fileChange") {
-        const changes = Array.isArray(item.changes) ? item.changes : [];
-        state.fileChangesByItemId.set(itemId, changes
-          .map((change) => {
-            const record = asRecord(change);
-            const filePath = stringOrNull(record?.path);
-            if (!filePath) return null;
-            return {
-              path: filePath,
-              kind: mapFileChangeKind(record?.kind ?? record?.type),
-            };
-          })
-          .filter((entry): entry is { path: string; kind: "create" | "modify" | "delete" } => entry !== null));
+        state.fileChangesByItemId.set(itemId, codexFileChanges(item.changes));
       }
       recordCodexSubagentItem(managed, runtime, state, item, "started", turnIdFromParams);
       return true;
@@ -53785,23 +53807,8 @@ export function createAgentChatService(args: {
     }
 
     if (itemType === "fileChange") {
-      const changes = Array.isArray(item.changes)
-        ? item.changes
-            .map((change) => {
-              if (!change || typeof change !== "object") return null;
-              const record = change as { path?: unknown; kind?: unknown; diff?: unknown };
-              const filePath = typeof record.path === "string" ? record.path : "";
-              if (!filePath) return null;
-              return {
-                path: filePath,
-                kind: mapFileChangeKind(record.kind),
-                diff: typeof record.diff === "string" ? record.diff : ""
-              };
-            })
-            .filter((entry): entry is { path: string; kind: "create" | "modify" | "delete"; diff: string } => entry != null)
-        : [];
-
-      runtime.fileChangesByItemId.set(itemId, changes.map((change) => ({ path: change.path, kind: change.kind })));
+      const { changes, paths } = codexFileChanges(item.changes);
+      runtime.fileChangesByItemId.set(itemId, { changes: changes.map(({ path, kind }) => ({ path, kind })), paths });
       evictOldestEntries(runtime.fileChangesByItemId, MAX_SESSION_MAP_ENTRIES);
       if (eventKind === "started") {
         emitChatEvent(managed, {
@@ -55805,7 +55812,7 @@ export function createAgentChatService(args: {
         turnId,
       });
 
-      const knownChanges = runtime.fileChangesByItemId.get(itemId) ?? [];
+      const knownChanges = runtime.fileChangesByItemId.get(itemId)?.changes ?? [];
       if (knownChanges.length) {
         for (const change of knownChanges) {
           emitChatEvent(managed, {
@@ -56931,7 +56938,7 @@ export function createAgentChatService(args: {
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
-      fileChangesByItemId: new Map<string, Array<{ path: string; kind: "create" | "modify" | "delete" }>>(),
+      fileChangesByItemId: new Map<string, CodexFileChanges>(),
       planTextByItemId: new Map<string, string>(),
       manualCompactionItemIds: new Set<string>(),
       manualCompactionPending: false,

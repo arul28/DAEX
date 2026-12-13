@@ -1249,8 +1249,11 @@ plan card takes one answer at a time (`codexPlanHandoff.ts`).
 ### Codex permission switches
 
 Codex takes approval/sandbox changes at thread or turn start. Switching a live
-session to Full Auto auto-answers stale lane-confined gates from the old policy
-(turn-scoped, path-checked); ambiguous grants stay manual.
+session to Full Auto also resolves pending requests confined to the lane.
+When Codex omits `grantRoot` on a file request, Full Auto checks every path
+from the matching thread, turn and item, including both ends of a move.
+Missing or incomplete file lists still need approval. In modes that ask,
+“Allow for this chat” covers the requested root or the same set of files.
 
 ### Steer queue
 

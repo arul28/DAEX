@@ -33,6 +33,31 @@ const ID = projectCtoBotId(project)!;
 const identity = () => ({ name: "Atlas", avatar: null, personality: null });
 
 describe("a project's CTO becomes a scout once, and never again after a delete", () => {
+  it.each([false, true])("keeps the local CTO, home and main selection after linking GitHub (duplicate already exists: %s)", async (duplicate) => {
+    const { registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    const thisMachine = { deviceId: project.deviceId, name: () => "Studio" };
+    await writeProjectCtoRows({ registry, project: local, identity, thisMachine, now: () => new Date("2026-12-01") });
+    const note = registry.get(localId)!.project!;
+    await registry.write([{ part: "project", botId: localId, value: { ...note, mainAt: "2026-12-01T00:00:00.000Z" } }]);
+    if (duplicate) {
+      await writeProjectCtoRows({
+        registry, project: { ...project, deviceId: "device-b" }, identity: () => null, now: () => new Date("2026-12-02"),
+      });
+      expect(registry.list()).toHaveLength(2);
+    }
+
+    for (const checkout of [project, { ...project, deviceId: "device-b", projectId: "clone" }]) {
+      await writeProjectCtoRows({ registry, project: checkout, identity: () => null });
+      expect(registry.list().map((bot) => bot.id)).toEqual([localId]);
+      expect(registry.get(ID)).toMatchObject({
+        id: localId, name: "Atlas", home: { deviceId: project.deviceId },
+        project: { origin: project.origin, mainAt: "2026-12-01T00:00:00.000Z" },
+      });
+    }
+  });
+
   it("writes its rows on the first open, homed on the computer that made it, and nothing on a later open anywhere", async () => {
     const { settings, registry } = accountRows();
     const thisMachine = { deviceId: "device-a", name: async () => "Studio" };

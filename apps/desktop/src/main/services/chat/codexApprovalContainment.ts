@@ -123,6 +123,26 @@ export function codexApprovalPathStaysWithinRoot(
   }
 }
 
+/** A file request may name only its item. In Full, check the entire patch
+ * against the worktree in that case. A requested grant root is binding, and
+ * a host policy still requires the explicit root it checked before. */
+export function codexFileApprovalStaysWithinRoot(
+  root: string,
+  grantRoot: unknown,
+  paths: unknown,
+  allowItemPaths: boolean,
+): boolean {
+  if (grantRoot != null && (typeof grantRoot !== "string" || !codexApprovalPathStaysWithinRoot(root, grantRoot))) return false;
+  if (grantRoot == null && !allowItemPaths) return false;
+  if (!Array.isArray(paths) || !paths.length) return grantRoot != null;
+  return paths.every((file) => {
+    if (typeof file !== "string" || !file || file !== file.trim()) return false;
+    const stripped = stripExtendedLengthPrefix(file);
+    if (process.platform === "win32" && /^[a-z]:(?![/\\])/i.test(stripped)) return false;
+    return codexApprovalPathStaysWithinRoot(root, file);
+  });
+}
+
 /** A permission path, which may be relative to the request's own `cwd`. */
 export function codexPermissionPathStaysWithinRoot(
   root: string,
