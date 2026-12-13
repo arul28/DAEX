@@ -5,6 +5,7 @@ const defaultDesktopRoot = path.resolve(__dirname, "..");
 const REQUIRED_PACKAGED_ADE_CLI_PAYLOAD_PATHS = Object.freeze([
   "cli.cjs",
   "cli-impl.cjs",
+  "cli-fast.cjs",
   "layer-exec.cjs",
   "watchdogCheck.cjs",
   "bootstrap.cjs",

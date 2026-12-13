@@ -64,6 +64,7 @@ export default defineConfig([
   {
     entry: {
       cli: "src/cliEntry.ts",
+      cliFast: "src/cliFastEntry.ts",
       brainStub: "src/brainStubEntry.ts",
       layerExec: "src/layerExecEntry.ts",
       watchdogCheck: "src/watchdogCheckEntry.ts",
