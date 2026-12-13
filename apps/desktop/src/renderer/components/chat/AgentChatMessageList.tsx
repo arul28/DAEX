@@ -9623,7 +9623,8 @@ function AgentChatMessageListMain({
       if (rect.height <= 0 || rect.height >= box.height) continue;
       readerAnchorRef.current = {
         el: hit,
-        offset: rect.top - box.top + pane.scrollTop,
+        // Rects are screen pixels under hosted-web zoom; scrollTop is layout pixels.
+        offset: toLayoutPx(rect.top - box.top) + pane.scrollTop,
         scrollTop: pane.scrollTop,
         keys: groupedRowKeysRef.current,
       };
@@ -9639,7 +9640,7 @@ function AgentChatMessageListMain({
       || anchor.keys !== groupedRowKeysRef.current
       || Math.abs(pane.scrollTop - anchor.scrollTop) > pane.clientHeight / 2
     ) return null;
-    const offset = anchor.el.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    const offset = toLayoutPx(anchor.el.getBoundingClientRect().top - pane.getBoundingClientRect().top) + pane.scrollTop;
     const shift = offset - anchor.offset;
     anchor.offset = offset;
     return shift;
