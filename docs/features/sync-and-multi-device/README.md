@@ -562,7 +562,7 @@ brain publishes once; headless brains infer suspend from a late 15 s tick
 (`resolveMachinePresence`, 10-minute window).
 
 After a wake, catch-up work nobody waits on goes after the people
-reconnecting (`apps/ade-cli/src/services/power/wakeSettle.ts`): the GitHub
+reconnecting (`apps/desktop/src/main/services/power/wakeSettle.ts`): the GitHub
 relay drain, the wake's PR watch re-read and the timed default-branch pull
 call `afterWakeSettles` first. A wake is seen by the brain's wake monitor
 (`sharedMachinePowerMonitor.ts`: a second on a DAEX Cloud computer, at once

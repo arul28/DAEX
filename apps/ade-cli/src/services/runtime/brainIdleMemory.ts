@@ -1,7 +1,7 @@
 import v8 from "node:v8";
 import vm from "node:vm";
 import type { AdeRuntime } from "../../bootstrap";
-import { CALM_LOOP_SHARE, loopBusyShareSince, loopMark } from "../power/wakeSettle";
+import { CALM_LOOP_SHARE, loopBusyShareSince, loopMark } from "../../../../desktop/src/main/services/power/wakeSettle";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { brainLogPath } from "../projects/machineLayout";
 import { createBrainLogger } from "./brainLogger";

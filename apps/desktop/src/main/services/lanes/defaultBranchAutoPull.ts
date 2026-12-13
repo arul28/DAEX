@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { normalizeBranchName } from "../shared/utils";
-import { afterWakeSettles } from "../../../../../ade-cli/src/services/power/wakeSettle";
+import { afterWakeSettles } from "../power/wakeSettle";
 
 /**
  * Auto-pull the default (primary) branch so a clean checkout stays current
