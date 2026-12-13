@@ -230,9 +230,13 @@ enum SessionWorkGroupCoding {
     return try? JSONDecoder().decode(SessionWorkGroup.self, from: data)
   }
 
+  /// Sorted keys: the same group always encodes to the same text, which the
+  /// conditional rollback (`restoreSessionWorkGroup`) compares against.
   static func encode(_ group: SessionWorkGroup?) -> String? {
     guard let group else { return nil }
-    guard let data = try? JSONEncoder().encode(group) else { return nil }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    guard let data = try? encoder.encode(group) else { return nil }
     return String(data: data, encoding: .utf8)
   }
 }
