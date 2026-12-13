@@ -37,18 +37,26 @@ export async function lookupAscAppRecord(
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
   const id = encodeURIComponent(bundleId);
-  const read = async (url: string): Promise<Array<{ id?: unknown; attributes?: Record<string, unknown> }>> => {
-    const response = await doFetch(url, { headers, signal });
-    if (response.status === 401 || response.status === 403) throw new KeyRefused();
-    if (!response.ok) throw new Error(`App Store Connect answered ${response.status}`);
-    const body = await response.json() as { data?: unknown };
-    return Array.isArray(body?.data) ? body.data as Array<{ id?: unknown; attributes?: Record<string, unknown> }> : [];
+  // Every page Apple returns (a filter can match more than the exact ID), up to a bound.
+  const read = async (first: string): Promise<Array<{ id?: unknown; attributes?: Record<string, unknown> }>> => {
+    const rows: Array<{ id?: unknown; attributes?: Record<string, unknown> }> = [];
+    let url: string | null = first;
+    for (let page = 0; url && page < 10; page += 1) {
+      const response = await doFetch(url, { headers, signal });
+      if (response.status === 401 || response.status === 403) throw new KeyRefused();
+      if (!response.ok) throw new Error(`App Store Connect answered ${response.status}`);
+      const body = await response.json() as { data?: unknown; links?: { next?: unknown } };
+      if (Array.isArray(body?.data)) rows.push(...body.data as Array<{ id?: unknown; attributes?: Record<string, unknown> }>);
+      const next = body?.links?.next;
+      url = typeof next === "string" && next.startsWith(`${ASC_API}/`) ? next : null;
+    }
+    return rows;
   };
   try {
     // Apple's filters can match more than the exact ID: compare it exactly here.
     const [apps, bundleIds] = await Promise.all([
-      read(`${ASC_API}/apps?filter[bundleId]=${id}&fields[apps]=name,bundleId&limit=20`),
-      read(`${ASC_API}/bundleIds?filter[identifier]=${id}&fields[bundleIds]=identifier&limit=20`),
+      read(`${ASC_API}/apps?filter[bundleId]=${id}&fields[apps]=name,bundleId&limit=200`),
+      read(`${ASC_API}/bundleIds?filter[identifier]=${id}&fields[bundleIds]=identifier&limit=200`),
     ]);
     const registered = bundleIds.some((row) => row.attributes?.identifier === bundleId);
     const app = apps.find((row) => row.attributes?.bundleId === bundleId);

@@ -63036,7 +63036,7 @@ export function createAgentChatService(args: {
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
-    void childChatWhereabouts(child).then((where) => messageSession({
+    void childChatWhereabouts(child).then((where) => !childCardStillOpen(child, itemId) ? undefined : messageSession({
       sessionId: parentSessionId,
       kind: "wake",
       text: [
@@ -63098,6 +63098,9 @@ export function createAgentChatService(args: {
    * The account's name for this computer, waited on briefly the first time:
    * the host name ("Mac.lan") is not what the person calls it.
    */
+  /** Whether the child still waits on this card: one answered meanwhile needs no notice. */
+  const childCardStillOpen = (child: ManagedChatSession, itemId: string): boolean =>
+    collectPendingInputRequests(child).some((open) => pendingInputRequestItemId(open) === itemId);
   const childChatWhereabouts = async (child: ManagedChatSession): Promise<{ link: string; machine: string }> => {
     if (accountMachineNameForNotices == null) {
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -63183,13 +63186,25 @@ export function createAgentChatService(args: {
         return queued;
       }
       // In this process there is time to read the account's name for this computer first.
-      void childChatWhereabouts(child).then((at) => messageSession({
-        sessionId: parentSessionId,
-        kind: "wake",
-        text: textAt(at),
-        // ADE wrote this, not the person: it must not clear the parent's "Needs you".
-        metadata: { hostContinuation: { reason: "subagent_awaiting_user" } },
-      }, { trustedSpawnCompletion: true }))
+      void childChatWhereabouts(child).then((at) => {
+        // Answered during the lookup: nothing waits any more.
+        if (!childCardStillOpen(child, itemId)) return undefined;
+        // The parent started moving meanwhile: the outbox holds the notice and passes it on.
+        if (chatMoveHoldsDelivery(parentSessionId)) {
+          const late = { ...notice, summary: summaryAt(at), wakeText: textAt(at) };
+          if (router?.queueLocal?.(late) !== true) {
+            logger.warn("agent_chat.subagent_awaiting_user_relay_unsaved", { childSessionId: child.session.id, parentSessionId, itemId });
+          }
+          return undefined;
+        }
+        return messageSession({
+          sessionId: parentSessionId,
+          kind: "wake",
+          text: textAt(at),
+          // ADE wrote this, not the person: it must not clear the parent's "Needs you".
+          metadata: { hostContinuation: { reason: "subagent_awaiting_user" } },
+        }, { trustedSpawnCompletion: true });
+      })
         .then(() => logger.info("agent_chat.subagent_awaiting_user_relayed", {
           childSessionId: child.session.id,
           parentSessionId,

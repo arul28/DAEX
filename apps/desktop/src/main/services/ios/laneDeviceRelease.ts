@@ -43,9 +43,13 @@ const UNINSTALL_SETTLE_MS = 5_000;
 
 /** Where `daex apple` builds and tests put DerivedData for one build root (a lane worktree). */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
-  const adeDir = resolveLaneAdeDir(path.resolve(buildRoot));
-  ignoreCacheFolder(adeDir);
-  return path.join(adeDir, "cache", "ios-simulator", "DerivedData");
+  return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
+}
+
+/** The same folder, for a build about to write there: its cache folder is kept out of git first (never on a read or a delete). */
+export function appleLaneBuildDerivedDataPath(buildRoot: string): string {
+  ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
+  return appleLaneDerivedDataPath(buildRoot);
 }
 
 /**

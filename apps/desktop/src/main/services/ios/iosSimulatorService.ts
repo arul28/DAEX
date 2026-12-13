@@ -197,7 +197,7 @@ import { APPLE_RELEASES_FEED_URL, createAppleRuntimeManager, type AppleRuntimeMa
 import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedData";
 import { readAppleDeviceMarker } from "./appleDeviceMarker";
 
-import { appleAppOnDevice, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
+import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import { runXcodebuildTests } from "./appleTestRun";
 import { createExpoPreviewService, resolveExpoAppDir, type ExpoPreviewService } from "../expo/expoPreviewService";
 import { phoneSendReady, phoneSendRefusal, type PhonePreviewFacts } from "../expo/expoPhoneSend";
@@ -4478,7 +4478,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const listBuiltLaunchTargets = async (projectRoot: string): Promise<IosSimulatorLaunchTarget[]> => {
-    const derivedDataPath = appleLaneDerivedDataPath(projectRoot);
+    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
     const productRoot = path.join(derivedDataPath, "Build", "Products", "Debug-iphonesimulator");
     const appBundles = await findAppBundles(productRoot);
     const targets: IosSimulatorLaunchTarget[] = [];
@@ -5587,7 +5587,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** The caller asked for this configuration, rather than taking Debug. */
     configurationNamed: boolean,
   ): Promise<string | null> => {
-    const derivedDataPath = appleLaneDerivedDataPath(projectRoot);
+    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
     if (!target.projectPath || !target.scheme) {
       return target.appBundlePath;
     }
@@ -8520,7 +8520,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const targetUdid = extra?.udid ?? laneDevice?.udid ?? null;
     if (!targetUdid) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
     const projectRoot = await resolveScopedRoot(installArgs);
-    const derivedDataPath = appleLaneDerivedDataPath(projectRoot);
+    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
     const busy = laneAppInstalls.has(runtime.key)
       ? "another install"
       : runtime.activeLaunchId
@@ -8699,7 +8699,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
-    const derivedDataPath = appleLaneDerivedDataPath(projectRoot);
+    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
     testRunInFlight = { laneKey: runtime.key, label: `lane ${runtime.key}, scheme ${scheme}` };
     // The DerivedData is the run's from here, before the device boot, which
     // takes tens of seconds: an install or a cleaner during the boot sees it.

@@ -62,6 +62,11 @@ export async function scaffoldProjectTemplate(input: ScaffoldProjectTemplateInpu
   const skipped: string[] = [];
   for (const file of files) {
     assertRelativeTemplatePath(file.path);
+    // An existing project keeps its own setup: a file that needs one we didn't write is left out.
+    if (file.onlyWith && !written.includes(file.onlyWith)) {
+      skipped.push(file.path);
+      continue;
+    }
     const destination = path.join(targetDir, ...file.path.split("/"));
     await fs.promises.mkdir(path.dirname(destination), { recursive: true });
     try {

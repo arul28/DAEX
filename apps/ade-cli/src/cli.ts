@@ -19215,9 +19215,11 @@ function buildIosSimulatorPlan(
   const rootArgs = (): JsonObject =>
     iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder, publishingVerb);
   // A plain stray word that names no folder here is the answer (exit 2), not a path for another computer.
+  // A named lane's folders are on that lane's worktree, which only the brain knows: it checks those.
   const checkFolderWord = (command: string, word: string, projectRoot: string | null = null): void => {
-    if (targetMachine) return;
-    assertWordNamesFolder(command, word, { projectRoot: projectRoot ?? globalProjectRoot, createUsageError: (message) => new CliUsageError(message) });
+    if (targetMachine || hasExplicitLaneFlag) return;
+    const root = projectRoot ?? globalProjectRoot;
+    assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
   };
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
@@ -19358,12 +19360,7 @@ function buildIosSimulatorPlan(
     if (strict.values.path && strict.positional) {
       throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
     }
-    if (strict.positional && !targetMachine) {
-      assertWordNamesFolder("expo preview", strict.positional, {
-        projectRoot: strict.values.projectRoot ?? globalProjectRoot,
-        createUsageError: (message) => new CliUsageError(message),
-      });
-    }
+    if (strict.positional) checkFolderWord("expo preview", strict.positional, strict.values.projectRoot ?? null);
     const appFolder = strict.values.path ?? strict.positional;
     const expoGo = strict.flags.expoGo === true;
     const build = strict.flags.build === true;

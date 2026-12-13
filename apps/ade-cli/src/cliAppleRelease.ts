@@ -370,12 +370,13 @@ export function cloudReleaseDryRunResult(input: {
       ? { label: "Developer team", status: "fail", detail: `${input.teamIdFlag}: ${badTeam}` }
       : { label: "Developer team", status: "pass", detail: `${input.teamIdFlag} (from --team-id)` }
     : expo
-      ? input.expoAppleTeamId
-        ? rule("team", input.expoAppleTeamId)
-          ? { label: "Developer team", status: "fail", detail: `ios.appleTeamId "${input.expoAppleTeamId}" in app.json: ${rule("team", input.expoAppleTeamId)}` }
-          : { label: "Developer team", status: "pass", detail: `${input.expoAppleTeamId} (ios.appleTeamId in app.json)` }
-        : input.expoTeamElsewhere
-          ? { label: "Developer team", status: "skip", detail: "read from app.config or the ios project during the build (pass --team-id to choose it)" }
+      // A committed ios/ project or app.config decides the team in the build, over app.json.
+      ? input.expoTeamElsewhere
+        ? { label: "Developer team", status: "skip", detail: "read from app.config or the ios project during the build (pass --team-id to choose it)" }
+        : input.expoAppleTeamId
+          ? rule("team", input.expoAppleTeamId)
+            ? { label: "Developer team", status: "fail", detail: `ios.appleTeamId "${input.expoAppleTeamId}" in app.json: ${rule("team", input.expoAppleTeamId)}` }
+            : { label: "Developer team", status: "pass", detail: `${input.expoAppleTeamId} (ios.appleTeamId in app.json)` }
         // The cloud build stops without a team; an Expo app names it in app.json.
         : { label: "Developer team", status: "fail", detail: "This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership)." }
       : { label: "Developer team", status: "skip", detail: "read from the Xcode project during the build (pass --team-id to choose it)" });

@@ -670,7 +670,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (!alwaysAllowBlockNotice) {
         const summary = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
         // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
-        notice(`${card.title}: done using your standing approval (${summary.title} · ${summary.osLabel}), so ${BRAND.NAME} didn't ask. It uses credits while it runs. Change it in Settings › ${BRAND.CLOUD_NAME}.`);
+        notice(`${card.title}: done using your standing approval (${summary.title} · ${summary.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
         return { ...nothing, ...reserveSlot(), unattended: true, maker };
       }
     }

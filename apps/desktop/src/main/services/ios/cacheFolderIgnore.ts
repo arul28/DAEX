@@ -14,6 +14,10 @@ export function ignoreCacheFolder(adeDir: string): void {
   if (marked.has(cacheDir)) return;
   marked.add(cacheDir);
   try {
+    // A linked .daex or cache folder may point outside the person's folder: never write through it.
+    for (const dir of [adeDir, cacheDir]) {
+      if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) return;
+    }
     const marker = path.join(cacheDir, ".gitignore");
     if (fs.existsSync(marker)) return;
     fs.mkdirSync(cacheDir, { recursive: true });

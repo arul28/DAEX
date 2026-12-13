@@ -30,6 +30,7 @@ import {
   type MobilePlanOption,
 } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
+import { quoteShellArg } from "../../../shared/shell";
 import { CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
@@ -2426,48 +2427,48 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           evict();
           return;
         }
+        // Whether a run was waiting when the answer came: read now, before any
+        // waiting run's own wait ends. A waiting run gets the answer; one that
+        // came after every run stopped waiting means the agent moved on.
+        const late = created.waiters === 0;
         // A paid pick is one-use and goes only to a run that was waiting on
-        // this card. Answered after the agent moved on, it is not kept: the
-        // next run shows a new card, where the person confirms the cost again.
-        // Read now, before any waiting run's own wait ends.
+        // this card. Answered late, it is not kept: the next run shows a new
+        // card, where the person confirms the cost again.
         const paidPick = settled.chosen && !settled.chosen.declined
           ? settled.options.find((option) => option.id === settled.chosen!.optionId)?.cost.requiresSpendConsent === true : false;
-        if (paidPick && created.waiters === 0) {
+        if (paidPick && late) {
           created.consumed = true;
           evict();
         }
-        // Answered after every run stopped waiting: the agent moved on, so it
-        // is told, and reads the pick by running the same command again.
-        // Read on the next tick, so a run still awaiting this result counts.
+        if (!late || !deps.tellAgent || !settled.chosen) return;
+        // The same request again, for the same app (by its folder: the agent's
+        // shell folder is not forwarded once a folder is named), quoted for this shell.
+        const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
+          ...(explicitSubpath ? ["--path", explicitSubpath] : appFact.root ? ["--project-root", appFact.root] : []),
+          "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
+        const tell = deps.tellAgent;
+        // On the next tick: a run that read the answer from the open card meanwhile wins.
         setTimeout(() => {
-          if (created.waiters > 0 || (created.consumed && !paidPick) || !deps.tellAgent || !settled.chosen) return;
-          if (settled.chosen.declined) {
+          if (created.consumed && !paidPick) return;
+          if (settled.chosen!.declined) {
             created.consumed = true;
             evict();
-            void deps.tellAgent(chatSessionId,
+            void tell(chatSessionId,
               "The person answered your earlier Apple question after you moved on: they chose Not now. "
                 + "If you went ahead with the free choice, stop it and check with them before going on.").catch(() => {});
             return;
           }
           const pick = settled.options.find((option) => option.id === settled.chosen!.optionId) ?? null;
           if (!pick) return;
-          if (paidPick) {
-            void deps.tellAgent(chatSessionId, [
+          void tell(chatSessionId, paidPick
+            ? [
               `The person answered your earlier Apple question after you moved on. They picked "${pick.label}", which uses credits.`,
-              `Run the same \`${BRAND.CLI} apple plan ${rawArgs.intent} --ask\` again if it's still needed: they confirm the cost on a new card first.`,
+              `If it's still needed, run \`${command}\`: they confirm the cost on a new card first.`,
+            ].join(" ")
+            : [
+              `The person answered your earlier Apple question after you moved on. They picked "${pick.label}".`,
+              `Run \`${command}\` within 30 minutes to get its steps, then do that instead of what you chose.`,
             ].join(" ")).catch(() => {});
-            return;
-          }
-          // The same request again (lane, app folder), so it reads this answer.
-          const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
-            ...(laneId ? ["--lane", laneId] : []),
-            ...(rawArgs.path ? ["--path", rawArgs.path] : []),
-            ...(rawArgs.projectRoot ? ["--project-root", rawArgs.projectRoot] : []),
-            "--ask"].map((word) => (/^[\w@%+=:,./\\-]+$/.test(word) ? word : JSON.stringify(word))).join(" ");
-          void deps.tellAgent(chatSessionId, [
-            `The person answered your earlier Apple question after you moved on. They picked "${pick.label}".`,
-            `Run \`${command}\` within 30 minutes to get its steps, then do that instead of what you chose.`,
-          ].join(" ")).catch(() => {});
         }, 0);
       }, evict);
       openPlanAsks.set(askKey, created);
@@ -2547,7 +2548,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           label: opt.label,
           value: opt.id,
           // A plain card (DAEX Mobile) shows this one line: what happens, and roughly how long.
-          description: [opt.subtitle, opt.costKind === "credits" ? opt.costBadge : null, opt.eta].filter(Boolean).join(" · "),
+          // Credits, or an outside fee (Apple's $99/yr), is on the plain card too; "Free" is already in the label.
+          description: [opt.subtitle, opt.costKind === "credits" || /\$[1-9]/.test(opt.costBadge) ? opt.costBadge : null, opt.eta].filter(Boolean).join(" · "),
           recommended: opt.recommended,
         })),
       },
@@ -2587,6 +2589,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       // same choice, at the same cost, must still be on offer.
       // A paid choice is checked at its live price every time, inside the window too.
       if (now().getTime() > Date.parse(resolved.validUntil) || found.cost.requiresSpendConsent) {
+        // A paid pick is priced live, never from a cached price: a changed rate is a new choice.
+        if (found.cost.requiresSpendConsent) {
+          cloudCache.clear();
+          fleetCache.clear();
+        }
         const fresh = await plan({ ...rawArgs, ask: false });
         const again = fresh.options.find((o) => o.id === chosenId) ?? null;
         // A changed price, team, app or machine is a different choice.

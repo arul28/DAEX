@@ -85,11 +85,15 @@ import App from './App';
 registerRootComponent(App);
 `;
 
-/** One test, so a new app's `npm test` (and `daex apple plan test`) has something to run. */
+/**
+ * One test, so a new app's `npm test` has something to run (`daex apple plan
+ * test` points an Expo app with Jest at it). App has no hooks, so calling it
+ * renders the home screen's element without another test library.
+ */
 const APP_TEST_TSX = `import App from './App';
 
-test('the app has a home screen', () => {
-  expect(typeof App).toBe('function');
+test('the home screen renders', () => {
+  expect(App()).toBeTruthy();
 });
 `;
 
@@ -160,7 +164,7 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
     { path: "tsconfig.json", contents: json({ extends: "expo/tsconfig.base", compilerOptions: { strict: true } }) },
     { path: "index.ts", contents: INDEX_TS },
     { path: "App.tsx", contents: APP_TSX },
-    { path: "App.test.tsx", contents: APP_TEST_TSX },
+    { path: "App.test.tsx", contents: APP_TEST_TSX, onlyWith: "package.json" },
     { path: ".gitignore", contents: GITIGNORE },
     {
       path: "README.md",
