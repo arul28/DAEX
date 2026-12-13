@@ -401,7 +401,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     git("init", "-q", "-b", "main");
     git("add", "Own.xcodeproj");
     git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
-    const otherLane = path.join(other, ".daex", "worktrees", "l1");
+    // A lane attached outside the project folder: only its git link says whose it is.
+    const otherLane = path.join(makeTempDir("apple-other-lane-"), "l1");
     git("worktree", "add", "-q", otherLane);
     const registered = await resolver.plan({ intent: "share", laneId: "lane", projectRoot: other, outsideFolders: true });
     expect(registered.target.projectRoot).toBe(fs.realpathSync(other));
