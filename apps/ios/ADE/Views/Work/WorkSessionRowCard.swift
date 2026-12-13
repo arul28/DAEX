@@ -587,7 +587,9 @@ struct WorkSessionRow: View, Equatable {
     compactProviderLogo
     lineageMark(font: .caption2)
     compactTitle
-    if let badge = capsuleBadge {
+    // Settled rows sit under a Settled header that already says it, so a
+    // "Done" capsule on each one repeats the section (desktop draws none).
+    if let badge = capsuleBadge, !isSettled {
       WorkSessionStatusCapsule(badge: badge)
     }
     subagentMarkView
@@ -650,7 +652,9 @@ struct WorkSessionRow: View, Equatable {
           lineOne
         }
         lineTwo
-        lineThree
+        if showsLineThree {
+          lineThree
+        }
         launchRailLine
       }
     }
@@ -797,7 +801,34 @@ struct WorkSessionRow: View, Equatable {
       if !showsLineOne {
         lineOneTrailingSlot
       }
+
+      // No line 3 to carry it, so the logo rides the title line instead of
+      // holding open an empty row of its own.
+      if !showsLineThree {
+        rowProviderMark
+      }
     }
+  }
+
+  /// Line 3 earns its height only when it says something besides the logo: a
+  /// preview, the pending-sync hint, ARCHIVED, an EXIT code or the board's PR.
+  private var showsLineThree: Bool {
+    renderSignature.previewText != nil
+      || isPendingSyncCreation
+      || isArchived
+      || failedExitCode != nil
+      || (boardCard && showsLaneIdentity && pullRequest != nil)
+  }
+
+  /// The branded mark, and only the mark. The provider's NAME used to sit next
+  /// to it, restating in words what the logo already says — and between them,
+  /// the model label and the lane chip, they left the preview truncating
+  /// mid-word.
+  private var rowProviderMark: some View {
+    providerMark(size: 18)
+      .opacity(0.75)
+      .fixedSize()
+      .adeMatchedGeometry(id: isSelectedTransitionSource ? "work-icon-\(session.id)" : nil, in: transitionNamespace)
   }
 
   private var lineThree: some View {
@@ -840,14 +871,7 @@ struct WorkSessionRow: View, Equatable {
           .fixedSize()
       }
 
-      // The branded mark, and only the mark. The provider's NAME used to sit on
-      // this same line next to it, restating in words what the logo already says
-      // — and between them, the model label and the lane chip, they left the
-      // preview truncating mid-word.
-      providerMark(size: 18)
-      .opacity(0.75)
-      .fixedSize()
-      .adeMatchedGeometry(id: isSelectedTransitionSource ? "work-icon-\(session.id)" : nil, in: transitionNamespace)
+      rowProviderMark
     }
   }
 
