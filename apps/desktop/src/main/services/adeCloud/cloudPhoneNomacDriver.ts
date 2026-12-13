@@ -305,28 +305,41 @@ function nomacAppFolder(sha256: string): string {
 }
 
 /**
+ * The folder names the phone may unpack `folder` into: the name as asked, or NoMac's own
+ * `upload_<first 32 hex of sha-256(name)>` (seen live 2026-12-12). Both are bound to the
+ * name asked for, so to this app's contents: never another build's folder.
+ */
+function nomacUnpackFolders(folder: string): Set<string> {
+  return new Set([folder, `upload_${createHash("sha256").update(folder).digest("hex").slice(0, 32)}`]);
+}
+
+/**
  * The `.app` the phone found in an unpacked app archive, accepted only inside this archive's own
- * `folder` (a relative answer is read under `root`): no `.` or `..` anywhere, no other folder's
- * leftovers (a reused `app` folder), and only the bundle by its own name.
- * Answered as the phone named it.
+ * folder (`nomacUnpackFolders`; a relative answer is read under `root`): `.` parts and `./`
+ * are dropped, any `..` is refused, no other folder's leftovers (a reused `app` folder), and only
+ * the bundle by its own name. Answered as the phone named it.
  */
 function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string): string {
   const { app } = placed;
-  const clean = (value: string): string => value.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  if (!app || !clean(app)) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
-  // The phone is a Mac: its paths are POSIX, absolute or relative to the unpacked root.
-  const answered = clean(app);
-  const parts = (answered.startsWith("/") ? answered : `${clean(placed.root)}/${answered}`).split("/");
-  if (parts[0] === "") parts.shift();
-  const at = parts.lastIndexOf(folder);
+  // The phone is a Mac: its paths are POSIX, absolute or relative to the unpacked root (backslashes read as `/`).
+  const partsOf = (value: string): string[] => value.replace(/\\/g, "/").split("/").filter((part) => part && part !== ".");
+  if (!app || !partsOf(app).length) throw new CloudPhoneError("The cloud iPhone couldn't find the app in what was uploaded.", "fetch_failed");
+  const root = partsOf(placed.root);
+  const parts = app.replace(/\\/g, "/").startsWith("/") ? partsOf(app) : [...root, ...partsOf(app)];
+  const own = nomacUnpackFolders(folder);
+  const lastOwn = (list: string[]): number => list.reduce((found, part, index) => (own.has(part) ? index : found), -1);
+  const at = lastOwn(parts);
   const inside = at >= 0 ? parts.slice(at + 1) : [];
   const last = inside[inside.length - 1] ?? "";
-  if (!inside.length || parts.some((part) => !part || part === "." || part === "..") || !/\.app$/i.test(last)) {
-    throw new CloudPhoneError("The phone answered an app outside what was uploaded. Run the install again.", "fetch_failed");
+  // When the root this fetch answered is the app's own folder, the bundle sits under that root, not a namesake elsewhere.
+  const rootAt = lastOwn(root);
+  const underRoot = rootAt < 0 || (at === rootAt && root.slice(0, rootAt + 1).every((part, index) => parts[index] === part));
+  if (!inside.length || !underRoot || parts.includes("..") || root.includes("..") || !/\.app$/i.test(last)) {
+    throw new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
   }
   // A Mac may answer a name decomposed (NFD) that this machine spelled composed: the same name.
   if (last.normalize("NFC") !== bundleName.normalize("NFC")) {
-    throw new CloudPhoneError(`The phone found ${last}, not ${bundleName}, in what was uploaded. Run the install again.`, "fetch_failed");
+    throw new CloudPhoneError(`The cloud iPhone found ${last} instead of ${bundleName}, so it wasn't installed.`, "fetch_failed");
   }
   return app;
 }
@@ -996,7 +1009,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const installedId = bundleIdOf(answer.text);
       const expectedId = input.app.bundleId;
       if (!answer.failed && installedId && expectedId && installedId.toLowerCase() !== expectedId.toLowerCase()) {
-        throw new CloudPhoneError(`The phone installed ${installedId}, not ${expectedId}. Run the install again.`, "fetch_failed");
+        throw new CloudPhoneError(`The cloud iPhone installed ${installedId} instead of ${expectedId}.`, "fetch_failed");
       }
       return { answer, bundleId: expectedId ?? installedId };
     },

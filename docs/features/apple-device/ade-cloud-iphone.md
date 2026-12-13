@@ -613,9 +613,11 @@ daex apple launch --machine cloud   # one command on the phone
   `.tar.gz` unpacks into its own folder, `app-<appDigest>`, read before and
   right after the pack; an app rebuilt in between gets its archive's own
   folder. (NoMac's fetch writes only what changed, so a shared folder kept an
-  earlier build's files.) The `.app` the phone answers is used only inside that folder and
-  under the bundle's own name, and an install that reports another bundle id
-  fails. Archives are packed only when a driver asks and removed after,
+  earlier build's files.) NoMac stores that folder as `upload_<first 32 hex of
+  sha-256(name)>`; either name is accepted, both bound to the app's contents. The
+  `.app` the phone answers is used only inside that folder (`.` parts ignored,
+  `..` refused) and under the bundle's own name, and an install that reports
+  another bundle id fails. Archives are packed only when a driver asks and removed after,
   whichever way the install ends; an Expo preview stopped mid-pack sends nothing.
 - `open-url`, `logs [--grep] [--since] [--wait-for] [--crashes]`,
   `test [--scheme] [--only]`.

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -735,6 +735,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     fs.writeFileSync(file, "packed");
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     const fetched: string[] = [];
+    const installedPaths: unknown[] = [];
     let installs = 0;
     let answerFetch = (folder: string): { root: string; app: string } => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
     let installedText = "Installed com.example.demo.";
@@ -749,6 +750,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       }
       if (route === "/tools/app_control") {
         installs += 1;
+        installedPaths.push(body.app);
         return json({ result: { content: [{ type: "text", text: installedText }] } });
       }
       throw new Error(`unexpected call ${init?.method ?? "GET"} ${route}`);
@@ -800,18 +802,41 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(installs).toBe(7);
     installedText = "Installed com.example.demo.";
 
-    // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one),
-    // a climb out of it, or another bundle is never installed.
+    // NoMac's live answer (2026-12-12): it unpacks `name` into `upload_<first 32 hex of sha-256(name)>`, absolute
+    // or relative, and a `./` or `.` part is harmless. Each installs the phone's own path.
+    const uploadFolder = (folder: string) => `upload_${createHash("sha256").update(folder).digest("hex").slice(0, 32)}`;
+    const shapes = [
+      (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}`, app: `/Volumes/nmw-x/src/${uploadFolder(folder)}/Demo.app` }),
+      (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}`, app: "./Demo.app" }),
+      (folder: string) => ({ root: `/Volumes/nmw-x/src/${uploadFolder(folder)}/`, app: `/Volumes/nmw-x/src/${uploadFolder(folder)}/./Demo.app/` }),
+    ];
+    installedPaths.length = 0;
+    for (const shape of shapes) {
+      answerFetch = shape;
+      await driver.install(phone, { app: appOf("7".repeat(64)) });
+    }
+    const live = uploadFolder(`app-${"7".repeat(32)}`);
+    expect(installedPaths).toEqual([`/Volumes/nmw-x/src/${live}/Demo.app`, "./Demo.app", `/Volumes/nmw-x/src/${live}/./Demo.app/`]);
+    expect(installs).toBe(10);
+
+    // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one,
+    // another app's upload folder, a namesake folder away from the answered root), a climb out of it, or
+    // another bundle is never installed.
     for (const answer of [
       () => ({ root: "/work/app", app: "/work/app/Demo.app" }),
       () => ({ root: "/work/app", app: "Demo.app" }),
       (folder: string) => ({ root: `/work/${folder}`, app: `/work/${folder}/../app/Demo.app` }),
       (folder: string) => ({ root: `/work/${folder}`, app: `/work/${folder}/Old.app` }),
+      () => ({ root: `/src/${uploadFolder(`app-${"b".repeat(32)}`)}`, app: "Demo.app" }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/../${uploadFolder("app")}/Demo.app` }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `..\\${uploadFolder(folder)}\\Demo.app` }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/old/${uploadFolder(folder)}/Demo.app` }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/Old.app` }),
     ]) {
       answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
     }
-    expect(installs).toBe(7);
+    expect(installs).toBe(10);
 
     // The phone installing another bundle id than the app's own is a failure, not a success.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
