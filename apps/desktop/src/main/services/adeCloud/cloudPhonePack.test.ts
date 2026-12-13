@@ -160,6 +160,43 @@ describe("packProject: what goes up is what a Mac's checkout has", () => {
   }, 60_000);
 });
 
+describe("packProject: a person's own app folder with no repository", () => {
+  it("sends its source and never its keys, dependencies, build output, DAEX data or a link out of the folder", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-nogit-"));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-outside-"));
+    try {
+      const write = (name: string, body = "x") => {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        fs.writeFileSync(path.join(dir, name), body);
+      };
+      write("app.json", "{}");
+      write("package.json", JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      write("App.tsx", "export default 1;\n");
+      write("scripts/build.sh", "#!/bin/sh\n");
+      if (process.platform !== "win32") fs.chmodSync(path.join(dir, "scripts/build.sh"), 0o755);
+      for (const kept of [".env", "AuthKey_X.p8", "node_modules/expo/index.js", "ios/build/x.o", ".daex/ade.db", ".git-not/ok", "private/notes.txt"]) write(kept);
+      write(".gitignore", "private/\n");
+      // Another repository inside the folder is someone else's.
+      write("vendor/other/file.swift");
+      execFileSync("git", ["init", "-q"], { cwd: path.join(dir, "vendor/other"), stdio: "ignore" });
+      fs.writeFileSync(path.join(outside, "secret.txt"), "outside");
+      if (process.platform !== "win32") fs.symlinkSync(outside, path.join(dir, "linked"));
+      const packed = await packProject(dir);
+      try {
+        // macOS tar adds `._` metadata for a file's extended attributes: not the folder's own files.
+        const names = [...membersOf(packed.file).keys()].filter((name) => !path.posix.basename(name).startsWith("._")).sort();
+        expect(names).toEqual([".git-not/ok", ".gitignore", "App.tsx", "app.json", "package.json", "scripts/build.sh"]);
+        if (process.platform !== "win32") expect(membersOf(packed.file).get("scripts/build.sh")?.mode).toBe(0o755);
+      } finally {
+        fs.rmSync(packed.file, { force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 /** A Simulator `.app` unpacked where modes are lost: its binary and scripts must still go up executable. */
 describe("packApp: what goes up runs on the phone", () => {
   const dirs: string[] = [];

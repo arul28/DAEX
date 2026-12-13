@@ -1,3 +1,4 @@
+import path from "node:path";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
@@ -353,7 +354,9 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
   // The shell's folder is a hint, inside the lane or out of it: the brain plans
   // an app folder outside the lane only when this caller may name one, and
   // otherwise plans the lane and says which folder it used.
-  const useCwd = !appPath && !parsedPlan.laneId;
+  // A relative `--path` from a shell outside the lane is relative to that
+  // shell's folder: the cwd goes too, and the brain uses it only then.
+  const useCwd = (!appPath || !path.isAbsolute(appPath)) && !parsedPlan.laneId;
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);
   return {
     intent: parsedPlan.intent,

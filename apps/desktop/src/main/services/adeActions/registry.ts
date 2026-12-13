@@ -7055,6 +7055,16 @@ function buildIosSimulatorDomainService(
         const lane = await resolveLane(runtime, laneId).catch(() => null);
         return lane?.worktreePath?.trim() || null;
       },
+      resolvePrimaryLaneId: async () => {
+        try {
+          const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
+          return lanes.find((lane) => lane.laneType === "primary")?.id ?? null;
+        } catch (error) {
+          // The plan stays laneless (no phone or install-link routes); say why in the log.
+          runtime.logger.warn("apple_plan.primary_lane_unresolved", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }
+      },
       listAccountMachines: async () => {
         if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
         try {

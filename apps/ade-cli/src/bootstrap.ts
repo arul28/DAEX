@@ -2745,12 +2745,16 @@ export async function createAdeRuntime(args: {
           };
         })(),
         getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
-        cloudUnsignedIpa: async ({ laneId, ...buildArgs }) => {
+        cloudUnsignedIpa: async ({ laneId, standaloneRoot, ...buildArgs }) => {
           const laneResolvers = withRemoteWorkLaneResolvers(projectRoot, {
             resolveLaneWorktreePath: (id) => laneService.getLaneWorktreePath(id),
           });
           let trustedRoot = projectRoot;
-          if (laneId) {
+          // The person's own app folder (checked by the folder rule in the
+          // share service, which alone sets this): its own root, not the lane's.
+          if (standaloneRoot) {
+            trustedRoot = standaloneRoot;
+          } else if (laneId) {
             const resolved = await laneResolvers.resolveLaneWorktreePath(laneId);
             if (!resolved) {
               throw new Error(`Lane not found for cloud unsigned .ipa build: ${laneId}`);

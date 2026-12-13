@@ -208,7 +208,7 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, entersDaexData, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -637,6 +637,8 @@ type CreateIosSimulatorServiceArgs = {
   cloudUnsignedIpa?: ((args: {
     root: string;
     laneId?: string | null;
+    /** The person's own app folder the agent named, already checked by the folder rule: the build's trusted root. */
+    standaloneRoot?: string | null;
     path?: string | null;
     scheme?: string | null;
     configuration?: string | null;
@@ -9204,8 +9206,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const appDrop = createAppDropShareService({
     projectRoot: args.projectRoot,
     logger: args.logger,
-    // An agent's folder is resolved inside its lane's worktree; a person's as given.
-    resolveRoot: (scope) => resolveAgentProjectRoot(scope),
+    // An agent's folder: inside its lane's worktree, or (an agent on this
+    // computer) the person's own app folder, by the same rule as `launch`.
+    // A person's as given.
+    resolveRoot: (scope) => (scope.agentCaller && scope.laneId && scope.projectRoot?.trim()
+      ? agentCheckedRoot(scope as Record<string, unknown>, scope.laneId)
+      : resolveAgentProjectRoot(scope)),
+    isStandaloneRoot: async (root, laneId) => {
+      const real = realpathOrSelf(root);
+      const laneRoot = laneId ? await resolveLaneRoot(laneId).catch(() => null) : null;
+      return !isPathInside(real, realpathOrSelf(args.projectRoot)) && !(laneRoot && isPathInside(real, realpathOrSelf(laneRoot)));
+    },
     vault: args.appDropVault ?? null,
     deviceVault: args.appDropDeviceVault ?? null,
     getAccountId: () => args.getAppDropAccountId?.() ?? null,
@@ -9434,8 +9445,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       return stopped;
     },
-    expoCheckPhysicalCompat: async (compatArgs?: { laneId?: string | null; projectRoot?: string | null; path?: string | null; projectSdkMajor?: number | null; agentCaller?: boolean }) => {
-      const effectiveProjectRoot = compatArgs?.agentCaller ? null : (compatArgs?.projectRoot ?? null);
+    expoCheckPhysicalCompat: async (compatArgs?: { laneId?: string | null; projectRoot?: string | null; path?: string | null; projectSdkMajor?: number | null; agentCaller?: boolean; localCaller?: boolean }) => {
+      // An agent's root through the folder rule (its lane, or the person's own
+      // app folder), never dropped for the lane's: that checked the wrong app.
+      const effectiveProjectRoot = compatArgs?.agentCaller
+        ? (compatArgs.laneId && compatArgs.projectRoot?.trim() ? await agentCheckedRoot(compatArgs as Record<string, unknown>, compatArgs.laneId) : null)
+        : (compatArgs?.projectRoot ?? null);
       const root = await resolveScopedRoot({ laneId: compatArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
       const projectDir = compatArgs?.path?.trim()
         ? resolvePathWithinRoot(root, compatArgs.path.trim(), { allowMissing: false })
@@ -9698,16 +9713,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     runTests,
 
     /* Signed App Store / TestFlight release on this Mac (or a peer Mac via --machine). */
-    release: async (releaseArgs: AppleLocalReleaseArgs & { agentCaller?: boolean } = {}): Promise<AppleLocalReleaseResult> => {
-      // A lane-bound agent always signs its pinned lane's worktree. A root it
-      // named outside that worktree is refused, never swapped for the lane's:
-      // the lane's own app would be signed and uploaded in its place.
+    release: async (releaseArgs: AppleLocalReleaseArgs & { agentCaller?: boolean; localCaller?: boolean } = {}): Promise<AppleLocalReleaseResult> => {
+      // A lane-bound agent signs its pinned lane's worktree, or (an agent on
+      // this computer) the person's own app folder outside this project, by
+      // the same rule as `launch` and `share`. Any other root it named is
+      // refused, never swapped for the lane's: the lane's own app would be
+      // signed and uploaded in its place.
+      let ownFolder: string | null = null;
       if (releaseArgs.agentCaller && releaseArgs.laneId && typeof releaseArgs.projectRoot === "string" && releaseArgs.projectRoot.trim()) {
         const named = releaseArgs.projectRoot.trim();
         if (isNetworkPath(named)) throw new AdeExpectedError(appleNetworkPathRefusal(named), "user");
         const laneRoot = realpathOrSelf(await resolveScopedRoot({ laneId: releaseArgs.laneId }));
         const target = realpathOrSelf(path.isAbsolute(named) ? named : path.resolve(laneRoot, named));
-        if (!isPathInside(target, laneRoot)) {
+        if (!isPathInside(target, laneRoot) && path.isAbsolute(named) && releaseArgs.localCaller === true) {
+          try {
+            ownFolder = await agentCheckedRoot(releaseArgs as Record<string, unknown>, releaseArgs.laneId);
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new AdeExpectedError(`Nothing was built or uploaded: ${reason}`, "user");
+          }
+        } else if (!isPathInside(target, laneRoot)) {
           throw new AdeExpectedError(
             `apple release signs this lane's checkout (${laneRoot}); ${named} is outside it, so nothing was built or uploaded. `
               + `Release that app from its own ${BRAND.NAME} project, or move it into this lane.`,
@@ -9718,11 +9743,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           throw new AdeExpectedError(`There is no folder ${named} in this lane, so nothing was built or uploaded.`, "user");
         }
         // A folder inside the lane is the app to release: its --path, never dropped for the lane's root.
-        const sub = path.relative(laneRoot, target).split(path.sep).join("/");
-        if (sub) releaseArgs = { ...releaseArgs, path: releaseArgs.path ? path.posix.join(sub, releaseArgs.path.replace(/\\/g, "/")) : sub };
+        if (!ownFolder) {
+          const sub = path.relative(laneRoot, target).split(path.sep).join("/");
+          if (sub) releaseArgs = { ...releaseArgs, path: releaseArgs.path ? path.posix.join(sub, releaseArgs.path.replace(/\\/g, "/")) : sub };
+        }
+      }
+      // An app's --path never reaches into DAEX's own data, where other lanes nest.
+      if (releaseArgs.agentCaller && typeof releaseArgs.path === "string" && entersDaexData(releaseArgs.path)) {
+        throw new AdeExpectedError(`--path ${releaseArgs.path} is inside ${BRAND.NAME}'s own data, where other lanes work; nothing was built or uploaded. Name the app's own folder.`, "user");
       }
       const effectiveArgs: AppleLocalReleaseArgs = releaseArgs.agentCaller && releaseArgs.laneId
-        ? { ...releaseArgs, projectRoot: null }
+        ? { ...releaseArgs, projectRoot: ownFolder }
         : releaseArgs;
       return await runAppleLocalRelease(effectiveArgs, {
         logger: args.logger,
