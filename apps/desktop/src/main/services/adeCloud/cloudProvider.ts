@@ -287,7 +287,7 @@ export type CloudProvider = {
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
   /** `builds`: build tools the project needs; `missing`: that phone's build just failed for want of one (the server may swap the phone). */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number }): Promise<CloudPhoneStart>;
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string }): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
   phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**

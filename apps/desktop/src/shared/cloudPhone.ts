@@ -227,6 +227,8 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
    * the viewer or another machine shows only after this brain's next fold.
    */
   fold?: CloudPhoneFold | null;
+  /** Active daily Cloud iPhone spend cap in minutes/day (UTC) for this project/lane, when configured. */
+  dailyCapMinutes?: number | null;
 };
 
 /** A cloud build's configuration: any the project defines (Debug, Release, its own), as a plain name a build command can carry. */

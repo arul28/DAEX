@@ -11,16 +11,15 @@
  * Revyl's AI-billed steps: an element is found in the tree, here.
  */
 
-import fs from "node:fs";
-import path from "node:path";
 import { PNG } from "pngjs";
 import { withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
-import { isPathInside } from "../shared/pathCompare";
 import { CloudProviderError } from "./cloudProvider";
 import {
   CloudPhoneError,
   CloudPhoneGoneError,
+  STOREKIT_UUID_PATTERN,
   envValues,
+  readVerifiedStoreKitFile,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
@@ -49,103 +48,6 @@ const ASYNC_INSTALL_POLL_BASE_MS = 500;
 const ASYNC_INSTALL_POLL_MAX_MS = 2_000;
 const ASYNC_INSTALL_POLL_CALL_CAP_MS = 30_000;
 const INSTALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
-
-/**
- * Safely reads a local `.storekit` file from a single verified handle: rejects symlinks
- * (both on the file itself and any escaping parent link when `authorizedRoot` is provided),
- * validates size and regular-file type on the opened handle, and reads directly from it.
- */
-async function readVerifiedStoreKitFile(
-  rawPath: string,
-  authorizedRoot?: string,
-): Promise<{ filename: string; bytes: Buffer } | { error: string }> {
-  if (!rawPath || rawPath.includes("\0")) {
-    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
-  }
-  if (!authorizedRoot) {
-    return { error: "StoreKit file upload requires an authorized workspace directory." };
-  }
-  const absRoot = path.resolve(authorizedRoot);
-  const resolved = path.resolve(absRoot, rawPath);
-  if (!resolved.toLowerCase().endsWith(".storekit")) {
-    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
-  }
-  // Reject lexical escapes before touching the filesystem (`isPathInside(candidate, parent)`).
-  if (!isPathInside(resolved, absRoot)) {
-    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
-  }
-  let realRoot: string;
-  try {
-    realRoot = await fs.promises.realpath(absRoot);
-  } catch {
-    return { error: "StoreKit source directory could not be verified." };
-  }
-  // Reject any intermediate symlink or Windows junction inside the authorized root BEFORE opening.
-  const relFromRoot = path.relative(absRoot, resolved);
-  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
-    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
-  }
-  let cur = absRoot;
-  for (const segment of relFromRoot.split(path.sep).filter(Boolean)) {
-    cur = path.join(cur, segment);
-    const segStat = await fs.promises.lstat(cur).catch(() => null);
-    if (!segStat) {
-      return { error: `Could not read ${resolved}.` };
-    }
-    if (segStat.isSymbolicLink()) {
-      return { error: "StoreKit configuration path cannot traverse symbolic links." };
-    }
-  }
-  let lstat: fs.Stats;
-  try {
-    lstat = await fs.promises.lstat(resolved);
-  } catch {
-    return { error: `Could not read ${resolved}.` };
-  }
-  if (lstat.isSymbolicLink()) {
-    return { error: "StoreKit configuration cannot be a symbolic link." };
-  }
-  if (!lstat.isFile()) {
-    return { error: "StoreKit configuration must be a regular .storekit file." };
-  }
-  let realPath: string;
-  try {
-    realPath = await fs.promises.realpath(resolved);
-  } catch {
-    return { error: `Could not read ${resolved}.` };
-  }
-  // Verify canonical containment (`isPathInside(candidate, parent)`).
-  if (!isPathInside(realPath, realRoot)) {
-    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
-  }
-  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
-  let handle: fs.promises.FileHandle;
-  try {
-    handle = await fs.promises.open(resolved, flags);
-  } catch {
-    return { error: `Could not safely open ${resolved}.` };
-  }
-  try {
-    const fdStat = await handle.stat();
-    if (!fdStat.isFile() || fdStat.size <= 0 || fdStat.size > STOREKIT_MAX_BYTES) {
-      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
-    }
-    // Verify opened handle matches lstat on ALL platforms (Windows Node 22.13 may report stat.dev === 0).
-    const devMismatch = fdStat.dev !== 0 && lstat.dev !== 0 && fdStat.dev !== lstat.dev;
-    if (fdStat.ino !== lstat.ino || devMismatch) {
-      return { error: "StoreKit configuration changed while being read." };
-    }
-    const bytes = await handle.readFile();
-    if (bytes.length <= 0 || bytes.length > STOREKIT_MAX_BYTES) {
-      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
-    }
-    return { filename: path.basename(resolved), bytes };
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
 
 /**
  * `key` step names as Revyl's keys (its CLI's `ParseDeviceKey`): a bare
@@ -960,7 +862,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         case "storekit": {
           const rawValue = (value ?? "").trim();
           const lower = rawValue.toLowerCase();
-          if (!rawValue || lower === "status") {
+          if (!rawValue || lower === "status" || lower === "get") {
             const read = await callJson(phone, "storekit.get", undefined, { cmd: command() });
             const ref = read.result && typeof read.result === "object" ? read.result as Record<string, unknown> : null;
             if (!ref) return textAnswer("No StoreKit configuration is attached.");
@@ -977,10 +879,10 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           }
           let fileId: string;
           let label = rawValue;
-          if (UUID_PATTERN.test(rawValue)) {
+          if (STOREKIT_UUID_PATTERN.test(rawValue)) {
             fileId = rawValue;
           } else {
-            const verified = await readVerifiedStoreKitFile(rawValue, input.root);
+            const verified = input.storekitFile ?? await readVerifiedStoreKitFile(rawValue, input.root);
             if ("error" in verified) {
               return textAnswer(verified.error, true);
             }
@@ -991,7 +893,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
             const contentType = typeof presign.content_type === "string" && presign.content_type ? presign.content_type : "application/json";
             const fileObj = presign.file && typeof presign.file === "object" ? presign.file as Record<string, unknown> : null;
             const uploadedId = typeof fileObj?.id === "string" ? fileObj.id : "";
-            if (!uploadUrl.startsWith("https://") || !UUID_PATTERN.test(uploadedId)) {
+            if (!uploadUrl.startsWith("https://") || !STOREKIT_UUID_PATTERN.test(uploadedId)) {
               throw new CloudPhoneError("The cloud iPhone gave no upload link for the StoreKit file.", "upload_failed");
             }
             const put = await ctx.fetcher(uploadUrl, {
@@ -1195,13 +1097,19 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         const failure = await act(phone, "reset_accessibility_settings", {}, command());
         return textAnswer(failure ? `Resetting accessibility settings failed: ${failure}.` : "Accessibility settings reset to defaults.", failure != null);
       }
+      if (typeof input.boldText === "boolean") {
+        return textAnswer("--bold-text is not available on an iOS simulator (Android 12+ only). Use --increase-contrast on iOS.", true);
+      }
+      if (typeof input.reduceMotion === "boolean") {
+        return textAnswer("--reduce-motion is not available on an iOS simulator (Android/Chrome only). Use a Mac simulator's daex apple accessibility for reduced motion.", true);
+      }
+      if (typeof input.displaySize === "string" && input.displaySize.trim()) {
+        return textAnswer("--display-size is not available on an iOS simulator (Android only). Use daex apple content-size for Dynamic Type on iOS.", true);
+      }
       const payload: Record<string, unknown> = {};
-      if (typeof input.boldText === "boolean") payload.bold_text = input.boldText;
-      if (typeof input.reduceMotion === "boolean") payload.reduce_motion = input.reduceMotion;
       if (typeof input.increaseContrast === "boolean") payload.increase_contrast = input.increaseContrast;
-      if (typeof input.displaySize === "string" && input.displaySize.trim()) payload.display_size = input.displaySize.trim();
       if (!Object.keys(payload).length) {
-        return textAnswer("Specify at least one accessibility setting (boldText, reduceMotion, increaseContrast, or displaySize).", true);
+        return textAnswer("Specify --increase-contrast (increaseContrast) to update accessibility settings on a cloud iPhone.", true);
       }
       const failure = await act(phone, "set_accessibility_settings", payload, command());
       return textAnswer(
@@ -1240,9 +1148,10 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         return "the phone reported a failure";
       };
+      const stopSlotFlag = phone.slot && phone.slot !== "default" ? ` --slot ${phone.slot}` : "";
       const samplerHint = (err: string): string =>
         /sampler not running/i.test(err)
-          ? " Install and launch an app on the cloud iPhone first (or restart the session if it was started before diagnostics were enabled)."
+          ? ` Stop this phone (${BRAND.CLI} apple stop --machine cloud${stopSlotFlag}) and start via ${BRAND.CLI} expo preview --machine cloud${stopSlotFlag} --needs deviceState, ${BRAND.CLI} apple launch --machine cloud${stopSlotFlag} --needs deviceState, or ${BRAND.CLI} apple install --app <path> --machine cloud${stopSlotFlag} --needs deviceState so the session boots with the app attached to the device_state sampler.`
           : "";
       const formatResult = (body: Record<string, unknown>, label: string): CloudPhoneToolAnswer => {
         if (body.success === false) {
