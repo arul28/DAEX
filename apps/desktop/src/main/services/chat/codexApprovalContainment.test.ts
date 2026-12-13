@@ -153,15 +153,12 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
 
   // A redirection target is a file written, never the command: it cannot pass
   // as a trusted system binary by standing where the command head would be.
-  it("checks a redirection target even before the command", () => {
+  // A `cd` that fails (or never runs) leaves the shell where it was, so a
+  // relative path after it must stay inside from both directories.
+  it("checks redirection targets, and paths after a cd that may not have run", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, ">/usr/local/bin/pwn echo x")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >&/usr/local/bin/pwn")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >out.txt 2>&1")).toBe(true);
-  });
-
-  // A `cd` that fails (or never runs) leaves the shell where it was, so a
-  // relative path after it must stay inside from both directories.
-  it("checks paths after a cd from the directory it may not have left", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd missing/deep ; cat ../../x")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "false && cd app/src ; cat ../../x")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "bash -lc \"sl status -m\"")).toBe(true);
