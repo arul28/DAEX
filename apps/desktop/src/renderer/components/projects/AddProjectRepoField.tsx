@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { extractError, relativeWhen } from "../../lib/format";
+import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
+import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
+import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
@@ -75,14 +79,136 @@ export function RepoField({
         </span>
       ) : null}
       {listOpen ? (
-        <RepoList
-          onPick={(repo) => {
-            onChange(repo.cloneUrl);
-            setListOpen(false);
-          }}
-        />
+        // On the web there is no computer to list with: the account's GitHub
+        // connection lists the repositories instead.
+        isWebClientMode() ? (
+          <AccountRepoList
+            onPick={(url) => {
+              onChange(url);
+              setListOpen(false);
+            }}
+          />
+        ) : (
+          <RepoList
+            onPick={(repo) => {
+              onChange(repo.cloneUrl);
+              setListOpen(false);
+            }}
+          />
+        )
       ) : null}
     </div>
+  );
+}
+
+/** The account's GitHub repositories, with its GitHub sign-in when not connected. */
+function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
+  const github = useGithubAccountApp();
+  const repos = useAccountGithubRepositories(github.connected);
+  const [search, setSearch] = useState("");
+  const shown = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return needle ? repos.repositories.filter((repo) => repo.fullName.toLowerCase().includes(needle)) : repos.repositories;
+  }, [repos.repositories, search]);
+  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+
+  if (!github.connected) {
+    return (
+      <div className="ade-project-repos">
+        <div className="ade-project-list-note" role="status">
+          <GithubLogo size={17} weight="fill" aria-hidden />
+          <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
+          <button
+            type="button"
+            className="kit-btn"
+            disabled={connecting}
+            onClick={() => {
+              markGithubCloudConnectIntent();
+              void startGithubAccountAppSignIn(() => void github.refresh());
+            }}
+          >
+            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="ade-project-repos">
+      <div className="ade-project-input-wrap">
+        <MagnifyingGlass size={15} aria-hidden />
+        <input
+          className="ade-project-input"
+          type="text"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Filter your repositories…"
+          aria-label="Filter your repositories"
+        />
+      </div>
+      <div role="listbox" aria-label="Your repositories" aria-busy={repos.loading} style={{ maxHeight: 220, overflowY: "auto" }}>
+        {repos.loading && shown.length === 0 ? (
+          <div className="ade-project-list-note" role="status">
+            <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
+            Loading your repositories…
+          </div>
+        ) : shown.length === 0 ? (
+          <div className="ade-project-list-note" role="status">
+            <GithubLogo size={17} weight="fill" aria-hidden />
+            {search.trim() ? "No repositories match." : "No repositories found."}
+          </div>
+        ) : (
+          shown.map((repo) => (
+            <RepoRow
+              key={repo.fullName}
+              fullName={repo.fullName}
+              isPrivate={repo.private}
+              pushedAt={repo.pushedAt ?? null}
+              onPick={() => onPick(repo.htmlUrl ?? `https://github.com/${repo.owner}/${repo.name}`)}
+            />
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RepoRow({ fullName, isPrivate, pushedAt, onPick }: {
+  fullName: string;
+  isPrivate: boolean;
+  pushedAt: string | null;
+  onPick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={false}
+      className="kit-row"
+      onClick={onPick}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        width: "100%",
+        padding: "8px 12px",
+        border: "none",
+        textAlign: "left",
+        cursor: "pointer",
+        color: COLORS.textPrimary,
+        fontFamily: MONO_FONT,
+        fontSize: 12,
+      }}
+    >
+      <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {fullName}
+      </span>
+      {isPrivate ? <LockSimple size={11} weight="fill" aria-label="Private" /> : null}
+      <span style={{ fontFamily: SANS_FONT, fontSize: 11, color: COLORS.textMuted }}>
+        {pushedAt ? relativeWhen(pushedAt) : ""}
+      </span>
+    </button>
   );
 }
 
@@ -163,35 +289,13 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
           </div>
         ) : (
           repos.map((repo) => (
-            <button
+            <RepoRow
               key={repo.fullName}
-              type="button"
-              role="option"
-              aria-selected={false}
-              className="kit-row"
-              onClick={() => onPick(repo)}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                width: "100%",
-                padding: "8px 12px",
-                border: "none",
-                textAlign: "left",
-                cursor: "pointer",
-                color: COLORS.textPrimary,
-                fontFamily: MONO_FONT,
-                fontSize: 12,
-              }}
-            >
-              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {repo.fullName}
-              </span>
-              {repo.isPrivate ? <LockSimple size={11} weight="fill" aria-label="Private" /> : null}
-              <span style={{ fontFamily: SANS_FONT, fontSize: 11, color: COLORS.textMuted }}>
-                {repo.pushedAt ? relativeWhen(repo.pushedAt) : ""}
-              </span>
-            </button>
+              fullName={repo.fullName}
+              isPrivate={repo.isPrivate}
+              pushedAt={repo.pushedAt ?? null}
+              onPick={() => onPick(repo)}
+            />
           ))
         )}
       </div>
