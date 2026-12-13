@@ -19,6 +19,7 @@ import { injectFontFaces } from "./lib/fontFaces";
 import { captureError } from "../shared/sentry/capture";
 import { installAnimationPhaseAlignment } from "./lib/animationPhaseAlignment";
 import { reportRendererMemorySnapshot } from "./lib/rendererMemorySnapshot";
+import { isWindowActive, subscribeWindowActive } from "./lib/windowFocus";
 import { hydrateCloudTranscriptDiskCache } from "./state/cloudTranscriptDiskCache";
 
 // Every boot module has run (imports evaluate before this body).
@@ -165,21 +166,21 @@ function stopWatchdog() {
   rendererWatchdogIntervalId = null;
 }
 
-function handleVisibilityChange() {
-  if (document.visibilityState === "visible") {
+function syncWatchdogState() {
+  if (isWindowActive()) {
     startWatchdog();
   } else {
     stopWatchdog();
   }
 }
 
-document.addEventListener("visibilitychange", handleVisibilityChange);
+const unsubscribeWatchdogActive = subscribeWindowActive(syncWatchdogState);
 window.addEventListener("beforeunload", () => {
   stopWatchdog();
-  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  unsubscribeWatchdogActive();
 });
 
-if (document.visibilityState === "visible") {
+if (isWindowActive()) {
   startWatchdog();
 }
 

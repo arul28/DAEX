@@ -19,7 +19,7 @@ export function HarnessArtifactPreviewModal() {
   const [loading, setLoading] = useState(false);
   const [artifact, setArtifact] = useState<HarnessArtifactContent | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
 
   useEffect(() => {
     if (!request) {
@@ -32,7 +32,7 @@ export function HarnessArtifactPreviewModal() {
     setLoading(true);
     setError(null);
     setArtifact(null);
-    setCopied(false);
+    setCopy("idle");
 
     const reader = window.ade?.files?.readHarnessArtifact;
     if (typeof reader !== "function") {
@@ -41,7 +41,12 @@ export function HarnessArtifactPreviewModal() {
       return;
     }
 
-    void reader({ path: request.path }, request.pin ?? null).then(
+    if (!request.pin || !request.workspaceId || !request.sessionId) {
+      setLoading(false);
+      setError("Open this artifact from its original project chat.");
+      return;
+    }
+    void reader({ path: request.path, workspaceId: request.workspaceId, sessionId: request.sessionId }, request.pin).then(
       (result) => {
         if (cancelled) return;
         setArtifact(result);
@@ -64,11 +69,13 @@ export function HarnessArtifactPreviewModal() {
   const displayTitle = artifact?.title ?? request.path.split(/[\\/]/).pop() ?? request.path;
   const displayPath = artifact?.path ?? request.path;
 
-  const handleCopyPath = () => {
-    void navigator.clipboard?.writeText(displayPath).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    }).catch(() => undefined);
+  const handleCopyPath = async () => {
+    try {
+      await navigator.clipboard.writeText(displayPath);
+      setCopy("copied");
+    } catch {
+      setCopy("failed");
+    }
   };
 
   return (
@@ -78,7 +85,17 @@ export function HarnessArtifactPreviewModal() {
         if (!open) closeHarnessArtifactPreview();
       }}
       title={displayTitle}
-      description={displayPath}
+      description={copy === "failed" ? (
+        <span role="alert">
+          Couldn't copy — select path
+          <input readOnly value={displayPath} aria-label="Artifact path" autoFocus
+            onFocus={(event) => event.target.select()} className="block w-full select-text bg-transparent text-fg" />
+        </span>
+      ) : (
+        <span className="block truncate text-left" dir="rtl" title={displayPath}>
+          <bdi dir="ltr">{displayPath}</bdi>
+        </span>
+      )}
       icon={<FileText className="h-4 w-4 text-muted-fg" />}
       size="lg"
       width="min(56rem, 92vw)"
@@ -95,8 +112,8 @@ export function HarnessArtifactPreviewModal() {
             className="inline-flex items-center gap-1 rounded-md border border-border/60 px-2 py-1 text-[11px] text-muted-fg transition hover:bg-fg/[0.06] hover:text-fg"
             title="Copy path"
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copied ? "Copied" : "Copy path"}</span>
+            {copy === "copied" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            <span aria-live="polite">{copy === "copied" ? "Copied" : "Copy path"}</span>
           </button>
         </div>
       )}
@@ -109,14 +126,14 @@ export function HarnessArtifactPreviewModal() {
             {error}
           </div>
         ) : artifact ? (
-          <div className="space-y-3">
+          <div className="space-y-3 pb-4">
             {artifact.truncated ? (
               <div className="rounded-md border border-border/60 bg-fg/[0.03] px-3 py-1.5 text-[11.5px] text-muted-fg">
                 Showing the first 2 MB of this file.
               </div>
             ) : null}
             {artifact.kind === "markdown" ? (
-              <div className="prose-sm max-w-none text-[13px] leading-relaxed text-fg">
+              <div className="mx-auto max-w-[72ch] text-[14px] leading-[1.6] text-fg">
                 <ChatMarkdown>{artifact.content}</ChatMarkdown>
               </div>
             ) : (

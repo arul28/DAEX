@@ -1066,7 +1066,7 @@ export function summarizeIpaBuffer(
 
 // ---- Entitlement & IAP dependency scanner (free Apple ID warnings) ----
 
-const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { title: string; detail: string }> = {
+export const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { title: string; detail: string }> = {
   push: {
     title: "Push notifications",
     detail: "Apple Push Notification Service (aps-environment) is not available on free Apple ID signing — push notifications will not register or arrive on AppDrop installs.",

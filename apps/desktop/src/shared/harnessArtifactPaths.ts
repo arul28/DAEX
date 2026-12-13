@@ -19,6 +19,8 @@ export const HARNESS_ARTIFACT_BLOCKED_SEGMENTS = new Set<string>([
 ]);
 
 export type FilesReadHarnessArtifactArgs = {
+  workspaceId: string;
+  sessionId: string;
   path: string;
 };
 

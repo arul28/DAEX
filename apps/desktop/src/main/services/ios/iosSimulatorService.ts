@@ -485,15 +485,18 @@ export class IosSimulatorTargetRootMismatchError extends Error {
 
 /** What the relay and the phone are told about a published Expo preview (no secrets). */
 function phonePreviewFacts(
-  compat: { compatible: boolean; projectSdk?: number | null; reason?: string | null } | null,
+  compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null,
   projectDir: string | null,
   sdkMajor: number | null,
 ) {
+  // The offline fallback can be an expired SDK. Only a current comparison
+  // or a known native build requirement should disable the phone link.
+  const verified = compat !== null && (compat.likelyNeedsDevBuild || (!compat.offline && compat.projectSdk != null && compat.appStoreSdk != null));
   return {
     projectName: projectDir ? path.basename(projectDir) : null,
     sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
-    compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
-    mismatchReason: compat && !compat.compatible ? compat.reason ?? null : null,
+    compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
+    mismatchReason: verified && !compat.compatible ? compat.reason : null,
   };
 }
 
@@ -2723,6 +2726,26 @@ function recoverStaleLaunchTarget(
     return inRoot.find((candidate) => candidate.kind === "installed" && candidate.bundleId === parts[2]) ?? null;
   }
   return null;
+}
+
+/**
+ * `--target MyApp`: a scheme, product or target name instead of an id, when
+ * exactly one buildable target under the root answers to it.
+ */
+function launchTargetByName(
+  name: string,
+  targets: IosSimulatorLaunchTarget[],
+  projectRoot: string,
+): IosSimulatorLaunchTarget | null {
+  const wanted = name.trim().toLowerCase();
+  if (!wanted) return null;
+  const matches = targets.filter((candidate) => (
+    targetPathWithinRoot(projectRoot, candidate)
+    && [candidate.scheme, candidate.productName, candidate.name].some((value) => value?.trim().toLowerCase() === wanted)
+  ));
+  // Buildable targets only: an installed app of the same name would run old code.
+  const buildable = matches.filter((candidate) => candidate.kind === "project");
+  return buildable.length === 1 ? buildable[0]! : null;
 }
 
 /**
@@ -5335,12 +5358,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       assertTargetIdWithinRoot(launchArgs.targetId, projectRoot);
       target = targets.find((candidate) => candidate.id === launchArgs.targetId) ?? null;
       target ??= recoverStaleLaunchTarget(launchArgs.targetId, targets, projectRoot);
+      target ??= launchTargetByName(launchArgs.targetId, targets, projectRoot);
       if (!target) {
         const decoded = decodeTargetId(launchArgs.targetId);
         if (decoded[0] === "project" && decoded[1]) {
           throw new IosSimulatorTargetRootMismatchError(`no Xcode project ${decoded[1]} exists under the build root ${projectRoot}.`);
         }
-        throw new Error(`Launch target ${launchArgs.targetId} was not found. Refresh launchable iOS apps and try again.`);
+        throw new AdeExpectedError(
+          `Launch target ${launchArgs.targetId} was not found. Pass a target id or a scheme name from \`daex apple apps\`.`,
+          "user",
+        );
       }
       if (!targetPathWithinRoot(projectRoot, target)) {
         throw new IosSimulatorTargetRootMismatchError(`launch target ${target.name} resolves outside the build root ${projectRoot}.`);
@@ -9298,12 +9325,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // Cross-platform parity (Windows, Linux, macOS): when no simulator preview
       // started Metro yet for this target app, start a lane-scoped headless Metro
       // server directly so 1-tap Expo Go preview over the relay works on every OS.
-      if (!matched && requestedPort === null && matchingPathServers.length === 0) {
+      if (!matched && matchingPathServers.length === 0) {
         if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
           throw new Error("Expo preview tunnel start was cancelled.");
         }
         const started = await expo().startMetroOnly({
           laneId: laneKey,
+          port: requestedPort,
           projectRoot: scopedRoot,
           path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
           shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,
@@ -9383,6 +9411,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /* Physical iPhone (`devicectl`): discover, build, install & launch over USB or same Wi-Fi. */
     listPhysicalDevices: async () => discoverPhysicalDevices(),
     runOnPhysicalDevice: async (runArgs?: {
+      path?: string | null;
       target?: string | null;
       appPath?: string | null;
       bundleId?: string | null;
@@ -9392,14 +9421,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       configuration?: string | null;
       teamId?: string | null;
       installOnly?: boolean;
+      rememberDevice?: boolean;
       laneId?: string | null;
       agentCaller?: boolean;
     }) => {
       const effectiveProjectRoot = runArgs?.agentCaller ? null : (runArgs?.projectRoot ?? null);
-      const scopedRoot = await resolveScopedRoot({
-        laneId: runArgs?.laneId ?? null,
-        projectRoot: effectiveProjectRoot,
-      });
+      const workspace = await resolveScopedRoot({ laneId: runArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const scopedRoot = runArgs?.path ? appleWorkspacePath(workspace, runArgs.path) : workspace;
       const safeAppPath = runArgs?.appPath?.trim()
         ? resolvePathWithinRoot(scopedRoot, runArgs.appPath.trim(), { allowMissing: false })
         : null;
@@ -9416,6 +9444,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         configuration: runArgs?.configuration ?? null,
         teamId: runArgs?.teamId ?? null,
         installOnly: runArgs?.installOnly ?? false,
+        rememberDevice: runArgs?.rememberDevice,
       });
     },
 

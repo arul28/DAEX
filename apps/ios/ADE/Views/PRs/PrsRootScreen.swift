@@ -387,6 +387,9 @@ struct PRsTabView: View, Equatable {
     // tab shows again: the same repository keeps the open PR, and a computer
     // that came online meanwhile closes it.
     .onChange(of: "\(isActive)|\(directRepo?.fullName ?? "")", initial: true) { _, _ in
+      if isActive {
+        syncService.notePrsTabBecameActive()
+      }
       let repo = directRepo?.fullName
       guard isActive, repo != lastActiveDirectRepo else { return }
       lastActiveDirectRepo = repo

@@ -67,7 +67,9 @@ up (or `daex skill show daex-cli-control-plane references/<file>`):
 `daex secrets request NAME --reason "<why>"` (add `--generate` to suggest a
 strong one). Use a stored secret by name; you never read its value:
 `daex secrets exec --env NAME -- sh -c 'gh secret set X --body "$NAME"'` runs
-the command with it in the environment and masks it in the output. Use
+the command with it in the environment and masks it in the output. `--cwd <dir>`
+runs it in a folder of this project or its lanes; `--raw` prints only its masked
+stdout (stderr to stderr, exit code kept), no JSON. Use
 secrets only when the user names one or the task plainly needs it.
 Saved logins are **daex-browser**'s `daex browser signin`; sign-in codes are
 `daex code wait --site <host>`. The person's texts (on their Mac, when they
@@ -100,6 +102,9 @@ was your own idea, ask in words first.
 Browser, App Control, Apple device and proof commands talk to the running DAEX
 app. They find it on their own; you do not need `--socket`. When DAEX is not
 running they fail with a clear error instead of acting on a copy.
+`daex` never makes a folder a project by itself: in a folder that isn't one it
+refuses and names `daex projects add <path>` (the same as Add project in the
+app). Run that only when the person asks for the project.
 To show a surface to the user: `daex ui show browser|apple|proof`. To take over
 a surface you did not start: that surface's `claim` command. Detail:
 `references/app-surfaces.md`.
@@ -472,7 +477,8 @@ Organize related chats or lanes across the Work sidebar and board with
 `daex groups list --text`, `daex groups show <id-or-name> --text`,
 `daex groups add "<name>" [<session-id...>] [--lane <lane-id>]`,
 `daex groups remove [<session-id...>] [--lane <lane-id>]`, `daex groups rename|update|dissolve`,
-or `daex chat group "<name>" | --clear`.
+or `daex chat group "<name>" | --clear`. Add `--machine <name>` to group chats
+on another machine; a group name keeps one id on both machines.
 Your current group is in `$DAEX_WORK_GROUP_NAME` / `$DAEX_WORK_GROUP_ID` (unset if ungrouped)
 and shown by `daex chat list --text` / `daex chat show --text`. Run `daex help groups` or read `references/work-board.md`.
 

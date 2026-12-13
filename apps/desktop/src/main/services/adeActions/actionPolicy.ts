@@ -579,7 +579,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's lanes, saved chats, copies, backups and jobs are read from any folder
   // (`ade cloud lanes|chats|sessions|backups|jobs|project`); `lane_keep` only restarts an idle clock.
   cloud: [
-    "access", "status", "list", "hours", "limits", "sleep", "wake", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
+    "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
@@ -1553,6 +1553,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // sizes, agent limits, canStartLane); no key, no wake, no spend.
     "access", "status", "list", "hours", "create", "sleep", "wake", "resize", "update",
     "copy", "move", "delete", "make_status", "limits", "set_limits",
+    // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
+    "health",
     // Which asleep computer saved a chat, and its project there: no wake, no messages.
     "saved_chat_machine",
     // The account's lanes (on a computer, or its computer deleted), saved chats, CLI

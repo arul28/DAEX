@@ -40,6 +40,7 @@ export type AppleErrorDescription = {
   sentence: string;
   detail: string;
   action?: AppleErrorAction;
+  wakeRefused?: boolean;
   /** Calm non-error notice (e.g. a sleeping cloud computer): render without red error chrome or Report. */
   notice?: boolean;
 };
@@ -205,8 +206,8 @@ export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
   const stripped = stripIpcPrefix(detail);
   const code = codeOf(error);
-  if (code === APPLE_WAKE_REFUSAL_CODE && stripped) {
-    return { sentence: stripped, detail };
+  if (code === APPLE_WAKE_REFUSAL_CODE) {
+    return { sentence: stripped || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake", wakeRefused: true };
   }
   const haystack = `${code} ${stripped}`;
   for (const rule of RULES) {

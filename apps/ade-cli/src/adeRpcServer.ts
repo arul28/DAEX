@@ -180,6 +180,7 @@ import {
   type ExternalSessionProvider,
   type ExternalSessionSummary,
   type ComputerUseArtifactOwner,
+  type ComputerUseArtifactRecord,
   type LaneCreator,
   type LaneLinearIssue,
   type LaneLinearIssueLink,
@@ -10130,6 +10131,13 @@ async function runTool(args: {
     ) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "The requested proof owner is not authorized for this caller.");
     }
+    // The stored file on this host, for rows the caller may already see. The
+    // broker confines it to the project's artifacts folder; a missing file or
+    // a hosted URL gets no path.
+    const withFilePath = <T extends ComputerUseArtifactRecord>(artifact: T): T & { filePath?: string } => {
+      const filePath = runtime.computerUseArtifactBrokerService.resolveArtifactFilePath(artifact);
+      return filePath && fs.existsSync(filePath) ? { ...artifact, filePath } : artifact;
+    };
     // Named ids are read one by one, so an old item is not lost behind the
     // newest `limit` (`ade proof publish` posts the items the agent names).
     const requestedIds = Array.isArray(toolArgs.artifactIds)
@@ -10165,7 +10173,8 @@ async function runTool(args: {
         scope: { projectWide: false, owners: owners.map((owner) => ({ kind: owner.kind, id: owner.id })) },
         artifacts: [...artifacts.values()]
           .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-          .slice(0, limit),
+          .slice(0, limit)
+          .map(withFilePath),
       };
     }
     return {
@@ -10184,7 +10193,7 @@ async function runTool(args: {
           // Same exclusion as the scoped branch above, for the same reason.
           ...PROOF_LISTING_ARTIFACT_FILTER,
           limit: asNumber(toolArgs.limit, 50),
-        })),
+        }).map(withFilePath)),
     };
   }
 

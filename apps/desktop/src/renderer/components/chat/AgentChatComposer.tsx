@@ -19,7 +19,6 @@ import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
 import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
-import { BorderBeam } from "border-beam";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -139,7 +138,7 @@ import {
 } from "./composerModelChip";
 import { ModelChipSegmentMenu } from "./ModelChipSegmentMenu";
 import { ComposerModelHintChip } from "./ComposerModelHintChip";
-import { useComposerModelHint } from "./useComposerModelHint";
+import { useComposerModelHint, type ComposerModelHintArgs } from "./useComposerModelHint";
 import { useQuickSlotComposerTarget } from "../../quickSlots/useQuickSlotComposerTarget";
 import { formatModelMentionToken, parseModelMentionToken, parseModelMentions } from "../../../shared/modelMentions";
 import {
@@ -3643,18 +3642,24 @@ function AgentChatComposerImpl({
     }
     setSmartLinkEditorEnabled(true);
   };
-  const draftNeedsRichEditor = () => (
-    hasChatOutputContext(draft)
-    || hasBrowserTabMention(draft)
-    || parseChatMentions(draft).length > 0
-    || parseModelMentions(draft).length > 0
-    // A restored `[Image #k]` / `[File #k: name]` whose attachment exists is
-    // a chip, and chips live in the rich editor.
-    || parseAttachmentTokens(draft).some((token) => resolveAttachmentToken(attachments, token) != null)
-    // An upload's placeholder is an uploading token (or, once its upload
-    // is gone, nothing); either way the rich editor turns it from text.
-    || hasPendingAttachmentToken(draft)
-  );
+  const draftNeedsRichEditor = () => {
+    if (!draft) return false;
+    const hasAngle = draft.includes("<");
+    const hasAt = draft.includes("@");
+    const hasBracket = draft.includes("[");
+    if (!hasAngle && !hasAt && !hasBracket) return false;
+    if (hasAngle && (hasChatOutputContext(draft) || hasBrowserTabMention(draft))) return true;
+    if (hasAt && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0)) return true;
+    if (hasBracket) {
+      // An upload's placeholder is an uploading token (or, once its upload
+      // is gone, nothing); either way the rich editor turns it from text.
+      if (hasPendingAttachmentToken(draft)) return true;
+      // A restored `[Image #k]` / `[File #k: name]` whose attachment exists is
+      // a chip, and chips live in the rich editor.
+      if (attachments.length > 0 && parseAttachmentTokens(draft).some((token) => resolveAttachmentToken(attachments, token) != null)) return true;
+    }
+    return false;
+  };
   useEffect(() => {
     // Already rich: the five parses would only confirm it, per keystroke.
     if (smartLinkEditorEnabled) return;
@@ -8666,31 +8671,19 @@ function AgentChatComposerImpl({
         }
       : null
   ), [contextTierSelectionLocked, copilotContextTier, hintContextChoice, modelId, modelSelectionLocked, onCopilotContextTierChange, turnActive]);
-  const modelHint = useComposerModelHint({
-    draft,
-    attachments,
-    laneName: scheduledSendContext?.laneName ?? null,
-    chatHasHistory: chatHasMessages,
-    modelId,
-    reasoningEffort,
-    allowedModelIds: constrainModelSelection ? availableModelIds ?? null : null,
-    pin: modelRuntimePin,
-    ownerBinding: composerMachineBinding,
-    // The hint reads Smart decisions and the project's settings, which a
-    // personal chat has none of (and with no project open, nothing to ask).
-    hidden: turnActive || modelSelectionLocked || !modelId || Boolean(activeHarnessPreset) || !projectChatPane,
-    effortPickedByHand,
-    contextChoice: hintContextChoice,
-    contextTier: copilotContextTier,
-    onModelChange,
-    onReasoningEffortChange,
-    onContextTierChange: onCopilotContextTierChange && modelId
-      ? (tier) => onCopilotContextTierChange(modelId, tier)
-      : null,
-  });
+  const [modelHintVisible, setModelHintVisible] = useState(false);
   // Read at send time: the latest advice, without re-creating the submit callback.
-  const recordModelHintSendRef = useRef(modelHint.recordSend);
-  recordModelHintSendRef.current = modelHint.recordSend;
+  const recordModelHintSendRef = useRef<() => void>(() => {});
+  const modelHintHidden = turnActive || modelSelectionLocked || !modelId || Boolean(activeHarnessPreset) || !projectChatPane;
+  const modelHintAllowedModelIds = constrainModelSelection ? availableModelIds ?? null : null;
+  const modelHintLaneName = scheduledSendContext?.laneName ?? null;
+  const handleModelHintContextTierChange = useMemo(
+    () => (onCopilotContextTierChange && modelId
+      ? (tier: AgentChatCopilotContextTier) => onCopilotContextTierChange(modelId, tier)
+      : null),
+    [modelId, onCopilotContextTierChange],
+  );
+  const draftForModelHint = draftStore ? undefined : draft;
 
   // Held off for the pane's reason. A launch elsewhere (background, scheduled)
   // always is; Send and Enter are not for a draft the pane runs without it
@@ -8852,19 +8845,6 @@ function AgentChatComposerImpl({
     if (builtInBrowserContextItems.some((item) => item.id === selectedBuiltInBrowserContextId)) return;
     setSelectedBuiltInBrowserContextId(null);
   }, [builtInBrowserContextItems, selectedBuiltInBrowserContextId]);
-  // Idle composer motion keeps the GPU busy; keep the animated beam to active
-  // turns.
-  // BorderBeam disabled — the traveling beam around the composer read as
-  // distracting chrome.
-  const composerBeamActive = false
-    && isActive
-    && layoutVariant !== "grid-tile"
-    && !iosSimulatorOpen
-    && turnActive;
-  const composerBeamVariant = turnActive ? "ocean" : "colorful";
-  const composerBeamDuration = turnActive ? 20 : 5;
-  const composerBeamStrength = turnActive ? 0.26 : 0.44;
-
   const parallelReady =
     parallelChatMode
     && parallelModelSlots.length >= 2
@@ -9317,6 +9297,47 @@ function AgentChatComposerImpl({
   // Collapses permission and thinking-level labels before the model name when
   // the row runs out of room (`data-composer-fit` in index.css).
   const composerControlsRowRef = useComposerControlsFit();
+  const modelHintBridge = useMemo(() => (
+    <ComposerModelHintBridge
+      draft={draftForModelHint}
+      draftStore={draftStore}
+      attachments={attachments}
+      laneName={modelHintLaneName}
+      chatHasHistory={chatHasMessages}
+      modelId={modelId}
+      reasoningEffort={reasoningEffort}
+      allowedModelIds={modelHintAllowedModelIds}
+      pin={modelRuntimePin}
+      ownerBinding={composerMachineBinding}
+      hidden={modelHintHidden}
+      effortPickedByHand={effortPickedByHand}
+      contextChoice={hintContextChoice}
+      contextTier={copilotContextTier}
+      onModelChange={onModelChange}
+      onReasoningEffortChange={onReasoningEffortChange}
+      onContextTierChange={handleModelHintContextTierChange}
+      recordSendRef={recordModelHintSendRef}
+      onChipVisibleChange={setModelHintVisible}
+    />
+  ), [
+    attachments,
+    chatHasMessages,
+    composerMachineBinding,
+    copilotContextTier,
+    draftForModelHint,
+    draftStore,
+    effortPickedByHand,
+    handleModelHintContextTierChange,
+    hintContextChoice,
+    modelHintAllowedModelIds,
+    modelHintHidden,
+    modelHintLaneName,
+    modelId,
+    modelRuntimePin,
+    onModelChange,
+    onReasoningEffortChange,
+    reasoningEffort,
+  ]);
   const modelControls = useMemo(() => (
     <div
       ref={composerControlsRowRef}
@@ -9516,7 +9537,7 @@ function AgentChatComposerImpl({
             reasoningEffort={reasoningEffort}
             // An open chat shows its own level: the family's memory is another chat's pick (B14-34).
             showFamilyDefault={!sessionId}
-            squeezed={modelHint.chip != null}
+            squeezed={modelHintVisible}
             onChange={handleReasoningEffortPickerChange}
             disabled={effortSelectionLocked ?? modelSelectionLocked}
             compact
@@ -9529,7 +9550,7 @@ function AgentChatComposerImpl({
             copilotAutoTierPending={copilotAutoTierPending}
             {...(onCopilotAutoTierChange ? { onCopilotAutoTierChange } : {})}
           />
-          <ComposerModelHintChip chip={modelHint.chip} />
+          {modelHintBridge}
           {modelAccessory}
         </>
       ) : null}
@@ -9554,7 +9575,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -9941,68 +9962,7 @@ function AgentChatComposerImpl({
     />
   ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
 
-  return (
-    <>
-      {issueContextMenu}
-      {accountMenu}
-      {issuePickerModals}
-      {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
-        <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
-          Prompt copies to clipboard on send.{" "}
-          <button
-            type="button"
-            className="text-fg/70 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg"
-            onClick={onOpenLaunchPromptClipboardSettings}
-          >
-            Setting
-          </button>
-        </div>
-      ) : null}
-      {voiceError ? (
-        <div
-          role="status"
-          className="mx-auto mb-1.5 flex w-full max-w-[var(--chat-column,52rem)] items-center justify-between gap-2 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-amber-300/80"
-        >
-          <span>{voiceError}</span>
-          <button
-            type="button"
-            className="text-amber-200/60 underline decoration-amber-200/20 underline-offset-2 transition-colors hover:text-amber-100"
-            onClick={() => setVoiceError(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
-      {/* Always mounted, so a screen reader hears Send turn off for a
-          sign-in even when the status lands after the box. It says what the
-          Send button does: a command that runs anyway (`sendBlockExempt`)
-          clears it. */}
-      <div role="status" className="sr-only">
-        {sendBlocked && sendBlockedReason ? `Send is off. ${sendBlockedReason}` : null}
-      </div>
-      {aboveComposerSlot ? (
-        // Same frame as the box below: its side inset outside, its column width inside.
-        <div className={cn("min-w-0", composerInsetClassName)}>
-          <div
-            data-composer-above-slot="true"
-            // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
-            // Its parts stack (a sign-in card above a cloud lane's card).
-            className={cn("mb-1.5 flex min-w-0 flex-col gap-1.5 empty:hidden", layoutVariant === "grid-tile" ? "w-full" : "mx-auto w-full max-w-[var(--chat-column,52rem)]")}
-          >
-            {aboveComposerSlot}
-          </div>
-        </div>
-      ) : null}
-      <BorderBeam
-        size="md"
-        colorVariant={composerBeamVariant}
-        duration={composerBeamDuration}
-        strength={composerBeamStrength}
-        active={composerBeamActive}
-        borderRadius={18}
-        className={composerFrameClassName}
-        style={{ overflow: "visible" }}
-      >
+  const composerShell = (
       <ChatComposerShell
       mode={surfaceMode}
       glowColor={composerGlowColor}
@@ -11115,8 +11075,8 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAnswer={(answers) => { void onApproval("accept", null, answers); }}
-              onDecline={() => { void onApproval("decline"); }}
+              onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
+              onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
             />
           );
         }
@@ -11235,10 +11195,140 @@ function AgentChatComposerImpl({
         );
       })()}
       </ChatComposerShell>
-      </BorderBeam>
+  );
+
+  return (
+    <>
+      {issueContextMenu}
+      {accountMenu}
+      {issuePickerModals}
+      {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
+        <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
+          Prompt copies to clipboard on send.{" "}
+          <button
+            type="button"
+            className="text-fg/70 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg"
+            onClick={onOpenLaunchPromptClipboardSettings}
+          >
+            Setting
+          </button>
+        </div>
+      ) : null}
+      {voiceError ? (
+        <div
+          role="status"
+          className="mx-auto mb-1.5 flex w-full max-w-[var(--chat-column,52rem)] items-center justify-between gap-2 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-amber-300/80"
+        >
+          <span>{voiceError}</span>
+          <button
+            type="button"
+            className="text-amber-200/60 underline decoration-amber-200/20 underline-offset-2 transition-colors hover:text-amber-100"
+            onClick={() => setVoiceError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+      {/* Always mounted, so a screen reader hears Send turn off for a
+          sign-in even when the status lands after the box. It says what the
+          Send button does: a command that runs anyway (`sendBlockExempt`)
+          clears it. */}
+      <div role="status" className="sr-only">
+        {sendBlocked && sendBlockedReason ? `Send is off. ${sendBlockedReason}` : null}
+      </div>
+      {aboveComposerSlot ? (
+        // Same frame as the box below: its side inset outside, its column width inside.
+        <div className={cn("min-w-0", composerInsetClassName)}>
+          <div
+            data-composer-above-slot="true"
+            // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
+            // Its parts stack (a sign-in card above a cloud lane's card).
+            className={cn("mb-1.5 flex min-w-0 flex-col gap-1.5 empty:hidden", layoutVariant === "grid-tile" ? "w-full" : "mx-auto w-full max-w-[var(--chat-column,52rem)]")}
+          >
+            {aboveComposerSlot}
+          </div>
+        </div>
+      ) : null}
+      <div className={composerFrameClassName}>
+        {composerShell}
+      </div>
     </>
   );
 }
+
+const MODEL_HINT_DRAFT_DEBOUNCE_MS = 150;
+const NOOP_RECORD_SEND = () => {};
+
+type ComposerModelHintBridgeProps = Omit<ComposerModelHintArgs, "draft"> & {
+  draft?: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  recordSendRef: React.MutableRefObject<() => void>;
+  onChipVisibleChange: (visible: boolean) => void;
+};
+
+/**
+ * Isolates `useComposerModelHint` from `AgentChatComposerImpl`'s per-keystroke
+ * render path: when `draftStore` is provided, subscribes directly with a short
+ * debounce (and unsubscribes completely when hidden or once the chat has
+ * history), so typing never tears down/recreates hint timers or invalidates
+ * `modelControls` on every keystroke.
+ */
+const ComposerModelHintBridge = React.memo(function ComposerModelHintBridge({
+  draft,
+  draftStore,
+  recordSendRef,
+  onChipVisibleChange,
+  ...args
+}: ComposerModelHintBridgeProps) {
+  const enabled = !args.hidden && !args.chatHasHistory;
+  const [storeDraft, setStoreDraft] = useState<string>(() => (draftStore && enabled ? draftStore.get() : ""));
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    if (!enabled) {
+      setStoreDraft((current) => (current === "" ? current : ""));
+      return undefined;
+    }
+    setStoreDraft(draftStore.get());
+    let timer: number | null = null;
+    const unsubscribe = draftStore.subscribe(() => {
+      const next = draftStore.get();
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (next.trim().length === 0) {
+        setStoreDraft((current) => (current === next ? current : next));
+        return;
+      }
+      timer = window.setTimeout(() => {
+        timer = null;
+        setStoreDraft((current) => (current === next ? current : next));
+      }, MODEL_HINT_DRAFT_DEBOUNCE_MS);
+    });
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [draftStore, enabled]);
+
+  const effectiveDraft = draftStore ? storeDraft : (draft ?? "");
+  const modelHint = useComposerModelHint({
+    ...args,
+    draft: effectiveDraft,
+  });
+  recordSendRef.current = modelHint.recordSend;
+
+  const chipVisible = modelHint.chip != null;
+  useEffect(() => {
+    onChipVisibleChange(chipVisible);
+  }, [chipVisible, onChipVisibleChange]);
+  useEffect(() => () => {
+    recordSendRef.current = NOOP_RECORD_SEND;
+    onChipVisibleChange(false);
+  }, [onChipVisibleChange, recordSendRef]);
+
+  return <ComposerModelHintChip chip={modelHint.chip} />;
+});
 
 /**
  * The pane re-renders once per streamed event, and the composer is its largest

@@ -272,6 +272,7 @@ struct SettingsAppStoreConnectStatus: Decodable, Equatable {
   var `where`: Where?
   /// Connected Apple Developer teams (nil on older desktop runtimes).
   var teams: [Team]?
+  var projectTeams: [String: String]?
   /// Lightweight visible app count from the last check, when known.
   var appsCount: Int?
 

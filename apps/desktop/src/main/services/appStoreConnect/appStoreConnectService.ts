@@ -97,6 +97,7 @@ export type AppStoreConnectVault = Omit<AppStoreConnectVaultReader, "list"> & {
 };
 
 export type AppStoreConnectDeviceStore = {
+  getSettledSync?(key: string): string | null;
   getSync(key: string): string | null;
   setSync(key: string, value: string): void;
   deleteSync(key: string): void;
@@ -199,7 +200,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   };
 
   /** The vault (signed in), its rows (active and tombstone), and the bundle this computer may use, read once. */
-  const readHere = () => {
+  const readHere = (maintenance = true) => {
     const vault = deps.vault();
     const accountUserId = vault ? currentAccountUserId() : null;
     const rows = vault ? vault.list(APP_STORE_CONNECT_VAULT_SCOPE) : [];
@@ -207,7 +208,9 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     const rawRow = vault ? findAppStoreConnectRawVaultRow(rows, APP_STORE_CONNECT_VAULT_KEY) : null;
     const teamsRow = vault ? findAppStoreConnectVaultRow(rows, APP_STORE_CONNECT_TEAMS_VAULT_KEY) : null;
     const rawTeamsRow = vault ? findAppStoreConnectRawVaultRow(rows, APP_STORE_CONNECT_TEAMS_VAULT_KEY) : null;
-    const here = readAppStoreConnectBundleHere({ vault, device: deps.device(), row, rawRow, teamsRow, warn });
+    const store = deps.device();
+    const device = maintenance ? store : store?.getSettledSync ? { getSync: store.getSettledSync.bind(store) } : null;
+    const here = readAppStoreConnectBundleHere({ vault, device, row, rawRow, teamsRow, warn });
     return { vault, accountUserId, row, rawRow, teamsRow, rawTeamsRow, here };
   };
 
@@ -404,12 +407,14 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     }
   };
 
-  const getStatus = (): AppStoreConnectStatus => {
-    const snapshot = readHere();
-    migrateLegacyCombinedIfNeeded(snapshot);
-    pruneMigratedDeviceCopyIfConfirmed(snapshot);
+  const readStatus = (maintenance: boolean): AppStoreConnectStatus => {
+    const snapshot = readHere(maintenance);
+    if (maintenance) {
+      migrateLegacyCombinedIfNeeded(snapshot);
+      pruneMigratedDeviceCopyIfConfirmed(snapshot);
+    }
     const { vault, row, here } = snapshot;
-    const pendingKeys = reconcileAndListPendingKeySummaries(snapshot);
+    const pendingKeys = maintenance ? reconcileAndListPendingKeySummaries(snapshot) : [];
     const base = {
       storageNote: !vault ? SIGNED_OUT_NOTE : here.state === "ready" && here.storage === "device" ? DEVICE_WHILE_SIGNED_IN_NOTE : null,
       where: row?.where ? normalizeWhereScope(row.where) : null,
@@ -436,6 +441,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     if (here.state === "off_here") return emptyAppStoreConnectStatus({ ...base, storage: "account", offHere: true });
     return emptyAppStoreConnectStatus(base);
   };
+  const getStatus = () => readStatus(true);
 
   /** Ask Apple; a refusal becomes the sentence to show. */
   const checkWithApple = async (
@@ -1154,6 +1160,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
 
   return {
     getStatus,
+    getPlanningStatus: () => readStatus(false),
 
     /**
      * Start fetching asc while the person fills in the card, so their Connect

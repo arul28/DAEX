@@ -9,11 +9,11 @@
  *   ADE_PROJECT_ROOT=/path/to/repo node ./scripts/export-browser-mock-ade-snapshot.mjs
  *   node ./scripts/export-browser-mock-ade-snapshot.mjs --optional
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { fetchGithubActivityForBrowser, GITHUB_STATS_DEADLINE_MS } from "./browserMockGithubActivity.mjs";
 
@@ -27,13 +27,78 @@ const REPO_ROOT_FROM_SCRIPT = path.resolve(__dirname, "../../..");
 const USAGE_SNAPSHOT_CACHE_VERSION = 2;
 const USAGE_SNAPSHOT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-const args = process.argv.slice(2);
-const optional = args.includes("--optional");
-const positionalRoot = args.find((arg) => !arg.startsWith("-"));
+/**
+ * Global UTF-8 byte budget for the generated Vite mock JSON.
+ * `browserMock.ts` loads this file eagerly via `import.meta.glob`, so an
+ * unbounded 100 MB+ export exhausts Vite/esbuild heap during `predev:vite`.
+ */
+export const DEFAULT_MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+const MAX_PR_ROWS = 250;
+const MAX_PR_SNAPSHOTS = 80;
+const MAX_CHAT_TRANSCRIPT_SESSIONS = 40;
+const MAX_CHAT_TRANSCRIPT_EVENTS_PER_SESSION = 300;
+const MAX_CHAT_TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+
+export function utf8ByteLength(text) {
+  return Buffer.byteLength(String(text ?? ""), "utf8");
+}
+
+/**
+ * Truncate a JS string so its UTF-8 encoding fits within `maxBytes` without
+ * splitting UTF-16 surrogate pairs.
+ */
+export function truncateUtf8String(value, maxBytes) {
+  const str = String(value ?? "");
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  let bytes = 0;
+  let endIndex = 0;
+  for (let i = 0; i < str.length; ) {
+    const codePoint = str.codePointAt(i);
+    const charLen = codePoint > 0xffff ? 2 : 1;
+    const charBytes =
+      codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    i += charLen;
+    endIndex = i;
+  }
+  return str.slice(0, endIndex);
+}
+
+export function resolveMaxSnapshotBytes(env = process.env) {
+  const raw = env?.ADE_BROWSER_MOCK_MAX_BYTES;
+  if (raw == null || String(raw).trim() === "") return DEFAULT_MAX_SNAPSHOT_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.floor(parsed) <= 0) return DEFAULT_MAX_SNAPSHOT_BYTES;
+  return Math.floor(parsed);
+}
+
+export function isEntryScript(argv1, moduleUrl, platform = process.platform) {
+  if (!argv1) return false;
+  try {
+    const entryPath = realpathSync.native(path.resolve(argv1));
+    const modulePath = realpathSync.native(fileURLToPath(moduleUrl));
+    if (platform === "win32") {
+      return entryPath.toLowerCase() === modulePath.toLowerCase();
+    }
+    return entryPath === modulePath;
+  } catch {
+    try {
+      const entryUrl = pathToFileURL(path.resolve(argv1)).href;
+      return platform === "win32"
+        ? entryUrl.toLowerCase() === moduleUrl.toLowerCase()
+        : entryUrl === moduleUrl;
+    } catch {
+      return false;
+    }
+  }
+}
 
 function resolveWorktreeParentRoot(dir) {
+  const normalized = path.resolve(dir);
   const sep = path.sep;
-  const parts = dir.split(sep);
+  const parts = normalized.split(sep);
   for (let i = parts.length - 1; i >= 0; i -= 1) {
     if (parts[i] === "worktrees" && i > 0 && parts[i - 1] === ".ade") {
       const root = parts.slice(0, i - 1).join(sep) || sep;
@@ -43,7 +108,7 @@ function resolveWorktreeParentRoot(dir) {
   return null;
 }
 
-function resolveProjectRoot() {
+function resolveProjectRoot(positionalRoot) {
   if (process.env.ADE_PROJECT_ROOT) {
     return path.resolve(process.env.ADE_PROJECT_ROOT);
   }
@@ -68,9 +133,6 @@ function resolveProjectRoot() {
   return REPO_ROOT_FROM_SCRIPT;
 }
 
-const projectRoot = resolveProjectRoot();
-const dbPath = path.join(projectRoot, ".ade", "ade.db");
-
 async function removeStaleSnapshot(reason) {
   try {
     await fs.unlink(OUT_FILE);
@@ -80,25 +142,7 @@ async function removeStaleSnapshot(reason) {
   }
 }
 
-if (!existsSync(dbPath)) {
-  const message =
-    `[export-browser-mock-ade] No database at ${dbPath}\n` +
-    "Open the project in ADE (Electron) once, or set ADE_PROJECT_ROOT to a repo with .ade/ade.db";
-  if (optional) {
-    await removeStaleSnapshot("no .ade/ade.db found");
-    console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
-    process.exit(0);
-  }
-  console.error(message);
-  process.exit(1);
-}
-
-const db = new DatabaseSync(dbPath, { readOnly: true, open: true });
-db.exec("PRAGMA busy_timeout = 5000");
-
-const MAX_CHAT_TRANSCRIPT_EVENTS_PER_SESSION = 12000;
-
-function hasTable(name) {
+function hasTable(db, name) {
   const row = db
     .prepare(
       "select 1 as ok from sqlite_master where type = 'table' and name = ?",
@@ -260,7 +304,8 @@ function buildFilesBrowserSnapshot(lanes) {
               const buf = readFileSync(path.join(absRoot, normalizedRel));
               if (hasNullByteBuffer(buf)) continue;
               const text = buf.toString("utf8");
-              if (text.length > 100_000) continue;
+              const textBytes = utf8ByteLength(text);
+              if (textBytes > 100_000 || contentBytes + textBytes > MAX_CONTENT_BYTES) continue;
               contentsForWs[normalizedRel] = {
                 content: text,
                 encoding: "utf-8",
@@ -269,7 +314,7 @@ function buildFilesBrowserSnapshot(lanes) {
                 isBinary: false,
               };
               contentFiles += 1;
-              contentBytes += text.length;
+              contentBytes += textBytes;
             } catch {
               // ignore unreadable files
             }
@@ -301,7 +346,7 @@ function isChatToolType(toolType) {
   );
 }
 
-function transcriptPathCandidates(session) {
+function transcriptPathCandidates(session, projectRoot) {
   const candidates = [];
   const rawPath = String(session.transcriptPath ?? "").trim();
   if (rawPath) {
@@ -314,7 +359,39 @@ function transcriptPathCandidates(session) {
   return Array.from(new Set(candidates));
 }
 
-function parseChatTranscript(raw, sessionId) {
+async function readTranscriptTail(filePath, maxTailBytes = MAX_CHAT_TRANSCRIPT_TAIL_BYTES) {
+  const handle = await fs.open(filePath, "r");
+  try {
+    const stat = await handle.stat();
+    if (stat.size <= maxTailBytes) {
+      return await handle.readFile({ encoding: "utf8" });
+    }
+    const windowStart = Math.max(0, stat.size - maxTailBytes);
+    // Read one preceding byte when windowStart > 0 so we know whether the
+    // window begins right after a newline (complete first event) or mid-line.
+    const readStart = windowStart > 0 ? windowStart - 1 : 0;
+    const length = stat.size - readStart;
+    const buffer = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await handle.read(buffer, offset, length - offset, readStart + offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    if (offset === 0) return "";
+    const startsOnLineBoundary = windowStart === 0 || buffer[0] === 0x0a;
+    const slice = windowStart > 0 ? buffer.subarray(1, offset) : buffer.subarray(0, offset);
+    const text = slice.toString("utf8");
+    if (startsOnLineBoundary) return text;
+    // Discard the leading partial line (and any split leading UTF-8 code point).
+    const firstNewline = text.indexOf("\n");
+    return firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+  } finally {
+    await handle.close();
+  }
+}
+
+function parseChatTranscript(raw, sessionId, maxEvents = MAX_CHAT_TRANSCRIPT_EVENTS_PER_SESSION) {
   const events = [];
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -328,17 +405,20 @@ function parseChatTranscript(raw, sessionId) {
       // Ignore malformed transcript lines, matching the runtime transcript parser.
     }
   }
-  return events.length > MAX_CHAT_TRANSCRIPT_EVENTS_PER_SESSION
-    ? events.slice(-MAX_CHAT_TRANSCRIPT_EVENTS_PER_SESSION)
+  return events.length > maxEvents
+    ? events.slice(-maxEvents)
     : events;
 }
 
-async function buildChatTranscripts(sessions) {
+async function buildChatTranscripts(sessions, projectRoot) {
   const transcripts = {};
-  for (const session of sessions.filter((entry) => isChatToolType(entry.toolType))) {
-    for (const candidate of transcriptPathCandidates(session)) {
+  const chatSessions = sessions
+    .filter((entry) => isChatToolType(entry.toolType))
+    .slice(0, MAX_CHAT_TRANSCRIPT_SESSIONS);
+  for (const session of chatSessions) {
+    for (const candidate of transcriptPathCandidates(session, projectRoot)) {
       try {
-        const raw = await fs.readFile(candidate, "utf8");
+        const raw = await readTranscriptTail(candidate);
         transcripts[session.id] = {
           path: candidate,
           events: parseChatTranscript(raw, session.id),
@@ -354,16 +434,16 @@ async function buildChatTranscripts(sessions) {
   return transcripts;
 }
 
-function allRows(sql, params = []) {
+function allRows(db, sql, params = []) {
   return db.prepare(sql).all(...params);
 }
 
-function getRow(sql, params = []) {
+function getRow(db, sql, params = []) {
   return db.prepare(sql).get(...params);
 }
 
-function maybeAll(table, sql, params = []) {
-  return hasTable(table) ? allRows(sql, params) : [];
+function maybeAll(db, table, sql, params = []) {
+  return hasTable(db, table) ? allRows(db, sql, params) : [];
 }
 
 function normalizeBranchRef(ref) {
@@ -432,9 +512,10 @@ function normalizePrSnapshot(row) {
   };
 }
 
-function latestConflictByLane(projectId) {
+function latestConflictByLane(db, projectId) {
   const out = new Map();
   const rows = maybeAll(
+    db,
     "conflict_predictions",
     `
       select lane_a_id, status, conflicting_files_json, overlap_files_json, predicted_at
@@ -456,8 +537,8 @@ function latestConflictByLane(projectId) {
   return out;
 }
 
-function buildRebaseNeeds({ lanes, prs, projectId }) {
-  const conflicts = latestConflictByLane(projectId);
+function buildRebaseNeeds({ db, lanes, prs, projectId }) {
+  const conflicts = latestConflictByLane(db, projectId);
   const prByLane = new Map(prs.map((pr) => [pr.laneId, pr]));
   return lanes
     .filter((lane) => lane.laneType !== "primary")
@@ -545,8 +626,9 @@ function buildGithubSnapshot({
   };
 }
 
-function buildOperations(projectId) {
+function buildOperations(db, projectId) {
   return maybeAll(
+    db,
     "operations",
     `
       select
@@ -570,8 +652,9 @@ function buildOperations(projectId) {
   );
 }
 
-function buildSessions(projectId) {
+function buildSessions(db, projectId) {
   return maybeAll(
+    db,
     "terminal_sessions",
     `
       select ts.*, l.name as lane_name, l.lane_type as lane_type
@@ -729,9 +812,9 @@ function makeBrowserDailySkeleton(range) {
   return points;
 }
 
-function getCtoState(projectId) {
-  const identityRow = hasTable("cto_identity_state")
-    ? getRow("select payload_json from cto_identity_state where project_id = ? order by updated_at desc limit 1", [projectId])
+function getCtoState(db, projectId) {
+  const identityRow = hasTable(db, "cto_identity_state")
+    ? getRow(db, "select payload_json from cto_identity_state where project_id = ? order by updated_at desc limit 1", [projectId])
     : null;
   return {
     identity: safeJson(identityRow?.payload_json, null),
@@ -976,8 +1059,9 @@ function buildStatsDashboardStats(preset, usageSnapshot, githubActivity, now) {
   };
 }
 
-function buildAutomations(projectId) {
+function buildAutomations(db, projectId) {
   const runs = maybeAll(
+    db,
     "automation_runs",
     "select * from automation_runs where project_id = ? order by started_at desc limit 100",
     [projectId],
@@ -1000,6 +1084,7 @@ function buildAutomations(projectId) {
     billingCode: row.billing_code,
   }));
   const ingressEvents = maybeAll(
+    db,
     "automation_ingress_events",
     "select * from automation_ingress_events where project_id = ? order by received_at desc limit 100",
     [projectId],
@@ -1019,190 +1104,832 @@ function buildAutomations(projectId) {
   return { rules: [], runs, ingressEvents };
 }
 
-if (!hasTable("projects") || !hasTable("lanes")) {
-  const message = "[export-browser-mock-ade] projects/lanes tables missing; is this a valid ADE database?";
-  if (optional) {
-    await removeStaleSnapshot("invalid ADE database");
-    console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
-    db.close();
-    process.exit(0);
+function truncateStringsDeep(value, maxStringBytes, depth = 0) {
+  if (typeof value === "string") {
+    return truncateUtf8String(value, maxStringBytes);
   }
-  console.error(message);
-  db.close();
-  process.exit(1);
+  if (value == null || typeof value !== "object" || depth > 12) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      value[i] = truncateStringsDeep(value[i], maxStringBytes, depth + 1);
+    }
+    return value;
+  }
+  for (const key of Object.keys(value)) {
+    value[key] = truncateStringsDeep(value[key], maxStringBytes, depth + 1);
+  }
+  return value;
 }
 
-const projectRow =
-  getRow(
-    `select id, display_name as displayName, root_path as rootPath, default_base_ref as defaultBaseRef,
-            created_at as createdAt, last_opened_at as lastOpenedAt
-     from projects
-     where root_path = ?
-     order by last_opened_at desc, created_at desc
-     limit 1`,
-    [projectRoot],
-  ) ??
-  getRow(
-    `select id, display_name as displayName, root_path as rootPath, default_base_ref as defaultBaseRef,
-            created_at as createdAt, last_opened_at as lastOpenedAt
-     from projects
-     order by last_opened_at desc, created_at desc
-     limit 1`,
+function trimOperationMetadataJson(rawJson, maxBytes) {
+  if (typeof rawJson !== "string") return rawJson;
+  if (utf8ByteLength(rawJson) <= maxBytes) return rawJson;
+  const parsed = safeJson(rawJson, null);
+  if (parsed == null || typeof parsed !== "object") return null;
+  for (const strLimit of [128, 48, 16]) {
+    const trimmed = truncateStringsDeep(structuredClone(parsed), strLimit);
+    const encoded = JSON.stringify(trimmed);
+    if (utf8ByteLength(encoded) <= maxBytes) return encoded;
+  }
+  if (!Array.isArray(parsed)) {
+    const compact = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value == null || typeof value === "boolean" || typeof value === "number") {
+        compact[key] = value;
+      } else if (typeof value === "string") {
+        compact[key] = truncateUtf8String(value, 64);
+      }
+      if (utf8ByteLength(JSON.stringify(compact)) > maxBytes) {
+        delete compact[key];
+        break;
+      }
+    }
+    const encoded = JSON.stringify(compact);
+    if (utf8ByteLength(encoded) <= maxBytes) return encoded;
+  }
+  return null;
+}
+
+function trimPrSnapshotDetail(entry, { bodyBytes, commentBytes, patchBytes, maxFiles, maxComments, maxReviews, maxChecks, maxCommits }) {
+  if (!entry || typeof entry !== "object") return entry;
+  if (entry.detail && typeof entry.detail === "object" && typeof entry.detail.body === "string") {
+    entry.detail.body = truncateUtf8String(entry.detail.body, bodyBytes);
+  }
+  if (Array.isArray(entry.comments)) {
+    const keptComments = maxComments > 0 ? entry.comments.slice(-maxComments) : [];
+    entry.comments = keptComments.map((comment) => {
+      if (comment && typeof comment === "object" && typeof comment.body === "string") {
+        return { ...comment, body: truncateUtf8String(comment.body, commentBytes) };
+      }
+      return comment;
+    });
+  }
+  if (Array.isArray(entry.files)) {
+    entry.files = entry.files.slice(0, Math.max(0, maxFiles)).map((file) => {
+      if (file && typeof file === "object" && typeof file.patch === "string") {
+        return patchBytes > 0
+          ? { ...file, patch: truncateUtf8String(file.patch, patchBytes) }
+          : { ...file, patch: "" };
+      }
+      return file;
+    });
+  }
+  if (Array.isArray(entry.reviews)) {
+    const keptReviews = maxReviews > 0 ? entry.reviews.slice(-maxReviews) : [];
+    entry.reviews = keptReviews.map((review) => {
+      if (review && typeof review === "object" && typeof review.body === "string") {
+        return { ...review, body: truncateUtf8String(review.body, commentBytes) };
+      }
+      return review;
+    });
+  }
+  if (Array.isArray(entry.checks)) entry.checks = entry.checks.slice(0, Math.max(0, maxChecks));
+  if (Array.isArray(entry.commits)) entry.commits = maxCommits > 0 ? entry.commits.slice(-maxCommits) : [];
+  return entry;
+}
+
+function orderedTranscriptIds(snapshot) {
+  const transcripts = snapshot.chatTranscripts;
+  if (!transcripts || typeof transcripts !== "object") return [];
+  const present = new Set(Object.keys(transcripts));
+  const ordered = [];
+  if (Array.isArray(snapshot.sessions)) {
+    for (const session of snapshot.sessions) {
+      const id = String(session?.id ?? "");
+      if (id && present.has(id)) {
+        ordered.push(id);
+        present.delete(id);
+      }
+    }
+  }
+  for (const id of present) ordered.push(id);
+  return ordered;
+}
+
+function trimChatTranscripts(snapshot, { maxSessions, maxEventsPerSession, maxStringBytes }) {
+  const transcripts = snapshot.chatTranscripts;
+  if (!transcripts || typeof transcripts !== "object") return;
+  const keptIds = orderedTranscriptIds(snapshot).slice(0, Math.max(0, maxSessions));
+  const next = {};
+  for (const id of keptIds) {
+    const entry = transcripts[id];
+    if (!entry || typeof entry !== "object") continue;
+    const rawEvents = Array.isArray(entry.events) ? entry.events : [];
+    const sliced = maxEventsPerSession > 0 ? rawEvents.slice(-maxEventsPerSession) : [];
+    const events = maxStringBytes > 0
+      ? sliced.map((ev) => truncateStringsDeep(ev, maxStringBytes))
+      : sliced;
+    next[id] = { ...entry, events };
+  }
+  snapshot.chatTranscripts = next;
+}
+
+function trimFilesContents(snapshot, targetTotalEntries, maxFileBytes) {
+  const byWs = snapshot.filesContentsByWorkspace;
+  if (!byWs || typeof byWs !== "object") return;
+  const entries = [];
+  for (const [wsId, files] of Object.entries(byWs)) {
+    if (!files || typeof files !== "object") continue;
+    for (const [relPath, payload] of Object.entries(files)) {
+      const content = typeof payload?.content === "string" ? payload.content : "";
+      entries.push({ wsId, relPath, bytes: utf8ByteLength(content), payload });
+    }
+  }
+  // Keep smaller, representative files first when shrinking so the Files preview
+  // retains breadth instead of one single huge file consuming the budget.
+  entries.sort((a, b) => a.bytes - b.bytes);
+  const kept = entries.slice(0, Math.max(0, targetTotalEntries));
+  const next = {};
+  for (const wsId of Object.keys(byWs)) next[wsId] = {};
+  for (const item of kept) {
+    const payload = item.payload && typeof item.payload === "object"
+      ? {
+          ...item.payload,
+          ...(typeof item.payload.content === "string" && maxFileBytes >= 0
+            ? { content: truncateUtf8String(item.payload.content, maxFileBytes) }
+            : {}),
+        }
+      : item.payload;
+    next[item.wsId][item.relPath] = payload;
+  }
+  snapshot.filesContentsByWorkspace = next;
+}
+
+function trimFilesTrees(snapshot, maxDirsPerWorkspace, maxNodesPerDir) {
+  const byWs = snapshot.filesTreeByWorkspace;
+  if (!byWs || typeof byWs !== "object") return;
+  const next = {};
+  for (const [wsId, tree] of Object.entries(byWs)) {
+    if (!tree || typeof tree !== "object") {
+      next[wsId] = {};
+      continue;
+    }
+    const keys = Object.keys(tree).sort((a, b) => {
+      if (a === "" && b !== "") return -1;
+      if (b === "" && a !== "") return 1;
+      const depthA = a ? a.split("/").length : 0;
+      const depthB = b ? b.split("/").length : 0;
+      return depthA - depthB || a.localeCompare(b);
+    });
+    const trimmedTree = {};
+    for (const key of keys.slice(0, Math.max(0, maxDirsPerWorkspace))) {
+      const nodes = Array.isArray(tree[key]) ? tree[key] : [];
+      trimmedTree[key] = nodes.slice(0, Math.max(0, maxNodesPerDir));
+    }
+    next[wsId] = trimmedTree;
+  }
+  snapshot.filesTreeByWorkspace = next;
+}
+
+function sampleKeepCount(length, minKeep) {
+  if (length <= minKeep) return length;
+  return Math.max(minKeep, Math.floor(length / 2));
+}
+
+function shrinkPrsAndGithub(snapshot, maxPrs) {
+  if (!Array.isArray(snapshot.prs)) return;
+  const activeLaneIds = new Set(
+    Array.isArray(snapshot.lanes) ? snapshot.lanes.map((lane) => String(lane?.id ?? "")) : [],
+  );
+  const prioritized = [
+    ...snapshot.prs.filter((pr) => activeLaneIds.has(String(pr?.laneId ?? ""))),
+    ...snapshot.prs.filter((pr) => !activeLaneIds.has(String(pr?.laneId ?? ""))),
+  ].slice(0, Math.max(0, maxPrs));
+  snapshot.prs = prioritized;
+  const keptPrIds = new Set(prioritized.map((pr) => String(pr?.id ?? "")));
+  if (Array.isArray(snapshot.prSnapshots)) {
+    snapshot.prSnapshots = snapshot.prSnapshots.filter((entry) => keptPrIds.has(String(entry?.prId ?? "")));
+  }
+  if (snapshot.githubSnapshot && typeof snapshot.githubSnapshot === "object") {
+    if (Array.isArray(snapshot.githubSnapshot.repoPullRequests)) {
+      snapshot.githubSnapshot.repoPullRequests = snapshot.githubSnapshot.repoPullRequests
+        .filter((pr) => keptPrIds.has(String(pr?.id ?? "")))
+        .slice(0, Math.max(0, maxPrs));
+    }
+    if (Array.isArray(snapshot.githubSnapshot.externalPullRequests)) {
+      snapshot.githubSnapshot.externalPullRequests = snapshot.githubSnapshot.externalPullRequests.slice(0, Math.max(0, maxPrs));
+    }
+  }
+}
+
+function shrinkSessionsAndTranscripts(snapshot, maxSessions) {
+  if (!Array.isArray(snapshot.sessions)) return;
+  const prioritized = [
+    ...snapshot.sessions.filter((session) => session?.pinned || session?.status === "running"),
+    ...snapshot.sessions.filter((session) => !session?.pinned && session?.status !== "running"),
+  ].slice(0, Math.max(0, maxSessions));
+  snapshot.sessions = prioritized;
+  if (snapshot.chatTranscripts && typeof snapshot.chatTranscripts === "object") {
+    const keptIds = new Set(prioritized.map((session) => String(session?.id ?? "")));
+    for (const id of Object.keys(snapshot.chatTranscripts)) {
+      if (!keptIds.has(id)) delete snapshot.chatTranscripts[id];
+    }
+  }
+}
+
+function shrinkLanes(snapshot, maxLanes) {
+  if (!Array.isArray(snapshot.lanes)) return;
+  const primary = snapshot.lanes.filter((lane) => lane?.laneType === "primary");
+  const others = snapshot.lanes.filter((lane) => lane?.laneType !== "primary");
+  snapshot.lanes = [...primary, ...others].slice(0, Math.max(0, maxLanes));
+  const keptLaneIds = new Set(snapshot.lanes.map((lane) => String(lane?.id ?? "")));
+  if (Array.isArray(snapshot.rebaseNeeds)) {
+    snapshot.rebaseNeeds = snapshot.rebaseNeeds.filter((need) => keptLaneIds.has(String(need?.laneId ?? "")));
+  }
+  if (snapshot.filesTreeByWorkspace && typeof snapshot.filesTreeByWorkspace === "object") {
+    for (const wsId of Object.keys(snapshot.filesTreeByWorkspace)) {
+      if (!keptLaneIds.has(wsId)) delete snapshot.filesTreeByWorkspace[wsId];
+    }
+  }
+  if (snapshot.filesContentsByWorkspace && typeof snapshot.filesContentsByWorkspace === "object") {
+    for (const wsId of Object.keys(snapshot.filesContentsByWorkspace)) {
+      if (!keptLaneIds.has(wsId)) delete snapshot.filesContentsByWorkspace[wsId];
+    }
+  }
+}
+
+/**
+ * Serialize `snapshot` as compact JSON strictly within `maxBytes` UTF-8 bytes.
+ *
+ * Trims progressively so a realistic `ade-web` preview keeps representative
+ * recent data across lanes, PRs, sessions, transcripts, operations, and files
+ * before dropping optional collections completely under tight budgets.
+ */
+export function serializeSnapshotWithinBudget(snapshot, maxBytes = DEFAULT_MAX_SNAPSHOT_BYTES) {
+  if (!Number.isFinite(maxBytes) || Math.floor(maxBytes) <= 0) {
+    throw new RangeError(`maxBytes must be a positive integer, got ${maxBytes}`);
+  }
+  const budget = Math.floor(maxBytes);
+  const encode = (value) => `${JSON.stringify(value)}\n`;
+
+  const initialJson = encode(snapshot);
+  const initialBytes = utf8ByteLength(initialJson);
+  if (initialBytes <= budget) {
+    return {
+      json: initialJson,
+      bytes: initialBytes,
+      initialBytes,
+      budget,
+      trimmed: false,
+      trimmedSections: [],
+      snapshot,
+    };
+  }
+
+  const working = structuredClone(snapshot);
+  const trimmedSections = new Set();
+  const check = () => {
+    const json = encode(working);
+    const bytes = utf8ByteLength(json);
+    return bytes <= budget
+      ? {
+          json,
+          bytes,
+          initialBytes,
+          budget,
+          trimmed: true,
+          trimmedSections: Array.from(trimmedSections),
+          snapshot: working,
+        }
+      : null;
+  };
+
+  // Stage 1: bound oversized string leaves and bulky nested payloads while
+  // keeping representative rows across every surface.
+  if (working.chatTranscripts && typeof working.chatTranscripts === "object" && Object.keys(working.chatTranscripts).length > 0) {
+    trimChatTranscripts(working, { maxSessions: 24, maxEventsPerSession: 120, maxStringBytes: 2048 });
+    trimmedSections.add("chatTranscripts");
+    const hit = check();
+    if (hit) return hit;
+  }
+  if (Array.isArray(working.prSnapshots) && working.prSnapshots.length > 0) {
+    working.prSnapshots = working.prSnapshots.map((entry) =>
+      trimPrSnapshotDetail(entry, {
+        bodyBytes: 2048,
+        commentBytes: 600,
+        patchBytes: 512,
+        maxFiles: 25,
+        maxComments: 20,
+        maxReviews: 20,
+        maxChecks: 25,
+        maxCommits: 15,
+      }));
+    trimmedSections.add("prSnapshots");
+    const hit = check();
+    if (hit) return hit;
+  }
+  if (Array.isArray(working.operations) && working.operations.length > 0) {
+    for (const op of working.operations) {
+      if (op && typeof op === "object" && typeof op.metadataJson === "string") {
+        op.metadataJson = trimOperationMetadataJson(op.metadataJson, 512);
+      }
+    }
+    trimmedSections.add("operations");
+    const hit = check();
+    if (hit) return hit;
+  }
+  if (Array.isArray(working.sessions) && working.sessions.length > 0) {
+    for (const session of working.sessions) {
+      if (!session || typeof session !== "object") continue;
+      if (typeof session.lastOutputPreview === "string") {
+        session.lastOutputPreview = truncateUtf8String(session.lastOutputPreview, 512);
+      }
+      if (typeof session.summary === "string") {
+        session.summary = truncateUtf8String(session.summary, 512);
+      }
+      if (session.resumeMetadata != null && utf8ByteLength(JSON.stringify(session.resumeMetadata)) > 512) {
+        session.resumeMetadata = null;
+      }
+    }
+    trimmedSections.add("sessions");
+    const hit = check();
+    if (hit) return hit;
+  }
+  if (working.automations && typeof working.automations === "object") {
+    if (Array.isArray(working.automations.runs)) {
+      for (const run of working.automations.runs) {
+        if (!run || typeof run !== "object") continue;
+        if (typeof run.summary === "string") run.summary = truncateUtf8String(run.summary, 512);
+        if (typeof run.errorMessage === "string") run.errorMessage = truncateUtf8String(run.errorMessage, 512);
+        if (run.triggerMetadata != null && utf8ByteLength(JSON.stringify(run.triggerMetadata)) > 512) {
+          run.triggerMetadata = null;
+        }
+      }
+    }
+    if (Array.isArray(working.automations.ingressEvents)) {
+      for (const ev of working.automations.ingressEvents) {
+        if (!ev || typeof ev !== "object") continue;
+        if (typeof ev.summary === "string") ev.summary = truncateUtf8String(ev.summary, 512);
+        if (typeof ev.errorMessage === "string") ev.errorMessage = truncateUtf8String(ev.errorMessage, 512);
+      }
+    }
+    trimmedSections.add("automations");
+    const hit = check();
+    if (hit) return hit;
+  }
+
+  // Stage 2: proportional sampling rounds across bulky collections, keeping
+  // recent representative items across all surfaces rather than zeroing one
+  // surface while another consumes the whole budget.
+  const transcriptTiers = [
+    { maxSessions: 16, maxEventsPerSession: 60, maxStringBytes: 1024 },
+    { maxSessions: 8, maxEventsPerSession: 25, maxStringBytes: 512 },
+    { maxSessions: 4, maxEventsPerSession: 10, maxStringBytes: 256 },
+    { maxSessions: 2, maxEventsPerSession: 4, maxStringBytes: 128 },
+  ];
+  const fileContentTiers = [
+    { entries: 24, maxFileBytes: 16_384 },
+    { entries: 12, maxFileBytes: 8_192 },
+    { entries: 4, maxFileBytes: 4_096 },
+    { entries: 0, maxFileBytes: 0 },
+  ];
+  const prSnapshotTiers = [
+    { maxCount: 40, bodyBytes: 1024, commentBytes: 300, patchBytes: 0, maxFiles: 12, maxComments: 8, maxReviews: 8, maxChecks: 12, maxCommits: 8 },
+    { maxCount: 16, bodyBytes: 512, commentBytes: 160, patchBytes: 0, maxFiles: 6, maxComments: 4, maxReviews: 4, maxChecks: 6, maxCommits: 4 },
+    { maxCount: 6, bodyBytes: 256, commentBytes: 120, patchBytes: 0, maxFiles: 3, maxComments: 2, maxReviews: 2, maxChecks: 4, maxCommits: 2 },
+    { maxCount: 2, bodyBytes: 128, commentBytes: 0, patchBytes: 0, maxFiles: 0, maxComments: 0, maxReviews: 0, maxChecks: 2, maxCommits: 0 },
+  ];
+  const fileTreeTiers = [
+    { maxDirs: 60, maxNodes: 80 },
+    { maxDirs: 20, maxNodes: 40 },
+    { maxDirs: 6, maxNodes: 20 },
+    { maxDirs: 1, maxNodes: 12 },
+  ];
+
+  for (let round = 0; round < 4; round += 1) {
+    if (working.chatTranscripts && Object.keys(working.chatTranscripts).length > 0) {
+      trimChatTranscripts(working, transcriptTiers[round]);
+      trimmedSections.add("chatTranscripts");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (working.filesContentsByWorkspace && Object.keys(working.filesContentsByWorkspace).length > 0) {
+      trimFilesContents(working, fileContentTiers[round].entries, fileContentTiers[round].maxFileBytes);
+      trimmedSections.add("filesContentsByWorkspace");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (Array.isArray(working.prSnapshots) && working.prSnapshots.length > 0) {
+      const tier = prSnapshotTiers[round];
+      working.prSnapshots = working.prSnapshots
+        .slice(0, tier.maxCount)
+        .map((entry) => trimPrSnapshotDetail(entry, tier));
+      trimmedSections.add("prSnapshots");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (working.filesTreeByWorkspace && Object.keys(working.filesTreeByWorkspace).length > 0) {
+      trimFilesTrees(working, fileTreeTiers[round].maxDirs, fileTreeTiers[round].maxNodes);
+      trimmedSections.add("filesTreeByWorkspace");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (Array.isArray(working.operations) && working.operations.length > 10) {
+      working.operations = working.operations.slice(0, sampleKeepCount(working.operations.length, 10));
+      trimmedSections.add("operations");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (working.automations && typeof working.automations === "object") {
+      if (Array.isArray(working.automations.runs) && working.automations.runs.length > 5) {
+        working.automations.runs = working.automations.runs.slice(0, sampleKeepCount(working.automations.runs.length, 5));
+        trimmedSections.add("automations");
+      }
+      if (Array.isArray(working.automations.ingressEvents) && working.automations.ingressEvents.length > 5) {
+        working.automations.ingressEvents = working.automations.ingressEvents.slice(0, sampleKeepCount(working.automations.ingressEvents.length, 5));
+        trimmedSections.add("automations");
+      }
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (Array.isArray(working.sessions) && working.sessions.length > 10) {
+      shrinkSessionsAndTranscripts(working, sampleKeepCount(working.sessions.length, 10));
+      trimmedSections.add("sessions");
+      const hit = check();
+      if (hit) return hit;
+    }
+    if (Array.isArray(working.prs) && working.prs.length > 10) {
+      shrinkPrsAndGithub(working, sampleKeepCount(working.prs.length, 10));
+      trimmedSections.add("prs");
+      const hit = check();
+      if (hit) return hit;
+    }
+  }
+
+  // Stage 3: hard shed of optional collections in priority order when budget is
+  // tight, preserving core project/lane metadata for as long as possible.
+  // Each step returns whether it mutated `working` so sparse snapshots never
+  // grow and `encode(working)` runs at most once per mutating step.
+  const shedSteps = [
+    ["chatTranscripts", () => {
+      if (!working.chatTranscripts || Object.keys(working.chatTranscripts).length === 0) return false;
+      working.chatTranscripts = {};
+      return true;
+    }],
+    ["filesContentsByWorkspace", () => {
+      if (!working.filesContentsByWorkspace || Object.keys(working.filesContentsByWorkspace).length === 0) return false;
+      working.filesContentsByWorkspace = {};
+      return true;
+    }],
+    ["prSnapshots", () => {
+      if (!Array.isArray(working.prSnapshots) || working.prSnapshots.length === 0) return false;
+      working.prSnapshots = [];
+      return true;
+    }],
+    ["filesTreeByWorkspace", () => {
+      if (!working.filesTreeByWorkspace || Object.keys(working.filesTreeByWorkspace).length === 0) return false;
+      working.filesTreeByWorkspace = {};
+      return true;
+    }],
+    ["operations", () => {
+      if (!Array.isArray(working.operations) || working.operations.length === 0) return false;
+      working.operations = [];
+      return true;
+    }],
+    ["automations", () => {
+      const a = working.automations;
+      if (!a || typeof a !== "object") return false;
+      const hasData = (Array.isArray(a.rules) && a.rules.length > 0)
+        || (Array.isArray(a.runs) && a.runs.length > 0)
+        || (Array.isArray(a.ingressEvents) && a.ingressEvents.length > 0);
+      if (!hasData) return false;
+      working.automations = { rules: [], runs: [], ingressEvents: [] };
+      return true;
+    }],
+    ["sessions", () => {
+      if (!Array.isArray(working.sessions) || working.sessions.length <= 5) return false;
+      shrinkSessionsAndTranscripts(working, 5);
+      return true;
+    }],
+    ["sessions", () => {
+      if (!Array.isArray(working.sessions) || working.sessions.length === 0) return false;
+      shrinkSessionsAndTranscripts(working, 0);
+      return true;
+    }],
+    ["prs", () => {
+      if (!Array.isArray(working.prs) || working.prs.length <= 5) return false;
+      shrinkPrsAndGithub(working, 5);
+      return true;
+    }],
+    ["prs", () => {
+      if (!Array.isArray(working.prs) || working.prs.length === 0) return false;
+      shrinkPrsAndGithub(working, 0);
+      return true;
+    }],
+    ["adeUsageStatsByPreset", () => {
+      if (!working.adeUsageStatsByPreset || Object.keys(working.adeUsageStatsByPreset).length === 0) return false;
+      working.adeUsageStatsByPreset = {};
+      return true;
+    }],
+    ["usageSnapshot", () => {
+      if (!working.usageSnapshot || typeof working.usageSnapshot !== "object") return false;
+      const replacement = emptyUsageSnapshot();
+      if (utf8ByteLength(JSON.stringify(working.usageSnapshot)) <= utf8ByteLength(JSON.stringify(replacement))) {
+        return false;
+      }
+      working.usageSnapshot = replacement;
+      return true;
+    }],
+    ["ctoState", () => {
+      if (!working.ctoState || typeof working.ctoState !== "object") return false;
+      const hasData = working.ctoState.identity != null
+        || (Array.isArray(working.ctoState.recentSessions) && working.ctoState.recentSessions.length > 0);
+      if (!hasData) return false;
+      working.ctoState = { identity: null, recentSessions: [] };
+      return true;
+    }],
+    ["rebaseNeeds", () => {
+      if (!Array.isArray(working.rebaseNeeds) || working.rebaseNeeds.length === 0) return false;
+      working.rebaseNeeds = [];
+      return true;
+    }],
+    ["lanes", () => {
+      if (!Array.isArray(working.lanes) || working.lanes.length <= 5) return false;
+      shrinkLanes(working, 5);
+      return true;
+    }],
+    ["lanes", () => {
+      if (!Array.isArray(working.lanes) || working.lanes.length <= 1) return false;
+      shrinkLanes(working, 1);
+      return true;
+    }],
+    ["lanes", () => {
+      if (!Array.isArray(working.lanes) || working.lanes.length === 0) return false;
+      shrinkLanes(working, 0);
+      return true;
+    }],
+  ];
+  for (const [section, step] of shedSteps) {
+    if (step()) {
+      trimmedSections.add(section);
+      const hit = check();
+      if (hit) return hit;
+    }
+  }
+
+  // Stage 4: cap any remaining oversized strings (e.g. a huge project/lane string).
+  for (const maxStrBytes of [512, 128, 32, 8, 0]) {
+    truncateStringsDeep(working, maxStrBytes);
+    trimmedSections.add("strings");
+    const hit = check();
+    if (hit) return hit;
+  }
+
+  const finalBytes = utf8ByteLength(encode(working));
+  throw new RangeError(
+    `Snapshot cannot fit within ${budget} UTF-8 bytes even after maximum trimming (minimum size: ${finalBytes} bytes).`,
+  );
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const optional = args.includes("--optional");
+  const positionalRoot = args.find((arg) => !arg.startsWith("-"));
+  const projectRoot = resolveProjectRoot(positionalRoot);
+  const dbPath = path.join(projectRoot, ".ade", "ade.db");
+  const maxSnapshotBytes = resolveMaxSnapshotBytes(process.env);
+
+  if (!existsSync(dbPath)) {
+    const message =
+      `[export-browser-mock-ade] No database at ${dbPath}\n` +
+      "Open the project in ADE (Electron) once, or set ADE_PROJECT_ROOT to a repo with .ade/ade.db";
+    if (optional) {
+      await removeStaleSnapshot("no .ade/ade.db found");
+      console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
+      process.exit(0);
+    }
+    console.error(message);
+    process.exit(1);
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true, open: true });
+  let projectRow;
+  let lanes;
+  let prs;
+  let prSnapshots;
+  let rebaseNeeds;
+  let githubSnapshot;
+  let operations;
+  let sessions;
+  let automations;
+  let ctoState;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+
+    if (!hasTable(db, "projects") || !hasTable(db, "lanes")) {
+      const message = "[export-browser-mock-ade] projects/lanes tables missing; is this a valid ADE database?";
+      if (optional) {
+        await removeStaleSnapshot("invalid ADE database");
+        console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
+        return;
+      }
+      console.error(message);
+      process.exitCode = 1;
+      return;
+    }
+
+    projectRow =
+      getRow(
+        db,
+        `select id, display_name as displayName, root_path as rootPath, default_base_ref as defaultBaseRef,
+                created_at as createdAt, last_opened_at as lastOpenedAt
+         from projects
+         where root_path = ?
+         order by last_opened_at desc, created_at desc
+         limit 1`,
+        [projectRoot],
+      ) ??
+      getRow(
+        db,
+        `select id, display_name as displayName, root_path as rootPath, default_base_ref as defaultBaseRef,
+                created_at as createdAt, last_opened_at as lastOpenedAt
+         from projects
+         order by last_opened_at desc, created_at desc
+         limit 1`,
+      );
+
+    if (!projectRow) {
+      const message = `[export-browser-mock-ade] No project row for root_path=${projectRoot}`;
+      if (optional) {
+        await removeStaleSnapshot("no project row found");
+        console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
+        return;
+      }
+      console.error(message);
+      process.exitCode = 1;
+      return;
+    }
+
+    const projectId = String(projectRow.id);
+    const hasLaneSnapshots = hasTable(db, "lane_state_snapshots");
+
+    const laneRows = allRows(
+      db,
+      `select id, name, description, lane_type, base_ref, branch_ref, worktree_path, attached_root_path,
+              is_edit_protected, parent_lane_id, color, icon, tags_json, folder,
+              status, created_at, archived_at
+       from lanes
+       where project_id = ?
+         and coalesce(status, 'active') != 'archived'
+         and archived_at is null
+       order by
+         case when lane_type = 'primary' then 0 else 1 end,
+         created_at asc,
+         name asc`,
+      [projectId],
+    );
+
+    const laneStateRows = hasLaneSnapshots
+      ? allRows(
+          db,
+          `select lane_id, dirty, ahead, behind, remote_behind, rebase_in_progress
+           from lane_state_snapshots`,
+        )
+      : [];
+    const laneStateById = new Map(laneStateRows.map((row) => [row.lane_id, row]));
+
+    lanes = laneRows.map((row) => {
+      const laneId = String(row.id);
+      const snap = laneStateById.get(laneId);
+      return {
+        id: laneId,
+        name: String(row.name),
+        description: row.description,
+        laneType: row.lane_type,
+        baseRef: String(row.base_ref ?? projectRow.defaultBaseRef ?? "main"),
+        branchRef: normalizeBranchRef(row.branch_ref),
+        worktreePath: String(row.worktree_path ?? projectRoot),
+        attachedRootPath: row.attached_root_path,
+        isEditProtected: Boolean(row.is_edit_protected),
+        parentLaneId: row.parent_lane_id,
+        color: row.color,
+        icon: row.icon,
+        tags: safeJson(row.tags_json, []),
+        folder: row.folder,
+        status: {
+          dirty: Boolean(snap?.dirty),
+          ahead: Number(snap?.ahead ?? 0),
+          behind: Number(snap?.behind ?? 0),
+          remoteBehind: Number(snap?.remote_behind ?? -1),
+          rebaseInProgress: Boolean(snap?.rebase_in_progress),
+        },
+        createdAt: String(row.created_at),
+        archivedAt: row.archived_at,
+      };
+    });
+
+    prs = maybeAll(
+      db,
+      "pull_requests",
+      "select * from pull_requests where project_id = ? order by updated_at desc limit ?",
+      [projectId, MAX_PR_ROWS],
+    ).map(rowToPr);
+
+    prSnapshots = maybeAll(
+      db,
+      "pull_request_snapshots",
+      `
+        select s.*
+        from pull_request_snapshots s
+        join pull_requests p on p.id = s.pr_id and p.project_id = ?
+        order by p.updated_at desc
+        limit ?
+      `,
+      [projectId, MAX_PR_SNAPSHOTS],
+    ).map(normalizePrSnapshot);
+
+    rebaseNeeds = buildRebaseNeeds({ db, lanes, prs, projectId });
+    githubSnapshot = buildGithubSnapshot({
+      prs,
+      lanes,
+      prSnapshots,
+    });
+    operations = buildOperations(db, projectId);
+    sessions = buildSessions(db, projectId);
+    automations = buildAutomations(db, projectId);
+    ctoState = getCtoState(db, projectId);
+  } finally {
+    db.close();
+  }
+
+  const usageSnapshot = buildUsageSnapshot();
+  const statsNow = new Date();
+  const githubActivity = await fetchGithubActivityForBrowser({ cwd: projectRoot });
+  const adeUsageStatsByPreset = Object.fromEntries(
+    ["today", "7d", "30d", "all"].map((preset) => [preset, buildStatsDashboardStats(preset, usageSnapshot, githubActivity, statsNow)]),
   );
 
-if (!projectRow) {
-  const message = `[export-browser-mock-ade] No project row for root_path=${projectRoot}`;
-  if (optional) {
-    await removeStaleSnapshot("no project row found");
-    console.warn(`${message}\n[export-browser-mock-ade] Continuing with built-in browser mock data.`);
-    db.close();
-    process.exit(0);
+  const chatTranscripts = await buildChatTranscripts(sessions, projectRoot);
+
+  const { filesTreeByWorkspace, filesContentsByWorkspace } = buildFilesBrowserSnapshot(lanes);
+
+  const rawSnapshot = {
+    version: 2,
+    statsDashboardVersion: 1,
+    exportedAt: new Date().toISOString(),
+    project: {
+      id: String(projectRow.id),
+      name: String(projectRow.displayName),
+      rootPath: String(projectRow.rootPath),
+      gitDefaultBranch: String(projectRow.defaultBaseRef ?? "main"),
+      createdAt: projectRow.createdAt
+        ? String(projectRow.createdAt)
+        : new Date().toISOString(),
+    },
+    lanes,
+    prs,
+    prSnapshots,
+    rebaseNeeds,
+    githubSnapshot,
+    operations,
+    sessions,
+    chatTranscripts,
+    usageSnapshot,
+    adeUsageStatsByPreset,
+    ctoState,
+    automations,
+    filesTreeByWorkspace,
+    filesContentsByWorkspace,
+    stripInlineDemo: true,
+  };
+
+  let result;
+  try {
+    result = serializeSnapshotWithinBudget(rawSnapshot, maxSnapshotBytes);
+  } catch (error) {
+    if (optional && error instanceof RangeError) {
+      await removeStaleSnapshot("snapshot could not fit within byte budget");
+      console.warn(
+        `[export-browser-mock-ade] ${error.message}\n` +
+          "[export-browser-mock-ade] Continuing with built-in browser mock data.",
+      );
+      return;
+    }
+    throw error;
   }
-  console.error(message);
-  db.close();
-  process.exit(1);
+  const finalSnapshot = result.snapshot;
+  const filesTreeWorkspaceCount = Object.keys(finalSnapshot.filesTreeByWorkspace ?? {}).length;
+  const filesTreeDirKeys = Object.values(finalSnapshot.filesTreeByWorkspace ?? {}).reduce(
+    (acc, m) => acc + Object.keys(m ?? {}).length,
+    0,
+  );
+  const filesContentEntryCount = Object.values(finalSnapshot.filesContentsByWorkspace ?? {}).reduce(
+    (acc, m) => acc + Object.keys(m ?? {}).length,
+    0,
+  );
+
+  await fs.writeFile(OUT_FILE, result.json, "utf8");
+  const budgetNote = result.trimmed
+    ? ` (trimmed from ${result.initialBytes} B to fit ${result.budget} B budget: ${result.trimmedSections.join(", ")})`
+    : ` (budget=${result.budget} B)`;
+  console.log(
+    `[export-browser-mock-ade] Wrote browser snapshot for ${projectRow.displayName} → ${OUT_FILE} [${result.bytes} B${budgetNote}]\n` +
+      `  lanes=${finalSnapshot.lanes.length} prs=${finalSnapshot.prs.length} prSnapshots=${finalSnapshot.prSnapshots.length} operations=${finalSnapshot.operations.length} sessions=${finalSnapshot.sessions.length} chatTranscripts=${Object.keys(finalSnapshot.chatTranscripts).length}\n` +
+      `  filesWorkspaces=${finalSnapshot.lanes.length} filesTreeWorkspaces=${filesTreeWorkspaceCount} filesTreeDirs=${filesTreeDirKeys} filesWithEmbeddedText=${filesContentEntryCount}\n` +
+      "Restart Vite or refresh the browser to pick up the updated data.",
+  );
 }
 
-const projectId = String(projectRow.id);
-const hasLaneSnapshots = hasTable("lane_state_snapshots");
-
-const laneRows = allRows(
-  `select id, name, description, lane_type, base_ref, branch_ref, worktree_path, attached_root_path,
-          is_edit_protected, parent_lane_id, color, icon, tags_json, folder,
-          status, created_at, archived_at
-   from lanes
-   where project_id = ?
-     and coalesce(status, 'active') != 'archived'
-     and archived_at is null
-   order by
-     case when lane_type = 'primary' then 0 else 1 end,
-     created_at asc,
-     name asc`,
-  [projectId],
-);
-
-const laneStateRows = hasLaneSnapshots
-  ? allRows(
-      `select lane_id, dirty, ahead, behind, remote_behind, rebase_in_progress
-       from lane_state_snapshots`,
-    )
-  : [];
-const laneStateById = new Map(laneStateRows.map((row) => [row.lane_id, row]));
-
-const lanes = laneRows.map((row) => {
-  const laneId = String(row.id);
-  const snap = laneStateById.get(laneId);
-  return {
-    id: laneId,
-    name: String(row.name),
-    description: row.description,
-    laneType: row.lane_type,
-    baseRef: String(row.base_ref ?? projectRow.defaultBaseRef ?? "main"),
-    branchRef: normalizeBranchRef(row.branch_ref),
-    worktreePath: String(row.worktree_path ?? projectRoot),
-    attachedRootPath: row.attached_root_path,
-    isEditProtected: Boolean(row.is_edit_protected),
-    parentLaneId: row.parent_lane_id,
-    color: row.color,
-    icon: row.icon,
-    tags: safeJson(row.tags_json, []),
-    folder: row.folder,
-    status: {
-      dirty: Boolean(snap?.dirty),
-      ahead: Number(snap?.ahead ?? 0),
-      behind: Number(snap?.behind ?? 0),
-      remoteBehind: Number(snap?.remote_behind ?? -1),
-      rebaseInProgress: Boolean(snap?.rebase_in_progress),
-    },
-    createdAt: String(row.created_at),
-    archivedAt: row.archived_at,
-  };
-});
-
-const prs = maybeAll(
-  "pull_requests",
-  "select * from pull_requests where project_id = ? order by updated_at desc",
-  [projectId],
-).map(rowToPr);
-
-const prSnapshots = maybeAll(
-  "pull_request_snapshots",
-  `
-    select s.*
-    from pull_request_snapshots s
-    join pull_requests p on p.id = s.pr_id and p.project_id = ?
-    order by p.updated_at desc
-  `,
-  [projectId],
-).map(normalizePrSnapshot);
-
-const rebaseNeeds = buildRebaseNeeds({ lanes, prs, projectId });
-const githubSnapshot = buildGithubSnapshot({
-  prs,
-  lanes,
-  prSnapshots,
-});
-const operations = buildOperations(projectId);
-const sessions = buildSessions(projectId);
-
-const automations = buildAutomations(projectId);
-const usageSnapshot = buildUsageSnapshot();
-const statsNow = new Date();
-const githubActivity = await fetchGithubActivityForBrowser({ cwd: projectRoot });
-const adeUsageStatsByPreset = Object.fromEntries(
-  ["today", "7d", "30d", "all"].map((preset) => [preset, buildStatsDashboardStats(preset, usageSnapshot, githubActivity, statsNow)]),
-);
-const ctoState = getCtoState(projectId);
-
-db.close();
-
-const chatTranscripts = await buildChatTranscripts(sessions);
-
-const { filesTreeByWorkspace, filesContentsByWorkspace } = buildFilesBrowserSnapshot(lanes);
-const filesTreeWorkspaceCount = Object.keys(filesTreeByWorkspace).length;
-const filesTreeDirKeys = Object.values(filesTreeByWorkspace).reduce(
-  (acc, m) => acc + Object.keys(m).length,
-  0,
-);
-const filesContentEntryCount = Object.values(filesContentsByWorkspace).reduce(
-  (acc, m) => acc + Object.keys(m).length,
-  0,
-);
-
-const snapshot = {
-  version: 2,
-  statsDashboardVersion: 1,
-  exportedAt: new Date().toISOString(),
-  project: {
-    id: String(projectRow.id),
-    name: String(projectRow.displayName),
-    rootPath: String(projectRow.rootPath),
-    gitDefaultBranch: String(projectRow.defaultBaseRef ?? "main"),
-    createdAt: projectRow.createdAt
-      ? String(projectRow.createdAt)
-      : new Date().toISOString(),
-  },
-  lanes,
-  prs,
-  prSnapshots,
-  rebaseNeeds,
-  githubSnapshot,
-  operations,
-  sessions,
-  chatTranscripts,
-  usageSnapshot,
-  adeUsageStatsByPreset,
-  ctoState,
-  automations,
-  filesTreeByWorkspace,
-  filesContentsByWorkspace,
-  stripInlineDemo: true,
-};
-
-await fs.writeFile(OUT_FILE, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
-console.log(
-  `[export-browser-mock-ade] Wrote browser snapshot for ${projectRow.displayName} → ${OUT_FILE}\n` +
-    `  lanes=${lanes.length} prs=${prs.length} prSnapshots=${prSnapshots.length} operations=${operations.length} sessions=${sessions.length} chatTranscripts=${Object.keys(chatTranscripts).length}\n` +
-    `  filesWorkspaces=${lanes.length} filesTreeWorkspaces=${filesTreeWorkspaceCount} filesTreeDirs=${filesTreeDirKeys} filesWithEmbeddedText=${filesContentEntryCount}\n` +
-    "Restart Vite or refresh the browser to pick up the updated data.",
-);
+if (isEntryScript(process.argv[1], import.meta.url)) {
+  await main();
+}

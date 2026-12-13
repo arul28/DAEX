@@ -262,7 +262,7 @@ daex link file apps/desktop/src/shared/deeplinks.ts --line 12         # source l
 daex link commit abc1234 --lane <lane-uuid>                           # commit detail
 daex link artifact proof-123                                          # proof/history artifact
 daex link session <session-id> --lane <lane-uuid>                    # chat or CLI session
-daex link lane "$(daex lanes list --text | head -2 | tail -1 | awk '{print $1}')"  # current lane
+daex link lane "$DAEX_LANE_ID"                                       # current lane
 
 # Open a link locally (any of these reach a running DAEX)
 daex open ade://lane/<uuid>

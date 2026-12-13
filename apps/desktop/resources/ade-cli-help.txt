@@ -45,6 +45,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1017,6 +1018,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1151,6 +1153,8 @@ Linear workflows
   the Linear credentials — the CLI never needs a Linear token. When DAEX launches
   an agent with an attached issue it injects $ADE_CHAT_SESSION_ID and
   $ADE_LINEAR_ISSUE_IDS, so the agent can read and write its issue with no ids.
+  Without $ADE_LINEAR_ISSUE_IDS, the chat's one attached issue is used; with
+  several attached, pass --issue-id.
 
     $ daex linear attach --this-session --issue-id ENG-431
                                                     Attach an issue to the current CLI session
@@ -1344,6 +1348,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1554,8 +1559,26 @@ Proof and computer use
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 
-## daex ios-sim --help
+## daex apple --help
 Apple Development
+
+  Plan first. Planning never starts a phone or uploads. Save a choice only when asked.
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--path <dir>] [--ask]
+    $ daex apple devices --physical              Check USB and Wi-Fi iPhones and setup hints
+    $ daex apple launch --here                   Use this Mac once without changing the chat default
+    $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
+    $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+
+  Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple extend --minutes 5 --machine cloud
+    $ daex apple network --limit 20 --machine cloud
+    $ daex apple a11y-audit --machine cloud
+    $ daex apple a11y-settings get --machine cloud
+    $ daex apple device-state list --machine cloud
+    $ daex apple control storekit <file> --machine cloud
+    $ daex apple screenshot --machine cloud      Verify the app and screen first
+    $ daex apple record start --machine cloud    Begin recording the selected phone
+    $ daex apple record stop --machine cloud     Finish on the same target and slot
 
   Apple device commands build, launch, stream, inspect, and control a per-lane
   iOS simulator through DAEX's vendored helper. `daex ios-sim` is a deprecated
@@ -1569,7 +1592,7 @@ Apple Development
 
   Every rooted subcommand builds and captures in the lane worktree: an explicit
   --project-root wins, else --lane/ADE_LANE_ID, else the worktree the shell is
-  in. Pass --project-root to target the primary checkout from inside a lane.
+  in. A chat stays bound to its own lane. Use --path to select the app within it.
 
   A launched simulator session belongs to one chat at a time. Run
   "apple shutdown" from the owning chat before launching it from a different
@@ -1647,7 +1670,7 @@ Apple Development
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
     $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
     $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Same on DAEX Cloud (no Mac needed)
+    $ daex apple release --machine cloud         Paid plan, default account ASC team only
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -1660,7 +1683,7 @@ Apple Development
   Expo and new apps:
     $ daex apple scaffold my-app                 Offline SwiftUI starter (--template expo for Expo), in milliseconds
     $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
-    $ daex apple expo --phone --text             Also open it on your iPhone from DAEX Mobile (publishes a 4-hour relay link)
+    $ daex apple expo --phone --text             Also open it on your iPhone from DAEX Mobile (publishes a temporary relay link)
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
@@ -1726,6 +1749,7 @@ Apple Development
     $ daex apple fill-element --identifier email --value ada@example.com
     $ daex apple wait-for-element --label Welcome --timeout-ms 8000
     $ daex apple wait-for-element --label Spinner --gone
+    $ daex apple wait-for-element --text "Hello v2" --exact  Whole text only (a Fast Refresh check)
     $ daex apple assert-visible --label "Order confirmed"
     $ daex apple proof-bundle --caption "<what>"  Screenshot plus proof metadata
 
@@ -1740,7 +1764,57 @@ Apple Development
 
   A coordinate tap is a guess that the layout did not move. Prefer
   tap-element and fill-element; fall back to tap when no query matches.
-daex ios-sim is now daex apple; the alias goes away next minor release
+
+## daex expo --help
+Expo: preview on the lane's simulator (also: daex expo preview)
+
+    $ daex expo plan <preview|my-iphone|share|ship|test>
+    $ daex expo init <dir>
+    $ daex expo skills [<dir>]
+    $ daex expo preview --phone                  Publish a temporary relay for DAEX Mobile
+  Check apple expo-compat first. A physical iPhone needs a matching App Store
+  Expo Go SDK. Use a dev build or AppDrop if it differs. On Windows/Linux,
+  --phone runs Metro without a simulator. Keep the relay link private.
+
+  Opens the lane's Expo app on its simulator. In Expo Go when the app runs
+  there: the Expo Go build for the app's SDK is cached once, installed only
+  when the device lacks that build, Metro starts (or the running one is
+  reused) with Fast Refresh, and the exp:// link opens. Save a file and the
+  screen updates in a second or two; do not run this again for an edit.
+
+  When the app has native code Expo Go lacks (expo-dev-client, a native
+  module such as react-native-vision-camera, or a committed ios/ folder), or
+  Metro says it needs its own build, it compiles instead: expo prebuild, then
+  xcodebuild into the lane's cache, then launch against the same Metro.
+  No Expo account is needed for either route.
+
+  Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
+  the DAEX Cloud iPhone. Install dependencies first. If the app needs its
+  own iOS build, run daex apple launch --machine cloud --configuration Release.
+  Use daex expo status --machine cloud to see the preview and its tunnel.
+  Use daex expo stop --machine cloud to close Metro and the tunnel.
+
+    $ daex apple expo --text                     The lane's Expo app (or its one app in apps/*)
+    $ daex apple expo --path apps/mobile --text  A monorepo app
+    $ daex apple expo --install --text           npm install first when node_modules is missing
+    $ daex apple expo --build --text             Always compile (custom native code)
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro (--all: every one)
+    $ daex apple expo-skills --text              Expo's own agent skills into .daex/skills/ (also done by the first preview)
+
+  Flags:
+    --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
+    --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
+    --install              Install dependencies first (the lockfile's package manager; npm when none).
+    --port <n>             Metro's port. Default: the running Metro's, else a free one.
+    --device <udid>        The lane's own device (an extra device is refused, as for launch).
+    --open-drawer          Show the device to the user.
+    --force                Take the simulator over from another chat.
+
+  Errors name their code: not_expo, several_expo_apps, deps_missing,
+  expo_go_unavailable (Expo Go has no build for this SDK: use --build),
+  needs_bundle_id (add expo.ios.bundleIdentifier to app.json), needs_cocoapods,
+  build_failed (the answer names the full log).
 
 ## daex android --help
 Android Emulator
