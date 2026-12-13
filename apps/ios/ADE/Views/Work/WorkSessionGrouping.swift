@@ -438,7 +438,10 @@ func buildWorkRootSessionPresentation(
 
   let workStreamGroups = organization == .byLane
     ? buildWorkStreamGroupBuckets(
-      sessions: displaySessions,
+      // Only rows the list draws at the top level: a nested subagent or an
+      // attached shell renders under its parent, so a group must not count
+      // it. Edit and dissolve still reach every member (`allSessions`).
+      sessions: displaySessions.filter { topLevelDisplaySessionIds.contains($0.id) },
       allSessions: mergedSessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
