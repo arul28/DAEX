@@ -16,7 +16,7 @@
   "dependencies": {
     "@lobehub/icons-static-svg": "^1.84.0",
     "clsx": "^2.1.1",
-    "framer-motion": "^12.34.2",
+    "framer-motion": "^15.0.2",
     "lucide-react": "^0.563.0",
     "posthog-js": "1.444.0",
     "react": "^18.3.1",
