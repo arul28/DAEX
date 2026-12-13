@@ -1162,8 +1162,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     const currentProjectRoot = activeProjectRoot;
     const isCurrentProjectEvent = (event: { projectRoot?: string | null }) =>
       !event.projectRoot || event.projectRoot === currentProjectRoot;
-    const unsubPtyData = window.ade.pty.onData((event) => {
-      if (isCurrentProjectEvent(event)) scheduleRefresh("data");
+    // Follow coarse session/PTY lifecycle changes instead of `pty.onData` so
+    // raw terminal output bytes are never serialized over IPC to `/lanes`.
+    const unsubSessions = window.ade.sessions?.onChanged?.(() => {
+      scheduleRefresh("data");
     }, pin);
     const unsubPtyExit = window.ade.pty.onExit((event) => {
       if (isCurrentProjectEvent(event)) scheduleRefresh("lifecycle");
@@ -1179,7 +1181,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     return () => {
       if (lifecycleTimer) clearTimeout(lifecycleTimer);
       if (dataTimer) clearTimeout(dataTimer);
-      for (const unsubscribe of [unsubPtyData, unsubPtyExit, unsubChat]) {
+      for (const unsubscribe of [unsubSessions, unsubPtyExit, unsubChat]) {
+        if (!unsubscribe) continue;
         try {
           unsubscribe();
         } catch {

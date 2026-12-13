@@ -49,6 +49,12 @@ export type EvaluatePermissionPolicyInput = {
   paths?: readonly (string | null | undefined)[];
   /** Defaults to the host platform. */
   platform?: PermissionPolicyPlatform;
+  /**
+   * Optional canonical containment check (e.g. `resolvePathWithinRoot` in the
+   * main process) so symlinks pointing outside `sandboxRoot` cannot satisfy
+   * lexical path containment.
+   */
+  isPathWithinRoot?: (root: string, candidate: string, base: string | null) => boolean;
 };
 
 const MAX_POLICY_ENTRIES = 256;
@@ -352,8 +358,10 @@ export function evaluatePermissionPolicy(
       // what the provider resolves it against. Without one a relative path is
       // not contained by anything this module can name.
       const base = typeof input.cwd === "string" && input.cwd.trim().length > 0 ? input.cwd.trim() : null;
-      const allInside = candidates.every((candidate) =>
-        pathIsWithinRoot(sandboxRoot, candidate, platform, base));
+      const checkWithinRoot = input.isPathWithinRoot
+        ?? ((root: string, candidate: string, candidateBase: string | null) =>
+          pathIsWithinRoot(root, candidate, platform, candidateBase));
+      const allInside = candidates.every((candidate) => checkWithinRoot(sandboxRoot, candidate, base));
       if (allInside) return "allow";
     }
   }

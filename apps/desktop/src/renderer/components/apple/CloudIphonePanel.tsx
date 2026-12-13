@@ -15,6 +15,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { ipcErrorMessage } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { usePaneOffScreen } from "../../lib/parkedSurface";
+import { subscribeToTicker } from "../../lib/ticker";
 import { showToast } from "../app/toast/toastStore";
 import { DEVICE_RAIL_WIDTH } from "../device/DeviceRail";
 import { RecordingPill } from "../shared/RecordingReceipt";
@@ -120,7 +121,9 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   const cadence = readCadence(status, error != null);
   useEffect(() => {
     if (hidden || cadence == null) return undefined;
-    const timer = window.setInterval(() => { void refresh(); }, cadence);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, cadence);
     return () => window.clearInterval(timer);
   }, [cadence, hidden, refresh]);
   // A stop that went through: the phone is no longer stranded (the next read says so too).
@@ -487,11 +490,10 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
     if (frameState === "ended" || frameState === "error") void refresh();
   }, [frameState, refresh]);
 
-  // The recording pill's clock, only while a recording runs.
+  // The recording pill's clock, only while a recording runs (shared ticker, paused when hidden).
   useEffect(() => {
     if (recordingSince == null) return undefined;
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    return subscribeToTicker(1_000, () => setNowTick(Date.now()));
   }, [recordingSince]);
 
   const effectiveMode: AppleViewMode = canUse3d ? mode : "flat";

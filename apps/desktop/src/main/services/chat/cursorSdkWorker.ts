@@ -1068,135 +1068,138 @@ async function runLocalPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
   });
   const run = currentRun;
   shellOutputRun = { id: run.id, agentId: run.agentId };
-  // Hold a terminal ERROR status until after `wait()` so we can enrich it with
-  // the run result/store detail (the streamed status often carries no detail).
-  let heldErrorEvent: Record<string, unknown> | null = null;
-  let streamErrorDetail: CursorSdkErrorDetail | undefined;
   try {
-    for await (const event of run.stream()) {
-      // Output a shell call printed goes out before the event that follows it.
-      shellOutput.flushBefore(event);
-      if (!heldErrorEvent && isTerminalErrorStatusEvent(event)) {
-        heldErrorEvent = { ...(event as unknown as Record<string, unknown>) };
-        continue;
+    // Hold a terminal ERROR status until after `wait()` so we can enrich it with
+    // the run result/store detail (the streamed status often carries no detail).
+    let heldErrorEvent: Record<string, unknown> | null = null;
+    let streamErrorDetail: CursorSdkErrorDetail | undefined;
+    try {
+      for await (const event of run.stream()) {
+        // Output a shell call printed goes out before the event that follows it.
+        shellOutput.flushBefore(event);
+        if (!heldErrorEvent && isTerminalErrorStatusEvent(event)) {
+          heldErrorEvent = { ...(event as unknown as Record<string, unknown>) };
+          continue;
+        }
+        const tracked = runTelemetry.beforeStreamEvent(event);
+        if (tracked.compaction) {
+          post({ type: "sdk_event", event: tracked.compaction, runtime: "local", runId: run.id, agentId: run.agentId });
+        }
+        if (tracked.event === null) continue;
+        post({
+          type: "sdk_event",
+          event: tracked.event,
+          runtime: "local",
+          runId: run.id,
+          agentId: run.agentId,
+          ...(sdkRequestId ? { sdkRequestId } : {}),
+        });
       }
-      const tracked = runTelemetry.beforeStreamEvent(event);
-      if (tracked.compaction) {
-        post({ type: "sdk_event", event: tracked.compaction, runtime: "local", runId: run.id, agentId: run.agentId });
-      }
-      if (tracked.event === null) continue;
+    } catch (streamError) {
+      streamErrorDetail = sdkErrorDetail(streamError) ?? { message: errorMessage(streamError) };
+      post({
+        type: "log",
+        level: "warn",
+        message: "Cursor SDK local stream errored mid-iteration.",
+        detail: {
+          runId: run.id,
+          agentId: run.agentId,
+          ...(sdkRequestId ? { sdkRequestId } : {}),
+          error: errorMessage(streamError),
+          errorDetail: streamErrorDetail,
+        },
+      });
+    }
+    shellOutput.flush();
+    let waited: SdkRunResult;
+    try {
+      waited = await run.wait();
+    } finally {
+      // The run is over (or `wait()` failed): a link request it left open has no
+      // tool call to retry.
+      abandonMcpElicitations();
+    }
+    const settled: SdkRunResult = cursorSdkResultWithStreamFailure(waited, streamErrorDetail, "local");
+    // `wait()` can settle after a last delta the stream no longer carried.
+    shellOutput.flush();
+    const settledStatus = settled && typeof settled === "object" ? (settled as { status?: unknown }).status : undefined;
+    const errored = heldErrorEvent != null || settledStatus === "error";
+    const compactionEnd = runTelemetry.endRun(
+      heldErrorEvent != null || streamErrorDetail ? "error" : typeof settledStatus === "string" ? settledStatus : null,
+    );
+    if (compactionEnd) {
+      post({ type: "sdk_event", event: compactionEnd, runtime: "local", runId: run.id, agentId: run.agentId });
+    }
+    const turnTelemetry = runTelemetry.turnTelemetry(accountEmail);
+    const result: SdkRunResult = settled && typeof settled === "object" && Object.keys(turnTelemetry).length
+      ? { ...settled, [CURSOR_SDK_TURN_TELEMETRY_KEY]: turnTelemetry } as SdkRunResult
+      : settled;
+    const runFailure = errored
+      ? await readCursorSdkRunFailureDetail({
+          run,
+          result,
+          extraDetail: streamErrorDetail,
+          store: localAgentStore,
+          onStoreReadError: (error, failedRun) => {
+            post({
+              type: "log",
+              level: "warn",
+              message: "Cursor SDK run store error detail read failed.",
+              detail: {
+                runId: failedRun.id,
+                agentId: failedRun.agentId,
+                error: errorMessage(error),
+              },
+            });
+          },
+        })
+      : {};
+    if (heldErrorEvent) {
+      if (runFailure.errorCode) heldErrorEvent.adeErrorCode = runFailure.errorCode;
+      if (runFailure.errorDetail) heldErrorEvent.adeErrorDetail = runFailure.errorDetail;
       post({
         type: "sdk_event",
-        event: tracked.event,
+        event: heldErrorEvent,
         runtime: "local",
         runId: run.id,
         agentId: run.agentId,
         ...(sdkRequestId ? { sdkRequestId } : {}),
+        ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
       });
-    }
-  } catch (streamError) {
-    streamErrorDetail = sdkErrorDetail(streamError) ?? { message: errorMessage(streamError) };
-    post({
-      type: "log",
-      level: "warn",
-      message: "Cursor SDK local stream errored mid-iteration.",
-      detail: {
+    } else if (streamErrorDetail) {
+      post({
+        type: "sdk_event",
+        event: {
+          type: "status",
+          status: "ERROR",
+          message: streamErrorDetail.message ?? "Cursor SDK local stream failed.",
+          ...(runFailure.errorCode ? { adeErrorCode: runFailure.errorCode } : {}),
+          adeErrorDetail: runFailure.errorDetail ?? streamErrorDetail,
+        },
+        runtime: "local",
         runId: run.id,
         agentId: run.agentId,
         ...(sdkRequestId ? { sdkRequestId } : {}),
-        error: errorMessage(streamError),
-        errorDetail: streamErrorDetail,
-      },
+        ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
+      });
+    }
+    // One-shot callers (titles, commit messages) have no goal card.
+    const goal = payload.resetConversation ? undefined : await readLocalGoal(run.agentId);
+    post({
+      type: "run_result",
+      result,
+      runtime: "local",
+      runId: run.id,
+      agentId: run.agentId,
+      ...(sdkRequestId ? { sdkRequestId } : {}),
+      ...(runFailure.errorCode ? { errorCode: runFailure.errorCode } : {}),
+      ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
+      ...(goal !== undefined ? { goal } : {}),
     });
-  }
-  shellOutput.flush();
-  let waited: SdkRunResult;
-  try {
-    waited = await run.wait();
+    return result;
   } finally {
-    // The run is over (or `wait()` failed): a link request it left open has no
-    // tool call to retry.
-    abandonMcpElicitations();
+    if (currentRun === run) currentRun = null;
   }
-  const settled: SdkRunResult = cursorSdkResultWithStreamFailure(waited, streamErrorDetail, "local");
-  // `wait()` can settle after a last delta the stream no longer carried.
-  shellOutput.flush();
-  const settledStatus = settled && typeof settled === "object" ? (settled as { status?: unknown }).status : undefined;
-  const errored = heldErrorEvent != null || settledStatus === "error";
-  const compactionEnd = runTelemetry.endRun(
-    heldErrorEvent != null || streamErrorDetail ? "error" : typeof settledStatus === "string" ? settledStatus : null,
-  );
-  if (compactionEnd) {
-    post({ type: "sdk_event", event: compactionEnd, runtime: "local", runId: run.id, agentId: run.agentId });
-  }
-  const turnTelemetry = runTelemetry.turnTelemetry(accountEmail);
-  const result: SdkRunResult = settled && typeof settled === "object" && Object.keys(turnTelemetry).length
-    ? { ...settled, [CURSOR_SDK_TURN_TELEMETRY_KEY]: turnTelemetry } as SdkRunResult
-    : settled;
-  const runFailure = errored
-    ? await readCursorSdkRunFailureDetail({
-        run,
-        result,
-        extraDetail: streamErrorDetail,
-        store: localAgentStore,
-        onStoreReadError: (error, failedRun) => {
-          post({
-            type: "log",
-            level: "warn",
-            message: "Cursor SDK run store error detail read failed.",
-            detail: {
-              runId: failedRun.id,
-              agentId: failedRun.agentId,
-              error: errorMessage(error),
-            },
-          });
-        },
-      })
-    : {};
-  if (heldErrorEvent) {
-    if (runFailure.errorCode) heldErrorEvent.adeErrorCode = runFailure.errorCode;
-    if (runFailure.errorDetail) heldErrorEvent.adeErrorDetail = runFailure.errorDetail;
-    post({
-      type: "sdk_event",
-      event: heldErrorEvent,
-      runtime: "local",
-      runId: run.id,
-      agentId: run.agentId,
-      ...(sdkRequestId ? { sdkRequestId } : {}),
-      ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
-    });
-  } else if (streamErrorDetail) {
-    post({
-      type: "sdk_event",
-      event: {
-        type: "status",
-        status: "ERROR",
-        message: streamErrorDetail.message ?? "Cursor SDK local stream failed.",
-        ...(runFailure.errorCode ? { adeErrorCode: runFailure.errorCode } : {}),
-        adeErrorDetail: runFailure.errorDetail ?? streamErrorDetail,
-      },
-      runtime: "local",
-      runId: run.id,
-      agentId: run.agentId,
-      ...(sdkRequestId ? { sdkRequestId } : {}),
-      ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
-    });
-  }
-  // One-shot callers (titles, commit messages) have no goal card.
-  const goal = payload.resetConversation ? undefined : await readLocalGoal(run.agentId);
-  post({
-    type: "run_result",
-    result,
-    runtime: "local",
-    runId: run.id,
-    agentId: run.agentId,
-    ...(sdkRequestId ? { sdkRequestId } : {}),
-    ...(runFailure.errorCode ? { errorCode: runFailure.errorCode } : {}),
-    ...(runFailure.errorDetail ? { errorDetail: runFailure.errorDetail } : {}),
-    ...(goal !== undefined ? { goal } : {}),
-  });
-  currentRun = null;
-  return result;
 }
 
 /** A checkpoint read slower than this leaves the goal unread for the turn. */
@@ -1338,8 +1341,13 @@ async function updatePolicy(policy: CursorSdkPermissionPolicy): Promise<void> {
 }
 
 async function dispose(): Promise<void> {
-  // First, as in `cancelRun`: the SDK awaits an open link request with no
-  // abort signal, so the cancel below could wait on it.
+  // First, as in `cancelRun`: settle pending tool-approval hooks and link
+  // elicitations before cancelling the run so `currentRun.cancel()` cannot
+  // deadlock waiting for a blocked hook subprocess or elicitation to exit.
+  for (const [, resolve] of hookWaiters) {
+    resolve(denyCursorHook("Cursor SDK worker disposed before tool approval completed."));
+  }
+  hookWaiters.clear();
   abandonMcpElicitations();
   try {
     await currentRun?.cancel();
@@ -1355,10 +1363,6 @@ async function dispose(): Promise<void> {
     }
   }
   cloudRuns.clear();
-  for (const [, resolve] of hookWaiters) {
-    resolve(denyCursorHook("Cursor SDK worker disposed before tool approval completed."));
-  }
-  hookWaiters.clear();
   await closeSdkAgent(agent);
   agent = null;
   localAgentPlatform = null;

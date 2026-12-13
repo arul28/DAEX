@@ -137,6 +137,54 @@ export function json(value: unknown, init: ResponseInit = {}): Response {
   });
 }
 
+/**
+ * Stream-read and parse a JSON body under a strict byte ceiling, independent
+ * of `Content-Length` (so chunked transfer encoding cannot bypass caps).
+ */
+export async function readJsonBodyWithinLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413 }> {
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number(rawLength.trim());
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+  }
+  const stream = request.body;
+  if (!stream) return { ok: false, status: 400 };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400 };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, value: JSON.parse(new TextDecoder().decode(merged)) as unknown };
+  } catch {
+    return { ok: false, status: 400 };
+  }
+}
+
 const textEncoder = new TextEncoder();
 
 export function toHex(bytes: ArrayBuffer): string {

@@ -495,7 +495,7 @@ function DrawerProofTile({
               type="button"
               aria-label={`Open ${artifact.title} at its source`}
               onClick={() => void window.ade.app.openExternal(externalUrl)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/62 text-fg/60 backdrop-blur-sm transition-colors hover:text-fg/95"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
             >
               <ArrowSquareOut size={10} weight="bold" />
             </button>
@@ -505,7 +505,7 @@ function DrawerProofTile({
               type="button"
               aria-label={`Locate ${artifact.title} in its lane`}
               onClick={() => onRecover(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/62 text-fg/60 backdrop-blur-sm transition-colors hover:text-fg/95"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
             >
               <MagnifyingGlass size={10} weight="bold" />
             </button>
@@ -515,7 +515,7 @@ function DrawerProofTile({
               type="button"
               aria-label={`Delete ${artifact.title}`}
               onClick={() => onDelete(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/62 text-fg/60 backdrop-blur-sm transition-colors hover:bg-red-500/70 hover:text-white"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:bg-red-500/70 hover:text-white"
             >
               <Trash size={10} weight="bold" />
             </button>

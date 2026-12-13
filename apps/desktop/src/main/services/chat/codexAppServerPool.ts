@@ -39,6 +39,8 @@ export type CodexAppServerClient = {
   ownsThread(threadId: string): boolean;
   /** True while this client has no thread yet (its thread/start is in flight). */
   awaitingThread(): boolean;
+  /** True while this client has an active turn that may spawn a child subagent thread. */
+  acceptsSubagents?(): boolean;
   /** A notification or server request for this client. */
   deliver(line: CodexAppServerLine): void;
   onProcessError(error: Error): void;
@@ -165,12 +167,48 @@ export function createCodexAppServerPool(args: {
 
     const write = (line: CodexAppServerLine): boolean => {
       if (gone || !proc.stdin.writable) return false;
-      proc.stdin.write(`${JSON.stringify(line)}\n`);
-      return true;
+      try {
+        proc.stdin.write(`${JSON.stringify(line)}\n`);
+        return true;
+      } catch (error) {
+        args.logger?.warn("agent_chat.codex_shared_stdin_write_failed", {
+          pid: proc.pid ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
     };
 
     const ownerOf = (threadId: string): CodexAppServerClient | null =>
       clients.find((client) => client.ownsThread(threadId)) ?? null;
+
+    const parentThreadIdOf = (params: unknown): string | null => {
+      if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+      const record = params as Record<string, unknown>;
+      if (typeof record.parentThreadId === "string" && record.parentThreadId.trim()) {
+        return record.parentThreadId.trim();
+      }
+      if (typeof record.parent_thread_id === "string" && record.parent_thread_id.trim()) {
+        return record.parent_thread_id.trim();
+      }
+      const thread = record.thread && typeof record.thread === "object" && !Array.isArray(record.thread)
+        ? record.thread as Record<string, unknown>
+        : null;
+      const source = thread?.source && typeof thread.source === "object" && !Array.isArray(thread.source)
+        ? thread.source as Record<string, unknown>
+        : null;
+      const subagent = source?.subagent && typeof source.subagent === "object" && !Array.isArray(source.subagent)
+        ? source.subagent as Record<string, unknown>
+        : null;
+      const spawn = subagent?.thread_spawn && typeof subagent.thread_spawn === "object" && !Array.isArray(subagent.thread_spawn)
+        ? subagent.thread_spawn as Record<string, unknown>
+        : null;
+      const fromSpawn = spawn?.parent_thread_id ?? spawn?.parentThreadId;
+      return typeof fromSpawn === "string" && fromSpawn.trim() ? fromSpawn.trim() : null;
+    };
+
+    const canBufferUnclaimed = (): boolean =>
+      clients.some((client) => client.awaitingThread() || client.acceptsSubagents?.() === true);
 
     const refuseServerRequest = (line: CodexAppServerLine, threadId: string | null) => {
       if (line.id == null) return;
@@ -190,7 +228,7 @@ export function createCodexAppServerPool(args: {
     const flushUnclaimed = (onlyThreadId?: string) => {
       if (!unclaimed.length) return;
       const now = Date.now();
-      const anyAwaiting = clients.some((client) => client.awaitingThread());
+      const mayClaim = canBufferUnclaimed();
       const keep: typeof unclaimed = [];
       for (const entry of unclaimed) {
         if (onlyThreadId && entry.threadId !== onlyThreadId) {
@@ -199,7 +237,7 @@ export function createCodexAppServerPool(args: {
         }
         const owner = ownerOf(entry.threadId);
         if (owner) owner.deliver(entry.line);
-        else if (anyAwaiting && now - entry.at < UNCLAIMED_THREAD_LINE_TTL_MS) keep.push(entry);
+        else if (mayClaim && now - entry.at < UNCLAIMED_THREAD_LINE_TTL_MS) keep.push(entry);
         else dropUnowned(entry.threadId, entry.line);
       }
       unclaimed = keep;
@@ -222,6 +260,17 @@ export function createCodexAppServerPool(args: {
       if (owner) {
         releasedThreadIds.delete(threadId);
         owner.deliver(line);
+        // A parent thread notification (e.g. `collabAgentToolCall`) may register
+        // a child subagent thread whose early lines are already buffered here.
+        if (unclaimed.length) setImmediate(() => flushUnclaimed());
+        return;
+      }
+      const parentThreadId = parentThreadIdOf(line.params);
+      const parentOwner = parentThreadId ? ownerOf(parentThreadId) : null;
+      if (parentOwner) {
+        releasedThreadIds.delete(threadId);
+        parentOwner.deliver(line);
+        if (unclaimed.length) setImmediate(() => flushUnclaimed());
         return;
       }
       if (releasedThreadIds.has(threadId)) {
@@ -235,9 +284,10 @@ export function createCodexAppServerPool(args: {
         clients[0]!.deliver(line);
         return;
       }
-      // A thread/start answers after the new thread's first notifications;
-      // hold them until the chat that started it records the thread id.
-      if (clients.some((client) => client.awaitingThread()) && unclaimed.length < UNCLAIMED_THREAD_LINE_MAX) {
+      // A `thread/start` or a subagent spawn can deliver early child lines before
+      // the owning chat records the new thread id; hold them briefly so child
+      // notifications and approval requests are not dropped or refused with -32001.
+      if (canBufferUnclaimed() && unclaimed.length < UNCLAIMED_THREAD_LINE_MAX) {
         unclaimed.push({ threadId, line, at: Date.now() });
         scheduleUnclaimedFlush();
         return;
@@ -311,6 +361,12 @@ export function createCodexAppServerPool(args: {
       gone = true;
       forgetShared();
       live.delete(host);
+      if (unclaimedFlushTimer) {
+        clearTimeout(unclaimedFlushTimer);
+        unclaimedFlushTimer = null;
+      }
+      unclaimed = [];
+      settleCloseWaiters(null, true);
       settleHostRequests(`Codex app-server failed to start: ${error.message}`);
       for (const client of [...clients]) client.onProcessError(error);
     });

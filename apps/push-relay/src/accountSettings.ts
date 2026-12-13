@@ -26,6 +26,7 @@ import {
   json,
   parseAccountScopeKey,
   parseSinceParam,
+  readJsonBodyWithinLimit,
   requiredString,
   staleWriteThreshold,
   writeClock,
@@ -281,17 +282,21 @@ async function handleRead(
   });
 }
 
+const MAX_SETTINGS_BODY_BYTES = 256 * 1024;
+
 async function handleWrite(
   request: Request,
   env: AttentionRelayEnv,
   userId: string,
 ): Promise<Response> {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "invalid json" }, { status: 400 });
+  const parsedBody = await readJsonBodyWithinLimit(request, MAX_SETTINGS_BODY_BYTES);
+  if (!parsedBody.ok) {
+    return json(
+      { ok: false, error: parsedBody.status === 413 ? "payload too large" : "invalid json" },
+      { status: parsedBody.status },
+    );
   }
+  const body = parsedBody.value;
   if (!isRecord(body) || !Array.isArray(body.settings)) {
     return json({ ok: false, error: "settings array required" }, { status: 400 });
   }

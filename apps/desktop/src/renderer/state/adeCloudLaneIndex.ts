@@ -10,6 +10,7 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import { chatLaunchStore } from "./chatLaunchStore";
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, subscribeCloudConnectionTargets } from "./cloudSavedChats";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The account's ADE Cloud lane computers as last read, kept after the read's
@@ -165,6 +166,10 @@ function noteCloudLaneComputers(
  * after, under its own name, so a suggestion never offers it.
  */
 const forgotten = new Set<string>();
+
+registerAccountOwnedCache("cloud: forgotten lane computers", () => {
+  forgotten.clear();
+});
 
 /** Whether a machine is a DAEX Cloud computer this window deleted (`forgetCloudLaneComputer`). */
 export function isForgottenAdeCloudComputer(machine: { hostname?: string | null; machineKey?: string | null }): boolean {
