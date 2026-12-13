@@ -2426,11 +2426,21 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           evict();
           return;
         }
+        // A paid pick is one-use and goes only to a run that was waiting on
+        // this card. Answered after the agent moved on, it is not kept: the
+        // next run shows a new card, where the person confirms the cost again.
+        // Read now, before any waiting run's own wait ends.
+        const paidPick = settled.chosen && !settled.chosen.declined
+          ? settled.options.find((option) => option.id === settled.chosen!.optionId)?.cost.requiresSpendConsent === true : false;
+        if (paidPick && created.waiters === 0) {
+          created.consumed = true;
+          evict();
+        }
         // Answered after every run stopped waiting: the agent moved on, so it
         // is told, and reads the pick by running the same command again.
         // Read on the next tick, so a run still awaiting this result counts.
         setTimeout(() => {
-          if (created.waiters > 0 || created.consumed || !deps.tellAgent || !settled.chosen) return;
+          if (created.waiters > 0 || (created.consumed && !paidPick) || !deps.tellAgent || !settled.chosen) return;
           if (settled.chosen.declined) {
             created.consumed = true;
             evict();
@@ -2441,6 +2451,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           }
           const pick = settled.options.find((option) => option.id === settled.chosen!.optionId) ?? null;
           if (!pick) return;
+          if (paidPick) {
+            void deps.tellAgent(chatSessionId, [
+              `The person answered your earlier Apple question after you moved on. They picked "${pick.label}", which uses credits.`,
+              `Run the same \`${BRAND.CLI} apple plan ${rawArgs.intent} --ask\` again if it's still needed: they confirm the cost on a new card first.`,
+            ].join(" ")).catch(() => {});
+            return;
+          }
           // The same request again (lane, app folder), so it reads this answer.
           const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
             ...(laneId ? ["--lane", laneId] : []),

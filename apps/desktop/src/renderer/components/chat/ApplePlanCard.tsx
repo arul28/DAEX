@@ -167,7 +167,11 @@ export function ApplePlanComposer({
   );
   const [selectedId, setSelectedId] = useState<string>(defaultSelectedId);
   const radioName = useId();
-  const [rememberChoice, setRememberChoice] = useState(card.canRemember);
+  // Remembering is ticked for a free choice and never for a paid one: the person ticks it themselves.
+  const [rememberChoice, setRememberChoice] = useState(() => {
+    const first = card.options.find((opt) => opt.id === defaultSelectedId);
+    return card.canRemember && !(first?.requiresSpendConsent || first?.costKind === "credits");
+  });
   // Paying is its own answer, never implied by saving the device.
   const [payConfirmed, setPayConfirmed] = useState(false);
 
@@ -252,7 +256,11 @@ export function ApplePlanComposer({
               >
                 <label className="ade-apple-plan-option-main">
                   <input type="radio" name={radioName} checked={active} disabled={responding}
-                    onChange={() => { setSelectedId(opt.id); setPayConfirmed(false); }} />
+                    onChange={() => {
+                    setSelectedId(opt.id);
+                    setPayConfirmed(false);
+                    setRememberChoice(card.canRemember && !(opt.requiresSpendConsent || opt.costKind === "credits"));
+                  }} />
                   <span className="ade-apple-plan-option-icon" data-cost={badgeKind(opt)} aria-hidden>
                     <OptionGlyph option={opt} size={17} />
                   </span>
