@@ -75,7 +75,13 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
   const attempt = async (key: string, report: TrafficCopUpdateHealthReport): Promise<UpdateHealthReportResult> => {
     if (deps.store.read().includes(key)) return "duplicate";
     const baseUrl = deps.getBaseUrl();
-    const auth = await deps.getAuth().catch(() => null);
+    const auth = await deps.getAuth().catch((error: unknown) => {
+      // Treated as signed out (skipped, tried next launch), but an auth read that throws is not expected.
+      deps.logger?.warn("autoUpdate.health_report_auth_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+      return null;
+    });
     const accessToken = auth?.accessToken?.trim();
     const machineKey = auth?.machineKey?.trim();
     if (!baseUrl || !accessToken || !machineKey) return "skipped";
