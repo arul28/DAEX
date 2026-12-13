@@ -13,8 +13,10 @@
  * putting the fetch in the cache would close an import cycle.
  */
 
-import type { AgentChatModelCatalogRefreshProvider } from "../../../../shared/types";
-import type { OpenProjectBinding } from "../../../../shared/types";
+import type { AgentChatModelCatalogRefreshProvider, OpenProjectBinding } from "../../../../shared/types";
+import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../../shared/types/chat";
+import { getAiStatusCached } from "../../../lib/aiDiscoveryCache";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { requestModelCatalog } from "./modelCatalog";
 import {
   clearRuntimeCatalogRequest,
@@ -31,6 +33,10 @@ import {
 } from "./runtimeCatalogCache";
 
 export type { SharedCatalogFetchResult };
+
+export function catalogRefreshProviderOf(provider: string | undefined): AgentChatModelCatalogRefreshProvider | undefined {
+  return MODEL_CATALOG_REFRESH_PROVIDERS.find((id) => id === provider);
+}
 
 export type SharedCatalogFetchArgs = {
   scopeKey: string;
@@ -133,13 +139,18 @@ export async function refreshRuntimeCatalogScope(args: {
  */
 export function refreshRuntimeCatalogsForMachine(
   pin: OpenProjectBinding | null | undefined,
-  options?: { refreshProvider?: AgentChatModelCatalogRefreshProvider },
+  options?: { refreshProvider?: AgentChatModelCatalogRefreshProvider; revalidateStatus?: boolean },
 ): Promise<void> {
   const scopes = runtimeCatalogScopesForMachine(pin);
+  const stamp = options?.revalidateStatus ? accountReadStamp() : null;
   for (const scope of scopes) invalidateRuntimeCatalogScope(scope.scopeKey);
-  return Promise.all(scopes.map((scope) => refreshRuntimeCatalogScope({
-    scopeKey: scope.scopeKey,
-    pin: scope.pin,
-    ...(options?.refreshProvider ? { refreshProvider: options.refreshProvider } : {}),
-  }))).then(() => undefined);
+  return Promise.all(scopes.map(async (scope) => {
+    const generation = runtimeCatalogScopeInvalidationGeneration(scope.scopeKey);
+    await refreshRuntimeCatalogScope({ ...scope, refreshProvider: options?.refreshProvider });
+    // A change from another computer's Settings page also needs the status
+    // that decides whether this project's model rows can be selected.
+    if (!stamp || !scope.pin || isPersonalChatCatalogScopeKey(scope.scopeKey)) return;
+    if (!isAccountReadCurrent(stamp) || generation !== runtimeCatalogScopeInvalidationGeneration(scope.scopeKey)) return;
+    await getAiStatusCached({ projectRoot: scope.pin.rootPath, pin: scope.pin, revalidate: true }).catch(() => undefined);
+  })).then(() => undefined);
 }

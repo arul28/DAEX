@@ -16,6 +16,8 @@ import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
 import { BRAND } from "../../../../../shared/brand";
 import { ipcErrorMessage } from "../../../../lib/format";
+import { accountReadStamp, isAccountReadCurrent } from "../../../../state/accountScopedStorage";
+import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../../../shared/ModelPicker/sharedCatalogFetch";
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
@@ -143,11 +145,6 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   useEffect(() => {
     if (!shown) setPicks(new Set());
   }, [shown]);
-  const timers = useRef(new Set<number>());
-  useEffect(() => {
-    const running = timers.current;
-    return () => running.forEach((timer) => window.clearTimeout(timer));
-  }, []);
 
   const here = computers.find((computer) => computer.kind === "this") ?? null;
   /** The account in a sentence, and at its start. Some sign-ins name nobody. */
@@ -310,24 +307,40 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
 
   const run = async (computer: SignInComputer, on: boolean, work: () => Promise<ProviderLoginChange | null>) => {
     settle(computer.id, { on });
+    const stamp = accountReadStamp();
+    const target = signIns.reach(computer.id);
     const asked = [computer.id, ...(here ? [here.id] : [])];
     try {
       const done = await work();
+      if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
       if (done?.result === "sign_in_there") {
         settle(computer.id, null);
         onSignIn([computer]);
         return;
       }
       if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(onComputer(done.message, computer));
-      if (done) await signIns.askAgain(asked);
       if (done?.result === "finishing") {
-        const timer = window.setTimeout(() => {
-          timers.current.delete(timer);
-          void signIns.askAgain(asked).finally(() => settle(computer.id, null));
-        }, FINISHING_MS);
-        timers.current.add(timer);
-        return;
+        // The file switch can outlive this menu. Finish the shared catalog
+        // refresh even when the person has already gone back to the composer.
+        await signIns.askAgain(asked);
+        await new Promise((resolve) => window.setTimeout(resolve, FINISHING_MS));
+        if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
       }
+      if (target && (done?.result === "done" || done?.result === "finishing")) {
+        const refreshed = refreshRuntimeCatalogsForMachine(target.pin, {
+          refreshProvider: catalogRefreshProviderOf(provider),
+          revalidateStatus: true,
+        });
+        // A Codex probe can clear an earlier refusal. Read the account row
+        // after that verdict when recovering an already broken sign-in.
+        const read = signIns.reads.get(computer.id);
+        if (on && provider === "codex" && read?.state === "ok" && read.instances?.some((entry) =>
+          entry.loginBroken && accountOfInstance(where.accounts, entry, computer.id) === account)) {
+          await refreshed;
+          if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
+        }
+      }
+      if (done) await signIns.askAgain(asked);
       settle(computer.id, null);
     } catch (error) {
       const problem = isUnsupportedAdeActionError(error)

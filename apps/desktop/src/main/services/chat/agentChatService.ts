@@ -95524,7 +95524,9 @@ export function createAgentChatService(args: {
     const mode = catalogArgs?.mode ?? "refresh-stale";
     const refreshProvider = catalogArgs?.refreshProvider;
     const userRefresh = catalogArgs?.userRefresh === true && refreshProvider ? ":user" : "";
-    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}`;
+    // Rechecking a computer can overlap a build started by unchecking it.
+    // The new login must not join that earlier catalog request.
+    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}:${providerModelsGeneration()}`;
   };
 
   const buildModelCatalog = async (catalogArgs?: AgentChatModelCatalogArgs): Promise<AgentChatModelCatalog> => {
