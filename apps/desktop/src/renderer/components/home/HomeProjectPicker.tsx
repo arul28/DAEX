@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   ArrowLeft,
@@ -44,11 +44,9 @@ import {
 function ProjectGlyph({
   iconDataUrl,
   rootPath,
-  name,
 }: {
   iconDataUrl: string | null;
   rootPath: string | null;
-  name: string;
 }) {
   const [icon, setIcon] = useState<string | null>(() => (rootPath ? getProjectIconFromCache(rootPath)?.dataUrl ?? null : null));
   useEffect(() => {
@@ -65,13 +63,10 @@ function ProjectGlyph({
     };
   }, [iconDataUrl, rootPath]);
   const src = iconDataUrl ?? icon;
-  const initials = name.trim().split(/[\s._/-]+/u).slice(0, 2).map((part) => Array.from(part)[0]).join("").toUpperCase();
-  let hue = 0;
-  for (const char of name) hue = (hue * 31 + char.charCodeAt(0)) % 360;
-  return (
-    <span aria-hidden className="ade-home-project-glyph" style={{ "--project-hue": hue } as CSSProperties}>
-      {src ? <img src={src} alt="" draggable={false} /> : initials || <Folder size={14} />}
-    </span>
+  return src ? (
+    <img src={src} alt="" aria-hidden draggable={false} className="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain" />
+  ) : (
+    <Folder size={14} aria-hidden className="shrink-0 text-muted-fg" />
   );
 }
 
@@ -378,7 +373,6 @@ export function HomeProjectPicker({
     <ProjectGlyph
       iconDataUrl={selected.row.iconDataUrl}
       rootPath={selected.isLocal ? selected.row.rp.rootPath : null}
-      name={selected.displayName}
     />
   );
 
@@ -394,24 +388,20 @@ export function HomeProjectPicker({
         disabled={!item.online}
         aria-pressed={isSelected}
         title={detail}
-        className="ade-home-project-row"
+        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
         onClick={() => {
           onSelect(item);
           onOpenChange(false);
         }}
       >
-        <ProjectGlyph name={item.displayName} iconDataUrl={item.row.iconDataUrl}
-          rootPath={item.isLocal ? item.row.rp.rootPath : null} />
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
-          <span className="truncate font-semibold">{item.displayName}</span>
-          {detail && <span className="truncate text-[11px] text-muted-fg">{detail}</span>}
-        </span>
-        <span className="ade-home-place" data-cloud={cloud || undefined}>
-          {cloud ? <CloudMark size={13} brand bold /> : item.online && <span className="ade-home-online" />}
+        <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
+        <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
+        <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg">
+          {cloud ? <CloudMark size={12} brand /> : item.online ? <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" /> : null}
           <span className="truncate">{item.online ? item.place : "Offline"}</span>
-          {item.picks.length > 1 && <span>+{item.picks.length - 1}</span>}
+          {item.picks.length > 1 ? <span>+{item.picks.length - 1}</span> : null}
         </span>
-        {isSelected && <Check size={14} weight="bold" className="shrink-0 text-accent" aria-hidden />}
+        <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", isSelected ? "visible" : "invisible")} />
       </button>
     );
   };
@@ -424,13 +414,11 @@ export function HomeProjectPicker({
           disabled={disabled}
           data-testid="home-project-picker-trigger"
           aria-label={`Project: ${triggerLabel}`}
+          data-open={open ? "true" : "false"}
           className={cn(
-            "ade-home-picker-trigger inline-flex h-7 min-w-0 max-w-[230px] items-center gap-1.5 rounded-md border px-2 font-sans text-[11.5px] font-medium transition-colors",
-            selected == null
-              ? "border-accent/35 bg-accent/10 text-fg hover:bg-accent/15"
-              : open
-                ? "border-fg/[0.12] bg-fg/[0.07] text-fg"
-                : "border-fg/[0.07] bg-fg/[0.03] text-fg/85 hover:bg-fg/[0.06] hover:text-fg",
+            "ade-lane-trigger inline-flex h-7 min-w-0 max-w-[220px] shrink items-center gap-1.5 rounded-md border-0 bg-transparent px-2 font-sans text-[11px] font-medium transition-colors duration-100",
+            "hover:bg-fg/[0.06] hover:text-fg/85 data-[open=true]:bg-fg/[0.06] data-[open=true]:text-fg/85",
+            selected == null ? "text-fg/85" : "text-muted-fg/75",
           )}
         >
           {triggerGlyph}
@@ -440,11 +428,11 @@ export function HomeProjectPicker({
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content
-          side="top"
+          side="bottom"
           align="start"
-          sideOffset={8}
+          sideOffset={6}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "ade-home-picker w-[390px] max-w-[calc(100vw-24px)] p-1.5 font-sans text-fg/85")}
+          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "w-[340px] max-w-[calc(100vw-24px)] p-1 font-sans text-fg/85")}
           style={{ zIndex: Z_LAYERS.popover }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
@@ -463,20 +451,20 @@ export function HomeProjectPicker({
           ) : (
             <div className="flex flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
               {showSearch ? (
-                <div className="relative m-1 mb-1.5">
-                  <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-fg/60" aria-hidden />
+                <div className="relative mb-1 border-b border-fg/[0.06] px-1 pb-1">
+                  <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-[calc(50%-2px)] -translate-y-1/2 text-muted-fg/60" aria-hidden />
                   <input
                     type="text"
                     value={filter}
                     onChange={(event) => setFilter(event.target.value)}
-                    placeholder="Filter projects…"
-                    aria-label="Filter projects"
-                    className="h-9 w-full rounded-lg border border-fg/[0.09] bg-fg/[0.04] pl-8 pr-2 text-[12px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/50"
+                    placeholder="Search projects"
+                    aria-label="Search projects"
+                    className="h-7 w-full rounded-md bg-transparent pl-6 pr-2 text-[12px] text-fg outline-none placeholder:text-muted-fg/60"
                   />
                 </div>
               ) : null}
 
-              <div className="ade-home-picker-list overflow-y-auto">
+              <div className="max-h-[280px] overflow-y-auto">
                 {machineItems.length > 0 ? (
                   <div className="py-0.5">
                     <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div>
@@ -501,7 +489,7 @@ export function HomeProjectPicker({
               )}
 
               <div className="flex flex-col py-0.5">
-                <div className="ade-home-picker-actions">
+                <div className="flex flex-col">
                   {!webMode ? (
                     <>
                       <button
@@ -510,16 +498,16 @@ export function HomeProjectPicker({
                         className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                         onClick={() => void handleOpenLocalFolder()}
                       >
-                        <FolderOpen size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
+                        <FolderOpen size={14} className="shrink-0 text-muted-fg" aria-hidden />
                         <span className="min-w-0 flex-1 truncate text-left">Open local folder</span>
                       </button>
                       <button
                         type="button"
-                        className={cn(MENU_ITEM_CLASS, "text-[12px]")}
+                        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                         onClick={() => openProjectDialog("project-create")}
                       >
-                        <FolderPlus size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
-                        <span className="truncate">New project</span>
+                        <FolderPlus size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                        <span className="min-w-0 flex-1 truncate text-left">New project</span>
                       </button>
                     </>
                   ) : null}
@@ -529,17 +517,17 @@ export function HomeProjectPicker({
                     className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                     onClick={() => setAddingRepo(true)}
                   >
-                    <GithubLogo size={16} weight="fill" className="shrink-0 text-muted-fg" aria-hidden />
+                    <GithubLogo size={14} className="shrink-0 text-muted-fg" aria-hidden />
                     <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo</span>
                   </button>
                   {!webMode ? (
                     <button
                       type="button"
-                      className={cn(MENU_ITEM_CLASS, "text-[12px]")}
+                      className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                       onClick={() => openProjectDialog("project-clone")}
                     >
-                      <GitBranch size={16} weight="bold" className="shrink-0 text-muted-fg" aria-hidden />
-                      <span className="truncate">Clone repo</span>
+                      <GitBranch size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                      <span className="min-w-0 flex-1 truncate text-left">Clone repo</span>
                     </button>
                   ) : null}
                 </div>
@@ -559,7 +547,7 @@ export function HomeProjectPicker({
                       <ChatCircleDots size={14} className="shrink-0 text-muted-fg" aria-hidden />
                       <span className="min-w-0 flex-1 truncate text-left">No project</span>
                       <span className="shrink-0 text-[10.5px] text-muted-fg">Personal chat</span>
-                      {selected?.kind === "personal" ? <Check size={12} weight="bold" className="shrink-0 text-accent" aria-hidden /> : null}
+                      <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", selected?.kind === "personal" ? "visible" : "invisible")} />
                     </button>
                   </>
                 ) : null}

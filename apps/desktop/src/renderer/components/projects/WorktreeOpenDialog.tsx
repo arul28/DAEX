@@ -80,7 +80,7 @@ export function WorktreeOpenDialog() {
       modelId: pending.modelId,
       launch,
       laneId: explicitLaneId,
-      files: pending.files,
+      attachments: pending.attachments,
       target: { kind: "project", rootPath: activeRoot, bindingKey: activeBindingKey },
     });
     pending.onConsumed?.();

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 
@@ -675,9 +676,10 @@ export function reloadHomeLayoutsFromStorage(): void {
 type HomeComposerDraftStore = {
   ownerUserId: string | null;
   draft: string;
-  files: File[];
+  /** Files the composer already saved, as the refs a Work draft holds. */
+  attachments: AgentChatFileRef[];
   setDraft: (next: string) => void;
-  setFiles: (updater: File[] | ((current: File[]) => File[])) => void;
+  setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
   syncOwner: (userId: string | null) => void;
 };
 
@@ -689,14 +691,14 @@ type HomeComposerDraftStore = {
 export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) => ({
   ownerUserId: null,
   draft: "",
-  files: [],
+  attachments: [],
   setDraft: (draft) => set({ draft }),
-  setFiles: (updater) => set((state) => ({
-    files: typeof updater === "function" ? updater(state.files) : updater,
+  setAttachments: (updater) => set((state) => ({
+    attachments: typeof updater === "function" ? updater(state.attachments) : updater,
   })),
   syncOwner: (userId) => set((state) => {
     if (state.ownerUserId === userId) return state;
     if (state.ownerUserId === null) return { ownerUserId: userId };
-    return { ownerUserId: userId, draft: "", files: [] };
+    return { ownerUserId: userId, draft: "", attachments: [] };
   }),
 }));

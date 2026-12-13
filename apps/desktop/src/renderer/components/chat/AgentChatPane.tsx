@@ -24574,11 +24574,8 @@ export function AgentChatPane({
       setDraft(text);
       rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
     },
-    attachFiles: async (incomingFiles) => {
-      if (incomingFiles.length === 0) return true;
-      const dropTarget = chatPaneDropTargetRef.current;
-      if (!dropTarget?.attachFiles) return false;
-      return dropTarget.attachFiles(incomingFiles);
+    addAttachments: (incoming) => {
+      for (const attachment of incoming) addAttachment(attachment);
     },
     focusComposer: () => setComposerFocusRequest((current) => current + 1),
     submit: () => {

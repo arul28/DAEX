@@ -3671,7 +3671,7 @@ function AgentChatComposerImpl({
   const addFileAttachmentsRef = useRef<(
     files: FileList | File[] | null | undefined,
     options?: { chipPlacement?: AttachmentChipPlacement; retryPending?: ChatAttachmentPendingImage },
-  ) => Promise<boolean>>(() => Promise.resolve(false));
+  ) => Promise<void> | void>(() => {});
   const chatRuntimeScope = useChatRuntimeScope();
   // The chat's computer rests or is temporarily offline/restarting: hold
   // pre-send writes and attachments on this device so pasting/typing never
@@ -4673,7 +4673,7 @@ function AgentChatComposerImpl({
       /** Retry of this failed pending image (one file): same tile, same token. */
       retryPending?: ChatAttachmentPendingImage;
     } = {},
-  ): Promise<boolean> => {
+  ) => {
     // Copy the list before the first await. The upload picker's FileList is
     // live: clearing the input (so the same file can be picked again) empties
     // it in Chromium, and the paperclip then attached nothing.
@@ -4689,18 +4689,18 @@ function AgentChatComposerImpl({
     if (attachmentPersistenceUnavailableReason) {
       setAttachError(attachmentPersistenceUnavailableReason);
       failRetry(attachmentPersistenceUnavailableReason);
-      return false;
+      return;
     }
     if (!canAttach) {
       setAttachError(attachBlockedReason ?? "Attachments are unavailable right now.");
       failRetry(attachBlockedReason ?? "Attachments are unavailable right now.");
-      return false;
+      return;
     }
-    if (!pickedFiles.length) return true;
+    if (!pickedFiles.length) return;
     // A retry already holds its slot, and runs beside a batch still in flight.
     if (!retryPending) {
-      if (parallelChatMode && attachmentSlotsUsed >= PARALLEL_CHAT_MAX_ATTACHMENTS) return false;
-      if (fileAddInProgressRef.current) return false;
+      if (parallelChatMode && attachmentSlotsUsed >= PARALLEL_CHAT_MAX_ATTACHMENTS) return;
+      if (fileAddInProgressRef.current) return;
       fileAddInProgressRef.current = true;
       setAttachError(null);
       setAttachRetryFiles(null);
@@ -4862,13 +4862,11 @@ function AgentChatComposerImpl({
           if (!(error instanceof AttachmentConversionError)) retryable.push(file);
         }
       }
-      return !sessionSwitched() && addedInBatch === pickedFiles.length;
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
-      if (sessionSwitched()) return false;
+      if (sessionSwitched()) return;
       if (!retryPending) throw error;
       failRetry(attachmentErrorMessage(error, retryPending.name, attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current)));
-      return false;
     } finally {
       // After a switch the flag and the retry list belong to the new chat.
       if (!retryPending && !sessionSwitched()) {
@@ -5065,15 +5063,6 @@ function AgentChatComposerImpl({
         return;
       }
       addImageUrlFromTransferRef.current(dataTransfer);
-    },
-    attachFiles: async (files) => {
-      if (files.length === 0) return true;
-      if (!canAttachRef.current) return false;
-      try {
-        return await addFileAttachmentsRef.current([...files]);
-      } catch {
-        return false;
-      }
     },
   }), []);
 

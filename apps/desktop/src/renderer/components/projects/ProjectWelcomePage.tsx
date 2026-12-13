@@ -785,8 +785,8 @@ export function ProjectWelcomePage() {
   const [pendingAddedSelection, setPendingAddedSelection] = useState<HomePickerProjectItem | null>(null);
   const composerDraft = useHomeComposerDraftStore((state) => state.draft);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
-  const composerFiles = useHomeComposerDraftStore((state) => state.files);
-  const setComposerFiles = useHomeComposerDraftStore((state) => state.setFiles);
+  const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
+  const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
   const syncComposerDraftOwner = useHomeComposerDraftStore((state) => state.syncOwner);
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const composerSubmittingRef = useRef(false);
@@ -910,11 +910,11 @@ export function ProjectWelcomePage() {
     setRowError(null);
     setComposerSubmitting(true);
     const store = useAppStore.getState();
-    const { target, text, modelId, files, launch } = payload;
+    const { target, text, modelId, attachments, launch } = payload;
     const { pick } = launch;
     // Seed Work with the exact machine too. A null machine would first mount
     // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, files, launch };
+    const prompt = { text, modelId, attachments, launch };
 
     try {
       if (target.kind === "personal") {
@@ -1070,7 +1070,7 @@ export function ProjectWelcomePage() {
             worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rootPath,
             onConsumed: () => {
               setComposerDraft("");
-              setComposerFiles([]);
+              setComposerAttachments([]);
             },
           });
         }
@@ -1089,7 +1089,7 @@ export function ProjectWelcomePage() {
     navigate,
     project?.rootPath,
     setComposerDraft,
-    setComposerFiles,
+    setComposerAttachments,
     switchProjectToPath,
     switchRemoteProject,
     webMachineByAccountKey,
@@ -1393,8 +1393,8 @@ export function ProjectWelcomePage() {
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
                   onDraftChange={setComposerDraft}
-                  files={composerFiles}
-                  onFilesChange={setComposerFiles}
+                  attachments={composerAttachments}
+                  onAttachmentsChange={setComposerAttachments}
                   submitting={composerSubmitting}
                   autoFocus
                 />
@@ -1532,8 +1532,8 @@ export function ProjectWelcomePage() {
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}
-                    files={composerFiles}
-                    onFilesChange={setComposerFiles}
+                    attachments={composerAttachments}
+                    onAttachmentsChange={setComposerAttachments}
                     submitting={composerSubmitting}
                   />
                 </Suspense>

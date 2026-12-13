@@ -1,4 +1,5 @@
 import type { FastTier } from "../../shared/modelRegistry";
+import type { AgentChatFileRef } from "../../shared/types";
 import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
 import type { NativeControlState } from "./draftLaunchJobs";
@@ -48,7 +49,8 @@ export type HomePromptHandoff = {
   modelId: string | null;
   launch?: HomePromptLaunch;
   laneId?: string | null;
-  files: readonly File[];
+  /** Files the Home composer already saved, the same refs a Work draft holds. */
+  attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
   createdAt: number;
 };
@@ -67,7 +69,7 @@ export function queueHomePromptHandoff(input: {
   modelId: string | null;
   launch?: HomePromptLaunch;
   laneId?: string | null;
-  files?: readonly File[];
+  attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
 }): HomePromptHandoff {
   handoffSeq += 1;
@@ -77,7 +79,7 @@ export function queueHomePromptHandoff(input: {
     modelId: input.modelId,
     launch: input.launch,
     laneId: input.laneId?.trim() || null,
-    files: input.files ? [...input.files] : [],
+    attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
     createdAt: Date.now(),
   };
@@ -161,14 +163,14 @@ export type PendingWorktreeHomeSend = {
   text: string;
   modelId: string | null;
   launch?: HomePromptLaunch;
-  files: readonly File[];
+  attachments: readonly AgentChatFileRef[];
   onConsumed?: () => void;
 };
 
 let pendingWorktreeHomeSend: PendingWorktreeHomeSend | null = null;
 
 export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null): void {
-  pendingWorktreeHomeSend = entry ? { ...entry, files: [...entry.files] } : null;
+  pendingWorktreeHomeSend = entry ? { ...entry, attachments: [...entry.attachments] } : null;
 }
 
 export function consumePendingWorktreeHomeSend(activeRootPath: string | null): PendingWorktreeHomeSend | null {

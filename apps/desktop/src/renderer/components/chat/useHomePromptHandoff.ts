@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { AgentChatFileRef } from "../../../shared/types";
 import {
   claimHomePromptHandoff,
   HOME_PROMPT_HANDOFF_EVENT,
@@ -56,7 +57,7 @@ export function useHomePromptHandoff(args: {
   applyLaunch: (handoff: HomePromptHandoff) => boolean;
   launchMatches: (handoff: HomePromptHandoff) => boolean;
   applyDraft: (text: string) => void;
-  attachFiles: (files: readonly File[]) => Promise<boolean>;
+  addAttachments: (attachments: readonly AgentChatFileRef[]) => void;
   focusComposer: () => void;
   submit: () => void;
 }): void {
@@ -69,12 +70,6 @@ export function useHomePromptHandoff(args: {
     expectedCleanText: string;
     submitVersion: number;
   } | null>(null);
-  const stagingEpochRef = useRef(0);
-
-  useEffect(() => () => {
-    stagingEpochRef.current += 1;
-  }, []);
-
   useEffect(() => {
     if (!args.enabled) return undefined;
     const onHandoff = () => setEventTick((tick) => tick + 1);
@@ -96,45 +91,13 @@ export function useHomePromptHandoff(args: {
     // Always apply the Home draft (even empty text for file-only sends) so
     // restored unsent Work drafts and attachments are isolated before submit.
     current.applyDraft(handoff.text);
+    if (handoff.attachments.length > 0) current.addAttachments(handoff.attachments);
     const expectedCleanText = stripHomeHandoffAttachmentChips(handoff.text);
     const claimedSubmitVersion = current.getSubmitVersion();
 
     // The previous model may have been blocked. Check the new one after React
-    // commits the launch, including when the model changed without a file upload.
+    // commits the launch.
     const nextSubmit = { handoff, expectedCleanText, submitVersion: claimedSubmitVersion };
-
-    if (handoff.files.length > 0) {
-      const epoch = ++stagingEpochRef.current;
-      void current.attachFiles(handoff.files)
-        .then((staged) => {
-          if (stagingEpochRef.current !== epoch) return;
-          const latest = argsRef.current;
-          if (!latest.enabled || !matchesCurrentDestination(handoff.target, latest)) return;
-          // Cancel auto-submit if the user edited the draft or sent explicitly while files staged.
-          if (
-            latest.getSubmitVersion() !== claimedSubmitVersion
-            || stripHomeHandoffAttachmentChips(latest.getDraftText()) !== expectedCleanText
-          ) {
-            return;
-          }
-          if (
-            !staged
-            || !applied
-            || (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(handoff.text))
-          ) {
-            latest.focusComposer();
-            return;
-          }
-          setPendingSubmit(nextSubmit);
-        })
-        .catch(() => {
-          if (stagingEpochRef.current !== epoch) return;
-          const latest = argsRef.current;
-          if (!latest.enabled || !matchesCurrentDestination(handoff.target, latest)) return;
-          latest.focusComposer();
-        });
-      return;
-    }
 
     if (!applied) {
       current.focusComposer();
