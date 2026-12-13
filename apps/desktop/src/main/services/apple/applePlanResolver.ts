@@ -1590,10 +1590,13 @@ type OpenPlanAsk = {
   consumed: boolean;
 };
 
-/** The same option at the same price with the same steps (the team, app and machine are in the argv). */
+/**
+ * The same choice at the same price with the same steps (the team, app and
+ * machine are in the argv). Not the id: remembering a team drops its
+ * `:team:` suffix while the upload stays the same.
+ */
 function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
-  return a.id === b.id
-    && a.label === b.label
+  return a.label === b.label
     && a.cost.kind === b.cost.kind
     && a.cost.requiresSpendConsent === b.cost.requiresSpendConsent
     && (a.cost.ratePerMin ?? null) === (b.cost.ratePerMin ?? null)
