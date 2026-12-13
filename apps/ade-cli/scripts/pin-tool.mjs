@@ -695,13 +695,18 @@ async function pinFfmpeg(version, existing) {
     .map((release) => ({ release, assets: ffmpegReleaseVersions(release).get(resolvedVersion) }))
     .filter((candidate) => candidate.assets);
   if (!candidates.length) fail(`${FFMPEG_REPO} has no retained month-end release with FFmpeg ${resolvedVersion} for all targets.`);
-  // Re-pinning the same upstream version keeps its existing month-end build so
-  // cached installs and fresh installs do not diverge under one version key.
+  // Re-pinning the same upstream version must keep its recorded month-end build
+  // so cached installs and fresh installs never diverge under one version key.
   const existingTag = existing?.version === resolvedVersion
     ? /autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}/.exec(existing.source ?? "")?.[0] ?? null
     : null;
-  const match = (existingTag && candidates.find((candidate) => candidate.release.tag_name === existingTag))
-    ?? candidates[0];
+  let match;
+  if (existingTag) {
+    match = candidates.find((candidate) => candidate.release.tag_name === existingTag);
+    if (!match) fail(`${FFMPEG_REPO} recorded build ${existingTag} for FFmpeg ${resolvedVersion} is unavailable; refusing to swap builds under the same version.`);
+  } else {
+    match = candidates[0];
+  }
   const { release, assets } = match;
   const sums = await fetchChecksumList(githubAsset(release, "checksums.sha256").browser_download_url);
   const targets = {};
