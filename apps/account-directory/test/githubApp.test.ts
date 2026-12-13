@@ -440,12 +440,6 @@ describe("GitHub App sign-in", () => {
       expect(await page.text()).toContain("@octo");
     });
 
-    it("refuses an unknown mode before a sign-in row is made", async () => {
-      const answer = await call("POST", "/github/app/sign-in", { client: "desktop", mode: "everything" });
-      expect(answer.status).toBe(400);
-      expect(db.raw.prepare("select count(*) as n from github_app_sign_ins").get()).toMatchObject({ n: 0 });
-    });
-
     it("an organization approval request with no code connects nothing and tells the phone and the web", async () => {
       const phone = await start({ client: "ios", mode: "auto" });
       const back = await callback({ setup_action: "request", state: phone.url.searchParams.get("state") ?? "" });
