@@ -215,45 +215,84 @@ export function codexPermissionsStayWithinRoot(
 }
 
 const TRUSTED_SYSTEM_BIN_PREFIX = /^(\/(?:usr\/)?(?:local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](?:windows|program files(?: \(x86\))?)[\\/])/i;
-const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe"]);
+const POSIX_SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "sh.exe", "bash.exe", "zsh.exe", "dash.exe"]);
+const POWERSHELL_WRAPPERS = new Set(["pwsh", "powershell", "pwsh.exe", "powershell.exe"]);
 const COMMAND_PREFIX_KEYWORDS = new Set([
   "if", "then", "elif", "else", "do", "while", "until", "!", "time", "command", "builtin", "exec", "nohup", "{", "}",
 ]);
 const SEGMENT_SEPARATORS = new Set([";", "|", "&", ")"]);
+/** Directories one command may be in before the check stops tracking and asks instead. */
+const MAX_TRACKED_CWDS = 16;
+/** Letters in a short-flag cluster (`-xvf`) past which an attached path value is refused, not split. */
+const MAX_FLAG_CLUSTER_LETTERS = 32;
+/** PowerShell and cmd spellings of `cd`/`pushd`/`popd`. Not in bash, where `sl` is Sapling's CLI. */
+const WINDOWS_CHANGE_DIRECTORY_COMMANDS = new Set(["chdir", "set-location", "sl"]);
+const WINDOWS_PUSH_DIRECTORY_COMMANDS = new Set(["push-location"]);
+const WINDOWS_POP_DIRECTORY_COMMANDS = new Set(["pop-location"]);
+
+/**
+ * How a shell splits a command line.
+ *
+ * The approval carries the command as text and does not say which shell runs
+ * it. On Windows that may be PowerShell, cmd, or a POSIX shell (Git Bash), and
+ * they disagree about the one character Windows paths are made of: bash eats
+ * `\` as an escape, so `C:\Users\x` reads as `C:Usersx`, a relative name that
+ * looks contained, while PowerShell and cmd run it as the absolute path. A
+ * command must therefore stay inside the root under every dialect the host can
+ * run it in, never only under the one that reads it most kindly.
+ *
+ *  - `posix`: `\` escapes (inside double quotes only before `$`, `` ` ``, `"`,
+ *    `\`); `'` and `"` quote.
+ *  - `powershell`: `\` is literal; `'` and `"` quote; `` ` `` escapes (refused).
+ *  - `cmd`: `\` is literal; only `"` quotes; `^` escapes (dropped, so `C^:\x`
+ *    reads as `C:\x`); `%NAME%` and `!NAME!` expand (refused).
+ */
+type ShellDialect = "posix" | "powershell" | "cmd";
 
 /** Split a shell command string into rough words while preserving quote concatenation. */
-function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpansion: boolean } {
+function tokenizeCommandWords(
+  command: string,
+  dialect: ShellDialect,
+): { words: string[]; hasUnsafeExpansion: boolean } {
+  // PowerShell on macOS and Linux accepts `\` as a path separator too.
+  const source = dialect === "cmd"
+    ? command.replace(/\^/g, "")
+    : dialect === "powershell" && process.platform !== "win32" ? command.replace(/\\/g, "/") : command;
   const words: string[] = [];
   let current = "";
   let inWord = false;
   let quote: "'" | '"' | null = null;
-  let hasUnsafeExpansion = false;
+  let hasUnsafeExpansion = dialect === "cmd" && /%[^%\s]+%|![^!\s]+!/.test(source);
   const flush = () => {
     if (!inWord) return;
     words.push(current);
     current = "";
     inWord = false;
   };
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]!;
     if (quote === "'") {
       if (ch === "'") quote = null;
       else current += ch;
       continue;
     }
-    // A POSIX shell escape. On Windows (PowerShell, cmd) `\` separates path
-    // segments: eating it turned `C:\outside\x` into a relative word and let
-    // an escape through.
-    if (ch === "\\" && i + 1 < command.length && process.platform !== "win32") {
+    if (ch === "\\" && dialect === "posix" && i + 1 < source.length) {
+      const next = source[i + 1]!;
       inWord = true;
-      current += command[i + 1]!;
+      // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline.
+      if (quote === '"' && !/[$`"\\\n]/.test(next)) {
+        current += ch;
+        continue;
+      }
+      current += next;
       i += 1;
       continue;
     }
-    if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+    // cmd expands neither `$` nor a backtick; its `%NAME%` is caught above.
+    if (dialect !== "cmd" && (ch === "`" || (ch === "$" && source[i + 1] === "("))) {
       hasUnsafeExpansion = true;
     }
-    if (ch === "$" && i + 1 < command.length && /[A-Za-z_{]/.test(command[i + 1]!)) {
+    if (dialect !== "cmd" && ch === "$" && i + 1 < source.length && /[A-Za-z_{]/.test(source[i + 1]!)) {
       hasUnsafeExpansion = true;
     }
     if (quote === '"') {
@@ -261,7 +300,7 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
       else current += ch;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (ch === '"' || (ch === "'" && dialect !== "cmd")) {
       quote = ch;
       inWord = true;
       continue;
@@ -280,6 +319,13 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
       words.push(ch);
       continue;
     }
+    // A PowerShell script block (`& {Set-Location ..}`, `if (x) {...}`) runs its
+    // body as commands, so its braces end one command and start the next.
+    if (dialect === "powershell" && (ch === "{" || ch === "}")) {
+      flush();
+      words.push(";");
+      continue;
+    }
     inWord = true;
     current += ch;
   }
@@ -287,10 +333,57 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
   return { words, hasUnsafeExpansion };
 }
 
-function resolveContainedDirectory(root: string, currentCwd: string, target: string): string | null {
+/** Rooted on POSIX or on Windows: `/x`, `\x`, `C:\x`, `C:/x`, `\\server\share`, `\\?\C:\x`. */
+function isRootedCommandPath(candidate: string): boolean {
+  return candidate.startsWith("/") || path.win32.isAbsolute(candidate);
+}
+
+/** A drive letter that does not start the word: drive-relative `C:x`, or `-Path:C:\x`, `'a C:\x'`. */
+const WINDOWS_DRIVE_IN_WORD = /(^|[^A-Za-z0-9])[A-Za-z]:/;
+/** PowerShell provider paths: `HKCU:\`, `Temp:\x`, `Env:X`, `FileSystem::C:\x`. */
+const POWERSHELL_PROVIDER_PATH = new RegExp([
+  String.raw`^[A-Za-z][\w.-]*:[\\/]`,
+  String.raw`^(?:temp|env|hkcu|hklm|cert|wsman|function|alias|variable):`,
+  // `FileSystem::C:\x`, `Registry::HKEY_CURRENT_USER`, `x::..\y`; `std::string` is left alone.
+  String.raw`(?:^|[\\/])(?:filesystem|registry|environment|certificate|variable|function|alias|wsman)::`,
+  String.raw`::(?:[A-Za-z]:|[\\/.~])`,
+  // A .NET static call (`[IO.File]::WriteAllText(...)`) reaches the disk without a path word.
+  String.raw`\]::`,
+].join("|"), "i");
+
+/**
+ * Whether a word that is not itself rooted still names a place the root
+ * cannot vouch for on Windows. Drive-relative `C:x` resolves against that
+ * drive's own working directory, not the request's; a drive or provider path
+ * inside a longer word (an option value, a quoted script) is re-read by
+ * whatever receives it. Neither can be resolved here, so both are refused.
+ */
+function windowsWordNamesUnresolvablePlace(candidate: string): boolean {
+  return WINDOWS_DRIVE_IN_WORD.test(candidate) || POWERSHELL_PROVIDER_PATH.test(candidate);
+}
+
+/**
+ * A POSIX shell on Windows (Git Bash, MSYS, Cygwin) maps `/` to its own
+ * install root and `/c/...` to a drive, not to the current drive's root that
+ * Node resolves `/x` to, so a `/`-rooted word there cannot be placed.
+ */
+function posixShellRootIsUnknown(candidate: string, dialect: ShellDialect): boolean {
+  return process.platform === "win32" && dialect === "posix" && candidate.startsWith("/");
+}
+
+function resolveContainedDirectory(
+  root: string,
+  currentCwd: string,
+  target: string,
+  dialect: ShellDialect,
+): string | null {
   const trimmed = target.trim();
   if (!trimmed.length) return null;
+  if (posixShellRootIsUnknown(trimmed, dialect)) return null;
   if (trimmed === "~" || /^~[^/\\]*([/\\]|$)/.test(trimmed)) return null;
+  if (process.platform === "win32" && !isRootedCommandPath(trimmed) && windowsWordNamesUnresolvablePlace(trimmed)) {
+    return null;
+  }
   const candidate = path.isAbsolute(trimmed) ? trimmed : path.join(currentCwd, trimmed);
   try {
     return resolvePathWithinRoot(
@@ -308,6 +401,7 @@ function inspectCandidatePath(
   currentCwd: string,
   candidate: string,
   isHead: boolean,
+  dialect: ShellDialect,
 ): boolean {
   if (!candidate) return true;
   if (/^https?:\/\//i.test(candidate)) return true;
@@ -324,15 +418,27 @@ function inspectCandidatePath(
   }
   // Home directory shorthand (`~`, `~/...`, `~user/...`) always escapes a sandbox root.
   if (candidate === "~" || /^~[^/\\]*([/\\]|$)/.test(candidate)) return false;
+  const isRooted = isRootedCommandPath(candidate);
+  const trustedHead = isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate);
+  if (isRooted && candidate !== "/dev/null" && !trustedHead && posixShellRootIsUnknown(candidate, dialect)) return false;
+  if (process.platform === "win32") {
+    if (!isRooted && windowsWordNamesUnresolvablePlace(candidate)) return false;
+    if (isRooted) {
+      // A rooted word with a second drive or provider path after its root
+      // (`C:\lane\a C:\Users\b` as one quoted word) is two paths to whatever re-reads it.
+      const stripped = stripExtendedLengthPrefix(candidate);
+      const rest = stripped.slice(path.win32.parse(stripped).root.length);
+      if (windowsWordNamesUnresolvablePlace(rest)) return false;
+    }
+  }
   // Relative parent traversal (`..`, `../...`, `a/../../...`).
   if (candidate === ".." || /(^|[/\\])\.\.([/\\]|$)/.test(candidate)) {
     return codexPermissionPathStaysWithinRoot(root, currentCwd, candidate);
   }
   // Absolute POSIX or Windows paths.
-  const isAbsolutePath = candidate.startsWith("/") || /^[A-Za-z]:[/\\]/.test(candidate) || candidate.startsWith("\\\\");
-  if (isAbsolutePath) {
+  if (isRooted) {
     if (candidate === "/dev/null") return true;
-    if (isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate)) return true;
+    if (trustedHead) return true;
     return codexApprovalPathStaysWithinRoot(root, candidate);
   }
   // Bare command names (e.g. `cat`, `git`, `npm`) resolve via PATH rather than cwd.
@@ -347,70 +453,170 @@ function inspectCandidatePath(
   return codexPermissionPathStaysWithinRoot(root, currentCwd, relativeTarget);
 }
 
+/** Whether an attached flag value looks enough like a path to inspect. */
+function flagValueMayNamePath(value: string): boolean {
+  return value.length > 0
+    && (value.includes("/") || value.includes("\\") || value.startsWith("~") || value.includes("..")
+      || /[A-Za-z]:/.test(value));
+}
+
+/**
+ * The script a shell wrapper at `words[i]` runs, and the dialect it runs it in,
+ * when the wrapper's whole invocation is `<shell> <flags> <script>`:
+ * `bash -lc "<script>"`, `powershell.exe -NoProfile -Command "<script>"`.
+ * `next` is the index of the script word.
+ */
+function shellWrapperScript(
+  words: string[],
+  i: number,
+): { script: string; dialect: ShellDialect; next: number } | null {
+  const base = path.win32.basename(words[i]!).toLowerCase();
+  let j = i + 1;
+  let dialect: ShellDialect;
+  if (POSIX_SHELL_WRAPPERS.has(base)) {
+    if (!/^-[a-z]*c$/i.test(words[j] ?? "")) return null;
+    dialect = "posix";
+  } else if (POWERSHELL_WRAPPERS.has(base)) {
+    while (j < words.length) {
+      const option = words[j]!;
+      if (/^-(noprofile|nop|nologo|noninteractive|noni)$/i.test(option)) {
+        j += 1;
+        continue;
+      }
+      if (/^-(executionpolicy|ep)$/i.test(option) && /^(bypass|remotesigned|unrestricted)$/i.test(words[j + 1] ?? "")) {
+        j += 2;
+        continue;
+      }
+      break;
+    }
+    if (!/^-(command|c)$/i.test(words[j] ?? "")) return null;
+    dialect = "powershell";
+  } else {
+    return null;
+  }
+  const script = words[j + 1];
+  const trailing = words[j + 2];
+  if (typeof script !== "string" || (trailing !== undefined && !SEGMENT_SEPARATORS.has(trailing))) return null;
+  return { script, dialect, next: j + 1 };
+}
+
+/**
+ * Whether a PowerShell invocation runs a script this check cannot read:
+ * `-EncodedCommand` and its abbreviations (`-e`, `-ec`, `-enc`, ...). Only the
+ * shell's own switches are read; a `-Command` script's `-Encoding` is not one.
+ */
+function powerShellRunsOpaqueScript(words: string[], i: number): boolean {
+  if (!POWERSHELL_WRAPPERS.has(path.win32.basename(words[i]!).toLowerCase())) return false;
+  for (let j = i + 1; j < words.length && !SEGMENT_SEPARATORS.has(words[j]!); j += 1) {
+    const option = words[j]!;
+    if (/^-(c|command|f|file)$/i.test(option)) return false;
+    if (/^-(e|ec|en|enc|enco|encod|encode|encoded\w*)$/i.test(option)) return true;
+  }
+  return false;
+}
+
 /**
  * Inspect a shell command string for obvious escapes outside `root`:
- * home-directory expansion (`~`), dynamic `$VAR`/`$(...)`/backtick expansion,
- * parent-traversal (`..`) climbing outside `root`, symlinks pointing outside
- * `root`, or absolute paths outside `root`.
+ * home-directory expansion (`~`), dynamic `$VAR`/`$(...)`/backtick/`%VAR%`
+ * expansion, parent-traversal (`..`) climbing outside `root`, symlinks
+ * pointing outside `root`, or absolute paths outside `root`. On Windows the
+ * command must pass under the POSIX, PowerShell and cmd readings alike; a
+ * recognized shell wrapper's script is read only in that shell's dialect.
  */
 function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: string): boolean {
+  const dialects: ShellDialect[] = process.platform === "win32" ? ["posix", "powershell", "cmd"] : ["posix"];
+  return dialects.every((dialect) => commandTextStaysWithinRootInDialect(root, cwd, command, dialect));
+}
+
+function commandTextStaysWithinRootInDialect(
+  root: string,
+  cwd: string,
+  command: string,
+  dialect: ShellDialect,
+): boolean {
   const trimmed = command.trim();
   if (!trimmed.length) return true;
-  const { words, hasUnsafeExpansion } = tokenizeCommandWords(trimmed);
+  const { words, hasUnsafeExpansion } = tokenizeCommandWords(trimmed, dialect);
   if (hasUnsafeExpansion) return false;
   let atCommandHead = true;
   let afterDoubleDash = false;
-  let currentCwd = cwd;
-  const cwdStack: string[] = [];
+  let redirectTarget = false;
+  // Every directory the shell may be in at this word. A `cd` adds its target
+  // rather than replacing the old one, because the `cd` may not run (`false &&
+  // cd a/b`) or may fail (a missing directory); a relative path must stay
+  // inside the root from all of them.
+  let cwds = [cwd];
+  const cwdStack: string[][] = [];
+  const fromEveryCwd = (candidate: string, isHead: boolean) =>
+    cwds.every((dir) => inspectCandidatePath(root, dir, candidate, isHead, dialect));
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i]!;
     if (word === "(") {
-      cwdStack.push(currentCwd);
+      cwdStack.push(cwds);
       atCommandHead = true;
       afterDoubleDash = false;
+      redirectTarget = false;
       continue;
     }
     if (word === ")") {
-      currentCwd = cwdStack.pop() ?? cwd;
+      // Only a POSIX `( ... )` is a subshell. PowerShell and cmd groups run in
+      // the same shell, so a `Set-Location` inside one outlives the `)`.
+      const saved = cwdStack.pop() ?? [cwd];
+      if (dialect === "posix") cwds = saved;
       atCommandHead = true;
       afterDoubleDash = false;
+      redirectTarget = false;
       continue;
     }
+    if (word === ">" || word === "<") {
+      redirectTarget = true;
+      continue;
+    }
+    // `>&file` / `>&2`: the `&` belongs to the redirection, not a new command.
+    if (word === "&" && redirectTarget) continue;
     if (word === ";" || word === "|" || word === "&") {
       atCommandHead = true;
       afterDoubleDash = false;
+      redirectTarget = false;
       continue;
     }
-    if (word === ">" || word === "<") continue;
+    // A redirection target (`>/usr/local/bin/x`, `2>C:\x`) is a file written or
+    // read, never the command, so it can neither take the head nor pass as a
+    // trusted system binary.
+    if (redirectTarget) {
+      redirectTarget = false;
+      if (!fromEveryCwd(word, false)) return false;
+      continue;
+    }
     if (atCommandHead && COMMAND_PREFIX_KEYWORDS.has(word)) {
       continue;
     }
     // Inline env assignment (`FOO=bar cd ..`) keeps the next word as command head.
     if (atCommandHead && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
       const assignedValue = word.slice(word.indexOf("=") + 1);
-      if (!inspectCandidatePath(root, currentCwd, assignedValue, false)) return false;
+      if (!fromEveryCwd(assignedValue, false)) return false;
       continue;
     }
-    // Unwrap `bash -lc "<inner>"` / `/bin/zsh -lc "<inner>"` and inspect the inner script.
+    // Unwrap `bash -lc "<inner>"` / `powershell -Command "<inner>"` and inspect the inner script.
     if (atCommandHead) {
-      const base = path.basename(word).toLowerCase();
-      if (SHELL_WRAPPERS.has(base)) {
-        const nextFlag = words[i + 1] ?? "";
-        const script = words[i + 2];
-        const trailing = words[i + 3];
-        if (
-          /^-[a-z]*c$/i.test(nextFlag)
-          && typeof script === "string"
-          && (trailing === undefined || SEGMENT_SEPARATORS.has(trailing))
-        ) {
-          if (!codexCommandTextStaysWithinRoot(root, currentCwd, script)) return false;
-          atCommandHead = false;
-          i += 2;
-          continue;
+      if (powerShellRunsOpaqueScript(words, i)) return false;
+      const wrapped = shellWrapperScript(words, i);
+      if (wrapped) {
+        // The wrapper is itself the program that runs: `/tmp/pwsh` is not PowerShell.
+        if (!fromEveryCwd(word, true)) return false;
+        if (!cwds.every((dir) => commandTextStaysWithinRootInDialect(root, dir, wrapped.script, wrapped.dialect))) {
+          return false;
         }
+        atCommandHead = false;
+        i = wrapped.next;
+        continue;
       }
-      if (base === "popd") return false;
-      if (base === "cd" || base === "pushd") {
+      const base = path.win32.basename(word).toLowerCase();
+      const windowsSpelling = dialect !== "posix";
+      if (base === "popd" || (windowsSpelling && WINDOWS_POP_DIRECTORY_COMMANDS.has(base))) return false;
+      const isChangeDirectory = base === "cd" || (windowsSpelling && WINDOWS_CHANGE_DIRECTORY_COMMANDS.has(base));
+      const isPushDirectory = base === "pushd" || (windowsSpelling && WINDOWS_PUSH_DIRECTORY_COMMANDS.has(base));
+      if (isChangeDirectory || isPushDirectory) {
         let j = i + 1;
         let stopOptions = false;
         while (j < words.length) {
@@ -422,7 +628,9 @@ function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: str
             continue;
           }
           if (!stopOptions && arg.startsWith("-")) {
-            const validFlag = base === "cd" ? /^-[LPe@]+$/.test(arg) : /^-n$/.test(arg);
+            // PowerShell's `Set-Location -Path src` / `-LiteralPath src` name the target next.
+            const validFlag = (windowsSpelling && /^-(path|literalpath|lp)$/i.test(arg))
+              || (isChangeDirectory ? /^-[LPe@]+$/.test(arg) : /^-n$/.test(arg));
             if (!validFlag) return false;
             j += 1;
             continue;
@@ -434,9 +642,14 @@ function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: str
         if (!target || SEGMENT_SEPARATORS.has(target)) return false;
         const afterTarget = words[j + 1];
         if (afterTarget !== undefined && !SEGMENT_SEPARATORS.has(afterTarget)) return false;
-        const resolvedNext = resolveContainedDirectory(root, currentCwd, target);
-        if (!resolvedNext) return false;
-        currentCwd = resolvedNext;
+        const nextCwds = [...cwds];
+        for (const dir of cwds) {
+          const resolvedNext = resolveContainedDirectory(root, dir, target, dialect);
+          if (!resolvedNext) return false;
+          if (!nextCwds.includes(resolvedNext)) nextCwds.push(resolvedNext);
+        }
+        if (nextCwds.length > MAX_TRACKED_CWDS) return false;
+        cwds = nextCwds;
         atCommandHead = false;
         i = j;
         continue;
@@ -451,17 +664,26 @@ function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: str
     // Strip leading `KEY=` or `--flag=` so paths in option values are inspected too.
     const eqIndex = word.indexOf("=");
     if (!isHead && !afterDoubleDash && word.startsWith("-") && eqIndex < 0) {
-      // Short flags with attached path values (e.g. `-C../outside`, `-f/etc/passwd`).
-      const attached = word.replace(/^-[A-Za-z]+/, "");
-      if (attached.length > 0 && (attached.includes("/") || attached.includes("\\") || attached.startsWith("~") || attached.includes(".."))) {
-        if (!inspectCandidatePath(root, currentCwd, attached, false)) return false;
+      // Short flags with attached path values (`-C../outside`, `-f/etc/passwd`,
+      // PowerShell's `-Path:..\..\x`). Where the flag ends is not knowable
+      // (`-fC:\x` is `-f` + `C:\x`), so every split after the first letter is read.
+      // Only a word with a path character can yield a path value (see flagValueMayNamePath).
+      if (!/[/\\~:]|\.\./.test(word)) continue;
+      const flagLetters = /^-([A-Za-z]+)/.exec(word)?.[1].length ?? 0;
+      // No real flag cluster is this long; reading every split of one costs O(n²).
+      if (flagLetters > MAX_FLAG_CLUSTER_LETTERS) return false;
+      for (let k = 1; k <= Math.max(flagLetters, 1); k += 1) {
+        const value = word.slice(1 + k).replace(/^:/, "");
+        if (!flagValueMayNamePath(value)) continue;
+        if (!fromEveryCwd(value, false)) return false;
       }
       continue;
     }
-    const candidate = eqIndex > 0 && !word.startsWith("/") && !word.startsWith(".")
+    // A rooted word keeps its `=` (`C:\a=b`, `/a=b`): the whole word is the path.
+    const candidate = eqIndex > 0 && !isRootedCommandPath(word) && !word.startsWith(".")
       ? word.slice(eqIndex + 1)
       : word;
-    if (!inspectCandidatePath(root, currentCwd, candidate, isHead)) return false;
+    if (!fromEveryCwd(candidate, isHead)) return false;
   }
   return true;
 }
