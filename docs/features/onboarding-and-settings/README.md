@@ -152,12 +152,22 @@ Renderer components are under `renderer/components/`.
   `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
   its Open folder, New project and From GitHub buttons open the same dialogs
   as the command palette. Hybrid has no title: the prompt box heads the page.
-  A send hands the text, the saved file refs and the model, permission, effort
-  and lane to Work or Personal Chats via `renderer/lib/homePromptHandoff.ts`.
-  The destination pane covers its draft with the prompt as the chat's first
-  message (`chat/HomeSendCover.tsx`) until the chat starts, so the draft never
-  shows filling and sending. `homeGridPack.ts` fits widgets without
-  scroll. Main side `main/services/home/` behind `ade.home.*`.
+  `projects/useHomeComposerSend.ts` opens the destination (a personal chat,
+  DAEX Cloud, a remote copy or a local folder) and its Work draft, then hands
+  the text, the file refs and the model, permission, effort and lane to Work
+  or Personal Chats via `renderer/lib/homePromptHandoff.ts`. Files go one of
+  two ways: saved where the destination can take them, or kept on this device
+  (`holdFilesOnDevice`) when this window can't write there yet (a local
+  project with no open tab, DAEX Cloud, and on the web a personal chat or a
+  computer still to connect). Work's draft launch saves held files and copies
+  files saved on another computer before it launches. A prompt no pane takes
+  within a minute comes back on Home; an account change drops it. The
+  destination pane covers its draft with the prompt as the chat's first
+  message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why
+  it stopped, so the draft never shows filling and sending. A Work draft the
+  send displaced is kept (`chat/homeHandoffDraftStash.ts`, account-scoped).
+  `homeGridPack.ts` fits widgets without scroll. Main side
+  `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
   `projectCopyJobs.ts`: **Add project** puts the project on the account and
   opens its tab at once; each ticked computer clones in the background. The

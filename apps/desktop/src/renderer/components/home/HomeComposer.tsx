@@ -55,6 +55,7 @@ import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
+import { captureHomePromptSent } from "./homeAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
   homePickerPlaceholder,
@@ -607,6 +608,7 @@ export default function HomeComposer({
         laneId: chosenLane?.id ?? null,
       });
       if (ok) {
+        captureHomePromptSent(personal || !pick ? "personal" : pick.kind);
         if (submittedModelId) recordRecent(submittedModelId);
         setDraft("");
         setAttachments([]);

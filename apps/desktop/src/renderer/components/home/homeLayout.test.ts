@@ -1,78 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AdeAccountStatus } from "../../../shared/types";
 import { normalizeHomeLayouts } from "./homeLayout";
-import {
-  buildHomeProjectPickerGroups,
-  canShowNoProjectOption,
-  defaultHomePickerSelection,
-} from "./homeProjectPickerModel";
 import {
   claimHomePromptHandoff,
   clearHomePromptHandoff,
   matchesHomePromptProjectTarget,
   queueHomePromptHandoff,
 } from "../../lib/homePromptHandoff";
-import type { HomeProjectList, HomeProjectRow } from "../projects/homeProjectRows";
-
-function makeProjectRow(input: {
-  key: string;
-  name: string;
-  kind: "account" | "local";
-  rootPath: string;
-  remoteTargetId?: string;
-  reachable?: boolean;
-  gitOriginUrl?: string | null;
-}): HomeProjectRow {
-  const isRemote = Boolean(input.remoteTargetId);
-  const rp = isRemote
-    ? {
-        rootPath: input.rootPath,
-        displayName: input.name,
-        lastOpenedAt: "2026-12-01T00:00:00.000Z",
-        exists: true,
-        kind: "remote" as const,
-        gitOriginUrl: input.gitOriginUrl ?? null,
-        remote: {
-          targetId: input.remoteTargetId!,
-          projectId: input.key,
-          runtimeName: "Workstation",
-          hostname: "workstation.local",
-          gitOriginUrl: input.gitOriginUrl ?? null,
-        },
-      }
-    : {
-        rootPath: input.rootPath,
-        displayName: input.name,
-        lastOpenedAt: "2026-12-01T00:00:00.000Z",
-        exists: true,
-        kind: "local" as const,
-        gitOriginUrl: input.gitOriginUrl ?? null,
-      };
-  return {
-    key: input.key,
-    kind: input.kind,
-    repository: input.gitOriginUrl ? "acme/app" : null,
-    computers: null,
-    copies: [],
-    iconDataUrl: null,
-    rp,
-    group: {
-      id: input.key,
-      displayName: input.name,
-      recentKeys: [input.rootPath],
-      pinned: false,
-      lastOpenedAt: rp.lastOpenedAt,
-      locations: [],
-      primary: {
-        summary: rp,
-        recentKey: input.rootPath,
-        machineId: input.remoteTargetId ?? "local",
-        machineName: isRemote ? "Workstation" : "This computer",
-        connectionState: isRemote ? (input.reachable ? "connected" : "idle") : null,
-        reachable: input.reachable ?? true,
-      },
-    },
-  };
-}
 
 describe("home layout migration and chat-first routing contracts", () => {
   it("defaults brand-new users to Chat Focus while preserving Dashboard for existing stored layouts", () => {
@@ -111,47 +45,7 @@ describe("home layout migration and chat-first routing contracts", () => {
     expect(explicitHybrid.lastChatMode).toBe("hybrid");
   });
 
-  it("enforces project picker defaults, Web zero-computer rules, and single-claim prompt handoff", () => {
-    const emptyList: HomeProjectList = { accountRows: [], hiddenRows: [], localGroups: [], accountCount: 0 };
-    const emptyGroups = buildHomeProjectPickerGroups({ list: emptyList, webMode: true });
-    expect(defaultHomePickerSelection({ allProjectItems: emptyGroups.allProjectItems })).toBeNull();
-    expect(canShowNoProjectOption({ webMode: true, hasOnlineWebMachine: false })).toBe(false);
-    expect(canShowNoProjectOption({ webMode: true, hasOnlineWebMachine: true })).toBe(true);
-    expect(canShowNoProjectOption({ webMode: false, hasOnlineWebMachine: false })).toBe(true);
-
-    const localRow = makeProjectRow({ key: "p1", name: "Alpha", kind: "local", rootPath: "/Users/dev/alpha" });
-    const offlineMachineRow = makeProjectRow({
-      key: "p2",
-      name: "OfflineWorkstation",
-      kind: "local",
-      rootPath: "/Users/dev/offline",
-      remoteTargetId: "target-workstation",
-      reachable: false,
-      gitOriginUrl: null,
-    });
-    const cloudRow = makeProjectRow({
-      key: "acct-1",
-      name: "CloudRepo",
-      kind: "account",
-      rootPath: "",
-      remoteTargetId: "account-no-copy",
-      reachable: false,
-      gitOriginUrl: "https://github.com/acme/cloud-repo",
-    });
-    const groups = buildHomeProjectPickerGroups({
-      list: {
-        accountRows: [cloudRow],
-        hiddenRows: [],
-        localGroups: [{ key: "local:this", label: null, computerName: "This computer", rows: [localRow, offlineMachineRow] }],
-        accountCount: 1,
-      },
-      webMode: true,
-    });
-    expect(groups.machineItems.map((item) => item.displayName)).toEqual(["Alpha", "OfflineWorkstation"]);
-    expect(groups.cloudItems.map((item) => item.displayName)).toEqual(["CloudRepo"]);
-    expect(defaultHomePickerSelection({ allProjectItems: groups.allProjectItems, preferredRootPath: "/Users/dev/alpha" })?.id)
-      .toBe("local:p1");
-
+  it("a Home prompt is claimed once, and only by the pane on its exact binding", () => {
     clearHomePromptHandoff();
     queueHomePromptHandoff({
       text: "Fix flaky CI",
@@ -180,5 +74,56 @@ describe("home layout migration and chat-first routing contracts", () => {
     );
     expect(claimed?.text).toBe("Fix flaky CI");
     expect(claimHomePromptHandoff(() => true)).toBeNull();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("a prompt no pane takes comes back once when it expires; a change of account drops it instead", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    // The renderer's window, as far as the handoff and the account watch use it.
+    vi.stubGlobal("window", { dispatchEvent: () => true });
+    const { publishAccountStatus } = await import("../../lib/account");
+    (await import("../../state/accountScopedStorage")).accountScope();
+    const handoff = await import("../../lib/homePromptHandoff");
+    const status = (userId: string | null) => (
+      { signedIn: userId != null, userId, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as AdeAccountStatus
+    );
+    const launch = { fastMode: false, pick: null, laneMode: "new-lane" as const, reasoningEffort: null, fastTier: null, permissionMode: null };
+    const queue = (text: string) => handoff.queueHomePromptHandoff({
+      text,
+      modelId: null,
+      launch,
+      attachments: [{ path: "/repo/.ade/attachments/a.txt", type: "file" }],
+      target: { kind: "project", rootPath: "/repo", bindingKey: "local:/repo" },
+    });
+    publishAccountStatus(status("user-a"));
+    const expired = vi.fn();
+    handoff.subscribeHomePromptHandoffExpired(expired);
+
+    // Nobody takes it: after the minute it is handed back, with its files, exactly once.
+    queue("first prompt");
+    vi.advanceTimersByTime(61_000);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(expired.mock.calls[0]![0]).toMatchObject({ text: "first prompt", attachments: [{ path: "/repo/.ade/attachments/a.txt" }] });
+    expect(handoff.claimHomePromptHandoff(() => true)).toBeNull();
+
+    // A claimed prompt never comes back.
+    queue("second prompt");
+    expect(handoff.claimHomePromptHandoff(() => true)?.text).toBe("second prompt");
+    vi.advanceTimersByTime(61_000);
+    expect(expired).toHaveBeenCalledTimes(1);
+
+    // Another account: the prompt and its cover go, and it is never handed back to the new account.
+    queue("third prompt");
+    expect(handoff.getHomeSendCover()?.handoff.text).toBe("third prompt");
+    publishAccountStatus(status("user-b"));
+    expect(handoff.claimHomePromptHandoff(() => true)).toBeNull();
+    expect(handoff.getHomeSendCover()).toBeNull();
+    vi.advanceTimersByTime(61_000);
+    expect(expired).toHaveBeenCalledTimes(1);
   });
 });

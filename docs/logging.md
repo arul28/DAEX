@@ -291,6 +291,16 @@ is `ade_feature_used` with `feature: "issues"`, `action:
 `renderer/components/app/linear/linearDisplayPreferences.ts`. No value, view,
 team, project or issue crosses; a per-control one-hour dedupe key bounds it.
 
+**Home.** The machine Home page records three renderer facts as
+`ade_feature_used` with `feature: "home"`
+(`renderer/components/home/homeAnalytics.ts`): `tab_opened` (`tab_browser`,
+`tab_music`), `widget_added` (`widget_<type>`, closed to the Home widget types)
+and `prompt_sent` when a prompt leaves the Home prompt box for a chat, by where
+it went (`dest_local`, `dest_remote`, `dest_cloud`, `dest_personal`). Never a
+prompt, file, project, computer, model, URL, layout or widget setting. A
+per-value 24-hour dedupe holds it to at most 19 events a day per installation,
+under the existing `ade_feature_used` budget.
+
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
 (`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
