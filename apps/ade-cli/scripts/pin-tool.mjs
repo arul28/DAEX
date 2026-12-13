@@ -616,9 +616,9 @@ const FFMPEG_REPO = "BtbN/FFmpeg-Builds";
 const FFMPEG_TARGETS = ["linux-x64", "linux-arm64", "win32-x64"];
 const FFMPEG_MONTH_END_TAG_RE = /^autobuild-(\d{4})-(\d{2})-(\d{2})-\d{2}-\d{2}$/;
 const FFMPEG_ASSET_RE = {
-  "linux-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-linux64-gpl-(\d+\.\d+)\.tar\.xz$/,
-  "linux-arm64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-linuxarm64-gpl-(\d+\.\d+)\.tar\.xz$/,
-  "win32-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-win64-gpl-(\d+\.\d+)\.zip$/,
+  "linux-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-linux64-gpl-(\d+\.\d+)\.tar\.xz$/,
+  "linux-arm64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-linuxarm64-gpl-(\d+\.\d+)\.tar\.xz$/,
+  "win32-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-win64-gpl-(\d+\.\d+)\.zip$/,
 };
 
 function isFfmpegMonthEndTag(tagName) {
@@ -627,6 +627,7 @@ function isFfmpegMonthEndTag(tagName) {
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
+  if (month < 1 || month > 12) return false;
   return day === new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
@@ -655,8 +656,13 @@ function ffmpegReleaseVersions(release) {
 async function fetchFfmpegMonthEndReleases() {
   const headers = { accept: "application/vnd.github+json" };
   if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const releases = await fetchJson(`https://api.github.com/repos/${FFMPEG_REPO}/releases?per_page=40`, { headers });
-  return releases.filter((release) => !release.draft && !release.prerelease && isFfmpegMonthEndTag(release.tag_name));
+  const releases = await fetchJson(`https://api.github.com/repos/${FFMPEG_REPO}/releases?per_page=100`, { headers });
+  return releases.filter(
+    (release) => !release.draft
+      && !release.prerelease
+      && isFfmpegMonthEndTag(release.tag_name)
+      && release.assets?.some((asset) => asset.name === "checksums.sha256"),
+  );
 }
 
 async function latestFfmpeg() {
