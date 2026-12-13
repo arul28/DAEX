@@ -348,12 +348,17 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
       return false;
     }
     // A canary wait can take minutes, and the yes above covered the edits open
-    // then. Look again: new unsaved work or dictation makes main hold the
-    // restart (and the toast say why) instead of discarding it.
+    // then. Look again: new unsaved work or dictation stops the restart here
+    // (a full install would not hold for it) and the toast says why.
     if (Date.now() - startedAt > CONSENT_STALE_AFTER_MS) {
       const fresh = await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
-      if (!fresh || (fresh.unsavedEditors ?? 0) > 0 || fresh.voiceDictationActive) unsavedWorkConfirmed = false;
-      if (fresh) resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
+      if (fresh && await showHeldForWorkToast(fresh)) {
+        captureUpdatePromptDecision(snapshot, "deferred");
+        return false;
+      }
+      // Unread: let main hold a fast layer for work it finds.
+      if (!fresh) unsavedWorkConfirmed = false;
+      else resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
     }
   }
   const started = await startInstall(snapshot, { resumeChats: resumeAfter, unsavedWorkConfirmed }, onAccepted);
