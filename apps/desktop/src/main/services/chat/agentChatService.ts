@@ -4034,7 +4034,7 @@ type CodexRuntime = {
    */
   authMode?: string | null;
   /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
-  accountRead?: Promise<"chatgpt" | "refused" | null>;
+  accountRead?: Promise<"recognized" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
   accountPlanType?: string | null;
   /** Model Codex actually ran each turn on, from `model/rerouted`; read by that turn's done event. */
@@ -56291,15 +56291,15 @@ export function createAgentChatService(args: {
    * changes, so without this every turn's `done.account` guessed from ADE's
    * instance record. A later `account/updated` is newer and wins.
    */
-  const readCodexAccount = async (runtime: CodexRuntime): Promise<"chatgpt" | "refused" | null> => {
+  const readCodexAccount = async (runtime: CodexRuntime, timeoutMs?: number): Promise<"recognized" | "refused" | null> => {
     try {
-      const res = await runtime.request<unknown>("account/read", { refreshToken: false }, { timeoutMs: 5_000 });
+      const res = await runtime.request<unknown>("account/read", { refreshToken: false }, { timeoutMs });
       const account = codexAuthModeFromAccountRead(res);
       if (account && runtime.authMode === undefined) {
         runtime.authMode = account.authMode;
         runtime.accountPlanType = account.planType;
       }
-      return account?.authMode === "chatgpt" ? "chatgpt" : null;
+      return account ? "recognized" : null;
     } catch (error) {
       // Only a definitive refusal counts. Offline, timeout and older servers
       // without account/read say nothing about the saved sign-in.
@@ -56803,7 +56803,7 @@ export function createAgentChatService(args: {
    */
   const startCodexRuntime = async (
     managed: ManagedChatSession,
-    options: { shared: boolean },
+    options: { shared: boolean; accountReadTimeoutMs?: number },
   ): Promise<CodexRuntime> => {
     const codexDownload = chatPinnedToolDownload(managed, "codex", "Codex");
     if (codexDownload) await codexDownload;
@@ -57247,7 +57247,7 @@ export function createAgentChatService(args: {
       }),
     ]).then(() => undefined);
 
-    runtime.accountRead = readCodexAccount(runtime);
+    runtime.accountRead = readCodexAccount(runtime, options.accountReadTimeoutMs);
     const bundledSkillRoots = runtime.agentSkillRoots;
     if (bundledSkillRoots.length) {
       // A silent `.catch` here used to make a downgrade indistinguishable from
@@ -60584,7 +60584,8 @@ export function createAgentChatService(args: {
     return runtime;
   };
 
-  const listCodexModelsFromAppServer = async (): Promise<AgentChatModelInfo[]> => {
+  // A null result means the login changed while this runtime was reading it.
+  const probeCodexModels = async (): Promise<AgentChatModelInfo[] | null> => {
     // A model list never downloads Codex: until a turn fetches it, ADE's own list.
     if (!resolveCodexExecutable().path) return codexFallbackModels();
     const tempSession: ManagedChatSession = {
@@ -60668,22 +60669,26 @@ export function createAgentChatService(args: {
 
     let runtime: CodexRuntime | null = null;
 
+    const generation = providerLoginGeneration("codex");
     try {
-      const generation = providerLoginGeneration("codex");
-      runtime = await startCodexRuntime(tempSession, { shared: false });
+      runtime = await startCodexRuntime(tempSession, { shared: false, accountReadTimeoutMs: 5_000 });
       const [response, account] = await Promise.all([
-        runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {}),
+        // Model discovery can fail independently of a definitive account answer.
+        runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {}).catch(() => null),
         runtime.accountRead,
       ]);
       // A rejected login can still return a successful model/list with an
       // older bundled list. Never use it to filter the signed-out picker.
-      if (generation !== providerLoginGeneration("codex")) return [];
+      if (generation !== providerLoginGeneration("codex")) return null;
       const instanceId = tempSession.session.instanceId;
-      if (account && instanceId) {
+      if (instanceId) {
         const instance = getMachineProviderInstanceStore().get(instanceId);
-        if (instance && (account === "refused" ? instance.signedIn : instance.loginBroken)) {
-          if (account === "refused") reportProviderAccountAuthFailure("codex", instanceId);
-          else reportProviderAccountAuthRestored("codex", instanceId);
+        if (account === "refused" && instance?.signedIn) {
+          reportProviderAccountAuthFailure("codex", instanceId);
+          noteProviderModelsChanged("codex");
+        } else if (instance?.loginBroken) {
+          if (account !== "recognized") return [];
+          reportProviderAccountAuthRestored("codex", instanceId);
           noteProviderModelsChanged("codex");
         }
       }
@@ -60812,7 +60817,7 @@ export function createAgentChatService(args: {
       }
       return codexFallbackModels();
     } catch {
-      return codexFallbackModels();
+      return generation === providerLoginGeneration("codex") ? codexFallbackModels() : null;
     } finally {
       // This throwaway runtime is not a tracked session; suppress exit-side lifecycle hooks.
       tempSession.closed = true;
@@ -94951,7 +94956,8 @@ export function createAgentChatService(args: {
   }): Promise<AgentChatModelInfo[]> => {
     const provider = args.provider;
     if (provider === "codex") {
-      return listCodexModelsFromAppServer();
+      // Retry once with a new runtime if the sign-in changed mid-read.
+      return (await probeCodexModels()) ?? (await probeCodexModels()) ?? [];
     }
     if (provider === "claude") {
       return listClaudeModelsFromSdk();
@@ -95345,7 +95351,10 @@ export function createAgentChatService(args: {
     // catalog, the `chat.getAvailableModels` action, and the `providerUsable`
     // preflight in one place instead of four.
     if (requestedProvider && providerIsDisabled(requestedProvider)) return { models: [], copilotLive: false };
-    const requestKey = `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}:${cursorSource ?? "all"}`;
+    // Codex always starts the same probe. Share its retry across callers so an
+    // older discovery cannot finish last and erase a newly restored catalog.
+    const requestKey = requestedProvider === "codex" ? "codex"
+      : `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}:${cursorSource ?? "all"}`;
     const existingRequest = availableModelsRequests.get(requestKey);
     if (existingRequest) {
       return existingRequest;

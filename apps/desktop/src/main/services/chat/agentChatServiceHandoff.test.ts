@@ -47,6 +47,7 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sessionPermissionLevel } from "../../../shared/permissionLadder";
 import { SIDE_CHAT_PROVIDERS } from "../../../shared/sideChat";
 import { sideChatReadOnlySettings } from "./sideChatService";
+import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 
 const HANDOFF_TEST_SHA = "1234567890abcdef1234567890abcdef12345678";
 
@@ -2899,6 +2900,32 @@ describe("createAgentChatService", () => {
         mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Network unreachable" } });
         await service.getAvailableModels({ provider: "codex" });
         expect(store.get(work.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("model/list", { error: { code: -32603, message: "Discovery failed" } });
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token has expired" } });
+        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
+        expect(store.get(work.id)?.loginBroken).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { account: { type: "apiKey" } });
+        await service.getAvailableModels({ provider: "codex" });
+        expect(store.get(work.id)?.signedIn).toBe(true);
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
+
+    it("re-reads the current Codex login if it changed while the old runtime was listing models", async () => {
+      const { service } = createService();
+      try {
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token was revoked" } });
+        mockState.codexResponseOverrides.set("model/list", () => {
+          noteProviderModelsChanged("codex");
+          mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
+          mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
+          return { data: [{ id: "gpt-5.5" }] };
+        });
+        const models = await service.getAvailableModels({ provider: "codex" });
+        expect(models.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
       } finally {
         service.forceDisposeAll();
       }
