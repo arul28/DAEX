@@ -20,6 +20,9 @@ const PHONE_SEND_MESSAGES: Record<"not-running" | "unavailable" | "stopped", str
   stopped: "The preview changed before it reached your phone. Check it and try again.",
 };
 
+/** For the person: what's wrong and what to ask for, with no build words. The technical reason goes in `detail`. */
+export const EXPO_GO_NEEDS_MORE_MESSAGE = "This app needs more than Expo Go can run. Ask your agent to make a compatible preview.";
+
 export function phoneSendRefusal(
   reason: NonNullable<AppleExpoSendToPhoneResult["reason"]>,
   previewId: string | null,
@@ -31,8 +34,11 @@ export function phoneSendRefusal(
     reason,
     previewId,
     message: reason === "needs-dev-build"
-      ? `This project${sdk} is incompatible with the App Store version of Expo Go. Use a development build.`
+      ? EXPO_GO_NEEDS_MORE_MESSAGE
       : PHONE_SEND_MESSAGES[reason],
+    ...(reason === "needs-dev-build"
+      ? { detail: `This project${sdk} doesn't run in the App Store version of Expo Go; it needs a development build.` }
+      : {}),
     projectName: facts?.projectName ?? null,
     sdkMajor: facts?.sdkMajor ?? null,
     compatibleWithAppStoreExpoGo: facts?.compatibleWithAppStoreExpoGo ?? null,

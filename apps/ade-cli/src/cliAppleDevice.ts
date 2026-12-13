@@ -169,8 +169,12 @@ export function formatApplePhysicalDevicesText(value: unknown): string {
 function physicalDeviceLine(d: Record<string, unknown>, preferredUdid: string | null): string {
   const udid = String(d.udid ?? "");
   const star = preferredUdid && udid.toLowerCase() === preferredUdid.toLowerCase() ? " (default)" : "";
-  const conn = d.connectionType === "localNetwork" ? "Wi-Fi" : d.connectionType === "wired" ? "USB" : "unknown";
-  const osText = d.osVersion ? `${String(d.platform ?? "iOS")} ${String(d.osVersion)}` : String(d.platform ?? "iOS");
+  // A phone with no link says so in words, never "unknown"; its model tells two "iPhone"s apart.
+  const conn = d.connectionType === "localNetwork" ? "Wi-Fi" : d.connectionType === "wired" ? "USB" : "not connected";
+  const osText = [
+    typeof d.model === "string" && d.model ? d.model : null,
+    d.osVersion ? `${String(d.platform ?? "iOS")} ${String(d.osVersion)}` : String(d.platform ?? "iOS"),
+  ].filter(Boolean).join(", ");
   const status = typeof d.readinessMessage === "string" && d.readinessMessage
     ? ` — ${d.readinessMessage}`
     : ` — ${String(d.readiness ?? "ready")}`;

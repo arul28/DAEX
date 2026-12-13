@@ -60,8 +60,9 @@ export function applePlanHelpText(): string {
     "                    Run from an app folder outside the lane, the plan uses that folder.",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 300000 = 5 minutes). The card stays",
-    "                    open for 30 minutes either way: run the same command again to read a later answer",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 90000 = 90 seconds). The card stays",
+    "                    open for 30 minutes either way. With no answer by then you get the free choice",
+    "                    you may take (never a paid one); a later pick is sent to you as a message",
     "  --json | --text   Machine-readable MobilePlan JSON or compact human summary (one, not both)",
     "",
     "Exit codes:",
@@ -185,6 +186,8 @@ export function parseApplePlanArgs(
       ask = true;
       continue;
     }
+    // Output flags belong to the CLI, which reads them itself: never "unknown" here.
+    if (token === "--text" || token === "--json") continue;
     // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
     if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
@@ -295,7 +298,16 @@ export function formatApplePlanText(raw: unknown): string {
       const time = until && Number.isFinite(until.getTime())
         ? until.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
       lines.push(`No answer yet. The card stays open in the chat${time ? ` until ${time}` : ""}.`);
-      lines.push("Nothing ran. Run this same command again to read the person's answer; do not pick for them.");
+      const free = plan.answerWait.freeDefaultOptionId
+        ? (plan.options ?? []).find((option) => option.id === plan.answerWait!.freeDefaultOptionId) ?? null : null;
+      if (free) {
+        // The one choice an agent may take for the person: free, and publishing nothing.
+        lines.push(`You may go ahead with the free choice: ${free.label}.`);
+        for (const step of free.steps) lines.push(`  ${step.label}`, `  $ ${formatArgv(step.argv)}`);
+        lines.push("Never pick a paid or publishing option for them. If they answer later, you'll get a message; then run this same command again.");
+      } else {
+        lines.push("Nothing ran, and there is no free choice to take for them. Carry on with other work; you'll get a message when they answer, then run this same command again.");
+      }
     } else {
       lines.push(`${plan.answerWait.message || "No answer. The card closed without a pick and nothing ran."} Ask the person in the chat before planning again.`);
     }

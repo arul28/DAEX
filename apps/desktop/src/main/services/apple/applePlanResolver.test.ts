@@ -1066,6 +1066,9 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       let answerLater: ((value: { decision: string; answers: Record<string, string[]>; responseText: null }) => void) | null = null;
       let cardsShown = 0;
       let cardTimeout = 0;
+      const told: string[] = [];
+      let heard: ((text: string) => void) | null = null;
+      const nextTold = () => new Promise<string>((resolve) => { heard = resolve; });
       const waitResolver = createApplePlanResolver({
         projectId: "proj-wait",
         projectRoot: appDir,
@@ -1074,6 +1077,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
         probeCloudIphone: cloudFact,
+        tellAgent: async (_chat, text) => { told.push(text); heard?.(text); },
         requestChatInput: async (req) => {
           cardsShown += 1;
           cardTimeout = req.timeoutMs ?? 0;
@@ -1104,6 +1108,17 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(cardsShown).toBe(2);
       expect(again.chosen).toBeNull();
       expect(again.answerWait?.state).toBe("waiting");
+      // A paid pick made after the agent stopped waiting is never handed to a
+      // later run: the agent is told, and the next run shows a new card.
+      const toldLatePaid = nextTold();
+      answerLater!({ decision: "accept", answers: { [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"] }, responseText: null });
+      const notice = await toldLatePaid;
+      expect(notice).toContain("uses credits");
+      expect(notice).toContain("new card");
+      const afterLatePaid = await waitResolver.plan(waitArgs);
+      expect(cardsShown).toBe(3);
+      expect(afterLatePaid.chosen).toBeNull();
+      expect(afterLatePaid.answerWait?.state).toBe("waiting");
 
       // Unknown daily usage fails closed (never bypasses daily cap)
       store.setSpendConsent(

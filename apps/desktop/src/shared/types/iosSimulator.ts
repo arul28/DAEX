@@ -655,6 +655,8 @@ export type AppleExpoSendToPhoneResult = {
   previewId: string | null;
   /** One plain sentence for the person; null when `ready`. */
   message: string | null;
+  /** The technical reason behind `message`, for a "Details" disclosure. Absent from an older brain. */
+  detail?: string | null;
   projectName: string | null;
   sdkMajor: number | null;
   compatibleWithAppStoreExpoGo: boolean | null;
@@ -762,6 +764,7 @@ export type AppleReleasePreflightCheck = {
     | "cocoapods"
     | "scheme"
     | "bundleId"
+    | "appRecord"
     | "version"
     | "developmentTeam"
     | "infoPlist"
@@ -2570,7 +2573,10 @@ export type AppleRunTestsArgs = {
 
 export type AppleRunTestsResult = {
   passed: boolean;
+  /** The run's verdict as an exit code: 1 for a run that did not pass, even when xcodebuild exited 0. */
   exitCode: number | null;
+  /** xcodebuild's own exit code. Absent from an older brain. */
+  xcodebuildExitCode?: number | null;
   timedOut: boolean;
   deviceUdid: string;
   deviceName: string;

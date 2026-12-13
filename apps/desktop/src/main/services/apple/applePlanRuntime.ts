@@ -65,6 +65,7 @@ export type ApplePlanRuntimeHost = {
     getDeviceSources?(args: { sessionId?: string }): ChatDeviceSourcesResult | null;
     setDeviceSource?(args: ChatSetDeviceSourceArgs): unknown;
     requestChatInput?: Parameters<typeof createApplePlanResolver>[0]["requestChatInput"];
+    tellAgent?: (chatSessionId: string, text: string) => Promise<void>;
   } | null;
   getAccountId?: () => string | null;
   getAppStoreConnectStatus?: () => AppStoreConnectStatus | null;
@@ -419,6 +420,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           udid: device.udid,
           name: device.name,
           osVersion: device.osVersion,
+          model: device.model,
           transport: device.connectionType === "wired" ? "usb" : device.connectionType === "localNetwork" ? "wifi" : "unknown",
           paired: device.readiness !== "untrusted",
           developerModeEnabled: device.developerModeStatus ? device.developerModeStatus.toLowerCase() === "enabled" : null,
@@ -430,6 +432,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     readChatIosOverride,
     setChatIosOverride,
     requestChatInput: host.agentChatService?.requestChatInput ?? null,
+    tellAgent: host.agentChatService?.tellAgent ?? null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {

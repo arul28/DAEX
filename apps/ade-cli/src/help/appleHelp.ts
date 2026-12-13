@@ -27,12 +27,14 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
                            outside the project, a project id too (never another lane). Its steps name it.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
-    --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
+    --timeout-ms <ms>      How long --ask waits for the person's pick (default 90 seconds).
     --json | --text        One or the other, not both.
 
   No answer within the wait prints "No answer yet" and exits 3: nothing ran
-  and the card stays open for 30 minutes. Run the same command again to read
-  the person's answer. Every option that spends credits asks each time.
+  and the card stays open for 30 minutes. It names the free choice you may
+  take meanwhile (never a paid or publishing one), if there is one. A later
+  pick is sent to you as a message; run the same command again to get its
+  steps. Every option that spends credits asks each time.
 
   Run from an app folder outside the lane, the plan uses that folder, with
   every route (simulator, iPhone, install link, cloud iPhone, TestFlight).

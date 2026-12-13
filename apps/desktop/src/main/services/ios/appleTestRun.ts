@@ -385,10 +385,16 @@ export async function runXcodebuildTests(input: {
     buildOnly: input.testArgs.buildOnly === true,
     onlyTesting: input.testArgs.onlyTesting ?? [],
   });
+  // xcodebuild's "** TEST SUCCEEDED **" and exit 0 for a run that ran no
+  // test would contradict the verdict: the summary and exit code say it too.
+  const verdictSummary = reason === null
+    ? summary.summary
+    : `${summary.summary.replace(/^\s*\*\* TEST SUCCEEDED \*\*\s*$/gmu, "").trimEnd()}\n** NOT PASSED: ${reason} **`.trim();
   return {
     passed: reason === null,
     reason,
-    exitCode,
+    exitCode: reason !== null && exitCode === 0 ? 1 : exitCode,
+    xcodebuildExitCode: exitCode,
     timedOut,
     deviceUdid: input.device.udid,
     deviceName: input.device.name,
@@ -398,6 +404,7 @@ export async function runXcodebuildTests(input: {
     resultBundlePath: fs.existsSync(resultBundlePath) ? resultBundlePath : null,
     logPath,
     ...summary,
+    summary: verdictSummary,
     durationMs: Date.now() - startedAt,
   };
 }
