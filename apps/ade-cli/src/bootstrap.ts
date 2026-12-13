@@ -4329,6 +4329,12 @@ export async function createAdeRuntime(args: {
     if (projectScoutId && agentChatService) {
       const chatForScouts = agentChatService;
       const link = scoutsLinkAtOpen ?? readScoutsLink();
+      // The folder's own scope before its first remote, or null. The registry
+      // keeps the CTO's local id through the link, so a delete filed there is
+      // a delete of the project's CTO.
+      const scopeBeforeFirstRemote = (): string | null => scoutProjectScope?.startsWith("repo:")
+        ? ctoBotScopeFor({ origin: null, deviceId: scoutDeviceId, projectId: scoutRegistryProjectId })
+        : null;
       // A folder that runs no CTO reports no status and no model for it.
       let ctoAttached = false;
       let ctoClosed = false;
@@ -4432,10 +4438,18 @@ export async function createAdeRuntime(args: {
           mirrorLook();
           if (skillsMoved) return;
           skillsMoved = true;
+          // The folder's own scope before its first remote: pass it only when
+          // the registry now links that CTO to this project.
+          const localScope = scopeBeforeFirstRemote();
+          const linkedLocalScope = localScope
+            && link.registry.canonicalId(ctoBotIdFor(localScope)) === projectScoutId
+            ? localScope
+            : null;
           runProjectSkillMigration({
             projectCtoDir: path.join(paths.adeDir, "cto"),
             projectOrigin: scoutProjectOrigin,
             projectScope: scoutProjectScope,
+            localScope: linkedLocalScope,
             shelf: link.skillShelf,
             aboutYou: link.aboutYou,
             logger,

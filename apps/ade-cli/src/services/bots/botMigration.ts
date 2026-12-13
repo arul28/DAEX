@@ -35,6 +35,7 @@ import {
   ctoBotIdFor,
   ctoBotScopeFor,
   ctoHomeRecordToBotHome,
+  isSameProject,
   legacyAvatarToBotLook,
   normalizeBotName,
 } from "../../../../desktop/src/shared/botRegistry";
@@ -105,16 +106,66 @@ export async function writeProjectCtoRows(args: {
   }
   const addresses = args.keys?.aliasesKnown ? args.keys.read : [];
   const addressIds = new Set<BotId>(addresses.map(ctoBotIdFor));
-  // Oldest first (`list`): the repository's CTO, whichever address made it.
-  const botId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
-  // Either tombstone is final, at any address: a deleted CTO is never made again.
-  if (!args.registry.get(botId) && [botId, ...addressIds].some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId };
-  if (!args.registry.get(botId) && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
-    return { outcome: "unavailable", botId, reason: "addresses_unknown" };
+  const repoScope = accountRepoScopeKey(args.project.origin);
+  // The folder's first origin changes the computed id. Link its original
+  // scout through the same address map as a rename, including when an older
+  // build already made a duplicate. Never match on the project display name.
+  const localScope = repoScope ? ctoBotScopeFor({ ...args.project, origin: null }) : null;
+  const local = localScope ? args.registry.get(ctoBotIdFor(localScope)) : null;
+  const linkLocal = local?.kind === "cto" && local.project && !local.project.origin
+    && !local.project.addresses?.length && local.project.localDeviceId === args.project.deviceId;
+  const repoId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
+  const localId = localScope ? ctoBotIdFor(localScope) : null;
+  const localTombstone = localId ? args.registry.read().deleted.find((entry) => entry.id === localId) : undefined;
+  // A folder that was linked to one repository and then pointed at another
+  // still has the local id, so a delete filed there names its old repository.
+  // Carry it only while its note is the folder's own or names this project.
+  const tombstoneNote = localTombstone?.project ?? null;
+  const tombstoneIsThisProject = localTombstone !== undefined && (
+    !tombstoneNote
+    || (!tombstoneNote.origin && !tombstoneNote.addresses?.length)
+    || isSameProject(tombstoneNote, {
+      origin: args.project.origin,
+      name: args.project.displayName,
+      localDeviceId: args.project.deviceId,
+    })
+  );
+  const repoLive = args.registry.get(repoId);
+  if (localTombstone && tombstoneIsThisProject) {
+    // The folder's CTO was deleted before it had a remote. The repository's
+    // address names the same CTO, so the delete covers it: carry the tombstone
+    // over so a duplicate an older build made goes too. A repository CTO made
+    // after that delete is a new one the person chose and is left alone.
+    const tombstoneAt = Date.parse(localTombstone.deletedAt || "");
+    const repoMadeAfterDelete = repoLive != null
+      && (!Number.isFinite(tombstoneAt) || Date.parse(repoLive.createdAt) > tombstoneAt);
+    if (repoMadeAfterDelete) return { outcome: "present", botId: repoId };
+    if (!args.registry.isDeleted(repoId)) {
+      try {
+        await args.registry.write([{
+          part: "deleted",
+          botId: repoId,
+          value: { v: 1, deletedAt: localTombstone.deletedAt || (args.now?.() ?? new Date()).toISOString() },
+        }]);
+      } catch (error) {
+        args.logger?.warn("bots.migration_local_delete_carry_failed", {
+          botId: repoId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { outcome: "deleted", botId: repoId };
   }
+  // Either tombstone is final, at every address the CTO now has: the
+  // repository's or its other names. A deleted CTO is never made again.
+  const tombstoneIds = [repoId, ...addressIds];
+  if (!repoLive && tombstoneIds.some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId: repoId };
+  if (!repoLive && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
+    return { outcome: "unavailable", botId: repoId, reason: "addresses_unknown" };
+  }
+  const botId = linkLocal ? local.id : repoId;
   const missing = (part: BotRegistryWrite["part"]): boolean =>
     args.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey(part, botId)) === undefined;
-  const repoScope = accountRepoScopeKey(args.project.origin);
   const legacyHome = (addresses.length ? addresses : repoScope ? [repoScope] : [])
     .map((scope) => args.registry.readSetting(scope, CTO_HOME_SETTING_KEY))
     .find(isCtoHomeMachineRecord);
@@ -151,7 +202,18 @@ export async function writeProjectCtoRows(args: {
     };
     writes.push({ part: "bot", botId, value: record });
   }
-  if (missing("project")) {
+  if (linkLocal && repoScope && local.project) {
+    writes.push({
+      part: "project",
+      botId,
+      value: {
+        ...local.project,
+        origin: args.project.origin,
+        localDeviceId: null,
+        addresses: [...new Set([repoScope, ...addresses])].sort(),
+      },
+    });
+  } else if (missing("project")) {
     writes.push({
       part: "project",
       botId,
@@ -194,10 +256,15 @@ export async function writeProjectCtoRows(args: {
         },
       });
     }
+  } else if (linkLocal && local?.home) {
+    // The link adds the repository address to this CTO. Write the home that
+    // stays with it again so the home mirror replaces a duplicate's
+    // `cto.homeMachine` in the repository scope, which the account copy reads.
+    writes.push({ part: "home", botId, value: local.home });
   }
   if (!writes.length) return { outcome: "present", botId };
   try {
-    await args.registry.write(writes);
+    await args.registry.write(writes, linkLocal ? localScope : null);
   } catch (error) {
     // The account cap (50 live scouts), or a tombstone that arrived meanwhile.
     const message = error instanceof Error ? error.message : String(error);
@@ -205,7 +272,7 @@ export async function writeProjectCtoRows(args: {
     return { outcome: "unavailable", botId, reason: "refused", message };
   }
   args.logger?.info?.("bots.migration_rows_written", { botId, rows: writes.map((entry) => entry.part) });
-  return { outcome: "written", botId, rows: writes.map((entry) => entry.part) };
+  return { outcome: "written", botId: args.registry.canonicalId(botId), rows: writes.map((entry) => entry.part) };
 }
 
 /** The shelf and "about you" half (`migrateProjectToScouts`); never throws. */

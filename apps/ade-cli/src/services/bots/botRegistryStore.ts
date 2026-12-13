@@ -59,7 +59,7 @@ export type BotRegistryStore = {
    * when this brain has no account store, a row names a bad id, or the scout
    * was deleted (only another delete may write to a deleted scout).
    */
-  write(writes: readonly BotRegistryChange[]): Promise<void>;
+  write(writes: readonly BotRegistryChange[], linkingLocalScope?: string | null): Promise<void>;
   /** Called on every change of the account's `bots.*` rows (a remote sync or a write here). */
   onChange(listener: () => void): () => void;
   /** Tell the store the settings may have changed (the runtime's settings-changed path). */
@@ -169,7 +169,7 @@ export function createBotRegistryStore(args: {
 
   const read = (): BotRegistryParse => readNow().parse;
 
-  const write = async (writes: readonly BotRegistryChange[]): Promise<void> => {
+  const write: BotRegistryStore["write"] = async (writes, linkingLocalScope) => {
     if (!writes.length) return;
     const settings = args.settings();
     if (!settings) {
@@ -189,7 +189,7 @@ export function createBotRegistryStore(args: {
       // Planned against the registry as it stands now (an earlier row of this
       // batch may have made the scout): the tombstone, the account cap and the
       // project CTO's `cto.homeMachine` mirror are the shared rules.
-      for (const row of planBotRegistryChange(entry, read())) {
+      for (const row of planBotRegistryChange(entry, read(), linkingLocalScope)) {
         const ok = settings.set(row.scope, row.key, row.value);
         if (!ok) {
           throw new Error(entry.part === "pins"

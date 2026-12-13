@@ -477,12 +477,30 @@ export function migrateProjectSkills(args: {
   projectCtoDir: string;
   projectOrigin: string | null;
   projectScope: string | null;
+  localScope?: string | null;
   logger?: BotServicesLogger | null;
 }): SkillMigrationReport {
   const skillsDir = path.join(args.projectCtoDir, "skills");
   const record = readMigrationRecord(args.projectCtoDir);
   const report: SkillMigrationReport = { moved: [], already: [], keptLocal: [] };
   const tag = { projectOrigin: args.projectOrigin, projectScope: args.projectScope };
+  // The shelf may be newer than the folder, or the only copy. Retag it
+  // before consulting the migration hashes, preserving concurrent edits.
+  if (args.localScope?.startsWith("local:") && args.projectScope?.startsWith("repo:")) {
+    for (const skill of args.shelf.listAll()) {
+      if (skill.projectScope !== args.localScope || skill.projectOrigin) continue;
+      let result = args.shelf.write({ ...skill, ...tag }, skill.revision ?? null);
+      if (result !== "saved") {
+        // The shelf may have moved under the memo. Retry once from the live
+        // entry (its own text and revision), never the text read a moment ago.
+        const fresh = args.shelf.read(skill.name);
+        if (fresh && fresh.projectScope === args.localScope && !fresh.projectOrigin) {
+          result = args.shelf.write({ ...fresh, ...tag }, fresh.revision ?? null);
+        }
+        if (result !== "saved") args.logger?.warn("bots.skill_retag_skipped", { name: skill.name, result });
+      }
+    }
+  }
   let recordChanged = false;
   for (const name of folderSkillNames(skillsDir)) {
     let text: string;
