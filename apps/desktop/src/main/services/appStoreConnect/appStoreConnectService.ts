@@ -27,7 +27,17 @@ import {
   type AppleIdSignInSnapshot,
   type AppleIdSignInStartArgs,
 } from "../../../shared/appStoreConnect";
+import {
+  parseAscActivityLines,
+  parseAscAppStatus,
+  parseAscAppsList,
+  parseAscBuildIcon,
+  type AppStoreConnectActivityEntry,
+  type AppStoreConnectAppStatus,
+  type AppStoreConnectAppsResult,
+} from "../../../shared/appStoreConnectOverview";
 import { normalizeWhereScope, type WhereScope } from "../../../shared/whereScope";
+import fs from "node:fs";
 import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWhereAnswer,
@@ -43,7 +53,9 @@ import {
   readDeviceAppStoreConnectBundle,
   readDeviceAppStoreConnectBundleStrict,
   reclaimStaleAscTempDirs,
+  runAscReadJson,
   type AppStoreConnectVaultReader,
+  type AscReadResult,
   type AppStoreConnectVaultRow,
   type AscCheckResult,
 } from "./ascProcess";
@@ -116,6 +128,10 @@ export type AppStoreConnectServiceDeps = {
   device: () => AppStoreConnectDeviceStore | null;
   /** One request to Apple with the key. Defaults to DAEX's `asc`. */
   check?: (credential: AppStoreConnectVaultCredential, options?: { signal?: AbortSignal }) => Promise<AscCheckResult>;
+  /** One read-only asc command with a team's key. Defaults to DAEX's `asc` (tests replace it). */
+  readJson?: (credential: AppStoreConnectVaultCredential, args: readonly string[]) => Promise<AscReadResult>;
+  /** The file `daex asc` appends shipped work to on this computer; null when there is none. */
+  activityFile?: () => string | null;
   /** Override `asc` binary resolution (mainly for tests). */
   resolveBinaryPath?: () => Promise<string>;
   /** Override `asc web` subprocess runner (mainly for tests). */
@@ -176,6 +192,102 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   const prepare = deps.prepare ?? (() => beginPinnedToolDownload(ASC_TOOL));
   const now = deps.now ?? (() => new Date());
   let lastAppsCount: { keyId: string; count: number } | null = null;
+  const readJson = deps.readJson ?? (async (credential: AppStoreConnectVaultCredential, args: readonly string[]) => await runAscReadJson(credential, args, {
+    binaryPath: await resolveBinaryPath(),
+    warn,
+  }));
+
+  // ── The App Store Connect home: apps, their state, recent activity ──
+  // Reads only. Each answer is kept for a couple of minutes per team so
+  // opening the page again is instant, and at most three asc reads run at
+  // once however many app cards ask.
+  const OVERVIEW_TTL_MS = 2 * 60_000;
+  const overviewCache = new Map<string, { at: number; value: Promise<unknown> }>();
+  let readsInFlight = 0;
+  const readQueue: Array<() => void> = [];
+  const withReadSlot = async <T,>(run: () => Promise<T>): Promise<T> => {
+    if (readsInFlight >= 3) await new Promise<void>((resolve) => readQueue.push(resolve));
+    readsInFlight += 1;
+    try {
+      return await run();
+    } finally {
+      readsInFlight -= 1;
+      readQueue.shift()?.();
+    }
+  };
+  const cached = <T,>(key: string, fresh: boolean, load: () => Promise<T>): Promise<T> => {
+    const hit = overviewCache.get(key);
+    if (!fresh && hit && now().getTime() - hit.at < OVERVIEW_TTL_MS) return hit.value as Promise<T>;
+    const value = load();
+    overviewCache.set(key, { at: now().getTime(), value });
+    // A failed read is not kept: the next look asks Apple again.
+    value.catch(() => { if (overviewCache.get(key)?.value === value) overviewCache.delete(key); });
+    return value;
+  };
+  const overviewTeam = (rawArgs: unknown): AppStoreConnectTeamCredential => {
+    const args = asRecord(rawArgs);
+    const requested = typeof args.teamId === "string" && args.teamId.trim() ? normalizeAppStoreConnectTeamId(args.teamId) : null;
+    const { here } = readHere(false);
+    if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
+    if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
+    const team = requested
+      ? here.bundle.teams.find((t) => t.id === requested)
+      : here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId) ?? here.bundle.teams[0];
+    if (!team) throw new AppStoreConnectError("That App Store Connect team is no longer connected.");
+    return team;
+  };
+  const readOrThrow = async (team: AppStoreConnectTeamCredential, args: readonly string[]): Promise<string> => {
+    const result = await withReadSlot(() => readJson(team, args));
+    if (!result.ok) throw new AppStoreConnectError(result.failure.message);
+    return result.stdout;
+  };
+  const overviewCacheKey = (team: AppStoreConnectTeamCredential, ...parts: string[]) => [team.id, team.keyId, ...parts].join(":");
+
+  const listApps = async (rawArgs?: unknown): Promise<AppStoreConnectAppsResult> => {
+    const team = overviewTeam(rawArgs);
+    const fresh = asRecord(rawArgs).fresh === true;
+    return await cached(overviewCacheKey(team, "apps"), fresh, async () => {
+      const stdout = await readOrThrow(team, ["apps", "list", "--limit", "50", "--sort", "name"]);
+      const { apps, total } = parseAscAppsList(stdout);
+      return {
+        teamId: team.id,
+        teamName: team.teamName ?? null,
+        apps,
+        truncated: total != null && total > apps.length,
+        fetchedAt: now().toISOString(),
+      };
+    });
+  };
+
+  const appStatus = async (rawArgs?: unknown): Promise<AppStoreConnectAppStatus> => {
+    const args = asRecord(rawArgs);
+    const appId = typeof args.appId === "string" ? args.appId.trim() : "";
+    // Apple's app IDs are numbers; anything else never reaches asc's argv.
+    if (!/^\d{1,20}$/.test(appId)) throw new AppStoreConnectError("Pick one of the listed apps.");
+    const team = overviewTeam(rawArgs);
+    return await cached(overviewCacheKey(team, "app", appId), args.fresh === true, async () => {
+      const [status, builds] = await Promise.all([
+        readOrThrow(team, ["status", "--app", appId]),
+        // The icon is a nicety: a failed read leaves the card's monogram.
+        readOrThrow(team, ["builds", "list", "--app", appId, "--limit", "1", "--sort", "-uploadedDate", "--fields", "iconAssetToken"]).catch(() => ""),
+      ]);
+      return parseAscAppStatus(appId, status, builds ? parseAscBuildIcon(builds) : null, now().toISOString());
+    });
+  };
+
+  const readActivity = async (): Promise<{ entries: AppStoreConnectActivityEntry[] }> => {
+    const file = deps.activityFile?.() ?? null;
+    if (!file) return { entries: [] };
+    try {
+      const text = await fs.promises.readFile(file, "utf8");
+      return { entries: parseAscActivityLines(text) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        warn("app_store_connect.activity_read_failed", { message: error instanceof Error ? error.message : String(error) });
+      }
+      return { entries: [] };
+    }
+  };
 
   // Best-effort startup reclamation of abandoned temp directories from crashed runs.
   void reclaimStaleAscTempDirs({ warn });
@@ -1212,6 +1324,14 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
         typeof args.keyName === "string" ? args.keyName : undefined,
       );
     },
+    /** A finished sign-in that can still add another team without signing in again, or null. */
+    appleIdWarmSession: async (): Promise<AppleIdSignInSnapshot | null> => appleIdSignIn.warmSession(),
+
+    // The App Store Connect home (reads only).
+    listApps,
+    appStatus,
+    activity: readActivity,
+
     appleIdCancel: async (rawArgs?: unknown): Promise<{ ok: true }> => {
       const args = asRecord(rawArgs);
       await appleIdSignIn.cancel(typeof args.sessionId === "string" ? args.sessionId : "");

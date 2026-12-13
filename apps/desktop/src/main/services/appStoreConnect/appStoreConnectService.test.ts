@@ -537,7 +537,7 @@ describe("App Store Connect key", () => {
     expect(device.values.size).toBe(0);
   });
 
-  it("enforces H1 local-only policy for all six Apple ID onboarding actions", () => {
+  it("enforces H1 local-only policy for every Apple ID onboarding action", () => {
     for (const action of [
       "appleIdStart",
       "appleIdStatus",
@@ -545,6 +545,7 @@ describe("App Store Connect key", () => {
       "appleIdSelectTeam",
       "appleIdConfirmCreate",
       "appleIdCancel",
+      "appleIdWarmSession",
     ]) {
       expect(thisDesktopOnlyRefusal("app_store_connect", action)).toEqual(expect.any(String));
     }
@@ -685,7 +686,7 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
 
   const TEAM_B_ISSUER = "44b2ae10-9876-41a2-b109-123456789abc";
 
-  it("enumerates providers from real asc 7.17.0 login response (B1), requires explicit team confirmation, runs 2FA + mint, and wipes temp dir", async () => {
+  it("enumerates providers from real asc 7.17.0 login response (B1), requires explicit team confirmation, runs 2FA + mint, keeps the sign-in only while a team is left, and wipes temp dir", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-test-"));
     tempRoots.push(tempRoot);
     const saved: AppStoreConnectVaultCredential[] = [];
@@ -735,9 +736,9 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
       if (cmd === "web api-keys list") {
         expect(env.ASC_WEB_PASSWORD).toBeUndefined();
         expect(args).toContain("--public-provider-id");
-        expect(args).toContain(TEAM_B_ISSUER);
+        const provider = args[args.indexOf("--public-provider-id") + 1];
         expect(args).toContain("--provider-id");
-        expect(args).toContain("202");
+        expect(args).toContain(provider === TEAM_B_ISSUER ? "202" : "101");
         return {
           exitCode: 0,
           stdout: JSON.stringify({ keys: [{ id: "OTHERKEY01", name: "CI Release", kind: "team", active: true }] }),
@@ -746,11 +747,13 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
       }
       if (cmd === "web api-keys create") {
         const outDir = args[args.indexOf("--output-dir") + 1]!;
-        const p8Path = path.join(outDir, "AuthKey_9A8B7C6D5E.p8");
+        const provider = args[args.indexOf("--public-provider-id") + 1];
+        const keyId = provider === TEAM_B_ISSUER ? "9A8B7C6D5E" : "1B2C3D4E5F";
+        const p8Path = path.join(outDir, `AuthKey_${keyId}.p8`);
         fs.writeFileSync(p8Path, `${PEM}\n`, { mode: 0o600 });
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, p8Path, name: "DAEX" }),
+          stdout: JSON.stringify({ keyId, issuerId: provider, p8Path, name: "DAEX" }),
           stderr: "",
         };
       }
@@ -788,8 +791,25 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(done.phase).toBe("completed");
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, teamName: "Client Org" });
-    expect(fs.readdirSync(tempRoot)).toEqual([]);
     expect(seenEnvs.length).toBe(4);
+
+    // Acme is still to add, so the Apple sign-in stays (with its deadline)
+    // and the next team needs no second login.
+    expect(done.addTeamUntil).toEqual(expect.any(String));
+    expect(Date.parse(done.addTeamUntil!)).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+    expect(fs.readdirSync(tempRoot)).toHaveLength(1);
+    expect(manager.warmSession()?.sessionId).toBe(started.sessionId);
+    await expect(manager.selectTeam(started.sessionId, TEAM_B_ISSUER)).rejects.toThrow(/already connected/);
+
+    const second = await manager.selectTeam(started.sessionId, ISSUER);
+    expect(second.phase).toBe("completed");
+    expect(saved).toHaveLength(2);
+    expect(saved[1]).toMatchObject({ keyId: "1B2C3D4E5F", issuerId: ISSUER, teamName: "Acme, Inc." });
+    expect(seenEnvs.filter((env) => env.ASC_WEB_PASSWORD).length).toBe(1);
+    // No team left: the sign-in and its folder are gone at once.
+    expect(second.addTeamUntil).toBeNull();
+    expect(manager.warmSession()).toBeNull();
+    expect(fs.readdirSync(tempRoot)).toEqual([]);
   });
 
   it("refuses automatic key creation when provider identity cannot be confirmed (B1) or key list is truncated (M1), and parses upstream SMS phone lists (M3)", async () => {

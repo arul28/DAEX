@@ -15,6 +15,7 @@ import {
   credentialStorageFact,
   IntegrationCard,
   IntegrationColumns,
+  IntegrationDangerZone,
   IntegrationHero,
   IntegrationOr,
   IntegrationPage,
@@ -704,7 +705,6 @@ export function LinearSection() {
               <button
                 type="button"
                 className="ade-modern-btn"
-                data-size="sm"
                 onClick={() => void handleStartOAuth()}
                 disabled={oauthStarting || validating || connection?.oauthAvailable === false}
                 title="Sign in again, for the workspace selected in Linear"
@@ -713,9 +713,6 @@ export function LinearSection() {
                 {oauthStarting ? "Waiting for Linear…" : "Switch workspace"}
               </button>
             ) : null}
-            <button type="button" className="ade-modern-btn" data-variant="ghost" data-size="sm" onClick={() => void handleDisconnect()} disabled={oauthStarting}>
-              Disconnect
-            </button>
           </>
         ) : statusReadFailed && !connection ? (
           <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void loadStatus()}>
@@ -736,6 +733,17 @@ export function LinearSection() {
         <LinearAgentSection connected={isConnected} viewerIsAdmin={connection?.viewerIsAdmin ?? null} pin={pin} />
         {isConnected ? linksCard : null}
       </IntegrationColumns>
+
+      {isConnected ? (
+        <IntegrationDangerZone
+          title="Disconnect Linear"
+          detail={`Chats and lanes stop reading and updating ${workspaceLabel ?? "this workspace"}'s issues on this computer.`}
+          actionLabel="Disconnect"
+          disabled={oauthStarting}
+          confirm={{ title: "Disconnect Linear?", message: `${BRAND.NAME} forgets the Linear sign-in for this project. You can connect again anytime.` }}
+          onConfirm={() => handleDisconnect()}
+        />
+      ) : null}
     </IntegrationPage>
   );
 }

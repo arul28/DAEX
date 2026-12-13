@@ -1,9 +1,12 @@
 /**
- * The frame of one integration page: a banner in the maker's colors with the
- * logo standing on it and who this machine is signed in as, then two cards
- * of equal size. GitHub, Linear and Jira each fill it with their own state.
+ * The frame of one integration page, shared by every integration: a header
+ * (the maker's banner, then a solid bar with who this computer is signed in
+ * as and the main actions), the page's own content, "Connection details"
+ * folded away, and the destructive action set apart at the bottom.
  */
-import React, { type ReactNode } from "react";
+import React, { useId, useState, type ReactNode } from "react";
+import { CaretRight, CircleNotch, LinkBreak } from "@phosphor-icons/react";
+import { confirmDialog } from "../../ui/dialog";
 import { SolidLogo } from "../providers/ProviderHero";
 import { SettingsToggle } from "../primitives";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
@@ -11,6 +14,7 @@ import { integrationBrand, integrationThemeVars, type IntegrationHeroBrand, type
 import type { IntegrationCredentialStorage } from "../../../../shared/types/integrationCredentialStorage";
 import "../providers/providerPage.css";
 import "./integrationPage.css";
+import "./connectApps.css";
 import { BRAND } from "../../../../shared/brand";
 
 /**
@@ -54,12 +58,15 @@ export type IntegrationAccount = {
 };
 
 /**
- * The top of an integration page. Left: the logo standing on the maker's
- * banner, the name and the state. Right: who this machine is signed in as,
- * with the page's main actions. Along the bottom: the few facts worth a
- * glance, and the top-bar switch.
+ * The top of an integration page, in two layers.
  *
- * GitHub, Linear and Jira pass their `id`. A page of ADE's own passes its
+ * - The banner: the maker's colors and art, the logo standing on it, the
+ *   name and the state. Decoration only: nothing to click lives on the art.
+ * - The bar under it, on the page's own surface: who this computer is signed
+ *   in as (or a note), the page's main actions, then the few facts worth a
+ *   glance and the top-bar switch.
+ *
+ * GitHub, Linear and Jira pass their `id`. A page of DAEX's own passes its
  * `brand`, its own `art` and its own `panel` instead.
  */
 export function IntegrationHero({
@@ -80,29 +87,27 @@ export function IntegrationHero({
   /** The settings deeplink target, when the connection lives in the banner. */
   anchor?: string;
   status: { tone: IntegrationTone; label: string };
-  /** Null while not connected: the panel then says so. */
+  /** Null while not connected: the bar then says so. */
   account?: IntegrationAccount | null;
-  /** What the panel says with no account, when "not connected yet" would be wrong. */
+  /** What the bar says with no account, when "not connected yet" would be wrong. */
   accountNote?: string;
-  /** Under the account (Check again, Disconnect). */
+  /** The page's main actions, at the right of the bar (Check again, Switch workspace). Never Disconnect: that goes in `IntegrationDangerZone`. */
   actions?: ReactNode;
   facts?: IntegrationFact[];
-  /** The switch for this integration's button in ADE's top bar. */
+  /** The switch for this integration's button in DAEX's top bar. */
   topBar?: { label: string; checked: boolean; onChange: (next: boolean) => void; anchor?: string };
-  /** Drawn behind the row in place of the maker's banner picture. */
+  /** Drawn behind the banner in place of the maker's banner picture. */
   art?: ReactNode;
-  /** The right-hand panel's contents, in place of the account. */
+  /** The bar's contents, in place of the account. */
   panel?: ReactNode;
   className?: string;
   /** The settings search group the banner belongs to. */
   group?: string;
-  /** One line under the facts, inside the banner: a state the page wants seen first. */
+  /** One line at the foot of the header: a state the page wants seen first. */
   footer?: ReactNode;
 }) {
   const brand: IntegrationHeroBrand = source.brand ?? integrationBrand(source.id);
   const picture = source.id ? integrationBrand(source.id).art : null;
-  // With nothing connected there are no facts, so the switch joins the panel
-  // rather than sitting alone in an empty strip.
   const hasFacts = Boolean(facts?.length);
   const toggle = topBar ? (
     <div className="ade-ig-hero-toggle" id={topBar.anchor} data-settings-anchor={topBar.anchor}>
@@ -114,62 +119,50 @@ export function IntegrationHero({
       <SettingsToggle label={`Show ${topBar.label} in the top bar`} checked={topBar.checked} onChange={topBar.onChange} />
     </div>
   ) : null;
-  // Not connected says itself in the status chip, so the panel then carries
-  // only what it has to: a note that isn't "not connected", the actions, the
-  // switch. With none of those there is no panel at all.
   const emptyNote = account ? null : accountNote ?? (status.tone === "checking" ? "Checking the connection…" : null);
-  const accountPanel = account || emptyNote || actions ? (
+  const accountBar = account || emptyNote || actions ? (
     <>
       {account ? (
-        <>
-          <span className="ade-ig-hero-panel-label">Signed in</span>
-          <div className="ade-ig-account">
-            <span className="ade-ig-avatar" aria-hidden>{account.avatar}</span>
-            <div className="ade-ig-account-id">
-              <b>{account.title}</b>
-              {account.detail ? <span>{account.detail}</span> : null}
-            </div>
+        <div className="ade-ig-account">
+          <span className="ade-ig-avatar" aria-hidden>{account.avatar}</span>
+          <div className="ade-ig-account-id">
+            <b>{account.title}</b>
+            {account.detail ? <span>{account.detail}</span> : null}
           </div>
-        </>
+        </div>
       ) : emptyNote ? (
         <p className="ade-ig-hero-panel-empty">{emptyNote}</p>
-      ) : null}
+      ) : <span />}
       {actions ? <div className="ade-ig-hero-panel-actions">{actions}</div> : null}
     </>
   ) : null;
-  const panelContent = panel ?? accountPanel;
-  const showPanel = panelContent != null || (topBar != null && !hasFacts);
+  const barContent = panel ?? accountBar;
   return (
     <section
       className={className ? `ade-ig-hero ${className}` : "ade-ig-hero"}
       id={anchor}
       data-settings-anchor={anchor}
       data-settings-group={group}
-      data-light={brand.lightBanner ? "true" : undefined}
-      style={brand.banner}
     >
-      {art ?? (picture ? <img className="ade-ig-hero-art" src={picture} alt="" draggable={false} /> : null)}
-      <div className="ade-ig-hero-shade" />
-      <div className="ade-ig-hero-row" data-panel={showPanel ? undefined : "none"}>
-        <SolidLogo spec={brand.logo} straight floor />
-        <div className="ade-ig-hero-id">
-          <h1 className="ade-ig-hero-name">{brand.label}</h1>
-          <p className="ade-ig-hero-tagline">{brand.tagline}</p>
-          <div className="ade-ig-hero-chips">
-            <span className="ade-ig-chip" data-tone={status.tone} role="status">
-              <i />
-              {status.label}
-            </span>
+      <div className="ade-ig-hero-banner" data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
+        {art ?? (picture ? <img className="ade-ig-hero-art" src={picture} alt="" draggable={false} /> : null)}
+        <div className="ade-ig-hero-shade" />
+        <div className="ade-ig-hero-row">
+          <SolidLogo spec={brand.logo} straight floor />
+          <div className="ade-ig-hero-id">
+            <h1 className="ade-ig-hero-name">{brand.label}</h1>
+            <p className="ade-ig-hero-tagline">{brand.tagline}</p>
+            <div className="ade-ig-hero-chips">
+              <span className="ade-ig-chip" data-tone={status.tone} role="status">
+                <i />
+                {status.label}
+              </span>
+            </div>
           </div>
         </div>
-        {showPanel ? (
-          <div className="ade-ig-hero-panel">
-            {panelContent}
-            {topBar && !hasFacts ? toggle : null}
-          </div>
-        ) : null}
       </div>
-      {hasFacts ? (
+      {barContent != null ? <div className="ade-ig-hero-panel" data-custom={panel != null ? "true" : undefined}>{barContent}</div> : null}
+      {hasFacts || toggle ? (
         <div className="ade-ig-hero-strip">
           {facts?.map((fact) => (
             <div key={fact.label} className="ade-ig-hero-fact" title={fact.title}>
@@ -177,10 +170,138 @@ export function IntegrationHero({
               <b data-tone={fact.tone} data-mono={fact.mono ? "true" : undefined}>{fact.value}</b>
             </div>
           ))}
-          {topBar && hasFacts ? toggle : null}
+          {toggle}
         </div>
       ) : null}
       {footer ? <div className="ade-ig-hero-foot">{footer}</div> : null}
+    </section>
+  );
+}
+
+/**
+ * "Connection details": the IDs and settings a person rarely needs, folded
+ * away under one row at the foot of a page. Open, it lists `rows` and then
+ * `children` (a computers picker).
+ */
+export function IntegrationDetails({
+  anchor,
+  rows,
+  children,
+  defaultOpen = false,
+  summary,
+}: {
+  anchor?: string;
+  rows: IntegrationFact[];
+  children?: ReactNode;
+  defaultOpen?: boolean;
+  /** A quiet word at the right of the closed row ("Key 9A8B7C6D5E"). */
+  summary?: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const bodyId = useId();
+  return (
+    <section className="ade-ig-details" id={anchor} data-settings-anchor={anchor} data-open={open ? "true" : undefined}>
+      <button type="button" className="ade-ig-details-toggle" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((v) => !v)}>
+        <CaretRight size={12} weight="bold" className="ade-ig-details-caret" aria-hidden />
+        <span>Connection details</span>
+        {summary && !open ? <small>{summary}</small> : null}
+      </button>
+      {open ? (
+        <div className="ade-ig-details-body" id={bodyId}>
+          {rows.length ? (
+            <dl className="ade-ig-details-rows">
+              {rows.map((row) => (
+                <div key={row.label} title={row.title}>
+                  <dt>{row.label}</dt>
+                  <dd data-tone={row.tone} data-mono={row.mono ? "true" : undefined}>{row.value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
+          {children}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/**
+ * The one destructive action of a page, set apart at the very bottom: what
+ * it does in a line, and a button that asks before it acts.
+ */
+export function IntegrationDangerZone({
+  title,
+  detail,
+  actionLabel,
+  confirm,
+  busy,
+  disabled,
+  onConfirm,
+}: {
+  title: string;
+  detail: ReactNode;
+  actionLabel: string;
+  confirm: { title: string; message: string; confirmLabel?: string };
+  busy?: boolean;
+  disabled?: boolean;
+  onConfirm: () => void | Promise<void>;
+}) {
+  return (
+    <section className="ade-ig-danger">
+      <div className="ade-ig-danger-text">
+        <b>{title}</b>
+        <span>{detail}</span>
+      </div>
+      <button
+        type="button"
+        className="ade-modern-btn"
+        data-tone="danger"
+        disabled={disabled || busy}
+        onClick={() => {
+          void (async () => {
+            const ok = await confirmDialog({
+              title: confirm.title,
+              message: confirm.message,
+              confirmLabel: confirm.confirmLabel ?? actionLabel,
+              destructive: true,
+            });
+            if (ok) await onConfirm();
+          })();
+        }}
+      >
+        {busy ? <CircleNotch size={12} className="motion-safe:animate-spin" /> : <LinkBreak size={12} />}
+        {actionLabel}
+      </button>
+    </section>
+  );
+}
+
+/** A titled group on a page: an eyebrow, a count, and room for one action. */
+export function IntegrationSection({
+  anchor,
+  title,
+  count,
+  note,
+  action,
+  children,
+}: {
+  anchor?: string;
+  title: string;
+  count?: ReactNode;
+  /** A short status beside the count ("1 needs attention"). */
+  note?: ReactNode;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="ade-ig-section" id={anchor} data-settings-anchor={anchor}>
+      <header className="ade-ig-section-head">
+        <h2>{title}</h2>
+        {count != null ? <span className="kit-num">{count}</span> : null}
+        {note}
+        {action ? <div className="ade-ig-section-action">{action}</div> : null}
+      </header>
+      {children}
     </section>
   );
 }

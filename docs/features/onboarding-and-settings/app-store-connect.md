@@ -57,6 +57,15 @@ remote sync so Apple ID passwords never travel over a relay):
    so failed verification/save never loses it, verifies it with
    `asc apps list --limit 1 --output json`, saves to the captured DAEX account
    vault (revalidating sign-in identity), and wipes `<tmp>` in `finally`.
+6. **Adding another team without a second sign-in.** When the Apple ID has
+   other teams not yet connected, a completed session stays signed in
+   ("warm") until `addTeamUntil`: at most 10 minutes after it finished and
+   never past 15 minutes from the start of the sign-in. Its 2FA bridge closes
+   at once; only the `0o700` folder with Apple's web session is kept. Settings
+   reads it with `appleIdWarmSession` and `appleIdSelectTeam` on that session
+   runs the same key steps for the next team. Cancel, quit, the deadline, or
+   connecting the last team wipes the folder. After that, adding a team asks
+   for a new sign-in, and the page says why in one line.
 
 ## Running `daex asc`
 
@@ -77,13 +86,38 @@ remote sync so Apple ID passwords never travel over a relay):
   `info/exclude` entries so user-created and user-modified folders are never
   overwritten.
 
+## The App Store Connect home
+
+Once a team is connected, Settings shows that team's apps, read with DAEX's
+pinned `asc` in the brain under `ASC_READ_ONLY=1` (asc refuses any write before
+it is sent):
+
+- `listApps` → `asc apps list --limit 50 --sort name`.
+- `appStatus({ appId })` → `asc status --app <id>` (latest build, TestFlight,
+  App Store version, App Review, Apple's `health` and `nextAction`) plus
+  `asc builds list --limit 1 --fields iconAssetToken` for the app icon (an
+  `https://*.mzstatic.com` URL, allowed by the renderer CSP). The app ID must
+  be digits, so nothing else reaches asc's argv.
+- Answers are cached for two minutes per team and app; at most three asc
+  reads run at once. The renderer loads the list, then each card on its own
+  with skeletons, and keeps the last answer for the window.
+- `activity` → what `daex asc` shipped on this computer. After a successful
+  run, `cliAsc.ts` classifies the command (`classifyAscActivity`: uploads,
+  TestFlight sends, review submissions, releases, listing updates; never
+  reads, `--dry-run` or plans) and appends one line, `{ at, kind, title, app }`,
+  to `<machine .ade>/app-store-connect-activity.jsonl` (`0o600`, trimmed to the
+  newest 200). Only the kind and the `--app` value are kept: never paths, keys
+  or other arguments. The page merges it with what Apple reports (latest build
+  uploaded, sent to TestFlight review, submitted for App Review).
+
 ## Surfaces
 
 - **Brain domain `app_store_connect`** (`appStoreConnectService.ts`):
   `getStatus`, `connect`, `verify`, `disconnect`, `setWhere`, `setDefaultTeam`,
   `removeTeam`, `setProjectTeam`, plus desktop-local `appleIdStart`,
   `appleIdStatus`, `appleIdSubmitCode`, `appleIdSelectTeam`,
-  `appleIdConfirmCreate`, `appleIdCancel`. All writes and Apple ID actions are
+  `appleIdConfirmCreate`, `appleIdCancel`, `appleIdWarmSession`, and the home's
+  reads `listApps`, `appStatus`, `activity`. All writes and Apple ID actions are
   user-only; `connect`, `appleIdStart`, and `appleIdSubmitCode` are
   secret-bearing; `IPC.appStoreConnectCall` redacts `args`.
 - **In-chat connect card**: leads with 1-click **Sign in with Apple ID** plus a
@@ -92,9 +126,18 @@ remote sync so Apple ID passwords never travel over a relay):
 - **Settings › Integrations › Connect apps**: App Store Connect is pinned in
   **Popular** next to GitHub and Linear, and listed under **Apple apps**
   alongside Messages, Contacts, and other Apple apps.
-- **Settings › Integrations › App Store Connect**: leads with Apple ID sign-in,
-  collapses manual `.p8` underneath, hides any team switcher for single-team
-  users, and shows Teams + per-project team binding when >1 team is connected.
+- **Settings › Integrations › App Store Connect**: not connected, a stepper
+  (Sign in → Verify → Choose team → Done) with "Use a .p8 key instead" as a
+  quiet link (and offered again on errors where `suggestManualP8` says a key
+  would help). Connected, the home (app cards, recent activity, prompts to
+  ask an agent), the Teams card (add a team inline, default team, per-project
+  team), "Connection details" folded away (Key ID, Issuer ID, which computers),
+  and Disconnect apart at the bottom with a confirmation.
+- **Every integration page** shares `IntegrationChrome.tsx`: the maker's
+  banner carries only identity and status; the signed-in account and main
+  actions sit on a solid bar under it (never over art); `IntegrationDetails`
+  folds IDs away; `IntegrationDangerZone` holds the one destructive action.
 - **Web client & iOS companion**: remote sync exposes the safe team & `.p8`
   commands (`getStatus`, `connect`, `verify`, `disconnect`, `setWhere`,
-  `setDefaultTeam`, `removeTeam`, `setProjectTeam`) — never `appleId*`.
+  `setDefaultTeam`, `removeTeam`, `setProjectTeam`, and the home's reads
+  `listApps`, `appStatus`, `activity`) — never `appleId*`.

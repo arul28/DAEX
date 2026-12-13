@@ -85,7 +85,7 @@
 }
 
 .ade-asc-input::placeholder {
-  color: color-mix(in srgb, var(--color-fg) 34%, transparent);
+  color: color-mix(in srgb, var(--color-fg) 48%, transparent);
 }
 
 .ade-asc-input:focus {
@@ -208,8 +208,9 @@
   margin: 0;
   font-size: 11.5px;
   line-height: 1.4;
-  color: color-mix(in srgb, var(--color-fg) 56%, transparent);
+  color: var(--kit-text-2, color-mix(in srgb, var(--color-fg) 70%, transparent));
 }
+.ade-asc-foot-links { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
 
 .ade-asc-step-head {
   display: flex;
@@ -281,8 +282,9 @@
 }
 
 .ade-asc-link-muted {
-  color: color-mix(in srgb, var(--color-fg) 58%, transparent);
+  color: var(--kit-text-2, color-mix(in srgb, var(--color-fg) 70%, transparent));
 }
+.ade-asc-link-muted:hover:not(:disabled) { color: var(--color-fg); }
 
 .ade-asc-link:disabled {
   opacity: 0.45;
@@ -515,4 +517,59 @@
   overflow-wrap: anywhere;
   padding-block: 7px;
 }
-.ade-asc-flow summary { cursor: pointer; }
+
+/* ── Settings: Sign in → Verify → Choose team → Done ── */
+.ade-asc-steps {
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+}
+.ade-asc-steps > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+/* The line to the next step. */
+.ade-asc-steps > li:not(:last-child)::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  min-width: 12px;
+  margin: 0 10px 0 2px;
+  background: var(--kit-rule, color-mix(in srgb, var(--color-fg) 10%, transparent));
+}
+.ade-asc-steps > li[data-state="done"]:not(:last-child)::after { background: color-mix(in srgb, var(--ig-accent, #1A7CF5) 55%, transparent); }
+.ade-asc-steps-dot {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kit-text-2, var(--color-muted-fg));
+  background: var(--kit-track, color-mix(in srgb, var(--color-fg) 8%, transparent));
+}
+.ade-asc-steps-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ade-asc-steps > li[data-state="current"] { color: var(--color-fg); font-weight: 650; }
+.ade-asc-steps > li[data-state="current"] .ade-asc-steps-dot {
+  color: #fff;
+  background: var(--ig-accent, #1A7CF5);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ig-accent, #1A7CF5) 18%, transparent);
+}
+.ade-asc-steps > li[data-state="done"] { color: var(--kit-text-2, var(--color-muted-fg)); }
+.ade-asc-steps > li[data-state="done"] .ade-asc-steps-dot { color: #fff; background: color-mix(in srgb, var(--ig-accent, #1A7CF5) 80%, transparent); }
+@container (max-width: 520px) {
+  .ade-asc-steps > li:not([data-state="current"]) .ade-asc-steps-label { display: none; }
+}

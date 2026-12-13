@@ -19,6 +19,11 @@ import type {
   AppleIdSignInStartArgs,
 } from "../shared/appStoreConnect";
 import type {
+  AppStoreConnectActivityEntry,
+  AppStoreConnectAppStatus,
+  AppStoreConnectAppsResult,
+} from "../shared/appStoreConnectOverview";
+import type {
   ComposioApprovalDecision,
   ComposioApprovalStatus,
   ComposioProjectsScope,
@@ -16172,6 +16177,12 @@ const adeBridge = {
       callAppStoreConnect("appleIdConfirmCreate", { ...args }),
     appleIdCancel: (sessionId: string): Promise<{ ok: true }> =>
       callAppStoreConnect("appleIdCancel", { sessionId }),
+    appleIdWarmSession: (): Promise<AppleIdSignInSnapshot | null> => callAppStoreConnect("appleIdWarmSession"),
+    listApps: (args?: { teamId?: string; fresh?: boolean }): Promise<AppStoreConnectAppsResult> =>
+      callAppStoreConnect("listApps", args ? { ...args } : {}),
+    appStatus: (args: { appId: string; teamId?: string; fresh?: boolean }): Promise<AppStoreConnectAppStatus> =>
+      callAppStoreConnect("appStatus", { ...args }),
+    activity: (): Promise<{ entries: AppStoreConnectActivityEntry[] }> => callAppStoreConnect("activity"),
   },
   composioApps: {
     catalog: (query?: string) => ipcRenderer.invoke(IPC.composioAppsCatalog, { query }),

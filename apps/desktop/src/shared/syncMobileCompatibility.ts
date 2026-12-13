@@ -469,6 +469,11 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "appStoreConnect.setDefaultTeam",
   "appStoreConnect.removeTeam",
   "appStoreConnect.setProjectTeam",
+  // The App Store Connect home: the team's apps, one app's state, and what
+  // DAEX agents shipped. Reads only; optional like the rest.
+  "appStoreConnect.listApps",
+  "appStoreConnect.appStatus",
+  "appStoreConnect.activity",
 ] as const satisfies readonly SyncRemoteCommandAction[];
 
 export const MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS = [

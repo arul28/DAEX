@@ -391,13 +391,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   // The account's App Store Connect key: the status never carries it.
   // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus", "appleIdStatus"],
+    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "listApps", "appStatus", "activity"],
     write: [
       "connect", "verify", "disconnect", "setWhere",
       "setDefaultTeam", "removeTeam", "setProjectTeam",
       "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
     ],
-    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
+    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession"],
   },
   integration_connect: {
     live: ["request"],
@@ -889,6 +889,7 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     appleIdSelectTeam: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdConfirmCreate: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdCancel: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdWarmSession: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
   },
 };
 

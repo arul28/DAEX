@@ -165,6 +165,13 @@ export type AppleIdSignInSnapshot = {
   suggestManualP8?: boolean;
   /** Updated status when `phase === "completed"`. */
   status?: AppStoreConnectStatus | null;
+  /**
+   * Completed, and still signed in to Apple until this time, so another of
+   * `teams` can be added without signing in again (`appleIdSelectTeam`).
+   */
+  addTeamUntil?: string | null;
+  /** Issuer IDs this sign-in already connected (lowercase). */
+  connectedTeamIds?: string[];
 };
 
 export type AppleIdSignInStartArgs = {

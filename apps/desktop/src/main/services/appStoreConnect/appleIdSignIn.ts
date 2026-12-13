@@ -45,11 +45,20 @@ import { isEmbeddedAdeRuntime } from "../shared/processExecution";
  *   `asc web auth login` child process, never in argv or logs, and clears it
  *   from memory immediately after login settles.
  * - Wipes the ephemeral temp directory in `finally` on completion, error,
- *   cancellation, or timeout.
+ *   cancellation, or timeout. One exception: when the Apple ID has other
+ *   teams not yet connected, a completed session stays signed in ("warm") so
+ *   Settings can add another team without a second sign-in. The 2FA bridge
+ *   closes at once; the folder (with Apple's web session) is wiped after
+ *   `WARM_SESSION_MS`, never later than `SESSION_MAX_LIFETIME_MS` after the
+ *   sign-in started, and at once on cancel or quit.
  */
 
 const SESSION_TTL_MS = 5 * 60_000;
 const SESSION_MAX_LIFETIME_MS = 15 * 60_000;
+/** How long a completed sign-in can still add another team. */
+const WARM_SESSION_MS = 10 * 60_000;
+/** Less time than this left is not worth offering. */
+const WARM_SESSION_MIN_MS = 60_000;
 const COMMAND_TIMEOUT_MS = 45_000;
 const LOGIN_TIMEOUT_MS = 4 * 60_000;
 const OUTPUT_CAP = 512 * 1024;
@@ -160,6 +169,12 @@ type InternalSession = {
   binaryPath: string | null;
   /** Resolvers notified whenever `phase` changes (used by `start` to return fast). */
   waiters: Set<() => void>;
+  /** Completed, still signed in, so another of `teams` can be added until `warmUntil`. */
+  warm: boolean;
+  warmUntil: number;
+  warmTimer: ReturnType<typeof setTimeout> | null;
+  /** Issuer IDs this sign-in already connected. */
+  connectedTeamIds: Set<string>;
 };
 
 function defaultAscWebRunner(options: {
@@ -557,6 +572,8 @@ function buildSnapshot(session: InternalSession): AppleIdSignInSnapshot {
     errorKind: session.errorKind,
     suggestManualP8: session.suggestManualP8,
     status: session.status,
+    addTeamUntil: session.warm ? new Date(session.warmUntil).toISOString() : null,
+    ...(session.connectedTeamIds.size > 0 ? { connectedTeamIds: [...session.connectedTeamIds] } : {}),
   };
 }
 
@@ -633,6 +650,11 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     if (session.cleanupPromise) return session.cleanupPromise;
     const run = (async () => {
       session.stopped = true;
+      session.warm = false;
+      if (session.warmTimer) {
+        clearTimeout(session.warmTimer);
+        session.warmTimer = null;
+      }
       session.password = null;
       if (!session.abortController.signal.aborted) {
         session.abortController.abort();
@@ -1072,11 +1094,12 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       }
       session.createdKey = null;
       session.status = savedStatus;
+      if (session.selectedTeam) session.connectedTeamIds.add(session.selectedTeam.publicProviderId.toLowerCase());
       deps.logger?.info("app_store_connect.apple_id_connected", {
         keyId: mintedCredential.keyId,
         hasTeamName: Boolean(session.selectedTeam?.name),
       });
-      await cleanupSession(session);
+      if (!(await keepWarm(session))) await cleanupSession(session);
       setPhase(session, "completed");
     } catch (error) {
       if (isStopped(session)) return;
@@ -1090,8 +1113,54 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       await failSession(session, classified.kind, recoveryNote, true);
       return;
     } finally {
-      await cleanupSession(session);
+      if (!session.warm) await cleanupSession(session);
     }
+  };
+
+  /**
+   * After a team is connected: when this Apple ID has another team left and
+   * the sign-in has time to spare, stay signed in until `warmUntil` so the
+   * next team needs no second sign-in. Closes the 2FA bridge now; the
+   * folder is wiped when the time is up.
+   */
+  const keepWarm = async (session: InternalSession): Promise<boolean> => {
+    const remainingTeams = session.teams.filter((team) => !session.connectedTeamIds.has(team.publicProviderId.toLowerCase()));
+    const until = Math.min(Date.now() + WARM_SESSION_MS, session.createdAt + SESSION_MAX_LIFETIME_MS);
+    if (remainingTeams.length === 0 || until - Date.now() < WARM_SESSION_MIN_MS || isStopped(session)) return false;
+    session.password = null;
+    if (session.ttlTimer) {
+      clearTimeout(session.ttlTimer);
+      session.ttlTimer = null;
+    }
+    if (session.pendingCodeRes && !session.pendingCodeRes.writableEnded) {
+      try {
+        session.pendingCodeRes.writeHead(410);
+        session.pendingCodeRes.end();
+      } catch {
+        // Ignore closed response.
+      }
+    }
+    session.pendingCodeRes = null;
+    if (session.server) {
+      const server = session.server;
+      session.server = null;
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
+    session.warm = true;
+    session.warmUntil = until;
+    if (session.warmTimer) clearTimeout(session.warmTimer);
+    session.warmTimer = setTimeout(() => {
+      session.warmTimer = null;
+      void cleanupSession(session);
+    }, until - Date.now());
+    session.warmTimer.unref?.();
+    return true;
   };
 
   const inspectKeysThenMint = async (session: InternalSession): Promise<void> => {
@@ -1428,6 +1497,10 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         status: null,
         binaryPath: null,
         waiters: new Set(),
+        warm: false,
+        warmUntil: 0,
+        warmTimer: null,
+        connectedTeamIds: new Set(),
       };
       bumpSessionTtl(session);
       sessions.set(session.id, session);
@@ -1466,9 +1539,29 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     async selectTeam(sessionId: string, publicProviderId: string): Promise<AppleIdSignInSnapshot> {
       const session = sessions.get(sessionId);
       if (!session) throw new Error("Sign-in session expired. Start again.");
-      if (session.phase !== "needs_team") return buildSnapshot(session);
+      const reuse = session.phase === "completed" && session.warm && !session.stopped && Date.now() < session.warmUntil;
+      if (session.phase !== "needs_team" && !reuse) {
+        if (session.phase === "completed") throw new Error("Apple signed you out. Sign in again to add another team.");
+        return buildSnapshot(session);
+      }
       const picked = session.teams.find((t) => t.publicProviderId.toLowerCase() === publicProviderId.trim().toLowerCase());
       if (!picked) throw new Error("Pick one of the listed Apple Developer teams.");
+      if (reuse) {
+        if (session.connectedTeamIds.has(picked.publicProviderId.toLowerCase())) throw new Error("That team is already connected.");
+        // The same Apple sign-in, a new team: start this team's steps clean.
+        session.warm = false;
+        if (session.warmTimer) {
+          clearTimeout(session.warmTimer);
+          session.warmTimer = null;
+        }
+        session.existingKey = null;
+        session.createdKey = null;
+        session.status = null;
+        session.error = null;
+        session.errorKind = null;
+        session.suggestManualP8 = false;
+        setPhase(session, "needs_team");
+      }
       session.selectedTeam = picked;
       session.issuerId = picked.publicProviderId;
       bumpSessionTtl(session);
@@ -1487,6 +1580,16 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       runDetachedStep(session, "create_key", () => mintAndVerifyKey(session, safeName));
       await waitBrieflyForActionablePhase(session, START_SETTLE_WAIT_MS);
       return buildSnapshot(session);
+    },
+
+    /** The newest completed sign-in that can still add a team without signing in again, or null. */
+    warmSession(): AppleIdSignInSnapshot | null {
+      let newest: InternalSession | null = null;
+      for (const session of sessions.values()) {
+        if (!session.warm || session.stopped || Date.now() >= session.warmUntil) continue;
+        if (!newest || session.createdAt > newest.createdAt) newest = session;
+      }
+      return newest ? buildSnapshot(newest) : null;
     },
 
     async cancel(sessionId: string): Promise<void> {

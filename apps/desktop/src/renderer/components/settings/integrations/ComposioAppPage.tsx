@@ -32,6 +32,10 @@ import {
   useNewAccountDraft,
   type IntegrationStatusTone,
 } from "./integrationAppShared";
+// Opened straight from a link, a page must not rely on the grid having loaded these.
+import "../providers/providerPage.css";
+import "./integrationPage.css";
+import "./connectApps.css";
 
 const CONNECTION_STATUS_VIEW: Record<ComposioConnectionStatus, { tone: IntegrationStatusTone; text: string }> = {
   active: { tone: "ok", text: "Connected" },
@@ -155,7 +159,7 @@ function Account({
             ) : null}
             <Button
               size="sm"
-              variant="ghost"
+              variant={connection.status === "initializing" ? "ghost" : "danger"}
               casing="sentence"
               disabled={busy}
               onClick={() => void handleDisconnect()}
@@ -196,7 +200,7 @@ function Account({
             <ModernRow
               key={slug}
               title={action}
-              hint="Always allowed. Agents do this without asking."
+              hint="An exception: always allowed, even when the setting above asks first."
               control={(
                 <Button
                   size="sm"
@@ -206,7 +210,7 @@ function Account({
                   disabled={busy}
                   onClick={() => save({ allowedActions: connection.allowedActions.filter((a) => a !== slug) })}
                 >
-                  Remove
+                  Remove exception
                 </Button>
               )}
             />

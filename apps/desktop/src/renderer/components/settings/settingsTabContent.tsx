@@ -111,6 +111,8 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
 import { CloudMark, ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { BRAND } from "../../../shared/brand";
+import "./integrations/integrationPage.css";
+import "./integrations/connectApps.css";
 
 /**
  * What each Settings tab renders: its sections as data (`TAB_SECTIONS`), the

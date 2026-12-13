@@ -1,0 +1,418 @@
+/*
+ * The App Store Connect home (AppStoreConnectHome.tsx): app cards, recent
+ * activity and prompts. Same vocabulary as the Home widgets (surfaceKit.css):
+ * a frosted card, tinted status pills, mono eyebrows. Colour is status only.
+ */
+
+.ade-asch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+/* ── One app ── */
+.ade-asch-app {
+  --asch-tone: var(--kit-text-3);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background: var(--kit-card-bg, var(--color-surface));
+  box-shadow: 0 14px 30px -26px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+.ade-asch-app[data-health="green"] { --asch-tone: var(--kit-ok); }
+.ade-asch-app[data-health="yellow"] { --asch-tone: var(--kit-warn); }
+.ade-asch-app[data-health="red"] { --asch-tone: var(--kit-crit); }
+/* A thin bar of the app's state along the top edge. */
+.ade-asch-app::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: color-mix(in srgb, var(--asch-tone) 70%, transparent);
+  opacity: 0.9;
+}
+.ade-asch-app[data-skeleton="true"]::before { display: none; }
+.ade-asch-app:hover { border-color: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+
+.ade-asch-app-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 16px 12px;
+  min-width: 0;
+}
+.ade-asch-icon {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-fg) 10%, transparent), 0 6px 14px -8px rgba(0, 0, 0, 0.5);
+}
+.ade-asch-icon[data-monogram="true"] {
+  display: inline-grid;
+  place-items: center;
+  font-size: 19px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(145deg, hsl(var(--asch-hue) 62% 58%), hsl(calc(var(--asch-hue) + 28) 60% 40%));
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.ade-asch-app-id { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 auto; }
+.ade-asch-app-id h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--color-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ade-asch-app-id code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--kit-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The app's health: a quiet pill at the right of the head. */
+.ade-asch-health {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--asch-pill-fg, var(--kit-text-2));
+  background: color-mix(in srgb, var(--asch-pill, var(--color-fg)) 12%, transparent);
+}
+.ade-asch-health > i { width: 6px; height: 6px; border-radius: 999px; background: var(--asch-pill, var(--kit-text-3)); }
+
+/* Pill colours: the kit's status colours, darker text in light themes for contrast. */
+:is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="ok"] { --asch-pill: var(--kit-ok); --asch-pill-fg: color-mix(in srgb, var(--kit-ok) 78%, var(--color-fg)); }
+:is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="warn"] { --asch-pill: var(--kit-warn); --asch-pill-fg: color-mix(in srgb, var(--kit-warn) 80%, var(--color-fg)); }
+:is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="crit"] { --asch-pill: var(--kit-crit); --asch-pill-fg: color-mix(in srgb, var(--kit-crit) 80%, var(--color-fg)); }
+:is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="info"] { --asch-pill: var(--color-accent); --asch-pill-fg: color-mix(in srgb, var(--color-accent) 78%, var(--color-fg)); }
+[data-theme="light"] :is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="ok"] { --asch-pill-fg: #15703A; }
+[data-theme="light"] :is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="warn"] { --asch-pill-fg: #8A4B06; }
+[data-theme="light"] :is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="crit"] { --asch-pill-fg: #B4232C; }
+[data-theme="light"] :is(.ade-asch-health, .ade-asch-pill, .ade-asch-next)[data-tone="info"] { --asch-pill-fg: color-mix(in srgb, var(--color-accent) 60%, #000); }
+
+/* App Store, TestFlight, latest build. */
+.ade-asch-states {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px 8px;
+}
+.ade-asch-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  min-width: 0;
+}
+.ade-asch-state:hover { background: var(--kit-hover); }
+.ade-asch-state-label {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--kit-text-2);
+}
+.ade-asch-state-label > svg { color: var(--kit-text-3); }
+.ade-asch-state-value { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.ade-asch-state-detail {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--kit-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ade-asch-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--asch-pill-fg, var(--kit-text-2));
+  background: color-mix(in srgb, var(--asch-pill, var(--color-fg)) 13%, transparent);
+}
+.ade-asch-pill[data-tone="neutral"] { color: var(--kit-text-2); background: var(--kit-track); }
+
+/* Apple's next step for the app. */
+.ade-asch-next {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 12px 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--asch-pill, var(--color-fg)) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--asch-pill, var(--color-fg)) 14%, transparent);
+  min-width: 0;
+}
+.ade-asch-next-label {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--asch-pill-fg, var(--kit-text-3));
+}
+.ade-asch-next-text { font-size: 12px; line-height: 1.45; color: var(--color-fg); min-width: 0; }
+.ade-asch-blockers { display: block; margin-top: 3px; color: var(--kit-text-2); }
+
+.ade-asch-app-links {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--kit-rule);
+}
+.ade-asch-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--kit-text-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ade-asch-link:hover { color: var(--color-fg); background: var(--kit-hover); }
+.ade-asch-link:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+
+.ade-asch-app-error {
+  display: flex;
+  gap: 7px;
+  margin: 0 16px 14px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--kit-text-2);
+}
+.ade-asch-app-error > svg { flex: none; margin-top: 2px; color: var(--kit-warn); }
+
+/* ── Loading ── */
+.ade-asch-skeleton {
+  display: block;
+  height: 11px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--kit-track) 0%, color-mix(in srgb, var(--color-fg) 14%, transparent) 50%, var(--kit-track) 100%);
+  background-size: 200% 100%;
+  animation: ade-asch-shimmer 1.3s ease-in-out infinite;
+}
+.ade-asch-icon.ade-asch-skeleton { height: 44px; box-shadow: none; }
+.ade-asch-app[data-skeleton="true"] .ade-asch-states { gap: 12px; padding: 4px 16px 18px; }
+@keyframes ade-asch-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) { .ade-asch-skeleton { animation: none; } }
+
+/* ── Errors and empty states ── */
+.ade-asch-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--kit-warn) 30%, transparent);
+  background: color-mix(in srgb, var(--kit-warn) 6%, var(--kit-card-bg, transparent));
+}
+.ade-asch-error > svg { flex: none; color: var(--kit-warn); }
+.ade-asch-error > div { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.ade-asch-error b { font-size: 13px; color: var(--color-fg); }
+.ade-asch-error span { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-asch-stale { margin: 0; font-size: 11.5px; color: var(--kit-text-3); }
+
+.ade-asch-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 20px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--kit-card-edge, var(--color-border));
+  text-align: center;
+  color: var(--kit-text-3);
+}
+.ade-asch-empty-card b { font-size: 13.5px; color: var(--color-fg); }
+.ade-asch-empty-card span { font-size: 12px; line-height: 1.5; max-width: 46ch; color: var(--kit-text-2); }
+.ade-asch-empty { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+
+/* ── Recent activity ── */
+.ade-asch-activity { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.ade-asch-activity > li {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border-radius: 9px;
+  min-width: 0;
+}
+.ade-asch-activity > li:hover { background: var(--kit-hover); }
+.ade-asch-activity-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  color: color-mix(in srgb, var(--ig-accent) 85%, var(--color-fg));
+  background: color-mix(in srgb, var(--ig-accent) 13%, transparent);
+}
+.ade-asch-activity-icon[data-kind="review"] { color: color-mix(in srgb, #a371f7 85%, var(--color-fg)); background: color-mix(in srgb, #a371f7 14%, transparent); }
+.ade-asch-activity-icon[data-kind="release"] { color: color-mix(in srgb, var(--kit-ok) 80%, var(--color-fg)); background: color-mix(in srgb, var(--kit-ok) 14%, transparent); }
+.ade-asch-activity-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.ade-asch-activity-text b { font-size: 12.5px; font-weight: 550; color: var(--color-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ade-asch-activity-text span { font-size: 11.5px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ade-asch-agent-tag {
+  flex: none;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--kit-text-2);
+  background: var(--kit-track);
+}
+
+/* ── Ask your agent ── */
+.ade-asch-prompts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ade-asch-prompts > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--kit-rule);
+  background: var(--kit-panel-bg);
+}
+.ade-asch-prompts > li > span { font-size: 12.5px; line-height: 1.45; color: var(--color-fg); min-width: 0; }
+.ade-asch-prompts .ade-modern-btn { flex: none; }
+
+/* ── Teams ── */
+.ade-asch-teams { display: flex; flex-direction: column; }
+.ade-asch-team {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 0;
+  min-width: 0;
+}
+.ade-asch-team + .ade-asch-team { border-top: 1px solid var(--kit-rule); }
+.ade-asch-team-avatar {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: color-mix(in srgb, var(--ig-accent) 85%, var(--color-fg));
+  background: color-mix(in srgb, var(--ig-accent) 14%, transparent);
+}
+.ade-asch-team-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.ade-asch-team-text b { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--color-fg); min-width: 0; }
+.ade-asch-team-text b > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-asch-team-text small { font-size: 11.5px; color: var(--kit-text-3); }
+.ade-asch-team-actions { flex: none; display: flex; align-items: center; gap: 2px; }
+.ade-asch-default {
+  flex: none;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: color-mix(in srgb, var(--ig-accent) 80%, var(--color-fg));
+  background: color-mix(in srgb, var(--ig-accent) 13%, transparent);
+}
+.ade-asch-add-team {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--ig-accent) 30%, var(--kit-rule));
+  background: color-mix(in srgb, var(--ig-accent) 4%, transparent);
+  container-type: inline-size;
+}
+.ade-asch-add-team-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.ade-asch-add-team-head > div { display: flex; flex-direction: column; gap: 2px; }
+.ade-asch-add-team-head b { font-size: 13px; color: var(--color-fg); }
+.ade-asch-add-team-head span { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-asch-project-bind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--kit-panel-bg);
+  border: 1px solid var(--kit-rule);
+  font-size: 12.5px;
+  color: var(--color-fg);
+}
+.ade-asch-project-bind > span { display: inline-flex; align-items: center; gap: 7px; }
+
+.ade-asch-checked { margin-right: auto; padding-left: 6px; font-size: 11px; color: var(--kit-text-3); }
+.ade-asch-attention {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--kit-crit) 80%, var(--color-fg));
+  background: color-mix(in srgb, var(--kit-crit) 12%, transparent);
+}
+[data-theme="light"] .ade-asch-attention { color: #B4232C; }
+/* In the header bar: which team this project uses, beside the buttons. */
+.ade-ig-hero-panel .ade-asch-project-bind {
+  margin: 0;
+  padding: 0 4px 0 0;
+  border: 0;
+  background: none;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--kit-text-2);
+}

@@ -24,6 +24,7 @@ import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APP_STORE_CONNECT_ACTIVITY_FILE } from "../../../shared/appStoreConnectOverview";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../shared/laneGitHubIssue";
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
@@ -5265,6 +5266,8 @@ export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppSto
         : null),
       accountUserId: readAccountUserId,
       device: () => cloudMachineStore(),
+      // `daex asc` on this computer appends what it shipped here (cliAsc.ts).
+      activityFile: () => path.join(resolveMachineAdeLayout().adeDir, APP_STORE_CONNECT_ACTIVITY_FILE),
       logger: runtime.logger,
       record: (action, outcome) => captureAppStoreConnectAnalytics({
         analytics: runtime.productAnalyticsService,
@@ -5290,6 +5293,7 @@ function projectAppStoreConnectServiceFor(runtime: AccountDomainRuntime): Opaque
     appleIdSelectTeam: _selectTeam,
     appleIdConfirmCreate: _confirmCreate,
     appleIdCancel: _cancel,
+    appleIdWarmSession: _warm,
     ...projectActions
   } = appStoreConnectServiceFor(runtime);
   return toService(projectActions);

@@ -8,6 +8,10 @@
  */
 
 .ade-ig-page { gap: 18px; container: integrationpage / inline-size; }
+/* An integration page is also a provider page (`.ade-pv-provider`), whose own
+   container name would otherwise win by load order and leave every
+   `@container integrationpage` rule below dead. One container, both names. */
+.ade-pv-provider.ade-ig-page { container: integrationpage providerpage / inline-size; }
 .ade-ig-route { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
 /* ── Back to the grid ── */
@@ -29,22 +33,31 @@
 .ade-ig-back:hover { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
 .ade-ig-back:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 
-/* ── Banner ── */
+/* ── Header: the maker's banner, then a solid bar ── */
+/* One card. The banner on top carries the identity and is decoration only;
+   every control sits on the bar under it, on the theme's own surface, so it
+   reads the same in light and dark and never sits over a picture. */
 .ade-ig-hero {
   position: relative;
   border-radius: var(--radius-lg, 14px);
   overflow: hidden;
   isolation: isolate;
-  color: #fff;
   display: flex;
   flex-direction: column;
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--ig-accent) 28%, transparent),
-    0 24px 48px -32px color-mix(in srgb, var(--ig-accent) 75%, transparent);
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background: var(--kit-card-bg, var(--color-surface));
+  box-shadow: 0 18px 40px -30px color-mix(in srgb, var(--ig-accent) 70%, transparent);
 }
-.ade-ig-hero[data-light="true"] { color: #10151C; }
 
-/* The maker's banner (its logo taken out) fills the whole hero. */
+.ade-ig-hero-banner {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  color: #fff;
+}
+.ade-ig-hero-banner[data-light="true"] { color: #10151C; }
+
+/* The maker's banner picture (its logo taken out) fills the banner only. */
 .ade-ig-hero-art {
   position: absolute;
   inset: 0;
@@ -55,41 +68,46 @@
   object-position: center;
   pointer-events: none;
   user-select: none;
+  /* Decoration stays at the right: it fades out before it reaches the name. */
+  -webkit-mask-image: linear-gradient(90deg, transparent 38%, #000 72%);
+  mask-image: linear-gradient(90deg, transparent 38%, #000 72%);
+}
+/* Too narrow for art beside the name: the banner is just its colors. */
+@container integrationpage (max-width: 760px) {
+  .ade-ig-hero-art { display: none; }
 }
 .ade-ig-hero-shade {
   position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background: linear-gradient(90deg, rgba(0, 0, 0, 0.22), transparent 55%);
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0.28), rgba(0, 0, 0, 0.06) 60%, transparent);
 }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-shade {
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.15) 55%, transparent);
+.ade-ig-hero-banner[data-light="true"] .ade-ig-hero-shade {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0.18) 60%, transparent);
 }
 
 .ade-ig-hero-row {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(230px, 300px);
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 20px;
-  padding: 22px 22px 16px 24px;
+  gap: 22px;
+  padding: 20px 24px;
 }
-/* No panel (not connected, nothing to act on): the name takes the room. */
-.ade-ig-hero-row[data-panel="none"] { grid-template-columns: auto minmax(0, 1fr); }
 .ade-ig-hero-id { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ade-ig-hero-name {
   margin: 0;
-  font-size: 30px;
+  font-size: 28px;
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.05;
   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.25);
 }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-name { text-shadow: none; }
-.ade-ig-hero-tagline { margin: 0; font-size: 13px; line-height: 1.45; opacity: 0.84; max-width: 44ch; }
-.ade-ig-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.ade-ig-hero-banner[data-light="true"] .ade-ig-hero-name { text-shadow: none; }
+.ade-ig-hero-tagline { margin: 0; font-size: 13px; line-height: 1.45; opacity: 0.9; max-width: 52ch; }
+.ade-ig-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 
 .ade-ig-chip {
   display: inline-flex;
@@ -101,10 +119,10 @@
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
-  background: rgba(255, 255, 255, 0.15);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.24);
 }
-.ade-ig-hero[data-light="true"] .ade-ig-chip { background: rgba(255, 255, 255, 0.75); border-color: rgba(16, 21, 28, 0.10); }
+.ade-ig-hero-banner[data-light="true"] .ade-ig-chip { background: rgba(255, 255, 255, 0.85); border-color: rgba(16, 21, 28, 0.10); }
 .ade-ig-chip > i { width: 7px; height: 7px; border-radius: 999px; display: inline-block; background: #9CA3AF; }
 .ade-ig-chip[data-tone="ok"] > i { background: #22C55E; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
 .ade-ig-chip[data-tone="warn"] > i { background: #F59E0B; box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22); }
@@ -115,74 +133,51 @@
 @keyframes ade-ig-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .ade-ig-chip[data-tone="checking"] > i { animation: none; } }
 
-/* Who this machine is signed in as: a frosted panel at the right. */
-.ade-ig-hero-panel,
-.ade-ig-hero-strip {
-  background: rgba(10, 12, 22, 0.40);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(16px) saturate(1.2);
-  -webkit-backdrop-filter: blur(16px) saturate(1.2);
-}
-.ade-ig-hero[data-light="true"] .ade-ig-hero-panel,
-.ade-ig-hero[data-light="true"] .ade-ig-hero-strip {
-  background: rgba(255, 255, 255, 0.68);
-  border-color: rgba(16, 21, 28, 0.08);
-}
+/* The bar: who this computer is signed in as, and the page's main actions. */
 .ade-ig-hero-panel {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: 14px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding: 14px 18px;
   min-width: 0;
+  color: var(--color-fg);
 }
+.ade-ig-hero-panel .ade-ig-account { flex: 1 1 260px; }
 .ade-ig-hero-panel-label,
 .ade-ig-hero-fact > span {
   font-size: 10px;
   font-family: var(--font-mono, ui-monospace, monospace);
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  opacity: 0.7;
+  color: var(--kit-text-3, var(--color-muted-fg));
 }
-.ade-ig-hero-panel-empty { margin: 0; font-size: 12.5px; line-height: 1.45; opacity: 0.85; }
-.ade-ig-hero-panel .ade-ig-account-id b { color: inherit; }
-.ade-ig-hero-panel .ade-ig-account-id span { color: inherit; opacity: 0.75; }
-.ade-ig-hero-panel .ade-ig-avatar { color: inherit; background: rgba(255, 255, 255, 0.18); }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-panel .ade-ig-avatar { background: rgba(16, 21, 28, 0.07); }
-[data-integration="appstore"] .ade-ig-hero-panel .ade-ig-account-id :is(b, span) {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-wrap: balance;
-}
-[data-integration="appstore"] .ade-ig-hero-panel .ade-modern-btn[data-variant="ghost"] {
-  color: inherit;
-  opacity: 1;
-}
-.ade-ig-hero-panel-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ade-ig-hero-panel-empty { margin: 0; flex: 1 1 260px; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2, var(--color-muted-fg)); }
+.ade-ig-hero-panel .ade-ig-account-id b { white-space: normal; overflow-wrap: anywhere; }
+.ade-ig-hero-panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+/* A page's own bar (DAEX MCP): its label, value and switch flow in one row. */
+.ade-ig-hero-panel[data-custom="true"] > .ade-ig-hero-panel-label { flex: 0 0 auto; }
 
-/* A few facts and the top-bar switch along the bottom. */
+/* A few facts and the top-bar switch along the bottom, on the same surface. */
 .ade-ig-hero-strip {
-  position: relative;
-  z-index: 1;
   display: flex;
   align-items: stretch;
   flex-wrap: wrap;
-  margin: 0 14px 14px;
-  border-radius: 12px;
+  border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent));
+  color: var(--color-fg);
 }
 .ade-ig-hero-fact {
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 3px;
-  padding: 10px 16px;
+  padding: 11px 18px;
   min-width: 0;
   flex: 1 1 0;
 }
 .ade-ig-hero-fact + .ade-ig-hero-fact,
-.ade-ig-hero-toggle { border-left: 1px solid rgba(255, 255, 255, 0.12); }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-fact + .ade-ig-hero-fact,
-.ade-ig-hero[data-light="true"] .ade-ig-hero-toggle { border-left-color: rgba(16, 21, 28, 0.08); }
+.ade-ig-hero-fact + .ade-ig-hero-toggle { border-left: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent)); }
 .ade-ig-hero-fact > b {
   font-size: 13px;
   font-weight: 600;
@@ -191,38 +186,119 @@
   white-space: nowrap;
 }
 .ade-ig-hero-fact > b[data-mono="true"] { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; font-weight: 500; }
-.ade-ig-hero-fact > b[data-tone="warn"] { color: #F59E0B; }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-fact > b[data-tone="warn"] { color: #B45309; }
+.ade-ig-hero-fact > b[data-tone="warn"] { color: var(--kit-warn); }
+[data-theme="light"] .ade-ig-hero-fact > b[data-tone="warn"] { color: #B45309; }
 .ade-ig-hero-toggle {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 8px 16px;
+  padding: 9px 18px;
   margin-left: auto;
   flex: 0 0 auto;
   scroll-margin-top: 16px;
 }
+.ade-ig-hero-panel .ade-ig-hero-toggle { padding: 0; }
 .ade-ig-hero-toggle > span { display: flex; flex-direction: column; gap: 2px; }
-.ade-ig-hero-toggle b { font-size: 10px; font-family: var(--font-mono, ui-monospace, monospace); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; opacity: 0.7; }
+.ade-ig-hero-toggle b { font-size: 10px; font-family: var(--font-mono, ui-monospace, monospace); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-ig-hero-toggle small { font-size: 12.5px; font-weight: 600; }
-
-.ade-ig-hero .ade-where-btn,
-.ade-ig-hero .ade-where-btn:is(:hover, [aria-expanded="true"]),
-.ade-ig-hero .ade-where-btn > svg { color: inherit; }
-.ade-ig-hero .ade-where-btn { border-color: color-mix(in srgb, currentColor 22%, transparent); }
-/* Buttons on the banner are glass, not theme-colored. */
-.ade-ig-hero .ade-modern-btn {
-  color: inherit;
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.22);
+.ade-ig-hero-foot {
+  padding: 10px 18px;
+  border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent));
+  font-size: 12px;
+  color: var(--kit-text-2, var(--color-muted-fg));
 }
-.ade-ig-hero .ade-modern-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.32); }
-.ade-ig-hero .ade-modern-btn[data-variant="ghost"] { background: transparent; border-color: transparent; opacity: 0.8; }
-.ade-ig-hero .ade-modern-btn[data-variant="ghost"]:hover:not(:disabled) { opacity: 1; background: rgba(255, 255, 255, 0.14); }
-.ade-ig-hero[data-light="true"] .ade-modern-btn { background: rgba(255, 255, 255, 0.85); border-color: rgba(16, 21, 28, 0.12); }
-.ade-ig-hero[data-light="true"] .ade-modern-btn:hover:not(:disabled) { background: #fff; border-color: rgba(16, 21, 28, 0.2); }
-.ade-ig-hero[data-light="true"] .ade-modern-btn[data-variant="ghost"] { background: transparent; border-color: transparent; }
-.ade-ig-hero[data-light="true"] .ade-modern-btn[data-variant="ghost"]:hover:not(:disabled) { background: rgba(16, 21, 28, 0.06); }
+
+@container integrationpage (max-width: 620px) {
+  .ade-ig-hero-row { gap: 16px; padding: 16px 18px; }
+  .ade-ig-hero-name { font-size: 24px; }
+}
+
+/* ── Connection details: folded away at the foot of a page ── */
+.ade-ig-details {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background: var(--kit-card-bg, var(--color-surface));
+  scroll-margin-top: 16px;
+}
+.ade-ig-details-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 44px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  border-radius: inherit;
+}
+.ade-ig-details-toggle:hover { background: var(--kit-hover); }
+.ade-ig-details-toggle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.ade-ig-details-toggle > small { margin-left: auto; font-family: var(--font-mono); font-size: 11px; font-weight: 450; color: var(--kit-text-3); }
+.ade-ig-details-caret { color: var(--kit-text-3); transition: transform 120ms ease; }
+.ade-ig-details[data-open="true"] .ade-ig-details-caret { transform: rotate(90deg); }
+.ade-ig-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px 16px 16px;
+}
+.ade-ig-details-rows {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 1px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--kit-rule);
+  background: var(--kit-rule);
+}
+.ade-ig-details-rows > div { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; background: var(--color-bg); min-width: 0; }
+.ade-ig-details-rows dt {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--kit-text-3);
+}
+.ade-ig-details-rows dd { margin: 0; font-size: 12.5px; font-weight: 550; color: var(--color-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-ig-details-rows dd[data-mono="true"] { font-family: var(--font-mono); font-size: 12px; font-weight: 500; }
+.ade-ig-details-rows dd[data-tone="warn"] { color: var(--kit-warn); }
+[data-theme="light"] .ade-ig-details-rows dd[data-tone="warn"] { color: #B45309; }
+
+/* ── The destructive action, apart at the bottom ── */
+.ade-ig-danger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--color-error) 22%, var(--kit-card-edge, var(--color-border)));
+  background: color-mix(in srgb, var(--color-error) 3%, var(--kit-card-bg, transparent));
+}
+.ade-ig-danger-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 260px; }
+.ade-ig-danger-text b { font-size: 13px; font-weight: 600; color: var(--color-fg); }
+.ade-ig-danger-text span { font-size: 12px; line-height: 1.45; color: var(--kit-text-2, var(--color-muted-fg)); }
+
+/* ── A titled group of content on a page ── */
+.ade-ig-section { display: flex; flex-direction: column; gap: 12px; min-width: 0; scroll-margin-top: 16px; }
+.ade-ig-section-head { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+.ade-ig-section-head h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; color: var(--color-fg); }
+.ade-ig-section-head > .kit-num {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--kit-text-2);
+  background: var(--kit-track);
+}
+.ade-ig-section-action { margin-left: auto; display: flex; align-items: center; gap: 6px; }
 
 /* ── Body: two cards of the same size ── */
 .ade-ig-body {
@@ -313,7 +389,8 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 12%, transparent);
 }
 .ade-ig-step[data-done="true"] .ade-ig-step-num { color: #fff; background: var(--ig-accent); box-shadow: none; }
-.ade-ig-step[data-waiting="true"] .ade-ig-step-main { opacity: 0.6; }
+/* Waiting on an earlier step: the heading quiets, the text keeps its contrast. */
+.ade-ig-step[data-waiting="true"] .ade-ig-step-head > b { color: var(--kit-text-2, var(--color-muted-fg)); }
 .ade-ig-step-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-top: 2px; }
 .ade-ig-step-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 20px; }
 .ade-ig-step-head > b { font-size: 13px; font-weight: 600; color: var(--color-fg); }
@@ -505,24 +582,18 @@
 .ade-linear-link .ade-linear-links-caret { color: var(--kit-text-3, var(--color-muted-fg)); transition: transform 120ms ease; }
 .ade-linear-link[open] .ade-linear-links-caret { transform: rotate(180deg); }
 
-@container integrationpage (max-width: 700px) {
-  .ade-ig-hero-row { grid-template-columns: auto minmax(0, 1fr); }
-  .ade-ig-hero-panel { grid-column: 1 / -1; }
-}
 @container integrationpage (max-width: 760px) {
   .ade-ig-body { grid-template-columns: minmax(0, 1fr); }
   /* Facts two to a row, so a repository name is not cut to three letters;
      the switch takes a row of its own. */
   .ade-ig-hero-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ade-ig-hero-strip > * { border-left: 0; border-top: 1px solid rgba(255, 255, 255, 0.12); }
+  .ade-ig-hero-strip > * { border-left: 0; border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent)); }
   .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(-n + 2) { border-top: 0; }
-  .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(even) { border-left: 1px solid rgba(255, 255, 255, 0.12); }
+  .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(even) { border-left: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent)); }
   /* An odd last fact (the last one, or the one just before the switch) spans the row. */
   .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(odd):last-child,
   .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(odd):has(+ .ade-ig-hero-toggle) { grid-column: 1 / -1; }
   .ade-ig-hero-strip > .ade-ig-hero-toggle { grid-column: 1 / -1; margin-left: 0; justify-content: space-between; }
-  .ade-ig-hero[data-light="true"] .ade-ig-hero-strip > * { border-top-color: rgba(16, 21, 28, 0.08); }
-  .ade-ig-hero[data-light="true"] .ade-ig-hero-strip > .ade-ig-hero-fact:nth-child(even) { border-left-color: rgba(16, 21, 28, 0.08); }
 }
 
 /* ── The integrations home's own frame and status dots ── */

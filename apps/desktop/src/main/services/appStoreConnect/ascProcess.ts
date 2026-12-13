@@ -717,6 +717,86 @@ export async function checkAscCredential(
   }, options.warn);
 }
 
+const READ_OUTPUT_CAP = 2 * 1024 * 1024;
+
+export type AscReadResult = { ok: true; stdout: string } | { ok: false; failure: AppStoreConnectCheckFailure };
+
+/**
+ * One read-only `asc` command with the key, for the App Store Connect home
+ * (`apps list`, `status`, `builds list`). `ASC_READ_ONLY=1` makes asc refuse
+ * any write before it is sent, so a wrong argument can never change Apple's
+ * side. Same isolation as the check: the key only in this child's
+ * environment, an empty config folder removed when the run ends.
+ */
+export async function runAscReadJson(
+  credential: AppStoreConnectVaultCredential,
+  args: readonly string[],
+  options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn },
+): Promise<AscReadResult> {
+  const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
+  return await withAscConfigDir(async (configPath) => await new Promise<AscReadResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let truncated = false;
+    let settled = false;
+    let terminating: Promise<unknown> | null = null;
+    const finish = (result: AscReadResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (terminating) void terminating.finally(() => resolve(result));
+      else resolve(result);
+    };
+    const child = spawn(options.binaryPath, [...args, "--output", "json"], {
+      env: stripAscEnvVars(options.env ?? process.env, {
+        ...ascIsolationEnv(configPath),
+        ASC_KEY_TYPE: "team",
+        ASC_KEY_ID: credential.keyId,
+        ASC_ISSUER_ID: credential.issuerId,
+        ASC_PRIVATE_KEY: credential.privateKeyPem,
+        ASC_READ_ONLY: "1",
+        ASC_TIMEOUT: `${Math.max(5, Math.floor(timeoutMs / 1000) - 5)}s`,
+        ASC_MAX_RETRIES: "1",
+        ASC_SPINNER_DISABLED: "1",
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      terminating = terminateAndWaitChild(child);
+      finish({
+        ok: false,
+        failure: { kind: "timeout", message: `Apple did not answer in ${Math.round(timeoutMs / 1000)} seconds.` },
+      });
+    }, timeoutMs);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length + chunk.length <= READ_OUTPUT_CAP) stdout += chunk;
+      else truncated = true;
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      if (stderr.length < OUTPUT_CAP) stderr += chunk;
+    });
+    child.on("error", (error) => {
+      finish({ ok: false, failure: { kind: "unavailable", message: `${BRAND.NAME} could not start asc: ${error.message}` } });
+    });
+    child.on("close", (code) => {
+      if (code !== 0) {
+        finish({ ok: false, failure: describeAscCheckFailure(stderr, code) });
+        return;
+      }
+      if (truncated) {
+        finish({ ok: false, failure: { kind: "unavailable", message: "Apple's answer was too large to read." } });
+        return;
+      }
+      // asc prints one JSON document; anything before it (a stray warning) is skipped.
+      const start = stdout.search(/[[{]/);
+      finish({ ok: true, stdout: start > 0 ? stdout.slice(start) : stdout });
+    });
+  }), options.warn);
+}
+
 /** A vault row as this module reads it. */
 export type AppStoreConnectVaultRow = { kind: string; key: string; withheld?: true; deleted?: boolean; revision?: string };
 

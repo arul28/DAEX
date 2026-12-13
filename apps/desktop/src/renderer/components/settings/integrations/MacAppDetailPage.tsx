@@ -27,6 +27,10 @@ import { ActionTierControl, ReadTierControl } from "./TierControls";
 import type { IntegrationStatusTone } from "./integrationAppShared";
 import { MacAppIcon } from "./appIcons";
 import type { AllMacAppsState, MacHostEntry } from "./useAllMacApps";
+// Opened straight from a link, a page must not rely on the grid having loaded these.
+import "../providers/providerPage.css";
+import "./integrationPage.css";
+import "./connectApps.css";
 
 function describeMacHostStatus(
   host: MacHostEntry,
@@ -106,7 +110,11 @@ function MacHostCard({
             <span className="ade-mac-host-hint">
               {host.phase === "offline"
                 ? "Offline · showing last known settings."
-                : `Chats running on ${host.name} can use this.`}
+                : host.phase === "needs_update"
+                  ? `Update ${BRAND.NAME} on ${host.name} to use this there.`
+                  : status?.connected
+                    ? `Chats running on ${host.name} can use this.`
+                    : `Connect so chats on ${host.name} can use this.`}
             </span>
           </div>
         </div>
@@ -118,7 +126,7 @@ function MacHostCard({
           {host.phase === "ready" && !isWeb ? (
             <Button
               size="sm"
-              variant={status?.connected ? "ghost" : "primary"}
+              variant={status?.connected ? "danger" : "primary"}
               casing="sentence"
               disabled={!canToggle}
               onClick={() => void apply({ connected: !status?.connected })}
