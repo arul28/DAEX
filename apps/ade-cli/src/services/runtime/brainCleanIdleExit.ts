@@ -269,7 +269,8 @@ export type BrainCleanIdleExitFactSources = {
   pairedDevices: () => number | null;
   /** Signed in to a DAEX account; null when the credential store could not be read. */
   accountSignedIn: () => boolean | null;
-  scouts: () => number;
+  /** Null when the scouts could not be started (unknown). */
+  scouts: () => number | null;
   updateInFlight: () => boolean;
   /** Told when a fact could not be read (it then holds the brain). */
   onReadFailed?: (fact: string, error: unknown) => void;
@@ -403,25 +404,35 @@ export function startBrainCleanIdleExitMonitor(args: {
     checking = true;
     lookAgain = false;
     let decision: BrainCleanIdleExitDecision;
+    let decidedQuitAtMs: number | null = null;
     try {
-      decision = decideBrainCleanIdleExit(await args.readFacts());
+      const facts = await args.readFacts();
+      decidedQuitAtMs = facts.desktopQuitNotedAtMs;
+      decision = decideBrainCleanIdleExit(facts);
     } catch {
       decision = { exit: false, blocker: "work_running", retry: true };
     } finally {
       checking = false;
     }
     if (stopped || exited) return;
-    if (decision.exit && !args.stillClear()) {
+    // A newer quit (a client came, quit and left while the facts were read)
+    // gets its own full grace window first.
+    if (decision.exit && args.readQuitNotedAtMs() !== decidedQuitAtMs) lookAgain = true;
+    else if (decision.exit && !args.stillClear()) {
       decision = { exit: false, blocker: "client_connected", retry: true };
     }
-    if (decision.exit) {
+    if (decision.exit && !lookAgain) {
       args.logger.info("brain.clean_idle_exit", {});
-      reportOnce("completed");
       if (args.onExit()) {
+        reportOnce("completed");
         exited = true;
         return;
       }
       decision = { exit: false, blocker: "exit_failed", retry: true };
+    }
+    if (decision.exit) {
+      schedule(graceLeftMs() ?? 0);
+      return;
     }
     reportOnce(brainIdleExitAnalyticsOutcome(decision.blocker));
     if (decision.blocker !== lastBlocker) {

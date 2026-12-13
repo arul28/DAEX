@@ -39917,6 +39917,7 @@ async function runServe(
         personalChatScope,
         botsScope: botsScopeForTimers,
         includeNextScheduledWake: true,
+        freshScheduledWake: true,
       }),
       activeRemoteRuns: activeRemoteRunCount,
       commandIdle: () => currentBrainLoopWatchdogCommand() === "idle",
@@ -39925,7 +39926,8 @@ async function runServe(
       // the brain for the phone and the account's other computers.
       accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
         || brainAccountUserId() != null,
-      scouts: () => (scouts ? scouts.registry.read().bots.length : 0),
+      // `scouts` is null here only when their optional start failed: unknown, not none.
+      scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,
       onReadFailed: reportReadFailure,
     }).catch((error: unknown) => {

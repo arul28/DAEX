@@ -471,10 +471,11 @@ export async function installSystemdService(
   }
   const lingerNote = ensureLinger(run);
   const oldPid = state?.mainPid ?? null;
-  // A unit known to be stopped (a brain that made its clean idle exit) was just
-  // started by `enable --now` with the current unit; restarting it would boot
-  // the brain twice. A running or unknown unit is restarted, as before.
-  if (state?.active !== false) {
+  // An unchanged unit known to be stopped (a brain that made its clean idle
+  // exit) was just started by `enable --now`; restarting it would boot the
+  // brain twice. A changed definition is always restarted (something may have
+  // started the old one meanwhile), as is a running or unknown unit.
+  if (!(unitUnchanged && state?.active === false)) {
     const restart = run("systemctl", ["--user", "restart", unitName], { encoding: "utf8" });
     if (restart.status !== 0) {
       return {
