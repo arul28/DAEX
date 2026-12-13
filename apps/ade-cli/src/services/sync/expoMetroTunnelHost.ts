@@ -341,6 +341,14 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     };
   }
 
+  /** Which Metro the lane's live link serves (no URL, no token), so a repeat request keeps the same link. */
+  function getLaneTunnelTarget(laneId: string): { port: number; metroPid: number | null } | null {
+    sweepExpired();
+    const token = tokenByLane.get(laneId);
+    const info = token ? byToken.get(token) : undefined;
+    return info ? { port: info.port, metroPid: info.metroPid } : null;
+  }
+
   /** Controller-only helper returning actual preview / AppDrop URLs when the user taps Open. */
   function getLanePreviewLinks(laneId: string): {
     expUrl: string | null;
@@ -656,6 +664,7 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     closeLaneIfPid,
     closeAll,
     getLanePreviewStatus,
+    getLaneTunnelTarget,
     getLanePreviewLinks,
     setLaneAppDropShare,
     clearLaneAppDropShare,

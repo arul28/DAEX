@@ -413,6 +413,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // simply omits them and the phone's Simulator card says the Mac needs an
   // update, rather than a version mismatch flipping the phone to "limited".
   "apple.status",
+  "apple.previewLink",
+  // The phone's "Open on this iPhone" for a running preview with no link yet.
+  "apple.sendPreviewToPhone",
   "apple.streamTicket",
   "apple.input",
   "apple.invoke",

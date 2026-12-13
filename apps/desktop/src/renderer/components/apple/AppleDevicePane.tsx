@@ -73,6 +73,7 @@ import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
+import { AppleExpoPhoneBar } from "./AppleExpoPhoneBar";
 import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
 import { useAppleDeviceStartTracker, useAppleLoadingWatchdog } from "./useAppleDeviceStartTracker";
@@ -1406,6 +1407,7 @@ function AppleDevicePaneOnMachine({
       className={cn("relative flex h-full min-h-0 min-w-0 flex-col bg-surface", className)}
     >
       {strip}
+      <AppleExpoPhoneBar laneId={laneId} pinRef={runtimePinRef} pinKey={runtimePin.key} hidden={hidden} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
         {/* §B3: the device sits on the tools grid's page, not on pure black.
             The STATIC gradient, never the shader — a 30 fps WebGL mesh behind
