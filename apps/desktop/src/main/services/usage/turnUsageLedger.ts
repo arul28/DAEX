@@ -448,6 +448,11 @@ export function buildTurnUsageRecord(input: {
     .filter((entry) => toOptionalString(entry.unit) && finiteNumberOrNull(entry.amount) != null)
     .map((entry) => ({ unit: entry.unit, amount: entry.amount }));
   const costUsd = nonNegative(event.costUsd);
+  // Claude's legacy adapter labels every SDK cost as list price. New SDKs
+  // distinguish managed tables and guesses. Preserve the amount without
+  // attributing either to the public list or a provider bill.
+  const unlabeledEstimate = provider === "claude" && event.costSource !== "provider"
+    && (event.costBasis === "managed" || event.costBasis === "unknown");
   const confidence = event.usageConfidence ?? (derived ? "derived" : split ? "measured" : null);
   const startedAtMs = observation?.firstSeenAtMs ?? null;
   const speed = turnUsageSpeed(session, requestedModel);
@@ -486,9 +491,7 @@ export function buildTurnUsageRecord(input: {
     requestCount: nonNegative(event.usage?.requestCount),
     subagentTokens: subagentTokens > 0 ? subagentTokens : null,
     costUsd,
-    // Claude's `total_cost_usd` arrives with no source, and it is the SDK's
-    // list-price math, not a bill. Only a source that says so is a bill.
-    costSource: costUsd != null ? (event.costSource ?? "list_price") : null,
+    costSource: costUsd != null && !unlabeledEstimate ? (event.costSource ?? "list_price") : null,
     speed,
     apiEquivalentUsd: apiEquivalentTurnUsd(priceModel, split, { contextTokens, cacheWrite1hTokens, timestampMs: nowMs, provider, speed }),
     planUsage: planUsage.length ? planUsage : null,

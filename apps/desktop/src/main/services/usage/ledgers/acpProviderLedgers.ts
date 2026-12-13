@@ -37,9 +37,8 @@ import {
   type TokenEntry,
 } from "./ledgerScanCore";
 /**
- * One entry per Pi assistant message. Pi's `usage.cost.total` is its own
- * list-price arithmetic, not a provider bill, so it is deliberately not copied
- * into `costOverrideUsd` — ADE's usage service prices the tokens it reports.
+ * One entry per Pi assistant message. Only explicitly billed totals override
+ * local pricing. Older Pi versions and catalog estimates lack that marker.
  */
 export function parsePiEntries(raw: string, sourcePath: string): TokenEntry[] {
   const entries: TokenEntry[] = [];
@@ -70,7 +69,10 @@ export function parsePiEntries(raw: string, sourcePath: string): TokenEntry[] {
     const cachedTokens = numberFromRecord(usage, "cacheRead");
     const cacheWriteTokens = numberFromRecord(usage, "cacheWrite");
     const reasoningTokens = numberFromRecord(usage, "reasoning");
-    if (inputTokens + outputTokens + cachedTokens + cacheWriteTokens + reasoningTokens === 0) continue;
+    const billed = isRecord(usage.cost) && usage.cost.totalFromProvider === true
+      ? finiteNumberOrNull(usage.cost.total)
+      : null;
+    if (inputTokens + outputTokens + cachedTokens + cacheWriteTokens + reasoningTokens === 0 && (billed ?? 0) <= 0) continue;
 
     const responseModel = typeof message.responseModel === "string" && message.responseModel.trim()
       ? message.responseModel.trim()
@@ -94,6 +96,7 @@ export function parsePiEntries(raw: string, sourcePath: string): TokenEntry[] {
       cachedTokens,
       billableCachedTokens: cachedTokens,
       cacheWriteTokens,
+      ...(billed != null && billed >= 0 ? { costOverrideUsd: billed } : {}),
       ...(requestContextTokens > 0 ? { requestContextTokens } : {}),
       ...(oneHourCacheWrite != null && oneHourCacheWrite > 0
         ? { oneHourCacheWriteTokens: oneHourCacheWrite }
@@ -179,8 +182,7 @@ export function parseQwenUsageEntries(
       model: normalizeUsageLabel(record.model, "qwen-auto"),
       ...(projectPath ? { projectPath, adeOriginated: isAdeWorktreePath(projectPath) } : {}),
       inputTokens,
-      // Qwen counts thoughts inside `outputTokens` (a row's totalTokens is
-      // input + output), so output alone is the billable figure.
+      // readQwenUsageRow already includes any separately reported thoughts.
       outputTokens,
       cachedTokens,
       billableCachedTokens: cachedTokens,

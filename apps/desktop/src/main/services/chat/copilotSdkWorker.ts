@@ -90,6 +90,10 @@ function customRouteFromEnv(env: Record<string, string | undefined>): CustomRout
   };
 }
 const sessions = new Map<string, Session>();
+// SDK 2.0.12 can silently convert native compacted history in a non-interactive
+// session. "cancel" is unconditional, even on an empty chat. There is no dry
+// run. Treat resumed sessions as unknown because their event list can be partial.
+const mayHaveCompactedHistory = new WeakSet<Session>();
 const waiters = new Map<string, { chatId: string; type: CopilotSdkWaiterType; resolve: (value: unknown) => void }>();
 let disposed = false;
 /**
@@ -490,6 +494,7 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
 
 function watchSession(chatId: string, session: Session): void {
   session.on((event) => {
+    if (event.type.startsWith("session.compaction_")) mayHaveCompactedHistory.add(session);
     if (event.type === "session.task_complete") {
       postLog("info", "Copilot task completion event", {
         chatId,
@@ -610,6 +615,7 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
       throw error;
     }
     sessions.set(req.payload.chatId, session);
+    if (resume) mayHaveCompactedHistory.add(session);
     watchSession(req.payload.chatId, session);
     postLog("debug", "Copilot session options applied", {
       chatId: req.payload.chatId,
@@ -645,18 +651,28 @@ async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
     // Auto on a Fusion tier is `setModel("fusion", { fusionTier })`.
     const auto = req.payload.model === "auto";
     const fusionTier = auto ? copilotFusionTierOf(req.payload.autoTier) : null;
-    await session.setModel(fusionTier ? "fusion" : req.payload.model, {
+    if (mayHaveCompactedHistory.has(session) && !req.payload.compactionDecision) {
+      return { needsConfirmation: true };
+    }
+    const result = await session.switchModel(fusionTier ? "fusion" : req.payload.model, {
+      ...(req.payload.compactionDecision ? { compactionDecision: req.payload.compactionDecision } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       ...(req.payload.contextTier ? { contextTier: req.payload.contextTier } : {}),
       ...(fusionTier ? { fusionTier } : auto && req.payload.autoTier !== undefined ? { autoTier: req.payload.autoTier } : {}),
     });
+    if (result.status === "confirmation_required" || result.status === "cancelled") {
+      return { needsConfirmation: true };
+    }
+    if (result.status !== "applied" && result.status !== "unchanged") {
+      throw new Error("Copilot could not confirm the model switch.");
+    }
     postLog("debug", "Copilot model options applied", {
       chatId: req.payload.chatId,
       model: req.payload.model,
       contextTier: req.payload.contextTier ?? "default",
       autoTier: req.payload.autoTier ?? null,
     });
-    return {};
+    return { needsConfirmation: false };
   }
   if (req.type === "set_auto_tier") {
     const session = requireSession(req.payload.chatId);

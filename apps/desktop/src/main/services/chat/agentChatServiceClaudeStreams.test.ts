@@ -88,6 +88,36 @@ async function createClaudeCompactionFixture(args: {
 
 describe("createAgentChatService", () => {
   describe("Claude streams", () => {
+    it("requires a fresh personal decision when Claude cannot run the Auto check", async () => {
+      const { service } = createService();
+      const session = await service.createSession({
+        laneId: "lane-1", provider: "claude", model: "claude-sonnet-5",
+        modelId: "anthropic/claude-sonnet-5", claudePermissionMode: "auto",
+      });
+      const sessionId = session.id;
+      await service.sendMessage({ sessionId, text: "Check the workspace" });
+      await waitFor(() => Boolean(vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)));
+      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as any;
+      const pending = () => service.listPendingInputs({ sessionId }).requests[0];
+      for (const actor of ["agent", "person", "decline"]) {
+        const result = opts.canUseTool("Bash", { command: "git status" }, {
+          autoModeUnchecked: true, toolUseID: actor, signal: new AbortController().signal,
+        });
+        await waitFor(() => Boolean(pending()));
+        const itemId = pending()!.itemId!;
+        if (actor === "agent") {
+          await expect(service.respondToInput({
+            sessionId, itemId, decision: "accept", runtimeActor: { kind: "agent", chatSessionId: null },
+          } as never)).rejects.toThrow();
+          expect(pending()?.itemId).toBe(itemId);
+        }
+        await service.respondToInput({
+          sessionId, itemId, decision: actor === "person" ? "accept" : "decline",
+        } as never);
+        await expect(result).resolves.toMatchObject({ behavior: actor === "person" ? "allow" : "deny" });
+      }
+    });
+
     it("emits immediate startup activity before Claude SDK stream output arrives", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);

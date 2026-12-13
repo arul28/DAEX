@@ -535,7 +535,7 @@ These rules live in `sessionPermissionControls.ts` and run on every create
 path: a launch, the phone, a DAEX Cloud computer and the renderer's direct
 create.
 
-#### Muse rewind (1.4.25)
+#### Muse rewind (1.4.25 and 1.4.28)
 
 - Muse's rewind is MSP-experimental, so the chat host's `initialize` sends
   `experimentalApi: true`; without it every `session/rewind*` call answers
@@ -549,6 +549,9 @@ create.
 - Muse rewinds the conversation only; files go back through DAEX's Git restore,
   as for Codex. Muse's experimental `skillProvider` needs its internal
   `MUSE_EXPERIMENTAL_SKILL_PROVIDER` gate, so DAEX does not offer it.
+- On resume or rewind, 1.4.28 can include a checkpoint summary of older
+  subagents. DAEX fills gaps in the roster from terminal records and ended
+  workflows, without starting tasks or granting control of those children.
 
 ### The permission ladder
 

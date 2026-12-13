@@ -14,6 +14,7 @@ import { connectSentry } from "../../../shared/sentry/capture";
 import { replaceDynamicCopilotModelDescriptors } from "../../../shared/modelRegistry";
 import { copilotSdkModelDescriptors, invalidateCopilotModelCatalogCache, writeCopilotModelCatalogCache } from "./copilotModelsDiscovery";
 import { acquireCopilotSdkConnection } from "./copilotSdkPool";
+import * as harnessLaunch from "./harnessPresetLaunch";
 import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
 
 // ---------------------------------------------------------------------------
@@ -53,6 +54,38 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  it.each(["keep", "agent", "convert", "timeout"])("only spends a Copilot history conversion request with personal consent (%s)", async (answer) => {
+    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
+    const { harness: { service }, session } = await openCopilotChat("full-auto");
+    const sessionId = session.id;
+    const pool = mockState.copilotPooled;
+    pool.setModel.mockResolvedValueOnce({ needsConfirmation: true });
+    if (answer === "timeout") pool.setModel.mockRejectedValueOnce(new Error("Conversion timed out"));
+    const update = service.updateSession({ sessionId, modelId: "github-copilot/other" });
+    const outcome = answer === "convert"
+      ? expect(update).resolves.toMatchObject({ modelId: "github-copilot/other" })
+      : expect(update).rejects.toThrow();
+    const pending = () => service.listPendingInputs({ sessionId }).requests[0];
+    await waitFor(() => Boolean(pending()));
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    expect(pool.setModel.mock.calls[0][3]).not.toHaveProperty("compactionDecision");
+    await service.respondToInput({
+      sessionId, itemId: pending()!.itemId!, decision: "accept",
+      answers: { conversion: [answer === "keep" ? "keep" : "convert"] },
+      ...(answer === "agent" ? { runtimeActor: { kind: "agent", chatSessionId: null } } : {}),
+    } as never);
+    await outcome;
+    if (answer === "timeout") {
+      expect(pool.disconnect).toHaveBeenCalledWith(sessionId);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    } else if (answer === "convert") {
+      expect(pool.setModel.mock.calls[1][3]).toMatchObject({ compactionDecision: "compact" });
+    } else {
+      expect(pool.setModel).toHaveBeenCalledTimes(1);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    }
+  });
+
   it.each([
     // [level, request, user decision on the card (null: no card expected), Copilot gets]
     ["ask", { kind: "shell", fullCommandText: "rm -rf build" }, "accept", { kind: "approve-once" }],
@@ -174,10 +207,15 @@ describe("copilot chat runtime", () => {
     // symlink targets escaping `sandboxRoot`, or `toolName` shadowing `kind`.
     const sandboxDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-sandbox-")));
     const insideFile = path.join(sandboxDir, "src", "a.ts");
-    const escapeLink = path.join(sandboxDir, "escape-link");
-    const outsideTarget = path.join(tmpHomeRoot, "copilot-outside.txt");
+    const outsideDir = fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-outside-"));
+    const outsideTarget = path.join(outsideDir, "file.txt");
     fs.writeFileSync(outsideTarget, "secret");
-    fs.symlinkSync(outsideTarget, escapeLink);
+    const link = path.join(sandboxDir, "escape-link");
+    // Windows directory junctions exercise the same path resolution without
+    // requiring the test runner to have file-symlink privileges.
+    const windows = process.platform === "win32";
+    fs.symlinkSync(windows ? outsideDir : outsideTarget, link, windows ? "junction" : "file");
+    const escapeLink = windows ? path.join(link, path.basename(outsideTarget)) : link;
     const strictChat = await openCopilotChat("full-auto", {
       permissionPolicy: {
         deniedTools: ["shell"],
@@ -386,27 +424,37 @@ describe("copilot chat runtime", () => {
   // The Copilot session reads the context tier when it opens. A tier picked
   // between turns must reach the open session, or the next turn runs on the
   // old window while the picker shows the new one.
-  it("sends a context tier picked between turns to the open Copilot session", async () => {
-    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{
-      id: "claude-long",
-      name: "Claude Long",
-      billing: { tokenPrices: { maxPromptTokens: 128_000, longContext: { maxPromptTokens: 1_000_000 } } },
-    }]));
-    const events: AgentChatEventEnvelope[] = [];
-    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await harness.service.createSession({
-      laneId: "lane-1", provider: "copilot", model: "claude-long", modelId: "github-copilot/claude-long",
-    } as never);
-    await harness.service.sendMessage({ sessionId: session.id, text: "open the runtime" });
-    await waitFor(() => events.some((envelope) => envelope.event.type === "done"));
-    const pooled = mockState.copilotPooled;
-    pooled.setModel.mockClear();
+  it.each([undefined, "work"])("sends a context tier picked between turns to the open Copilot session (key %s)", async (credentialId) => {
+    const route = credentialId
+      ? vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
+        status: "ready", provider: "copilot", presetId: null, model: "claude-long",
+        passthroughModelId: true, env: {},
+      })
+      : null;
+    try {
+      replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{
+        id: "claude-long",
+        name: "Claude Long",
+        billing: { tokenPrices: { maxPromptTokens: 128_000, longContext: { maxPromptTokens: 1_000_000 } } },
+      }]));
+      const events: AgentChatEventEnvelope[] = [];
+      const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await harness.service.createSession({
+        laneId: "lane-1", provider: "copilot", model: "claude-long", modelId: "github-copilot/claude-long", credentialId,
+      } as never);
+      await harness.service.sendMessage({ sessionId: session.id, text: "open the runtime" });
+      await waitFor(() => events.some((envelope) => envelope.event.type === "done"));
+      const pooled = mockState.copilotPooled;
+      pooled.setModel.mockClear();
 
-    const updated = await harness.service.updateSession({ sessionId: session.id, copilotContextTier: "long_context" });
+      const updated = await harness.service.updateSession({ sessionId: session.id, copilotContextTier: "long_context" });
 
-    expect(updated.copilotContextTier).toBe("long_context");
-    expect(pooled.setModel).toHaveBeenCalledTimes(1);
-    expect(pooled.setModel).toHaveBeenCalledWith(session.id, "claude-long", undefined, { contextTier: "long_context" });
+      expect(updated.copilotContextTier).toBe("long_context");
+      expect(pooled.setModel).toHaveBeenCalledTimes(1);
+      expect(pooled.setModel).toHaveBeenCalledWith(session.id, "claude-long", undefined, { contextTier: "long_context" });
+    } finally {
+      route?.mockRestore();
+    }
   });
 
   it("takes a context window picked mid-turn and compacts at the setting on the window it runs", async () => {

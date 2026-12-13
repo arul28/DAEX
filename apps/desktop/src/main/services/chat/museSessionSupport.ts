@@ -11,12 +11,14 @@ import type {
   AgentChatEvent,
   AgentChatMcpServerConfig,
   AgentChatSubagentControlAction,
+  AgentChatSubagentSnapshot,
   PendingInputRequest,
 } from "../../../shared/types";
 import type {
   ApprovalChoice,
   ApprovalRequestParams,
   ReasoningEffort,
+  ResumedPrunedSubagent,
   SessionMcpServerConfig,
   TurnInputPart,
   UserInputAnswer,
@@ -395,6 +397,34 @@ export function parseMuseControlCommand(text: string): MuseControlCommand | null
   return null;
 }
 
+/** A checkpoint can drop old child items. Fill only gaps in the roster,
+ * without emitting new task activity or creating actionable task handles. */
+export function withMuseCheckpointChildren(
+  known: AgentChatSubagentSnapshot[],
+  children: readonly ResumedPrunedSubagent[],
+): AgentChatSubagentSnapshot[] {
+  const seen = new Set(known.flatMap((row) => [row.taskId, row.agentId]));
+  const rows = [...known];
+  for (const child of children) {
+    const id = child.subagentId || child.sessionId;
+    if (!id || seen.has(id) || seen.has(child.sessionId)) continue;
+    // An absent status normally means running. Only a terminal record or
+    // an ended workflow proves that this historical task has finished.
+    if (!child.endedWorkflowRunId && child.status !== "completed" && child.status !== "failed") continue;
+    seen.add(id);
+    seen.add(child.sessionId);
+    rows.push({
+      taskId: id,
+      agentId: child.subagentId,
+      parentAgentId: child.parentSubagentId ?? null,
+      provider: "muse",
+      description: child.label?.trim() || "Subagent",
+      status: child.status === "failed" ? "failed" : child.status === "completed" ? "completed" : "stopped",
+    });
+  }
+  return rows;
+}
+
 /** A Muse subagent or workflow row, as the chat runtime tracks it (keyed by the transcript's item id). */
 export type MuseSubagentItemRef = {
   kind: "subagent" | "workflow";
@@ -545,16 +575,15 @@ export function museDoneEvent(args: {
  * conversation"), so DAEX restores those from Git, as for Codex and Grok.
  */
 
-/** Muse builds whose experimental rewind shapes DAEX checked (above). */
-const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25"] as const;
+// Checked the experimental schemas and signed-out refusals on 1.4.28-R10562.1.
+// Its additional rewindAttach model, config and permission overrides are optional.
+const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28"] as const;
 
 /**
  * True when the Muse host is a build whose experimental rewind DAEX checked.
  * The experimental surface may change in any build without a schema epoch,
  * so on another build (one DAEX fell forward to, or the person's own) DAEX
- * makes no experimental call. Read from the served `serverInfo.version`;
- * the build's `schema.experimentalFingerprint` would be stricter once 1.4.25's
- * value is recorded from a live host.
+ * makes no experimental call. Read from the served `serverInfo.version`.
  */
 export function museRewindBuildChecked(initialize: { serverInfo?: { version?: unknown } | null } | null | undefined): boolean {
   const version = typeof initialize?.serverInfo?.version === "string" ? initialize.serverInfo.version : "";

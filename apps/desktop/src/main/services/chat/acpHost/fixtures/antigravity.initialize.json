@@ -39,24 +39,20 @@
         "systemPrompt": {
           "append": true
         },
-        "autoReview": true
+        "autoReview": true,
+        "turnUsage": true
       }
     }
   },
   "agentInfo": {
     "name": "Antigravity ACP Server",
-    "version": "1.5.27"
+    "version": "1.5.30"
   },
   "authMethods": [
     {
       "id": "oauth-personal",
-      "name": "Log in with Google",
+      "name": "Continue with Google",
       "description": "Log in with your Google account"
-    },
-    {
-      "id": "oauth-business",
-      "name": "Log in with Gemini Enterprise",
-      "description": "Log in with your Gemini Enterprise account"
     },
     {
       "id": "gemini-api-key",

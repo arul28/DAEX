@@ -491,7 +491,7 @@ A bump is a product change: run the new version in DAEX before it merges.
   3000.11.3 and 3000.12.0 to 3000.15.13), so a Devin pin on `main` relies on
   the [fall-forward](#devin-fall-forward-deleted-pin) once Devin ships again.
   A Pi bump also re-checks its CLI path and the SDK surface `piSdkWorker.ts`
-  uses. DAEX is built against Pi 1.7; two changes since 1.4 needed worker code:
+  uses. DAEX is built against Pi 1.10; two changes since 1.4 needed worker code:
   Pi 1.5.1 made `cacheWarming` default to `"idle"` (billed cache refreshes
   between turns), and DAEX keeps `"streaming"` unless the user's own
   `settings.json` names a mode (`keepPiCacheWarmingDuringRuns`); Pi 1.5.1 also

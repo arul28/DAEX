@@ -50,7 +50,7 @@
  * compacted log is not verified yet (copies of real logs had nothing to
  * reclaim).
  *
- * 1. ACP v1. `authMethods`: oauth-personal, oauth-business, gemini-api-key,
+ * 1. ACP v1 (1.5.30). `authMethods`: oauth-personal, gemini-api-key,
  *    agent-platform. `authenticate` opens the OS browser by itself and waits
  *    on a `localhost` listener without printing the link, so ADE does not use
  *    it for the Google account.
@@ -161,14 +161,38 @@ export function antigravityModelEfforts(models: readonly string[], availableMode
   return efforts;
 }
 
-/**
- * agy reports `inputTokens` without the cached part (1.5.6 and 1.5.19:
- * `totalTokens` = input + cachedRead + output), while ADE's reader takes the
- * ACP reading, in which the cached tokens are part of the input. Add them
- * back first. A `usage_update` carries only the context size and is read as is.
- */
+// agy 1.5.30 serializes the same six integer Usage fields in
+// _meta.antigravity.turnUsage and the prompt result. Only publish a snapshot
+// when the total verifies the cache split. The ledger keeps the latest tokens
+// event as a fallback and prefers the prompt's done usage over it.
+function antigravityTurnSnapshot(value: unknown) {
+  const row = plainMetaRecord(value);
+  if (!row) return null;
+  const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens } = row;
+  const count = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (!count(inputTokens) || !count(outputTokens) || !count(cachedReadTokens)
+    || !count(cachedWriteTokens) || !count(thoughtTokens) || !count(totalTokens)
+    || totalTokens === 0 || thoughtTokens > outputTokens) return null;
+  const cache = cachedReadTokens + cachedWriteTokens;
+  const inclusiveInput = totalTokens - outputTokens;
+  if (inclusiveInput < cache || (inclusiveInput !== inputTokens && inclusiveInput !== inputTokens + cache)) return null;
+  return readAcpPromptUsage({
+    inputTokens: inclusiveInput, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens,
+  });
+}
+
 const antigravityUsage: AcpUsageBehavior = ({ usageUpdate, promptUsage }) => {
-  if (usageUpdate || !promptUsage) return standardAcpUsage({ usageUpdate, promptUsage });
+  if (usageUpdate) {
+    const context = standardAcpUsage({ usageUpdate });
+    const snapshot = antigravityTurnSnapshot(plainMetaRecord(usageUpdate._meta?.antigravity)?.turnUsage);
+    return snapshot ? { ...context, ...snapshot } : context;
+  }
+  if (!promptUsage) return null;
+  const snapshot = antigravityTurnSnapshot(promptUsage);
+  if (snapshot) return snapshot;
+  // agy 1.5.6 and 1.5.19 report prompt input without the cached part.
+  // The shared ACP reader expects inclusive input, so add it back first.
   const input = promptUsage.inputTokens;
   if (typeof input !== "number" || !Number.isFinite(input)) return readAcpPromptUsage(promptUsage);
   const cached = (promptUsage.cachedReadTokens ?? 0) + (promptUsage.cachedWriteTokens ?? 0);

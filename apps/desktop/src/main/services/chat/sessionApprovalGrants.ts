@@ -24,6 +24,7 @@ export function sessionApprovalGrantKey(request: PendingInputRequest | null | un
     return null;
   }
   if (request.source === "opencode" && typeof meta.type === "string") {
+    if (meta.persistenceSupported !== true) return null;
     // An ask that names no resource names nothing to match: no grant.
     const resources = Array.isArray(meta.resources) ? meta.resources.filter((entry): entry is string => typeof entry === "string") : [];
     if (!resources.length) return null;
