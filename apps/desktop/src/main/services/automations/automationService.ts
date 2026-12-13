@@ -1208,8 +1208,11 @@ function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: s
   const expr = cronExpr.trim();
   if (!expr || !loadNodeCron().validate(expr)) return null;
   const fields = expr.split(/\s+/);
-  if (fields.length !== 5) return null;
-  const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
+  if (fields.length !== 5 && fields.length !== 6) return null;
+  const hasSeconds = fields.length === 6;
+  const [second, minute, hour, dayOfMonth, month, dayOfWeek] = hasSeconds
+    ? fields
+    : ["0", ...fields];
   const zone = normalizeValidScheduleTimeZone(timezone);
   const formatter = zone
     ? new Intl.DateTimeFormat("en-US", {
@@ -1218,14 +1221,21 @@ function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: s
         day: "numeric",
         hour: "numeric",
         minute: "numeric",
+        second: "numeric",
         weekday: "short",
         hourCycle: "h23",
       })
     : null;
   const cursor = new Date(from.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-  for (let i = 0; i < 60 * 24 * 366; i += 1) {
+  if (hasSeconds) {
+    cursor.setMilliseconds(0);
+    cursor.setSeconds(cursor.getSeconds() + 1);
+  } else {
+    cursor.setSeconds(0, 0);
+    cursor.setMinutes(cursor.getMinutes() + 1);
+  }
+  const maxIterations = 60 * 24 * 366;
+  for (let i = 0; i < maxIterations; i += 1) {
     let curMinute: number;
     let curHour: number;
     let curDay: number;
@@ -1245,13 +1255,23 @@ function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: s
       curMonth = cursor.getMonth() + 1;
       curWeekday = cursor.getDay();
     }
-    const matches =
-      parseCronPart(minute, curMinute, 0, 59) &&
-      parseCronPart(hour, curHour, 0, 23) &&
-      parseCronPart(dayOfMonth, curDay, 1, 31) &&
-      parseCronPart(month, curMonth, 1, 12) &&
-      parseCronPart(dayOfWeek, curWeekday, 0, 7);
-    if (matches) return cursor.toISOString();
+    const minuteMatches =
+      parseCronPart(minute!, curMinute, 0, 59) &&
+      parseCronPart(hour!, curHour, 0, 23) &&
+      parseCronPart(dayOfMonth!, curDay, 1, 31) &&
+      parseCronPart(month!, curMonth, 1, 12) &&
+      parseCronPart(dayOfWeek!, curWeekday, 0, 7);
+    if (minuteMatches) {
+      if (!hasSeconds) return cursor.toISOString();
+      const startSec = cursor.getSeconds();
+      for (let sec = startSec; sec <= 59; sec += 1) {
+        if (parseCronPart(second!, sec, 0, 59)) {
+          cursor.setSeconds(sec, 0);
+          return cursor.toISOString();
+        }
+      }
+    }
+    cursor.setSeconds(0, 0);
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
   return null;

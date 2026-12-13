@@ -69,5 +69,9 @@ describe("validateAttachmentSourcePath", () => {
       expect(() => validateAttachmentSourcePath(blocked, { homeDir: home, projectRoot }))
         .toThrow(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE);
     }
+    // Even without a locally bound projectRoot (e.g. remote-bound window), any
+    // local repo's `.daex/secrets` or `.ade/secrets` directory is blocked.
+    expect(() => validateAttachmentSourcePath(projectSecret, { homeDir: home, projectRoot: null }))
+      .toThrow(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE);
   });
 });

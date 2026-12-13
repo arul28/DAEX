@@ -13353,7 +13353,7 @@ export function registerIpc({
         }
       }
       clearAllRemoteArtifactImageCaches();
-      setActiveAccountSettingsCacheOwner(null);
+      setActiveAccountSettingsCacheOwner(null, resolveMachineAdeLayout().adeDir);
       try {
         purgeClosedAccountCredentials?.();
       } catch (error) {
@@ -13399,6 +13399,15 @@ export function registerIpc({
       warn: (message, meta) => getCtx().logger.warn(message, meta),
     },
   });
+  try {
+    const initialAccountStatus = accountBridge.status();
+    setActiveAccountSettingsCacheOwner(
+      initialAccountStatus.signedIn ? (initialAccountStatus.userId ?? null) : null,
+      resolveMachineAdeLayout().adeDir,
+    );
+  } catch {
+    setActiveAccountSettingsCacheOwner(null, resolveMachineAdeLayout().adeDir);
+  }
   // A sign-out the brain handled while this app was closed: the remote recents
   // belong to machines that are no longer saved. Only while still signed out;
   // a newer sign-in keeps the recents it made.
@@ -14332,7 +14341,7 @@ export function registerIpc({
       const result = await accountBridge.pollLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
       if (result.authStatus.signedIn) {
-        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null);
+        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null, harnessPresetsAdeDir);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
         cloudAccountChanged();
       }
@@ -14374,7 +14383,7 @@ export function registerIpc({
       const result = await accountBridge.pollDeviceLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
       if (result.authStatus.signedIn) {
-        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null);
+        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null, harnessPresetsAdeDir);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
         cloudAccountChanged();
       }
@@ -14395,7 +14404,7 @@ export function registerIpc({
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
-    setActiveAccountSettingsCacheOwner(null);
+    setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
     clearComposioActiveCache(harnessPresetsAdeDir);
     productAnalyticsService?.resetAccountIdentity();
     cloudAccountChanged();
@@ -14407,7 +14416,7 @@ export function registerIpc({
   handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
     const status = await accountBridge.deleteAccount();
     clearAllRemoteArtifactImageCaches();
-    setActiveAccountSettingsCacheOwner(null);
+    setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
     clearComposioActiveCache(harnessPresetsAdeDir);
     productAnalyticsService?.resetAccountIdentity();
     cloudAccountChanged();

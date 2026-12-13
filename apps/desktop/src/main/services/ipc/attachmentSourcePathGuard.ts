@@ -122,6 +122,13 @@ export function validateAttachmentSourcePath(
   if (!stat.isFile()) {
     throw new AdeExpectedError(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE, "user");
   }
+  const segments = canonical.split(/[/\\]+/).filter(Boolean).map((segment) => segment.toLowerCase());
+  const adeDirLower = new Set(ADE_DIR_NAMES.map((name) => name.toLowerCase()));
+  for (let i = 0; i + 1 < segments.length; i += 1) {
+    if (adeDirLower.has(segments[i]!) && segments[i + 1] === "secrets") {
+      throw new AdeExpectedError(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE, "user");
+    }
+  }
   const deniedRoots = sensitiveAttachmentDenyRoots(options);
   for (const denied of deniedRoots) {
     if (isPathInside(canonical, denied)) {

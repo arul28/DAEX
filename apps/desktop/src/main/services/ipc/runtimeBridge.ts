@@ -2222,6 +2222,9 @@ export function registerRuntimeBridge({
       const filename = typeof arg?.filename === "string" ? arg.filename.trim() : "";
       if (!id) throw new Error("Remote target id is required.");
       if (!projectId) throw new Error("Remote project is required.");
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const localBinding = getWindowSession?.(windowId)?.binding;
+      const localProjectRoot = localBinding?.kind === "local" ? localBinding.rootPath ?? null : null;
       const target = await targetForAction(id, "chat", "saveTempAttachment");
       if (arg && "data" in arg && typeof arg.data === "string" && arg.data) {
         return await remoteConnectionService.uploadChatAttachmentBytes({
@@ -2237,9 +2240,6 @@ export function registerRuntimeBridge({
         ? arg.sourcePath.trim()
         : "";
       if (!rawSourcePath) throw new Error("Attachment source path is required.");
-      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
-      const localBinding = getWindowSession?.(windowId)?.binding;
-      const localProjectRoot = localBinding?.kind === "local" ? localBinding.rootPath ?? null : null;
       const sourcePath = validateAttachmentSourcePath(rawSourcePath, { projectRoot: localProjectRoot });
       return await remoteConnectionService.uploadChatAttachment({
         targetId: target.id,

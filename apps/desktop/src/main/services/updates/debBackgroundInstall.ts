@@ -31,8 +31,15 @@ function failedBeforeDpkgRan(error: unknown): boolean {
 // failed update as installed.
 function isDpkgDependencyError(error: unknown): boolean {
   if (!(error instanceof DebInstallCommandError)) return false;
-  if (failedBeforeDpkgRan(error)) return false;
-  return /dependency problems|pre-dependency problem|unmet dependencies/i.test(error.stderr);
+  if (failedBeforeDpkgRan(error) || error.exitCode === 2) return false;
+  const output = error.stderr;
+  if (/not a debian format archive|cannot access archive|unable to lock|is locked by another process/i.test(output)) {
+    return false;
+  }
+  // Match canonical English dependency errors (with LC_ALL=C) as well as
+  // untranslated Debian control field / flag tokens emitted even on localized
+  // desktops where pkexec strips locale env vars.
+  return /dependency problems|pre-dependency problem|unmet dependencies|\b(?:Pre-)?Depends:|--configure/i.test(output);
 }
 
 function validateDebInstallerPath(installerPath: string): string {
@@ -142,12 +149,16 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
     updater._logger.info(`Executing: ${cmd} with args: ${args}`);
     return new Promise<void>((resolve, reject) => {
       const child = spawn(cmd, args, {
-        env: { ...process.env, ...env },
+        env: { ...process.env, LC_ALL: "C", LANG: "C", ...env },
         shell: false,
-        stdio: ["ignore", "ignore", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
+      let stdout = "";
       let stderr = "";
+      child.stdout?.on("data", (chunk) => {
+        stdout += String(chunk);
+      });
       child.stderr?.on("data", (chunk) => {
         stderr += String(chunk);
       });
@@ -157,8 +168,9 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
           resolve();
           return;
         }
-        updater._logger.error(stderr);
-        reject(new DebInstallCommandError(cmd, status, stderr));
+        const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+        updater._logger.error(combined);
+        reject(new DebInstallCommandError(cmd, status, combined));
       });
     });
   };

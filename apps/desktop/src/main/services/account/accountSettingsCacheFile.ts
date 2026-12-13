@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
+const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
 /**
  * The on-disk name of the settings cache's row map.
  *
@@ -38,10 +39,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 let activeAccountSettingsCacheOwner: string | null | undefined = undefined;
 
-export function setActiveAccountSettingsCacheOwner(accountUserId: string | null | undefined): void {
-  activeAccountSettingsCacheOwner = accountUserId === undefined
+function readPersistedAccountSettingsOwner(adeHome: string): string | null | undefined {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(adeHome, ACCOUNT_SETTINGS_OWNER_FILE), "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || !("accountUserId" in parsed)) return undefined;
+    return typeof parsed.accountUserId === "string" && parsed.accountUserId.trim()
+      ? parsed.accountUserId.trim()
+      : null;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setActiveAccountSettingsCacheOwner(
+  accountUserId: string | null | undefined,
+  adeHome?: string | null,
+): void {
+  const normalized = accountUserId === undefined
     ? undefined
     : (typeof accountUserId === "string" && accountUserId.trim() ? accountUserId.trim() : null);
+  activeAccountSettingsCacheOwner = normalized;
+  if (adeHome && normalized !== undefined) {
+    try {
+      const target = path.join(adeHome, ACCOUNT_SETTINGS_OWNER_FILE);
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.mkdirSync(adeHome, { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, accountUserId: normalized }), { mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch {
+      // Best-effort cross-process marker; in-process isolation remains active.
+    }
+  }
 }
 
 /**
@@ -74,7 +108,11 @@ export function readAccountSettingsCache(adeHome: string, accountUserId?: string
   const cachedOwner = typeof parsed.accountUserId === "string" && parsed.accountUserId.trim()
     ? parsed.accountUserId.trim()
     : null;
-  const expectedOwner = accountUserId !== undefined ? accountUserId : activeAccountSettingsCacheOwner;
+  const expectedOwner = accountUserId !== undefined
+    ? accountUserId
+    : (activeAccountSettingsCacheOwner !== undefined
+      ? activeAccountSettingsCacheOwner
+      : readPersistedAccountSettingsOwner(adeHome));
   if (expectedOwner !== undefined) {
     if (expectedOwner === null) {
       // Signed out: never serve settings owned by a signed-in account.

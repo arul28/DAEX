@@ -9687,23 +9687,27 @@ async function runTool(args: {
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "click requires numeric x and y coordinates.");
       }
-      await runLocalCommand("swift", [
-        "-e",
+      await runLocalCommand(
+        "swift",
         [
-          "import CoreGraphics",
-          "let x = Double(CommandLine.arguments[1]) ?? 0",
-          "let y = Double(CommandLine.arguments[2]) ?? 0",
-          "let point = CGPoint(x: x, y: y)",
-          "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
-          "move.post(tap: .cghidEventTap)",
-          "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
-          "down.post(tap: .cghidEventTap)",
-          "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
-          "up.post(tap: .cghidEventTap)",
-        ].join("\n"),
-        String(x),
-        String(y),
-      ]);
+          "-e",
+          [
+            "import CoreGraphics",
+            "let x = Double(CommandLine.arguments[1]) ?? 0",
+            "let y = Double(CommandLine.arguments[2]) ?? 0",
+            "let point = CGPoint(x: x, y: y)",
+            "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
+            "move.post(tap: .cghidEventTap)",
+            "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
+            "down.post(tap: .cghidEventTap)",
+            "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
+            "up.post(tap: .cghidEventTap)",
+          ].join("\n"),
+          String(x),
+          String(y),
+        ],
+        { timeoutMs: 60_000 },
+      );
       return { action, x, y, app };
     }
     if (action === "type") {
