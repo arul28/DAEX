@@ -99,23 +99,29 @@ export async function accountOverReportLimit(db: D1Database, appId: string, acco
 }
 
 /**
- * Whether `ringName` serves `version` on `platform`: its full-update pin or
- * its layer offer, exact platform or `*`. A ring that pins nothing for the
- * platform falls back to `default`, as `/updates/feed` does.
+ * Whether `ringName` serves `version` on `platform`, resolved like
+ * `/updates/feed`: the ring's exact-platform pin, else its `*` pin, else the
+ * same in `default`; the pin's full-update version or its layer offer.
+ * `"upstream"` when neither ring pins the platform (the upstream feed serves
+ * it; the caller compares with that feed's version).
  */
 export async function versionServedToRing(
   db: D1Database,
   args: { appId: string; track: UpdateTrack; ringName: string; platform: string; version: string },
-): Promise<boolean> {
+): Promise<boolean | "upstream"> {
   const rows = (await db.prepare(`
-    select ring_name, target_version, json_extract(layer_offer_json, '$.version') as offer_version
+    select ring_name, platform, target_version, json_extract(layer_offer_json, '$.version') as offer_version
       from update_rings
      where app_id = ? and track = ? and ring_name in (?, 'default') and platform in (?, '*')
   `).bind(args.appId, args.track, args.ringName, args.platform)
-    .all<{ ring_name: string; target_version: string; offer_version: string | null }>()).results ?? [];
-  const own = rows.filter((row) => row.ring_name === args.ringName);
-  const serving = own.length > 0 ? own : rows.filter((row) => row.ring_name === "default");
-  return serving.some((row) => row.target_version === args.version || row.offer_version === args.version);
+    .all<{ ring_name: string; platform: string; target_version: string; offer_version: string | null }>()).results ?? [];
+  const pick = (ring: string) => {
+    const own = rows.filter((row) => row.ring_name === ring);
+    return own.find((row) => row.platform === args.platform) ?? own[0] ?? null;
+  };
+  const pin = pick(args.ringName) ?? pick("default");
+  if (!pin) return "upstream";
+  return pin.target_version === args.version || pin.offer_version === args.version;
 }
 
 /**
@@ -284,8 +290,8 @@ export async function readVersionHealth(
 
 /**
  * Deletes up to `PRUNE_BATCH` reports not touched for
- * `UPDATE_HEALTH_RETENTION_MS`, and auto-brake ledger rows as old: a ledger
- * count must not outlive the check-ins it counted.
+ * `UPDATE_HEALTH_RETENTION_MS`, and auto-brake ledger rows as old whose
+ * check-ins are all gone.
  */
 export async function pruneHealthReports(db: D1Database, now: number): Promise<number> {
   const cutoff = now - UPDATE_HEALTH_RETENTION_MS;
@@ -294,9 +300,18 @@ export async function pruneHealthReports(db: D1Database, now: number): Promise<n
       delete from update_health_reports
        where rowid in (select rowid from update_health_reports where updated_at < ? limit ${PRUNE_BATCH})
     `).bind(cutoff),
+    // A ledger row goes once the check-ins it counted are gone, never before.
     db.prepare(`
       delete from update_auto_brakes
-       where rowid in (select rowid from update_auto_brakes where braked_at < ? limit ${PRUNE_BATCH})
+       where rowid in (
+         select b.rowid from update_auto_brakes b
+          where b.braked_at < ?
+            and not exists (
+              select 1 from update_health_reports h
+               where h.app_id = b.app_id and h.track = b.track and h.version = b.version and h.platform = b.platform
+            )
+          limit ${PRUNE_BATCH}
+       )
     `).bind(cutoff),
   ]);
   return reports?.meta?.changes ?? 0;

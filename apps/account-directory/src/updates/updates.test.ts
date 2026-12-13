@@ -1121,7 +1121,8 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     return handleUpdatesRequest(
       new Request("https://account.ade-app.dev/updates/health", { method: "POST", headers, body: JSON.stringify(body) }),
       h.env,
-      daexUpdatesOptions(h.env, { now }),
+      // Tests never read GitHub: an upstream-fed check-in sees no upstream version.
+      daexUpdatesOptions(h.env, { now, resolveUpstreamVersion: async () => null }),
     );
   }
 

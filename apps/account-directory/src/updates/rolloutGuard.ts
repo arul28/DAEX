@@ -30,6 +30,7 @@ import {
 } from "./healthReports";
 import { listUpdateRings, promoteRing, type RingSummary } from "./rolloutRings";
 import {
+  ALL_PLATFORMS,
   DEFAULT_APP_ID,
   DEFAULT_RING_NAME,
   type RevokedRelease,
@@ -117,13 +118,20 @@ async function claimAndRevoke(db: D1Database, entry: LedgerEntry): Promise<boole
  * fails rather than counting failures that arrived while it was revoked.
  */
 async function syncLedgerCount(db: D1Database, entry: LedgerEntry): Promise<void> {
+  // Only while still revoked: a count raised after the owner lifted it would swallow a new failure.
   await db.prepare(`
     update update_auto_brakes set failed_count = ?, total_count = ?
      where app_id = ? and track = ? and version = ? and platform = ? and failed_count < ?
+       and exists (
+         select 1 from revoked_releases r
+          where r.app_id = update_auto_brakes.app_id and r.version = update_auto_brakes.version
+            and r.platform in (update_auto_brakes.platform, '*')
+       )
   `).bind(entry.failing, entry.total, entry.appId, entry.track, entry.version, entry.platform, entry.failing).run();
 }
 
-/** Prefix of the ledger row recorded for an owner's own revocation (not an auto-brake alert). */
+/** Reason prefixes: a revocation the brake made, and an owner's own revocation it only recorded. */
+const AUTO_BRAKE_PREFIX = "auto_brake:";
 const OWNER_REVOKED_PREFIX = "owner_revoked:";
 
 /** Revocations the brake made, newest first (owner `status`); owner revocations it only recorded are left out. */
@@ -135,10 +143,10 @@ export async function listAutoBrakes(db: D1Database, appId = DEFAULT_APP_ID, lim
               where r.app_id = b.app_id and r.version = b.version and r.platform in (b.platform, '*')
            ) as still_revoked
       from update_auto_brakes b
-     where b.app_id = ? and b.reason like 'auto_brake:%'
+     where b.app_id = ? and b.reason like ?
      order by b.braked_at desc
      limit ?
-  `).bind(appId, limit).all<{
+  `).bind(appId, `${AUTO_BRAKE_PREFIX}%`, limit).all<{
     app_id: string;
     track: UpdateTrack;
     version: string;
@@ -197,7 +205,7 @@ export type PlatformBrakeEvaluation = {
 };
 
 export function autoBrakeReason(failingAccounts: number, accounts: number, platform: string): string {
-  return `auto_brake:${failingAccounts}/${accounts}_failed_on_${platform}`;
+  return `${AUTO_BRAKE_PREFIX}${failingAccounts}/${accounts}_failed_on_${platform}`;
 }
 
 /**
@@ -228,7 +236,9 @@ export function classifyBrake(args: {
   apply: boolean;
 }): { status: BrakeStatus; write: "none" | "trip" | "record" | "sync" } {
   const { trips, revocation, ledgerCount, apply } = args;
-  if (ledgerCount !== undefined && revocation) return { status: "braked", write: apply && trips ? "sync" : "none" };
+  if (ledgerCount !== undefined && revocation) {
+    return { status: "braked", write: apply && args.failingAccounts > ledgerCount ? "sync" : "none" };
+  }
   if (!trips) return { status: "ok", write: "none" };
   if (revocation) return { status: "already_revoked", write: apply ? "record" : "none" };
   if (ledgerCount !== undefined && args.failingAccounts <= ledgerCount) return { status: "held_by_owner", write: "none" };
@@ -252,6 +262,8 @@ export async function evaluateAutoBrake(
     now: number;
     policy?: RolloutPolicy;
     summary?: VersionHealthSummary;
+    /** Versions pinned on the track (`pinnedVersions`), when the caller already read them. */
+    pinned?: readonly string[];
     hooks?: UpdatesTelemetryHooks;
   },
 ): Promise<PlatformBrakeEvaluation[]> {
@@ -260,14 +272,10 @@ export async function evaluateAutoBrake(
   const summary = args.summary ?? await readVersionHealth(db, { appId, track, version });
   const platforms = Object.keys(summary.byPlatform).filter((platform) => !args.platform || platform === args.platform).sort();
   if (platforms.length === 0) return [];
-  const [revokedList, ledger, pinnedRow] = await Promise.all([
+  const [revokedList, ledger, pinned] = await Promise.all([
     listRevokedReleases(db, appId),
     readBrakeLedger(db, appId, track, version),
-    db.prepare(`
-      select 1 as found from update_rings
-       where app_id = ? and track = ? and (target_version = ? or json_extract(layer_offer_json, '$.version') = ?)
-       limit 1
-    `).bind(appId, track, version, version).first<{ found: number }>(),
+    args.pinned ?? pinnedVersions(db, appId, track),
   ]);
   const apply = args.apply && policy.autoBrakeEnabled;
 
@@ -285,7 +293,7 @@ export async function evaluateAutoBrake(
       revocation,
       ledgerCount: ledger.get(platform),
       failingAccounts: accounts.failingAccounts,
-      pinned: pinnedRow != null,
+      pinned: pinned.includes(version),
       apply,
     });
     const base = {
@@ -404,8 +412,9 @@ async function evaluateStage(
   const target = rings.filter((row) => row.ringName === toRing);
   const targetPlatforms = new Set(target.map((row) => row.platform));
   // `default` keeps the platforms it pins: a platform it leaves to the
-  // upstream feed is not moved off it by a promotion.
-  const source = toRing === DEFAULT_RING_NAME ? allSource.filter((row) => targetPlatforms.has(row.platform)) : allSource;
+  // upstream feed is not moved off it by a promotion. A `*` pin covers all.
+  const keepsAll = toRing !== DEFAULT_RING_NAME || targetPlatforms.has(ALL_PLATFORMS);
+  const source = keepsAll ? allSource : allSource.filter((row) => targetPlatforms.has(row.platform));
   const targetVersion = highestVersion(target);
   const result: PromotionStageEvaluation = {
     fromRing,
@@ -426,7 +435,8 @@ async function evaluateStage(
     return result;
   }
   if (source.length === 0) {
-    result.blockers.push("default_unpinned");
+    // `default` pins nothing, or only platforms the source does not pin (e.g. the source pins only `*`).
+    result.blockers.push(target.length === 0 ? "default_unpinned" : "platform_mismatch");
     return result;
   }
   const sourceVersion = source[0]!.targetVersion;
@@ -553,10 +563,10 @@ export async function evaluateRollouts(
   const { appId, track, now } = args;
   const apply = !args.dryRun;
   const policy = await getRolloutPolicy(db, appId, track);
-  const versions = await pinnedVersions(db, appId, track);
+  const pinned = await pinnedVersions(db, appId, track);
   const brakes: PlatformBrakeEvaluation[] = [];
-  for (const version of versions) {
-    brakes.push(...await evaluateAutoBrake(db, { appId, track, version, apply, now, policy, hooks: args.hooks }));
+  for (const version of pinned) {
+    brakes.push(...await evaluateAutoBrake(db, { appId, track, version, apply, now, policy, pinned, hooks: args.hooks }));
   }
   const promotions = await evaluateAutoPromotion(db, { appId, track, apply, now, policy, hooks: args.hooks });
   return { appId, track, dryRun: args.dryRun, policy, brakes, promotions };
@@ -575,16 +585,12 @@ export async function buildHealthReport(
 ): Promise<{ appId: string; track: UpdateTrack; policy: RolloutPolicy; versions: VersionHealthReport[]; promotions: PromotionStageEvaluation[] }> {
   const { appId, track, now } = args;
   const policy = await getRolloutPolicy(db, appId, track);
-  let versions: string[];
-  if (args.version) {
-    versions = [args.version];
-  } else {
-    versions = await pinnedVersions(db, appId, track);
-  }
+  const pinned = await pinnedVersions(db, appId, track);
+  const versions = args.version ? [args.version] : pinned;
   const reports: VersionHealthReport[] = [];
   for (const version of versions) {
     const summary = await readVersionHealth(db, { appId, track, version });
-    const brakes = await evaluateAutoBrake(db, { appId, track, version, apply: false, now, policy, summary });
+    const brakes = await evaluateAutoBrake(db, { appId, track, version, apply: false, now, policy, summary, pinned });
     reports.push({ ...summary, brakes });
   }
   const promotions = await evaluateAutoPromotion(db, { appId, track, apply: false, now, policy });

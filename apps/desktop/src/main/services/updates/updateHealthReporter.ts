@@ -8,7 +8,7 @@ import {
   type TrafficCopUpdateHealthReport,
 } from "../../../shared/trafficCopClient";
 import type { AutoUpdateSnapshot, UpdateTransactionResult } from "../../../shared/types";
-import { updateTrackOfVersion } from "../../../shared/updateTrack";
+import { SEMVER_RE, updateTrackOfVersion } from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
 import { writeFileAtomic } from "../state/durableFile";
 
@@ -117,8 +117,6 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
   };
 }
 
-const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-
 /** Matches the server's check-in retention: older crash-referee quarantines are not reported. */
 const QUARANTINE_REPORT_WINDOW_MS = 30 * 24 * 60 * 60_000;
 
@@ -144,7 +142,7 @@ export function collectLaunchHealthReports(args: {
   for (const entry of args.quarantined) {
     if (args.now - entry.quarantinedAtMs > QUARANTINE_REPORT_WINDOW_MS) continue;
     // A layer's quarantine key (`<shell>#<layerId>`) is no release version; the server would refuse it for good.
-    if (!RELEASE_VERSION_PATTERN.test(entry.version)) continue;
+    if (!SEMVER_RE.test(entry.version)) continue;
     reports.push({
       version: entry.version,
       track: updateTrackOfVersion(entry.version),

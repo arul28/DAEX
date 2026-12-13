@@ -88,6 +88,12 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    * counts. Absent: any machine key of an authenticated account is accepted.
    */
   verifyMachine?: (userId: string, machineKey: string) => Promise<boolean>;
+  /**
+   * Host callback naming the version the upstream feed serves on `track`, for
+   * a check-in from a machine its ring and `default` leave to that feed.
+   * Absent or null: such check-ins do not count toward shared decisions.
+   */
+  resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
 };
 
 const UPSTREAM_TIMEOUT_MS = 8_000;
@@ -771,7 +777,10 @@ async function handleHealthReportRequest(
     if (await accountOverReportLimit(env.DB, input.appId, accountHash, now)) {
       return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
     }
-    const inAudience = await versionServedToRing(env.DB, { ...input, ringName });
+    const served = await versionServedToRing(env.DB, { ...input, ringName });
+    const inAudience = served === "upstream"
+      ? (await options.resolveUpstreamVersion?.(input.appId, input.track)) === input.version
+      : served;
     const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
     // Only a machine newly turning failing can move the brake's counts.
     if (stored.newFailure) {

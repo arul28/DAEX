@@ -363,7 +363,7 @@ function onOff(raw, flag) {
 }
 
 function toMs(raw, flag) {
-  const hours = Number(raw);
+  const hours = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
   // The server checks milliseconds; say what is wrong in the hours the flag takes.
   if (!Number.isFinite(hours) || hours < 0) throw new Error(`--${flag} must be a number of hours.`);
   return Math.round(hours * 60 * 60 * 1000);

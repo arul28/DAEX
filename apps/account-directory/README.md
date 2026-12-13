@@ -459,10 +459,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `(app, account, machine key)` made on the server, and `ring_name` is the
     account's ring read on the server. Only machines the version was served
     to (`in_audience`: their ring's full-update pin or layer offer, or
-    `default`'s when the ring pins nothing for the platform) drive the brake
-    and promotion; others show as `outsideAudience`. A crash-looping machine
-    counts once. A
-    failure sticks over a later `healthy` (which only sets `recovered`).
+    `default`'s when the ring pins nothing for the platform; when neither
+    pins it, the version GitHub currently serves on that track) drive the
+    brake and promotion; others show as `outsideAudience`. A crash-looping machine
+    counts once. A failure sticks over a later `healthy` (which only sets `recovered`).
     `failure_reason` is a closed slug (anything else is stored as `other`);
     the wire lists live in `apps/desktop/src/shared/updateHealth.ts`. The
     version must belong to the reported track. The host only counts machines

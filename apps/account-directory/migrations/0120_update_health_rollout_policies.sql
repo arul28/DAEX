@@ -6,14 +6,16 @@
 -- by the server; no raw machine key, hostname or path is stored.
 -- `account_hash` (SHA-256 of app and account) lets the auto-brake count
 -- distinct accounts and caps how many rows one account touches an hour. A
--- machine that crash-loops still counts once. A failure (`rolled_back` / `failed`)
--- sticks over a later `healthy`, which only sets `recovered = 1`, so a bad
+-- machine that crash-loops still counts once. A failure (`rolled_back` /
+-- `failed`) sticks over a later `healthy`, which only sets `recovered = 1`, so a bad
 -- release is never masked by a retry. `ring_name` is the account's ring when
 -- it reported (read on the server, never from the client). `in_audience` = 1
 -- when that ring (or `default`, when the ring pins nothing for the platform)
--- serves the version as its full-update pin or layer offer; only those rows
+-- serves the version as its full-update pin or layer offer (or, when neither
+-- pins the platform, the upstream feed serves it); only those rows
 -- drive the auto-brake and promotion, so nobody can report on a release they
--- were never offered. Once 1 it stays 1. `failure_reason` is a closed slug. Rows past 30 days are pruned by the minute cron.
+-- were never offered. Once 1 it stays 1. `failure_reason` is a closed slug.
+-- Rows past 30 days are pruned by the minute cron.
 --
 -- update_rollout_policies: per (app, track) switches and thresholds. No row
 -- means the defaults below: observe-only (nothing is revoked or promoted;

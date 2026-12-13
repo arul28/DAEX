@@ -10,6 +10,7 @@
 import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
 import { reportCloudFailure } from "./cloud/store";
+import { readPublicLatestReleases } from "./latestReleases";
 import type { UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
 
@@ -66,6 +67,15 @@ export function daexUpdatesOptions(
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
     verifyMachine: (userId, machineKey) => daexMachineRegistered(env.DB, userId, machineKey),
+    resolveUpstreamVersion: async (appId, track) => {
+      if (appId !== DEFAULT_APP_ID) return null;
+      try {
+        return (await readPublicLatestReleases())[track] ?? null;
+      } catch (error) {
+        reportCloudFailure("updates.upstream_version_failed", { code: error instanceof Error ? error.name : "read_error" }, "updates");
+        return null;
+      }
+    },
     onFailure: (event, meta) => reportCloudFailure(event, meta, "updates"),
     onControlEvent: (userId: string | null, event: UpdateControlEvent, key: string, now: number) =>
       captureUpdateControl(env, waitUntil, userId, event, key, now),
