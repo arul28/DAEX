@@ -32,6 +32,7 @@ import {
   reportDroppedRecords,
   type ChangedProjectId,
   type DroppedProjectRecord,
+  wasRemovedFromRegistry,
 } from "./projectRegistryJournal";
 import { assertDevTestMachineMayOpenProject } from "../sync/devTestMachine";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -487,8 +488,8 @@ export class ProjectRegistry {
    * (`~/.ade` beside `~/.daex`, or the Alpha pair), when both are real
    * folders: a move that failed (Windows: a file open inside) left the
    * person's list in one while a build since read and wrote the other. Null
-   * when the folder is in neither, so a folder no person added stays refused.
-   * Read only: that file is never changed.
+   * when the folder is in neither (a folder no person added stays refused) or
+   * was removed from this list since. Read only: that file is never changed.
    */
   findInSiblingHomeRegistry(rootPath: string): ProjectRegistrationIntent | null {
     const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
@@ -498,12 +499,18 @@ export class ProjectRegistry {
     let records: unknown;
     try {
       records = (JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as { projects?: unknown }).projects;
-    } catch {
+    } catch (error) {
+      // No list there is the usual case; an unreadable one is worth knowing about.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        forwardLogToSentry("warn", "project_registry.sibling_list_unreadable", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+      }
       return null;
     }
     if (!Array.isArray(records)) return null;
     const normalized = normalizeRoot(rootPath);
     if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) return null;
+    // Removed from this list on purpose: the stale copy does not bring it back.
+    if (wasRemovedFromRegistry(this.layout.projectsPath, deriveProjectId(normalized))) return null;
     for (const value of records) {
       const stored = value && typeof value === "object" ? value as Record<string, unknown> : null;
       if (typeof stored?.rootPath !== "string" || normalizeRoot(stored.rootPath) !== normalized) continue;

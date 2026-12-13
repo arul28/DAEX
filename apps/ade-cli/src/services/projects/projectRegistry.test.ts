@@ -56,6 +56,9 @@ describe("ProjectRegistry", () => {
     expect(current.findByRootPath(added)).toBeNull();
     expect(current.findInSiblingHomeRegistry(added)).toEqual({ catalogVisibility: "recent", registrationSource: "cli-explicit" });
     expect(current.findInSiblingHomeRegistry(never)).toBeNull();
+    // Removed from this list on purpose: the stale copy does not bring it back.
+    current.remove(current.add(added).projectId);
+    expect(current.findInSiblingHomeRegistry(added)).toBeNull();
     // Once `.ade` is the link to `.daex` there is one list, not two.
     fs.rmSync(legacyHome, { recursive: true });
     createTestDirectoryLink(currentHome, legacyHome);
