@@ -67,6 +67,7 @@ jobs:
           - { item: pi, kind: tool }
           - { item: copilot-cli, kind: tool }
           - { item: cursor-cli, kind: tool }
+          - { item: ffmpeg, kind: tool }
           - { item: node, kind: tool }
           - { item: asc, kind: tool }
           - { item: expo-skills, kind: skills-repo }
@@ -255,12 +256,13 @@ jobs:
           gh workflow run ci.yml --ref "${BRANCH}"
 
   retire-dependabot:
-    # Dependabot watched these SDKs until .github/dependabot.yml was removed;
-    # its version PRs from then are stale. A workflow cannot tell a security
-    # update from a version update, so only PRs opened before the cutoff (when
-    # it still opened version PRs) are closed; any later one is a security
-    # update and stays open. `@github/copilot-sdk` stays listed after the move
-    # to `@microsoft/copilot-sdk`: its old PRs are the stale ones.
+    # Dependabot previously watched these SDKs before .github/dependabot.yml
+    # excluded them in favor of this workflow; its older version PRs from then
+    # are stale. A workflow cannot tell a security update from a version update,
+    # so only PRs opened before the cutoff (when it still opened version PRs)
+    # are closed; any later one is a security update and stays open.
+    # `@github/copilot-sdk` stays listed after the move to
+    # `@microsoft/copilot-sdk`: its old PRs are the stale ones.
     name: close old Dependabot SDK PRs
     runs-on: ubuntu-latest
     timeout-minutes: 5
