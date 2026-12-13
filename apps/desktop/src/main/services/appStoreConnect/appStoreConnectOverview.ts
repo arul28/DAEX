@@ -143,9 +143,11 @@ export function createAppStoreConnectOverview(deps: AppStoreConnectOverviewDeps)
         return { entries: [] };
       }
       try {
-        const entries = parseAscActivityLines(await fs.promises.readFile(file, "utf8"));
-        // Lines from before teams were recorded show on every team's page.
-        return { entries: entries.filter((entry) => !entry.team || entry.team === issuer) };
+        // The rotated file first, so the newest lines come last.
+        const older = await fs.promises.readFile(`${file}.1`, "utf8").catch(() => "");
+        // Only this team's work (another DAEX account on this computer, or
+        // another team, never sees it), and the newest of those.
+        return { entries: parseAscActivityLines(older + (await fs.promises.readFile(file, "utf8")), 30, (entry) => entry.team === issuer) };
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
           deps.warn("app_store_connect.activity_read_failed", { message: error instanceof Error ? error.message : String(error) });

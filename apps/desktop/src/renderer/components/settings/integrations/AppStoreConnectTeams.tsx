@@ -47,6 +47,7 @@ export function AppStoreConnectConnectFlow({
   run,
   onConnected,
   onKeySaved,
+  onModeChange,
 }: {
   api: AppStoreConnectApi;
   addTeam: boolean;
@@ -59,9 +60,15 @@ export function AppStoreConnectConnectFlow({
   onConnected: (status: AppStoreConnectStatus) => void;
   /** A `.p8` key was saved (`run` already showed the status and the toast). */
   onKeySaved?: () => void;
+  /** The person switched between Apple ID sign-in and a `.p8` key. */
+  onModeChange?: (mode: "appleId" | "key") => void;
 }) {
   const canAppleId = Boolean(api.appleIdStart);
-  const [manualOpen, setManualOpen] = useState(!canAppleId);
+  const [manualOpen, setManualOpenState] = useState(!canAppleId);
+  const setManualOpen = (open: boolean) => {
+    setManualOpenState(open);
+    onModeChange?.(open ? "key" : "appleId");
+  };
   const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
   const [pendingCancels, setPendingCancels] = useState(0);
   const [signingIn, setSigningIn] = useState(false);
@@ -199,6 +206,7 @@ export function AppStoreConnectTeamsCard({ api, teams, busy, run, onConnected }:
   onConnected: (status: AppStoreConnectStatus) => void;
 }) {
   const [adding, setAdding] = useState<AddTeam | null>(null);
+  const [withKey, setWithKey] = useState(false);
   // Each "Add a team" open asks once; an answer for an earlier open is dropped.
   const openToken = useRef(0);
   const multiTeam = teams.length > 1;
@@ -219,6 +227,7 @@ export function AppStoreConnectTeamsCard({ api, teams, busy, run, onConnected }:
   const close = () => {
     openToken.current += 1;
     setAdding(null);
+    setWithKey(false);
   };
 
   const warm = adding?.warm.state === "ready" ? adding.warm.snapshot : null;
@@ -247,13 +256,13 @@ export function AppStoreConnectTeamsCard({ api, teams, busy, run, onConnected }:
             <div>
               <b>Add a team</b>
               <span>
-                {adding.warm.state === "checking"
-                  ? "Checking your Apple sign-in…"
-                  : resume
-                    ? "You're still signed in to Apple, so just pick the team."
-                    : api.appleIdStart
-                      ? "Apple ends each sign-in after a few minutes, so sign in once more to pick another team."
-                      : "Connect another team with its .p8 key."}
+                {withKey || !api.appleIdStart
+                  ? "Connect another team with its .p8 key."
+                  : adding.warm.state === "checking"
+                    ? "Checking your Apple sign-in…"
+                    : resume
+                      ? "You're still signed in to Apple, so just pick the team."
+                      : "Apple ends each sign-in after a few minutes, so sign in once more to pick another team."}
               </span>
             </div>
             <button type="button" className="ade-modern-btn" data-size="sm" data-variant="ghost" disabled={busy === "connect"} onClick={close}>
@@ -276,6 +285,7 @@ export function AppStoreConnectTeamsCard({ api, teams, busy, run, onConnected }:
                 onConnected(status);
               }}
               onKeySaved={close}
+              onModeChange={(mode) => setWithKey(mode === "key")}
             />
           )}
         </div>

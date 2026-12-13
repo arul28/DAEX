@@ -1811,7 +1811,10 @@ struct SettingsAppStoreConnectCard: View {
       } else if appStore == .couldNotCheck {
         SettingsInlineNotice(message: "Couldn't check App Store Connect on \(machine).", actionTitle: "Retry", action: {
           appStore = .checking
-          Task { await loadAppStore() }
+          Task {
+            await loadAppStore()
+            if appStoreStatus?.connected == true { await loadApps() }
+          }
         })
       } else if let status = appStoreStatus, status.connected {
         let primaryTitle = trimmedNonEmpty(status.teamName)
@@ -1914,7 +1917,7 @@ struct SettingsAppStoreConnectCard: View {
       guard connected else { resetAppStoreForm(); return }
       if let previewStatus {
         applyAppStore(previewStatus)
-        apps = .loaded(previewApps.map(\.0), teamName: previewStatus.teamName)
+        apps = .loaded(previewApps.map(\.0), team: (id: nil, name: previewStatus.teamName))
         appStatuses = Dictionary(uniqueKeysWithValues: previewApps.map { ($0.0.id, $0.1) })
         appsAsked = Set(previewApps.map(\.0.id))
       } else {
@@ -1927,7 +1930,15 @@ struct SettingsAppStoreConnectCard: View {
   /// The team's apps on the connected computer: nothing asked yet, asking, failed, or the list.
   enum AppsLoad: Equatable {
     case idle, loading, failed
-    case loaded([SettingsAppStoreConnectApps.App], teamName: String?)
+    case loaded([SettingsAppStoreConnectApps.App], team: (id: String?, name: String?))
+
+    static func == (lhs: AppsLoad, rhs: AppsLoad) -> Bool {
+      switch (lhs, rhs) {
+      case (.idle, .idle), (.loading, .loading), (.failed, .failed): return true
+      case let (.loaded(a, ta), .loaded(b, tb)): return a == b && ta.id == tb.id && ta.name == tb.name
+      default: return false
+      }
+    }
   }
 
   /// One row per app in the team: where it stands with Apple, and Apple's next step when there is one.
@@ -1944,14 +1955,20 @@ struct SettingsAppStoreConnectCard: View {
         })
       case .loaded(let list, _) where list.isEmpty:
         SettingsIconRow("No apps in this team yet", hint: "Create one in App Store Connect, or ask an agent to set up your app.", symbol: "square.grid.2x2", tint: .slate)
-      case .loaded(let list, let teamName):
-        Text(teamName.map { "Apps in \($0)" } ?? "Your apps")
-          .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.top, 12)
-          .padding(.bottom, 2)
+      case .loaded(let list, let team):
+        HStack {
+          Text(team.name.map { "Apps in \($0)" } ?? "Your apps")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+          Spacer()
+          // Asks Apple again, for a row that couldn't check or an old answer.
+          Button("Refresh") { Task { await loadApps() } }
+            .font(.footnote.weight(.semibold))
+            .disabled(previewStatus != nil || appsAsked.count < list.count)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
         ForEach(list) { app in
           SettingsIconRow(app.name, hint: appHint(app.id), symbol: "app.badge", tint: appTint(appStatuses[app.id]))
         }
@@ -2027,19 +2044,27 @@ struct SettingsAppStoreConnectCard: View {
 
   private func loadApps() async {
     guard previewStatus == nil, syncService.supportsRemoteAction("appStoreConnect.listApps") else { return }
-    apps = .loading
+    // A refresh keeps the list on screen; only a first load shows "Asking Apple…".
+    let hadList: Bool
+    if case .loaded = apps { hadList = true } else { hadList = false }
+    if !hadList { apps = .loading }
     appsAsked = []
     let result: SettingsAppStoreConnectApps
     do {
       result = try await syncService.fetchAppStoreConnectApps()
     } catch {
       guard !Task.isCancelled else { return }
-      apps = .failed
+      if !hadList { apps = .failed }
+      // The list stays; its rows keep their last answers and Refresh works again.
+      if case .loaded(let list, _) = apps { appsAsked = Set(list.map(\.id)) }
       settingsIntegrationsLog.warning("App Store Connect apps read failed: \(error.localizedDescription, privacy: .public)")
       return
     }
     guard !Task.isCancelled else { return }
-    apps = .loaded(result.apps, teamName: trimmedNonEmpty(result.teamName))
+    apps = .loaded(result.apps, team: (id: result.teamId, name: trimmedNonEmpty(result.teamName)))
+    // Every status read asks for the team the list came from, even if the
+    // default team changes meanwhile.
+    let teamId = result.teamId
     let sync = syncService
     // Four at a time (the computer runs three Apple reads at once), so no row
     // waits out its whole timeout in the queue; each fills in as it lands.
@@ -2049,7 +2074,7 @@ struct SettingsAppStoreConnectCard: View {
         guard let appId = queue.popFirst() else { return }
         group.addTask { @MainActor in
           do {
-            return (appId, try await sync.fetchAppStoreConnectAppStatus(appId: appId))
+            return (appId, try await sync.fetchAppStoreConnectAppStatus(appId: appId, teamId: teamId))
           } catch {
             settingsIntegrationsLog.warning("App Store Connect app status read failed: \(error.localizedDescription, privacy: .public)")
             return (appId, nil)
@@ -2179,6 +2204,7 @@ struct SettingsAppStoreConnectCard: View {
       ))
       resetAppStoreForm()
       appStoreMessage = "Apple accepted the key."
+      await loadApps()
     } catch {
       appStoreMessage = error.localizedDescription
     }
@@ -2225,6 +2251,7 @@ struct SettingsAppStoreConnectCard: View {
     do {
       applyAppStore(try await syncService.verifyAppStoreConnect())
       appStoreMessage = "Apple accepted the key."
+      await loadApps()
     } catch {
       appStoreMessage = error.localizedDescription
     }

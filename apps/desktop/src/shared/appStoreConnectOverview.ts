@@ -191,7 +191,8 @@ function appFlag(args: readonly string[]): string | null {
  * never activity.
  */
 export function classifyAscActivity(args: readonly string[]): Omit<AppStoreConnectActivityEntry, "at" | "team"> | null {
-  if (args.some((arg) => arg === "--dry-run" || arg === "--read-only" || arg === "--help" || arg === "-h")) return null;
+  const isOn = (arg: string, flag: string) => arg === flag || (arg.startsWith(`${flag}=`) && !/=(false|0)$/i.test(arg));
+  if (args.some((arg) => isOn(arg, "--dry-run") || isOn(arg, "--read-only") || arg === "--help" || arg === "-h")) return null;
   // The command is its leading words: skip asc's root flags that take a value
   // (`--profile x`), then stop at the first flag, so a flag's value
   // (`--name submit`) is never read as a command word.
@@ -230,8 +231,12 @@ export function classifyAscActivity(args: readonly string[]): Omit<AppStoreConne
   return null;
 }
 
-/** Reads the activity file's lines, newest first, skipping anything malformed. */
-export function parseAscActivityLines(text: string, limit = 30): AppStoreConnectActivityEntry[] {
+/** Reads the activity file's lines, newest first, skipping anything malformed; `keep` picks which count toward `limit`. */
+export function parseAscActivityLines(
+  text: string,
+  limit = 30,
+  keep: (entry: AppStoreConnectActivityEntry) => boolean = () => true,
+): AppStoreConnectActivityEntry[] {
   const out: AppStoreConnectActivityEntry[] = [];
   const lines = text.split("\n");
   for (let i = lines.length - 1; i >= 0 && out.length < limit; i -= 1) {
@@ -244,13 +249,14 @@ export function parseAscActivityLines(text: string, limit = 30): AppStoreConnect
       const kind = row.kind;
       if (!at || !title || Number.isNaN(Date.parse(at))) continue;
       if (kind !== "upload" && kind !== "testflight" && kind !== "review" && kind !== "release" && kind !== "listing") continue;
-      out.push({
+      const entry: AppStoreConnectActivityEntry = {
         at,
         kind,
         title: title.slice(0, 120),
         app: str(row.app)?.slice(0, 120) ?? null,
         team: str(row.team)?.toLowerCase() ?? null,
-      });
+      };
+      if (keep(entry)) out.push(entry);
     } catch {
       // A torn last line from a crash is skipped, never fatal.
     }

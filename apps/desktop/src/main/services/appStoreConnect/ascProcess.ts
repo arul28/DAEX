@@ -706,12 +706,28 @@ export async function runAscReadJson(
           finish({ ok: false, failure: { kind: "unavailable", message: "Apple's answer was too large to read." } });
           return;
         }
-        // asc prints one JSON document; a stray warning line before it is skipped.
-        const start = stdout.search(/^[ \t]*[[{]/m);
-        finish({ ok: true, stdout: start > 0 ? stdout.slice(start) : stdout });
+        finish({ ok: true, stdout: jsonDocument(stdout) });
       });
     });
   }, options.warn);
+}
+
+/**
+ * asc prints one JSON document; stray warning lines before it (even one that
+ * starts with `[`) are skipped: the first line start that parses wins.
+ */
+function jsonDocument(stdout: string): string {
+  const starts = [...stdout.matchAll(/^[ \t]*[[{]/gm)].map((match) => match.index ?? 0);
+  for (const start of starts) {
+    const candidate = stdout.slice(start);
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      // Not the document yet; try the next line.
+    }
+  }
+  return stdout;
 }
 
 /**

@@ -294,6 +294,7 @@ struct SettingsAppStoreConnectStatus: Decodable, Equatable {
 
 /// `appStoreConnect.listApps`: the default team's apps (reads only, never the key).
 struct SettingsAppStoreConnectApps: Decodable, Equatable {
+  var teamId: String?
   var teamName: String?
   var apps: [App]
 
@@ -559,10 +560,12 @@ extension SyncService {
     )
   }
 
-  func fetchAppStoreConnectAppStatus(appId: String) async throws -> SettingsAppStoreConnectAppStatus {
-    try await sendDecodableCommand(
+  func fetchAppStoreConnectAppStatus(appId: String, teamId: String?) async throws -> SettingsAppStoreConnectAppStatus {
+    var args: [String: Any] = ["appId": appId]
+    if let teamId { args["teamId"] = teamId }
+    return try await sendDecodableCommand(
       action: "appStoreConnect.appStatus",
-      args: ["appId": appId],
+      args: args,
       disconnectOnTimeout: false,
       timeoutNanoseconds: 160_000_000_000,
       as: SettingsAppStoreConnectAppStatus.self

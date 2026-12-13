@@ -956,6 +956,10 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "lanes.refreshSnapshots",
   "prs.refresh",
   "ai.cursorCloudFleet",
+  // The App Store Connect home asks Apple per app (seconds each, with asc
+  // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
+  "appStoreConnect.appStatus",
+  "appStoreConnect.activity",
 ]);
 
 /**

@@ -229,12 +229,11 @@ function recordAscActivity(args: readonly string[], issuerId: string): void {
     const file = path.join(dir, APP_STORE_CONNECT_ACTIVITY_FILE);
     const line = `${JSON.stringify({ at: new Date().toISOString(), ...activity, team: issuerId.toLowerCase() })}\n`;
     fs.appendFileSync(file, line, { mode: 0o600 });
-    // Keep the file small: past twice the cap, rewrite it with the newest lines.
-    const text = fs.readFileSync(file, "utf8");
-    const lines = text.split("\n").filter(Boolean);
-    if (lines.length > APP_STORE_CONNECT_ACTIVITY_KEEP * 2) {
-      fs.writeFileSync(file, `${lines.slice(-APP_STORE_CONNECT_ACTIVITY_KEEP).join("\n")}\n`, { mode: 0o600 });
-    }
+    // Keep it small without ever rewriting it: past the cap the file is renamed
+    // to `.1` (replacing the older one) and a new one starts. A rename never
+    // loses a line another `daex asc` is appending, and the page reads both.
+    const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length;
+    if (lines >= APP_STORE_CONNECT_ACTIVITY_KEEP) fs.renameSync(file, `${file}.1`);
   } catch {
     // The run already succeeded; the home simply misses this line.
   }

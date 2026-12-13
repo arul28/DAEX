@@ -321,3 +321,5 @@
   background: color-mix(in srgb, var(--kit-crit) 12%, transparent);
 }
 [data-theme="light"] .ade-asch-attention { color: #B4232C; }
+.ade-asch-refresh-failed { font-weight: 600; color: color-mix(in srgb, var(--kit-warn) 85%, var(--color-fg)); }
+[data-theme="light"] .ade-asch-refresh-failed { color: #8A4B06; }

@@ -45,7 +45,8 @@ import "./appStoreConnectHome.css";
 
 type AppLoad =
   | { state: "loading" }
-  | { state: "ok"; status: AppStoreConnectAppStatus }
+  /** `refreshError`: the last answer is kept, but asking again failed. */
+  | { state: "ok"; status: AppStoreConnectAppStatus; refreshError?: string }
   | { state: "error"; message: string };
 
 type Overview = {
@@ -124,8 +125,10 @@ function useAppStoreConnectOverview(teamId: string | null) {
             ...prev,
             statuses: {
               ...prev.statuses,
-              // A failed refresh keeps the last answer; its "Checked …" time says how old it is.
-              [appId]: prev.statuses[appId]?.state === "ok" ? prev.statuses[appId]! : { state: "error", message: loadError(error) },
+              // A failed refresh keeps the last answer and says so on the card.
+              [appId]: prev.statuses[appId]?.state === "ok"
+                ? { ...(prev.statuses[appId] as Extract<AppLoad, { state: "ok" }>), refreshError: loadError(error) }
+                : { state: "error", message: loadError(error) },
             },
           }));
         }
@@ -370,7 +373,12 @@ function AppCard({ app, load }: { app: AppStoreConnectApp; load: AppLoad | undef
       ) : null}
 
       <footer className="ade-asch-app-links">
-        {status ? <span className="ade-asch-checked" title="When Apple last answered for this app">Checked {relativeWhen(status.fetchedAt)}</span> : null}
+        {status ? (
+          <span className="ade-asch-checked" title={load?.state === "ok" && load.refreshError ? load.refreshError : "When Apple last answered for this app"}>
+            Checked {relativeWhen(status.fetchedAt)}
+            {load?.state === "ok" && load.refreshError ? <b className="ade-asch-refresh-failed"> · Refresh failed</b> : null}
+          </span>
+        ) : null}
         <button type="button" className="ade-asch-link" onClick={() => openExternalUrl(ascLink)}>
           App Store Connect <ArrowSquareOut size={11} />
         </button>

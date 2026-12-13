@@ -108,10 +108,13 @@ it is sent):
 - `activity` → what `daex asc` shipped on this computer. After a successful
   run, `cliAsc.ts` classifies the command (`classifyAscActivity`: uploads,
   TestFlight sends, review submissions, releases, listing updates; never
-  reads, `--dry-run` or plans) and appends one line, `{ at, kind, title, app }`,
-  to `<machine .ade>/app-store-connect-activity.jsonl` (`0o600`, trimmed to the
-  newest 200). Only the kind and the `--app` value are kept: never paths, keys
-  or other arguments. The page merges it with what Apple reports (latest build
+  reads, `--dry-run` or plans) and appends one line, `{ at, kind, title, app, team }`
+  (`team` is the issuer ID), to `<machine .ade>/app-store-connect-activity.jsonl`
+  (`0o600`). At 200 lines the file is renamed to `.1` (replacing the older
+  one) and a new one starts, so concurrent `daex asc` runs never lose a line;
+  the page reads both. Only the kind, the `--app` value and the team are kept:
+  never paths, keys or other arguments, and a team's page shows only that
+  team's lines. The page merges it with what Apple reports (latest build
   uploaded, sent to TestFlight review, submitted for App Review).
 
 ## Surfaces

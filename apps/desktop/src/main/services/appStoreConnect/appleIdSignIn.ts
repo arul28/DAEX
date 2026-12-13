@@ -1565,6 +1565,8 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         await fs.promises.rm(path.join(session.sessionDir, "keys"), { recursive: true, force: true }).catch((error: unknown) => {
           deps.logger?.warn("app_store_connect.signin_keys_reset_failed", { message: error instanceof Error ? error.message : String(error) });
         });
+        // Cancelled while the folder was emptied: nothing more for this session.
+        if (isStopped(session)) return buildSnapshot(session);
         session.existingKey = null;
         session.createdKey = null;
         session.status = null;
