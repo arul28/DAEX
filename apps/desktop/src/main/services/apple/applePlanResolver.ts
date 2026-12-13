@@ -43,7 +43,7 @@ import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./appleP
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts } from "../adeCloud/cloudPhoneEligibility";
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
-import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, resolveAppleNamedFolder } from "./appleWorkspace";
+import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 
 const execFileAsync = promisify(execFile);
@@ -1666,6 +1666,14 @@ async function resolveOutsidePlanRoot(input: {
     folder = await named(cwd);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    // A refused folder that holds an app is the app the caller means: never
+    // swapped for the lane's (a share or release would publish the lane's app).
+    const here = path.isAbsolute(cwd) && !isNetworkPath(cwd)
+      ? await detectAppleAppFact({ rootPath: cwd, explicitSubpath: null, introspectDynamicConfig: input.introspectDynamicConfig }).catch(() => null)
+      : null;
+    if (here && here.stack !== "other") {
+      throw new AdeExpectedError(`Nothing was planned for ${cwd}, and this lane's app was not planned in its place: ${reason}`, "user");
+    }
     return { root: null, subpath: null, note: `Planned this lane's folder (${input.workspace}), not ${cwd}: ${reason}` };
   }
   const fact = await detectAppleAppFact({ rootPath: folder.path, explicitSubpath: folder.subpath, introspectDynamicConfig: input.introspectDynamicConfig })
@@ -1676,59 +1684,65 @@ async function resolveOutsidePlanRoot(input: {
   return { root: folder.path, subpath: folder.subpath, note: null };
 }
 
+/** `daex apple|expo` verbs that build, upload or read the app's folder: each names an outside folder. */
+const OUTSIDE_FOLDER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
+  apple: new Set(["launch", "test", "run", "share", "release", "plan", "expo-tunnel-start"]),
+  expo: new Set(["preview"]),
+};
+
 /**
- * The plan of a folder outside the lane: only this Mac's simulator routes
- * (preview, test, launch) and the pick between several apps in it (`apple
- * plan --path`), each naming the folder with `--project-root`.
+ * The plan of the person's own app folder outside the lane (a folder that
+ * `resolveAppleNamedFolder` accepted: not another lane, not the primary
+ * checkout, not another project's lane). Every route stays: this Mac's
+ * simulator, an iPhone, the free install link, the cloud iPhone
+ * (its own spend card) and a release (its own team checks). Each step that
+ * builds, uploads or reads the app names the folder (`--project-root`, or the
+ * `--workspace-root` a cloud step already carries), so no step falls back to
+ * the lane's checkout.
  *
- * Every other route reads code from somewhere else and would run the wrong
- * app: another machine (a peer Mac, a cloud Mac, the cloud iPhone) picks its
- * project and code from this lane; AppDrop, a release and a run on the
- * person's iPhone sign or share the lane's checkout. Those are left out, and
- * with nothing left the plan blocks with the way to get them.
+ * Left out: another Mac on the account (a peer or a cloud Mac). Its work copy
+ * is made from the caller's project, so it would run the lane's app.
  */
 function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
   if (plan.mode === "block") return plan;
-  const thisMacOnly = (option: MobilePlanOption): boolean => option.steps.length > 0 && option.steps.every((step) => {
-    const [cli, family, verb] = step.argv;
-    if (cli !== "daex" || step.argv.includes("--machine") || step.argv.includes("--phone")) return false;
-    if (family === "expo") return verb === "preview";
-    // `apple plan … --path <app>` only as the pick between several apps in the
-    // folder (it remembers `target_app`); "check again" or a TestFlight
-    // re-plan would only plan the same folder again or reach a release.
-    if (family === "apple" && verb === "plan") return option.prefWrite?.slot === "target_app";
-    return family === "apple" && (verb === "launch" || verb === "test");
+  const otherMac = (option: MobilePlanOption): boolean => option.steps.some((step) => {
+    const at = step.argv.indexOf("--machine");
+    return at >= 0 && step.argv[at + 1] !== "cloud";
   });
-  const options = plan.options.filter(thisMacOnly).map((option) => ({
+  const named = (argv: readonly string[]): string[] => {
+    const at = argv[0] === "daex" ? 1 : -1;
+    if (at < 0 || argv.includes("--project-root") || argv.includes("--workspace-root")) return [...argv];
+    const [family, verb] = [argv[at], argv[at + 1]];
+    if (!family || !verb || !OUTSIDE_FOLDER_VERBS[family]?.has(verb)) return [...argv];
+    const out = [...argv];
+    const text = out.indexOf("--text");
+    out.splice(text >= 0 ? text : out.length, 0, "--project-root", root);
+    return out;
+  };
+  const options = plan.options.filter((option) => !otherMac(option)).map((option) => ({
     ...option,
-    steps: option.steps.map((step) => {
-      if (step.argv.includes("--project-root")) return step;
-      const at = step.argv.indexOf("--text");
-      const argv = [...step.argv];
-      argv.splice(at >= 0 ? at : argv.length, 0, "--project-root", root);
-      return { ...step, argv };
-    }),
+    steps: option.steps.map((step) => ({ ...step, argv: named(step.argv) })),
   }));
-  const elsewhere = `To share it, put it on a phone, release it or run it on another machine, open ${root} as its own ${BRAND.NAME} project (daex projects add ${root}) or move it into this lane.`;
   if (options.length === 0) {
-    const message = `${root} is outside this lane, and a folder outside the lane runs only on this computer's own iOS simulator, which this ${plan.intent} plan has no route for here.`;
+    const message = `Only another Mac could run ${root} for this ${plan.intent} plan, and another Mac runs this lane's app, not this folder.`;
     return {
       ...plan, mode: "block", why: message, options: [], chosen: null, fallbackOptionId: "stop",
-      block: { code: "outside_folder_route", message, nextSteps: [elsewhere] },
+      block: { code: "outside_folder_route", message, nextSteps: [`Run it on this computer: daex apple plan preview --project-root ${root} --ask`] },
     };
   }
+  if (options.length === plan.options.length) {
+    return { ...plan, options };
+  }
   const kept = new Set(options.map((option) => option.id));
-  // This Mac's simulator is free: one route left is the route; several are a choice.
-  const chosen = plan.chosen && kept.has(plan.chosen.optionId)
-    ? plan.chosen
-    : options.length === 1 ? { optionId: options[0]!.id, source: "auto" as const } : null;
+  const chosen = plan.chosen && kept.has(plan.chosen.optionId) ? plan.chosen : null;
   return {
     ...plan,
     options,
     chosen,
     fallbackOptionId: kept.has(plan.fallbackOptionId) ? plan.fallbackOptionId : "stop",
-    mode: chosen ? "auto" : "ask",
-    why: options.length < plan.options.length ? `${plan.why} ${elsewhere}`.trim() : plan.why,
+    mode: chosen ? plan.mode : options.length === 1 && options[0]!.cost.kind === "free" && !options[0]!.publishes ? "auto" : "ask",
+    ...(!chosen && options.length === 1 && options[0]!.cost.kind === "free" && !options[0]!.publishes
+      ? { chosen: { optionId: options[0]!.id, source: "auto" as const } } : {}),
   };
 }
 
@@ -1980,6 +1994,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (rawArgs.path && path.isAbsolute(rawArgs.path) && rawArgs.projectRoot == null
       && !isPathInside(path.resolve(rawArgs.path), workspace)) {
       rawArgs = { ...rawArgs, projectRoot: rawArgs.path, path: null };
+    }
+    // `--path "second app"` from a shell standing outside the lane: relative to that folder, not the lane.
+    const shellCwd = rawArgs.cwd?.trim() || null;
+    if (rawArgs.path && !path.isAbsolute(rawArgs.path) && rawArgs.projectRoot == null && shellCwd
+      && path.isAbsolute(shellCwd) && !isNetworkPath(shellCwd) && !isPathInside(path.resolve(shellCwd), workspace)
+      && rawArgs.outsideFolders === true) {
+      rawArgs = { ...rawArgs, projectRoot: path.resolve(shellCwd, rawArgs.path), path: null };
     }
     const outside = await resolveOutsidePlanRoot({
       workspace,

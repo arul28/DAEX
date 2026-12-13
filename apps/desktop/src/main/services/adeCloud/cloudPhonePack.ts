@@ -137,6 +137,9 @@ async function projectFiles(root: string, prefix = "", into: ProjectFiles = { fi
     run("git", ["ls-files", "-s", "-z"], { cwd }),
     normalizesOnAdd(cwd),
   ]);
+  // A person's own app folder with no repository (`daex expo init` outside
+  // one, a copied folder): its files on disk, minus the same skip list.
+  if (listed.code !== 0 && !prefix && /not a git repository/i.test(listed.stderr)) return folderFiles(root, into);
   if (listed.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${listed.stderr.trim() || "git failed"}.`, "pack_failed");
   // `<mode> <object> <stage>\t<path>`: only the modes a Windows checkout can't show (an executable, a symlink).
   for (const line of staged.stdout.toString("utf8").split("\0")) {
@@ -163,6 +166,52 @@ async function projectFiles(root: string, prefix = "", into: ProjectFiles = { fi
     // A submodule that is checked out; one that isn't has no files to send.
     else if (fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
   }
+  return into;
+}
+
+/** Most files a folder with no repository may hold before the walk stops: an app, not a disk. */
+const FOLDER_FILES_LIMIT = 100_000;
+
+/**
+ * The files of a folder that is in no git repository, for the same build:
+ * every file under it except the skip list (build output, dependencies, keys,
+ * DAEX's own data). A symbolic link is never followed or sent: it could name
+ * a file outside the folder. An executable keeps its mode, as git's index
+ * would give it.
+ */
+function folderFiles(root: string, into: ProjectFiles): ProjectFiles {
+  const pending = [""];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(root, dir), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const relative = dir ? `${dir}/${entry.name}` : entry.name;
+      if (cloudPhoneSkipsPath(relative) || entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        pending.push(relative);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(path.join(root, relative));
+      } catch {
+        continue;
+      }
+      into.files.push(relative);
+      into.stats.set(relative, { size: stat.size, mtimeMs: stat.mtimeMs });
+      if (process.platform !== "win32" && (stat.mode & 0o111) !== 0) into.modes.set(relative, "100755");
+      if (into.files.length > FOLDER_FILES_LIMIT) {
+        throw new CloudPhoneError(`${root} holds more than ${FOLDER_FILES_LIMIT.toLocaleString("en-US")} files to send; name the app's own folder.`, "pack_failed");
+      }
+    }
+  }
+  into.files.sort();
   return into;
 }
 

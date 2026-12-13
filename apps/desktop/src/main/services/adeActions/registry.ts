@@ -7055,6 +7055,10 @@ function buildIosSimulatorDomainService(
         const lane = await resolveLane(runtime, laneId).catch(() => null);
         return lane?.worktreePath?.trim() || null;
       },
+      resolvePrimaryLaneId: async () => {
+        const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
+        return lanes.find((lane) => lane.laneType === "primary")?.id ?? null;
+      },
       listAccountMachines: async () => {
         if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
         try {

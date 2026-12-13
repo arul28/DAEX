@@ -344,7 +344,7 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
+import { isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
@@ -18449,16 +18449,56 @@ function resetIosSimAliasDeprecationForTests(): void {
  * built, screenshotted, and inspected the primary checkout instead of its own
  * code.
  */
+/** An app folder's own files: an Xcode project or workspace, XcodeGen, SwiftPM, or Expo's config. */
+const APP_FOLDER_MARKERS: readonly RegExp[] = [
+  /\.xcodeproj$/i, /\.xcworkspace$/i, /^project\.yml$/, /^Package\.swift$/, /^app\.json$/, /^app\.config\.(?:js|ts|json|cjs|mjs)$/,
+];
+
+/**
+ * The app folder an agent's shell stands in when that is outside its lane and
+ * its project (the person's own `/tmp/x/MyApp`, or a folder under `%TEMP%`):
+ * the nearest folder at or above the shell's folder with an app's own files,
+ * stopping at a repository's top and never reaching the home folder or a
+ * drive's root. Null in a shell with no lane or project, inside them, or with
+ * no app here. A build verb (`launch`, `test`, `share`, …) builds this folder
+ * rather than the lane's app; the brain still checks it is not another lane.
+ */
+function callerAppFolderOutsideLane(): string | null {
+  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+  const project = process.env.ADE_PROJECT_ROOT?.trim() || null;
+  if (!workspace && !project) return null;
+  const cwd = process.cwd();
+  if (isNetworkPath(cwd)) return null;
+  const real = realpathIfExists(cwd);
+  if ([workspace, project].some((root) => root && isPathInside(real, realpathIfExists(path.resolve(root))))) return null;
+  const home = realpathIfExists(os.homedir());
+  for (let dir = real, depth = 0; depth < 8; dir = path.dirname(dir), depth += 1) {
+    if (pathsEqual(dir, home) || path.dirname(dir) === dir) return null;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return null;
+    }
+    if (names.some((name) => APP_FOLDER_MARKERS.some((marker) => marker.test(name)))) return dir;
+    if (names.includes(".git")) return null;
+  }
+  return null;
+}
+
 function iosSimulatorRootArgs(
   args: string[],
   laneId: string | null,
   globalProjectRoot: string | null,
+  followCallerAppFolder = false,
 ): JsonObject {
   const explicitRoot =
     readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
   if (explicitRoot) {
     return { projectRoot: resolveCliPathArg(explicitRoot), ...(laneId ? { laneId } : {}) };
   }
+  const ownFolder = followCallerAppFolder ? callerAppFolderOutsideLane() : null;
+  if (ownFolder) return { projectRoot: ownFolder, ...(laneId ? { laneId } : {}) };
   if (laneId) return { laneId };
   return { projectRoot: callerWorkspaceRoot() };
 }
@@ -19031,6 +19071,11 @@ function assertStrictAppleVerbArgs(
   });
 }
 
+/** `daex apple` verbs that build, upload or read the app's folder (see `callerAppFolderOutsideLane`). */
+const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
+  "launch", "open", "build", "test", "tests", "share", "release", "run", "expo", "expo-preview", "expo-compat", "expo-tunnel-start",
+]);
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19106,8 +19151,11 @@ function buildIosSimulatorPlan(
   // call never STARTS an automatic recording. Read once here, before the
   // verb's own flags, and carried on every step of the call.
   const noRecord = sub !== "share" && readFlag(args, ["--no-record"]);
+  // A build or upload verb from the person's own app folder outside the lane
+  // builds that folder, never the lane's app in its place.
+  const followCallerAppFolder = !hasExplicitLaneFlag && CALLER_APP_FOLDER_VERBS.has(sub);
   const rootArgs = (): JsonObject =>
-    iosSimulatorRootArgs(args, laneId, globalProjectRoot);
+    iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder);
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
@@ -30493,8 +30541,22 @@ function projectNotRegisteredMessage(input: {
  * in belongs to a different project: the command uses the inherited one,
  * which a caller pointing `--socket` at another brain rarely means.
  */
-function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+function inheritedProjectRootConflict(
+  options: Pick<GlobalOptions, "projectRoot">,
+  cwd = process.cwd(),
+  argv: readonly string[] = process.argv.slice(2),
+): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
+  // The command names its own folder (`apple … --project-root <dir>`), or it
+  // is an Apple or Expo command, which plans the app folder it runs in itself:
+  // the shell's project is not "instead of this folder" for either.
+  if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
+  try {
+    const primary = (parseCliArgs([...argv]).command[0] ?? "").toLowerCase();
+    if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
+  } catch {
+    // Unparseable here: the note below as before.
+  }
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
   const inherited = path.resolve(envRoot);
@@ -50120,9 +50182,10 @@ export function deviceShowCommandHere(command: readonly string[]): string[] | nu
  * and an older brain registered it as a new hidden project whose lanes did
  * not exist. The shell's own project (`ADE_PROJECT_ROOT`) stays the project;
  * the folder moves to the command's own `--project-root`, which the brain
- * checks against the caller's lane (`resolveAppleNamedFolder`). A folder in
- * the shell's project, or in any DAEX project, keeps the old meaning, as does
- * a shell with no project, a remote `--machine` and an account project id.
+ * checks against the caller's lane (`resolveAppleNamedFolder`), and another
+ * DAEX project's own folder is that app too. A folder in the shell's project
+ * keeps the old meaning, as does a shell with no project, a remote
+ * `--machine` and an account project id.
  */
 function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   const folder = parsed.options.projectRoot;
@@ -50136,8 +50199,10 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   if (!isNetworkPath(folder)) {
     const real = realpathIfExists(folder);
     if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
-    // In a DAEX project (its own, or one it sits in): a project, as before.
-    if (findEnclosingDaexProject(real)) return parsed;
+    // Another DAEX project's own folder (the person registered their app) is
+    // the app too: read as the project, the command left the shell's lane and
+    // the chat's own lane refused it. Its lanes are refused by the brain, with
+    // that project's folder as the one to name.
   }
   const fence = parsed.command.indexOf("--");
   const command = fence >= 0
@@ -50146,10 +50211,59 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
 }
 
+/** A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>` is an app folder outside the shell's project. */
+function cloudAppFolderFlag(flag: "--project-root" | "--workspace-root", value: string): "--project-root" | "--workspace-root" {
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  if (flag !== "--project-root" || !shellProject || isNetworkPath(value) || isLocalProjectId(value) || parseAccountProjectSelector(value)) return flag;
+  const real = realpathIfExists(resolveCliPathArg(value));
+  if (!fs.existsSync(real) || isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return flag;
+  return "--workspace-root";
+}
+
+/**
+ * An Apple or Expo command's `--project-root project_<id>` (a project of this
+ * computer's registry, which every command accepts): the project's folder,
+ * so the command reads it as the app folder it names. Before, the id was
+ * read as a folder name ("Folder …/project_… does not exist").
+ */
+async function resolveAppleProjectIds(parsed: ParsedCli): Promise<ParsedCli> {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
+  if (!isApple || remote) return parsed;
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  const ids = head.flatMap((token, index) => {
+    const eq = token.indexOf("=");
+    const flag = eq > 0 ? token.slice(0, eq) : token;
+    if (flag !== "--project-root" && flag !== "--root") return [];
+    const value = eq > 0 ? token.slice(eq + 1) : head[index + 1];
+    return value && isLocalProjectId(value) && !fs.existsSync(resolveCliPathArg(value)) ? [{ index, eq, value }] : [];
+  });
+  const selector = parsed.options.projectSelector?.trim() || null;
+  if (!ids.length && !(selector && isLocalProjectId(selector))) return parsed;
+  const { ProjectRegistry } = await import("./services/projects/projectRegistry");
+  const registry = new ProjectRegistry(resolveMachineAdeLayout());
+  const rootOf = (id: string): string => {
+    const record = registry.getFollowingMoves(id);
+    if (!record) throw new CliUsageError(`--project-root ${id}: there is no folder and no project with that id on this computer. \`${BRAND.CLI} projects list\` shows the ids.`);
+    return record.rootPath;
+  };
+  const command = [...parsed.command];
+  for (const { index, eq, value } of ids) {
+    if (eq > 0) command[index] = `${command[index]!.slice(0, eq)}=${rootOf(value)}`;
+    else command[index + 1] = rootOf(value);
+  }
+  const options = selector && isLocalProjectId(selector)
+    ? { ...parsed.options, projectRoot: rootOf(selector), projectSelector: null }
+    : parsed.options;
+  return { ...parsed, command, options };
+}
+
 async function runCli(
   argv: string[],
 ): Promise<{ output: string; exitCode: number }> {
-  const typed = appleAppFolderRoot(parseCliArgs(argv));
+  const typed = appleAppFolderRoot(await resolveAppleProjectIds(parseCliArgs(argv)));
   const showHere = deviceShowCommandHere(typed.command);
   // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
   let planHere: boolean;
@@ -50194,7 +50308,10 @@ async function runCli(
     const { cloudIphoneHelpTail, runCloudIphoneCommand, takeCloudRootFlags } = cloudIphoneMod ?? await loadCliCloudIphone();
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
-    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
+    // The person's own app folder outside the shell's project is the checkout
+    // to upload (`--workspace-root`), not a project to open: read as the
+    // project, the command stopped at "not a DAEX project yet".
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[cloudAppFolderFlag(flag, value)](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
       const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));

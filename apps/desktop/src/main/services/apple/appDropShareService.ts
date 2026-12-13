@@ -28,6 +28,8 @@ export type ShareTargetArgs = {
   manageKey?: string | null;
   forceNewLink?: boolean;
   agentCaller?: boolean;
+  /** Set by the brain for an agent on this computer: it may name the person's own app folder outside its lane. */
+  localCaller?: boolean;
 };
 
 export type ShareAppArgs = ShareTargetArgs & {
@@ -43,8 +45,12 @@ export type ShareAppArgs = ShareTargetArgs & {
 export type AppDropShareServiceDeps = {
   projectRoot: string;
   logger: Pick<Logger, "warn">;
-  /** The build root: for an agent, its `projectRoot` resolved inside its lane's worktree; for a person, as given. */
-  resolveRoot: (scope: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean }) => Promise<string>;
+  /**
+   * The build root: for an agent, its `projectRoot` inside its lane's worktree,
+   * or (an agent on this computer) the person's own app folder outside it as
+   * `resolveAppleNamedFolder` allows; for a person, as given.
+   */
+  resolveRoot: (scope: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean }) => Promise<string>;
   vault?: AppDropVaultStore | null;
   deviceVault?: AppDropVaultStore | null;
   getAccountId?: () => string | null;
@@ -98,6 +104,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       laneId: target.laneId ?? null,
       projectRoot: target.projectRoot ?? null,
       agentCaller: target.agentCaller === true,
+      localCaller: target.localCaller === true,
     });
     const safeSubPath = target.path != null ? appleWorkspacePath(scopedRoot, target.path) : null;
     const ipaPath = target.ipaPath != null ? appleWorkspacePath(scopedRoot, target.ipaPath, "file") : null;

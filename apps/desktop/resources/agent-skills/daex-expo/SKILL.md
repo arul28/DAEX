@@ -37,9 +37,11 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - A starter outside the project (`/tmp/x/my-app`) previews on your lane's
   simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
   A fresh starter has no `node_modules`, so the first preview needs
-  `--install` (the plan adds it). A folder outside the lane runs only on this
-  Mac's simulator; to share it, release it or use another machine, open it as
-  its own project (`daex projects add <folder>`).
+  `--install` (the plan adds it). Every route works for that folder: the
+  simulator, Expo Go or an install link on an iPhone, the DAEX Cloud iPhone
+  (its own credit card) and TestFlight. Each planned step carries
+  `--project-root <folder>`. Registering it (`daex projects add`) is never
+  needed and takes no route away.
 - `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
   `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 

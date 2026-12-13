@@ -54,11 +54,16 @@ apps below a folder. Check the returned root, especially in a chat lane.
 The person's own app folder outside the project (`/tmp/x/my-app`,
 `$env:TEMP\my-app`) works: run the plan from that folder, or pass
 `--project-root <its absolute path>`; its steps carry the same
-`--project-root`. Such a plan offers only this Mac's simulator (preview,
-test, launch); sharing, a phone, a release or another machine need the
-folder opened as its own project (`daex projects add <folder>`). Another lane's worktree, the primary checkout and another
-DAEX project are refused in one line that names your lane's folder. `--json`
-and `--text` are one or the other.
+`--project-root`. Such a plan offers every route: this Mac's simulator, an
+iPhone, the free install link (AppDrop), the DAEX Cloud iPhone (its own
+credit card) and TestFlight (its own team checks). Only another Mac on the
+account is left out. A folder the person registered as its own DAEX project
+works the same way, and so does `--project-root project_<id>`. Refused, in
+one line with the folder to use instead: another lane's worktree (also
+another project's lane), this project's primary checkout. Run from such a
+folder, the plan stops; it never plans your lane's app in its place. `apple
+launch|test|share|release|run` run from the person's app folder build that
+folder, not your lane's app. `--json` and `--text` are one or the other.
 Run the chosen argv in order, replacing argv[0] (`daex`) with
 `"$DAEX_CLI_PATH"`. Keep its lane, workspace and machine flags. Planning runs
 here. A one-time destination needs no `devices use`, which changes later calls.
