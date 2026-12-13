@@ -1309,6 +1309,14 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect((await pin("founder", OLD)).status).toBe(200);
     expect((await evaluate(NOW + 20 * HOUR))[0]?.blockers).toContain("not_newer");
 
+    // A late crash report from a ring that has since moved past the version still counts.
+    const LATE = "1.2.171-beta.2";
+    expect((await pin("founder", LATE)).status).toBe(200);
+    const late = await checkIn(h, FOUNDER, "f3", { track: "beta", version: NEW, platform: "darwin", outcome: "rolled_back", failureReason: "crash_loop" });
+    expect(late.status).toBe(200);
+    expect(h.rows("select in_audience from update_health_reports where version = ? and outcome = 'rolled_back'", NEW)).toEqual([{ in_audience: 1 }]);
+    await h.exec("delete from update_health_reports where version = ? and outcome = 'rolled_back'", NEW);
+
     // A failure from someone never offered the version is ignored; one from its ring blocks it.
     const NEXT = "1.2.172-beta.1";
     expect((await pin("founder", NEXT)).status).toBe(200);
