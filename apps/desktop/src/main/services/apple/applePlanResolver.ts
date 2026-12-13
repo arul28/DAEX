@@ -2444,6 +2444,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         // The same request again, for the same app (by its folder: the agent's
         // shell folder is not forwarded once a folder is named), quoted for this shell.
         const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
+          // The card's own lane: a --path is relative to it, and the answer is kept under it.
+          ...(laneId ? ["--lane", laneId] : []),
           ...(explicitSubpath ? ["--path", explicitSubpath] : appFact.root ? ["--project-root", appFact.root] : []),
           "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
         const tell = deps.tellAgent;

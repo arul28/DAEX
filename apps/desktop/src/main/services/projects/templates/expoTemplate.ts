@@ -24,6 +24,8 @@ const EXPO_DEV_DEPENDENCIES = {
   "@types/react": "~19.3.0",
   jest: "~30.5.2",
   "jest-expo": "~58.0.16",
+  // React's own test renderer for 19 (the one jest-expo uses), so the starter test survives hooks.
+  "test-renderer": "~1.3.0",
   typescript: "~6.0.3",
 } as const;
 
@@ -87,13 +89,20 @@ registerRootComponent(App);
 
 /**
  * One test, so a new app's `npm test` has something to run (`daex apple plan
- * test` points an Expo app with Jest at it). App has no hooks, so calling it
- * renders the home screen's element without another test library.
+ * test` points an Expo app with Jest at it). It really renders App, so it
+ * keeps working once the app adds hooks.
  */
-const APP_TEST_TSX = `import App from './App';
+const APP_TEST_TSX = `import { act } from 'react';
+import { createRoot } from 'test-renderer';
 
-test('the home screen renders', () => {
-  expect(App()).toBeTruthy();
+import App from './App';
+
+test('the home screen renders', async () => {
+  const root = createRoot();
+  await act(async () => {
+    root.render(<App />);
+  });
+  expect(JSON.stringify(root.container.toJSON())).toContain('Open up App.tsx');
 });
 `;
 
