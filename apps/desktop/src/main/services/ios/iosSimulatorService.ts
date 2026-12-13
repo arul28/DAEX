@@ -208,7 +208,7 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, entersDaexData, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -637,6 +637,8 @@ type CreateIosSimulatorServiceArgs = {
   cloudUnsignedIpa?: ((args: {
     root: string;
     laneId?: string | null;
+    /** The person's own app folder the agent named, already checked by the folder rule: the build's trusted root. */
+    standaloneRoot?: string | null;
     path?: string | null;
     scheme?: string | null;
     configuration?: string | null;
@@ -9210,6 +9212,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     resolveRoot: (scope) => (scope.agentCaller && scope.laneId && scope.projectRoot?.trim()
       ? agentCheckedRoot(scope as Record<string, unknown>, scope.laneId)
       : resolveAgentProjectRoot(scope)),
+    isStandaloneRoot: async (root, laneId) => {
+      const real = realpathOrSelf(root);
+      const laneRoot = laneId ? await resolveLaneRoot(laneId).catch(() => null) : null;
+      return !isPathInside(real, realpathOrSelf(args.projectRoot)) && !(laneRoot && isPathInside(real, realpathOrSelf(laneRoot)));
+    },
     vault: args.appDropVault ?? null,
     deviceVault: args.appDropDeviceVault ?? null,
     getAccountId: () => args.getAppDropAccountId?.() ?? null,
@@ -9740,6 +9747,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           const sub = path.relative(laneRoot, target).split(path.sep).join("/");
           if (sub) releaseArgs = { ...releaseArgs, path: releaseArgs.path ? path.posix.join(sub, releaseArgs.path.replace(/\\/g, "/")) : sub };
         }
+      }
+      // An app's --path never reaches into DAEX's own data, where other lanes nest.
+      if (releaseArgs.agentCaller && typeof releaseArgs.path === "string" && entersDaexData(releaseArgs.path)) {
+        throw new AdeExpectedError(`--path ${releaseArgs.path} is inside ${BRAND.NAME}'s own data, where other lanes work; nothing was built or uploaded. Name the app's own folder.`, "user");
       }
       const effectiveArgs: AppleLocalReleaseArgs = releaseArgs.agentCaller && releaseArgs.laneId
         ? { ...releaseArgs, projectRoot: ownFolder }

@@ -344,7 +344,7 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
+import { findDaexLaneWorktree, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
@@ -18454,6 +18454,27 @@ const APP_FOLDER_MARKERS: readonly RegExp[] = [
   /\.xcodeproj$/i, /\.xcworkspace$/i, /^project\.yml$/, /^Package\.swift$/, /^app\.json$/, /^app\.config\.(?:js|ts|json|cjs|mjs)$/,
 ];
 
+/** `dir` (its entries `names`) is an app's folder: a marker file, an Expo `package.json`, or an `ios/` holding an Xcode project. */
+function isAppFolder(dir: string, names: readonly string[]): boolean {
+  if (names.some((name) => APP_FOLDER_MARKERS.some((marker) => marker.test(name)))) return true;
+  if (names.includes("package.json")) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as Record<string, Record<string, unknown> | undefined>;
+      if (manifest.dependencies?.expo || manifest.devDependencies?.expo) return true;
+    } catch {
+      // Unreadable: not an Expo manifest.
+    }
+  }
+  if (names.includes("ios")) {
+    try {
+      return fs.readdirSync(path.join(dir, "ios")).some((name) => /\.(?:xcodeproj|xcworkspace)$/i.test(name));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /**
  * The app folder an agent's shell stands in when that is outside its lane and
  * its project (the person's own `/tmp/x/MyApp`, or a folder under `%TEMP%`):
@@ -18462,15 +18483,19 @@ const APP_FOLDER_MARKERS: readonly RegExp[] = [
  * drive's root. Null in a shell with no lane or project, inside them, or with
  * no app here. A build verb (`launch`, `test`, `share`, …) builds this folder
  * rather than the lane's app; the brain still checks it is not another lane.
+ * `publishing` (share, release, a phone install): a folder elsewhere in the
+ * project (its primary checkout, a sibling lane) is sent too, so the brain
+ * refuses it, instead of the lane's app going out in its place.
  */
-function callerAppFolderOutsideLane(): string | null {
+function callerAppFolderOutsideLane(publishing = false): string | null {
   const workspace = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
   const project = process.env.ADE_PROJECT_ROOT?.trim() || null;
   if (!workspace && !project) return null;
   const cwd = process.cwd();
   if (isNetworkPath(cwd)) return null;
   const real = realpathIfExists(cwd);
-  if ([workspace, project].some((root) => root && isPathInside(real, realpathIfExists(path.resolve(root))))) return null;
+  const within = (root: string | null) => Boolean(root && isPathInside(real, realpathIfExists(path.resolve(root))));
+  if (within(workspace ?? project) || (!publishing && within(project))) return null;
   const home = realpathIfExists(os.homedir());
   for (let dir = real, depth = 0; depth < 8; dir = path.dirname(dir), depth += 1) {
     if (pathsEqual(dir, home) || path.dirname(dir) === dir) return null;
@@ -18480,7 +18505,7 @@ function callerAppFolderOutsideLane(): string | null {
     } catch {
       return null;
     }
-    if (names.some((name) => APP_FOLDER_MARKERS.some((marker) => marker.test(name)))) return dir;
+    if (isAppFolder(dir, names)) return dir;
     if (names.includes(".git")) return null;
   }
   return null;
@@ -18491,13 +18516,14 @@ function iosSimulatorRootArgs(
   laneId: string | null,
   globalProjectRoot: string | null,
   followCallerAppFolder = false,
+  publishingVerb = false,
 ): JsonObject {
   const explicitRoot =
     readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
   if (explicitRoot) {
     return { projectRoot: resolveCliPathArg(explicitRoot), ...(laneId ? { laneId } : {}) };
   }
-  const ownFolder = followCallerAppFolder ? callerAppFolderOutsideLane() : null;
+  const ownFolder = followCallerAppFolder ? callerAppFolderOutsideLane(publishingVerb) : null;
   if (ownFolder) return { projectRoot: ownFolder, ...(laneId ? { laneId } : {}) };
   if (laneId) return { laneId };
   return { projectRoot: callerWorkspaceRoot() };
@@ -19076,6 +19102,9 @@ const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
   "launch", "open", "build", "test", "tests", "share", "release", "run", "expo", "expo-preview", "expo-compat", "expo-tunnel-start",
 ]);
 
+/** Verbs that put the app somewhere others get it: share, release, a phone install. */
+const PUBLISHING_APPLE_VERBS: ReadonlySet<string> = new Set(["share", "release", "run"]);
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19155,7 +19184,7 @@ function buildIosSimulatorPlan(
   // builds that folder, never the lane's app in its place.
   const followCallerAppFolder = !hasExplicitLaneFlag && CALLER_APP_FOLDER_VERBS.has(sub);
   const rootArgs = (): JsonObject =>
-    iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder);
+    iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder, PUBLISHING_APPLE_VERBS.has(sub));
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
@@ -19305,12 +19334,16 @@ function buildIosSimulatorPlan(
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
       }
       if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      // The `--lane` handed on would stop the tunnel from reading the app
+      // folder this shell stands in, so that folder goes as its root here.
+      const tunnelRoot = strict.values.projectRoot
+        ?? (!hasExplicitLaneFlag && !globalProjectRoot ? callerAppFolderOutsideLane() : null);
       return buildIosSimulatorPlan([
         "expo-tunnel-start",
         ...(laneId ? ["--lane", laneId] : []),
         ...(appFolder ? ["--path", appFolder] : []),
         ...(strict.values.port ? ["--port", strict.values.port] : []),
-        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+        ...(tunnelRoot ? ["--project-root", tunnelRoot] : []),
       ], globalProjectRoot);
     }
     const port = strict.values.port ? Number(strict.values.port) : null;
@@ -50192,7 +50225,11 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   const primary = (parsed.command[0] ?? "").toLowerCase();
   const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
-  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
+  // The cloud iPhone builds on this computer's brain, from this folder: not a remote machine here.
+  const remote = (parsed.options.machine && parsed.options.machine.trim().toLowerCase() !== "cloud")
+    || parsed.command.some((token, index) => /^(?:-m|--all-machines)(?:=|$)/.test(token)
+      || (token === "--machine" && parsed.command[index + 1]?.toLowerCase() !== "cloud")
+      || (token.startsWith("--machine=") && token.slice("--machine=".length).toLowerCase() !== "cloud"));
   if (!folder || !isApple || !shellProject || remote) return parsed;
   // A network path is never read here (reading one can start an SMB sign-in):
   // it goes to the command as the app's folder, and the brain refuses it in one line.
@@ -50211,12 +50248,49 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
 }
 
+/**
+ * The chat's saved device is another Mac, and this command names the
+ * person's own app folder (its `--project-root`, or the app folder the shell
+ * stands in): another Mac's work copy is this lane's checkout, so it would
+ * run the lane's app. Refused with the way to run it here.
+ */
+function refuseOtherMacForAppFolder(
+  typed: ParsedCli,
+  chosen: { parsed: ParsedCli; cloudIphone: boolean },
+): { parsed: ParsedCli; cloudIphone: boolean } {
+  if (chosen.cloudIphone || chosen.parsed === typed) return chosen;
+  const machineOf = (command: readonly string[]) => {
+    const at = command.indexOf("--machine");
+    return at >= 0 ? command[at + 1] ?? null : null;
+  };
+  const added = machineOf(chosen.parsed.command);
+  if (!added || machineOf(typed.command) || added.toLowerCase() === "cloud") return chosen;
+  const sub = (typed.command[1] ?? "").toLowerCase();
+  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" || CALLER_APP_FOLDER_VERBS.has(sub);
+  if (!verbReadsFolder) return chosen;
+  const named = readValue([...typed.command], ["--project-root", "--root"]);
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const outside = named
+    ? Boolean(shellProject) && !isPathInside(realpathIfExists(resolveCliPathArg(named)), realpathIfExists(path.resolve(shellProject!)))
+    : Boolean(callerAppFolderOutsideLane());
+  if (!outside) return chosen;
+  throw new CliUsageError(
+    `This chat runs Apple commands on ${added}, whose copy is this lane's checkout, not ${named ?? "this folder"}; nothing ran. `
+      + `Run it on this computer: add --here (or pick it with ${BRAND.CLI} apple plan preview${named ? ` --project-root ${quoteShellArg(named)}` : ""} --ask).`,
+  );
+}
+
 /** A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>` is an app folder outside the shell's project. */
 function cloudAppFolderFlag(flag: "--project-root" | "--workspace-root", value: string): "--project-root" | "--workspace-root" {
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
   if (flag !== "--project-root" || !shellProject || isNetworkPath(value) || isLocalProjectId(value) || parseAccountProjectSelector(value)) return flag;
   const real = realpathIfExists(resolveCliPathArg(value));
   if (!fs.existsSync(real) || isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return flag;
+  // A lane (of any project) is another chat's work: never uploaded in place of the app.
+  const lane = findDaexLaneWorktree(real);
+  if (lane) {
+    throw new CliUsageError(`${value} is a ${BRAND.NAME} lane where another chat works; nothing was built or uploaded. Name that project's own folder instead: --project-root ${quoteShellArg(lane.mainCheckout)}`);
+  }
   return "--workspace-root";
 }
 
@@ -50289,7 +50363,7 @@ async function runCli(
           },
           cloudIphone: false,
         }
-      : await cliDevices.withChatDeviceChoice(typed);
+      : refuseOtherMacForAppFolder(typed, await cliDevices.withChatDeviceChoice(typed));
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for

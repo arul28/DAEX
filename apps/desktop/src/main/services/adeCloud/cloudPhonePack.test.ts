@@ -174,14 +174,18 @@ describe("packProject: a person's own app folder with no repository", () => {
       write("App.tsx", "export default 1;\n");
       write("scripts/build.sh", "#!/bin/sh\n");
       if (process.platform !== "win32") fs.chmodSync(path.join(dir, "scripts/build.sh"), 0o755);
-      for (const kept of [".env", "AuthKey_X.p8", "node_modules/expo/index.js", "ios/build/x.o", ".daex/ade.db", ".git-not/ok"]) write(kept);
+      for (const kept of [".env", "AuthKey_X.p8", "node_modules/expo/index.js", "ios/build/x.o", ".daex/ade.db", ".git-not/ok", "private/notes.txt"]) write(kept);
+      write(".gitignore", "private/\n");
+      // Another repository inside the folder is someone else's.
+      write("vendor/other/file.swift");
+      execFileSync("git", ["init", "-q"], { cwd: path.join(dir, "vendor/other"), stdio: "ignore" });
       fs.writeFileSync(path.join(outside, "secret.txt"), "outside");
       if (process.platform !== "win32") fs.symlinkSync(outside, path.join(dir, "linked"));
       const packed = await packProject(dir);
       try {
         // macOS tar adds `._` metadata for a file's extended attributes: not the folder's own files.
         const names = [...membersOf(packed.file).keys()].filter((name) => !path.posix.basename(name).startsWith("._")).sort();
-        expect(names).toEqual([".git-not/ok", "App.tsx", "app.json", "package.json", "scripts/build.sh"]);
+        expect(names).toEqual([".git-not/ok", ".gitignore", "App.tsx", "app.json", "package.json", "scripts/build.sh"]);
         if (process.platform !== "win32") expect(membersOf(packed.file).get("scripts/build.sh")?.mode).toBe(0o755);
       } finally {
         fs.rmSync(packed.file, { force: true });

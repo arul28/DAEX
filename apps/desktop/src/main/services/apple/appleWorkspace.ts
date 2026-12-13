@@ -149,6 +149,15 @@ export function findDaexLaneWorktree(dir: string): { worktree: string; mainCheck
   }
 }
 
+/**
+ * A path inside an app folder that reaches into DAEX's own data (`.ade` or
+ * `.daex`, where lanes nest): an app's `--path` or `.ipa` never lives there,
+ * and a lane there is another chat's work.
+ */
+export function entersDaexData(relative: string): boolean {
+  return relative.split(/[\\/]/).some((part) => part === ".ade" || part === ".daex");
+}
+
 const defaultGitRead: AppleGitRead = (cwd, gitArgs) => new Promise((resolve) => {
   execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true, env: APPLE_GIT_ENV }, (error, stdout, stderr) => {
     if (error) {

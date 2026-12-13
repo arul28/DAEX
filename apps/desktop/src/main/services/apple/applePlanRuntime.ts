@@ -469,10 +469,11 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       // terminal here). Never a chat on another machine, an outside AI app, or
       // a phone or web client, whose own folder paths mean nothing here.
       const outsideFolders = record.localCaller === true;
-      // No lane (a project's own checkout, opened with no lane): its Primary
-      // lane, whose worktree is that checkout. Phone previews, install links and
-      // releases run in a lane, so a laneless plan offered none of them.
-      if (!args.laneId?.trim() && host.resolvePrimaryLaneId) {
+      // An agent or a terminal with no lane (a project's own checkout, opened
+      // with no lane): its Primary lane, whose worktree is that checkout. Phone
+      // previews and install links run in a lane, so a laneless plan offered
+      // none of them. The app's own picker keeps its project-wide scope.
+      if (!args.laneId?.trim() && record.agentCaller === true && host.resolvePrimaryLaneId) {
         const primary = await host.resolvePrimaryLaneId().catch(() => null);
         if (primary) args.laneId = primary;
       }

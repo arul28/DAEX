@@ -43,6 +43,7 @@ import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./appleP
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts } from "../adeCloud/cloudPhoneEligibility";
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
+import { quoteShellArg } from "../../../shared/shell";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 
@@ -1703,7 +1704,7 @@ const OUTSIDE_FOLDER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
  * Left out: another Mac on the account (a peer or a cloud Mac). Its work copy
  * is made from the caller's project, so it would run the lane's app.
  */
-function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
+function withOutsidePlanRoot(plan: MobilePlan, root: string, workspace: string): MobilePlan {
   if (plan.mode === "block") return plan;
   const otherMac = (option: MobilePlanOption): boolean => option.steps.some((step) => {
     const at = step.argv.indexOf("--machine");
@@ -1723,26 +1724,36 @@ function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
     ...option,
     steps: option.steps.map((step) => ({ ...step, argv: named(step.argv) })),
   }));
+  const otherMacNote = `Another Mac on the account runs this lane's copy, not ${root}, so it is left out.`;
   if (options.length === 0) {
-    const message = `Only another Mac could run ${root} for this ${plan.intent} plan, and another Mac runs this lane's app, not this folder.`;
+    // The one route that works: the app inside this lane, where another Mac gets it too.
+    const name = path.basename(root);
+    const message = `Only another Mac could run this ${plan.intent} plan here. ${otherMacNote}`;
     return {
       ...plan, mode: "block", why: message, options: [], chosen: null, fallbackOptionId: "stop",
-      block: { code: "outside_folder_route", message, nextSteps: [`Run it on this computer: daex apple plan preview --project-root ${root} --ask`] },
+      block: {
+        code: "outside_folder_route",
+        message,
+        nextSteps: [`Copy ${name} into this lane's folder (${workspace}), then plan it there: daex apple plan ${plan.intent} --path ${quoteShellArg(name)} --ask`],
+      },
     };
   }
   if (options.length === plan.options.length) {
     return { ...plan, options };
   }
   const kept = new Set(options.map((option) => option.id));
-  const chosen = plan.chosen && kept.has(plan.chosen.optionId) ? plan.chosen : null;
+  const keptChoice = plan.chosen && kept.has(plan.chosen.optionId) ? plan.chosen : null;
+  const onlyFree = options.length === 1 && options[0]!.cost.kind === "free" && !options[0]!.publishes;
+  const chosen = keptChoice ?? (onlyFree ? { optionId: options[0]!.id, source: "auto" as const } : null);
+  const paidLeft = options.every((option) => option.cost.requiresSpendConsent);
   return {
     ...plan,
     options,
     chosen,
     fallbackOptionId: kept.has(plan.fallbackOptionId) ? plan.fallbackOptionId : "stop",
-    mode: chosen ? plan.mode : options.length === 1 && options[0]!.cost.kind === "free" && !options[0]!.publishes ? "auto" : "ask",
-    ...(!chosen && options.length === 1 && options[0]!.cost.kind === "free" && !options[0]!.publishes
-      ? { chosen: { optionId: options[0]!.id, source: "auto" as const } } : {}),
+    mode: keptChoice ? plan.mode : chosen ? "auto" : "ask",
+    // The planner's own "why" may describe the Mac left out: say what is left instead.
+    why: keptChoice ? plan.why : `${otherMacNote}${paidLeft ? " What is left uses credits, so you are asked first." : ""}`,
   };
 }
 
@@ -1997,7 +2008,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     }
     // `--path "second app"` from a shell standing outside the lane: relative to that folder, not the lane.
     const shellCwd = rawArgs.cwd?.trim() || null;
-    if (rawArgs.path && !path.isAbsolute(rawArgs.path) && rawArgs.projectRoot == null && shellCwd
+    // (Not a drive-relative `D:app`: that names another drive's folder, refused below as before.)
+    if (rawArgs.path && !path.isAbsolute(rawArgs.path) && !/^[a-z]:/i.test(rawArgs.path) && rawArgs.projectRoot == null && shellCwd
       && path.isAbsolute(shellCwd) && !isNetworkPath(shellCwd) && !isPathInside(path.resolve(shellCwd), workspace)
       && rawArgs.outsideFolders === true) {
       rawArgs = { ...rawArgs, projectRoot: path.resolve(shellCwd, rawArgs.path), path: null };
@@ -2275,7 +2287,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     });
 
     const resolved: TargetedMobilePlan = {
-      ...(outside.root ? withOutsidePlanRoot(planResult, outside.root) : planResult),
+      ...(outside.root ? withOutsidePlanRoot(planResult, outside.root, workspace) : planResult),
       ...(outside.note ? { why: `${outside.note} ${planResult.why}`.trim() } : {}),
       target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
     };

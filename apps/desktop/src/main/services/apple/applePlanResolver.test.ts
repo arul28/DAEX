@@ -369,6 +369,27 @@ describe("applePlanResolver topologies & safety contracts", () => {
       if (intent === "ship") expect(ids).toContain("release-local-mac");
     }
 
+    // A computer with no simulator: another Mac would run the lane's copy, so it
+    // is left out; what is left (the cloud iPhone) says it costs credits, and with
+    // nothing left the next step is not this same plan again.
+    const windows = (cloud: boolean) => createApplePlanResolver({
+      projectId: "own-win", projectRoot: primary, resolveLaneRoot: async (id) => (id === "lane" ? lane : null),
+      prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
+      probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
+      probeCloudIphone: async () => ({
+        available: cloud, kindA: cloud ? "ok" : "unavailable", kindB: cloud ? "ok" : "unavailable", ratePerMin: 1, rateLabel: null,
+        creditsLeft: 100, planRulesId: null, slotHolder: null, humanHoldActive: false, reason: null,
+      }),
+    });
+    const cloudOnly = await windows(true).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    expect(cloudOnly.options.map((option) => option.id)).toEqual(["cloud-iphone"]);
+    expect(cloudOnly.chosen).toBeNull();
+    expect(cloudOnly.why).not.toMatch(/free/i);
+    const nothing = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    expect(nothing.block?.code).toBe("outside_folder_route");
+    expect(nothing.block?.nextSteps.join(" ")).not.toMatch(/--project-root/);
+
     // Another DAEX project: its own folder (the person registered their app) is
     // planned; its lane is another chat's work, refused with the folder to name,
     // and a shell standing in that lane never gets the caller's lane planned instead.

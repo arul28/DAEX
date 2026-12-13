@@ -130,16 +130,33 @@ type ProjectFiles = {
  * way, under its path, and each passes the same filter (a folder whole would
  * carry its keys).
  */
-async function projectFiles(root: string, prefix = "", into: ProjectFiles = { files: [], stats: new Map(), lf: new Set(), modes: new Map() }): Promise<ProjectFiles> {
+async function projectFiles(
+  root: string,
+  prefix = "",
+  into: ProjectFiles = { files: [], stats: new Map(), lf: new Set(), modes: new Map() },
+  scratchGitDir: string | null = null,
+): Promise<ProjectFiles> {
   const cwd = prefix ? path.join(root, prefix) : root;
+  const git = scratchGitDir ? ["--git-dir", scratchGitDir, "--work-tree", cwd] : [];
   const [listed, staged, autocrlf] = await Promise.all([
-    run("git", ["ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd }),
-    run("git", ["ls-files", "-s", "-z"], { cwd }),
+    run("git", [...git, "ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd }),
+    run("git", [...git, "ls-files", "-s", "-z"], { cwd }),
     normalizesOnAdd(cwd),
   ]);
   // A person's own app folder with no repository (`daex expo init` outside
-  // one, a copied folder): its files on disk, minus the same skip list.
-  if (listed.code !== 0 && !prefix && /not a git repository/i.test(listed.stderr)) return folderFiles(root, into);
+  // one, a copied folder): listed by git through a throwaway, empty git
+  // folder, so its `.gitignore` holds as in a repository and a repository
+  // inside it is never sent.
+  if (listed.code !== 0 && !prefix && !scratchGitDir && /not a git repository/i.test(listed.stderr)) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-list-"));
+    try {
+      const made = await run("git", ["init", "-q", "--bare", scratch], { cwd: root });
+      if (made.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${made.stderr.trim() || "git failed"}.`, "pack_failed");
+      return await projectFiles(root, "", into, scratch);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
   if (listed.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${listed.stderr.trim() || "git failed"}.`, "pack_failed");
   // `<mode> <object> <stage>\t<path>`: only the modes a Windows checkout can't show (an executable, a symlink).
   for (const line of staged.stdout.toString("utf8").split("\0")) {
@@ -159,59 +176,18 @@ async function projectFiles(root: string, prefix = "", into: ProjectFiles = { fi
       continue; // Tracked but deleted here.
     }
     if (!stat.isDirectory()) {
+      // Not in a repository, a symbolic link is never sent: it could name a file outside the folder.
+      if (scratchGitDir && stat.isSymbolicLink()) continue;
       into.files.push(relative);
       into.stats.set(relative, { size: stat.size, mtimeMs: stat.mtimeMs });
       if (stat.isFile() && checkedOutWithCrlf(index, worktree, attr.trim(), autocrlf)) into.lf.add(relative);
+      // No index to read an executable bit from: the file's own (none on Windows).
+      if (scratchGitDir && process.platform !== "win32" && stat.isFile() && (stat.mode & 0o111) !== 0) into.modes.set(relative, "100755");
     }
     // A submodule that is checked out; one that isn't has no files to send.
-    else if (fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
+    // Outside a repository, a repository inside the folder is someone else's: not sent.
+    else if (!scratchGitDir && fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
   }
-  return into;
-}
-
-/** Most files a folder with no repository may hold before the walk stops: an app, not a disk. */
-const FOLDER_FILES_LIMIT = 100_000;
-
-/**
- * The files of a folder that is in no git repository, for the same build:
- * every file under it except the skip list (build output, dependencies, keys,
- * DAEX's own data). A symbolic link is never followed or sent: it could name
- * a file outside the folder. An executable keeps its mode, as git's index
- * would give it.
- */
-function folderFiles(root: string, into: ProjectFiles): ProjectFiles {
-  const pending = [""];
-  while (pending.length) {
-    const dir = pending.pop()!;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(path.join(root, dir), { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const relative = dir ? `${dir}/${entry.name}` : entry.name;
-      if (cloudPhoneSkipsPath(relative) || entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        pending.push(relative);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      let stat: fs.Stats;
-      try {
-        stat = fs.lstatSync(path.join(root, relative));
-      } catch {
-        continue;
-      }
-      into.files.push(relative);
-      into.stats.set(relative, { size: stat.size, mtimeMs: stat.mtimeMs });
-      if (process.platform !== "win32" && (stat.mode & 0o111) !== 0) into.modes.set(relative, "100755");
-      if (into.files.length > FOLDER_FILES_LIMIT) {
-        throw new CloudPhoneError(`${root} holds more than ${FOLDER_FILES_LIMIT.toLocaleString("en-US")} files to send; name the app's own folder.`, "pack_failed");
-      }
-    }
-  }
-  into.files.sort();
   return into;
 }
 

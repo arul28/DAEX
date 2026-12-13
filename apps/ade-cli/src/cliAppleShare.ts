@@ -152,6 +152,8 @@ export function tryBuildAppleSharePlan(
       formatter: "apple-share-revoke",
       minTimeoutMs: timeouts.shareRevokeMs ?? null,
       payload: {
+        // The app folder whose link it is (the person's own folder keeps its own).
+        ...root,
         ...lane,
         ...(link ? { link } : {}),
         ...(parsed.flags.all ? { all: true } : {}),
