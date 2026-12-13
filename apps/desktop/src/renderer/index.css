@@ -3811,11 +3811,8 @@ button, [role="button"] {
   background: var(--chat-canvas-bg);
   overflow-anchor: none;
   scrollbar-width: none;
-  /* Rows lift themselves on hover (`hover:z-20`) so their action bar is not
-     covered by the row below. Kept inside the pane, that never reaches the
-     controls floating over the thread: a hovered reply under Jump to latest
-     painted over the pill, stayed hovered while the pointer moved onto it,
-     and took the click. */
+  /* Keeps a hovered row's `hover:z-20` inside the pane, so it cannot paint
+     over Jump to latest or the other controls floating over the thread. */
   isolation: isolate;
 }
 .ade-chat-timeline-pane::-webkit-scrollbar {

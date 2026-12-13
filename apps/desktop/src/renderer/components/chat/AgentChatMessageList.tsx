@@ -330,11 +330,11 @@ import {
   calculateVirtualWindowFromOffsets,
   CHAT_TRANSCRIPT_FIRST_PAINT_OVERSCAN,
   CHAT_TRANSCRIPT_OVERSCAN,
+  READER_SCROLL_DOWN_INTENT_MS,
   reconcileMeasuredScrollTop,
   resolveAnchoredChatRowIndex,
   shouldAbsorbProgrammaticScrollEvent,
   shouldKeepPinnedThroughViewportShrink,
-  READER_SCROLL_DOWN_INTENT_MS,
   shouldStickToBottomAfterScroll,
   STICK_RESUME_THRESHOLD_PX,
   STICK_THRESHOLD_PX,
@@ -6705,11 +6705,13 @@ function scrollCommitKeyOf(startIndex: number, endIndex: number, activeOrdinal: 
 }
 /** Quiet time after the last scroll event before the exact scrollTop is committed to state. */
 const SCROLL_SETTLE_COMMIT_MS = 120;
+/** At most one `repin_skipped` breadcrumb per list in this long. */
+const REPIN_SKIP_LOG_INTERVAL_MS = 5_000;
 /** Keys that scroll the transcript pane; pressing one is the reader taking over. */
 const SCROLL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
 const SCROLL_UP_KEYS = new Set(["PageUp", "ArrowUp", "Home"]);
 
-function isScrollUpKey(event: React.KeyboardEvent): boolean {
+function isScrollUpKey(event: Pick<KeyboardEvent, "key" | "shiftKey">): boolean {
   return SCROLL_UP_KEYS.has(event.key) || (event.key === " " && event.shiftKey);
 }
 
@@ -7444,11 +7446,9 @@ function AgentChatMessageListMain({
     if (!commitKey || commitKey(top) !== renderedScrollKeyRef.current) setScrollTop(top);
   }, []);
   /**
-   * Moves the pane to `top` as the list itself, and returns where it landed.
-   * The browser clamps and rounds the write, so the scroll event it owes is
-   * matched against the position it really took, never the one asked for: a
-   * mismatch read that event as the reader's. The reader's next move is then
-   * measured from here too, not from where they last were.
+   * Writes scrollTop for the list and returns where the browser put it
+   * (clamped and rounded). That position is what the write's own scroll event
+   * is matched against, and where the reader's next move is measured from.
    */
   const writeListScrollTop = useCallback((el: HTMLElement, top: number): number => {
     const before = el.scrollTop;
@@ -8852,12 +8852,9 @@ function AgentChatMessageListMain({
 
   const pinScrollToBottomNow = useCallback((el: HTMLElement) => {
     const pinTarget = Math.max(0, el.scrollHeight - el.clientHeight);
-    const before = el.scrollTop;
-    if (Math.abs(before - pinTarget) < 1) return;
-    el.scrollTop = pinTarget;
-    programmaticScrollTargetRef.current = el.scrollTop;
-    commitPinnedScrollTop(el.scrollTop);
-  }, [commitPinnedScrollTop]);
+    if (Math.abs(el.scrollTop - pinTarget) < 1) return;
+    commitPinnedScrollTop(writeListScrollTop(el, pinTarget));
+  }, [commitPinnedScrollTop, writeListScrollTop]);
 
   // The composer floats over the bottom of this list (see ChatSurfaceShell
   // `overlayFooter`). Reserve its height at the end of the scroll content so
@@ -8940,19 +8937,7 @@ function AgentChatMessageListMain({
         scrollFollowFramesRef.current = 0;
         return;
       }
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      const before = el.scrollTop;
-      if (Math.abs(before - target) >= 1) {
-        el.scrollTop = target;
-        commitPinnedScrollTop(el.scrollTop);
-        // Only register a pending programmatic scroll event if the assignment
-        // actually moved the element. Otherwise (clamped to the same value,
-        // hidden element, etc.) no scroll event will fire and the next real
-        // user scroll must still be allowed to update sticky state.
-        if (el.scrollTop !== before) {
-          programmaticScrollTargetRef.current = el.scrollTop;
-        }
-      }
+      pinScrollToBottomNow(el);
       const remaining = scrollFollowFramesRef.current;
       if (remaining > 0) {
         scrollFollowFramesRef.current = remaining - 1;
@@ -8960,7 +8945,7 @@ function AgentChatMessageListMain({
       }
     };
     scrollRafRef.current = requestAnimationFrame(run);
-  }, [commitPinnedScrollTop]);
+  }, [pinScrollToBottomNow]);
   scrollToBottomSoonRef.current = scrollToBottomSoon;
 
   /** Row the transcript ended on at the moment bottom-follow broke. */
@@ -9625,13 +9610,13 @@ function AgentChatMessageListMain({
           previousHeight,
           nextHeight: height,
           scrollTop: scrollEl.scrollTop,
+          clientHeight: scrollEl.clientHeight,
+          isLastRow: index === rowIndexByKey.size - 1,
           rowHeight,
           rowGap: timelineRowGapPx,
           firstMeasure: prev === undefined,
         });
         if (adjustedScrollTop !== scrollEl.scrollTop) {
-          // Recorded where it landed: a clamped correction recorded as asked
-          // went unmatched, and read as the reader scrolling to the bottom.
           setScrollTop(writeListScrollTop(scrollEl, adjustedScrollTop));
         }
       }
@@ -10167,13 +10152,13 @@ function AgentChatMessageListMain({
     const nowMs = performance.now();
     const repinHeld = scrollUpAt != null && nowMs - scrollUpAt < USER_SCROLL_UP_REPIN_HOLD_MS;
     const scrollDownAt = readerScrollDownAtRef.current;
-    // A press on the pane (a scrollbar drag, a middle-click autoscroll) moves
-    // it with no wheel, key or touch to say which way.
-    const readerScrolledDown = readerPointerHeldRef.current
-      || (scrollDownAt != null && nowMs - scrollDownAt < READER_SCROLL_DOWN_INTENT_MS);
+    const downIntentLive = scrollDownAt != null && nowMs - scrollDownAt < READER_SCROLL_DOWN_INTENT_MS;
+    // A press on the pane (a selection drag) moves it with no wheel, key or
+    // touch to say which way.
+    const readerHeadingDown = readerPointerHeldRef.current || downIntentLive;
     // The motion the gesture started (a fling, momentum, an animated notch)
-    // keeps it the reader's for as long as it keeps moving down.
-    if (readerScrolledDown && scrolledDown && scrollDownAt != null) readerScrollDownAtRef.current = nowMs;
+    // stays the reader's for as long as it keeps moving down.
+    if (downIntentLive && scrolledDown) readerScrollDownAtRef.current = nowMs;
     const stickToBottomBefore = stickToBottomRef.current;
     // Rapid streamed growth can push `scrollHeight` past `STICK_THRESHOLD_PX`
     // before the next programmatic pin fires. When the reader never scrolled up,
@@ -10195,18 +10180,21 @@ function AgentChatMessageListMain({
       wasStuckToBottom: stickToBottomBefore,
       scrolledDown,
       repinHeld,
-      readerScrolledDown,
+      readerHeadingDown,
     });
-    if (
-      !stickToBottomBefore
-      && !nextStick
-      && scrolledDown
-      && !readerScrolledDown
-      && distanceFromBottom <= STICK_RESUME_THRESHOLD_PX
-      && nowMs - lastRepinSkipLogAtRef.current > 5_000
-    ) {
-      // Something other than the reader moved a detached view to the bottom.
-      // It no longer re-pins; this names it for the next diagnosis.
+    // A scroll the reader did not make landed where their own would re-pin.
+    // Logged so whatever moved the view can be named.
+    const repinSkipped = !stickToBottomBefore
+      && !readerHeadingDown
+      && !hasNewerHistoryRef.current
+      && shouldStickToBottomAfterScroll({
+        distanceFromBottom,
+        wasStuckToBottom: false,
+        scrolledDown,
+        repinHeld,
+        readerHeadingDown: true,
+      });
+    if (repinSkipped && nowMs - lastRepinSkipLogAtRef.current > REPIN_SKIP_LOG_INTERVAL_MS) {
       lastRepinSkipLogAtRef.current = nowMs;
       logRendererDebugEvent("renderer.chat.scroll.repin_skipped", {
         sessionId: sessionId ?? null,
@@ -10323,9 +10311,13 @@ function AgentChatMessageListMain({
 
   // A press (scrollbar drag included) or a scroll key is the reader taking
   // over: an in-flight scroll restore must not pull the view back afterwards.
-  const handlePointerDown = useCallback(() => {
+  const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     noteReaderScrollIntent();
     readerPointerHeldRef.current = true;
+    // A middle-click can start autoscroll, which moves the pane after the
+    // button is up. Its motion keeps the intent alive while it moves down;
+    // with no motion (a middle-click on a link) it lapses on its own.
+    if (event.button === 1) readerScrollDownAtRef.current = performance.now();
     const release = () => {
       readerPointerHeldRef.current = false;
       window.removeEventListener("pointerup", release, true);
@@ -10340,6 +10332,19 @@ function AgentChatMessageListMain({
     noteReaderScrollIntent();
     noteReaderScrollDirection(isScrollUpKey(event));
   }, [noteReaderScrollDirection, noteReaderScrollIntent]);
+
+  // With focus on the page body (after a click on transcript text) a scroll
+  // key scrolls the pane last clicked, but the key event never reaches the
+  // pane. A down key there is still the reader heading down. Intent only: it
+  // moves nothing, and only the pane the key scrolls sees a scroll event.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.target !== document.body || !SCROLL_KEYS.has(event.key) || isScrollUpKey(event)) return;
+      readerScrollDownAtRef.current = performance.now();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const handleTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
     const nextY = event.touches[0]?.clientY ?? null;
@@ -10357,7 +10362,9 @@ function AgentChatMessageListMain({
     // A fling keeps scrolling after the finger lifts; those scroll events keep the hold.
     lastReaderScrollAtRef.current = performance.now();
     // A downward swipe's fling is still the reader heading down.
-    if (readerScrollDownAtRef.current != null) readerScrollDownAtRef.current = performance.now();
+    const downAt = readerScrollDownAtRef.current;
+    const nowMs = performance.now();
+    if (downAt != null && nowMs - downAt < READER_SCROLL_DOWN_INTENT_MS) readerScrollDownAtRef.current = nowMs;
   }, []);
 
   const jumpToLatest = useCallback(() => {
@@ -10369,7 +10376,7 @@ function AgentChatMessageListMain({
     // Land now, then keep following for the frames in which the rows below
     // mount and measure (a window of estimates grows as they do).
     const el = scrollRef.current;
-    if (el && !hasNewerHistoryRef.current) pinScrollToBottomNow(el);
+    if (el) pinScrollToBottomNow(el);
     scrollToBottomSoon(2);
   }, [onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon]);
 

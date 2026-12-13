@@ -498,6 +498,17 @@ first on-screen row in place while scrolled up; leaving a chat saves the first
 visible row and offset; older history loads near the top (local chats
 background-fill after 1.5 s; remote chats only on demand).
 
+A height change above the reader keeps their place, except in the reply
+they are inside (the last row, or one running past the viewport's bottom):
+that reply grows below them, so they stay put. Every scroll the list writes
+goes through `writeListScrollTop`, which records where the pane landed, so its
+scroll event is never read as the reader's. A detached list re-pins only when
+the reader heads down (wheel, key, touch, middle-click autoscroll, the motion
+they started, or a held press; `shouldStickToBottomAfterScroll`). Any other
+scroll that lands at the bottom logs `renderer.chat.scroll.repin_skipped`. The
+pane is its own stacking context (`isolation: isolate`), so a hovered row
+(`hover:z-20`) cannot cover Jump to latest.
+
 ### Run on shell code blocks
 
 `ChatCodeBlockRun.tsx` (rules in `shellCodeBlockRun.ts`): settled replies'
