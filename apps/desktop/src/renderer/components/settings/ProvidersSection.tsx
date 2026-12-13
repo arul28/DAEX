@@ -9,7 +9,6 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AgentChatModelCatalogRefreshProvider,
   AiConfig,
   AiApiKeyVerificationResult,
   AiProviderSignInCheck,
@@ -22,7 +21,6 @@ import type {
   AcpProviderDiagnostics,
   OpenCodeProviderAuthMethods,
 } from "../../../shared/types/config";
-import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../shared/types/chat";
 import { isUnknownAdeActionMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { openCodeProviderDisplayName } from "../../../shared/opencodeProviders";
 import { toggleDisabledProvider } from "../../../shared/providerEnablement";
@@ -34,7 +32,7 @@ import {
 import { AdeCloudEntry, EverywhereGrid, ProviderGrid } from "./providers/ProviderList";
 import { connectionKeyFor, providerSignIn } from "./providers/providerSignInCommands";
 import { invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
-import { refreshRuntimeCatalogsForMachine } from "../shared/ModelPicker/sharedCatalogFetch";
+import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../shared/ModelPicker/sharedCatalogFetch";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { shouldRefreshAiStatusForChatEvent } from "../../lib/aiProviderStatus";
 import { showToast } from "../app/toast/toastStore";
@@ -158,12 +156,6 @@ type ProvidersSectionProps = {
   /** `#ai-harnesses` — scroll the Custom section into view on mount. */
   harnessesParam?: boolean;
 };
-
-const CATALOG_REFRESH_PROVIDERS: ReadonlySet<string> = new Set<AgentChatModelCatalogRefreshProvider>(MODEL_CATALOG_REFRESH_PROVIDERS);
-
-function catalogRefreshProviderOf(provider: SettingsProviderId | undefined): AgentChatModelCatalogRefreshProvider | undefined {
-  return provider && CATALOG_REFRESH_PROVIDERS.has(provider) ? provider as AgentChatModelCatalogRefreshProvider : undefined;
-}
 
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });

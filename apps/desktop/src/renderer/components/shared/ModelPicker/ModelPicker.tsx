@@ -322,12 +322,9 @@ export const ModelPicker = memo(function ModelPicker({
   // open picker cannot be pushed into repeated cached-catalog fetches.
   const runtimePinRef = useRef<OpenProjectBinding | null>(runtimePin ?? null);
   runtimePinRef.current = runtimePin ?? null;
-  // The tab and project this picker's own store holds (the nearest
-  // `AppStoreProvider`), so a status re-read fills the bucket its hook reads.
-  const tabBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
   const activeProjectRoot = useAppStore(selectActiveProjectRoot);
-  const statusStoreRef = useRef({ tabBindingKey, activeProjectRoot });
-  statusStoreRef.current = { tabBindingKey, activeProjectRoot };
+  const activeProjectRootRef = useRef(activeProjectRoot);
+  activeProjectRootRef.current = activeProjectRoot;
   const catalogScopeKeyRef = useRef(catalogScopeKey);
   catalogScopeKeyRef.current = catalogScopeKey;
   const providerRefreshTokenRef = useRef(0);
@@ -511,7 +508,7 @@ export const ModelPicker = memo(function ModelPicker({
           // The status is the machine's, not this provider's, so it is read
           // again even when the person has moved to another provider since.
           if (!isPersonalChatCatalogScopeKey(scopeAtRefresh)) {
-            revalidateProviderAuthStatus(runtimePinRef.current, statusStoreRef.current);
+            revalidateProviderAuthStatus(runtimePinRef.current, activeProjectRootRef.current);
           }
           if (providerRefreshTokenRef.current !== refreshToken) return;
           onRuntimeCatalogRefreshed?.(refreshProvider, scopeAtRefresh);

@@ -94759,7 +94759,8 @@ export function createAgentChatService(args: {
    * provider's discovery) publishes these, not the reads it made when it
    * started, so it cannot put back a list another build has since replaced.
    */
-  const latestProviderModelReads = new Map<string, AgentChatModelInfo[]>();
+  let providerModelReads = { generation: providerModelsGeneration(), models: new Map<string, AgentChatModelInfo[]>() };
+  let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
   const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
     provider === "cursor" ? `cursor:${cursorSource ?? "all"}` : provider;
@@ -95524,7 +95525,9 @@ export function createAgentChatService(args: {
     const mode = catalogArgs?.mode ?? "refresh-stale";
     const refreshProvider = catalogArgs?.refreshProvider;
     const userRefresh = catalogArgs?.userRefresh === true && refreshProvider ? ":user" : "";
-    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}`;
+    // Rechecking a computer can overlap a build started by unchecking it.
+    // The new login must not join that earlier catalog request.
+    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}:${providerModelsGeneration()}`;
   };
 
   const buildModelCatalog = async (catalogArgs?: AgentChatModelCatalogArgs): Promise<AgentChatModelCatalog> => {
@@ -95537,6 +95540,12 @@ export function createAgentChatService(args: {
     if (mode === "cached" && modelCatalogCache) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale());
     }
+    // Concurrent builds share discoveries only within the same sign-in.
+    // Late replies from the previous login still write to their original map.
+    if (providerModelReads.generation !== modelsGenerationAtStart) {
+      providerModelReads = { generation: modelsGenerationAtStart, models: new Map() };
+    }
+    const latestProviderModelReads = providerModelReads.models;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
     const shouldRefreshProvider = (provider: AgentChatModelCatalogRefreshProvider): boolean =>
@@ -95626,8 +95635,7 @@ export function createAgentChatService(args: {
     // can finish after another build already read some provider again. So each
     // provider publishes its last completed read across builds, and an ACP
     // provider that listed models takes its rows again from the registry now:
-    // whichever build publishes last carries the newest lists, and no build
-    // has to be ranked against another.
+    // whichever build publishes last carries the newest lists for that login.
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
       latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
     // Qwen's settings are the one await left (they name its models), so they
@@ -95638,6 +95646,11 @@ export function createAgentChatService(args: {
     const qwenConfiguredIds = readModelsByProvider.some(({ provider }) => provider === "qwen" && latestRead(provider).length)
       ? await mergeQwenSettingsModels().catch(() => [])
       : [];
+    // No awaits from here through publication. A later login may already
+    // have published a different set of enabled providers while we waited.
+    if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
+      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
+    }
     const modelsByProvider = readModelsByProvider.map(({ provider }) => {
       const models = latestRead(provider);
       if (!isAcpChatProvider(provider) || !models.length) return { provider, models };
@@ -95913,6 +95926,7 @@ export function createAgentChatService(args: {
         })),
       })),
     };
+    publishedModelsGeneration = modelsGenerationAtStart;
     modelCatalogCache = catalog;
     modelCatalogBuiltInputsKey = inputsKeyAtBuild;
     modelCatalogBuiltCopilotGen = copilotGenAtBuild;
