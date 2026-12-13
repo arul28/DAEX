@@ -591,7 +591,16 @@ export function isMachineHomeWithoutDesktopState(
   if (env.ADE_DESKTOP_USER_DATA_PATH?.trim()) return false;
   if (env.VITEST || env.NODE_ENV === "test") return false;
   if (!isMachineAdeHome(resolveMachineAdeDir(env))) return false;
-  return resolveDesktopGlobalStatePath(env, platform) === null;
+  // Only a folder confirmed absent: one that cannot be checked (permissions,
+  // a disk error) may hold a saved opt-out, so it is not "no desktop".
+  return desktopUserDataCandidates(env, platform).every((dir) => {
+    try {
+      fs.statSync(dir);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  });
 }
 
 /**
@@ -611,25 +620,26 @@ export function resolveDesktopGlobalStatePath(
   if (env.VITEST || env.NODE_ENV === "test") return null;
   const adeDir = resolveMachineAdeDir(env);
   if (!isMachineAdeHome(adeDir)) return null;
-  const home = os.homedir();
-  const candidates: string[] = [];
-  if (platform === "darwin") {
-    candidates.push(path.join(home, "Library", "Application Support", "ADE"));
-  } else if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || path.join(home, "AppData", "Roaming");
-    candidates.push(path.join(appData, "ADE"));
-  } else {
-    const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
-    candidates.push(path.join(configHome, "ADE"), path.join(configHome, "ade-desktop"));
-  }
-  for (const dir of candidates) {
+  for (const dir of desktopUserDataCandidates(env, platform)) {
     try {
       if (fs.statSync(dir).isDirectory()) return path.join(dir, "ade-state.json");
     } catch {
-      // Directory does not exist on this host.
+      // Not there (or not readable: `isMachineHomeWithoutDesktopState` tells the two apart).
     }
   }
   return null;
+}
+
+/** Where the desktop app keeps its data on this platform, in lookup order. */
+function desktopUserDataCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const home = os.homedir();
+  if (platform === "darwin") return [path.join(home, "Library", "Application Support", "ADE")];
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim() || path.join(home, "AppData", "Roaming");
+    return [path.join(appData, "ADE")];
+  }
+  const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
+  return [path.join(configHome, "ADE"), path.join(configHome, "ade-desktop")];
 }
 
 function readLegacyDesktopWentBackFrom(

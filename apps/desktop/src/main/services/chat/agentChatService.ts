@@ -91828,21 +91828,33 @@ export function createAgentChatService(args: {
         }
   );
 
-  /** A gate on the asks lifted with no turn to drain them at its end: look again now. */
+  /**
+   * A gate on the asks lifted with no turn to drain them at its end: look
+   * again now. Unattended, so never in a chat the person closed or archived
+   * (an archive cancels the continue first, then writes `archivedAt`).
+   */
   const redrainBotAsks = (managed: ManagedChatSession | null | undefined): void => {
     if (!managed || managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) return;
-    setTimeout(() => drainBotAsks(managed), 0);
+    setTimeout(() => {
+      const row = sessionService.get(managed.session.id);
+      if (!row || row.archivedAt || row.status === "disposed") return;
+      drainBotAsks(managed);
+    }, 0);
   };
 
   /**
-   * A restart continue for this chat is being armed, or armed and not fired
-   * yet. Only `scheduled`: once it fires its turn holds the chat, and a paused
-   * one must not hold the asks for good.
+   * A restart continue for this chat is being armed, armed, or fired by this
+   * brain and still being delivered (a Cloud sign-in wait) before its turn
+   * starts. Its turn then holds the chat, and its end (or a pause, cancel or
+   * refusal: `onTransition`) drains the asks. A fired row from an earlier
+   * process is the scheduler's to settle at start, so it never holds them.
    */
   const restartContinueOwed = (managed: ManagedChatSession): boolean =>
     managed.restartContinueArming === true
-    || (scheduledWorkScheduler?.list(managed.session.id) ?? [])
-      .some((schedule) => schedule.status === "scheduled" && isUpdateResumeScheduledWork(schedule));
+    || (scheduledWorkScheduler?.list(managed.session.id) ?? []).some((schedule) =>
+      isUpdateResumeScheduledWork(schedule)
+      && (schedule.status === "scheduled"
+        || (schedule.status === "fired" && !schedule.activeTurnId && (schedule.lastFiredAt ?? 0) >= serviceStartedAtMs)));
 
   /**
    * Is the scout's chat free to start the next ask now? A chat that rested
