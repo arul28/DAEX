@@ -53,6 +53,7 @@ import {
   VALUE_CARRIER_FLAGS,
   asString,
   automaticProjectRegistrationParams,
+  proofCallerRootArgs,
   connectMachineRuntimeDaemon,
   executePlan,
   firstPositional,
@@ -1024,7 +1025,7 @@ export async function createMachineRemoteConnection(
       }
       return await callLocalProject("ade/actions/call", {
         ...params,
-        arguments: { ...toolArgs, inputs: localInputs, callerRoot: process.cwd() },
+        arguments: { ...toolArgs, inputs: localInputs, ...proofCallerRootArgs() },
       });
     } finally {
       // The proof is filed (copied into the store) or it failed; either way the

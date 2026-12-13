@@ -40,8 +40,17 @@ export async function applePlanWorkspace(
   return root;
 }
 
-/** `git -C <cwd> <args>`'s first line as a real path, or null when git says no. */
-export type AppleGitRead = (cwd: string, gitArgs: string[]) => Promise<string | null>;
+/**
+ * `git -C <cwd> <args>`'s answer as a real path; null when git says the folder
+ * is in no repository; undefined when git could not answer (missing, timed
+ * out, refused), which the caller treats as "could not check", never as "no".
+ */
+export type AppleGitRead = (cwd: string, gitArgs: string[]) => Promise<string | null | undefined>;
+
+/** Git's own "this folder is in no repository" (exit 128), as opposed to git failing to answer. */
+export function isNotAGitRepository(output: string): boolean {
+  return /not a git repository/i.test(output);
+}
 
 function realOf(target: string): string {
   try {
@@ -58,11 +67,26 @@ function realOf(target: string): string {
  * ran there, and its leftover `.daex` must not make every app under `/tmp`
  * "another project" (nor `~/.daex`, the install's own folder).
  */
+/**
+ * A DAEX project's own data: its database, or a committed `ade.yaml`. Not any
+ * `.ade` or `.daex` folder: a standalone app gets `.daex/skills` from
+ * `expo skills` and `.ade/cache` from a build, and must stay usable.
+ */
+function isProjectDataDir(cursor: string): boolean {
+  return [".ade", ".daex"].some((name) => ["ade.db", "ade.yaml"].some((file) => fs.existsSync(path.join(cursor, name, file))));
+}
+
 export function findEnclosingDaexProject(dir: string): string | null {
   const shared = new Set([os.tmpdir(), "/tmp", "/private/tmp", "/var/tmp", os.homedir()]
     .flatMap((root) => [pathKey(path.resolve(root)), pathKey(realOf(root))]));
+  // A machine's own DAEX folder (its project list) or a DAEX Cloud computer's
+  // `~/drive/.daex` scripts, as `isAdeInstallHome` reads them: not a project.
+  const installHome = (cursor: string): boolean =>
+    [".ade", ".daex"].some((name) => fs.existsSync(path.join(cursor, name, "projects.json")))
+    || (!fs.existsSync(path.join(cursor, ".git"))
+      && fs.existsSync(path.join(cursor, ".daex", "boot.sh")) && fs.existsSync(path.join(cursor, ".daex", "env.sh")));
   for (let cursor = realOf(dir); ; cursor = path.dirname(cursor)) {
-    if (!shared.has(pathKey(cursor)) && (fs.existsSync(path.join(cursor, ".ade")) || fs.existsSync(path.join(cursor, ".daex")))) {
+    if (!shared.has(pathKey(cursor)) && isProjectDataDir(cursor) && !installHome(cursor)) {
       return cursor;
     }
     if (path.dirname(cursor) === cursor) return null;
@@ -70,8 +94,12 @@ export function findEnclosingDaexProject(dir: string): string | null {
 }
 
 const defaultGitRead: AppleGitRead = (cwd, gitArgs) => new Promise((resolve) => {
-  execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true }, (error, stdout) => {
-    const value = error ? "" : String(stdout).trim();
+  execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true }, (error, stdout, stderr) => {
+    if (error) {
+      resolve(isNotAGitRepository(`${String(stderr)} ${error.message}`) ? null : undefined);
+      return;
+    }
+    const value = String(stdout).trim();
     resolve(value ? realOf(path.resolve(cwd, value)) : null);
   });
 });
@@ -105,12 +133,15 @@ export async function resolveAppleNamedFolder(input: {
   projectRoot: string;
   mode?: "read" | "write";
   gitRead?: AppleGitRead;
-}): Promise<{ path: string; insideLane: boolean }> {
+}): Promise<{ path: string; insideLane: boolean; repoTop: string | null }> {
   const { requested } = input;
   const gitRead = input.gitRead ?? defaultGitRead;
   const refuse = (message: string): never => {
     throw new AdeExpectedError(message, "user");
   };
+  // A network path is refused before any disk access: reading it can start an
+  // SMB sign-in to another machine (`isForeignUncPath`).
+  if (/^[\\/]{2}/.test(requested)) refuse(`${requested} is a network path; copy the app to this computer's disk first.`);
   if (!path.isAbsolute(requested)) refuse(`${requested} is not an absolute folder path.`);
   let real: string;
   try {
@@ -129,12 +160,19 @@ export async function resolveAppleNamedFolder(input: {
     gitRead(real, ["rev-parse", "--git-common-dir"]),
     gitRead(input.projectRoot, ["rev-parse", "--git-common-dir"]),
   ]);
+  // Fail closed: a folder git could not be asked about may be another lane's worktree.
+  if (realTop === undefined || realCommon === undefined || projectCommon === undefined) {
+    refuse(`Couldn't check whether ${requested} belongs to another lane (git did not answer); try again.`);
+  }
+  /** Same folder, by the platform's case rules (Windows and macOS fold case). */
+  const same = (left: string | null | undefined, right: string | null | undefined): boolean =>
+    Boolean(left && right && pathKey(left) === pathKey(right));
   if (input.laneRoot) {
     const laneReal = realOf(input.laneRoot);
     // Inside the lane, and in the lane's own worktree (not a sibling nested under the primary checkout).
-    if (exactlyInside(real, laneReal) && (realTop === null || realTop === laneReal)) return { path: real, insideLane: true };
+    if (exactlyInside(real, laneReal) && (realTop === null || realTop === laneReal)) return { path: real, insideLane: true, repoTop: realTop ?? null };
   }
-  if (realCommon && projectCommon && realCommon === projectCommon) {
+  if (same(realCommon, projectCommon)) {
     refuse(`${requested} is a worktree of this ${BRAND.NAME} project's repository but not your lane's; an agent uses only its own lane or a folder outside the project.`);
   }
   const projectReal = realOf(input.projectRoot);
@@ -146,12 +184,12 @@ export async function resolveAppleNamedFolder(input: {
   }
   // A standalone folder is its own repository's top (or no repository at all),
   // and not another DAEX project: those belong to other chats and projects.
-  if (realTop !== null && realTop !== real && input.mode === "write") {
+  if (realTop && !same(realTop, real) && input.mode === "write") {
     refuse(`${requested} is inside another git repository (${realTop}); name that repository's top folder, or run this from its own ${BRAND.NAME} project.`);
   }
   const otherProject = findEnclosingDaexProject(real);
   if (otherProject) {
     refuse(`${requested} is in another ${BRAND.NAME} project (${otherProject}); run this from a chat in that project.`);
   }
-  return { path: real, insideLane: false };
+  return { path: real, insideLane: false, repoTop: realTop ?? null };
 }

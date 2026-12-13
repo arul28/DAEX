@@ -1557,10 +1557,14 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
   uploads source and requires the default ASC key on a paid plan. Cloud
-  accepts no --dry-run or --export-only. On a Mac, --team selects an ASC
-  issuer. In cloud, --team is an alias for the Developer team ID.
-  --machine cloud takes only --path, --scheme, --configuration, --xcode,
-  --bundle-id, --team-id | --team, --build-number, --clean and --testflight.
+  accepts no --export-only. In cloud, --dry-run checks App Store Connect,
+  the team, the app, its bundle ID and the build number here, and builds and
+  sends nothing (a Mac dry run also reads the signing settings). On a Mac,
+  --team selects an ASC issuer. In cloud, --team is an alias for the
+  Developer team ID. --machine cloud takes only --path, --scheme,
+  --configuration, --xcode, --bundle-id, --team-id | --team, --build-number,
+  --clean, --dry-run and --testflight. Flags are checked before anything
+  else, on every OS.
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)

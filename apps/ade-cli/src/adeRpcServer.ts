@@ -7570,6 +7570,13 @@ async function runTool(args: {
       : baseObjectArgs;
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
+    // `localCaller` (may name an Apple folder outside its lane) is set only by
+    // the agent scoping below (`withAppleAgentCaller`), never by any caller:
+    // not a person's client, not an outside AI app at the cto role.
+    if (domain === "ios_simulator" && "localCaller" in scopedObjectArgs) {
+      const { localCaller: _claimed, ...appleArgs } = scopedObjectArgs;
+      scopedObjectArgs = appleArgs;
+    }
     // `terminal.write { fromUser }` claims an agent's shell for the person (it is
     // then never auto-archived). Only a user client may say that.
     if (domain === "terminal" && action === "write" && "fromUser" in scopedObjectArgs && !isUserClientSession(session)) {

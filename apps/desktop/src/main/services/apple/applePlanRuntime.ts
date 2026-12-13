@@ -411,10 +411,11 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           updateLink: typeof record.updateLink === "string" ? record.updateLink : null,
         });
       }
-      // A folder outside the lane (a person's own app folder): a person's own
-      // call, or an agent the brain marked as on this computer (`localCaller`);
-      // never a chat on another machine or an outside AI app.
-      const outsideFolders = record.agentCaller !== true || record.localCaller === true;
+      // A folder outside the lane (a person's own app folder): only a caller the
+      // brain marked as on this computer (`localCaller`: an agent here or a
+      // terminal here). Never a chat on another machine, an outside AI app, or
+      // a phone or web client, whose own folder paths mean nothing here.
+      const outsideFolders = record.localCaller === true;
       return resolver.plan({ ...args, projectRoot, cwd: typeof record.cwd === "string" ? record.cwd : undefined, outsideFolders });
     },
 

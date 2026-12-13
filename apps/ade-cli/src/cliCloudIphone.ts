@@ -21,6 +21,7 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
+import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
 import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 
@@ -776,6 +777,23 @@ const SLOT_ACTIONS: ReadonlySet<string> = new Set([
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);
 
+/** The flags each cloud `expo` verb takes: anything else is a usage error (exit 2) before a phone starts. */
+const CLOUD_EXPO_PREVIEW_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
+  values: { "--path": "path", "--app-dir": "path", "--port": "port", "--lane": "lane", "--slot": "slot", "--device": "device" },
+  // The phone and install flags are taken here and refused with their own reason by `expoPreviewCall`.
+  booleans: {
+    "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+    "--phone": "phone", "--physical": "phone", "--on-phone": "phone", "--here": "here",
+  },
+  positional: "one",
+};
+const CLOUD_EXPO_STRICT: Readonly<Record<string, StrictFlagSpec & { positional: "one" | "none" }>> = {
+  expo: CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-preview": CLOUD_EXPO_PREVIEW_STRICT,
+  "expo-status": { values: { "--lane": "lane", "--slot": "slot" }, booleans: {}, positional: "none" },
+  "expo-stop": { values: { "--lane": "lane", "--slot": "slot" }, booleans: { "--all": "all" }, positional: "none" },
+};
+
 /** `apple release --machine cloud`: a signed App Store build sent to App Store Connect, with no Mac and no phone. */
 function releaseCall(tokens: readonly string[], root: () => string): Call {
   const { path: sub, ...rest } = parseCloudAppleReleaseFlags(tokens, {
@@ -801,6 +819,15 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
   }
   // A release publishes: its own strict parser, so a typo never becomes an upload.
   if (verb === "release") return releaseCall(tokens, root);
+  // `expo preview|status|stop` refuse a typo here too, as on a Mac (`--instal` ran before).
+  const expoSpec = Object.hasOwn(CLOUD_EXPO_STRICT, verb) ? CLOUD_EXPO_STRICT[verb]! : null;
+  if (expoSpec) {
+    parseStrictFlags(`expo ${verb === "expo" || verb === "expo-preview" ? "preview" : verb.replace(/^expo-/, "")} --machine cloud`, tokens, expoSpec, {
+      createUsageError: (message) => new CliUsageError(message),
+      positional: expoSpec.positional,
+      helpTopic: "expo",
+    });
+  }
   const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
@@ -954,6 +981,7 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
         app,
         bundleIdFlag: asString(call.args.bundleId),
         teamIdFlag: asString(call.args.team),
+        buildNumberFlag: asString(call.args.buildNumber),
       });
       return {
         output: options.text ? `${formatAppleReleaseText(result)}\n` : formatOutput(result, options, undefined),

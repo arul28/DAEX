@@ -19073,6 +19073,10 @@ function buildIosSimulatorPlan(
   // token as a value without looking, so `--session --dry-run` would swallow
   // the `--dry-run` and the strict parser would see a real upload. Refused here.
   if (sub === "share" || sub === "release") assertSharedOptionValues(args, `apple ${sub}`);
+  // The strict `expo` verbs too: `--session --instal` must not swallow the typo as a session id.
+  if (["expo", "expo-preview", "expo-status", "expo-stop", "scaffold", "starter"].includes(sub)) {
+    assertSharedOptionValues(args, sub.startsWith("expo") ? "expo" : "apple scaffold");
+  }
   const hasExplicitLaneFlag = args.some(
     (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
   );
@@ -19540,7 +19544,7 @@ function buildIosSimulatorPlan(
                 backendStyle: "manual",
                 backendName: "ade-ios-simulator",
                 toolName: "ios-sim proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {
@@ -23412,7 +23416,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                   backendStyle: "manual",
                   backendName: "ade-browser",
                   toolName: "browser record",
-                  callerRoot: process.cwd(),
+                  ...proofCallerRootArgs(),
                   ...ownerBase,
                   inputs: shouldIngest
                     ? [
@@ -23508,7 +23512,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                 backendStyle: "manual",
                 backendName: "ade-browser",
                 toolName: "browser proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 ...ownerBase,
                 inputs: [
                   {

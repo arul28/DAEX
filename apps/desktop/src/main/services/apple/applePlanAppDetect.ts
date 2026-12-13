@@ -13,6 +13,7 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { appleWorkspacePath } from "./appleWorkspace";
+import { resolveExpoCliScript } from "../expo/expoMetroService";
 
 const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
 const MAX_SCAN_FILES = 120;
@@ -654,7 +655,8 @@ async function classifySingleAppDir(
 
   if (targets.size === 0) targets.add("ios");
   // A fresh `expo init` app has no node_modules yet: the plan's preview step adds --install.
-  const dependenciesInstalled = expoDetection.isExpo ? await hasNodeModules(dir) : undefined;
+  // The same check `expo preview` makes before it says deps_missing (Expo's own CLI is installed).
+  const dependenciesInstalled = expoDetection.isExpo ? resolveExpoCliScript(dir) !== null : undefined;
 
   return {
     root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,

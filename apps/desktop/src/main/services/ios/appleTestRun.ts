@@ -114,11 +114,17 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     failed: Number(match[3]),
   }));
   if (!lines.length) return null;
-  // The line printed after the run-wide suite's own "passed/failed at" line,
-  // else the largest.
-  const runIndex = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].pop()?.index;
-  const line = (runIndex !== undefined ? lines.find((entry) => entry.index > runIndex) : undefined)
-    ?? lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
+  // The line printed after each run-wide suite's own "passed/failed at" line,
+  // added up over the run's test bundles (each prints its own), else the
+  // largest. The last one alone read a passing run whose last bundle was
+  // empty as "no test ran".
+  const runIndexes = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].map((match) => match.index ?? 0);
+  const runLines = runIndexes
+    .map((runIndex, at) => lines.find((entry) => entry.index > runIndex && (at + 1 >= runIndexes.length || entry.index < runIndexes[at + 1]!)))
+    .filter((entry): entry is (typeof lines)[number] => Boolean(entry));
+  const line = runLines.length
+    ? runLines.reduce((sum, entry) => ({ index: entry.index, executed: sum.executed + entry.executed, skipped: sum.skipped + entry.skipped, failed: sum.failed + entry.failed }))
+    : lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
   // "M failures" counts failed assertions: one test with two failing asserts
   // adds two. Take off each failed case's assertions past its first. A failure
   // with no case line or no assertion line (a crash) keeps its count.
@@ -262,7 +268,8 @@ export function testRunFailureReason(output: string, run: {
     if ((run.testsExecuted ?? 0) > 0) return "The test run failed after its tests ran; the log has the details.";
     return `xcodebuild exited ${run.exitCode ?? "without a code"} before any test ran; the log has the details.${onlyHint}`;
   }
-  if (!run.buildOnly && (run.testsExecuted ?? 0) === 0) {
+  // Only a run that said it ran zero: unknown totals (no summary line) are not "none".
+  if (!run.buildOnly && run.testsExecuted === 0) {
     return `No test ran.${onlyHint || " The scheme has no test target that runs on this device."}`;
   }
   return null;

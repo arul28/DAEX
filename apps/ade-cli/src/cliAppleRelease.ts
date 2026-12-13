@@ -4,6 +4,7 @@ import type { AppleLocalReleaseResult } from "../../desktop/src/shared/types/ios
 import { APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE } from "../../desktop/src/main/services/apple/appleLocalRelease";
 import { normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/appStoreConnect";
 import { parseStrictFlags } from "./cliStrictFlags";
+import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
 
 /**
  * CLI argument parsing, platform gating, and text formatting for
@@ -63,7 +64,7 @@ export function assertAppleReleasePlatform(options: {
   const targetMachine = options.targetMachine?.trim() || null;
   if (platform !== "darwin" && !targetMachine) {
     throw options.createUsageError(options.dryRun
-      ? `A full release dry run builds with Xcode, so it needs a Mac: \`${BRAND.CLI} apple release --dry-run --machine "<Mac>"\`. `
+      ? `A full release dry run reads the project's Xcode signing settings, so it runs on a Mac: \`${BRAND.CLI} apple release --dry-run --machine "<Mac>"\`. `
         + `From here, \`${BRAND.CLI} apple release --machine cloud --dry-run\` checks App Store Connect, the team and the bundle ID without building.`
       : APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE);
   }
@@ -286,16 +287,30 @@ export function cloudReleaseDryRunResult(input: {
   app: { root: string | null; stack: string; bundleIdentifier: string | null } | null;
   bundleIdFlag: string | null;
   teamIdFlag: string | null;
+  buildNumberFlag?: string | null;
 }): Record<string, unknown> {
   const checks: CloudReleaseCheck[] = [];
+  // The same rules the brain and the server apply to a real cloud release (`CLOUD_RELEASE_ARGS`).
+  const rule = (field: keyof typeof CLOUD_RELEASE_ARGS, value: string | null): string | null =>
+    value && !CLOUD_RELEASE_ARGS[field].pattern.test(value) ? CLOUD_RELEASE_ARGS[field].words : null;
   const app = input.app;
   checks.push(app && app.stack !== "other"
     ? { label: "App", status: "pass", detail: `${app.root ?? "?"} (${app.stack})` }
     : { label: "App", status: "fail", detail: "No iOS or Expo app here. Pass --path <app folder>." });
   const bundleId = input.bundleIdFlag ?? app?.bundleIdentifier ?? null;
-  checks.push(bundleId
-    ? { label: "Bundle ID", status: "pass", detail: bundleId }
-    : { label: "Bundle ID", status: "fail", detail: "None found. Set ios.bundleIdentifier (Expo) or PRODUCT_BUNDLE_IDENTIFIER, or pass --bundle-id." });
+  const badBundleId = rule("bundleId", bundleId);
+  checks.push(!bundleId
+    ? { label: "Bundle ID", status: "fail", detail: "None found. Set ios.bundleIdentifier (Expo) or PRODUCT_BUNDLE_IDENTIFIER, or pass --bundle-id." }
+    : badBundleId
+      ? { label: "Bundle ID", status: "fail", detail: `${bundleId}: ${badBundleId}` }
+      : { label: "Bundle ID", status: "pass", detail: bundleId });
+  const buildNumber = input.buildNumberFlag ?? null;
+  const badBuildNumber = rule("buildNumber", buildNumber);
+  checks.push(!buildNumber
+    ? { label: "Build number", status: "skip", detail: "the project's own (pass --build-number to set it)" }
+    : badBuildNumber
+      ? { label: "Build number", status: "fail", detail: `${buildNumber}: ${badBuildNumber}` }
+      : { label: "Build number", status: "pass", detail: buildNumber });
   const refusal = cloudReleaseTeamRefusal(input.ascStatus, input.projectKeys);
   const status = input.ascStatus && typeof input.ascStatus === "object" ? input.ascStatus as { teams?: unknown } : null;
   const teams = Array.isArray(status?.teams) ? status.teams as Array<{ teamName?: unknown; isDefault?: unknown }> : [];
@@ -303,8 +318,11 @@ export function cloudReleaseDryRunResult(input: {
   checks.push(refusal
     ? { label: "App Store Connect", status: "fail", detail: refusal }
     : { label: "App Store Connect", status: "pass", detail: `signs with ${typeof defaultTeam?.teamName === "string" ? defaultTeam.teamName : "the default team"}` });
+  const badTeam = rule("team", input.teamIdFlag);
   checks.push(input.teamIdFlag
-    ? { label: "Developer team", status: "pass", detail: `DEVELOPMENT_TEAM ${input.teamIdFlag}` }
+    ? badTeam
+      ? { label: "Developer team", status: "fail", detail: `${input.teamIdFlag}: ${badTeam}` }
+      : { label: "Developer team", status: "pass", detail: `DEVELOPMENT_TEAM ${input.teamIdFlag}` }
     : { label: "Developer team", status: "skip", detail: "the project's own DEVELOPMENT_TEAM (pass --team-id to set it)" });
   const ok = checks.every((check) => check.status !== "fail");
   return {
