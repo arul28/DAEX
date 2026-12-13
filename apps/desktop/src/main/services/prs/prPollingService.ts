@@ -543,6 +543,10 @@ export function createPrPollingService({
       }
       if (fingerprintUnchanged && !hasPendingDeferredFailureAnnouncement && lastByPrId.size === prs.length) {
         for (const pr of prs) {
+          const prev = lastByPrId.get(pr.id);
+          if (prev) {
+            prev.syncedAtMs = Date.parse(pr.lastSyncedAt ?? "") || 0;
+          }
           setLastPolledAt(pr.id, polledAt);
         }
         consecutiveFailures = 0;

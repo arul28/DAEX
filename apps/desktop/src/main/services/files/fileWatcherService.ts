@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { FileChangeEvent } from "../../../shared/types";
 import { watchTree, type TreeWatcher, type TreeWatcherEvent, type TreeWatcherOptions } from "../shared/treeWatcher";
@@ -76,8 +77,20 @@ export function createFileWatcherService() {
   const pendingCloseBySub = new Map<string, NodeJS.Timeout>();
   const pendingCloseByWatcher = new Map<string, NodeJS.Timeout>();
 
-  const makeWatcherKey = (rootPath: string, includeIgnored: boolean): string =>
-    `${pathKey(rootPath)}::${includeIgnored ? "all" : "default"}`;
+  const makeWatcherKey = (rootPath: string, includeIgnored: boolean): string => {
+    const absolute = path.resolve(rootPath);
+    let canonical = absolute;
+    try {
+      canonical = fs.realpathSync.native(absolute);
+    } catch {
+      // Keep resolved path when realpath fails.
+    }
+    // On POSIX (including case-sensitive macOS volumes), `realpathSync.native`
+    // resolves symlinks and canonical case on case-insensitive APFS without
+    // collapsing distinct case-sensitive folders like `/repos/App` vs `/repos/app`.
+    const folderIdentity = process.platform === "win32" ? pathKey(canonical) : canonical;
+    return `${folderIdentity}::${includeIgnored ? "all" : "default"}`;
+  };
 
   const clearPending = (key: string): void => {
     const pending = pendingBySub.get(key);
