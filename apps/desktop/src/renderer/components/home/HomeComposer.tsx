@@ -15,6 +15,7 @@ import {
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AgentChatLocalFileRef, AiSettingsStatus, LaneSummary } from "../../../shared/types";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
+import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
@@ -529,6 +530,12 @@ export default function HomeComposer({
   // Files save where the chat will run, as they do in a Work draft. With no
   // destination yet, desktop keeps them on this computer.
   const attachmentBinding = destinationBinding && !(pick?.kind === "remote" && pick.needsConnection) ? destinationBinding : null;
+  // Files stay on this device, and Work saves them when it sends, for a
+  // destination this window can't write to yet: a local project with no open
+  // tab, or DAEX Cloud (a lane's own computer, made by the send).
+  const openTabRoots = useAppStore((state) => state.openProjectTabRoots);
+  const holdFilesOnDevice = isCloudTarget || (destinationBinding?.kind === "local"
+    && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
   const attachmentUnavailable = webMode && !attachmentBinding
     ? (selected ? "Files can be added once this computer is connected." : "Pick a project to add files.")
     : null;
@@ -674,6 +681,7 @@ export default function HomeComposer({
             draft={draft}
             attachments={attachments}
             composerMachineBinding={attachmentBinding}
+            holdFilesOnDevice={holdFilesOnDevice}
             attachmentPersistenceUnavailableReason={attachmentUnavailable}
             allowAttachmentOnlySubmit
             pendingInput={null}

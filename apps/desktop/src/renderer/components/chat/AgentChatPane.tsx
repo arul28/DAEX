@@ -686,7 +686,7 @@ import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } fr
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { hasHeldAttachments, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -17686,6 +17686,30 @@ export function AgentChatPane({
     // Taken at Send, before any await: a new draft asked for after this
     // keeps the screen (`launchMayOpenItsSession`).
     const newDraftMarkAtSend = markNewDraftRequests(workDraftProjectStateKey);
+    // Files kept on this device (Home holds them for a project this window
+    // could not write to before its tab opened, and for DAEX Cloud) are saved
+    // now where this draft saves its own files, so every launch below carries
+    // them as it carries those. One that can't be saved sends nothing: the
+    // draft keeps the message and every file.
+    if (hasHeldAttachments(snapshot.attachments)) {
+      try {
+        const deviceHeld = await prepareDeviceHeldForSend({
+          api: agentChatApiRef.current,
+          sessionId: null,
+          pin: draftExecutionBindingRef.current,
+          attachments: snapshot.attachments,
+          carriesComments: false,
+          machineRests: false,
+          machineName: draftMachineDisplayNameRef.current,
+        });
+        snapshot = { ...snapshot, attachments: deviceHeld.attachments };
+        for (const path of deviceHeld.stagedHeldPaths) sentHeldAttachmentPathsRef.current.add(path);
+      } catch (heldError) {
+        setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
+        return;
+      }
+      if (!paneMountedRef.current) return;
+    }
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
       if (cloudSend.notice) return;

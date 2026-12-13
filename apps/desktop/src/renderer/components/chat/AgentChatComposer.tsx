@@ -355,6 +355,7 @@ import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
 import {
   AttachmentConversionError,
   attachmentPlanRejection,
+  CONSERVATIVE_ATTACHMENT_STAGING_MODE,
   normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
@@ -2601,6 +2602,7 @@ function AgentChatComposerImpl({
   attachmentDraftIds,
   annotationHandlers,
   composerMachineBinding = null,
+  holdFilesOnDevice = false,
   composerMachineLabel = null,
   scheduledSendContext = null,
   machineChipAction = null,
@@ -2895,6 +2897,12 @@ function AgentChatComposerImpl({
   annotationHandlers?: ChatAttachmentAnnotationHandlers | null;
   /** Effective runtime owning this composer and its prompt stashes. */
   composerMachineBinding?: OpenProjectBinding | null;
+  /**
+   * Keep attached files on this device until the send, which saves them on the
+   * chat's machine. Home sets it for a project this window may not write to
+   * yet (a local project with no open tab).
+   */
+  holdFilesOnDevice?: boolean;
   /**
    * Where the chat runs when its binding cannot say yet: an ADE Cloud launch
    * still being set up runs on its new computer, not on the tab's machine.
@@ -3676,7 +3684,8 @@ function AgentChatComposerImpl({
   // The chat's computer rests or is temporarily offline/restarting: hold
   // pre-send writes and attachments on this device so pasting/typing never
   // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
-  const holdWritesOnDevice = (chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId);
+  const holdWritesOnDevice = holdFilesOnDevice
+    || ((chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId));
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
@@ -4717,7 +4726,10 @@ function AgentChatComposerImpl({
       // One probe per batch, not per file: the answer is a property of the
       // machine, and asking again mid-batch would only widen the window in
       // which half the files were staged under a different contract.
-      const stagingMode = await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
+      // Held files go as bytes: no machine is asked how it stages.
+      const stagingMode = holdFilesOnDevice
+        ? CONSERVATIVE_ATTACHMENT_STAGING_MODE
+        : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
         if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
