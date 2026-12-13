@@ -8905,26 +8905,49 @@ export function createLaneService({
         const remoteBranchForLease = branchNameFromLaneRef(lane.branch_ref);
         let preRemoteHeadSha: string | null = null;
         if (remoteBranchForLease) {
-          const upstreamRes = await runGit(["rev-parse", "--verify", "--quiet", "@{upstream}"], {
-            cwd: lane.worktree_path,
-            timeoutMs: 8_000,
-          }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-          const remoteTrackingRes = upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()
-            ? upstreamRes
-            : await runGit(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${remoteBranchForLease}`], {
+          const tryRevParse = async (ref: string) => {
+            try {
+              return await runGit(["rev-parse", "--verify", "--quiet", ref], {
                 cwd: lane.worktree_path,
                 timeoutMs: 8_000,
-              }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+              });
+            } catch {
+              return { exitCode: 1, stdout: "", stderr: "" };
+            }
+          };
+          const upstreamRes = await tryRevParse("@{upstream}");
+          const remoteTrackingRes = upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()
+            ? upstreamRes
+            : await tryRevParse(`refs/remotes/origin/${remoteBranchForLease}`);
           const candidateSha = remoteTrackingRes.exitCode === 0 ? remoteTrackingRes.stdout.trim() : "";
           if (/^[0-9a-f]{40}$/i.test(candidateSha)) {
             preRemoteHeadSha = candidateSha;
           }
         }
-        preRemoteHeadByLane.set(lane.id, preRemoteHeadSha);
         if (!laneItem.preHeadSha) {
           failRunAtLane(laneItem, lane.id, index, `Unable to resolve HEAD for ${lane.name}`);
           break;
         }
+        if (preRemoteHeadSha && preRemoteHeadSha !== laneItem.preHeadSha) {
+          // Require the remote tip to be an ancestor of local HEAD before
+          // rebasing so a subsequent `--force-with-lease` push can never
+          // overwrite commits pushed from another machine that haven't been
+          // pulled into this lane yet.
+          const remoteIsAncestor = await runGit(
+            ["merge-base", "--is-ancestor", preRemoteHeadSha, laneItem.preHeadSha],
+            { cwd: lane.worktree_path, timeoutMs: 8_000 },
+          );
+          if (remoteIsAncestor.exitCode !== 0) {
+            failRunAtLane(
+              laneItem,
+              lane.id,
+              index,
+              `Remote branch ${remoteBranchForLease} has commits that are not in ${lane.name} yet. Pull/sync the lane before rebasing so remote commits are not overwritten.`,
+            );
+            break;
+          }
+        }
+        preRemoteHeadByLane.set(lane.id, preRemoteHeadSha);
 
         const alreadyCurrent = await runGit(["merge-base", "--is-ancestor", parentHead, laneItem.preHeadSha], {
           cwd: lane.worktree_path,
