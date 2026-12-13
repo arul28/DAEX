@@ -41,7 +41,6 @@ import {
   getProjectWorkSummary,
 } from "../../desktop/src/main/services/projects/projectDetailService";
 import { inspectProjectPath } from "../../desktop/src/main/services/projects/projectPathInspector";
-import { createProjectScaffoldService } from "../../desktop/src/main/services/projects/projectScaffoldService";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { githubExtraHeaderGitEnv } from "../../desktop/src/main/services/git/gitTransportAuth";
 import type { SyncHostRecoveryResult } from "../../desktop/src/shared/types/syncHostRecovery";
@@ -1367,6 +1366,7 @@ function withLentMachineServices(runtime: AdeRuntime, lend: (runtime: AdeRuntime
 }
 
 async function createMachineProjectScaffoldService() {
+  const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
   const account = getMachineAccountStores(machineProjectLogger);
   const githubService = createHeadlessGitHubService(
     process.cwd(),

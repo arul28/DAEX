@@ -551,7 +551,6 @@ import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
-import { createProjectScaffoldService } from "../../desktop/src/main/services/projects/projectScaffoldService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
 import { withLinkSummary } from "./connectionLinkSummary";
@@ -35552,6 +35551,7 @@ async function runServe(
       }
     : null;
   const createHeadlessProjectScaffoldService = async () => {
+    const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
     const stores = syncEnabled ? machineAccountStoresForRecords() : null;
     const { createHeadlessAccountVaultBridge } = stores
       ? await import("./services/account/accountRuntimeLifecycle")
