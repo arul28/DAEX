@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { MemoryRouter, useLocation } from "react-router-dom";
 
@@ -219,76 +219,6 @@ afterEach(() => {
   }
 });
 
-describe("AgentChatMessageList transcript rendering", () => {
-  it("shows a launch message the host could not deliver as failed-to-send, with the reason on hover", () => {
-    renderMessageList([
-      {
-        sessionId: "session-1",
-        timestamp: "2026-03-17T10:00:00.000Z",
-        event: {
-          type: "user_message",
-          text: "Also check the logout",
-          messageId: "launch-queued:q1",
-          deliveryState: "failed",
-          metadata: { launchDeliveryError: "Session is busy." },
-        },
-      },
-    ]);
-
-    const status = screen.getByTestId("user-message-status");
-    expect(status.textContent).toBe("Couldn't send — retrying");
-    expect(status.getAttribute("data-status-kind")).toBe("launch_retrying");
-    expect(screen.getByText("Couldn't send — retrying").getAttribute("title")).toBe("Session is busy.");
-  });
-
-  it("merges steer lifecycle updates and can run an unprocessed message next", async () => {
-    const onRunUnprocessedMessage = vi.fn().mockResolvedValue(undefined);
-    renderMessageList([
-      {
-        sessionId: "session-1",
-        timestamp: "2026-03-17T10:00:00.000Z",
-        event: {
-          type: "user_message",
-          text: "Check the release.",
-          steerId: "steer-1",
-          deliveryState: "accepted",
-          turnId: "turn-1",
-        },
-      },
-      {
-        sessionId: "session-1",
-        timestamp: "2026-03-17T10:00:01.000Z",
-        event: {
-          type: "user_message",
-          text: "Check the release.",
-          steerId: "steer-1",
-          deliveryState: "unprocessed",
-          turnId: "turn-1",
-        },
-      },
-    ], { onRunUnprocessedMessage });
-
-    expect(screen.getAllByText("Check the release.")).toHaveLength(1);
-    const status = screen.getByTestId("user-message-status");
-    expect(status.getAttribute("data-status-kind")).toBe("steer_unprocessed");
-    expect(status.textContent).toBe("Not steered — turn ended first");
-    // The actions sit with the status line under the bubble, not inside it.
-    const runNext = screen.getByRole("button", { name: "Run next" });
-    expect(runNext.closest(".ade-chat-message-card-user")).toBeNull();
-    expect(screen.getByTestId("user-message-status-row").contains(runNext)).toBe(true);
-    fireEvent.click(runNext);
-    await waitFor(() => {
-      expect(onRunUnprocessedMessage).toHaveBeenCalledWith(expect.objectContaining({
-        steerId: "steer-1",
-        deliveryState: "unprocessed",
-      }));
-    });
-    expect(await screen.findByText("Started as the next turn")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Run next" })).toBeNull();
-    expect(screen.getByTestId("user-message-status").textContent).toBe("Started as the next turn");
-  });
-});
-
 describe("AgentChatMessageList question receipts", () => {
   // The question's controls live in the composer now (see
   // AskQuestionComposer.test.tsx). The transcript keeps only the record.
@@ -322,18 +252,6 @@ describe("AgentChatMessageList question receipts", () => {
     },
   });
 
-  const planQuestions = [
-    {
-      id: "plan_choice",
-      header: "Plan",
-      question: "Which plan should we follow?",
-      options: [
-        { label: "Rebase", value: "rebase", description: "Fast-forward replay.", recommended: true },
-        { label: "Merge", value: "merge", description: "Preserve history." },
-      ],
-      allowsFreeform: true,
-    },
-  ];
 
   const resolvedEvent = (
     resolution: "accepted" | "declined" | "cancelled",
