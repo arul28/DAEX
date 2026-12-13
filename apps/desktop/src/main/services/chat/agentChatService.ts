@@ -9626,6 +9626,7 @@ function codexFileChanges(raw: unknown) {
     paths.push(change.path);
     if (move) paths.push(move);
   }
+  // One unreadable change makes the whole list unusable for approval.
   return { changes, paths: changes.length === raw.length ? paths : [] };
 }
 

@@ -95,6 +95,20 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     expect(registry.isDeleted(ID)).toBe(true);
   });
 
+  it("leaves a CTO deleted when the delete came before the folder's first remote", async () => {
+    const { settings, registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-02T00:00:00.000Z" } }]);
+    const writesBefore = settings.set.mock.calls.length;
+    // The repository address is a new way to name the same CTO, not a new CTO.
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toEqual({ outcome: "deleted", botId: ID });
+    expect(settings.set.mock.calls.length).toBe(writesBefore);
+    expect(registry.isDeleted(localId)).toBe(true);
+    expect(registry.get(ID)).toBeNull();
+  });
+
   it("is never written by a computer that hasn't read the account, where it looks missing", async () => {
     const { settings, registry } = accountRows();
     settings.sync = async () => "unavailable";
