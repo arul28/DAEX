@@ -10,13 +10,14 @@
  * unchecking it stops the pass there; the pass itself stays in the account.
  */
 import { useEffect, useRef, useState } from "react";
-import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import type { OpenProjectBinding } from "../../../../../shared/types";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
 import { BRAND } from "../../../../../shared/brand";
 import { ipcErrorMessage } from "../../../../lib/format";
-import { accountReadStamp, isAccountReadCurrent } from "../../../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../../../shared/ModelPicker/sharedCatalogFetch";
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
@@ -26,6 +27,43 @@ import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnly
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
+
+/** A switch can finish after the menu's follow-up read. Listen on the
+ * destination until that account arrives or leaves, even if Settings closes.
+ * Stop listening if we lose the account or the computer never answers. */
+function followLoginSwitch(
+  pin: OpenProjectBinding | null,
+  provider: ProviderLoginProvider,
+  keys: readonly string[],
+  on: boolean,
+  completed: () => void,
+): void {
+  const bridge = window.ade?.providerLogins;
+  if (!bridge?.onChanged || !bridge.status || !keys.length) return;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    unsubscribe();
+    offAccount();
+    window.clearTimeout(deadline);
+  };
+  const check = () => {
+    void bridge.status({ provider }, pin).then((status) => {
+      if (stopped) return;
+      const local = status.providers.find((row) => row.provider === provider)?.local;
+      if (!local) return;
+      const present = Boolean(local.key && keys.includes(local.key))
+        || (provider === "codex" && status.codexAccounts?.some((entry) => keys.includes(entry.key)) === true);
+      if (present !== on) return;
+      stop();
+      completed();
+    }).catch(() => undefined);
+  };
+  const unsubscribe = bridge.onChanged(check, pin);
+  const deadline = window.setTimeout(stop, 60_000);
+  const offAccount = onAccountScopeChange(stop);
+  check();
+}
 
 export type AccountComputerRow = {
   computer: SignInComputer;
@@ -319,23 +357,30 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         return;
       }
       if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(onComputer(done.message, computer));
+      const refreshModels = () => target && refreshRuntimeCatalogsForMachine(target.pin, {
+        refreshProvider: catalogRefreshProviderOf(provider),
+        revalidateStatus: true,
+      });
+      let refreshed: Promise<void> | null = null;
       if (done?.result === "finishing") {
-        // The file switch can outlive this menu. Finish the shared catalog
-        // refresh even when the person has already gone back to the composer.
+        if (target) followLoginSwitch(target.pin, provider, account.keys, on, () => {
+          if (!isAccountReadCurrent(stamp)) return;
+          refreshed = refreshModels();
+          void refreshed?.then(() => {
+            if (isAccountReadCurrent(stamp)) return signIns.askAgain(asked);
+          });
+        });
         await signIns.askAgain(asked);
         await new Promise((resolve) => window.setTimeout(resolve, FINISHING_MS));
         if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
       }
       if (target && (done?.result === "done" || done?.result === "finishing")) {
-        const refreshed = refreshRuntimeCatalogsForMachine(target.pin, {
-          refreshProvider: catalogRefreshProviderOf(provider),
-          revalidateStatus: true,
-        });
+        refreshed ??= refreshModels();
         // A Codex probe can clear an earlier refusal. Read the account row
         // after that verdict when recovering an already broken sign-in.
         const read = signIns.reads.get(computer.id);
         if (on && provider === "codex" && read?.state === "ok" && read.instances?.some((entry) =>
-          entry.loginBroken && accountOfInstance(where.accounts, entry, computer.id) === account)) {
+          entry.provider === provider && entry.loginBroken && accountOfInstance(where.accounts, entry, computer.id) === account)) {
           await refreshed;
           if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
         }

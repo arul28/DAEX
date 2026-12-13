@@ -21,6 +21,7 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
+import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 
 describe("createAgentChatService", () => {
   describe("interaction mode", () => {
@@ -1401,6 +1402,38 @@ describe("createAgentChatService", () => {
       expect(mockState.cursorSdkSendCalls.at(-1)).toEqual(expect.objectContaining({
         modelParams: [{ id: "speed", value: "standard" }],
       }));
+    });
+
+    it("keeps the new login's catalog when a previous build finishes last", async () => {
+      const { service } = createService();
+      let started!: () => void;
+      let release!: () => void;
+      const probing = new Promise<void>((resolve) => { started = resolve; });
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+        started();
+        await blocked;
+        return { modelIds: [], providers: [], descriptors: [], error: null };
+      });
+      mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-5.5" }] });
+      const older = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+      try {
+        await probing;
+        noteProviderModelsChanged("codex");
+        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
+        const current = await service.getModelCatalog({ mode: "force", refreshProvider: "codex" });
+        release();
+        await older;
+        const cached = await service.getModelCatalog({ mode: "cached" });
+        expect(cached.stale).toBe(false);
+        expect(cached.groups).toEqual(current.groups);
+        const codex = cached.groups.find((group) => group.key === "codex");
+        expect(codex?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models.map((m) => m.id))))
+          .toContain("openai/gpt-6.3-astra");
+      } finally {
+        release();
+        service.forceDisposeAll();
+      }
     });
 
     it("keeps unconnected OpenCode providers out of the model catalog", async () => {
