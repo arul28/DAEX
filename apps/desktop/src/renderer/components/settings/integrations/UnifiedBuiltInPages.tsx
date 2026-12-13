@@ -31,6 +31,7 @@ import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
 import { settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useMachineFacts } from "../machines/machineFacts";
+import "./integrationStyles";
 
 type ComputerGitHubRead =
   | { phase: "loading" }

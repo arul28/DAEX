@@ -312,19 +312,28 @@
 
 /* ── An app's own page ── */
 .ade-app-page { display: flex; flex-direction: column; gap: 22px; }
+/* The same header card as the built-in integrations (integrationPage.css
+   `.ade-ig-hero`): identity at the left, the page's actions at the right on
+   the card's own surface, a soft glow behind the icon only. */
 .ade-app-hero {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 16px;
-  padding: 6px 0 4px;
+  gap: 18px;
+  padding: 20px 22px;
+  border-radius: var(--radius-lg, 14px);
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background:
+    radial-gradient(420px 160px at 0% 0%, color-mix(in srgb, var(--color-accent) 11%, transparent), transparent 70%),
+    var(--kit-card-bg, var(--color-surface));
+  box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.6);
 }
 .ade-app-hero-text { flex: 1 1 220px; min-width: 0; }
 .ade-app-hero-text > h2 {
   margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
   color: var(--color-fg);
 }
 .ade-app-hero-text > p {

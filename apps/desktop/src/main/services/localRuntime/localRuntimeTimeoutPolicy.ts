@@ -391,6 +391,9 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["app_store_connect.appleIdSubmitCode", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["app_store_connect.appleIdSelectTeam", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["app_store_connect.appleIdConfirmCreate", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  // The home's reads: the first one on a computer may download asc first.
+  ["app_store_connect.listApps", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appStatus", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   // A `needsTools` variable runs a read-only agent task (its own limit is 3 min).

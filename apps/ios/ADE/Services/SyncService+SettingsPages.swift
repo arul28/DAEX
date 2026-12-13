@@ -292,6 +292,46 @@ struct SettingsAppStoreConnectStatus: Decodable, Equatable {
   }
 }
 
+/// `appStoreConnect.listApps`: the default team's apps (reads only, never the key).
+struct SettingsAppStoreConnectApps: Decodable, Equatable {
+  var teamId: String?
+  var teamName: String?
+  var apps: [App]
+
+  struct App: Decodable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var bundleId: String?
+  }
+}
+
+/// `appStoreConnect.appStatus`: where one app stands with Apple, and Apple's next step in plain words.
+struct SettingsAppStoreConnectAppStatus: Decodable, Equatable {
+  var appId: String
+  /// "green", "yellow", "red" or "unknown".
+  var health: String
+  var nextAction: String?
+  var appStore: Stage?
+  var testflight: TestFlight?
+  var latestBuild: Build?
+
+  struct Stage: Decodable, Equatable {
+    var version: String?
+    var state: String?
+  }
+
+  struct TestFlight: Decodable, Equatable {
+    var state: String?
+  }
+
+  struct Build: Decodable, Equatable {
+    var version: String?
+    var buildNumber: String?
+    var processingState: String?
+    var expired: Bool?
+  }
+}
+
 /// `machine_stats.get`, the fast system readings for Settings › Machines.
 struct SettingsMachineStats: Decodable, Equatable {
   struct Cpu: Decodable, Equatable {
@@ -506,6 +546,29 @@ extension SyncService {
       disconnectOnTimeout: false,
       timeoutNanoseconds: 160_000_000_000,
       as: SettingsAppStoreConnectStatus.self
+    )
+  }
+
+  /// The team's apps. The computer asks Apple (and may fetch asc first), so it gets a check's time.
+  func fetchAppStoreConnectApps() async throws -> SettingsAppStoreConnectApps {
+    try await sendDecodableCommand(
+      action: "appStoreConnect.listApps",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 160_000_000_000,
+      as: SettingsAppStoreConnectApps.self
+    )
+  }
+
+  func fetchAppStoreConnectAppStatus(appId: String, teamId: String?) async throws -> SettingsAppStoreConnectAppStatus {
+    var args: [String: Any] = ["appId": appId]
+    if let teamId { args["teamId"] = teamId }
+    return try await sendDecodableCommand(
+      action: "appStoreConnect.appStatus",
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 160_000_000_000,
+      as: SettingsAppStoreConnectAppStatus.self
     )
   }
 

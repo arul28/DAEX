@@ -190,7 +190,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   app_store_connect: {
     only: [
       "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
-      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     ],
   },
   mac_apps: { only: ["setSettings"] },
@@ -472,7 +472,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Settings or the connect card; `verify` only re-asks Apple and stays open.
   app_store_connect: [
     "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
-    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
   ],
   // Only the person's desktop saves a key or runs Claude's sign-in for new machines.
   // Entering an invite code sets the account's referrer once, forever: the
@@ -598,7 +598,8 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's App Store Connect key, from a window with no project (`appStoreConnect.call`).
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
-    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
+    "listApps", "appStatus", "activity",
   ],
   mac_apps: [
     "listStatuses", "getStatus", "setSettings",
@@ -1540,7 +1541,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // Status (never the key), Apple check, and the person's own writes.
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
-    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
+    "listApps", "appStatus", "activity",
   ],
   // `request` raises the connect card in the caller's own chat; the person
   // types the key, and the host saves it. `status` reports connected or not,

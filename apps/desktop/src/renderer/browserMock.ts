@@ -1906,6 +1906,79 @@ function browserMockFlag(name: string): boolean {
 const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
 const MOCK_APP_STORE_CARD = browserMockFlag("mockAppStoreCard");
 const MOCK_APP_STORE_OFF = browserMockFlag("mockAppStoreOff");
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+/** The App Store Connect home's apps in the preview: one of each state a card can show. */
+const MOCK_ASC_APPS = [
+  {
+    id: "6700000001",
+    name: "Acme Shop",
+    bundleId: "com.acme.shop",
+    sku: "ACME-SHOP",
+    status: {
+      health: "green" as const,
+      nextAction: "No action needed.",
+      blockers: [],
+      latestBuild: { version: "2.4.0", buildNumber: "412", processingState: "VALID", expired: false, uploadedAt: hoursAgo(2) },
+      testflight: { state: "IN_BETA_TESTING", betaReviewState: "APPROVED", submittedAt: hoursAgo(2) },
+      appStore: { version: "2.3.1", state: "READY_FOR_DISTRIBUTION", createdAt: hoursAgo(240) },
+      review: { state: "COMPLETE", submittedAt: hoursAgo(260) },
+      iconUrl: null,
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000001", testFlight: "https://appstoreconnect.apple.com/apps/6700000001/testflight/ios" },
+    },
+  },
+  {
+    id: "6700000002",
+    name: "Trailhead",
+    bundleId: "com.acme.trailhead",
+    sku: "TRAILHEAD",
+    status: {
+      health: "yellow" as const,
+      nextAction: "Waiting for App Review.",
+      blockers: [],
+      latestBuild: { version: "1.2.0", buildNumber: "88", processingState: "VALID", expired: false, uploadedAt: hoursAgo(28) },
+      testflight: { state: "IN_BETA_TESTING", betaReviewState: "APPROVED", submittedAt: hoursAgo(27) },
+      appStore: { version: "1.2.0", state: "WAITING_FOR_REVIEW", createdAt: hoursAgo(30) },
+      review: { state: "WAITING_FOR_REVIEW", submittedAt: hoursAgo(26) },
+      iconUrl: null,
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000002", testFlight: "https://appstoreconnect.apple.com/apps/6700000002/testflight/ios" },
+    },
+  },
+  {
+    id: "6700000003",
+    name: "Acme Shop Beta",
+    bundleId: "com.acme.shop.beta",
+    sku: "ACME-SHOP-BETA",
+    status: {
+      health: "yellow" as const,
+      nextAction: "Prepare metadata and submit for review.",
+      blockers: [],
+      latestBuild: { version: "2.5.0", buildNumber: "415", processingState: "PROCESSING", expired: false, uploadedAt: hoursAgo(0.3) },
+      testflight: { state: "READY_FOR_BETA_TESTING", betaReviewState: null, submittedAt: null },
+      appStore: { version: "1.0", state: "PREPARE_FOR_SUBMISSION", createdAt: hoursAgo(900) },
+      review: null,
+      iconUrl: null,
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000003", testFlight: "https://appstoreconnect.apple.com/apps/6700000003/testflight/ios" },
+    },
+  },
+  {
+    id: "6700000004",
+    name: "Pocket Notes",
+    bundleId: "com.acme.pocketnotes",
+    sku: "POCKET-NOTES",
+    status: {
+      health: "red" as const,
+      nextAction: "Fix the rejected version and submit again.",
+      blockers: ["Guideline 2.1: the app crashed on launch during review."],
+      latestBuild: { version: "0.9.0", buildNumber: "23", processingState: "VALID", expired: true, uploadedAt: hoursAgo(2_400) },
+      testflight: { state: "EXPIRED", betaReviewState: null, submittedAt: null },
+      appStore: { version: "1.0", state: "REJECTED", createdAt: hoursAgo(2_500) },
+      review: { state: "UNRESOLVED_ISSUES", submittedAt: hoursAgo(2_300) },
+      iconUrl: null,
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000004", testFlight: null },
+    },
+  },
+];
+
 const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
 let mockAppStoreCardResolved = false;
 
@@ -13374,6 +13447,45 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           status: current,
         }),
         appleIdCancel: async () => ({ ok: true as const }),
+        /** `?mockAscWarm`: the last sign-in can still add a team with no second sign-in. */
+        appleIdWarmSession: async () => (browserMockFlag("mockAscWarm")
+          ? {
+              sessionId: "mock-apple-session",
+              phase: "needs_team" as const,
+              method: "auto" as const,
+              teams: [
+                { publicProviderId: teamA.issuerId, name: teamA.teamName },
+                { publicProviderId: teamB.issuerId, name: teamB.teamName },
+                { publicProviderId: "7c1d2e3f-0000-4aaa-9bbb-abcdefabcdef", name: "Trailhead Labs Inc." },
+              ],
+              connectedTeamIds: [teamA.issuerId],
+              addTeamUntil: new Date(Date.now() + 8 * 60_000).toISOString(),
+            }
+          : null),
+        /** `?mockAscAppsError`: Apple could not be reached. */
+        listApps: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+          if (browserMockFlag("mockAscAppsError")) throw new Error("Could not reach Apple. Check this computer's internet connection, then try again.");
+          return {
+            teamId: teamA.id,
+            teamName: teamA.teamName,
+            apps: MOCK_ASC_APPS.map(({ status: _status, ...app }) => app),
+            truncated: false,
+            fetchedAt: new Date().toISOString(),
+          };
+        },
+        appStatus: async ({ appId }: { appId: string }) => {
+          const app = MOCK_ASC_APPS.find((candidate) => candidate.id === appId) ?? MOCK_ASC_APPS[0]!;
+          await new Promise((resolve) => setTimeout(resolve, 500 + (MOCK_ASC_APPS.indexOf(app) * 450)));
+          return { appId, ...app.status, fetchedAt: new Date().toISOString() };
+        },
+        activity: async () => ({
+          entries: [
+            { at: new Date(Date.now() - 2 * 3_600_000).toISOString(), kind: "upload" as const, title: "Uploaded a build and sent it to TestFlight", app: "com.acme.shop" },
+            { at: new Date(Date.now() - 26 * 3_600_000).toISOString(), kind: "review" as const, title: "Submitted for App Review", app: "Trailhead" },
+            { at: new Date(Date.now() - 3 * 86_400_000).toISOString(), kind: "listing" as const, title: "Updated the App Store listing", app: "Trailhead" },
+          ],
+        }),
       };
     })(),
     jira: {

@@ -5961,6 +5961,12 @@ declare global {
         appleIdSelectTeam?: (args: { sessionId: string; publicProviderId: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdConfirmCreate?: (args: { sessionId: string; keyName?: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdCancel?: (sessionId: string) => Promise<{ ok: true }>;
+        /** A finished Apple ID sign-in that can still add another team without signing in again (local only). */
+        appleIdWarmSession?: () => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot | null>;
+        /** The App Store Connect home: the team's apps, one app's state, and what DAEX agents shipped. */
+        listApps?: (args?: { teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppsResult>;
+        appStatus?: (args: { appId: string; teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppStatus>;
+        activity?: (args?: { teamId?: string }) => Promise<{ entries: import("../shared/appStoreConnectOverview").AppStoreConnectActivityEntry[] }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {

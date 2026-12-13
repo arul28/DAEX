@@ -13798,6 +13798,7 @@ export function registerIpc({
   const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set([
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    "appleIdWarmSession", "listApps", "appStatus", "activity",
   ]);
   handle(IPC.appStoreConnectCall, async (_event, arg: unknown): Promise<unknown> => {
     const { action, args } = readActionRequest(arg);

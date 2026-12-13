@@ -382,7 +382,7 @@ export function CustomMcpAppPage({
           {!isWeb ? (
             <Button
               size="md"
-              variant="ghost"
+              variant="danger"
               casing="sentence"
               disabled={busy || !ready}
               onClick={() => void handleRemove()}
