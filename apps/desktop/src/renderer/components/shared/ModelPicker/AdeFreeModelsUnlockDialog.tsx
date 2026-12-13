@@ -5,7 +5,7 @@ import type { CloudFreeModelsState } from "../../../../shared/adeCloud";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
 import { CloudFreeGithubHold, freeModelsLockHold, useCloudFreeUnlock } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
 import { connectGithubForCloud } from "../../../lib/githubConnect";
-import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { cancelGithubAccountAppSignIn, restartGithubAccountAppSignInAsAuthorize, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { Banner } from "../../ui/notice";
 import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
 
@@ -36,7 +36,10 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   /** Waiting on the card page in the browser. */
   const [waiting, setWaiting] = useState(false);
   /** Waiting on GitHub: the account's sign-in says so, so a failed or cancelled one ends the wait too. */
-  const githubWaiting = useGithubAccountApp().connecting;
+  const github = useGithubAccountApp();
+  const githubWaiting = github.connecting;
+  // GitHub's install page shows an account that has the App already its settings, with no way back.
+  const installing = github.phase.kind === "waiting" && github.phase.connectMode === "install_and_auth";
   const doneRef = useRef(false);
   const finish = useCallback((state: CloudFreeModelsState | null) => {
     if (doneRef.current) return;
@@ -96,6 +99,9 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
     actions = [notNow];
   } else if (githubWaiting) {
     actions = [
+      ...(installing
+        ? [{ label: "Already installed? Sign in instead", variant: "link" as const, onClick: () => void restartGithubAccountAppSignInAsAuthorize(refreshCloudAccount) }]
+        : []),
       {
         label: "Open GitHub again",
         variant: "link",

@@ -88,6 +88,8 @@ const eventFormula = (events) => events
 
 export const PROPERTIES = Object.freeze({
   SURFACE: "surface",
+  // A server-side flow's step (`ade_github_app_connect`: started | returned | connected).
+  STEP: "step",
   SCREEN: "screen",
   FEATURE: "feature",
   ACTION: "action",
@@ -1232,7 +1234,7 @@ export const dashboardSpec = Object.freeze({
           "Every GitHub App connect the account server started → GitHub sent the person back → the grant was saved, within one day (`ade_github_app_connect`). Server-side, so no ad blocker or page unload loses a step. Break down by `connect_mode` (install_and_auth: GitHub's one-screen Install & Authorize; oauth_reauth: the sign-in alone) to compare them.",
           funnel({
             series: ["started", "returned", "connected"].map((step) => eventNode(EVENTS.GITHUB_APP_CONNECT, step, {
-              properties: [eventProperty("step", step)],
+              properties: [eventProperty(PROPERTIES.STEP, step)],
             })),
             windowInterval: 1,
           }),
