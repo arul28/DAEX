@@ -41,6 +41,16 @@ export type AppStoreConnectOverviewDeps = {
   warn: Warn;
 };
 
+/** A file's text, or "" when it does not exist; any other failure is thrown. */
+async function readIfPresent(file: string): Promise<string> {
+  try {
+    return await fs.promises.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "";
+    throw error;
+  }
+}
+
 function asRecord(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
@@ -143,11 +153,13 @@ export function createAppStoreConnectOverview(deps: AppStoreConnectOverviewDeps)
         return { entries: [] };
       }
       try {
-        // The rotated file first, so the newest lines come last.
-        const older = await fs.promises.readFile(`${file}.1`, "utf8").catch(() => "");
+        // The rotated file first, so the newest lines come last. Either may be
+        // missing: just after a rotation there is no live file yet.
+        const older = await readIfPresent(`${file}.1`);
+        const current = await readIfPresent(file);
         // Only this team's work (another DAEX account on this computer, or
         // another team, never sees it), and the newest of those.
-        return { entries: parseAscActivityLines(older + (await fs.promises.readFile(file, "utf8")), 30, (entry) => entry.team === issuer) };
+        return { entries: parseAscActivityLines(older + current, 30, (entry) => entry.team === issuer) };
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
           deps.warn("app_store_connect.activity_read_failed", { message: error instanceof Error ? error.message : String(error) });

@@ -794,6 +794,9 @@ describe("App Store Connect home", () => {
     const { entries } = await service.activity();
     expect(entries.map((entry) => entry.title)).toEqual(["Ours", "Ours, rotated"]);
     expect(entries.every((entry) => entry.team === ISSUER)).toBe(true);
+    // Just after a rotation there is no live file: the rotated lines still show.
+    fs.rmSync(file);
+    expect((await service.activity()).entries.map((entry) => entry.title)).toEqual(["Ours, rotated"]);
   });
 });
 
