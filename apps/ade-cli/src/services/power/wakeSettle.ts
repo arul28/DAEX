@@ -163,23 +163,26 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
     const now = monotonicNow();
     const wall = wallNow();
     anchor = { wall, mono: now };
-    if (lastWake) {
-      const awakeMs = now - lastWake.mono;
-      const sleptMs = (wall - lastWake.wall) - awakeMs;
-      if (awakeMs < WAKE_SETTLE_MAX_MS && sleptMs < WAKE_CLOCK_JUMP_MS) return;
-    }
+    // Slept since the last wake: the wall clock ran ahead of the monotonic one.
+    const slept = !lastWake || (wall - lastWake.wall) - (now - lastWake.mono) >= WAKE_CLOCK_JUMP_MS;
+    if (lastWake && !slept && now - lastWake.mono < WAKE_SETTLE_MAX_MS) return;
     lastWake = { wall, mono: now };
-    const started = !wake;
-    if (started) wake = { source, startedAt: now, held: new Map(), longestWaitMs: 0 };
-    // A new sleep while the last wake was still settling: its rush starts now.
-    else if (wake) wake.startedAt = now;
+    let event: "power.wake_settle_started" | "power.wake_settle_restarted" | null = null;
+    if (!wake) {
+      wake = { source, startedAt: now, held: new Map(), longestWaitMs: 0 };
+      event = "power.wake_settle_started";
+    } else if (slept) {
+      // A new sleep while the last wake was still settling: its rush starts now.
+      wake.startedAt = now;
+      event = "power.wake_settle_restarted";
+    }
     // The first share read starts the window it measures.
     loopBusyShare();
     if (!ticking) {
       ticking = true;
       setTimer(tick, WAKE_SETTLE_TICK_MS);
     }
-    if (started) log("power.wake_settle_started", { source });
+    if (event) log(event, { source });
   };
 
   /** A wake nobody announced yet: the wall clock ran on while the monotonic clock stood. */

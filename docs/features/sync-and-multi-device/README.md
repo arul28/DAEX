@@ -571,7 +571,8 @@ or at a call when the wall clock ran a minute past the monotonic clock. The held
 the main thread was busy less than half of the last second, then go one per
 calm second; past 90 s they go one per second regardless.
 `power.wake_settle_started` / `power.wake_settle_ended` (held jobs, longest
-wait) log each wake.
+wait) log each wake, and `power.wake_settle_restarted` a second sleep while
+one was still settling.
 
 A 401 forces one token refresh and one retry; only a repeated 401/403 is
 `auth_expired`. Rename is `PATCH /account/machines/:machineKey` with

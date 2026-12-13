@@ -104,11 +104,12 @@ let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
-let collectTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
+/** Unattended agents went since the last Stage 2: their teardown left garbage, so the next one skips the ten-minute wait. */
+let agentsReleasedSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
 
 /**
@@ -140,8 +141,6 @@ export function noteUserClientOpened(kind: UserClientKind): void {
   idleTimer = null;
   if (agentTimer) clearTimeout(agentTimer);
   agentTimer = null;
-  if (collectTimer) clearTimeout(collectTimer);
-  collectTimer = null;
 }
 
 /**
@@ -295,8 +294,13 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (released > 0) {
       machineLogger()?.info("brain.unattended_agents_released", { released, kept });
       // Provider teardown frees runtime closures/buffers after Stage 2 may
-      // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
-      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") collectWhenCalm();
+      // already have run at t=3s: Stage 2 again, with all its holds (no chat
+      // running, no sync device, the wake hold, a calm main thread).
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") {
+        agentsReleasedSinceIdleRelease = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        scheduleIdleRelease(LOOP_PROBE_MS);
+      }
     }
     // Look again while a project can still run a chat: the pass above also
     // frees a shared provider process (an OpenCode server, an ACP agent) that
@@ -305,33 +309,6 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (runtimes.length > 0) scheduleUnattendedAgentRelease(UNATTENDED_AGENT_RECHECK_MS);
   }, delayMs);
   agentTimer.unref?.();
-}
-
-/**
- * The full collection after unattended agents went, held like Stage 2's: it
- * runs only while nobody is connected and no chat runs, once the main thread
- * was calm over one probe-long wait, and looks again every
- * `RETRY_WHILE_BUSY_MS` while it is busy.
- */
-function collectWhenCalm(delayMs = LOOP_PROBE_MS): void {
-  if (collectTimer) return;
-  const loopAtArm = loopMark();
-  collectTimer = setTimeout(() => {
-    collectTimer = null;
-    if (desktopClients > 0 || remoteClients > 0 || !latestSources || wakeHoldLeftMs() > 0) return;
-    const runtimes = safeList(latestSources);
-    if (anyChatRunning(runtimes)) return;
-    if (delayMs !== LOOP_PROBE_MS) {
-      collectWhenCalm();
-      return;
-    }
-    if (loopBusyShareSince(loopAtArm, LOOP_PROBE_MS / 2) >= CALM_LOOP_SHARE) {
-      collectWhenCalm(RETRY_WHILE_BUSY_MS);
-      return;
-    }
-    releaseIdleMemory(runtimes);
-  }, delayMs);
-  collectTimer.unref?.();
 }
 
 function scheduleHistoryRelease(delayMs: number): void {
@@ -366,7 +343,7 @@ function scheduleIdleRelease(delayMs: number): void {
       releaseHistory(latestSources);
     }
     const sinceLastMs = Date.now() - lastIdleReleaseAtMs;
-    if (!desktopLeftSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
+    if (!desktopLeftSinceIdleRelease && !agentsReleasedSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
       scheduleIdleRelease(MIN_IDLE_RELEASE_INTERVAL_MS - sinceLastMs);
       return;
     }
@@ -387,6 +364,7 @@ function scheduleIdleRelease(delayMs: number): void {
     }
     lastIdleReleaseAtMs = Date.now();
     desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
   }, delayMs);
   idleTimer.unref?.();
