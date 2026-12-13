@@ -120,7 +120,7 @@ export function Video({
         aria-label={label}
         className={cn("block h-auto w-full", className)}
       />
-      {!still && (
+      {!still && active && (
         <button
           type="button"
           onClick={togglePause}
