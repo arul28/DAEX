@@ -1034,13 +1034,14 @@ export async function gitCommonDirFor(cwd: string): Promise<string> {
 export async function runGitRepoCached(
   args: string[],
   opts: GitRunOptions,
-  cache: { key: string; cacheClass: GitRepoCacheClass },
+  cache: { key: string; cacheClass: GitRepoCacheClass; isKnownAnswer?: (result: GitRunResult) => boolean },
 ): Promise<GitRunResult> {
   const commonGitDir = await gitCommonDirFor(opts.cwd);
   return await cachedGitRepoValue<GitRunResult>({
     commonGitDir,
     key: cache.key,
     cacheClass: cache.cacheClass,
+    isKnownAnswer: cache.isKnownAnswer,
     load: () => runGit(args, opts),
   });
 }

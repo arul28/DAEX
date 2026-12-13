@@ -24,7 +24,7 @@ function machineSettingsPath(): string {
   return path.join(adeHomeDir(), "session-lifecycle.json");
 }
 
-function readReleaseLaneResources(): boolean {
+export function readReleaseLaneResources(): boolean {
   try {
     const stored = JSON.parse(fs.readFileSync(machineSettingsPath(), "utf8")) as { releaseLaneResourcesOnSettle?: unknown };
     return stored?.releaseLaneResourcesOnSettle === true;

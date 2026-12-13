@@ -31,6 +31,21 @@ function suspendGapTickMsFromEnv(env: NodeJS.ProcessEnv = process.env): number |
 }
 
 let shared: MachinePowerMonitor | null = null;
+// Chat and tunnel subscribers only consume sleep events. A directory publisher
+// owns battery demand for exactly the lifetime of its subscription.
+const batteryConsumers = new Set<() => boolean>();
+
+function shouldPollPower(): boolean {
+  for (const needsPower of batteryConsumers) {
+    try {
+      if (needsPower()) return true;
+    } catch {
+      // An unreadable account is not proof that publishing stopped.
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * The brain's power monitor, started on first use.
@@ -44,9 +59,10 @@ let shared: MachinePowerMonitor | null = null;
 export function getSharedMachinePowerMonitor(): MachinePowerMonitor {
   if (!shared) {
     const tickMs = suspendGapTickMsFromEnv();
-    shared = createMachinePowerMonitor(tickMs
-      ? { createGapDetector: (onGap) => createSuspendGapDetector({ onGap, tickMs }) }
-      : {});
+    shared = createMachinePowerMonitor({
+      shouldPollPower,
+      createGapDetector: (onGap) => createSuspendGapDetector({ onGap, tickMs: tickMs ?? undefined }),
+    });
     shared.start();
   }
   return shared;
@@ -57,19 +73,29 @@ export function getSharedMachinePowerMonitor(): MachinePowerMonitor {
  * `start`/`dispose`, so a borrower cannot end the shared instance for everybody
  * else — the lifecycle stays with `getSharedMachinePowerMonitor()`.
  */
-export function borrowSharedMachinePowerSource(): MachinePowerSource {
+export function borrowSharedMachinePowerSource(needsPower?: () => boolean): MachinePowerSource {
   const monitor = getSharedMachinePowerMonitor();
   return {
     getPower: () => monitor.getPower(),
     getSleepState: () => monitor.getSleepState(),
     getSleepStateAt: () => monitor.getSleepStateAt(),
     getSuspendGapMs: () => monitor.getSuspendGapMs(),
-    subscribe: (listener) => monitor.subscribe(listener),
+    subscribe(listener) {
+      const unsubscribe = monitor.subscribe(listener);
+      if (!needsPower) return unsubscribe;
+      const consumer = () => needsPower();
+      batteryConsumers.add(consumer);
+      return () => {
+        batteryConsumers.delete(consumer);
+        unsubscribe();
+      };
+    },
   };
 }
 
 /** Test seam: drop the shared instance so a suite can build its own. */
 export function resetSharedMachinePowerMonitorForTests(): void {
+  batteryConsumers.clear();
   shared?.dispose();
   shared = null;
 }

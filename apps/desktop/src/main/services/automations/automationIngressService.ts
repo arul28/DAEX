@@ -1238,7 +1238,6 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       }
     };
     try {
-      const initialCursor = getIngressCursor("github-relay");
       const baseUrl = config.apiBaseUrl!.replace(/\/+$/, "");
       const legacyAuthToken = gitHubRelayAuthorizationToken(config);
       if (useLegacyProjectRoute) {
@@ -1476,7 +1475,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         relayHistorySkipChecked = true;
         return headCursor;
       };
-      let startCursor = initialCursor;
+      let startCursor = getIngressCursor("github-relay");
       if (!startCursor && !relayHistorySkipChecked && repo && !useLegacyProjectRoute) {
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
