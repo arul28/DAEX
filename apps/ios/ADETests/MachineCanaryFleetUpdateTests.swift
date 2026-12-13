@@ -123,5 +123,8 @@ final class MachineCanaryFleetUpdateTests: XCTestCase {
     // The wait ends just before the attempt itself would read as failed.
     XCTAssertEqual(machineCanaryTimeout(attempt, now: now), attempt.grace - machineCanaryGraceMargin)
     XCTAssertEqual(machineCanaryTimeout(attempt, now: now.addingTimeInterval(attempt.grace)), 0)
+    // Try again on an install still landing: never an instant second timeout; it waits out the window.
+    let lateRetry = now.addingTimeInterval(attempt.grace - machineCanaryGraceMargin)
+    XCTAssertEqual(machineCanaryTimeout(attempt, now: lateRetry, resumed: true), machineCanaryGraceMargin + 1)
   }
 }

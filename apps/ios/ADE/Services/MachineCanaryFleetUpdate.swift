@@ -67,8 +67,13 @@ let machineCanaryGraceMargin: TimeInterval = 5
 /// own wait (`MachineUpdateAttempt.grace`) runs out. Past that the attempt
 /// reads as failed, and a timeout must stay a timeout, so "Try again" waits on
 /// an install that may still be landing instead of sending it twice.
-func machineCanaryTimeout(_ attempt: MachineUpdateAttempt, now: Date) -> TimeInterval {
-  max(0, attempt.startedAt.addingTimeInterval(attempt.grace - machineCanaryGraceMargin).timeIntervalSince(now))
+/// `resumed` (that "Try again"): the rest of the install's window and a
+/// moment past it, so the wait ends on the attempt's own verdict (back, or
+/// failed) rather than timing out again at once.
+func machineCanaryTimeout(_ attempt: MachineUpdateAttempt, now: Date, resumed: Bool = false) -> TimeInterval {
+  let windowEnd = attempt.startedAt.addingTimeInterval(attempt.grace)
+  if resumed { return max(0, windowEnd.timeIntervalSince(now)) + 1 }
+  return max(0, windowEnd.addingTimeInterval(-machineCanaryGraceMargin).timeIntervalSince(now))
 }
 
 /// The canary against its target. Pending until it lands or fails; the update

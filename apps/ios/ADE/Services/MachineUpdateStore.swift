@@ -377,6 +377,8 @@ final class MachineUpdateStore: ObservableObject {
   @Published var canaryStopped: MachineCanaryStopped?
   /// Rollouts whose remainder can still be cancelled, by canary key.
   private var rollouts: [String: MachineCanaryRollout] = [:]
+  /// Machines whose earlier, still-landing update a "Try again" waits on.
+  private var resumedAttempts: Set<String> = []
 
   private weak var syncService: SyncService?
   private weak var fleet: MachineFleet?
@@ -746,6 +748,7 @@ final class MachineUpdateStore: ObservableObject {
 
   private func finishCanaryRollout(_ result: MachineCanaryFleetResult, origin: String) {
     // Nothing this rollout reserved outlives it; a newer rollout's rows are not its to clear.
+    resumedAttempts.subtract(result.sent.keys)
     guard let canary = result.canary else { return }
     clearWaiting(onCanary: canary.id)
     machineUpdateLog.info("canary rollout outcome=\(result.outcome.rawValue, privacy: .public) sent=\(result.sent.count) untouched=\(result.untouched.count)")
@@ -801,7 +804,7 @@ final class MachineUpdateStore: ObservableObject {
       }
     }
     #endif
-    let timeout = machineCanaryTimeout(attempt, now: Date())
+    let timeout = machineCanaryTimeout(attempt, now: Date(), resumed: resumedAttempts.remove(target.id) != nil)
     let live = liveMachines
     return await withCheckedContinuation { continuation in
       let waiter = MachineCanaryWaiter(
@@ -820,10 +823,12 @@ final class MachineUpdateStore: ObservableObject {
   /// then that one is waited on instead of sending it twice (Try again after a
   /// timeout).
   private func sendOrAwaitUpdate(_ target: MachineUpdateTarget) async -> MachineUpdateAttempt {
-    if let existing = attempts[target.id], existing.pendingVersion != nil,
+    // Only the same build: one landing an older build is sent the new one.
+    if let existing = attempts[target.id], existing.ok, existing.pendingVersion == target.targetVersion,
        let view = liveMachines.view(for: target.id),
        describeMachineUpdateAttempt(existing, live: view.live, version: view.version, facts: view.facts, now: Date()).inFlight {
       canaryRoles[target.id] = nil
+      resumedAttempts.insert(target.id)
       return existing
     }
     return await sendUpdate(target)

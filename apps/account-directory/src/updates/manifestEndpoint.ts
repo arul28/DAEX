@@ -794,8 +794,9 @@ async function handleHealthReportRequest(
       ? (await options.resolveUpstreamVersion?.(input.appId, input.track)) === input.version
       : served;
     const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
-    // Only a machine newly turning failing can move the brake's counts.
-    if (stored.newFailure) {
+    // Every machine newly turning failing is reported (in the audience or not);
+    // only one in the audience can move the brake's counts.
+    if (stored.newlyFailing) {
       try {
         const { appId: _appId, ...fields } = input;
         options.onUpdateFailureReported?.({ ...fields, ringName, inAudience });
@@ -803,6 +804,8 @@ async function handleHealthReportRequest(
         // Reporting never costs the check-in or the brake.
         console.warn("updates.failure_report_hook_failed", error instanceof Error ? error.name : "error");
       }
+    }
+    if (stored.newFailure) {
       try {
         await evaluateAutoBrake(env.DB, {
           appId: input.appId,
