@@ -293,9 +293,10 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
   const wait = await overLimit(rt.db, userId, "sign_in", GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN, 10 * 60_000, now);
   if (wait) return rateLimited(wait);
   // GitHub sends its install page back to the App's FIRST callback URL, not to
-  // a `redirect_uri`: only the Worker that is that URL can take it. Anywhere
-  // else (a dev Worker sharing the App, another hostname) only signs in.
-  const installCallback = installCallbackHere(env, request);
+  // a `redirect_uri`. A Worker that names it (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`,
+  // any of its hostnames: they share this database) expects the callback there;
+  // a Worker that doesn't (a dev Worker sharing the App) only signs in.
+  const installCallback = installCallbackOrigin(env);
   const connectMode: GithubAppConnectMode = !installCallback || requested === "authorize"
     ? "oauth_reauth"
     : requested === "install" ? "install_and_auth" : await autoConnectMode(rt, userId, now);
@@ -304,7 +305,8 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
   const state = randomBase64Url(32);
   // Sealed for every row (the column is required); only a sign-in sends its challenge and verifier.
   const verifier = randomBase64Url(32);
-  const redirectUri = `${new URL(request.url).origin}${GITHUB_APP_PATHS.callback}`;
+  // The callback this sign-in expects: the install page's is the App's first callback URL.
+  const redirectUri = `${connectMode === "install_and_auth" && installCallback ? installCallback : new URL(request.url).origin}${GITHUB_APP_PATHS.callback}`;
   const expiresAt = now + GITHUB_APP_SIGN_IN_TTL_MS;
   await rt.db.prepare(`
     insert into github_app_sign_ins (id, state_hash, user_id, code_verifier_sealed, client_kind, return_to, redirect_uri, status, created_at, expires_at, connect_mode)
@@ -353,14 +355,15 @@ async function autoConnectMode(rt: GithubAppRuntime, userId: string, now: number
   return installs.ok && installs.count === 0 ? "install_and_auth" : "oauth_reauth";
 }
 
-/** Whether this Worker is the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`), where GitHub's install page returns. */
-function installCallbackHere(env: GithubAppEnv, request: Request): boolean {
+/** The origin of the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`), where GitHub's install page returns; null when unset or not https. */
+function installCallbackOrigin(env: GithubAppEnv): string | null {
   const configured = env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN?.trim();
-  if (!configured) return false;
+  if (!configured) return null;
   try {
-    return new URL(configured).origin === new URL(request.url).origin;
+    const url = new URL(configured);
+    return url.protocol === "https:" ? url.origin : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

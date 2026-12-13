@@ -24,6 +24,7 @@ import {
   type CloudFreeGithubHoldFacts,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { NoticeActions } from "../ui/notice";
 import { refreshCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT, usageLeftLevel, usageLeftLevelColor } from "./usageDesign";
@@ -218,12 +219,12 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
 function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHoldFacts; state: CloudAccountState; onNavigate: () => void }) {
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
   const { connecting } = useGithubAccountApp();
+  // The popover is narrow: the actions go under the hold, so its one line stays one line.
   return (
-    <div data-testid="header-cloud-held" data-hold={hold.reason}>
-      <CloudFreeGithubHold
-        hold={hold}
-        purpose="credits"
-        plusIncludedMilli={state.catalog?.plans?.plus?.includedMilli ?? null}
+    <div data-testid="header-cloud-held" data-hold={hold.reason} className="flex flex-col gap-2">
+      <CloudFreeGithubHold hold={hold} purpose="credits" plusIncludedMilli={state.catalog?.plans?.plus?.includedMilli ?? null} />
+      <NoticeActions
+        tone="info"
         actions={cloudFreeCreditsHoldActions(hold, {
           addCard: () => void addCard(),
           cardBusy: busy,

@@ -1,29 +1,18 @@
-/* "Connect GitHub" in "Choose your projects" (`FirstRunGithubStrip.tsx`): the
-   devices strip's cell look (`firstRunDevices.css`) across the card, with the
-   other ways in as quiet text buttons under it. */
+/* "Connect GitHub" in "Choose your projects" (`FirstRunGithubStrip.tsx`): one
+   row in the devices strip's cell look (`firstRunDevices.css`). The other ways
+   in sit beside the title, and the one picked takes the subtitle's line, so the
+   card is the same height whatever is open. */
 .ade-fr-github {
   margin-top: 16px;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.ade-fr-github[data-state="done"] {
-  flex-direction: row;
-  align-items: center;
-  gap: 12px;
-}
-
-.ade-fr-github-main {
-  display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
 }
 
-.ade-fr-github-main .ade-fr-device-text {
+.ade-fr-github > .ade-fr-device-text {
   flex: 1 1 auto;
+  min-width: 0;
 }
 
 .ade-fr-github .ade-fr-device-glyph[data-done] {
@@ -37,6 +26,31 @@
   text-overflow: ellipsis;
 }
 
+.ade-fr-github-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ade-fr-github-other {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: 0 0 auto;
+}
+
+/* Quiet beside the title: the text buttons' own look, a step smaller. */
+.ade-fr-github-other .ade-fr-text-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+}
+
+.ade-fr-github-other .ade-fr-text-btn[aria-pressed="true"] {
+  color: var(--color-fg);
+  background: var(--gate-chip-fill);
+}
+
 /* The gate's own primary (`.ade-glass-primary`), sized for a row. */
 .ade-fr-github-connect.ade-glass-primary {
   flex: 0 0 auto;
@@ -47,33 +61,20 @@
   font-size: 12.5px;
 }
 
-/* The other ways in line up under the text, past the glyph. */
-/* Under the title's text: the glyph (46 px) and its gap (12 px). A text
-   button's own padding (6 px) is pulled back so its words line up too. */
-.ade-fr-github-other,
-.ade-fr-github-panel,
-.ade-fr-github-note {
-  margin-left: 58px;
-}
-
-.ade-fr-github-other,
+/* The gh hint or the token field, on the subtitle's line (the same height). */
 .ade-fr-github-panel {
   display: flex;
   align-items: center;
   gap: 2px;
   min-width: 0;
-  height: 28px;
-  margin-top: -2px;
+  height: 17px;
   font-size: 11.5px;
   color: var(--gate-text-2);
 }
 
-.ade-fr-github-other .ade-fr-text-btn:first-child {
-  margin-left: -6px;
-}
-
 .ade-fr-github-panel > span {
   margin-right: 2px;
+  white-space: nowrap;
 }
 
 .ade-fr-github-panel code {
@@ -85,15 +86,15 @@
 .ade-fr-github-token {
   flex: 1 1 auto;
   min-width: 0;
-  height: 26px;
+  height: 22px;
   margin-right: 4px;
-  padding: 0 9px;
+  padding: 0 8px;
   border: 1px solid var(--gate-rule);
-  border-radius: 8px;
+  border-radius: 7px;
   background: color-mix(in srgb, var(--color-bg) 30%, transparent);
   color: var(--color-fg);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   -webkit-app-region: no-drag;
 }
 
@@ -103,24 +104,15 @@
 }
 
 .ade-fr-github-note {
-  margin-top: 0;
-  margin-bottom: 0;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--gate-text-2);
-}
-
-@media (max-height: 760px) {
-  .ade-fr-github-other,
-  .ade-fr-github-panel,
-  .ade-fr-github-note {
-    margin-left: 52px;
-  }
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 560px) {
-  .ade-fr-github-other,
-  .ade-fr-github-panel,
-  .ade-fr-github-note {
-    margin-left: 0;
+  .ade-fr-github {
+    flex-wrap: wrap;
   }
 }

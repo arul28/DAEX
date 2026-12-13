@@ -239,9 +239,8 @@ export function captureCloudComputerCreate(input: {
   });
 }
 
-export type { GithubConnectEntrySurface } from "../../shared/githubConnectFunnel";
 /** Which GitHub page the connect opened: the one-screen Install & Authorize, or the sign-in alone. */
-export type GithubConnectMode = GitHubAccountAppConnectMode;
+type GithubConnectMode = GitHubAccountAppConnectMode;
 type GithubSetupAction = GitHubAccountAppSetupAction;
 
 export function reposVisibleBucket(count: number): GithubConnectRepoBucket {

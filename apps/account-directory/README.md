@@ -1551,9 +1551,10 @@ Which GitHub page a connect opens (`connectMode`):
   `authorize`, so an older app keeps the sign-in it always had.
 - GitHub's install page returns to the App's **first** callback URL, not to a
   `redirect_uri`, so only that Worker may offer it: the var
-  `GITHUB_APP_INSTALL_CALLBACK_ORIGIN` (production: `https://account.ade-app.dev`)
-  names it, and anywhere else (a dev Worker sharing the App) every mode signs
-  in only. Change it with the App's callback URLs. GitHub shows an account
+  `GITHUB_APP_INSTALL_CALLBACK_ORIGIN` (production: its `workers.dev`
+  hostname, which every client calls) names it; an install-mode sign-in
+  expects its callback there whichever hostname started it. Unset (a dev
+  Worker sharing the App), every mode signs in only. Change it with the App's callback URLs. GitHub shows an account
   that already has the App its installation settings, not a way back, so
   clients offer "Already installed? Sign in instead" (`mode: authorize`)
   while they wait; turning on the App's "Redirect on update" also brings

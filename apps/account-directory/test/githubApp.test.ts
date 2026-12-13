@@ -420,14 +420,24 @@ describe("GitHub App sign-in", () => {
       expect((await start({ client: "desktop", mode: "auto" })).connectMode).toBe(mode);
     });
 
-    it("a client from before the install flow (no mode), or a Worker that isn't the App's first callback, only signs in", async () => {
+    it("a client from before the install flow (no mode), or a Worker with no install callback, only signs in", async () => {
       expect((await start({ client: "desktop" })).connectMode).toBe("oauth_reauth");
-      env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = "https://elsewhere.test";
+      env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = undefined;
       for (const mode of ["auto", "install"]) {
         const started = await start({ client: "desktop", mode });
         expect(started.connectMode).toBe("oauth_reauth");
         expect(started.url.pathname).toBe("/login/oauth/authorize");
       }
+    });
+
+    it("an install started on another hostname of this Worker expects GitHub at the App's first callback URL", async () => {
+      env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = "https://first-callback.test";
+      const started = await start({ client: "desktop", mode: "install" });
+      const state = started.url.searchParams.get("state") ?? "";
+      // GitHub returns to the first callback URL, not the hostname the client called.
+      const page = await handleGithubAppRequest(new Request(`https://first-callback.test/github/app/callback?code=c&setup_action=install&state=${encodeURIComponent(state)}`), env);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("@octo");
     });
 
     it("refuses an unknown mode before a sign-in row is made", async () => {

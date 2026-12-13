@@ -975,7 +975,7 @@ export function WebClientRoot({
       // card. A connect started anywhere else (a chat's draft, Settings) comes back
       // there through the usual restore, with its toast.
       const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent()
-        && (path === "/" || path === WELCOME_PATH);
+        && (path === "/" || path === WELCOME_PATH) && !window.location.search;
       if (githubCloudReturn) {
         clearPendingTarget();
         initialPath = WELCOME_PATH;

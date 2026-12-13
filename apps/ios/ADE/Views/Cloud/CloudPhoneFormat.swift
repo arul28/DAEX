@@ -1058,7 +1058,7 @@ extension CloudPhoneAccount {
     max(0, hours.includedMilli) + max(0, earnedHours?.leftMilli ?? 0) + max(0, earnedHours?.usedThisPeriodMilli ?? 0)
   }
 
-  var hidesHeldBalance: Bool { needsGitHubForFreeCredits && totalHoursMilli == 0 }
+  var hidesHeldBalance: Bool { needsGitHubForFreeCredits && hoursLeftMilli <= 0 }
   var displayHoursLeftMilli: Int? { hidesHeldBalance ? nil : hoursLeftMilli }
 
   /// The credits the person can spend, the plan's and invites', as every "hours left" and "minutes left" counts them (desktop `cloudHoursLeftMilli`).

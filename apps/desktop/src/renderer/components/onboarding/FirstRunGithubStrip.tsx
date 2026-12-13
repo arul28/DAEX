@@ -103,95 +103,95 @@ export function FirstRunGithubStrip() {
     );
   }
 
+  const otherWays = (
+    <span className="ade-fr-github-other">
+      <button
+        type="button"
+        className="ade-fr-text-btn"
+        aria-pressed={mode === "gh"}
+        onClick={() => {
+          setNote(null);
+          setMode(mode === "gh" ? "idle" : "gh");
+          if (mode !== "gh") captureGithubConnectFallback("gh_cli", "first_run");
+        }}
+      >
+        Use gh CLI
+      </button>
+      <button
+        type="button"
+        className="ade-fr-text-btn"
+        aria-pressed={mode === "pat"}
+        onClick={() => {
+          setNote(null);
+          setMode(mode === "pat" ? "idle" : "pat");
+          if (mode !== "pat") captureGithubConnectFallback("pat", "first_run");
+        }}
+      >
+        Paste a token
+      </button>
+    </span>
+  );
+
+  // One row whatever is open: the subtitle line becomes the gh hint or the token field, so the card never grows.
   return (
     <section className="ade-fr-github" aria-label="Connect GitHub" data-testid="first-run-github">
-      <div className="ade-fr-github-main">
-        <span className="ade-fr-device-glyph">
-          <GithubLogo size={20} weight="fill" />
-        </span>
-        <span className="ade-fr-device-text">
+      <span className="ade-fr-device-glyph">
+        <GithubLogo size={20} weight="fill" />
+      </span>
+      <span className="ade-fr-device-text">
+        <span className="ade-fr-github-title">
           <span className="ade-fr-device-title">Connect GitHub</span>
-          <span className="ade-fr-device-sub">Private repos, pull requests, and your free cloud credits.</span>
+          {otherWays}
         </span>
-        <button
-          type="button"
-          className="ade-glass-primary ade-fr-github-connect"
-          disabled={connecting}
-          onClick={() => connectGithubForCloud("first_run")}
-        >
-          {connecting ? "Finish on GitHub…" : "Connect GitHub"}
-        </button>
-      </div>
-      {/* The other ways in, or the one picked, in one row: the card never grows past the window. */}
-      {mode === "idle" ? (
-        <div className="ade-fr-github-other">
-          <button
-            type="button"
-            className="ade-fr-text-btn"
-            onClick={() => {
-              setNote(null);
-              setMode("gh");
-              captureGithubConnectFallback("gh_cli", "first_run");
-            }}
-          >
-            Sign in with gh CLI
-          </button>
-          <button
-            type="button"
-            className="ade-fr-text-btn"
-            onClick={() => {
-              setNote(null);
-              setMode("pat");
-              captureGithubConnectFallback("pat", "first_run");
-            }}
-          >
-            Paste a token
-          </button>
-        </div>
-      ) : mode === "gh" ? (
-        <div className="ade-fr-github-panel">
-          <span>
-            Run <code>gh auth login</code> in a terminal, then
+        {mode === "gh" ? (
+          <span className="ade-fr-github-panel">
+            <span>
+              Run <code>gh auth login</code> in a terminal, then
+            </span>
+            <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
+              Check again
+            </button>
           </span>
-          <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
-            check again
-          </button>
-          <button type="button" className="ade-fr-text-btn" onClick={() => setMode("idle")}>
-            Back
-          </button>
-        </div>
-      ) : (
-        <form
-          className="ade-fr-github-panel"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void saveToken();
-          }}
-        >
-          <input
-            type="password"
-            className="ade-fr-github-token"
-            placeholder="ghp_… or github_pat_…"
-            aria-label="GitHub token"
-            autoComplete="off"
-            spellCheck={false}
-            autoFocus
-            value={token}
-            disabled={saving}
-            onChange={(event) => setToken(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && !isImeComposing(event)) setMode("idle");
+        ) : mode === "pat" ? (
+          <form
+            className="ade-fr-github-panel"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveToken();
             }}
-          />
-          <button type="submit" className="ade-fr-text-btn" disabled={saving}>
-            {saving ? "Checking…" : "Save"}
-          </button>
-          <button type="button" className="ade-fr-text-btn" onClick={() => setMode("idle")}>
-            Back
-          </button>
-        </form>
-      )}
-      {note ? <p className="ade-fr-github-note" role="status">{note}</p> : null}
+          >
+            <input
+              type="password"
+              className="ade-fr-github-token"
+              placeholder="ghp_… or github_pat_…"
+              aria-label="GitHub token"
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+              value={token}
+              disabled={saving}
+              onChange={(event) => setToken(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && !isImeComposing(event)) setMode("idle");
+              }}
+            />
+            <button type="submit" className="ade-fr-text-btn" disabled={saving}>
+              {saving ? "Checking…" : "Save"}
+            </button>
+          </form>
+        ) : (
+          <span className="ade-fr-device-sub">{note ?? "Private repos, pull requests, and your free cloud credits."}</span>
+        )}
+        {note && mode !== "idle" ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
+      </span>
+      <button
+        type="button"
+        className="ade-glass-primary ade-fr-github-connect"
+        disabled={connecting}
+        onClick={() => connectGithubForCloud("first_run")}
+      >
+        {connecting ? "Finish on GitHub…" : "Connect GitHub"}
+      </button>
     </section>
   );
 }

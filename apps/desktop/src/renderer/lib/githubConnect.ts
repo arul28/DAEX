@@ -2,7 +2,7 @@ import { cloudFreePlanOf } from "../../shared/adeCloud";
 import { BRAND } from "../../shared/brand";
 import type { GithubConnectEntrySurface } from "../../shared/githubConnectFunnel";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
-import { keepHomeComposerDraftForRedirect } from "../components/home/homeLayout";
+import { dropHomeComposerDraftForRedirect, keepHomeComposerDraftForRedirect } from "../components/home/homeLayout";
 import { markGithubConnectStarted, peekGithubConnectFlow } from "../onboarding/onboardingAnalytics";
 import { cloudAccountNow, refreshCloudAccount } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, markGithubCloudConnectIntent } from "./githubCloudReturn";
@@ -33,6 +33,8 @@ const WAITING_TOAST_ID = "github-connect-waiting";
  * alone. The toast leaves by itself once the connect ends.
  */
 function showWaitingToast(onDone?: () => void): void {
+  waitingToastUnsubscribe?.();
+  waitingToastUnsubscribe = null;
   const phase = githubConnectInProgress();
   if (!phase) return;
   const installing = phase.kind === "waiting" && phase.connectMode === "install_and_auth";
@@ -51,7 +53,10 @@ function showWaitingToast(onDone?: () => void): void {
             void restartGithubAccountAppSignInAsAuthorize(() => {
               refreshCloudAccount();
               onDone?.();
-            }).then(() => showWaitingToast(onDone));
+            }).then((outcome) => {
+              if (outcome === "failed") showStartFailed();
+              else showWaitingToast(onDone);
+            });
           },
         }]
         : []),
@@ -61,7 +66,25 @@ function showWaitingToast(onDone?: () => void): void {
   const stop = subscribeGithubAccountApp(() => {
     if (githubConnectInProgress()) return;
     stop();
+    if (waitingToastUnsubscribe === stop) waitingToastUnsubscribe = null;
     dismissToast(WAITING_TOAST_ID);
+  });
+  waitingToastUnsubscribe = stop;
+}
+
+/** The one listener that takes the waiting toast down when the connect ends. */
+let waitingToastUnsubscribe: (() => void) | null = null;
+
+/** A connect that couldn't open GitHub: why, and the other ways in. */
+function showStartFailed(): void {
+  clearGithubCloudConnectIntent();
+  dropHomeComposerDraftForRedirect();
+  const phase = githubAccountAppPhase();
+  showToast({
+    tone: "error",
+    title: "Couldn't open GitHub",
+    message: phase.kind === "failed" ? githubSignInFailureDetail(phase) : "Check your connection and try again.",
+    actions: [{ label: "Other ways to connect", variant: "secondary", onClick: openGithubSettings }],
   });
 }
 
@@ -76,7 +99,11 @@ function showWaitingToast(onDone?: () => void): void {
  * one is open says where to finish instead of starting another. Settings ›
  * GitHub opens only when this DAEX can't start the sign-in at all.
  */
-export function connectGithubForCloud(entry: GithubConnectEntrySurface, onDone?: () => void): void {
+export function connectGithubForCloud(
+  entry: GithubConnectEntrySurface,
+  options: { onDone?: () => void; mode?: "auto" | "authorize" } = {},
+): void {
+  const { onDone, mode } = options;
   if (githubConnectInProgress()) {
     showWaitingToast(onDone);
     return;
@@ -94,22 +121,14 @@ export function connectGithubForCloud(entry: GithubConnectEntrySurface, onDone?:
   void startGithubAccountAppSignIn(() => {
     refreshCloudAccount();
     onDone?.();
-  }).then((outcome) => {
+  }, { mode }).then((outcome) => {
     if (outcome === "started") {
       // Settings › GitHub and the Free Models sheet show their own waiting state.
       if (!isWebClientMode() && entry !== "settings" && entry !== "free_models") showWaitingToast(onDone);
       return;
     }
-    if (outcome === "failed") {
-      clearGithubCloudConnectIntent();
-      const phase = githubAccountAppPhase();
-      showToast({
-        tone: "error",
-        title: "Couldn't open GitHub",
-        message: phase.kind === "failed" ? githubSignInFailureDetail(phase) : "Check your connection and try again.",
-        actions: [{ label: "Other ways to connect", variant: "secondary", onClick: openGithubSettings }],
-      });
-    }
+    if (outcome === "failed") showStartFailed();
+    else dropHomeComposerDraftForRedirect();
   });
 }
 
@@ -129,11 +148,7 @@ export async function offerSignInAfterUnfinishedInstall(): Promise<void> {
     message: `If ${BRAND.NAME} for GitHub is already on your account, sign in instead.`,
     durationMs: READABLE_TOAST_DURATION_MS,
     actions: [
-      {
-        label: "Sign in instead",
-        variant: "primary",
-        onClick: () => void startGithubAccountAppSignIn(refreshCloudAccount, { mode: "authorize" }),
-      },
+      { label: "Sign in instead", variant: "primary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card", { mode: "authorize" }) },
       { label: "Try again", variant: "secondary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card") },
     ],
   });

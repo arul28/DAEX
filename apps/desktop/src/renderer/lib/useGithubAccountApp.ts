@@ -269,10 +269,14 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
   }, SIGN_IN_POLL_MS);
 }
 
-/** The account's grant was made at or after `since` (re-read now). */
+/** Room for this computer's clock against the server's, which stamps the grant. */
+const GRANT_CLOCK_MARGIN_MS = 2 * 60_000;
+
+/** The account's grant was made at or after `since` (re-read now; the server's clock, so with a margin). */
 async function grantMadeSince(since: number): Promise<boolean> {
   const status = await refreshGithubAccountApp().catch(() => null);
-  return Boolean(status?.available && status.connected && status.state === "active" && status.connectedAt != null && status.connectedAt >= since);
+  return Boolean(status?.available && status.connected && status.state === "active" && status.connectedAt != null
+    && status.connectedAt >= since - GRANT_CLOCK_MARGIN_MS);
 }
 
 /** A connect that made the grant: done, then the reads and words after it (`finishGithubConnect`). */
@@ -426,7 +430,7 @@ export async function finishGithubConnect(input: {
   const hold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;
   const stillHeld = hold != null && hold.state !== "ok";
   // `cloudIntent`: a GitHub rule held the free credits when the connect started (`connectGithubForCloud`).
-  const unlocked = freshAccount != null && !stillHeld && input.cloudIntent;
+  const unlocked = freshAccount?.rules === "free" && !stillHeld && input.cloudIntent;
   if (freshAccount) {
     captureGithubConnectResult({
       settled: input.settled,

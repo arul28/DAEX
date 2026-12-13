@@ -1,4 +1,5 @@
 import { isGithubAppSetupAction, type GithubAppSetupAction } from "../../../../../account-directory/src/githubApp/contract";
+import { GITHUB_CONNECT_RETURN_STATUSES, type GithubConnectReturnStatus } from "../../../shared/githubConnectFunnel";
 import { createLinkStash } from "./linkStash";
 
 /**
@@ -24,9 +25,9 @@ export const GITHUB_SIGN_IN_SETUP_PARAM = "setup";
 
 const SIGN_IN_ID_PATTERN = /^gs_[0-9a-f]{32}$/;
 /** `requested`: an organization's owners must approve the install first; nothing connected. */
-const RETURN_STATUSES = ["ok", "denied", "error", "expired", "requested"] as const;
+const RETURN_STATUSES = GITHUB_CONNECT_RETURN_STATUSES;
 
-export type GithubOAuthReturnStatus = (typeof RETURN_STATUSES)[number];
+export type GithubOAuthReturnStatus = GithubConnectReturnStatus;
 export type GithubOAuthSetupAction = GithubAppSetupAction;
 
 export type GithubOAuthReturn = {

@@ -282,9 +282,9 @@ struct CloudHero: View {
       let words = CloudBalanceWords(account)
       VStack(alignment: .leading, spacing: 16) {
         header(account)
-        if account.needsGitHubForFreeCredits, account.hours.includedMilli <= 0 {
+        if account.needsGitHubForFreeCredits, account.hours.leftMilli <= 0 {
           connectGitHub(account, words: words)
-          if let left = account.displayHoursLeftMilli {
+          if let left = account.earnedHours?.leftMilli, left > 0 {
             Text("\(words.amount(left)) left from invites")
               .font(.subheadline.weight(.medium))
               .foregroundStyle(CloudBrandColor.skyText)

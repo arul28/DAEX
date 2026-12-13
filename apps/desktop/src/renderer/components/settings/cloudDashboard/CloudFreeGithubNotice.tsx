@@ -128,7 +128,7 @@ export function cloudFreeGithubHoldDetail(hold: CloudFreeGithubHoldFacts, purpos
 }
 
 /** The detail under "Connect GitHub to use your 500 free credits". */
-export const NO_GITHUB_DETAIL = "Pick your repos on GitHub once, and the credits turn on.";
+const NO_GITHUB_DETAIL = "Pick your repos on GitHub once, and the credits turn on.";
 
 /**
  * The GitHub hold, drawn one way everywhere it shows: Settings' plan card,

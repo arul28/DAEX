@@ -730,6 +730,15 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   }),
 }));
 
+/** The redirect didn't happen after all: nothing to bring back. */
+export function dropHomeComposerDraftForRedirect(): void {
+  try {
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+  } catch {
+    // Nothing kept.
+  }
+}
+
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
 export function keepHomeComposerDraftForRedirect(): void {
   const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();

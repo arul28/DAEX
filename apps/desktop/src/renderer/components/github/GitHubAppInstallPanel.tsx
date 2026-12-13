@@ -382,7 +382,7 @@ export function GitHubAppInstallPanel({
   const startAccountSignIn = useCallback(() => {
     setDeviceMessage(null);
     setDeviceError(null);
-    connectGithubForCloud("settings", accountSignInDone);
+    connectGithubForCloud("settings", { onDone: accountSignInDone });
   }, [accountSignInDone]);
   const signInInstead = useCallback(() => {
     void restartGithubAccountAppSignInAsAuthorize(accountSignInDone);
