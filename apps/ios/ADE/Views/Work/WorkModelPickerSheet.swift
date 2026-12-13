@@ -1083,9 +1083,9 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   /// Groups whose models the host reads from the provider itself
-  /// (`AgentChatModelCatalogRefreshProvider`); Claude and Codex always list.
+  /// (`AgentChatModelCatalogRefreshProvider`).
   static let refreshableGroupKeys = [
-    "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
+    "codex", "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 

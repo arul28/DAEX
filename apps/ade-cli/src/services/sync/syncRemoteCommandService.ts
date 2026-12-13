@@ -52,6 +52,7 @@ import { fileURLToPath } from "node:url";
 import {
   AGENT_CHAT_DROID_PERMISSION_MODE_VALUES,
   AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES,
+  MODEL_CATALOG_REFRESH_PROVIDERS,
   droidPermissionModeFromLegacyPermissionMode,
   isAgentChatDevinPermissionMode,
   isAgentChatDroidPermissionMode,
@@ -3704,34 +3705,13 @@ function parseChatModelsArgs(value: Record<string, unknown>): {
   };
 }
 
-/**
- * Providers a remote caller may ask the host to re-enumerate. Typed as the
- * shared union so a provider added there is accepted here too, instead of being
- * silently dropped from the request and leaving the phone's refresh a no-op.
- */
-const MODEL_CATALOG_REFRESH_PROVIDERS = new Set<AgentChatModelCatalogRefreshProvider>([
-  "opencode",
-  "pi",
-  "muse",
-  "cursor",
-  "droid",
-  "lmstudio",
-  "ollama",
-  "qwen",
-  "kimi",
-  "grok",
-  "copilot",
-  "devin",
-  "antigravity",
-]);
-
 function parseChatModelCatalogArgs(value: Record<string, unknown>): AgentChatModelCatalogArgs {
   const mode = asTrimmedString(value.mode) as AgentChatModelCatalogMode | null;
   const refreshProvider = asTrimmedString(value.refreshProvider) as AgentChatModelCatalogRefreshProvider | null;
   const cursorSource = parseCursorModelSource(value.cursorSource);
   return {
     ...(mode === "cached" || mode === "refresh-stale" || mode === "force" ? { mode } : {}),
-    ...(refreshProvider && MODEL_CATALOG_REFRESH_PROVIDERS.has(refreshProvider) ? { refreshProvider } : {}),
+    ...(refreshProvider && MODEL_CATALOG_REFRESH_PROVIDERS.includes(refreshProvider) ? { refreshProvider } : {}),
     ...(cursorSource ? { cursorSource } : {}),
     ...(value.userRefresh === true ? { userRefresh: true } : {}),
   };

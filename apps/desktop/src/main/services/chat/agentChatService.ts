@@ -30,7 +30,7 @@ import { createWarmIdleCompactionScheduler } from "./warmIdleCompactionScheduler
 import { formatContinuityConversation, isAdeAuthored } from "./continuityConversation";
 import { droidSessionInPlanMode, museSessionInPlanMode, nativeModeBesideWord, settleDroidPlanMode, syncPermissionWordAfterNativeUpdate } from "./sessionPermissionControls";
 import { probeClaudeKeychainLogin } from "../ai/providerCredentialSources";
-import { providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
+import { noteProviderModelsChanged, providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
 import { providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 import { claudePromptCacheTtlOfWrites, normalizeClaudePromptCache, type ClaudePromptCache } from "../../../shared/claudePromptCache";
 import { claudeCompactionSettings, claudeCompactWindow, claudeEstimatedCompactAt, codexAutoCompactTokenLimit, compactionIdleModeDefault, compactionRuntimeSignature, normalizeCompactionSettings } from "../../../shared/compactionSettings";
@@ -4033,6 +4033,8 @@ type CodexRuntime = {
    * or the one the startup `account/read` implies. Undefined until either says.
    */
   authMode?: string | null;
+  /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
+  accountRead?: Promise<"chatgpt" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
   accountPlanType?: string | null;
   /** Model Codex actually ran each turn on, from `model/rerouted`; read by that turn's done event. */
@@ -56289,15 +56291,21 @@ export function createAgentChatService(args: {
    * changes, so without this every turn's `done.account` guessed from ADE's
    * instance record. A later `account/updated` is newer and wins.
    */
-  const readCodexAccount = (runtime: CodexRuntime): void => {
-    runtime.request<unknown>("account/read", { refreshToken: false })
-      .then((res) => {
-        const account = codexAuthModeFromAccountRead(res);
-        if (!account || runtime.authMode !== undefined) return;
+  const readCodexAccount = async (runtime: CodexRuntime): Promise<"chatgpt" | "refused" | null> => {
+    try {
+      const res = await runtime.request<unknown>("account/read", { refreshToken: false }, { timeoutMs: 5_000 });
+      const account = codexAuthModeFromAccountRead(res);
+      if (account && runtime.authMode === undefined) {
         runtime.authMode = account.authMode;
         runtime.accountPlanType = account.planType;
-      })
-      .catch(() => { /* account/read not supported — the instance record decides */ });
+      }
+      return account?.authMode === "chatgpt" ? "chatgpt" : null;
+    } catch (error) {
+      // Only a definitive refusal counts. Offline, timeout and older servers
+      // without account/read say nothing about the saved sign-in.
+      return /\brefresh token (?:was revoked|has expired|has already been used)\b/i.test(getErrorMessage(error))
+        ? "refused" : null;
+    }
   };
 
   const refreshCodexRateLimits = (
@@ -57239,7 +57247,7 @@ export function createAgentChatService(args: {
       }),
     ]).then(() => undefined);
 
-    readCodexAccount(runtime);
+    runtime.accountRead = readCodexAccount(runtime);
     const bundledSkillRoots = runtime.agentSkillRoots;
     if (bundledSkillRoots.length) {
       // A silent `.catch` here used to make a downgrade indistinguishable from
@@ -60661,8 +60669,25 @@ export function createAgentChatService(args: {
     let runtime: CodexRuntime | null = null;
 
     try {
+      const generation = providerLoginGeneration("codex");
       runtime = await startCodexRuntime(tempSession, { shared: false });
-      const response = await runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {});
+      const [response, account] = await Promise.all([
+        runtime.request<{ data?: Array<Record<string, unknown>> }>("model/list", {}),
+        runtime.accountRead,
+      ]);
+      // A rejected login can still return a successful model/list with an
+      // older bundled list. Never use it to filter the signed-out picker.
+      if (generation !== providerLoginGeneration("codex")) return [];
+      const instanceId = tempSession.session.instanceId;
+      if (account && instanceId) {
+        const instance = getMachineProviderInstanceStore().get(instanceId);
+        if (instance && (account === "refused" ? instance.signedIn : instance.loginBroken)) {
+          if (account === "refused") reportProviderAccountAuthFailure("codex", instanceId);
+          else reportProviderAccountAuthRestored("codex", instanceId);
+          noteProviderModelsChanged("codex");
+        }
+      }
+      if (account === "refused") return [];
       const rows = Array.isArray(response?.data) ? response.data : [];
       const appServerModels = rows
         .map((row): AgentChatModelInfo | null => {
@@ -94724,6 +94749,7 @@ export function createAgentChatService(args: {
       });
     }
     if (refreshProvider) {
+      if (refreshProvider === "codex" && !modelCatalogContainsRefreshProvider(modelCatalogCache, "codex")) return true;
       if (refreshProvider === "copilot" && (copilotCatalogChanged() || !modelCatalogContainsRefreshProvider(modelCatalogCache, "copilot"))) return true;
       const refreshedAt = modelCatalogProviderRefreshedAt.get(refreshProvider);
       return !refreshedAt || Date.now() - refreshedAt > modelCatalogRefreshTtlMs(refreshProvider);
@@ -94750,7 +94776,7 @@ export function createAgentChatService(args: {
     if (refreshProvider === "copilot") {
       return copilotProbedLive && modelCatalogContainsRefreshProvider(catalog, "copilot");
     }
-    if (refreshProvider !== "cursor") return true;
+    if (refreshProvider !== "cursor" && refreshProvider !== "codex") return true;
     return modelCatalogContainsRefreshProvider(catalog, refreshProvider, cursorSource);
   };
 

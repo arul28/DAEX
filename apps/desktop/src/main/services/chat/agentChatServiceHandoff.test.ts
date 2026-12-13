@@ -2873,6 +2873,37 @@ describe("createAgentChatService", () => {
       await getMachineProviderInstanceStore().refreshAccounts(provider);
     }
 
+    it("discards a bundled model list on a refused Codex login and recovers only that account", async () => {
+      const store = getMachineProviderInstanceStore();
+      const work = store.create({ provider: "codex", label: "Work" }).instance;
+      const personal = store.create({ provider: "codex", label: "Personal" }).instance;
+      await signIn("codex", work.configHome, "work@example.com");
+      await signIn("codex", personal.configHome, "personal@example.com");
+      store.setDefault(work.id);
+      const { service } = createService();
+      try {
+        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-5.5" }] });
+        mockState.codexResponseOverrides.set("account/read", {
+          error: { code: -32603, message: "Your access token could not be refreshed because your refresh token was revoked." },
+        });
+        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
+        expect(store.get(work.id)?.loginBroken).toBe(true);
+        expect(store.get(personal.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
+        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
+        const restored = await service.getAvailableModels({ provider: "codex" });
+        expect(restored.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
+        expect(store.get(work.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Network unreachable" } });
+        await service.getAvailableModels({ provider: "codex" });
+        expect(store.get(work.id)?.signedIn).toBe(true);
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
+
     function writeCodexRollout(configHome: string, threadId: string): string {
       const relative = path.join("sessions", "2026", "10", "05", `rollout-2026-10-05T00-00-00-${threadId}.jsonl`);
       fs.mkdirSync(path.dirname(path.join(configHome, relative)), { recursive: true });
