@@ -5,6 +5,7 @@ import {
   machineMatchesUpdateTarget,
   MACHINE_UPDATE_DOWNLOAD_GRACE_MS,
   MACHINE_UPDATE_OLD_BRAIN_SETTLE_MS,
+  machineUpdateGraceMs,
   type MachineUpdateAttempt,
 } from "./machineUpdateStatus";
 import type { ConnectedMachine, MachineUpdateTarget } from "./remoteMachineModel";
@@ -99,15 +100,24 @@ function selectCanaryMachine<T extends CanaryCandidate>(machines: readonly T[]):
   return machines.reduce<T | null>((best, machine) => (!best || order(machine, best) < 0 ? machine : best), null);
 }
 
+/** How far before the attempt's own grace ends the wait gives up, so it reads as a timeout. */
+const CANARY_GRACE_MARGIN_MS = 5_000;
+
 /**
  * How long the canary may take to come back. An install gets its platform's
  * "still updating" window plus a reconnect, never under two minutes (Windows
  * replaces the whole app folder and gets longer); a download first gets the
- * download grace every update card already uses.
+ * download grace every update card already uses. Never past the attempt's own
+ * grace (counted from when it was sent): past it the attempt reads as failed,
+ * and a timeout must stay a timeout, so "Try again" waits on an install that
+ * may still be landing instead of sending it again.
  */
-export function canaryTimeoutMs(attempt: MachineUpdateAttempt, platformOrArch?: string | null): number {
-  if (attempt.downloading) return MACHINE_UPDATE_DOWNLOAD_GRACE_MS;
-  return Math.max(CANARY_MIN_INSTALL_TIMEOUT_MS, machineUpdateDisconnectMaskMs(platformOrArch) + CANARY_RECONNECT_SLACK_MS);
+export function canaryTimeoutMs(attempt: MachineUpdateAttempt, platformOrArch: string | null | undefined, nowMs: number): number {
+  const base = attempt.downloading
+    ? MACHINE_UPDATE_DOWNLOAD_GRACE_MS
+    : Math.max(CANARY_MIN_INSTALL_TIMEOUT_MS, machineUpdateDisconnectMaskMs(platformOrArch) + CANARY_RECONNECT_SLACK_MS);
+  const graceLeft = attempt.startedAtMs + machineUpdateGraceMs(attempt) - nowMs - CANARY_GRACE_MARGIN_MS;
+  return Math.max(1_000, Math.min(base, graceLeft));
 }
 
 /**
@@ -205,12 +215,19 @@ export function waitForCanaryHealthy(args: WaitForCanaryArgs): Promise<CanaryVer
       else finish(verdict);
     }, args.timeoutMs);
     args.signal?.addEventListener("abort", onAbort, { once: true });
-    unsubscribe = args.subscribe(evaluate);
+    // A change event is newer than the first read, whenever the read lands.
+    let changed = false;
+    unsubscribe = args.subscribe((view) => {
+      changed = true;
+      evaluate(view);
+    });
     if (settled) {
       unsubscribe();
       return;
     }
-    void args.read().then((view) => evaluate(view), () => undefined);
+    void args.read().then((view) => {
+      if (!changed) evaluate(view);
+    }, () => undefined);
   });
 }
 

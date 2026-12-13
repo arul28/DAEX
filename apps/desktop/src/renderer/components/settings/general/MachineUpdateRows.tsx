@@ -218,26 +218,27 @@ function MachineUpdateRow({
         </button>
       );
     }
-    // Canary-first "Update all": the canary's step, or the canary this one waits for.
-    const canary = machineCanaryLine(updates, machine.machineId);
-    if (canary) status = { ok: true, message: canary.text };
-    if (canary?.waitingFor) {
-      const { canaryId, cancelLabel } = canary.waitingFor;
-      action = (
-        <button
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          aria-label={cancelLabel}
-          title={cancelLabel}
-          onClick={() => cancelCanaryRollout(canaryId)}
-        >
-          Cancel
-        </button>
-      );
-    }
   }
-  if (!action) {
+  // Canary-first "Update all": the canary's step (also while it is offline,
+  // restarting), or the canary this one waits for.
+  const canary = machine.isThisMachine || cloudBox ? null : machineCanaryLine(updates, machine.machineId);
+  if (canary) status = { ok: true, message: canary.text };
+  if (canary?.waitingFor) {
+    const { canaryId, cancelLabel } = canary.waitingFor;
+    action = (
+      <button
+        type="button"
+        className="ade-modern-btn"
+        data-size="sm"
+        aria-label={cancelLabel}
+        title={cancelLabel}
+        onClick={() => cancelCanaryRollout(canaryId)}
+      >
+        Cancel
+      </button>
+    );
+  }
+  if (!action && !canary) {
     action = !machine.online && !machine.isThisMachine
       ? <span className="kit-tag">Offline</span>
       : fact?.connected && !target && machineBehindVersion(fact.connected, known)

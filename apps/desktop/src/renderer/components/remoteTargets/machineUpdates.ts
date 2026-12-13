@@ -411,8 +411,9 @@ function machineUpdateSender<T extends MachineUpdateTarget>(): { send: (machine:
       // An update this computer sent that is still landing (a canary that
       // timed out, then "Try again") is waited on, not sent a second time:
       // the host only coalesces a call still in flight, not a restart.
+      // Only the same build: one landing an older build is sent the new one.
       const existing = state.attempts[machine.id];
-      if (existing?.ok && existing.pendingVersion) {
+      if (existing?.ok && existing.pendingVersion && (!targetVersion || existing.pendingVersion === targetVersion)) {
         const view = liveMachine ? { ...liveMachine, connected: true } : { ...machine, connected: false };
         if (describeMachineUpdateAttempt(existing, view, Date.now()).inFlight) return existing;
       }
@@ -453,7 +454,7 @@ function canaryViewFromSnapshot(
  * timed out.
  */
 function waitForMachineHealthy(machine: MachineUpdateTarget, attempt: MachineUpdateAttempt, signal: AbortSignal): Promise<CanaryVerdict> {
-  const timeoutMs = canaryTimeoutMs(attempt, machine.arch);
+  const timeoutMs = canaryTimeoutMs(attempt, machine.arch, Date.now());
   const target = attempt.pendingVersion ?? machine.targetVersion ?? "the new version";
   const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
   const viewNow = () => canaryViewFromSnapshot(remoteConnectionSnapshotNow(), machine);
@@ -537,6 +538,11 @@ function captureCanaryOutcome(outcome: Exclude<CanaryFleetOutcome, "single">): v
   }).catch(() => undefined);
 }
 
+/** A canary of a rollout in progress, or a machine waiting on one. */
+export function isMachineInCanaryRollout(machineId: string): boolean {
+  return Boolean(state.canaryPhases[machineId] || state.waitingOn[machineId]);
+}
+
 /**
  * Whether an agreed update may be sent to this machine now: not a manual
  * download, no update call in flight, not a canary or waiting on one. An
@@ -546,8 +552,7 @@ function captureCanaryOutcome(outcome: Exclude<CanaryFleetOutcome, "single">): v
 function canSendMachineUpdate(machine: MachineUpdateTarget): boolean {
   return !machineUpdateIsManual(machine, state.attempts[machine.id])
     && !state.updatingIds.has(machine.id)
-    && !state.canaryPhases[machine.id]
-    && !state.waitingOn[machine.id];
+    && !isMachineInCanaryRollout(machine.id);
 }
 
 /**

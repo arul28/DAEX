@@ -10,6 +10,7 @@ import { rendererRuntimeTarget } from "../../lib/platform";
 import { checkboxConfirmDialog, confirmDialog, type ConfirmDialogChoices } from "../ui/dialog/confirm";
 import {
   cancelCanaryRollout,
+  isMachineInCanaryRollout,
   listOutdatedConnectedMachines,
   machineUpdatesNow,
   readMachinesUpdateImpact,
@@ -156,6 +157,17 @@ async function updateOtherMachinesFirst(
   machines: readonly MachineToUpdate[],
   action: UpdateRestartAction,
 ): Promise<boolean> {
+  // Already in a rollout started elsewhere (Settings "Update all"): restarting
+  // here would end it before the rest is sent or its canary is judged.
+  const busy = machines.filter((machine) => isMachineInCanaryRollout(machine.id));
+  if (busy.length > 0) {
+    showToast({
+      tone: "warning",
+      title: `${busy.map((machine) => machine.name).join(", ")} still updating`,
+      message: "Restart this computer once that update finishes.",
+    });
+    return false;
+  }
   const settled = await settleCanaryRollout(await runFollowed(machines), {
     restartLabel: "Restart this computer only",
     rerun: runFollowed,

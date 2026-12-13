@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateImpact } from "../../../shared/types";
 import {
+  canaryTimeoutMs,
   continueAfterCanaryFailure,
   isStoppedByCanary,
   runCanaryFleetUpdate,
@@ -241,6 +242,21 @@ describe("waitForCanaryHealthy", () => {
     await expect(verdict).resolves.toEqual({ kind: "timeout", reason: "late" });
     expect(events.unsubscribed).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a downloading canary that never lands times out (so Try again waits on it), not fails", async () => {
+    const events = source();
+    const attempt = { ...sentAttempt(), downloading: true };
+    const verdict = waitForCanaryHealthy({
+      attempt,
+      targetVersion: "1.1.0",
+      subscribe: events.subscribe,
+      read: async () => ({ version: "1.0.0", connected: true }),
+      timeoutMs: canaryTimeoutMs(attempt, "win32-x64", T0),
+      timeoutReason: "late",
+    });
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    await expect(verdict).resolves.toEqual({ kind: "timeout", reason: "late" });
   });
 
   it("resolves cancelled on abort and clears every timer", async () => {
