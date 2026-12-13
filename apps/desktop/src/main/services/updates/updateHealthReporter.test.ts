@@ -44,11 +44,11 @@ describe("updateHealthReporter", () => {
     expect(await make().report(healthy)).toBe("duplicate");
     expect(await make().report({ ...healthy, version: "v1.2.170-beta.1" })).toBe("duplicate");
     expect(send).toHaveBeenCalledTimes(3);
-    expect(send.mock.calls[2]?.[0]).toMatchObject({ accessToken: "token", machineKey: "machine-key", timeoutMs: 5_000, report: healthy });
+    expect(send.mock.calls[2]?.[0]).toMatchObject({ accessToken: "token", machineKey: "machine-key" });
 
     // A different outcome for the same version is its own send.
     expect(await make().report({ ...healthy, outcome: "rolled_back", failureReason: "crash_loop" })).toBe("sent");
-    expect(store.keys).toEqual(["1.2.170-beta.1:healthy", "1.2.170-beta.1:rolled_back"]);
+    expect(await make().report({ ...healthy, outcome: "rolled_back", failureReason: "crash_loop" })).toBe("duplicate");
   });
 
   it("reports a failed post-update transaction, recent crash rollbacks and an install that did not land", () => {

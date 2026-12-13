@@ -7,7 +7,7 @@ import {
   type TrafficCopPlatform,
   type TrafficCopUpdateHealthReport,
 } from "../../../shared/trafficCopClient";
-import type { UpdateTransactionResult } from "../../../shared/types";
+import type { AutoUpdateSnapshot, UpdateTransactionResult } from "../../../shared/types";
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
 import { writeFileAtomic } from "../state/durableFile";
@@ -173,4 +173,52 @@ export function collectLaunchHealthReports(args: {
     shellVersion,
   });
   return reports;
+}
+
+/**
+ * One launch's check-ins: waits for `ready` (a healthy boot and the
+ * post-update transaction) plus `delayMs`, then sends what
+ * `collectLaunchHealthReports` lists. Never rejects; a failure is a warning.
+ */
+export async function runLaunchHealthCheckIns(args: {
+  reporter: UpdateHealthReporter;
+  ready: Promise<unknown>;
+  delayMs: number;
+  getSnapshot: () => Pick<AutoUpdateSnapshot, "updateTransaction" | "lastInstallFailed">;
+  readQuarantined: () => readonly { version: string; quarantinedAtMs: number }[];
+  running: { version: string; shellVersion: string | null; layerApplied: boolean };
+  logger?: Pick<Logger, "info" | "warn">;
+}): Promise<void> {
+  const warn = (step: string, error: unknown): void => {
+    args.logger?.warn("autoUpdate.health_reports_skipped", {
+      step,
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+    });
+  };
+  try {
+    await args.ready;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, args.delayMs).unref?.();
+    });
+    let quarantined: readonly { version: string; quarantinedAtMs: number }[] = [];
+    try {
+      quarantined = args.readQuarantined();
+    } catch (error) {
+      // The running version still checks in; only the rollbacks are missing.
+      warn("read_quarantined", error);
+    }
+    const snapshot = args.getSnapshot();
+    const reports = collectLaunchHealthReports({
+      runningVersion: args.running.version,
+      shellVersion: args.running.shellVersion,
+      layerApplied: args.running.layerApplied,
+      transaction: snapshot.updateTransaction ?? null,
+      lastInstallFailed: snapshot.lastInstallFailed,
+      quarantined,
+      now: Date.now(),
+    });
+    for (const report of reports) await args.reporter.report(report);
+  } catch (error) {
+    warn("launch", error);
+  }
 }

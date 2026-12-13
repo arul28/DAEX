@@ -459,26 +459,35 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `(app, account, machine key)` made on the server, and `ring_name` is the
     account's ring read on the server. A crash-looping machine counts once. A
     failure sticks over a later `healthy` (which only sets `recovered`).
-    `failure_reason` is a closed slug (anything else is stored as `other`).
-    The host only counts machines registered to the account (`machines`).
-    Rows not touched for 30 days are pruned (cron minute 23, 500 a tick).
+    `failure_reason` is a closed slug (anything else is stored as `other`);
+    the wire lists live in `apps/desktop/src/shared/updateHealth.ts`. The
+    version must belong to the reported track. The host only counts machines
+    registered to the account (`machines`), and one account may touch 50 rows
+    an hour (429 after). Rows not touched for 30 days are pruned (cron minute
+    23, 500 a tick).
   - `update_rollout_policies` (per `(app, track)`) starts **observe-only**:
     `auto_brake_enabled = 0`, `auto_promote_enabled = 0`. Defaults: brake at
-    `>= 2` failing machines and `>= 10%` of the version's machines on one
-    platform (`brake_founder_single_failure` optional); promote `founder ->
+    `>= 2` failing accounts and `>= 10%` of the accounts that reported the
+    version on one platform (distinct accounts, so one account cannot trip it
+    by registering machines; `brake_founder_single_failure` trips on any
+    failing machine of the owner-assigned founder ring); promote `founder ->
     friends` at 2 healthy founder machines after a 2 h soak and `friends ->
     default` at 5 healthy friends machines after 6 h, with zero failing
     machines anywhere for that version.
   - **Auto-brake**: when on and tripped, revokes the version on that platform
-    (`revoked_releases`, reason `auto_brake:<failing>/<machines>_failed_on_<platform>`)
-    and records it in `update_auto_brakes`. Never twice for the same count; a
-    revocation the owner removed stays removed until a new machine fails.
-    Observe mode reports `would_trip` and writes nothing.
+    (`revoked_releases`, reason `auto_brake:<failing>/<total accounts>_failed_on_<platform>`)
+    and records it in `update_auto_brakes`, in one batch. Only versions pinned
+    in a ring of that track (`unpinned` otherwise). Never twice for the same
+    count; a revocation the owner removed (the brake's or the owner's own)
+    stays removed until a new account fails. Observe mode reports
+    `would_trip` and writes nothing.
   - **Auto-promotion** runs at cron minute 3 of every ten (only for policies
     with a switch on) and on `evaluate-rollouts`. It never promotes a halted,
     revoked or auto-braked version, never backwards, never into an unpinned
-    `default` (that ring follows GitHub), and goes through `promoteRing`, which
-    drops layer offers, so `default` never gets one. Observe mode reports
+    `default` (that ring follows GitHub), and goes through `promoteRing`
+    (refusing if the source pin or a halt changed since the checks), which
+    drops layer offers, so `default` never gets one. The healthy count is
+    across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
     `policy --track beta --auto-brake on --auto-promote on ...`, and

@@ -4,10 +4,19 @@
  * One row per machine per `(app, track, version, platform)`: a machine that
  * crash-loops counts once. A failure sticks over a later `healthy` (which
  * only marks the row `recovered`), so a retry never hides a bad release.
- * `machine_hash` is made on the server from the authenticated account and
- * machine key; nothing raw is stored.
+ * `machine_hash` and `account_hash` are made on the server from the
+ * authenticated account and machine key; nothing raw is stored.
  */
 
+import {
+  UPDATE_FAILURE_REASONS,
+  UPDATE_HEALTH_OUTCOMES,
+  UPDATE_KINDS,
+  type UpdateFailureReason,
+  type UpdateHealthOutcome,
+  type UpdateKind,
+} from "../../../desktop/src/shared/updateHealth";
+import { updateTrackOfVersion } from "../../../desktop/src/shared/updateTrack";
 import { sha256Hex } from "../sinkUtils";
 import {
   DEFAULT_APP_ID,
@@ -19,30 +28,7 @@ import {
   type UpdateTrack,
 } from "./types";
 
-export const UPDATE_HEALTH_OUTCOMES = ["healthy", "rolled_back", "failed"] as const;
-export type UpdateHealthOutcome = (typeof UPDATE_HEALTH_OUTCOMES)[number];
-
-export const UPDATE_KINDS = ["full", "layer_fast", "layer_renderer_only"] as const;
-export type UpdateKind = (typeof UPDATE_KINDS)[number];
-
-/**
- * Closed failure reasons. Anything else a client sends is stored as `other`,
- * so a path, hostname or message can never reach the table.
- */
-export const UPDATE_FAILURE_REASONS = [
-  "crash_loop",
-  "install_not_landed",
-  "transaction_swap",
-  "transaction_service",
-  "transaction_restart",
-  "transaction_health",
-  "database_health",
-  "layer_quarantined",
-  "layer_verify_failed",
-  "boot_unhealthy",
-  "other",
-] as const;
-export type UpdateFailureReason = (typeof UPDATE_FAILURE_REASONS)[number];
+export type { UpdateFailureReason, UpdateHealthOutcome, UpdateKind };
 
 /** Concrete platforms a check-in may name (`*` is never a machine's platform). */
 const REPORT_PLATFORMS = new Set(["darwin", "win32", "linux-x64", "linux-arm64"]);
@@ -50,6 +36,9 @@ const REPORT_PLATFORMS = new Set(["darwin", "win32", "linux-x64", "linux-arm64"]
 /** Reports older than this are pruned by the cron. */
 export const UPDATE_HEALTH_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const PRUNE_BATCH = 500;
+
+/** Rows one account may create or touch per hour; more answers 429. */
+export const UPDATE_HEALTH_ACCOUNT_ROWS_PER_HOUR = 50;
 
 export type UpdateHealthReportInput = {
   appId: string;
@@ -62,32 +51,29 @@ export type UpdateHealthReportInput = {
   shellVersion: string | null;
 };
 
-/** A bad check-in or policy field (a 400); a `RingValidationError` so the admin routes map it too. */
-export class HealthReportValidationError extends RingValidationError {
-  constructor(message: string) {
-    super(message);
-    this.name = "HealthReportValidationError";
-  }
-}
-
 function pick<T extends string>(values: readonly T[], raw: unknown): T | null {
   return typeof raw === "string" ? (values.find((value) => value === raw.trim().toLowerCase()) ?? null) : null;
 }
 
-/** Validates a client check-in body. Throws `HealthReportValidationError` on a bad field. */
+/**
+ * Validates a client check-in body. Throws `RingValidationError` on a bad
+ * field, including a track the version does not belong to (a revocation has
+ * no track, so a Beta check-in must never name a Stable version).
+ */
 export function parseHealthReportBody(body: Record<string, unknown>): UpdateHealthReportInput {
   const appId = normalizeAppId(body.appId);
-  if (!appId) throw new HealthReportValidationError("Invalid appId.");
+  if (!appId) throw new RingValidationError("Invalid appId.");
   const track = normalizeTrack(body.track);
-  if (!track) throw new HealthReportValidationError("track must be 'stable' or 'beta'.");
+  if (!track) throw new RingValidationError("track must be 'stable' or 'beta'.");
   const version = normalizeVersion(body.version);
-  if (!version) throw new HealthReportValidationError("Invalid version.");
+  if (!version) throw new RingValidationError("Invalid version.");
+  if (updateTrackOfVersion(version) !== track) throw new RingValidationError("version is not on that track.");
   const platform = normalizePlatform(body.platform, "");
-  if (!platform || !REPORT_PLATFORMS.has(platform)) throw new HealthReportValidationError("Invalid platform.");
+  if (!platform || !REPORT_PLATFORMS.has(platform)) throw new RingValidationError("Invalid platform.");
   const updateKind = body.updateKind === undefined || body.updateKind === null ? "full" : pick(UPDATE_KINDS, body.updateKind);
-  if (!updateKind) throw new HealthReportValidationError(`updateKind must be one of ${UPDATE_KINDS.join(", ")}.`);
+  if (!updateKind) throw new RingValidationError(`updateKind must be one of ${UPDATE_KINDS.join(", ")}.`);
   const outcome = pick(UPDATE_HEALTH_OUTCOMES, body.outcome);
-  if (!outcome) throw new HealthReportValidationError(`outcome must be one of ${UPDATE_HEALTH_OUTCOMES.join(", ")}.`);
+  if (!outcome) throw new RingValidationError(`outcome must be one of ${UPDATE_HEALTH_OUTCOMES.join(", ")}.`);
   const failureReason = outcome === "healthy"
     ? null
     : (pick(UPDATE_FAILURE_REASONS, body.failureReason) ?? "other");
@@ -99,18 +85,38 @@ export async function machineHashFor(appId: string, userId: string, machineKey: 
   return sha256Hex(`ade.update-health.v1:${appId}:${userId}:${machineKey}`);
 }
 
+export async function accountHashFor(appId: string, userId: string): Promise<string> {
+  return sha256Hex(`ade.update-health-account.v1:${appId}:${userId}`);
+}
+
+/** Whether the account touched `UPDATE_HEALTH_ACCOUNT_ROWS_PER_HOUR` rows in the last hour. */
+export async function accountOverReportLimit(db: D1Database, appId: string, accountHash: string, now: number): Promise<boolean> {
+  const row = await db.prepare(`
+    select count(*) as n from update_health_reports
+     where app_id = ? and account_hash = ? and updated_at >= ?
+  `).bind(appId, accountHash, now - 60 * 60_000).first<{ n: number }>();
+  return Number(row?.n ?? 0) >= UPDATE_HEALTH_ACCOUNT_ROWS_PER_HOUR;
+}
+
 /**
  * Upserts one machine's check-in. A failure replaces a healthy row; a healthy
  * check-in after a failure keeps the failure and sets `recovered = 1`.
+ * `newFailure`: this check-in turned the machine failing (the only case that
+ * can change the auto-brake's counts).
  */
 export async function recordHealthReport(
   db: D1Database,
-  args: UpdateHealthReportInput & { machineHash: string; ringName: string; now: number },
-): Promise<{ outcome: UpdateHealthOutcome; recovered: boolean }> {
+  args: UpdateHealthReportInput & { machineHash: string; accountHash: string; ringName: string; now: number },
+): Promise<{ outcome: UpdateHealthOutcome; newFailure: boolean }> {
+  const previous = await db.prepare(`
+    select outcome from update_health_reports
+     where app_id = ? and track = ? and version = ? and platform = ? and machine_hash = ?
+  `).bind(args.appId, args.track, args.version, args.platform, args.machineHash)
+    .first<{ outcome: UpdateHealthOutcome }>();
   await db.prepare(`
     insert into update_health_reports
-      (app_id, track, version, platform, machine_hash, ring_name, update_kind, shell_version, outcome, failure_reason, recovered, reported_at, updated_at)
-    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      (app_id, track, version, platform, machine_hash, account_hash, ring_name, update_kind, shell_version, outcome, failure_reason, recovered, reported_at, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     on conflict(app_id, track, version, platform, machine_hash) do update set
       recovered = case
         when update_health_reports.outcome != 'healthy' and excluded.outcome = 'healthy' then 1
@@ -132,6 +138,7 @@ export async function recordHealthReport(
     args.version,
     args.platform,
     args.machineHash,
+    args.accountHash,
     args.ringName,
     args.updateKind,
     args.shellVersion,
@@ -140,12 +147,11 @@ export async function recordHealthReport(
     args.now,
     args.now,
   ).run();
-  const row = await db.prepare(`
-    select outcome, recovered from update_health_reports
-     where app_id = ? and track = ? and version = ? and platform = ? and machine_hash = ?
-  `).bind(args.appId, args.track, args.version, args.platform, args.machineHash)
-    .first<{ outcome: UpdateHealthOutcome; recovered: number }>();
-  return { outcome: row?.outcome ?? args.outcome, recovered: row?.recovered === 1 };
+  const wasFailing = previous != null && previous.outcome !== "healthy";
+  return {
+    outcome: wasFailing && args.outcome === "healthy" ? previous.outcome : args.outcome,
+    newFailure: args.outcome !== "healthy" && !wasFailing,
+  };
 }
 
 export type HealthCounts = {
@@ -156,7 +162,10 @@ export type HealthCounts = {
   machines: number;
 };
 
-export type VersionHealthRow = {
+/** Distinct accounts on one platform; an account with any failing machine is failing. */
+export type AccountCounts = { accounts: number; failingAccounts: number };
+
+type VersionHealthRow = {
   ring_name: string;
   platform: string;
   outcome: UpdateHealthOutcome;
@@ -164,24 +173,25 @@ export type VersionHealthRow = {
   machines: number;
 };
 
-/** Unique-machine counts for one version, grouped by ring, platform, outcome and reason. */
-export async function readVersionHealthRows(
-  db: D1Database,
-  args: { appId: string; track: UpdateTrack; version: string },
-): Promise<VersionHealthRow[]> {
-  return (await db.prepare(`
-    select ring_name, platform, outcome, failure_reason, count(*) as machines
-      from update_health_reports
-     where app_id = ? and track = ? and version = ?
-     group by ring_name, platform, outcome, failure_reason
-  `).bind(args.appId, args.track, args.version).all<VersionHealthRow>()).results ?? [];
-}
+type AccountRow = { platform: string; accounts: number; failing_accounts: number };
 
-export function emptyCounts(): HealthCounts {
+export type VersionHealthSummary = {
+  version: string;
+  total: HealthCounts;
+  byRing: Record<string, HealthCounts>;
+  byPlatform: Record<string, HealthCounts>;
+  /** Per platform, per ring: what the brake and promotion checks read. */
+  byPlatformRing: Record<string, Record<string, HealthCounts>>;
+  /** Per platform, distinct accounts: what the auto-brake thresholds read. */
+  accountsByPlatform: Record<string, AccountCounts>;
+  topFailureReasons: { reason: string; machines: number }[];
+};
+
+function emptyCounts(): HealthCounts {
   return { healthy: 0, rolledBack: 0, failed: 0, machines: 0 };
 }
 
-export function addToCounts(counts: HealthCounts, outcome: UpdateHealthOutcome, machines: number): void {
+function addToCounts(counts: HealthCounts, outcome: UpdateHealthOutcome, machines: number): void {
   counts.machines += machines;
   if (outcome === "healthy") counts.healthy += machines;
   else if (outcome === "rolled_back") counts.rolledBack += machines;
@@ -193,17 +203,28 @@ export function failingOf(counts: HealthCounts): number {
   return counts.failed + counts.rolledBack;
 }
 
-export type VersionHealthSummary = {
-  version: string;
-  total: HealthCounts;
-  byRing: Record<string, HealthCounts>;
-  byPlatform: Record<string, HealthCounts>;
-  /** Per platform, per ring: what the brake and promotion checks read. */
-  byPlatformRing: Record<string, Record<string, HealthCounts>>;
-  topFailureReasons: { reason: string; machines: number }[];
-};
-
-export function summarizeVersionHealth(version: string, rows: readonly VersionHealthRow[]): VersionHealthSummary {
+/** Unique-machine and distinct-account counts for one version (two grouped reads). */
+export async function readVersionHealth(
+  db: D1Database,
+  args: { appId: string; track: UpdateTrack; version: string },
+): Promise<VersionHealthSummary> {
+  const { appId, track, version } = args;
+  const [rows, accountRows] = await Promise.all([
+    db.prepare(`
+      select ring_name, platform, outcome, failure_reason, count(*) as machines
+        from update_health_reports
+       where app_id = ? and track = ? and version = ?
+       group by ring_name, platform, outcome, failure_reason
+    `).bind(appId, track, version).all<VersionHealthRow>().then((result) => result.results ?? []),
+    db.prepare(`
+      select platform, count(*) as accounts, sum(failing) as failing_accounts from (
+        select platform, account_hash, max(outcome != 'healthy') as failing
+          from update_health_reports
+         where app_id = ? and track = ? and version = ?
+         group by platform, account_hash
+      ) group by platform
+    `).bind(appId, track, version).all<AccountRow>().then((result) => result.results ?? []),
+  ]);
   const total = emptyCounts();
   const byRing: Record<string, HealthCounts> = {};
   const byPlatform: Record<string, HealthCounts> = {};
@@ -219,21 +240,27 @@ export function summarizeVersionHealth(version: string, rows: readonly VersionHe
       reasons.set(row.failure_reason, (reasons.get(row.failure_reason) ?? 0) + machines);
     }
   }
+  const accountsByPlatform: Record<string, AccountCounts> = {};
+  for (const row of accountRows) {
+    accountsByPlatform[row.platform] = { accounts: Number(row.accounts) || 0, failingAccounts: Number(row.failing_accounts) || 0 };
+  }
   const topFailureReasons = [...reasons.entries()]
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
     .slice(0, 5)
     .map(([reason, machines]) => ({ reason, machines }));
-  return { version, total, byRing, byPlatform, byPlatformRing, topFailureReasons };
+  return { version, total, byRing, byPlatform, byPlatformRing, accountsByPlatform, topFailureReasons };
 }
 
-/** Versions on `track` with a failing machine reported since `since` (the brake sweep's work list). */
+/** Versions on `track` with a failing machine reported since `since`, newest first (the brake sweep's work list). */
 export async function listVersionsWithRecentFailures(
   db: D1Database,
   args: { appId: string; track: UpdateTrack; since: number },
 ): Promise<string[]> {
   const rows = (await db.prepare(`
-    select distinct version from update_health_reports
-     where app_id = ? and track = ? and outcome != 'healthy' and updated_at >= ?
+    select version from update_health_reports
+     where app_id = ? and track = ? and updated_at >= ? and outcome != 'healthy'
+     group by version
+     order by max(updated_at) desc
      limit 50
   `).bind(args.appId, args.track, args.since).all<{ version: string }>()).results ?? [];
   return rows.map((row) => row.version);
@@ -346,7 +373,7 @@ const MAX_SOAK_MS = 30 * 24 * 60 * 60_000;
 
 function boundedInt(value: unknown, field: string, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw new HealthReportValidationError(`${field} must be a whole number from ${min} to ${max}.`);
+    throw new RingValidationError(`${field} must be a whole number from ${min} to ${max}.`);
   }
   return value;
 }
@@ -356,14 +383,14 @@ export function parseRolloutPolicyPatch(body: Record<string, unknown>): RolloutP
   const patch: RolloutPolicyPatch = {};
   for (const key of ["autoBrakeEnabled", "autoPromoteEnabled", "brakeFounderSingleFailure"] as const) {
     if (body[key] === undefined) continue;
-    if (typeof body[key] !== "boolean") throw new HealthReportValidationError(`${key} must be true or false.`);
+    if (typeof body[key] !== "boolean") throw new RingValidationError(`${key} must be true or false.`);
     patch[key] = body[key] as boolean;
   }
   if (body.brakeMinFailures !== undefined) patch.brakeMinFailures = boundedInt(body.brakeMinFailures, "brakeMinFailures", 1, 10_000);
   if (body.brakeFailureRate !== undefined) {
     const rate = body.brakeFailureRate;
     if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0 || rate > 1) {
-      throw new HealthReportValidationError("brakeFailureRate must be above 0 and at most 1.");
+      throw new RingValidationError("brakeFailureRate must be above 0 and at most 1.");
     }
     patch.brakeFailureRate = rate;
   }
@@ -408,42 +435,4 @@ export async function setRolloutPolicy(
     args.now,
   ).run();
   return next;
-}
-
-export type AutoBrakeRecord = {
-  appId: string;
-  track: UpdateTrack;
-  version: string;
-  platform: string;
-  failedCount: number;
-  totalCount: number;
-  reason: string;
-  brakedAt: number;
-};
-
-/** The auto-brake ledger, newest first (owner `status`). */
-export async function listAutoBrakes(db: D1Database, appId = DEFAULT_APP_ID, limit = 20): Promise<AutoBrakeRecord[]> {
-  const rows = (await db.prepare(`
-    select app_id, track, version, platform, failed_count, total_count, reason, braked_at
-      from update_auto_brakes where app_id = ? order by braked_at desc limit ?
-  `).bind(appId, limit).all<{
-    app_id: string;
-    track: UpdateTrack;
-    version: string;
-    platform: string;
-    failed_count: number;
-    total_count: number;
-    reason: string;
-    braked_at: number;
-  }>()).results ?? [];
-  return rows.map((row) => ({
-    appId: row.app_id,
-    track: row.track,
-    version: row.version,
-    platform: row.platform,
-    failedCount: Number(row.failed_count),
-    totalCount: Number(row.total_count),
-    reason: row.reason,
-    brakedAt: row.braked_at,
-  }));
 }

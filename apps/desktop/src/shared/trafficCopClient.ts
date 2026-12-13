@@ -7,6 +7,7 @@ import {
   type ReleaseManifest,
   type UpdateTrack,
 } from "./updateTrack";
+import type { UpdateFailureReason, UpdateHealthOutcome, UpdateKind } from "./updateHealth";
 import { compareUpdateVersions } from "./updateVersions";
 
 /**
@@ -349,10 +350,9 @@ export async function setTrafficCopAccountTrack(args: {
 export type TrafficCopUpdateHealthReport = {
   version: string;
   track: UpdateTrack;
-  outcome: "healthy" | "rolled_back" | "failed";
-  updateKind?: "full" | "layer_fast" | "layer_renderer_only";
-  /** Closed slug (`UPDATE_FAILURE_REASONS` on the server); never a message or path. */
-  failureReason?: string | null;
+  outcome: UpdateHealthOutcome;
+  updateKind?: UpdateKind;
+  failureReason?: UpdateFailureReason | null;
   shellVersion?: string | null;
 };
 

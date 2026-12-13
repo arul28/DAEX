@@ -19,7 +19,8 @@ import { refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
 import {
-  HealthReportValidationError,
+  accountHashFor,
+  accountOverReportLimit,
   machineHashFor,
   parseHealthReportBody,
   recordHealthReport,
@@ -48,6 +49,7 @@ import {
   normalizeTrack,
   normalizeVersion,
   parseStoredLayerOffer,
+  RingValidationError,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -753,19 +755,24 @@ async function handleHealthReportRequest(
     try {
       input = parseHealthReportBody(body);
     } catch (error) {
-      if (error instanceof HealthReportValidationError) return fail("bad_request", error.message, 400);
+      if (error instanceof RingValidationError) return fail("bad_request", error.message, 400);
       throw error;
     }
     if (options.verifyMachine && !(await options.verifyMachine(auth.userId, machineKey))) {
       return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
     }
     const now = options.now ?? Date.now();
-    const [machineHash, ringName] = await Promise.all([
+    const [machineHash, accountHash, ringName] = await Promise.all([
       machineHashFor(input.appId, auth.userId, machineKey),
+      accountHashFor(input.appId, auth.userId),
       getAccountRing(env.DB, auth.userId, input.appId),
     ]);
-    const stored = await recordHealthReport(env.DB, { ...input, machineHash, ringName, now });
-    if (input.outcome !== "healthy") {
+    if (await accountOverReportLimit(env.DB, input.appId, accountHash, now)) {
+      return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
+    }
+    const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, now });
+    // Only a machine newly turning failing can move the brake's counts.
+    if (stored.newFailure) {
       try {
         await evaluateAutoBrake(env.DB, {
           appId: input.appId,

@@ -628,9 +628,9 @@ import {
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
 import {
-  collectLaunchHealthReports,
   createFileSentKeysStore,
   createUpdateHealthReporter,
+  runLaunchHealthCheckIns,
 } from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
@@ -5730,30 +5730,15 @@ app.whenReady().then(async () => {
       getAuth: getTrafficCopAuthContext,
       logger: updateLogger,
     });
-    void Promise.all([layerHealthySeen, postUpdateTransactionDone ?? Promise.resolve()])
-      .then(() => new Promise<void>((resolve) => {
-        setTimeout(resolve, DEFERRED_LAUNCH_JOBS_DELAY_MS).unref?.();
-      }))
-      .then(async () => {
-        const snapshot = autoUpdateService.getSnapshot();
-        let quarantined: readonly { version: string; quarantinedAtMs: number }[] = [];
-        try {
-          quarantined = desktopCrashReferee?.crashReferee.readState().quarantinedVersions ?? [];
-        } catch {
-          // An unreadable referee state reports no rollbacks; the running version still checks in.
-        }
-        const reports = collectLaunchHealthReports({
-          runningVersion: runningAppVersion,
-          shellVersion: runningShellVersion,
-          layerApplied: runningLayerApplied,
-          transaction: snapshot.updateTransaction ?? null,
-          lastInstallFailed: snapshot.lastInstallFailed,
-          quarantined,
-          now: Date.now(),
-        });
-        for (const report of reports) await healthReporter.report(report);
-      })
-      .catch(() => undefined);
+    void runLaunchHealthCheckIns({
+      reporter: healthReporter,
+      ready: Promise.all([layerHealthySeen, postUpdateTransactionDone ?? Promise.resolve()]),
+      delayMs: DEFERRED_LAUNCH_JOBS_DELAY_MS,
+      getSnapshot: () => autoUpdateService.getSnapshot(),
+      readQuarantined: () => desktopCrashReferee?.crashReferee.readState().quarantinedVersions ?? [],
+      running: { version: runningAppVersion, shellVersion: runningShellVersion, layerApplied: runningLayerApplied },
+      logger: updateLogger,
+    });
   }
 
   // Only the in-process runtime reaches this (see __ADE_IN_PROCESS_PROJECT_RUNTIME__);

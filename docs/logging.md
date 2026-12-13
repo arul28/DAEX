@@ -527,7 +527,7 @@ account (so retries dedupe):
   per action, key and minute; never versions in free text, URLs, emails or
   notes. The auto-brake is also a Sentry warning
   (`updates.auto_brake_triggered`: track, platform, version, failing and total
-  machine counts) and auto-promotion a log line (`updates.auto_promoted`).
+  machine and account counts) and auto-promotion a log line (`updates.auto_promoted`).
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).

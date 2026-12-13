@@ -362,19 +362,13 @@ function onOff(raw, flag) {
   throw new Error(`--${flag} must be on or off.`);
 }
 
-function wholeNumber(raw, flag) {
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`--${flag} must be a whole number.`);
-  return value;
-}
+const toMs = (hours) => Math.round(Number(hours) * 60 * 60 * 1000);
 
-function soakMs(raw, flag) {
-  const hours = Number(raw);
-  if (!Number.isFinite(hours) || hours < 0) throw new Error(`--${flag} must be a number of hours.`);
-  return Math.round(hours * 60 * 60 * 1000);
-}
-
-/** The `POST /updates/admin/policy` patch for the `policy` command's flags (empty: only show). */
+/**
+ * The `POST /updates/admin/policy` patch for the `policy` command's flags
+ * (empty: only show). Converts types only; the server checks the ranges and
+ * its 400 message says what is wrong.
+ */
 export function buildPolicyPatch(flags) {
   const patch = {};
   if (flags["auto-brake"] !== undefined) patch.autoBrakeEnabled = onOff(flags["auto-brake"], "auto-brake");
@@ -382,16 +376,12 @@ export function buildPolicyPatch(flags) {
   if (flags["founder-single-failure"] !== undefined) {
     patch.brakeFounderSingleFailure = onOff(flags["founder-single-failure"], "founder-single-failure");
   }
-  if (flags["min-failures"] !== undefined) patch.brakeMinFailures = wholeNumber(flags["min-failures"], "min-failures");
-  if (flags["failure-rate"] !== undefined) {
-    const rate = Number(flags["failure-rate"]);
-    if (!Number.isFinite(rate) || rate <= 0 || rate > 1) throw new Error("--failure-rate must be above 0 and at most 1 (0.1 = 10%).");
-    patch.brakeFailureRate = rate;
-  }
-  if (flags["founder-min-healthy"] !== undefined) patch.founderMinHealthy = wholeNumber(flags["founder-min-healthy"], "founder-min-healthy");
-  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = soakMs(flags["founder-soak-hours"], "founder-soak-hours");
-  if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = wholeNumber(flags["friends-min-healthy"], "friends-min-healthy");
-  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = soakMs(flags["friends-soak-hours"], "friends-soak-hours");
+  if (flags["min-failures"] !== undefined) patch.brakeMinFailures = Number(flags["min-failures"]);
+  if (flags["failure-rate"] !== undefined) patch.brakeFailureRate = Number(flags["failure-rate"]);
+  if (flags["founder-min-healthy"] !== undefined) patch.founderMinHealthy = Number(flags["founder-min-healthy"]);
+  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = toMs(flags["founder-soak-hours"]);
+  if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = Number(flags["friends-min-healthy"]);
+  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = toMs(flags["friends-soak-hours"]);
   return patch;
 }
 
@@ -487,8 +477,7 @@ function printStatus(data) {
     console.log("");
     console.log("Auto-Brake Alerts:");
     for (const brake of brakes) {
-      const stillRevoked = (data.revokedReleases ?? []).some((rev) => rev.version === brake.version && (rev.platform === brake.platform || rev.platform === "*"));
-      console.log(`  [${brake.track}] ${brake.version} (${brake.platform}) — ${brake.reason}${stillRevoked ? "" : " (unrevoked by owner)"}`);
+      console.log(`  [${brake.track}] ${brake.version} (${brake.platform}) — ${brake.reason}${brake.stillRevoked ? "" : " (unrevoked by owner)"}`);
     }
   }
   console.log("");

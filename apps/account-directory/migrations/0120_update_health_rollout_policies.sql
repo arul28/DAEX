@@ -3,8 +3,10 @@
 --
 -- update_health_reports: one row per machine per (app, track, version,
 -- platform). `machine_hash` is SHA-256 over (app, account, machine key), made
--- by the server; no raw machine key, hostname or path is stored. A machine
--- that crash-loops still counts once. A failure (`rolled_back` / `failed`)
+-- by the server; no raw machine key, hostname or path is stored.
+-- `account_hash` (SHA-256 of app and account) lets the auto-brake count
+-- distinct accounts and caps how many rows one account touches an hour. A
+-- machine that crash-loops still counts once. A failure (`rolled_back` / `failed`)
 -- sticks over a later `healthy`, which only sets `recovered = 1`, so a bad
 -- release is never masked by a retry. `ring_name` is the account's ring when
 -- it reported (read on the server, never from the client). `failure_reason`
@@ -25,6 +27,7 @@ create table if not exists update_health_reports (
   version text not null,
   platform text not null,
   machine_hash text not null,
+  account_hash text not null,
   ring_name text not null default 'default',
   update_kind text not null check (update_kind in ('full', 'layer_fast', 'layer_renderer_only')),
   shell_version text,
@@ -38,6 +41,12 @@ create table if not exists update_health_reports (
 
 create index if not exists idx_update_health_reports_updated
   on update_health_reports (updated_at);
+
+create index if not exists idx_update_health_reports_track_updated
+  on update_health_reports (app_id, track, updated_at);
+
+create index if not exists idx_update_health_reports_account
+  on update_health_reports (app_id, account_hash, updated_at);
 
 create table if not exists update_rollout_policies (
   app_id text not null default 'daex',

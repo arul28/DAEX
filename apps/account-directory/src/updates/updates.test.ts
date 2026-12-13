@@ -1136,38 +1136,47 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
   const revocations = async (h: ReturnType<typeof makeHarness>) =>
     ((await (await h.admin("GET", "/updates/admin/status")).json()) as { revokedReleases: { version: string; platform: string; reason: string }[] }).revokedReleases;
 
-  it("dedupes check-ins per machine with sticky failures, and auto-brakes only when enabled, once, respecting a manual unrevoke", async () => {
+  it("dedupes check-ins per machine with sticky failures, and auto-brakes on distinct accounts only when enabled, once, respecting a manual unrevoke", async () => {
     const h = makeHarness();
     const V = "1.2.170-beta.1";
-    const report = (key: string, outcome: string, extra: Record<string, unknown> = {}) =>
-      checkIn(h, REGULAR, key, { track: "beta", version: V, platform: "darwin", outcome, ...extra });
-    registerMachines(h, REGULAR, ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"]);
+    const users = Array.from({ length: 10 }, (_, i) => `user_${i + 1}`);
+    for (const user of users) registerMachines(h, user, ["k"]);
+    registerMachines(h, "user_1", ["k2"]);
+    const report = (user: string, outcome: string, extra: Record<string, unknown> = {}, key = "k") =>
+      checkIn(h, user, key, { track: "beta", version: V, platform: "darwin", outcome, ...extra });
+    // The brake only ever revokes a version Traffic Cop pins on that track.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "default", targetVersion: V,
+      platforms: ["darwin", "win32"].map((platform) => ({ platform, manifestYml: `version: ${V}\npath: https://github.com/arul28/DAEX/releases/download/v${V}/DAEX.zip\n` })),
+    })).status).toBe(200);
 
     // Same sign-in as /updates/policy, plus a registered machine key; bad fields are refused.
-    expect((await checkIn(h, null, "m1", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(401);
-    expect((await checkIn(h, REGULAR, null, { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
-    expect((await checkIn(h, REGULAR, "not-registered", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(403);
-    expect((await report("m1", "exploded")).status).toBe(400);
-    expect((await checkIn(h, REGULAR, "m1", { track: "beta", version: V, platform: "*", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, null, "k", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(401);
+    expect((await checkIn(h, "user_1", null, { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, "user_1", "not-registered", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(403);
+    expect((await report("user_1", "exploded")).status).toBe(400);
+    expect((await checkIn(h, "user_1", "k", { track: "beta", version: V, platform: "*", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, "user_1", "k", { track: "stable", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
     expect(h.rows("select * from update_health_reports")).toHaveLength(0);
 
     // A crash-looping machine counts once, and a later healthy check-in never hides its failure.
-    for (let i = 0; i < 10; i += 1) expect((await report("m1", "failed", { failureReason: "/Users/someone/secret path" })).status).toBe(200);
-    const sticky = await report("m1", "healthy");
-    expect(await sticky.json()).toEqual({ ok: true, outcome: "failed" });
-    expect(h.rows("select outcome, recovered, failure_reason, machine_hash from update_health_reports")).toEqual([
-      expect.objectContaining({ outcome: "failed", recovered: 1, failure_reason: "other" }),
+    for (let i = 0; i < 10; i += 1) expect((await report("user_1", "failed", { failureReason: "/Users/someone/secret path" })).status).toBe(200);
+    expect(await (await report("user_1", "healthy")).json()).toEqual({ ok: true, outcome: "failed" });
+    expect(h.rows("select outcome, recovered, failure_reason from update_health_reports")).toEqual([
+      { outcome: "failed", recovered: 1, failure_reason: "other" },
     ]);
-    expect(String(h.rows("select machine_hash from update_health_reports")[0]?.machine_hash)).not.toContain("m1");
+    expect(String(h.rows("select machine_hash from update_health_reports")[0]?.machine_hash)).not.toContain("k");
+    // A second machine of the same account is a second machine but still one failing account.
+    await report("user_1", "failed", {}, "k2");
     let view = await health(h, V);
-    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 0, failed: 1, machines: 1 });
-    expect(view.versions[0]?.brakes).toEqual([expect.objectContaining({ platform: "darwin", status: "ok", failing: 1 })]);
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 0, failed: 2, machines: 2 });
+    expect(view.versions[0]?.brakes).toEqual([expect.objectContaining({ platform: "darwin", status: "ok", failing: 2, failingAccounts: 1 })]);
 
     // Healthy first, rolled back later (a delayed quarantine): the failure wins. Observe-only: would trip, writes nothing.
-    await report("m2", "healthy");
-    await report("m2", "rolled_back", { failureReason: "crash_loop" });
+    await report("user_2", "healthy");
+    await report("user_2", "rolled_back", { failureReason: "crash_loop" });
     view = await health(h, V);
-    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 1, failed: 1, machines: 2 });
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 1, failed: 2, machines: 3 });
     expect(view.versions[0]?.brakes[0]).toMatchObject({ status: "would_trip", reason: "auto_brake:2/2_failed_on_darwin" });
     expect(await revocations(h)).toEqual([]);
     expect(h.rows("select * from update_auto_brakes")).toEqual([]);
@@ -1175,28 +1184,49 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     // Brake on: the next failing check-in revokes the version on that platform only.
     const policySet = await h.admin("POST", "/updates/admin/policy", { track: "beta", autoBrakeEnabled: true });
     expect(await policySet.json()).toMatchObject({ policy: { autoBrakeEnabled: true, autoPromoteEnabled: false, brakeMinFailures: 2 } });
-    await report("m3", "failed", { failureReason: "transaction_health" });
+    await report("user_3", "failed", { failureReason: "transaction_health" });
     expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin", reason: "auto_brake:3/3_failed_on_darwin" })]);
-    expect((await h.authed(REGULAR, "GET", "/updates/policy?platform=win32")).status).toBe(200);
+
+    // A version no ring pins is never revoked automatically.
+    const U = "1.2.169-beta.1";
+    for (const user of ["user_1", "user_2"]) await checkIn(h, user, "k", { track: "beta", version: U, platform: "darwin", outcome: "failed" });
+    expect((await health(h, U)).versions[0]?.brakes[0]?.status).toBe("unpinned");
+    expect((await revocations(h)).map((rev) => rev.version)).toEqual([V]);
 
     // Idempotent: more failures from machines already counted change nothing.
-    await report("m3", "failed");
-    await report("m1", "failed");
+    await report("user_3", "failed");
+    await report("user_1", "failed");
     expect(h.rows("select failed_count, reason from update_auto_brakes")).toEqual([{ failed_count: 3, reason: "auto_brake:3/3_failed_on_darwin" }]);
     expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("braked");
 
-    // The owner unrevokes: the brake holds off until a NEW machine fails.
+    // The owner unrevokes: the brake holds off until a NEW account fails.
     await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "darwin" });
-    await report("m1", "failed");
-    for (const key of ["m5", "m6", "m7", "m8", "m9", "m10"]) await report(key, "healthy");
+    await report("user_1", "failed", {}, "k2");
+    for (const user of users.slice(4)) await report(user, "healthy");
     expect(await revocations(h)).toEqual([]);
     expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("held_by_owner");
-    await report("m4", "failed");
+    await report("user_4", "failed");
     expect(await revocations(h)).toEqual([expect.objectContaining({ platform: "darwin", reason: "auto_brake:4/10_failed_on_darwin" })]);
 
+    // The owner's own revocation, later lifted, is not put back by the brake either.
+    await h.admin("POST", "/updates/admin/revoke", { version: V, platform: "win32", reason: "owner hold" });
+    for (const user of ["user_1", "user_2"]) await checkIn(h, user, "k", { track: "beta", version: V, platform: "win32", outcome: "failed" });
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "win32" });
+    await h.admin("POST", "/updates/admin/evaluate-rollouts", { track: "beta", dryRun: false });
+    expect((await revocations(h)).map((rev) => rev.platform)).toEqual(["darwin"]);
+
+    // One account cannot flood the table.
+    for (let minor = 0; minor < 60; minor += 1) {
+      const res = await checkIn(h, "user_10", "k", { track: "beta", version: `1.3.${minor}-beta.1`, platform: "linux-x64", outcome: "healthy" });
+      if (res.status === 429) break;
+      expect(res.status).toBe(200);
+    }
+    expect(h.rows("select count(*) as n from update_health_reports where version like '1.3.%'")).toEqual([{ n: 49 }]);
+
     // Check-ins past 30 days are pruned by the cron (minute 23).
+    const rows = h.rows("select count(*) as n from update_health_reports")[0]?.n;
     const later = NOW + 31 * 24 * HOUR + 23 * 60_000;
-    expect((await runUpdateRolloutCron(h.DB, later)).pruned).toBe(10);
+    expect((await runUpdateRolloutCron(h.DB, later)).pruned).toBe(rows);
     expect(h.rows("select * from update_health_reports")).toEqual([]);
   });
 
