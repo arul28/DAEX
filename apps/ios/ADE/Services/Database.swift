@@ -2460,13 +2460,16 @@ final class DatabaseService {
     return previous
   }
 
-  /// Optimistic local dissolve: the member rows lose their group. Returns each
-  /// cleared row's group as it was, for the caller's rollback.
-  func dissolveSessionWorkGroup(sessionIds: [String]) throws -> [String: SessionWorkGroup] {
+  /// Optimistic local dissolve: the member rows that still carry one of the
+  /// group's raw ids lose it. A member moved into another group since the
+  /// confirmation opened keeps that group. Returns each cleared row's group as
+  /// it was, for the caller's rollback.
+  func dissolveSessionWorkGroup(sessionIds: [String], groupIds: [String]) throws -> [String: SessionWorkGroup] {
+    let rawIds = Set(groupIds.filter { !$0.isEmpty })
     var previous: [String: SessionWorkGroup] = [:]
     try withLock {
       try inWorkGroupTransactionLocked {
-        for (id, existing) in workGroupRowsLocked(sessionIds) {
+        for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
           _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
             try self.bindText(id, to: statement, index: 1)
           }

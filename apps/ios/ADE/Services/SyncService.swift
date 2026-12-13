@@ -14810,7 +14810,7 @@ final class SyncService: ObservableObject {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
-    let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds)
+    let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds, groupIds: rawGroupIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.dissolveWorkGroup",
