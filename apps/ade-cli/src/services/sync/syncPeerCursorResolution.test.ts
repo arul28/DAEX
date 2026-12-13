@@ -138,11 +138,11 @@ describe("resolveInitialPeerCursor", () => {
 });
 
 describe("syncPeerService outbound cursor persistence", () => {
-  it("persists outboundLocalDbVersion in local-only watermarks without advancing getDbVersion()", () => {
+  it("persists outboundLocalDbVersion in local-only watermarks without advancing getDbVersion()", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-peer-cursor-"));
-    const db = openKvDb(path.join(tmpDir, "ade.db"));
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
+    const db = await openKvDb(path.join(tmpDir, "ade.db"), logger);
     try {
-      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
       const deviceRegistryService = createDeviceRegistryService({
         db,
         logger,
@@ -163,11 +163,11 @@ describe("syncPeerService outbound cursor persistence", () => {
         ["__local_outbound__", deviceRegistryService.getLocalSiteId()],
       );
       expect(row?.db_version).toBe(beforeVersion);
-      if (db.sync.isEnabled()) {
+      if (db.sync.isAvailable?.()) {
         expect(db.sync.exportChangesSince(beforeVersion)).toEqual([]);
       }
     } finally {
-      db.raw.close();
+      db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
