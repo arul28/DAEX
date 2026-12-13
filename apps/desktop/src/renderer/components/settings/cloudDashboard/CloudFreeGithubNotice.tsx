@@ -127,6 +127,11 @@ export function cloudFreeGithubHoldDetail(hold: CloudFreeGithubHoldFacts, purpos
   return cloudFreeGithubSentence(hold.reason, { oldEnoughAt: hold.oldEnoughAt, plusIncludedMilli: plusIncludedMilli ?? 0 }) ?? "";
 }
 
+/** Only a GitHub account whose free plan is someone else's warns; connecting GitHub, a new account or a check that runs again reads calm. */
+export function cloudFreeGithubHoldTone(hold: CloudFreeGithubHoldFacts, purpose: CloudFreeGithubHoldPurpose): "warning" | "info" {
+  return hold.reason === "used" && purpose === "credits" ? "warning" : "info";
+}
+
 /** The detail under "Connect GitHub to use your 500 free credits". */
 const NO_GITHUB_DETAIL = "Pick your repos on GitHub once, and the credits turn on.";
 
@@ -153,8 +158,7 @@ export function CloudFreeGithubHold({
   testId?: string;
   style?: CSSProperties;
 }) {
-  // Only a GitHub account whose free plan is someone else's warns; connecting GitHub, a new account or a check that runs again reads calm.
-  const tone = hold.reason === "used" && purpose === "credits" ? "warning" : "info";
+  const tone = cloudFreeGithubHoldTone(hold, purpose);
   return (
     <Banner
       layout="inline"

@@ -82,7 +82,7 @@ export function FirstRunGithubStrip() {
     setNote(null);
     const next = await readStatus(true);
     if (githubReachable(next)) setConnectedHere(true);
-    else setNote("No gh login yet. Run gh auth login, then check again.");
+    else setNote("No gh login yet.");
   }, [readStatus]);
 
   if (!read || (reachable && !connectedHere)) return null;
@@ -151,6 +151,7 @@ export function FirstRunGithubStrip() {
             <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
               Check again
             </button>
+            {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
           </span>
         ) : mode === "pat" ? (
           <form
@@ -172,17 +173,20 @@ export function FirstRunGithubStrip() {
               disabled={saving}
               onChange={(event) => setToken(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Escape" && !isImeComposing(event)) setMode("idle");
+                if (event.key === "Escape" && !isImeComposing(event)) {
+                setNote(null);
+                setMode("idle");
+              }
               }}
             />
             <button type="submit" className="ade-fr-text-btn" disabled={saving}>
               {saving ? "Checking…" : "Save"}
             </button>
+            {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
           </form>
         ) : (
-          <span className="ade-fr-device-sub">{note ?? "Private repos, pull requests, and your free cloud credits."}</span>
+          <span className="ade-fr-device-sub">Private repos, pull requests, and your free cloud credits.</span>
         )}
-        {note && mode !== "idle" ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
       </span>
       <button
         type="button"

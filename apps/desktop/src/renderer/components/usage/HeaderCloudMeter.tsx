@@ -19,6 +19,7 @@ import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
   cloudFreeGithubHoldTitle,
+  cloudFreeGithubHoldTone,
   freePlanGithubHold,
   useCloudFreeUnlock,
   type CloudFreeGithubHoldFacts,
@@ -70,7 +71,8 @@ function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: num
  */
 function heldWithNothing(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
   const hold = freePlanGithubHold(state);
-  return hold && hoursOf(state).totalMilli <= 0 ? hold : null;
+  // Nothing LEFT to use (invite credits spent count as nothing), the rule Settings and the phone use too.
+  return hold && hoursOf(state).leftMilli <= 0 ? hold : null;
 }
 
 function hoursLeftPct(state: CloudAccountState): number {
@@ -224,7 +226,7 @@ function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHo
     <div data-testid="header-cloud-held" data-hold={hold.reason} className="flex flex-col gap-2">
       <CloudFreeGithubHold hold={hold} purpose="credits" plusIncludedMilli={state.catalog?.plans?.plus?.includedMilli ?? null} />
       <NoticeActions
-        tone="info"
+        tone={cloudFreeGithubHoldTone(hold, "credits")}
         actions={cloudFreeCreditsHoldActions(hold, {
           addCard: () => void addCard(),
           cardBusy: busy,

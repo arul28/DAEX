@@ -55,6 +55,8 @@ const STATUS_STALE_AFTER_MS = 30_000;
 const RESTARTED_GRANT_CHECK_EVERY = 5;
 /** When the connect that "Sign in instead" replaced began; null for a plain connect. */
 let restartedSince: number | null = null;
+/** The grant the account had when this connect began (its `connectedAt`): a grant after it must differ. */
+let grantBefore: number | null = null;
 let pollTick = 0;
 
 export type GithubAccountAppSignInPhase =
@@ -276,7 +278,7 @@ const GRANT_CLOCK_MARGIN_MS = 2 * 60_000;
 async function grantMadeSince(since: number): Promise<boolean> {
   const status = await refreshGithubAccountApp().catch(() => null);
   return Boolean(status?.available && status.connected && status.state === "active" && status.connectedAt != null
-    && status.connectedAt >= since - GRANT_CLOCK_MARGIN_MS);
+    && status.connectedAt !== grantBefore && status.connectedAt >= since - GRANT_CLOCK_MARGIN_MS);
 }
 
 /** A connect that made the grant: done, then the reads and words after it (`finishGithubConnect`). */
@@ -310,6 +312,7 @@ export async function startGithubAccountAppSignIn(
   if (!api) return "failed";
   restartedSince = null;
   pollTick = 0;
+  grantBefore = store.status?.connected ? store.status.connectedAt : null;
   const generation = store.generation;
   setPhase({ kind: "starting" });
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
@@ -344,10 +347,14 @@ export async function startGithubAccountAppSignIn(
  */
 export async function restartGithubAccountAppSignInAsAuthorize(onDone: () => void): Promise<GithubAccountAppSignInStartOutcome> {
   const firstStartedAt = store.phase.kind === "waiting" ? store.phase.until - SIGN_IN_MAX_MS : Date.now();
+  const firstGrantBefore = grantBefore;
   stopPolling();
   setPhase({ kind: "idle" });
   const outcome = await startGithubAccountAppSignIn(onDone, { mode: "authorize" });
-  if (outcome === "started") restartedSince = firstStartedAt;
+  if (outcome === "started") {
+    restartedSince = firstStartedAt;
+    grantBefore = firstGrantBefore;
+  }
   return outcome;
 }
 

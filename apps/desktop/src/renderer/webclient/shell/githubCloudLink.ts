@@ -25,8 +25,6 @@ export const GITHUB_SIGN_IN_SETUP_PARAM = "setup";
 
 const SIGN_IN_ID_PATTERN = /^gs_[0-9a-f]{32}$/;
 /** `requested`: an organization's owners must approve the install first; nothing connected. */
-const RETURN_STATUSES = GITHUB_CONNECT_RETURN_STATUSES;
-
 export type GithubOAuthReturnStatus = GithubConnectReturnStatus;
 export type GithubOAuthSetupAction = GithubAppSetupAction;
 
@@ -42,7 +40,7 @@ type CloudConnectIntent = {
 };
 
 function isReturnStatus(value: unknown): value is GithubOAuthReturnStatus {
-  return (RETURN_STATUSES as readonly unknown[]).includes(value);
+  return (GITHUB_CONNECT_RETURN_STATUSES as readonly unknown[]).includes(value);
 }
 
 const setupActionOf = (value: unknown): GithubOAuthSetupAction | null => (isGithubAppSetupAction(value) ? value : null);

@@ -564,7 +564,8 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     const location = clientReturn(row, "requested");
     return location ? redirect(location) : installRequestedPage();
   }
-  // The redirect GitHub sends back must be this Worker's own callback, the same URL the sign-in was started with.
+  // The callback GitHub sent the browser to must be the one the sign-in expects: the
+  // origin that started it, or for an install the App's first callback URL.
   const redirectUri = `${url.origin}${GITHUB_APP_PATHS.callback}`;
   captureConnectStep(env, waitUntil, row, "returned", code ? "ok" : "error");
   if (!code || code.length > 256 || !constantTimeEqual(redirectUri, row.redirect_uri)) {

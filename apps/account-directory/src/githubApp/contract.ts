@@ -102,9 +102,9 @@ export type GithubAppSignInStartRequest = {
    * `install`: GitHub's Install & Authorize page. `authorize`: the sign-in
    * only. `auto`: the server installs unless the account's grant already
    * reaches an installation of the App. Left out: `authorize`, what a client
-   * from before the install flow always got. Install needs this Worker to be
-   * the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`);
-   * elsewhere every mode signs in only.
+   * from before the install flow always got. Install needs the Worker to name
+   * the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`), where
+   * the install-mode sign-in expects GitHub back; unset, every mode signs in only.
    */
   mode?: "auto" | "install" | "authorize";
 };
@@ -141,7 +141,8 @@ export type GithubAppSignInReadResponse = {
  * client (its `returnTo`): `signIn`, `status` and, after GitHub's install
  * page, `setup`. Clients ignore a `setup` or `status` they don't know.
  */
-export type GithubAppClientReturnStatus = "ok" | "denied" | "error" | "expired" | "requested";
+export const GITHUB_APP_CLIENT_RETURN_STATUSES = ["ok", "denied", "error", "expired", "requested"] as const;
+export type GithubAppClientReturnStatus = (typeof GITHUB_APP_CLIENT_RETURN_STATUSES)[number];
 
 /**
  * `expired`: the cached token passed its `useForSec`. `rejected`: GitHub

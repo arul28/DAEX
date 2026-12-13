@@ -101,9 +101,14 @@ function showStartFailed(): void {
  */
 export function connectGithubForCloud(
   entry: GithubConnectEntrySurface,
-  options: { onDone?: () => void; mode?: "auto" | "authorize" } = {},
+  options: {
+    onDone?: () => void;
+    mode?: "auto" | "authorize";
+    /** The same connect again ("Sign in instead" after coming back): not a new start in the funnel. */
+    continueFlow?: boolean;
+  } = {},
 ): void {
-  const { onDone, mode } = options;
+  const { onDone, mode, continueFlow } = options;
   if (githubConnectInProgress()) {
     showWaitingToast(onDone);
     return;
@@ -112,7 +117,7 @@ export function connectGithubForCloud(
   // says when they're on, and the web lands on Home's "GitHub connected" card.
   const account = cloudAccountNow();
   if (!account || (account.rules === "free" && (cloudFreePlanOf(account).github?.state ?? "ok") !== "ok")) markGithubCloudConnectIntent();
-  markGithubConnectStarted(entry);
+  if (!continueFlow) markGithubConnectStarted(entry);
   if (typeof window.ade?.github?.startAccountAppSignIn !== "function") {
     openGithubSettings();
     return;
@@ -148,7 +153,7 @@ export async function offerSignInAfterUnfinishedInstall(): Promise<void> {
     message: `If ${BRAND.NAME} for GitHub is already on your account, sign in instead.`,
     durationMs: READABLE_TOAST_DURATION_MS,
     actions: [
-      { label: "Sign in instead", variant: "primary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card", { mode: "authorize" }) },
+      { label: "Sign in instead", variant: "primary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card", { mode: "authorize", continueFlow: true }) },
       { label: "Try again", variant: "secondary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card") },
     ],
   });

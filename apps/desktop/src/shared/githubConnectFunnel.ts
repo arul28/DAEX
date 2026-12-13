@@ -1,4 +1,8 @@
-import { GITHUB_APP_CONNECT_MODES, GITHUB_APP_SETUP_ACTIONS } from "../../../account-directory/src/githubApp/contract";
+import {
+  GITHUB_APP_CLIENT_RETURN_STATUSES,
+  GITHUB_APP_CONNECT_MODES,
+  GITHUB_APP_SETUP_ACTIONS,
+} from "../../../account-directory/src/githubApp/contract";
 /**
  * The "Connect GitHub" funnel's closed values (`ade_feature_used`, action
  * `free_plan_github_connect`), one list each. The renderer builds events from
@@ -16,7 +20,7 @@ export const isGithubConnectEntrySurface = (value: unknown): value is GithubConn
   (GITHUB_CONNECT_ENTRY_SURFACES as readonly unknown[]).includes(value);
 
 /** How GitHub sent the person back (`requested`: an organization's owners must approve). */
-export const GITHUB_CONNECT_RETURN_STATUSES = ["ok", "denied", "error", "expired", "requested"] as const;
+export const GITHUB_CONNECT_RETURN_STATUSES = GITHUB_APP_CLIENT_RETURN_STATUSES;
 export type GithubConnectReturnStatus = (typeof GITHUB_CONNECT_RETURN_STATUSES)[number];
 
 /** How many repositories the account's GitHub sign-in sees after a connect. */
