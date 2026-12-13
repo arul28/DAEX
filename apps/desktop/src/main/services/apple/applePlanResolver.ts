@@ -1521,6 +1521,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const seen = new Set<string>();
     const probes = [
       "",
+      ".gitignore",
       "package.json",
       "pubspec.yaml",
       "app.json",
@@ -1547,6 +1548,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     ];
     const siblingProbes = [
       "",
+      ".gitignore",
       "package.json",
       "pubspec.yaml",
       "app.json",

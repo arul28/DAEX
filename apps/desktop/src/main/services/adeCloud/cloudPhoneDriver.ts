@@ -216,6 +216,11 @@ export type CloudPhoneHeld = {
   rotated?: boolean;
   /** Tester-only multi-slot identifier (`"default"` when omitted). */
   slot?: string;
+  /**
+   * App context this brain passed when starting this phone (`null` when started
+   * without app context; `undefined` when reused from another brain/session).
+   */
+  startedAppContext?: { appPackage?: string; buildVersion?: string } | null;
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }

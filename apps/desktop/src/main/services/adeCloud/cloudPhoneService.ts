@@ -180,6 +180,16 @@ function detectProjectBundleId(root: string | undefined, sub?: string, configura
       return null;
     }
   };
+  // If dynamic Expo config exists, decline static app.json guessing so early Revyl boot waits
+  // for verified build metadata rather than attaching a potentially overridden bundle ID.
+  for (const dynamicConfig of ["app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"]) {
+    try {
+      fs.lstatSync(path.join(dir, dynamicConfig));
+      return undefined;
+    } catch {
+      // absent
+    }
+  }
   for (const manifest of ["app.json", "app.config.json"]) {
     const raw = safeReadFile(path.join(dir, manifest), 512 * 1024);
     if (!raw) continue;
@@ -1174,10 +1184,22 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
 
-  function hold(start: CloudPhoneStart, client: CloudProvider, chatSessionId: string | null, origin: object | null = null, slot = CLOUD_PHONE_DEFAULT_SLOT): Held {
+  function hold(
+    start: CloudPhoneStart,
+    client: CloudProvider,
+    chatSessionId: string | null,
+    origin: object | null = null,
+    slot = CLOUD_PHONE_DEFAULT_SLOT,
+    startedAppContext?: { appPackage?: string; buildVersion?: string } | null,
+  ): Held {
     const effectiveSlot = start.phone.slot ?? slot;
     // The same live phone held again (a token refresh, a build's start): its fold, rotation and sizes stay as they are.
     const same = [heldFor(effectiveSlot), liveRunFor(effectiveSlot)?.phone].find((phone) => phone?.phoneId === start.phone.id && phone.account === accountOf(client)) ?? null;
+    const effectiveAppContext = same
+      ? same.startedAppContext
+      : start.reused
+        ? undefined
+        : startedAppContext;
     const phone: Held = {
       account: accountOf(client),
       phoneId: start.phone.id,
@@ -1191,6 +1213,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       ...(start.phone.device === "iphone-duo" ? { fold: same?.fold ?? "closed" } : {}),
       ...(same?.rotated !== undefined ? { rotated: same.rotated } : {}),
       ...(same?.panel !== undefined ? { panel: same.panel } : {}),
+      ...(effectiveAppContext !== undefined ? { startedAppContext: effectiveAppContext } : {}),
       // A server from before Revyl names none: NoMac.
       ...(start.provider === "revyl"
         ? { provider: "revyl" as const }
@@ -1234,6 +1257,38 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     }
   }
 
+  /** Checks that a held/reused phone supports all requested abilities and (for Revyl `deviceState`) matching app context. */
+  function assertPhoneMatchesNeeds(
+    phone: Held,
+    requestedNeeds: readonly CloudPhoneAbility[],
+    requestedApp?: { appPackage?: string; buildVersion?: string },
+  ): Held {
+    const [lacked] = cloudPhoneLacks(phone.provider, requestedNeeds);
+    if (lacked) throw new CloudPhoneError(lacksSentence(lacked), "phone_lacks");
+    const wantsContext = requestedNeeds.includes("deviceState")
+      && phone.provider === "revyl"
+      && Boolean(requestedApp?.appPackage || requestedApp?.buildVersion);
+    if (wantsContext) {
+      const ctx = phone.startedAppContext;
+      const stopHint = `${BRAND.CLI} apple stop --machine cloud`;
+      if (!ctx) {
+        throw new CloudPhoneError(
+          `This cloud iPhone is already running without confirmed app context for device-state diagnostics. Stop it (${stopHint}) and run the command again.`,
+          "phone_lacks",
+        );
+      }
+      const pkgMismatch = Boolean(requestedApp?.appPackage && ctx.appPackage && ctx.appPackage !== requestedApp.appPackage);
+      const buildMismatch = Boolean(requestedApp?.buildVersion && ctx.buildVersion && ctx.buildVersion !== requestedApp.buildVersion);
+      if (pkgMismatch || buildMismatch) {
+        throw new CloudPhoneError(
+          `This cloud iPhone was started for a different app context than requested for device-state diagnostics. Stop it (${stopHint}) and run the command again.`,
+          "phone_lacks",
+        );
+      }
+    }
+    return phone;
+  }
+
   /**
    * The account's ready phone for `slot`, started when there is none; `chatSessionId` is the agent chat told of a new one.
    * `account`: the account the command began under (a retry's), refused when another is signed in now.
@@ -1260,11 +1315,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const account = await currentAccount();
     if (began !== undefined && account !== began) throw switched();
     // The running phone can't do what is needed: said before any call (the server says the same of one started elsewhere).
-    const able = (phone: Held): Held => {
-      const [lacked] = cloudPhoneLacks(phone.provider, needs);
-      if (lacked) throw new CloudPhoneError(lacksSentence(lacked), "phone_lacks");
-      return phone;
-    };
+    const requestedApp = appPackage || buildVersion
+      ? { ...(appPackage ? { appPackage } : {}), ...(buildVersion ? { buildVersion } : {}) }
+      : undefined;
+    const able = (phone: Held): Held => assertPhoneMatchesNeeds(phone, needs, requestedApp);
     const heldNow = heldFor(slot);
     if (heldNow && !builds.length && heldNow.renewBy - Date.now() > TOKEN_REFRESH_MARGIN_MS && (!device || heldNow.device === device)) {
       if (Date.now() - heldNow.checkedAt < READY_TRUST_MS) return able(heldNow);
@@ -1357,7 +1411,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 throw tunnelStopped();
               }
               const previous = liveRunFor(slot);
-              const phone = hold(start, client, chatSessionId, origin, slot);
+              const phone = hold(start, client, chatSessionId, origin, slot, requestedApp ?? null);
               // A spend-capped session must never quietly auto-extend past its daily budget.
               if (
                 (typeof approval?.maxMinutes === "number" && Number.isFinite(approval.maxMinutes) && approval.maxMinutes >= 1)
@@ -1731,6 +1785,26 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const livePhone = state.phone && state.phone.state !== "ended" ? state.phone : null;
     if (livePhone) return livePhone.provider === "revyl";
     return state.toolchains?.[0]?.buildsBeforePhone === true;
+  }
+
+  /**
+   * True only when `slot` is confirmed to run on NoMac with no Revyl route available
+   * (live NoMac phone, or NoMac-only toolchain with no Revyl fallback/onRequest).
+   * Returns false when status cannot be read so valid Revyl inputs are never falsely blocked.
+   */
+  async function confirmedNoMacOnlyRoute(slot = CLOUD_PHONE_DEFAULT_SLOT): Promise<boolean> {
+    const heldNow = heldFor(slot);
+    if (heldNow) return heldNow.provider === "nomac";
+    const state = await (await provider()).phoneState!(slotOpt(slot)).catch((error: unknown) => {
+      deps.logger?.warn?.("cloud_phone.install_route_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!state) return false;
+    const livePhone = state.phone && state.phone.state !== "ended" ? state.phone : null;
+    if (livePhone) return livePhone.provider === "nomac";
+    if (Array.isArray(state.onRequest) && state.onRequest.length > 0) return false;
+    const toolchains = Array.isArray(state.toolchains) ? state.toolchains : [];
+    return toolchains.length > 0 && toolchains.every((entry) => entry.buildsBeforePhone !== true);
   }
 
   /**
@@ -2219,12 +2293,21 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const rawNeeds = Array.isArray(args?.needs) ? args.needs : typeof args?.needs === "string" ? args.needs.split(/[,\s]+/).filter(Boolean) : [];
       if (!rawNeeds.every(isCloudPhoneAbility)) throw new CloudPhoneError(`needs is a list of ${CLOUD_PHONE_ABILITIES.join(", ")}.`, "bad_request");
       const extraNeeds = cloudPhoneAbilitiesOf(rawNeeds);
+      if (extraNeeds.length) {
+        const heldNow = heldFor(slot);
+        if (heldNow) assertPhoneMatchesNeeds(heldNow, extraNeeds, { appPackage: EXPO_GO_IOS_BUNDLE_ID });
+      }
       let preview = expoBySlot.get(slot);
       if (!preview) {
         preview = createCloudExpoPreview(demoLogger);
         expoBySlot.set(slot, preview);
       }
-      return preview.preview({ ...args, root, path: sub }, (port, stopped) => openTunnel(port, "127.0.0.1", chatSessionId, stopped, slot, EXPO_GO_IOS_BUNDLE_ID, extraNeeds));
+      const result = await preview.preview({ ...args, root, path: sub }, (port, stopped) => openTunnel(port, "127.0.0.1", chatSessionId, stopped, slot, EXPO_GO_IOS_BUNDLE_ID, extraNeeds));
+      if (extraNeeds.length) {
+        const finalHeld = heldFor(slot);
+        if (finalHeld) assertPhoneMatchesNeeds(finalHeld, extraNeeds, { appPackage: EXPO_GO_IOS_BUNDLE_ID });
+      }
+      return result;
     },
 
     async expoStatus(args?: { laneId?: string | null; root?: string; slot?: unknown; allSlots?: boolean }) {
@@ -2904,9 +2987,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       let storekitFile: VerifiedStoreKitFile | undefined;
       if (action === "storekit" && value !== undefined) {
         if (STOREKIT_UUID_PATTERN.test(value.trim())) {
-          // Pre-uploaded StoreKit file UUIDs exist only on Revyl; reject before booting a NoMac phone.
-          const isRevyl = await confirmedZipInstallRoute(slot);
-          if (!isRevyl) {
+          // Pre-uploaded StoreKit file UUIDs exist only on Revyl; reject before booting when NoMac is the only route.
+          if (await confirmedNoMacOnlyRoute(slot)) {
             throw new CloudPhoneError("Pass a local .storekit file path on this cloud iPhone.", "bad_request");
           }
         } else if (!isStorekitReservedOrUuid(value)) {

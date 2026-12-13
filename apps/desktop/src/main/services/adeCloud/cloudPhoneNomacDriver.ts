@@ -961,21 +961,27 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const body = response.body;
       if (isGone(response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, "Unpacking the StoreKit configuration");
-      if (body?.state === "failed") {
-        throw new CloudPhoneError(`Unpacking the StoreKit configuration failed: ${String(body.error ?? "unknown")}.`, "fetch_failed");
-      }
-      if (body?.state !== "running" && typeof body?.root === "string") {
-        const cleanRoot = body.root.replace(/\\/g, "/").replace(/\/+$/, "");
-        const segments = cleanRoot.split("/");
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
+        const rawRoot = body.root;
+        const rootParts = rawRoot.split("/").filter((part) => part && part !== ".");
         if (
-          !cleanRoot.startsWith("/")
-          || cleanRoot.includes("\0")
-          || segments.some((segment) => segment === "." || segment === "..")
-          || segments[segments.length - 1] !== folder
+          !rawRoot.startsWith("/")
+          || rawRoot.includes("\0")
+          || /\\/.test(rawRoot)
+          || rootParts.includes("..")
+          || !nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")
         ) {
           throw new CloudPhoneError("The cloud iPhone returned an invalid path for the StoreKit configuration.", "fetch_failed");
         }
-        return `${cleanRoot}/${memberName}`;
+        return `/${rootParts.join("/")}/${memberName}`;
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(
+          `Unpacking the StoreKit configuration failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`,
+          "fetch_failed",
+        );
       }
       await sleep(CALL_POLL_MS);
     }

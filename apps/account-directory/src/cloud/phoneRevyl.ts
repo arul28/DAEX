@@ -328,10 +328,11 @@ async function startRevylPhone(
   // When starting for a known build or app bundle ID (e.g. Expo Go, compiled launch, prebuilt install),
   // forward app_package (and verified build_id/app_id with skip_app_install) so Revyl initializes the
   // `device_state` sampler at session boot while DAEX keeps full control of install/launch.
-  // Bound the build metadata lookup tightly (3s) so desktop start timeouts are never exceeded, and skip
-  // fresh lookup during reservation recovery so retried starts do not diverge under an existing key.
+  // Bound the build metadata lookup tightly (3s) so desktop start timeouts are never exceeded.
+  // Keep running it during recovery retries as well so retried starts under the same idempotency
+  // key send an identical `start_device` body and still attach app context when the first attempt missed.
   let verifiedBuild: { appId: string; buildId: string; bundleId: string | null } | null = null;
-  if (!options.recovering && options.buildVersion && UUID.test(options.buildVersion) && workspace.app_id) {
+  if (options.buildVersion && UUID.test(options.buildVersion) && workspace.app_id) {
     const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(options.buildVersion)}`, {
       timeoutMs: 3_000,
     }).catch(() => null);
