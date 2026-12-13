@@ -216,9 +216,9 @@ function acquireAdoptionFeed(pin: OpenProjectBinding): () => void {
     }, pin);
     entry = { refs: 0, unsubscribe };
     adoptionFeedSubs.set(pinKey, entry);
-    evictExcessAdoptionFeeds();
   }
   entry.refs += 1;
+  evictExcessAdoptionFeeds();
   let released = false;
   return () => {
     if (released) return;
