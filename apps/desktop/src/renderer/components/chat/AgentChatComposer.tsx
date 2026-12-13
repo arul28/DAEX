@@ -2593,9 +2593,10 @@ function AgentChatComposerImpl({
   compactionPulse = false,
   onCompactContext,
   compactSessionProvider,
-  draft,
+  draft: draftProp,
   draftStore,
   richModeActiveRef,
+  onRichModeChange,
   promptHistory = [],
   onPromptHistoryNavigate,
   attachments,
@@ -2879,6 +2880,8 @@ function AgentChatComposerImpl({
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
   /** Internal ref kept in sync with `useRichComposer` by `LiveDraftComposer` so plain-typing bailout never fires while the rich editor is active. */
   richModeActiveRef?: React.MutableRefObject<boolean>;
+  /** Internal callback from `LiveDraftComposer` so promoting to rich mode immediately syncs `lastSyncedDraftRef` to the live store value. */
+  onRichModeChange?: (rich: boolean) => void;
   /** Chronological prompts from the selected chat, oldest first. */
   promptHistory?: readonly AgentChatPromptHistoryEntry[];
   /** Called when keyboard history selects a prompt so the transcript can follow it. */
@@ -3229,6 +3232,12 @@ function AgentChatComposerImpl({
   appControlOpen?: boolean;
   onToggleAppControl?: () => void;
 }) {
+  // When `LiveDraftComposer` holds `draftProp` steady during plain typing so
+  // plain keystrokes skip re-rendering `AgentChatComposerImpl`, any render
+  // triggered internally (e.g. `promoteToRichEditor` on image paste) or by
+  // another prop MUST read the live store value so seeding the rich editor or
+  // running effects/handlers never sees stale text.
+  const draft = draftStore ? draftStore.get() : draftProp;
   // The pane's chat API: the project chat domain, or the personal-chat adapter.
   const agentChatApi = useAgentChatApi();
   const agentChatApiRef = useRef(agentChatApi);
@@ -3886,6 +3895,9 @@ function AgentChatComposerImpl({
   if (richModeActiveRef) {
     richModeActiveRef.current = useRichComposer;
   }
+  useLayoutEffect(() => {
+    onRichModeChange?.(useRichComposer);
+  }, [onRichModeChange, useRichComposer]);
   /**
    * An approval (or plan, permissions, model choice) is waiting, and the
    * composer stays open anyway: sending declines every waiting card, then
@@ -11474,13 +11486,15 @@ export const AgentChatComposer = memoWithLatestHandlers(AgentChatComposerImpl, A
 export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftComposer({
   draftStore,
   ...rest
-}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore" | "richModeActiveRef"> & {
+}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore" | "richModeActiveRef" | "onRichModeChange"> & {
   draftStore: Pick<ComposerDraftStore, "get" | "subscribe">;
 }) {
   const richModeActiveRef = useRef(false);
+  const [richModeActive, setRichModeActive] = useState(false);
   const lastSyncedDraftRef = useRef<string>(draftStore.get());
   const mustSyncExactDraft = Boolean(
-    rest.sendBlockExempt
+    richModeActive
+    || rest.sendBlockExempt
     || rest.pendingInput
     || !TEXTAREA_FIELD_SIZING_SUPPORTED
     || rest.iosElementContextItems?.length
@@ -11507,6 +11521,7 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
       draft={draft}
       draftStore={draftStore}
       richModeActiveRef={richModeActiveRef}
+      onRichModeChange={setRichModeActive}
     />
   );
 }, AGENT_CHAT_COMPOSER_MEMO_OPTIONS);

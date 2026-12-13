@@ -3344,7 +3344,7 @@ export class LocalRuntimeConnectionPool {
    * grace window. Never spawns or reconnects a Brain if none is connected.
    */
   async notifyDesktopQuitting(timeoutMs = 500): Promise<void> {
-    if (this.ownedRuntimeChild) return;
+    if (this.disposed || this.stopping || this.ownedRuntimeChild) return;
     const entry = this.activeConnection;
     if (!entry) return;
     try {

@@ -87,9 +87,18 @@ function scheduleWorkerIdleTerminate(): void {
   }, WORKER_IDLE_TERMINATE_MS);
 }
 
-function failHighlightWorker(): void {
+function failHighlightWorker(error?: unknown): void {
+  const firstFailure = !workerDisabled;
   workerDisabled = true;
   terminateHighlightWorker();
+  if (firstFailure && error !== undefined) {
+    captureError(error, {
+      fingerprint: ["code-highlighter", "worker-init"],
+      tags: { area: "code_highlighter" },
+      level: "warning",
+      handled: true,
+    });
+  }
   const waiters = Array.from(pendingWorkerRequests.values());
   pendingWorkerRequests.clear();
   for (const resolve of waiters) resolve("");
@@ -122,15 +131,14 @@ function acquireHighlightWorker(): Promise<Worker | null> {
           }
           if (pendingWorkerRequests.size === 0) scheduleWorkerIdleTerminate();
         };
-        worker.onerror = () => {
-          failHighlightWorker();
+        worker.onerror = (event: ErrorEvent) => {
+          failHighlightWorker(event.error ?? new Error(event.message || "Code highlighter worker failed"));
         };
         workerInstance = worker;
         return worker;
       })
-      .catch(() => {
-        workerDisabled = true;
-        workerLoadPromise = null;
+      .catch((error: unknown) => {
+        failHighlightWorker(error);
         return null;
       });
   }
@@ -151,9 +159,9 @@ async function runHighlightInWorkerOrFallback(
       const request: CodeHighlightWorkerRequest = { id, code, language, themeData };
       try {
         worker.postMessage(request);
-      } catch {
+      } catch (error: unknown) {
         pendingWorkerRequests.delete(id);
-        failHighlightWorker();
+        failHighlightWorker(error);
         resolve("");
       }
     });

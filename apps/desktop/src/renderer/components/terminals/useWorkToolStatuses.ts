@@ -705,17 +705,21 @@ export function useWorkToolStatuses(args: {
   // When a single tool tab is open on a remote machine (not the picker), give
   // the remote chat + active tool a 350 ms head-start before firing secondary
   // background probes for non-visible tool cards / header activity dots.
-  const isRemoteSingleToolView = runtimePin?.kind === "remote" && activeTool != null;
-  const [secondaryProbesReady, setSecondaryProbesReady] = useState(!isRemoteSingleToolView);
+  // Key readiness to the active remote machine + lane so switching targets is
+  // gated synchronously on render 1 instead of firing an eager probe first.
+  const remoteScopeKey = runtimePin?.kind === "remote" && activeTool != null
+    ? `${runtimePinKey ?? ""}\u0000${laneId ?? ""}`
+    : null;
+  const [readyRemoteScopeKey, setReadyRemoteScopeKey] = useState<string | null>(null);
   useEffect(() => {
-    if (!enabled || !isRemoteSingleToolView) {
-      setSecondaryProbesReady(true);
+    if (!enabled || !remoteScopeKey) {
+      setReadyRemoteScopeKey(null);
       return undefined;
     }
-    setSecondaryProbesReady(false);
-    const timer = window.setTimeout(() => setSecondaryProbesReady(true), REMOTE_SECONDARY_STATUS_DEFER_MS);
+    const timer = window.setTimeout(() => setReadyRemoteScopeKey(remoteScopeKey), REMOTE_SECONDARY_STATUS_DEFER_MS);
     return () => window.clearTimeout(timer);
-  }, [enabled, isRemoteSingleToolView, laneId, runtimePinKey]);
+  }, [enabled, remoteScopeKey]);
+  const secondaryProbesReady = remoteScopeKey === null || readyRemoteScopeKey === remoteScopeKey;
   const secondaryEnabledFor = (toolId: WorkSidebarTab): boolean =>
     enabled && !offline && (activeTool === null || activeTool === toolId || secondaryProbesReady);
 

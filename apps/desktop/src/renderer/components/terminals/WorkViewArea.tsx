@@ -61,7 +61,7 @@ import type { ContextMenuEntry } from "../ui/ContextMenu";
 import { useProjectDashboardStore } from "../projectDashboard/projectDashboardLayout";
 import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
 import { useRemoteConnectionMark } from "../../state/projectMachines";
-import { hasPendingComposerDock, onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
+import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
@@ -1673,7 +1673,6 @@ export function WorkViewArea({
   // still on screen: the chat's own composer glides down from the draft's
   // position (`chatLaunchDock`), while the surface underneath swaps quickly.
   useStartModeArrival(projectKey, "draft", pageActive && workAreaMode === "empty", draftRootRef, draftBoxRef);
-  const composerDockTransition = workAreaMode === "single" && hasPendingComposerDock(activeSession?.id);
   // The prompt box takes the keyboard when the view first shows a chat after
   // launch, and after a click switches the chat (a new chat included). A grid
   // focuses its own active tile (`shouldAutofocus`).
@@ -1702,9 +1701,9 @@ export function WorkViewArea({
           {draftLayerContent}
         </div>
       ) : null}
-      <AnimatePresence initial={false} custom={composerDockTransition}>
+      <AnimatePresence initial={false} custom={false}>
         {workAreaMode === "grid" && activeGridSet ? (
-          <WorkAreaModeLayer key="grid" dock={composerDockTransition}>
+          <WorkAreaModeLayer key="grid" dock={false}>
             <WorkGridView
               gridSet={activeGridSet}
               sessions={sessions}
