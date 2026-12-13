@@ -328,22 +328,43 @@ async function startRevylPhone(
   // When starting for a known build or app bundle ID (e.g. Expo Go, compiled launch, prebuilt install),
   // forward app_package (and verified build_id/app_id with skip_app_install) so Revyl initializes the
   // `device_state` sampler at session boot while DAEX keeps full control of install/launch.
-  // Bound the build metadata lookup tightly (3s) so desktop start timeouts are never exceeded.
-  // Keep running it during recovery retries as well so retried starts under the same idempotency
-  // key send an identical `start_device` body and still attach app context when the first attempt missed.
+  // Bound each build metadata lookup tightly (3s, retried once on transient timeout/5xx) so desktop
+  // start timeouts are never exceeded. Keep running it during recovery retries as well so retried
+  // starts under the same idempotency key send an identical `start_device` body.
   let verifiedBuild: { appId: string; buildId: string; bundleId: string | null } | null = null;
-  if (options.buildVersion && UUID.test(options.buildVersion) && workspace.app_id) {
-    const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(options.buildVersion)}`, {
-      timeoutMs: 3_000,
-    }).catch(() => null);
-    if (build && build.status === 200 && build.body?.app_id === workspace.app_id) {
-      const rawBundle = typeof (build.body.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
-        ? (build.body.metadata as { bundle_id: string }).bundle_id.trim()
-        : typeof build.body.package_name === "string"
-          ? build.body.package_name.trim()
-          : "";
-      const bundleId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(rawBundle) ? rawBundle : null;
-      verifiedBuild = { appId: workspace.app_id, buildId: options.buildVersion, bundleId };
+  let buildRejected = false;
+  if (options.buildVersion && UUID.test(options.buildVersion)) {
+    if (workspace.app_id) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(options.buildVersion)}`, {
+          timeoutMs: 3_000,
+        }).catch(() => null);
+        if (build && build.status === 200) {
+          if (build.body?.app_id === workspace.app_id) {
+            const rawBundle = typeof (build.body.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
+              ? (build.body.metadata as { bundle_id: string }).bundle_id.trim()
+              : typeof build.body.package_name === "string"
+                ? build.body.package_name.trim()
+                : "";
+            const bundleId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(rawBundle) ? rawBundle : null;
+            verifiedBuild = { appId: workspace.app_id, buildId: options.buildVersion, bundleId };
+          } else {
+            buildRejected = true;
+          }
+          break;
+        }
+        if (build && build.status >= 400 && build.status < 500) {
+          buildRejected = true;
+          break;
+        }
+      }
+    }
+    // Never boot a billable phone without app context when `buildVersion` was the sole source of it.
+    if (!verifiedBuild && !options.appPackage) {
+      if (buildRejected) {
+        return fail("bad_request", "That app build is not available on this cloud iPhone account.", 400);
+      }
+      return fail("phone_unavailable", "Could not verify the app build before starting the cloud iPhone. Try again in a moment.", 502);
     }
   }
   // Prefer authoritative bundle metadata from the verified compiled build over any local heuristic guess.

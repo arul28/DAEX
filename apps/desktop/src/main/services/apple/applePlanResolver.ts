@@ -1585,47 +1585,64 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         return false;
       }
     };
-    const probeXcodeAndSources = (dir: string, depth: number, budget: { left: number }): void => {
-      if (depth < 0 || budget.left <= 0 || !isRealDir(dir)) return;
+    const skipScanDirs = new Set([
+      "node_modules",
+      ".git",
+      ".ade",
+      ".daex",
+      "DerivedData",
+      "build",
+      "dist",
+      ".expo",
+      "Pods",
+      ".next",
+      ".turbo",
+      "android",
+    ]);
+    const scanPriority = (name: string): number =>
+      name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift" ? 0 : name === "ios" ? 1 : 2;
+    const isTrackedAppleFile = (name: string): boolean =>
+      name.endsWith(".entitlements")
+      || name === "project.pbxproj"
+      || name === "Package.swift"
+      || name === "project.yml"
+      || name === "Podfile"
+      || name === ".xcode-version"
+      || name === "Info.plist"
+      || name.endsWith(".swift");
+    // Match `detectAppleAppFact`'s `collectFiles` depth (4), priority order, skipDirs, and 120-file cap
+    // so edits to nested Swift/entitlements/pbxproj files always invalidate the warm cache.
+    const probeXcodeAndSources = (dir: string, depth: number, budget: { files: number; dirs: number }): void => {
+      if (depth > 4 || budget.files <= 0 || budget.dirs <= 0 || !isRealDir(dir)) return;
+      budget.dirs -= 1;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
       } catch {
         return;
       }
-      entries.sort((a, b) => a.name.localeCompare(b.name));
+      entries.sort((a, b) => (scanPriority(a.name) - scanPriority(b.name)) || a.name.localeCompare(b.name));
       for (const entry of entries) {
-        if (budget.left <= 0) break;
-        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "Pods" || entry.name === "build" || entry.name === "DerivedData") {
-          continue;
-        }
+        if (budget.files <= 0) break;
         const full = path.join(dir, entry.name);
         if (entry.isSymbolicLink()) {
-          parts.push(lstatTag(full));
-          budget.left -= 1;
+          if (isTrackedAppleFile(entry.name) || entry.name.endsWith(".xcodeproj") || entry.name.endsWith(".xcworkspace")) {
+            parts.push(lstatTag(full));
+            budget.files -= 1;
+          }
           continue;
         }
-        if (entry.isDirectory()) {
-          if (entry.name.endsWith(".xcodeproj")) {
-            parts.push(lstatTag(path.join(full, "project.pbxproj")));
-            budget.left -= 1;
-          } else if (entry.name.endsWith(".xcworkspace")) {
-            parts.push(lstatTag(path.join(full, "contents.xcworkspacedata")));
-            budget.left -= 1;
-          } else if (depth > 0) {
-            parts.push(lstatTag(full));
-            budget.left -= 1;
-            probeXcodeAndSources(full, depth - 1, budget);
-          }
-        } else if (
-          entry.name.endsWith(".entitlements")
-          || entry.name === "Info.plist"
-          || entry.name.endsWith(".swift")
-          || entry.name === "Podfile"
-          || entry.name === "project.yml"
-        ) {
+        if (entry.isFile() && isTrackedAppleFile(entry.name)) {
           parts.push(lstatTag(full));
-          budget.left -= 1;
+          budget.files -= 1;
+        } else if (entry.isDirectory()) {
+          if (entry.name.endsWith(".xcworkspace")) {
+            parts.push(lstatTag(path.join(full, "contents.xcworkspacedata")));
+            budget.files -= 1;
+          } else if (!skipScanDirs.has(entry.name) && !entry.name.endsWith(".xcassets") && depth < 4 && budget.dirs > 0) {
+            parts.push(lstatTag(full));
+            probeXcodeAndSources(full, depth + 1, budget);
+          }
         }
       }
     };
@@ -1649,9 +1666,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         for (const rel of siblingProbes) {
           parts.push(lstatTag(rel ? path.join(childDir, rel) : childDir));
         }
-        const childBudget = { left: 48 };
-        probeXcodeAndSources(childDir, 1, childBudget);
-        probeXcodeAndSources(path.join(childDir, "ios"), 1, childBudget);
+        probeXcodeAndSources(childDir, 0, { files: 120, dirs: 120 });
       }
     };
     for (const rootDir of roots) {
@@ -1660,9 +1675,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       for (const rel of probes) {
         parts.push(lstatTag(rel ? path.join(rootDir, rel) : rootDir));
       }
-      const budget = { left: 160 };
-      probeXcodeAndSources(rootDir, 1, budget);
-      probeXcodeAndSources(path.join(rootDir, "ios"), 2, budget);
+      probeXcodeAndSources(rootDir, 0, { files: 120, dirs: 200 });
       probeContainerChildren(path.join(rootDir, "apps"));
       probeContainerChildren(path.join(rootDir, "packages"));
     }
