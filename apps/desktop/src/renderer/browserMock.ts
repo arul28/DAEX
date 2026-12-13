@@ -1557,11 +1557,11 @@ const mockProviderInstances: Array<{
   {
     id: "claude",
     provider: "claude",
-    label: "ada.lovelace@example.com",
+    label: "Work account",
     configHome: "/mock/.claude",
     isDefault: true,
     createdAt: new Date(0).toISOString(),
-    account: { email: "ada.lovelace@example.com", plan: "Claude Max 20x" },
+    account: { email: "Work account", plan: "Claude Max 20x" },
     signedIn: true,
   },
   // A second Claude sign-in: the preview needs one to show the states that
@@ -7036,11 +7036,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   const BROWSER_MOCK_USAGE_SNAPSHOT: any = {
     accounts: [
       {
-        id: "claude:ada.lovelace@example.com",
+        id: "claude:demo",
         instanceId: "claude",
         label: "Default",
         provider: "claude",
-        email: "ada.lovelace@example.com",
+        email: "Work account",
         plan: "Claude Max 20x",
         ...(BROWSER_MOCK_LIMIT_RESETS
           ? {
@@ -7140,7 +7140,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "five_hour",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: 12,
         resetsAt: browserMockResetAt(4 * 3_600_000 + 5 * 60_000),
         resetsInMs: 4 * 3_600_000 + 5 * 60_000,
@@ -7158,7 +7158,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "weekly",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: BROWSER_MOCK_LIMIT_RESETS ? 100 : 55,
         resetsAt: browserMockResetAt(2 * 86_400_000 + 11 * 3_600_000),
         resetsInMs: 2 * 86_400_000 + 11 * 3_600_000,
@@ -7177,7 +7177,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       {
         provider: "claude",
         windowType: "weekly_oauth_apps",
-        accountId: "claude:ada.lovelace@example.com",
+        accountId: "claude:demo",
         percentUsed: 93,
         resetsAt: browserMockResetAt(2 * 86_400_000 + 11 * 3_600_000),
         resetsInMs: 2 * 86_400_000 + 11 * 3_600_000,
@@ -7222,7 +7222,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastSuccessAt: now,
         source: "oauth",
         updatedAt: now,
-        accountEmail: "ada.lovelace@example.com",
+        accountEmail: "Work account",
         accountPlan: "Claude Max 20x",
         accountUrl: usageProviderAccountUrl("claude"),
       },
@@ -7855,7 +7855,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               provider: "claude",
               modelCount: 6,
               accounts: [
-                { instanceId: "claude", label: "Default", email: "ada.lovelace@example.com", plan: "Claude Max 20x", isDefault: true },
+                { instanceId: "claude", label: "Default", email: "Work account", plan: "Claude Max 20x", isDefault: true },
                 { instanceId: "claude-work", label: "Work", email: "jo.martin@example.com", plan: "Claude Pro", isDefault: false },
               ],
             },

@@ -15,8 +15,10 @@ import { watchMarketingFrameForHuman } from "../../lib/marketingAnalyticsBrowser
  */
 /** The logical screen of a 14-inch MacBook Pro, the size ADE's panels are designed for. */
 export const DEMO_W = 1512;
-export const DEMO_H = 982;
+export const DEMO_H = 820;
 export const DEMO_URL = "/demo/index.html#/work?sessionId=demo-chat-checkout";
+
+const MAX_ATTEMPTS = 3;
 
 export function LiveDemo({
   poster,
@@ -38,65 +40,79 @@ export function LiveDemo({
   const [touched, setTouched] = useState(false);
   const [pointer, setPointer] = useState<{ x: number; y: number; flipX: boolean; flipY: boolean } | null>(null);
 
-  const unmountedRef = useRef(false);
-  useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
-    };
-  }, []);
+  const [attempt, setAttempt] = useState(0);
+  const stopWatching = useRef<() => void>();
+  useEffect(() => () => stopWatching.current?.(), []);
 
-  // The app runs on the same origin, so its own document reports the first
-  // click; the hint leaves for good after it. Keep the poster up until the
-  // demo sidebar has painted (not the boot splash), capped so it never stalls.
+  // A load event also fires for failed navigations. Never lift the real capture
+  // until the app mounts, and keep watching for RendererErrorBoundary replacing
+  // the root long after boot. Reload only the demo, with a bounded retry budget.
   const onFrameLoad = () => {
-    const app = iframeRef.current?.contentWindow;
+    stopWatching.current?.();
+    const iframe = iframeRef.current;
+    const app = iframe?.contentWindow;
+    if (!iframe || !app) return;
+    const doc = iframe.contentDocument;
+    const root = doc?.getElementById("root");
     watchMarketingFrameForHuman(app);
-    const readFrameDocument = (): Document | null => {
-      try {
-        return iframeRef.current?.contentWindow?.document ?? null;
-      } catch {
-        return null;
+    setReady(false);
+    setPointer(null);
+    const events = new AbortController();
+    let mounted = false;
+    const recover = () => {
+      if (iframe !== iframeRef.current) return;
+      stopWatching.current?.();
+      iframe.style.visibility = "hidden";
+      setReady(false);
+      setAttempt(attempt + 1);
+    };
+    const check = () => {
+      if (!root || (mounted && !root.firstElementChild) || root.querySelector("h1")?.textContent === `${BRAND.NAME} needs to reload this window`) {
+        recover();
+      } else if (!mounted && root.querySelector('[data-testid="project-sidebar"]')) {
+        mounted = true;
+        window.clearTimeout(timeout);
+        // Only a change to the root matters now, not each keystroke in a chat.
+        observer.observe(root, { childList: true });
+        setReady(true);
+        onReady?.(app);
       }
     };
-    const finish = () => {
-      if (unmountedRef.current) return;
-      setReady(true);
-      if (app && onReady) onReady(app);
+    const observer = new MutationObserver(check);
+    const timeout = window.setTimeout(recover, 20000);
+    stopWatching.current = () => {
+      events.abort();
+      observer.disconnect();
+      window.clearTimeout(timeout);
     };
-    const started = Date.now();
-    const poll = () => {
-      if (unmountedRef.current) return;
-      const doc = readFrameDocument();
-      const painted = Boolean(doc?.querySelector('[data-testid="project-sidebar"]'));
-      if (painted || Date.now() - started >= 2400) {
-        window.setTimeout(finish, 180);
-        return;
-      }
-      window.setTimeout(poll, 120);
-    };
-    window.setTimeout(poll, 450);
-    if (!interactive) return;
-    const doc = readFrameDocument();
-    if (!doc) return;
-    const markTouched = () => setTouched(true);
-    doc.addEventListener("pointerdown", markTouched, { once: true, capture: true });
-    // Pointer moves inside the iframe do not reach this page; mirror them, scaled back to page pixels.
+    if (root) observer.observe(root, { childList: true, subtree: true });
+    check();
+    if (!doc || !interactive || touched || events.signal.aborted) return;
+    const { signal } = events;
+    doc.addEventListener("pointerdown", () => {
+      setTouched(true);
+      events.abort();
+    }, { capture: true, signal });
     doc.addEventListener("pointermove", (event) => {
       const frame = frameRef.current;
-      const s = frame ? frame.clientWidth / DEMO_W : 1;
+      if (!frame) return;
+      const s = frame.clientWidth / DEMO_W;
       const x = event.clientX * s;
       const y = event.clientY * s;
-      // Near the right or bottom edge the hint sits on the other side of the pointer, so it never wraps or leaves the frame.
-      setPointer({ x, y, flipX: !!frame && x > frame.clientWidth - 340, flipY: !!frame && y > frame.clientHeight - 60 });
-    });
-    doc.addEventListener("pointerleave", () => setPointer(null));
+      setPointer({ x, y, flipX: x > frame.clientWidth - 340, flipY: y > frame.clientHeight - 60 });
+    }, { signal });
+    doc.addEventListener("pointerleave", () => setPointer(null), { signal });
   };
 
   useEffect(() => {
     const el = frameRef.current;
     if (!el) return;
-    const fit = () => setScale(el.clientWidth / DEMO_W);
+    // Slight 2px overscan eliminates subpixel seams along the right/bottom edges when scaling fractional widths.
+    const fit = () => {
+      // A hidden mobile layout has zero width. Keep a running session intact
+      // across breakpoint changes, but never boot an invisible 2px demo.
+      if (el.clientWidth) setScale((el.clientWidth + 2) / DEMO_W);
+    };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(el);
@@ -106,18 +122,23 @@ export function LiveDemo({
   return (
     <div
       ref={frameRef}
-      className={cn("relative w-full overflow-hidden rounded-[14px] border border-white/[0.12] bg-[#0b0b10]", className)}
+      className={cn(
+        "relative w-full overflow-hidden rounded-[18px] bg-[#0e0d14] after:pointer-events-none after:absolute after:inset-0 after:z-20 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-white/[0.14]",
+        className,
+      )}
       style={{ aspectRatio: `${DEMO_W} / ${DEMO_H}` }}
     >
-      {scale > 0 ? (
+      {scale > 0 && attempt < MAX_ATTEMPTS ? (
         <iframe
+          key={attempt}
+          aria-hidden={!ready}
           title={`${BRAND.NAME}, running live in your browser`}
           src={DEMO_URL}
           ref={iframeRef}
           onLoad={onFrameLoad}
-          tabIndex={interactive ? undefined : -1}
-          className={cn("absolute left-0 top-0 origin-top-left border-0", !interactive && "pointer-events-none")}
-          style={{ width: DEMO_W, height: DEMO_H, transform: `scale(${scale})` }}
+          tabIndex={interactive && ready ? undefined : -1}
+          className={cn("absolute -left-px -top-px block origin-top-left border-0 bg-[#0e0d14]", (!interactive || !ready) && "pointer-events-none")}
+          style={{ width: DEMO_W, height: DEMO_H, opacity: ready ? 1 : 0, transform: `scale(${scale})` }}
         />
       ) : null}
       <div
@@ -149,11 +170,19 @@ export function LiveDemo({
           alt=""
           aria-hidden
           className={cn(
-            "pointer-events-none absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-700",
+            "pointer-events-none absolute inset-0 h-full w-full object-cover object-top",
+            ready && "transition-opacity duration-300",
             ready ? "opacity-0" : "opacity-100",
           )}
         />
       ) : null}
+      {attempt >= MAX_ATTEMPTS && (
+        <div className="absolute inset-x-0 bottom-[12%] z-20 flex justify-center">
+          <button type="button" className="dx-btn dx-btn-violet" onClick={() => setAttempt(0)}>
+            Retry live demo
+          </button>
+        </div>
+      )}
     </div>
   );
 }

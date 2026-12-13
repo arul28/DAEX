@@ -1,0 +1,179 @@
+.dxp-tab-fill {
+  transform-origin: 0 50%;
+  transform: scaleX(clamp(0, calc(var(--t, 0) * var(--n, 1) - var(--i, 0)), 1));
+}
+/* A short handoff centred on each chapter boundary. Pinning writes --t
+   once, so the caption, progress rail and screenshots always share a beat. */
+.dxp-slide {
+  --chapter: clamp(0.5, calc(var(--t, 0) * var(--n)), calc(var(--n) - 0.5));
+  --shift: min(1, calc((var(--i) - var(--chapter) + 0.16) * 3.125));
+  --back: max(-1, calc((var(--i) - var(--chapter) + 0.84) * 3.125));
+  transform: translate3d(calc((max(0, var(--shift)) + min(0, var(--back))) * 100%), 0, 0);
+}
+.dxp-slide[aria-hidden="true"] { pointer-events: none; }
+@media (min-width: 768px) and (prefers-reduced-motion: no-preference) {
+  .dxp-sky { transform: translate3d(0, calc(var(--p, 0) * 5vh), 0) scale(calc(1 + var(--p, 0) * 0.12)); }
+  .dxp-copy { transform: translate3d(0, calc(var(--p, 0) * -32px), 0) scale(calc(1 - var(--p, 0) * 0.045)); }
+  .dxp-split { transform: translate3d(calc(var(--p, 0) * -18px), calc(var(--p, 0) * -42px), 0); }
+  .dxp-tilt {
+    transform-origin: 50% 0%;
+    transform: perspective(1800px) rotateX(calc(10deg * (1 - var(--p, 0)))) scale(calc(0.94 + 0.06 * var(--p, 0)));
+  }
+  .dxp-stack-card > div { transform: scale(calc(1 - 0.055 * var(--k, 0))); opacity: calc(1 - 0.35 * var(--k, 0)); }
+  .dxp-rail-card {
+    --distance: min(1, max(calc(var(--at, 0) - var(--i)), calc(var(--i) - var(--at, 0))));
+    transform: scale(calc(1 - 0.07 * var(--distance)));
+    opacity: calc(1 - 0.38 * var(--distance));
+  }
+  .dxp2-unit {
+    --lift: clamp(0, calc(1 + var(--t) * 2 - var(--r, 1) * 2.3), 1);
+    transform: translate3d(0, calc(-32px * var(--lift)), 0) scale(calc(1 - 0.08 * var(--lift)));
+    opacity: calc(1 - 0.55 * var(--lift));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dxp-stack-card { position: relative; top: auto; }
+  .dxp-fan { --f: 0 !important; }
+}
+
+/* ScrollTilt: --v is 0 as the media enters at the bottom and 1 once it is well on screen. Flat without the script. */
+@media (min-width: 768px) {
+  .dxp-tiltin {
+    transform: perspective(1800px) rotateX(calc((1 - var(--v, 1)) * 18deg)) scale(calc(0.92 + var(--v, 1) * 0.08));
+    transform-origin: 50% 100%;
+  }
+}
+
+@media (min-width: 768px) and (prefers-reduced-motion: no-preference) {
+  .dxp-par { transform: translate3d(0, var(--y, 0px), 0); }
+}
+
+/* Marquee: the track holds its items twice and slides by half its width. */
+.dxp-marquee {
+  animation: dxp-marquee var(--dur, 48s) linear infinite;
+}
+.dxp-marquee.is-rev {
+  animation-direction: reverse;
+}
+.dxp-marquee-wrap:hover .dxp-marquee {
+  animation-play-state: paused;
+}
+@keyframes dxp-marquee {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+/* Stages: a large tint that is clearly a background, never a frame. */
+.dxp-tint-dusk {
+  background:
+    radial-gradient(90% 70% at 85% 110%, rgba(244, 114, 182, 0.42), transparent 60%),
+    radial-gradient(80% 80% at 10% -10%, rgba(124, 92, 255, 0.55), transparent 60%),
+    linear-gradient(160deg, #2a1d5c 0%, #1a1238 55%, #120d26 100%);
+}
+.dxp-tint-blue {
+  background:
+    radial-gradient(100% 80% at 12% 110%, rgba(96, 165, 250, 0.4), transparent 60%),
+    radial-gradient(70% 70% at 90% -10%, rgba(124, 92, 255, 0.45), transparent 60%),
+    linear-gradient(160deg, #1d2457 0%, #141533 60%, #0f0f24 100%);
+}
+.dxp-tint-rose {
+  background:
+    radial-gradient(100% 80% at 88% 112%, rgba(244, 114, 182, 0.5), transparent 60%),
+    radial-gradient(70% 70% at 8% -10%, rgba(251, 146, 60, 0.28), transparent 60%),
+    linear-gradient(160deg, #3a1d4f 0%, #1f1433 60%, #140e24 100%);
+}
+.dxp-tint-violet {
+  background:
+    radial-gradient(90% 90% at 50% 120%, rgba(201, 184, 255, 0.55), transparent 60%),
+    radial-gradient(60% 60% at 0% 0%, rgba(255, 255, 255, 0.18), transparent 60%),
+    linear-gradient(170deg, #7c5cff 0%, #5b37f0 55%, #3f22c4 100%);
+}
+.dxp-tint-lilac {
+  background:
+    radial-gradient(80% 70% at 90% 110%, rgba(244, 114, 182, 0.22), transparent 60%),
+    radial-gradient(70% 70% at 0% 0%, rgba(255, 255, 255, 0.7), transparent 60%), linear-gradient(170deg, #efe9ff 0%, #ddd2ff 100%);
+}
+
+/* The /ios hero fan: --f is 0 at the top of the page and 1 a screen later; the side phones open out and the middle one rises. */
+.dxp-fan {
+  --f: 0;
+}
+.dxp-fan-l {
+  transform: translate3d(calc(-2% - var(--f) * 5%), calc(6% - var(--f) * 3%), 0) rotate(calc(-4deg - var(--f) * 3deg));
+  transform-origin: 50% 100%;
+}
+.dxp-fan-r {
+  transform: translate3d(calc(2% + var(--f) * 5%), calc(6% - var(--f) * 3%), 0) rotate(calc(4deg + var(--f) * 3deg));
+  transform-origin: 50% 100%;
+}
+.dxp-fan-c {
+  transform: translate3d(0, calc(var(--f) * -5%), 0);
+}
+
+/* Fade the connectors in as the diagram comes into view. */
+.dxp-wire {
+  fill: none;
+  opacity: var(--w, 1);
+}
+
+@keyframes dxp2-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+html.dx-js .dxp-chat.is-in .dxp-line {
+  animation: dxp2-pop 0.6s var(--dx-ease) var(--d, 0s) both;
+}
+/* /ios: the scouts' notes land on the lock screen one after another as it comes on screen (--r from useArrive; phones and reduced motion show them all). */
+.dxp4-lock {
+  --r: 1;
+}
+.dxp4-note {
+  --u: clamp(0, calc((var(--r) - var(--t, 0)) * 6), 1);
+  opacity: var(--u);
+  transform: translate3d(0, calc((1 - var(--u)) * -18px), 0) scale(calc(0.95 + var(--u) * 0.05));
+}
+@media (prefers-reduced-motion: reduce) {
+  .dxp4-note {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* /web: a light runs along each wire once the wires are drawn (no light under reduced motion). */
+.dxp4-pulse {
+  opacity: clamp(0, calc((var(--w, 1) - 0.9) * 10), 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .dxp4-pulse {
+    visibility: hidden;
+  }
+}
+
+/* Deeper atmospheric dusk-violet backdrop for inspector and check stages (replaces harsh flat neon violet). */
+.dxp-tint-dusk-violet {
+  background:
+    radial-gradient(85% 75% at 80% 108%, rgba(168, 130, 255, 0.34), transparent 62%),
+    radial-gradient(75% 70% at 12% -8%, rgba(109, 74, 255, 0.42), transparent 60%),
+    linear-gradient(168deg, #271b58 0%, #191339 58%, #110d26 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dxp-tiltin,
+  .dxp-par {
+    transform: none !important;
+  }
+  .dxp-wire {
+    opacity: 1;
+  }
+}

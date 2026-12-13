@@ -1,5 +1,3 @@
-import { useRef } from "react";
-import { motion, useReducedMotion, useScroll, useTransform } from "framer-motion";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, BookOpen, Download, Github, Smartphone } from "lucide-react";
 import { LINKS } from "../../lib/links";
@@ -16,10 +14,7 @@ import { usePricingView } from "../../lib/pricingView";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { AppleMark, LinuxMark, WindowsMark } from "./marks";
 import { guessPhone, guessPlatform } from "./SiteNav";
-import { LiveDemo } from "./LiveDemo";
 import { CloudMark } from "../cloud/CloudMark";
-import { CloudBank, HeroSky } from "../cloud/HeroSky";
-import { BRAND } from "../../../../desktop/src/shared/brand";
 import { copyInviteLink } from "../../lib/invite";
 
 const secondaryButton =
@@ -33,62 +28,6 @@ const CLOUD_SIGNUP_HREF = `${LINKS.webClient}/?daex_entry=${CLOUD_SIGNUP_ENTRY}`
 
 const quietLink =
   "inline-flex items-center gap-1 text-white/55 underline decoration-white/15 underline-offset-4 transition-colors hover:text-white";
-
-export function Hero() {
-  return (
-    <section className="relative overflow-x-clip">
-      <HeroSky />
-
-      <div className="relative z-[1] mx-auto flex max-w-[1240px] flex-col items-center px-5 pt-[clamp(28px,4vw,52px)] text-center sm:px-8">
-        <div className="ade-rise max-w-full">
-          <Link
-            to="/#ade-cloud"
-            data-ade-analytics-feature={MARKETING_FEATURES.VIEW_ADE_CLOUD}
-            className="ade-cloud-pill focus-ring group inline-flex max-w-full items-center gap-3 rounded-full py-1.5 pl-2 pr-4 text-[13.5px] transition-transform hover:-translate-y-px"
-          >
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/[0.07] ring-1 ring-white/10">
-              <CloudMark className="h-[17px]" />
-            </span>
-            <span className="font-semibold leading-[1.2] text-[color:var(--color-lamp)]">
-              Free, unlimited cloud computers
-            </span>
-            <ArrowRight className="h-4 w-4 shrink-0 text-white/70 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
-          </Link>
-        </div>
-
-        <h1
-          className="ade-rise mt-[clamp(18px,2vw,26px)] font-serif font-normal text-white"
-          style={{
-            animationDelay: "60ms",
-            fontSize: "clamp(40px, 5vw, 74px)",
-            lineHeight: 1.0,
-            letterSpacing: "-0.02em",
-          }}
-        >
-          <em className="italic text-[color:var(--color-violet-bright)]">Every</em> AI coding tool.
-          <br />
-          <em className="italic text-[color:var(--color-violet-bright)]">One</em> app that runs{" "}
-          <span className="ade-rainbow-text">everywhere</span>.
-        </h1>
-
-        <p
-          className="ade-rise mt-4 max-w-[600px] text-[clamp(15px,1.2vw,17px)] leading-[1.55] text-white/65"
-          style={{ animationDelay: "120ms" }}
-        >
-          One workspace across your machines and free cloud VMs. Desktop, web, and iPhone. Bring
-          your own models.
-        </p>
-
-        <InstallBlock position={MARKETING_CTA_POSITIONS.HERO} animated compact />
-      </div>
-
-      <div className="relative h-0">
-        <CloudBank className="absolute inset-x-0 top-[min(-60px,-9vw)] h-[max(190px,24vw)]" />
-      </div>
-      <HeroDevices />
-    </section>
-  );
-}
 
 /**
  * The primary button (a free cloud computer, through sign-up in the web app,
@@ -254,52 +193,5 @@ export function InstallBlock({
           </a>
         </p>
     </>
-  );
-}
-
-/**
- * One chat, two screens: the Mac app and the iPhone app, captured at the
- * same moment. The group starts tilted back and settles flat as it scrolls
- * into view; the phone drifts in from the side, ends straight, and then
- * floats. Every size is a percentage of one container, so the overlap holds
- * at every width.
- */
-function HeroDevices() {
-  const reduceMotion = useReducedMotion() ?? false;
-  const ref = useRef<HTMLDivElement>(null);
-  const { scrollYProgress } = useScroll({ target: ref, offset: ["start end", "start 25%"] });
-  const rotateX = useTransform(scrollYProgress, [0, 1], [reduceMotion ? 0 : 22, 0]);
-  const scale = useTransform(scrollYProgress, [0, 1], [reduceMotion ? 1 : 0.9, 1]);
-  const phoneX = useTransform(scrollYProgress, [0, 1], [reduceMotion ? "0%" : "14%", "0%"]);
-  // The phone starts tilted and ends exactly straight once the group is in view.
-  const phoneRotate = useTransform(scrollYProgress, [0, 1], [reduceMotion ? 0 : 7, 0]);
-
-  return (
-    <figure
-      ref={ref}
-      className="relative mx-auto mt-[clamp(24px,3vw,44px)] max-w-[1640px] px-4 sm:px-8"
-      style={{ perspective: "1800px" }}
-    >
-      <motion.div className="relative pb-[8%]" style={{ rotateX, scale, transformOrigin: "50% 0%" }}>
-        {/* Desktop: the real app, live. The Mac screenshot shows until it loads. */}
-        <div className="relative mx-auto w-[86%]">
-          <LiveDemo poster="/images/home/demo-poster.jpg" className="shadow-[0_40px_90px_rgba(124,58,237,0.35)]" />
-        </div>
-
-        {/* iPhone: the same chat. */}
-        <motion.div className="pointer-events-none absolute bottom-0 right-[0%] z-30 w-[16.5%] origin-bottom-right" style={{ x: phoneX, rotate: phoneRotate }}>
-          <div className="ade-float">
-            <img
-              src="/images/hero-v2/phone.webp"
-              alt={`Your active lanes and chats in the ${BRAND.NAME} iPhone app`}
-              width={588}
-              height={1270}
-              loading="eager"
-              className="block h-auto w-full rounded-[clamp(14px,2.4vw,38px)] border border-white/[0.12] shadow-[0_30px_80px_rgba(0,0,0,0.8)]"
-            />
-          </div>
-        </motion.div>
-      </motion.div>
-    </figure>
   );
 }

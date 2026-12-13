@@ -1,7 +1,16 @@
 import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
-import { SiteNav } from "../../components/home/SiteNav";
-import { SiteFooter } from "../../components/SiteFooter";
+import { DxNav } from "../../components/dx/DxNav";
+import { DxFooter } from "../../components/dx/DxFooter";
+import { PRODUCT_ROUTES } from "../pages/product/pages";
+
+const PRODUCT_PATHS = new Set(PRODUCT_ROUTES.map((route) => route.path));
+
+/** Pages in the light editorial system (`styles/redesign.css`); the rest keep the dark one. */
+export function isLightPage(pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  return path === "/" || path === "/pricing" || path === "/ios" || PRODUCT_PATHS.has(path);
+}
 
 export function SiteLayout({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
@@ -9,14 +18,35 @@ export function SiteLayout({ children }: { children: ReactNode }) {
   // screen that looks like the ADE app's own start screens. Both skip the
   // header and footer every other page shares.
   const bare = pathname === "/_og" || pathname === "/open";
+  if (isLightPage(pathname)) {
+    return (
+      <div className="dx flex min-h-screen flex-col">
+        <DxNav />
+        <main id="main" className="flex-1">
+          {children}
+        </main>
+        <DxFooter />
+      </div>
+    );
+  }
 
+  if (bare) {
+    return (
+      <div className="flex min-h-screen flex-col">
+        <main id="main" className="flex-1">
+          {children}
+        </main>
+      </div>
+    );
+  }
+  // Every other page (privacy, terms, invite, pair, not found) keeps its own dark content under the same header and footer.
   return (
-    <div className="flex min-h-screen flex-col">
-      {!bare && <SiteNav />}
-      <main id="main" className="flex-1">
+    <div className="dx flex min-h-screen flex-col">
+      <DxNav />
+      <main id="main" className="flex-1 pt-[calc(var(--dx-nav-h)+12px)] text-white">
         {children}
       </main>
-      {!bare && <SiteFooter />}
+      <DxFooter />
     </div>
   );
 }
