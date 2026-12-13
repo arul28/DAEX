@@ -14839,8 +14839,9 @@ final class SyncService: ObservableObject {
             applied = true
           }
         } catch {
-          // Logged even when another raw id applies on this computer: a host
-          // answers `updated: 0` for an id it does not hold, so a throw is real.
+          // Logged even when another raw id applies on this computer. Some
+          // hosts refuse an id they do not hold ("not found") rather than
+          // answering `updated: 0`, so one refused id is not yet a failure.
           syncConnectLog.error(
             "work group command failed action=\(action, privacy: .public) group=\(groupId, privacy: .public) error=\(String(describing: error), privacy: .public)"
           )
