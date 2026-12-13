@@ -19,6 +19,7 @@ import {
 import deviceHandler from "./device.js";
 import downloadHandler from "./download.js";
 import installHandler from "./install.js";
+import openHandler, { describeOpenTarget, fallbackShell, parseOpenTarget } from "./open.js";
 
 const DOWNLOAD_PREFIX = "https://github.com/arul28/DAEX/releases/download/v1.2.52";
 
@@ -338,4 +339,121 @@ test("the sign-in link forwards a well-formed code to the account directory, and
   await deviceHandler({ method: "POST", query: { user_code: "ABCD-EFGH" }, headers: {} }, write.res);
   assert.equal(write.statusCode, 405);
   assert.equal(write.headers.Location, undefined);
+});
+
+// /open reflects query parameters into CDN-cached OG HTML and serves fallback HTML
+// when the SPA shell cannot be fetched; enforce method checks, target parity,
+// control-char/length bounds, and preserving /open on fallback.
+test("/open rejects write methods, answers HEAD without body, and preserves /open in fallback HTML", async () => {
+  const captureOpen = () => {
+    const captured = {
+      headers: {} as Record<string, string>,
+      statusCode: null as number | null,
+      body: undefined as string | undefined,
+    };
+    const res = {
+      status(code: number) {
+        captured.statusCode = code;
+        return res;
+      },
+      setHeader(name: string, value: string) {
+        captured.headers[name] = value;
+      },
+      send(body: string) {
+        captured.body = body;
+      },
+      end(body?: string) {
+        captured.body = body;
+      },
+    };
+    return { captured, res };
+  };
+
+  const post = captureOpen();
+  await openHandler(
+    { method: "POST", url: "/open?type=pr&number=42", query: { type: "pr", number: "42" }, headers: {} },
+    post.res,
+  );
+  assert.equal(post.captured.statusCode, 405);
+  assert.equal(post.captured.headers.Allow, "GET, HEAD");
+  assert.equal(post.captured.headers["Cache-Control"], FALLBACK_CACHE_CONTROL);
+
+  const head = captureOpen();
+  await openHandler(
+    { method: "HEAD", url: "/open?type=lane-share&id=ls_0123456789abcdef0123456789abcdef", query: { type: "lane-share", id: "ls_0123456789abcdef0123456789abcdef" }, headers: {} },
+    head.res,
+  );
+  assert.equal(head.captured.statusCode, 200);
+  assert.equal(head.captured.body, undefined);
+
+  const html = fallbackShell(
+    "Open a shared lane in DAEX",
+    "Someone shared a lane with you.",
+    "https://ade-app.dev/open?type=lane-share&id=ls_0123456789abcdef0123456789abcdef",
+    "?type=lane-share&id=ls_0123456789abcdef0123456789abcdef",
+  );
+  assert.match(html, /https:\/\/app\.ade-app\.dev\/open\?type=lane-share&amp;id=ls_0123456789abcdef0123456789abcdef/);
+  assert.doesNotMatch(html, /window\.location\.replace\("\/"/);
+
+  // Long valid encoded file links (>2,048 chars) still preserve their target in
+  // the fallback link even while og:url stays bounded.
+  const longQuery = `?type=file&path=${encodeURIComponent(`docs/${"日本語/".repeat(260)}notes.md`)}`;
+  assert.ok(longQuery.length > 2048);
+  const degraded = captureOpen();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error("offline");
+  }) as typeof fetch;
+  try {
+    await openHandler(
+      { method: "GET", url: `/open${longQuery}`, query: { type: "file", path: "docs/notes.md" }, headers: {} },
+      degraded.res,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(degraded.captured.statusCode, 200);
+  assert.match(degraded.captured.body ?? "", /property="og:url" content="https:\/\/ade-app\.dev\/open"/);
+  assert.ok(
+    (degraded.captured.body ?? "").includes(`href="https://app.ade-app.dev/open${longQuery.replace(/&/g, "&amp;")}"`),
+    "fallback link must preserve long /open query",
+  );
+});
+
+test("/open parses lane-share, automation-run, and ownership-only pr targets while bounding and sanitizing OG fields", () => {
+  assert.equal(
+    parseOpenTarget({ type: "lane-share", id: "ls_0123456789abcdef0123456789abcdef" }).kind,
+    "lane-share",
+  );
+  assert.equal(
+    parseOpenTarget({ type: "lane-share-link", id: "lk_0123456789abcdef0123456789abcdef" }).kind,
+    "lane-share-link",
+  );
+  assert.equal(parseOpenTarget({ type: "lane-share", id: "ls_bad" }).kind, "unknown");
+  assert.equal(
+    parseOpenTarget({ type: "automation-run", rule: "rule-1", id: "run-2" }).kind,
+    "automation-run",
+  );
+  assert.deepEqual(
+    parseOpenTarget({ type: "pr", number: "99", accountMachineKey: "mac-1", projectId: "proj-1" }),
+    { kind: "pr", number: 99 },
+  );
+  assert.equal(parseOpenTarget({ type: "pr", number: "99", accountMachineKey: "mac-1" }).kind, "unknown");
+  assert.deepEqual(
+    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" }),
+    { kind: "session", sessionId: "chat-1" },
+  );
+  assert.equal(
+    describeOpenTarget(parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" })).title,
+    "Open chat in DAEX",
+  );
+  assert.equal(
+    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1", projectId: "" }).kind,
+    "unknown",
+  );
+
+  const longInjectedPath = `src/${"a".repeat(250)}\r\n<script>alert(1)</script>`;
+  const described = describeOpenTarget(parseOpenTarget({ type: "file", path: longInjectedPath }));
+  assert.ok(described.description.length <= 160, "OG description must stay bounded");
+  assert.doesNotMatch(described.description, /[\x00-\x1f\x7f]/);
 });

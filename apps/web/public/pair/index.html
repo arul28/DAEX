@@ -52,13 +52,30 @@
       }
       h1 { font-size: 22px; margin: 0 0 8px; font-weight: 600; }
       p { color: var(--muted); font-size: 15px; line-height: 1.5; margin: 0 0 20px; }
-      .steps { text-align: left; color: var(--muted); font-size: 14px; line-height: 1.7; margin: 0 auto 8px; padding-left: 20px; }
+      .steps { text-align: left; color: var(--muted); font-size: 14px; line-height: 1.7; margin: 0 auto 20px; padding-left: 20px; }
+      .actions { display: flex; flex-direction: column; gap: 10px; margin: 0 0 18px; }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 999px;
+        padding: 12px 20px;
+        font-size: 15px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .btn-primary { background: var(--fg); color: var(--bg); }
+      .btn-secondary { border: 1px solid var(--border); color: var(--fg); }
     </style>
   </head>
   <body>
     <div class="card">
       <h1>Pair your iPhone with DAEX</h1>
       <p id="lead">Scan the pairing code shown in DAEX on your computer with your iPhone camera to pair instantly.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://daex.dev/ios" referrerpolicy="no-referrer">Get DAEX for iPhone</a>
+        <a class="btn btn-secondary" href="https://app.ade-app.dev" target="_blank" rel="noreferrer" referrerpolicy="no-referrer">Open DAEX Web instead</a>
+      </div>
       <ol class="steps">
         <li>Open the Camera app on your iPhone</li>
         <li>Scan the pairing QR shown in DAEX on your computer</li>
@@ -68,10 +85,10 @@
     </div>
     <script>
       // A phone browser landing here (banner dismissed or clip unavailable)
-      // still has the payload in the fragment; keep the copy honest.
+      // still has the payload in the fragment; never read or transmit its value.
       if (/iPhone|iPad/.test(navigator.userAgent) && location.hash.length > 1) {
         document.getElementById("lead").textContent =
-          "Tap the DAEX banner above to pair instantly, or install DAEX from the App Store and scan the code again.";
+          "Tap the DAEX banner above to pair instantly, or get DAEX for iPhone below and scan the code again.";
       }
     </script>
   </body>
