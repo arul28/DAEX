@@ -51,6 +51,11 @@ const SIGN_IN_MAX_MS = 21 * 60_000;
  * and this window hears of it only by asking.
  */
 const STATUS_STALE_AFTER_MS = 30_000;
+/** After "Sign in instead": every this many reads, ask whether the first tab made the grant. */
+const RESTARTED_GRANT_CHECK_EVERY = 5;
+/** When the connect that "Sign in instead" replaced began; null for a plain connect. */
+let restartedSince: number | null = null;
+let pollTick = 0;
 
 export type GithubAccountAppSignInPhase =
   | { kind: "idle" }
@@ -218,14 +223,24 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     const result = await api.read({ signInId }).catch(() => null);
     if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && result.status === "done") {
-      const settled = settleFromSignInRead(result, signInId);
-      setPhase({ kind: "done", githubLogin: result.githubLogin });
-      const cloudIntent = hasGithubCloudConnectIntent();
-      clearGithubCloudConnectIntent();
-      await finishGithubConnect({ settled, setupAction: result.setupAction ?? null, cloudIntent });
-      onDone();
+      await completeConnect(settleFromSignInRead(result, signInId), result.githubLogin, result.setupAction ?? null, onDone);
       return;
     }
+    // Ended without a grant from this sign-in. Another one of this connect may
+    // have made it meanwhile (the install tab left open after "Sign in
+    // instead" was confirmed after all): a grant made since this connect began
+    // is this connect's.
+    const ended = (result?.ok && (result.status === "failed" || result.status === "expired"))
+      || (result && !result.ok && (result.error === "not_found" || result.error === "signed_out"))
+      || Date.now() >= until;
+    // After "Sign in instead" the first tab may still finish: look every few reads, not only at the end.
+    const lookNow = ended || (restartedSince != null && (pollTick += 1) % RESTARTED_GRANT_CHECK_EVERY === 0);
+    if (lookNow && await grantMadeSince(restartedSince ?? until - SIGN_IN_MAX_MS)) {
+      if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
+      await completeConnect(settleGithubConnect({ signInId, returnStatus: "ok" }), store.status?.githubLogin ?? null, null, onDone);
+      return;
+    }
+    if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && (result.status === "failed" || result.status === "expired")) {
       const reason = failedSignInReason(result);
       settleFromSignInRead(result, signInId);
@@ -254,6 +269,26 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
   }, SIGN_IN_POLL_MS);
 }
 
+/** The account's grant was made at or after `since` (re-read now). */
+async function grantMadeSince(since: number): Promise<boolean> {
+  const status = await refreshGithubAccountApp().catch(() => null);
+  return Boolean(status?.available && status.connected && status.state === "active" && status.connectedAt != null && status.connectedAt >= since);
+}
+
+/** A connect that made the grant: done, then the reads and words after it (`finishGithubConnect`). */
+async function completeConnect(
+  settled: SettledGithubConnect | null,
+  githubLogin: string | null,
+  setupAction: GitHubAccountAppSetupAction | null,
+  onDone: () => void,
+): Promise<void> {
+  setPhase({ kind: "done", githubLogin });
+  const cloudIntent = hasGithubCloudConnectIntent();
+  clearGithubCloudConnectIntent();
+  await finishGithubConnect({ settled, setupAction, cloudIntent });
+  onDone();
+}
+
 export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "failed";
 
 /**
@@ -269,6 +304,8 @@ export async function startGithubAccountAppSignIn(
   const api = accountAppApi();
   if (store.phase.kind === "starting" || store.phase.kind === "waiting") return "in_progress";
   if (!api) return "failed";
+  restartedSince = null;
+  pollTick = 0;
   const generation = store.generation;
   setPhase({ kind: "starting" });
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
@@ -302,9 +339,12 @@ export async function startGithubAccountAppSignIn(
  * installed already.
  */
 export async function restartGithubAccountAppSignInAsAuthorize(onDone: () => void): Promise<GithubAccountAppSignInStartOutcome> {
+  const firstStartedAt = store.phase.kind === "waiting" ? store.phase.until - SIGN_IN_MAX_MS : Date.now();
   stopPolling();
   setPhase({ kind: "idle" });
-  return startGithubAccountAppSignIn(onDone, { mode: "authorize" });
+  const outcome = await startGithubAccountAppSignIn(onDone, { mode: "authorize" });
+  if (outcome === "started") restartedSince = firstStartedAt;
+  return outcome;
 }
 
 type SignInRead = Extract<GitHubAccountAppSignInReadResult, { ok: true }>;

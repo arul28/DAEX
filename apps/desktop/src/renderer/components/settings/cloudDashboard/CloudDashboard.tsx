@@ -493,7 +493,8 @@ function CloudHero({
   // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
   const level = held ? null : usageLeftLevel(hoursPct);
   // No GitHub yet: the plan's free credits, and the one click that turns them on (never "0 of 500").
-  const noGithub = Boolean(held) && freePlan.github?.state === "no_github";
+  // With invite credits left, the held view shows them (they still run computers).
+  const noGithub = Boolean(held) && freePlan.github?.state === "no_github" && earned <= 0;
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
