@@ -61,6 +61,7 @@ import {
   machinesBehindOnTheirTrack,
   machineUpdateTargetVersion,
   isSshOnlyDiscovered,
+  isVersionSkewWarning,
   machineMatchesSavedTarget,
   type MachineSection,
 } from "./remoteMachineModel";
@@ -72,7 +73,7 @@ import {
 } from "../../../shared/machinePresence";
 import { SavedMachineRow } from "./SavedMachineRow";
 import { MachinesBehindBanner } from "./MachinesBehindBanner";
-import { cancelCanaryRollout, isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
+import { isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
 import { DiscoveredMachineRow } from "./DiscoveredMachineRow";
 import { AccountMachineRow } from "./AccountMachineRow";
 import { useOptionalWebWorkspace } from "../../webclient/workspace/WebWorkspaceContext";
@@ -1356,7 +1357,6 @@ export function RemoteTargetList({
         sending: machineUpdates.updatingIds.has(row.target.id),
         status: updateStatus,
       });
-      const canary = machineCanaryLine(machineUpdates, row.target.id);
       return (
         <SavedMachineRow
           key={row.id}
@@ -1406,17 +1406,7 @@ export function RemoteTargetList({
           }
           manualDownloadUrl={machineUpdateIsManual(row.status ?? {}, updateAttempt) ? row.status?.downloadUrl ?? updateAttempt?.downloadUrl ?? null : undefined}
           updatePhase={updatePhase}
-          canaryLine={canary
-            ? {
-                text: canary.text,
-                ...(canary.role === "waiting"
-                  ? {
-                      onCancel: () => cancelCanaryRollout(canary.canaryId),
-                      cancelLabel: `Don't update the computers waiting for ${canary.canaryName}`,
-                    }
-                  : {}),
-              }
-            : null}
+          canaryLine={machineCanaryLine(machineUpdates, row.target.id)}
           power={pairAgainMachine?.power ?? null}
           updating={machineUpdates.updatingIds.has(row.target.id) || updateStatus?.inFlight === true}
           checkingUpdate={machineUpdates.checkingIds.has(row.target.id)}
@@ -1553,6 +1543,9 @@ export function RemoteTargetList({
                   updateInstallMode: row.status?.updateInstallMode,
                   automaticInstall: row.status?.automaticInstall,
                   canUpdate: row.status?.capabilities?.remoteUpdate !== false,
+                  // The canary's timeout follows its platform; a warned machine is not picked first.
+                  arch: row.status?.arch ?? row.target.lastSeenArch ?? null,
+                  hasCompatibilityWarning: (row.status?.compatibilityWarnings ?? []).some((warning) => !isVersionSkewWarning(warning)),
                 }]
               : []),
           knownVersions,

@@ -40,6 +40,7 @@ import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
 import { onlineCopyPin, settingsCopyScope, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
 import { BRAND } from "../../../../shared/brand";
+import { isStoppedByCanary } from "../../remoteTargets/canaryFleetUpdate";
 
 /**
  * Settings → General's "Needs attention": every problem ADE can see, from
@@ -559,8 +560,14 @@ function machinesBehindItem(
           fix: {
             label: updatable.length === 1 ? "Update" : "Update all",
             run: async () => {
-              const results = await requestMachineUpdates(updatable);
-              if (!results || results.length === 0) return "superseded";
+              const run = await requestMachineUpdates(updatable);
+              // Nothing asked, a no, or a rollout the person cancelled.
+              if (!run || run.sent.length === 0 || run.final.outcome === "cancelled") return "superseded";
+              // A canary that did not come back healthy stopped the rest: not "done".
+              if (run.untouched.length > 0 && isStoppedByCanary(run.final)) {
+                throw new Error(`Stopped after ${run.final.canary.name}: ${run.final.reason}`);
+              }
+              const results = run.sent;
               const failed = results.filter((entry) => !entry.attempt.ok);
               if (failed.length > 0) {
                 const detail = failed.length === 1

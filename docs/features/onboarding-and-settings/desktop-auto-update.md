@@ -499,8 +499,13 @@ Beta is an update track of the normal install, not a separate app: same
   machines). Cancel never interrupts the canary already sent. From the
   install dialog, this computer does not restart after a stopped or cancelled
   rollout unless the person picks Update remaining anyway or Restart this
-  computer only. One machine updates as before. A canary already on its
-  target counts as healthy at once.
+  computer only; when the rollout took longer than 15 s, this computer's
+  unsaved edits and dictation are checked again before it restarts. One
+  machine updates as before. A canary already on its target counts as healthy
+  at once. With machines on different tracks, each is checked against its own
+  target, and one canary (of either track) gates the whole set. Needs
+  attention's "Update all" fails with the canary's reason when the rollout
+  stops, instead of reading done.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 

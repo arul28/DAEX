@@ -14,10 +14,10 @@ import {
   machineUpdatesNow,
   readMachinesUpdateImpact,
   runMachineUpdates,
+  settleCanaryRollout,
   subscribeMachineUpdates,
-  updateRemainingMachines,
 } from "../remoteTargets/machineUpdates";
-import { askAfterCanaryStopped } from "../remoteTargets/CanaryStoppedDialog";
+import { isStoppedByCanary } from "../remoteTargets/canaryFleetUpdate";
 import type { MachineUpdateAttempt } from "../remoteTargets/machineUpdateStatus";
 import {
   counted,
@@ -39,6 +39,8 @@ import { updateRestartAction, type UpdateRestartAction } from "./updateRestartAc
 import { BRAND } from "../../../shared/brand";
 
 const UPDATING_MACHINES_TOAST_ID = "ade-update-other-machines";
+/** Past this long updating other machines, the dialog's "unsaved edits may be lost" is checked again. */
+const CONSENT_STALE_AFTER_MS = 15_000;
 /** One "Update" box per other machine, keyed by its id. */
 const updateMachineKey = (id: string) => `updateMachine:${id}`;
 
@@ -75,14 +77,15 @@ function followCanaryInToast(machines: readonly MachineToUpdate[]): () => void {
       return;
     }
     const canaryName = names.get(canaryId) ?? "the first computer";
+    const message = () => {
+      if (cancelled) return "The rest won't be updated, and this computer won't restart.";
+      if (waiting === 0) return "This computer restarts once it is back.";
+      return `${counted(waiting, "other computer waits", "other computers wait")} for it, then this computer restarts.`;
+    };
     showToast({
       id: UPDATING_MACHINES_TOAST_ID,
-      title: phase === "updating" ? `Updating ${canaryName} first` : `Checking ${canaryName} is healthy…`,
-      message: cancelled
-        ? "The rest won't be updated, and this computer won't restart."
-        : waiting > 0
-          ? `${counted(waiting, "other computer waits", "other computers wait")} for it, then this computer restarts.`
-          : "This computer restarts once it is back.",
+      title: phase === "updating" ? `Updating ${canaryName} first` : `Verifying ${canaryName}'s health…`,
+      message: message(),
       tone: "info",
       durationMs: 0,
       ...(waiting > 0 && !cancelled
@@ -106,6 +109,16 @@ function followCanaryInToast(machines: readonly MachineToUpdate[]): () => void {
     unsubscribe();
     dismissToast(UPDATING_MACHINES_TOAST_ID);
   };
+}
+
+/** Runs the rollout with the updating toast following it. */
+async function runFollowed(machines: readonly MachineToUpdate[]) {
+  const stopFollowing = followCanaryInToast(machines);
+  try {
+    return await runMachineUpdates(machines);
+  } finally {
+    stopFollowing();
+  }
 }
 
 /** "<machine> did not update": restart here anyway? */
@@ -143,39 +156,18 @@ async function updateOtherMachinesFirst(
   machines: readonly MachineToUpdate[],
   action: UpdateRestartAction,
 ): Promise<boolean> {
-  let chosen = machines;
-  for (;;) {
-    const stopFollowing = followCanaryInToast(chosen);
-    let result: Awaited<ReturnType<typeof runMachineUpdates<MachineToUpdate>>>;
-    try {
-      result = await runMachineUpdates(chosen);
-    } finally {
-      stopFollowing();
-    }
-    // Cancelled while the canary ran: the person stopped the rollout, so this
-    // computer does not restart under them either.
-    if (result.outcome === "cancelled") return false;
-    if ((result.outcome === "canary_failed" || result.outcome === "canary_timeout") && result.canary) {
-      const choice = await askAfterCanaryStopped({
-        canaryName: result.canary.name,
-        untouchedCount: result.untouched.length,
-        reason: result.reason,
-        timedOut: result.outcome === "canary_timeout",
-        restartLabel: "Restart this computer only",
-      });
-      if (choice === "retry") {
-        chosen = [result.canary, ...result.untouched];
-        continue;
-      }
-      if (choice === "restart_only") return true;
-      if (choice !== "remaining") return false;
-      const rest = await updateRemainingMachines(result.untouched);
-      const failed = rest.filter((entry) => !entry.attempt.ok);
-      return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
-    }
-    const failed = result.results.filter((entry) => !entry.attempt.ok);
-    return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
-  }
+  const settled = await settleCanaryRollout(await runFollowed(machines), {
+    restartLabel: "Restart this computer only",
+    rerun: runFollowed,
+  });
+  // Cancelled while the canary ran: the person stopped the rollout, so this
+  // computer does not restart under them either.
+  if (settled.final.outcome === "cancelled") return false;
+  if (settled.choice === "restart_only") return true;
+  if (isStoppedByCanary(settled.final) && settled.choice !== "remaining") return false;
+  // The canary already said why it stopped; only the machines sent after it count here.
+  const failed = (settled.remaining ?? settled.final.results).filter((entry) => !entry.attempt.ok);
+  return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
 }
 
 /**
@@ -334,15 +326,27 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
   }
 
   const chosen = machines.filter((machine) => answer.checked[updateMachineKey(machine.id)] === true);
+  let unsavedWorkConfirmed = true;
+  let resumeAfter = resumeChats;
   if (chosen.length > 0) {
+    const startedAt = Date.now();
     const proceed = await updateOtherMachinesFirst(chosen, action);
     if (!proceed) {
       captureUpdatePromptDecision(snapshot, "deferred");
       return false;
     }
+    // A canary wait can take minutes, and the yes above covered the edits open
+    // then. Look again: new unsaved work or dictation makes main hold the
+    // restart (and the toast say why) instead of discarding it.
+    if (Date.now() - startedAt > CONSENT_STALE_AFTER_MS) {
+      const fresh = await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
+      if (!fresh || (fresh.unsavedEditors ?? 0) > 0 || fresh.voiceDictationActive) unsavedWorkConfirmed = false;
+      if (fresh) resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
+    }
   }
-  const started = await startInstall(snapshot, { resumeChats, unsavedWorkConfirmed: true }, onAccepted);
-  // Confirmed, so nothing held it for unsaved work: some other reason.
+  const started = await startInstall(snapshot, { resumeChats: resumeAfter, unsavedWorkConfirmed }, onAccepted);
+  if (!started && !unsavedWorkConfirmed && await showHeldForWorkToast()) return false;
+  // Not held for unsaved work: some other reason.
   if (!started) showCouldNotUpdateToast();
   return started;
 }

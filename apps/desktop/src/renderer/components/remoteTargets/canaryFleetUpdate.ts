@@ -20,7 +20,7 @@ import type { ConnectedMachine, MachineUpdateTarget } from "./remoteMachineModel
 // ---------------------------------------------------------------------------
 
 /** Never shorter than this for an install, on any platform. */
-export const CANARY_MIN_INSTALL_TIMEOUT_MS = 120_000;
+const CANARY_MIN_INSTALL_TIMEOUT_MS = 120_000;
 /** Past the platform's "still updating" window, how long a slow reconnect may take. */
 const CANARY_RECONNECT_SLACK_MS = 30_000;
 
@@ -37,19 +37,27 @@ export type CanaryVerdict =
   | { kind: "timeout"; reason: string }
   | { kind: "cancelled" };
 
-export type CanaryFleetOutcome = "single" | "completed" | "canary_failed" | "canary_timeout" | "cancelled";
+type Sent<T> = Array<{ machine: T; attempt: MachineUpdateAttempt }>;
 
-export type CanaryFleetResult<T extends CanaryCandidate> = {
-  outcome: CanaryFleetOutcome;
-  /** The machine updated first; null when only one machine was asked. */
-  canary: T | null;
-  /** Every machine that was sent an update (or found already current), with its outcome. */
-  results: Array<{ machine: T; attempt: MachineUpdateAttempt }>;
-  /** Machines left untouched because the canary did not come back healthy (or the rest was cancelled). */
-  untouched: T[];
-  /** Plain words for why the rollout stopped; null when it did not. */
-  reason: string | null;
-};
+/**
+ * How a run ended. `results`: every machine sent an update (or found already
+ * current). `untouched`: machines never sent anything because the canary did
+ * not come back healthy, or the rest was cancelled.
+ */
+export type CanaryFleetResult<T extends CanaryCandidate> =
+  | { outcome: "single"; results: Sent<T> }
+  | { outcome: "completed"; canary: T; results: Sent<T>; untouched: [] }
+  | { outcome: "cancelled"; canary: T; results: Sent<T>; untouched: T[] }
+  | { outcome: "canary_failed" | "canary_timeout"; canary: T; results: Sent<T>; untouched: T[]; reason: string };
+
+export type CanaryFleetOutcome = CanaryFleetResult<CanaryCandidate>["outcome"];
+
+/** A run the canary stopped: the rest is untouched and the person decides what next. */
+export type StoppedCanaryFleetResult<T extends CanaryCandidate> = Extract<CanaryFleetResult<T>, { reason: string }>;
+
+export function isStoppedByCanary<T extends CanaryCandidate>(result: CanaryFleetResult<T>): result is StoppedCanaryFleetResult<T> {
+  return result.outcome === "canary_failed" || result.outcome === "canary_timeout";
+}
 
 export type CanaryFleetDeps<T extends CanaryCandidate> = {
   /** Sends one machine its update (or finds it already current) and records the attempt. */
@@ -70,37 +78,25 @@ function impactWeight(impact: UpdateImpact | null | undefined): number | null {
     + impact.terminals;
 }
 
+/** Plain code-unit order: stable across locales, unlike `localeCompare`. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * The machine to update first: the one an update would interrupt least.
  * Known-idle beats known-busy beats unknown; a machine with no compatibility
  * warning beats one with; then name and id, so the pick is stable for the
  * same list. Returns null for an empty list.
  */
-export function selectCanaryMachine<T extends CanaryCandidate>(machines: readonly T[]): T | null {
-  let best: T | null = null;
-  let bestKey: [number, number, string, string] | null = null;
-  for (const machine of machines) {
-    const weight = impactWeight(machine.impact);
-    const key: [number, number, string, string] = [
-      weight ?? Number.MAX_SAFE_INTEGER,
-      machine.hasCompatibilityWarning ? 1 : 0,
-      machine.name.toLocaleLowerCase(),
-      machine.id,
-    ];
-    if (!bestKey || compareKeys(key, bestKey) < 0) {
-      best = machine;
-      bestKey = key;
-    }
-  }
-  return best;
-}
-
-function compareKeys(a: [number, number, string, string], b: [number, number, string, string]): number {
-  if (a[0] !== b[0]) return a[0] - b[0];
-  if (a[1] !== b[1]) return a[1] - b[1];
-  if (a[2] !== b[2]) return a[2] < b[2] ? -1 : 1;
-  if (a[3] !== b[3]) return a[3] < b[3] ? -1 : 1;
-  return 0;
+function selectCanaryMachine<T extends CanaryCandidate>(machines: readonly T[]): T | null {
+  const weight = (machine: T) => impactWeight(machine.impact) ?? Number.MAX_SAFE_INTEGER;
+  const warned = (machine: T) => (machine.hasCompatibilityWarning ? 1 : 0);
+  const order = (a: T, b: T) => (weight(a) - weight(b))
+    || (warned(a) - warned(b))
+    || compareText(a.name.toLocaleLowerCase(), b.name.toLocaleLowerCase())
+    || compareText(a.id, b.id);
+  return machines.reduce<T | null>((best, machine) => (!best || order(machine, best) < 0 ? machine : best), null);
 }
 
 /**
@@ -119,12 +115,12 @@ export function canaryTimeoutMs(attempt: MachineUpdateAttempt, platformOrArch?: 
  * or fails; the update cards' own rule (`describeMachineUpdateAttempt`) says
  * when a machine that came back on the old version has failed.
  */
-export function judgeCanary(
+function judgeCanary(
   attempt: MachineUpdateAttempt,
   targetVersion: string | null,
   view: CanaryView | null,
   nowMs: number,
-): { kind: "healthy" } | { kind: "failed"; reason: string } | { kind: "pending" } {
+): Extract<CanaryVerdict, { kind: "healthy" | "failed" }> | { kind: "pending" } {
   if (!attempt.ok) return { kind: "failed", reason: attempt.message };
   const expected = attempt.pendingVersion ?? targetVersion;
   // Nothing to compare against: the host took the call and named no version.
@@ -144,7 +140,7 @@ export function judgeCanary(
   return { kind: "pending" };
 }
 
-export type WaitForCanaryArgs = {
+type WaitForCanaryArgs = {
   attempt: MachineUpdateAttempt;
   targetVersion: string | null;
   /** Calls back with the canary's view on every change; returns the unsubscribe. */
@@ -218,6 +214,10 @@ export function waitForCanaryHealthy(args: WaitForCanaryArgs): Promise<CanaryVer
   });
 }
 
+async function sendAll<T extends CanaryCandidate>(machines: readonly T[], update: (machine: T) => Promise<MachineUpdateAttempt>): Promise<Sent<T>> {
+  return await Promise.all(machines.map(async (machine) => ({ machine, attempt: await update(machine) })));
+}
+
 /**
  * Updates `machines`. One machine: sent at once, as before. Two or more: the
  * lowest-impact one goes first (`selectCanaryMachine`); the rest are sent in
@@ -230,57 +230,48 @@ export async function runCanaryFleetUpdate<T extends CanaryCandidate>(
   deps: CanaryFleetDeps<T>,
   options: { signal?: AbortSignal } = {},
 ): Promise<CanaryFleetResult<T>> {
-  if (machines.length <= 1) {
-    const results = await Promise.all(machines.map(async (machine) => ({ machine, attempt: await deps.update(machine) })));
-    return { outcome: "single", canary: null, results, untouched: [], reason: null };
-  }
-  const canary = selectCanaryMachine(machines)!;
+  const canary = machines.length > 1 ? selectCanaryMachine(machines) : null;
+  if (!canary) return { outcome: "single", results: await sendAll(machines, deps.update) };
   const rest = machines.filter((machine) => machine !== canary);
   const signal = options.signal ?? new AbortController().signal;
-  const stop = (outcome: CanaryFleetOutcome, reason: string | null, results: CanaryFleetResult<T>["results"]): CanaryFleetResult<T> => {
-    deps.onPhase?.("done", canary, rest);
-    return { outcome, canary, results, untouched: rest, reason };
-  };
 
-  deps.onPhase?.("updating", canary, rest);
-  let attempt: MachineUpdateAttempt;
-  try {
-    attempt = await deps.update(canary);
-  } catch (error) {
-    deps.onPhase?.("done", canary, rest);
-    throw error;
+  const step = await (async (): Promise<{ attempt: MachineUpdateAttempt; verdict: CanaryVerdict }> => {
+    deps.onPhase?.("updating", canary, rest);
+    try {
+      const attempt = await deps.update(canary);
+      if (!attempt.ok) return { attempt, verdict: { kind: "failed", reason: attempt.message } };
+      if (signal.aborted) return { attempt, verdict: { kind: "cancelled" } };
+      deps.onPhase?.("verifying", canary, rest);
+      const verdict = await deps.waitForHealthy(canary, attempt, signal);
+      // Cancelled while a healthy verdict was landing: the rest still waits.
+      return { attempt, verdict: verdict.kind === "healthy" && signal.aborted ? { kind: "cancelled" } : verdict };
+    } finally {
+      // Every way out of the canary step ends the wait, before the rest is sent.
+      deps.onPhase?.("done", canary, rest);
+    }
+  })();
+  const results: Sent<T> = [{ machine: canary, attempt: step.attempt }];
+  switch (step.verdict.kind) {
+    case "healthy":
+      return { outcome: "completed", canary, results: [...results, ...await sendAll(rest, deps.update)], untouched: [] };
+    case "cancelled":
+      return { outcome: "cancelled", canary, results, untouched: rest };
+    case "failed":
+      return { outcome: "canary_failed", canary, results, untouched: rest, reason: step.verdict.reason };
+    case "timeout":
+      return { outcome: "canary_timeout", canary, results, untouched: rest, reason: step.verdict.reason };
   }
-  const canaryResult = [{ machine: canary, attempt }];
-  if (!attempt.ok) return stop("canary_failed", attempt.message, canaryResult);
-  if (signal.aborted) return stop("cancelled", null, canaryResult);
-
-  deps.onPhase?.("verifying", canary, rest);
-  let verdict: CanaryVerdict;
-  try {
-    verdict = await deps.waitForHealthy(canary, attempt, signal);
-  } catch (error) {
-    deps.onPhase?.("done", canary, rest);
-    throw error;
-  }
-  if (verdict.kind === "cancelled") return stop("cancelled", null, canaryResult);
-  if (verdict.kind === "failed") return stop("canary_failed", verdict.reason, canaryResult);
-  if (verdict.kind === "timeout") return stop("canary_timeout", verdict.reason, canaryResult);
-  // Cancelled while the verdict was landing: the rest still waits.
-  if (signal.aborted) return stop("cancelled", null, canaryResult);
-
-  deps.onPhase?.("done", canary, rest);
-  const restResults = await Promise.all(rest.map(async (machine) => ({ machine, attempt: await deps.update(machine) })));
-  return { outcome: "completed", canary, results: [...canaryResult, ...restResults], untouched: [], reason: null };
 }
 
 /**
  * "Update remaining anyway" after the canary stopped the rollout: only the
- * machines it left untouched are sent, in parallel. The canary is not sent
- * again; "Try again" does that.
+ * machines it left untouched (and `canSend` still allows) are sent, in
+ * parallel. The canary is not sent again; "Try again" does that.
  */
 export async function continueAfterCanaryFailure<T extends CanaryCandidate>(
-  stopped: Pick<CanaryFleetResult<T>, "untouched">,
-  deps: Pick<CanaryFleetDeps<T>, "update">,
-): Promise<Array<{ machine: T; attempt: MachineUpdateAttempt }>> {
-  return await Promise.all(stopped.untouched.map(async (machine) => ({ machine, attempt: await deps.update(machine) })));
+  stopped: Pick<StoppedCanaryFleetResult<T>, "untouched">,
+  deps: Pick<CanaryFleetDeps<T>, "update"> & { canSend?: (machine: T) => boolean },
+): Promise<Sent<T>> {
+  const canSend = deps.canSend ?? (() => true);
+  return await sendAll(stopped.untouched.filter(canSend), deps.update);
 }

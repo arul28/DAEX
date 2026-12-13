@@ -220,22 +220,21 @@ function MachineUpdateRow({
     }
     // Canary-first "Update all": the canary's step, or the canary this one waits for.
     const canary = machineCanaryLine(updates, machine.machineId);
-    if (canary) {
-      status = { ok: true, message: canary.text };
-      if (canary.role === "waiting") {
-        action = (
-          <button
-            type="button"
-            className="ade-modern-btn"
-            data-size="sm"
-            aria-label={`Cancel the updates waiting for ${canary.canaryName}`}
-            title={`Don't update the computers waiting for ${canary.canaryName}; its own update carries on`}
-            onClick={() => cancelCanaryRollout(canary.canaryId)}
-          >
-            Cancel
-          </button>
-        );
-      }
+    if (canary) status = { ok: true, message: canary.text };
+    if (canary?.waitingFor) {
+      const { canaryId, cancelLabel } = canary.waitingFor;
+      action = (
+        <button
+          type="button"
+          className="ade-modern-btn"
+          data-size="sm"
+          aria-label={cancelLabel}
+          title={cancelLabel}
+          onClick={() => cancelCanaryRollout(canaryId)}
+        >
+          Cancel
+        </button>
+      );
     }
   }
   if (!action) {

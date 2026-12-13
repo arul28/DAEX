@@ -66,6 +66,7 @@ import {
 } from "./remoteTargetListStyles";
 import { adeCloudMachineLabel, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../shared/brand";
+import { cancelCanaryRollout, type MachineCanaryLine } from "./machineUpdates";
 
 const CONNECTING_STALE_MS = 20_000;
 
@@ -188,7 +189,7 @@ type SavedMachineRowProps = {
    * Canary-first "Update all": this machine is the canary (its step), or waits
    * for one (with Cancel for every machine still waiting).
    */
-  canaryLine?: { text: string; onCancel?: () => void; cancelLabel?: string } | null;
+  canaryLine?: MachineCanaryLine | null;
   hostKeyTrust: RemoteRuntimeSshHostKeyTrustStatus | null;
   trustingHostKey: boolean;
   onConnect: (targetId: string) => void;
@@ -503,12 +504,12 @@ export function SavedMachineRow({
             </div>
           </div>
           <div className="ade-cx-row-actions" style={{ alignItems: "center", gap: 2 }}>
-            {canaryLine?.onCancel ? (
+            {canaryLine?.waitingFor ? (
               <button
                 type="button"
-                aria-label={canaryLine.cancelLabel}
-                title={canaryLine.cancelLabel}
-                onClick={canaryLine.onCancel}
+                aria-label={canaryLine.waitingFor.cancelLabel}
+                title={canaryLine.waitingFor.cancelLabel}
+                onClick={() => cancelCanaryRollout(canaryLine.waitingFor!.canaryId)}
                 style={{ ...outlineButton({ height: 28, padding: "0 11px", fontSize: 11.5 }), marginRight: 4 }}
               >
                 Cancel

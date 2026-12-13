@@ -11,6 +11,7 @@ export type CanaryStoppedChoice = "retry" | "remaining" | "restart_only" | null;
  * dialog adds "Restart this computer only" (`restartLabel`).
  */
 export function askAfterCanaryStopped(args: {
+  canaryId: string;
   canaryName: string;
   untouchedCount: number;
   reason: string | null;
@@ -26,6 +27,8 @@ export function askAfterCanaryStopped(args: {
       resolve(choice);
       close();
     };
+    // Keyed per canary: two rollouts stopped at once each keep their own
+    // question (a shared key would drop the first and hang its rollout).
     const left = `${counted(args.untouchedCount, "other computer was", "other computers were")} left untouched.`;
     openDialog((close) => {
       const actions: DialogAction[] = [
@@ -51,6 +54,6 @@ export function askAfterCanaryStopped(args: {
           actions={actions}
         />
       );
-    }, { key: "canary-fleet-stopped" });
+    }, { key: `canary-fleet-stopped:${args.canaryId}` });
   });
 }

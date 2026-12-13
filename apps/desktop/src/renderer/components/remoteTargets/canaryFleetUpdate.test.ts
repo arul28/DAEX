@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateImpact } from "../../../shared/types";
 import {
   continueAfterCanaryFailure,
+  isStoppedByCanary,
   runCanaryFleetUpdate,
   waitForCanaryHealthy,
   type CanaryCandidate,
   type CanaryFleetDeps,
+  type CanaryFleetResult,
   type CanaryVerdict,
   type CanaryView,
 } from "./canaryFleetUpdate";
@@ -19,10 +21,16 @@ const T0 = 1_000_000;
 function impact(chats: number, terminals = 0): UpdateImpact {
   return {
     checked: true,
-    chats: Array.from({ length: chats }, (_, index) => ({ id: `c${index}`, title: "chat" })) as unknown as UpdateImpact["chats"],
+    chats: Array.from({ length: chats }, (_, index) => ({ sessionId: `c${index}`, title: "chat", projectName: "p" })),
     cliSessions: 0,
     terminals,
   };
+}
+
+/** A run of two or more machines, which always names its canary and what it left untouched. */
+function fleetRun(result: CanaryFleetResult<CanaryCandidate>) {
+  if (result.outcome === "single") throw new Error("expected a canary-first run");
+  return { ...result, untouchedIds: result.untouched.map((entry) => entry.id) };
 }
 
 function machine(id: string, extra: Partial<CanaryCandidate> = {}): CanaryCandidate {
@@ -72,7 +80,7 @@ describe("runCanaryFleetUpdate", () => {
     const idle = machine("idle", { impact: impact(0) });
     const unknown = machine("unknown");
     const { deps, sent, waitedOn } = fleet();
-    const result = await runCanaryFleetUpdate([busy, unknown, idle], deps);
+    const result = fleetRun(await runCanaryFleetUpdate([busy, unknown, idle], deps));
     expect(result.outcome).toBe("completed");
     expect(result.canary?.id).toBe("idle");
     expect(waitedOn).toEqual(["idle"]);
@@ -83,11 +91,11 @@ describe("runCanaryFleetUpdate", () => {
 
   it("stops before touching the rest when the canary's update call fails", async () => {
     const { deps, sent, waitedOn } = fleet({ attemptFor: (target) => (target.id === "a" ? failedAttempt() : sentAttempt()) });
-    const result = await runCanaryFleetUpdate([machine("a"), machine("b"), machine("c")], deps);
+    const result = fleetRun(await runCanaryFleetUpdate([machine("a"), machine("b"), machine("c")], deps));
     expect(result.outcome).toBe("canary_failed");
     expect(sent).toEqual(["a"]);
     expect(waitedOn).toEqual([]);
-    expect(result.untouched.map((m) => m.id)).toEqual(["b", "c"]);
+    expect(result.untouchedIds).toEqual(["b", "c"]);
   });
 
   it.each([
@@ -95,10 +103,10 @@ describe("runCanaryFleetUpdate", () => {
     ["timed out", { kind: "timeout", reason: "Not back" } as CanaryVerdict, "canary_timeout"],
   ])("stops before touching the rest when the canary %s", async (_label, verdict, outcome) => {
     const { deps, sent } = fleet({ verdict });
-    const result = await runCanaryFleetUpdate([machine("a"), machine("b")], deps);
+    const result = fleetRun(await runCanaryFleetUpdate([machine("a"), machine("b")], deps));
     expect(result.outcome).toBe(outcome);
     expect(sent).toEqual(["a"]);
-    expect(result.untouched.map((m) => m.id)).toEqual(["b"]);
+    expect(result.untouchedIds).toEqual(["b"]);
   });
 
   it("cancelling while the canary is in flight keeps the rest from starting", async () => {
@@ -109,19 +117,20 @@ describe("runCanaryFleetUpdate", () => {
         controller.abort();
       }),
     });
-    const result = await runCanaryFleetUpdate([machine("a"), machine("b"), machine("c")], deps, { signal: controller.signal });
+    const result = fleetRun(await runCanaryFleetUpdate([machine("a"), machine("b"), machine("c")], deps, { signal: controller.signal }));
     expect(result.outcome).toBe("cancelled");
     expect(sent).toEqual(["a"]);
-    expect(result.untouched.map((m) => m.id)).toEqual(["b", "c"]);
+    expect(result.untouchedIds).toEqual(["b", "c"]);
   });
 
-  it("continueAfterCanaryFailure sends only the untouched machines, never the canary again", async () => {
+  it("continueAfterCanaryFailure sends only the untouched machines it may still send, never the canary again", async () => {
     const { deps, sent } = fleet({ verdict: { kind: "failed", reason: "rolled back" } });
     const stopped = await runCanaryFleetUpdate([machine("a"), machine("b"), machine("c")], deps);
+    if (!isStoppedByCanary(stopped)) throw new Error("expected the canary to stop the run");
     sent.length = 0;
-    const rest = await continueAfterCanaryFailure(stopped, deps);
-    expect(new Set(sent)).toEqual(new Set(["b", "c"]));
-    expect(rest.map((entry) => entry.machine.id).sort()).toEqual(["b", "c"]);
+    // "c" started updating from elsewhere meanwhile: it is not sent twice.
+    await continueAfterCanaryFailure(stopped, { ...deps, canSend: (target) => target.id !== "c" });
+    expect(sent).toEqual(["b"]);
   });
 });
 
