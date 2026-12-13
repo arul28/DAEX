@@ -15,6 +15,9 @@ import {
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { DEFAULT_ADE_RELEASE_REPO, releaseTagForVersion } from "../../lib/releaseAssets";
 import { isMachineAdeHome, resolveMachineAdeDir } from "../projects/machineLayout";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { isGateExemptVersion } from "../../../../desktop/src/shared/clientUpdateGate";
+import { normalizeAppPackageChannel } from "../../../../desktop/src/shared/packageChannel";
 
 /**
  * Machine-level update policy stored at `<ADE_HOME>/update-policy.json`
@@ -563,6 +566,43 @@ export function recordLastKnownGoodVersion(args: {
   });
 }
 
+/** Builds and machines the closed-app Brain may install updates on (never DAEX Cloud, dev or a disabled apply). */
+export function isBrainQuietAutoUpdateEligible(
+  currentVersion: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!currentVersion.trim() || isGateExemptVersion(currentVersion)) return false;
+  if (isAdeCloudComputer(env)) return false;
+  if (normalizeAppPackageChannel(env.ADE_PACKAGE_CHANNEL) !== "stable") return false;
+  if (env.ADE_DISABLE_AUTO_UPDATE_APPLY === "1") return false;
+  return true;
+}
+
+/**
+ * True on the real machine home when no desktop app data folder exists (a
+ * headless box that never installed the desktop): there is no `ade-state.json`
+ * to read, so the machine has the product defaults. False for an isolated or
+ * test home, which never acts for the machine.
+ */
+export function isMachineHomeWithoutDesktopState(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (env.ADE_DESKTOP_USER_DATA_PATH?.trim()) return false;
+  if (env.VITEST || env.NODE_ENV === "test") return false;
+  if (!isMachineAdeHome(resolveMachineAdeDir(env))) return false;
+  // Only a folder confirmed absent: one that cannot be checked (permissions,
+  // a disk error) may hold a saved opt-out, so it is not "no desktop".
+  return desktopUserDataCandidates(env, platform).every((dir) => {
+    try {
+      fs.statSync(dir);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  });
+}
+
 /**
  * Resolves the desktop app's `ade-state.json` path only when safe to touch:
  * - explicitly named via `ADE_DESKTOP_USER_DATA_PATH`, or
@@ -580,25 +620,26 @@ export function resolveDesktopGlobalStatePath(
   if (env.VITEST || env.NODE_ENV === "test") return null;
   const adeDir = resolveMachineAdeDir(env);
   if (!isMachineAdeHome(adeDir)) return null;
-  const home = os.homedir();
-  const candidates: string[] = [];
-  if (platform === "darwin") {
-    candidates.push(path.join(home, "Library", "Application Support", "ADE"));
-  } else if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || path.join(home, "AppData", "Roaming");
-    candidates.push(path.join(appData, "ADE"));
-  } else {
-    const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
-    candidates.push(path.join(configHome, "ADE"), path.join(configHome, "ade-desktop"));
-  }
-  for (const dir of candidates) {
+  for (const dir of desktopUserDataCandidates(env, platform)) {
     try {
       if (fs.statSync(dir).isDirectory()) return path.join(dir, "ade-state.json");
     } catch {
-      // Directory does not exist on this host.
+      // Not there (or not readable: `isMachineHomeWithoutDesktopState` tells the two apart).
     }
   }
   return null;
+}
+
+/** Where the desktop app keeps its data on this platform, in lookup order. */
+function desktopUserDataCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const home = os.homedir();
+  if (platform === "darwin") return [path.join(home, "Library", "Application Support", "ADE")];
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim() || path.join(home, "AppData", "Roaming");
+    return [path.join(appData, "ADE")];
+  }
+  const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
+  return [path.join(configHome, "ADE"), path.join(configHome, "ade-desktop")];
 }
 
 function readLegacyDesktopWentBackFrom(
