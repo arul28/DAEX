@@ -223,6 +223,8 @@ const COMMAND_PREFIX_KEYWORDS = new Set([
 const SEGMENT_SEPARATORS = new Set([";", "|", "&", ")"]);
 /** Directories one command may be in before the check stops tracking and asks instead. */
 const MAX_TRACKED_CWDS = 16;
+/** Letters in a short-flag cluster (`-xvf`) past which an attached path value is refused, not split. */
+const MAX_FLAG_CLUSTER_LETTERS = 32;
 /** PowerShell and cmd spellings of `cd`/`pushd`/`popd`. Not in bash, where `sl` is Sapling's CLI. */
 const WINDOWS_CHANGE_DIRECTORY_COMMANDS = new Set(["chdir", "set-location", "sl"]);
 const WINDOWS_PUSH_DIRECTORY_COMMANDS = new Set(["push-location"]);
@@ -665,7 +667,11 @@ function commandTextStaysWithinRootInDialect(
       // Short flags with attached path values (`-C../outside`, `-f/etc/passwd`,
       // PowerShell's `-Path:..\..\x`). Where the flag ends is not knowable
       // (`-fC:\x` is `-f` + `C:\x`), so every split after the first letter is read.
+      // Only a word with a path character can yield a path value (see flagValueMayNamePath).
+      if (!/[/\\~:]|\.\./.test(word)) continue;
       const flagLetters = /^-([A-Za-z]+)/.exec(word)?.[1].length ?? 0;
+      // No real flag cluster is this long; reading every split of one costs O(n²).
+      if (flagLetters > MAX_FLAG_CLUSTER_LETTERS) return false;
       for (let k = 1; k <= Math.max(flagLetters, 1); k += 1) {
         const value = word.slice(1 + k).replace(/^:/, "");
         if (!flagValueMayNamePath(value)) continue;
