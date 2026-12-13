@@ -5656,15 +5656,22 @@ export function createMultiProjectRpcRequestHandler(
       }
       // The CLI's lookup of the folder it runs in: a folder no person added is
       // refused, never registered (`daex projects add` is the explicit way).
+      // One the person added before an upgrade, whose list stayed under the
+      // home's other name, comes back as it was registered.
+      let registration = readProjectRegistrationIntent(params);
       if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.invalidRequest,
-          `${rootPath} is not a ${BRAND.NAME} project on this computer.`,
-          { code: PROJECT_NOT_REGISTERED_CODE, rootPath },
-        );
+        const stranded = projectRegistry.findInSiblingHomeRegistry(rootPath);
+        if (!stranded) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidRequest,
+            `${rootPath} is not a ${BRAND.NAME} project on this computer.`,
+            { code: PROJECT_NOT_REGISTERED_CODE, rootPath },
+          );
+        }
+        registration = stranded;
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = withRequestedDisplayName(projectRegistry.add(rootPath, registration), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other

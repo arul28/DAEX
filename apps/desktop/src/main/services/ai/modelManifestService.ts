@@ -15,7 +15,7 @@
 
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   MODEL_MANIFEST_REMOTE_URL,
   modelManifestUpdatedAtMs,
@@ -32,7 +32,13 @@ const POLL_INTERVAL_MS = 10 * 60_000;
 const PICKER_STALE_MS = 3 * 60_000;
 /** After a failed fetch, wait this long before trying again. */
 const RETRY_BACKOFF_MS = 5 * 60_000;
-const cacheFilePath = (): string => join(resolveDefaultAdeHome(null, homedir()), "model-manifest.json");
+// This install's home (`ADE_HOME` when set), never the default `~/.daex` on
+// its own: written there beside a home still on `~/.ade`, the file made a
+// stray `.daex` that a later start read as the home.
+const cacheFilePath = (): string => {
+  const explicit = process.env.ADE_HOME?.trim();
+  return join(explicit ? resolve(explicit) : resolveDefaultAdeHome(null, homedir()), "model-manifest.json");
+};
 
 type CachedManifest = { fetchedAtMs: number; etag: string | null; manifest: unknown };
 
@@ -111,7 +117,7 @@ async function loadCachedManifest(): Promise<void> {
 async function persistManifest(manifest: unknown): Promise<void> {
   try {
     const cacheFile = cacheFilePath();
-    await mkdir(resolveDefaultAdeHome(null, homedir()), { recursive: true });
+    await mkdir(dirname(cacheFile), { recursive: true });
     const tempFile = `${cacheFile}.${process.pid}.tmp`;
     const payload: CachedManifest = { fetchedAtMs: lastCheckedAtMs, etag, manifest };
     await writeFile(tempFile, JSON.stringify(payload), "utf-8");

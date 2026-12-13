@@ -382,7 +382,15 @@ Renderer components are under `renderer/components/`.
   `project_not_registered`, registering nothing. The CLI prints how to add it
   and never retries on an in-process brain. With `--socket` and an inherited
   `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
-  warns which one it uses.
+  warns which one it uses. A folder listed in the `projects.json` under the
+  home's other name (`~/.ade` beside a real `~/.daex`, left by a move that
+  failed on Windows) is registered as it was listed there
+  (`findInSiblingHomeRegistry`); that file is only read.
+- **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
+  every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
+  installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
+  `projects.json` (`chooseMachineHomeDirName`). The model manifest cache is
+  written in `ADE_HOME`, so it no longer makes a stray `~/.daex`.
 - **Project ids** hash the folder as this machine resolves it. When that
   differs from the stored id, the stored id becomes an alias in
   `project-aliases.json`.

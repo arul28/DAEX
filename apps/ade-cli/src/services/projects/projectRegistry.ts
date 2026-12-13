@@ -35,7 +35,7 @@ import {
 } from "./projectRegistryJournal";
 import { assertDevTestMachineMayOpenProject } from "../sync/devTestMachine";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { currentProjectAdeDir, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, currentProjectAdeDir, isRealDirectory, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
 export type ProjectId = string;
 
@@ -222,6 +222,14 @@ function ensureProjectAdeDir(rootPath: string): void {
  * stale a root's normalization can get when the disk under it changes.
  */
 const REGISTRY_READ_CACHE_MS = 5_000;
+
+/** A machine home's name and the other name of the same home (`findInSiblingHomeRegistry`). */
+const SIBLING_HOME_NAMES = new Map<string, string>([
+  [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
+  [LEGACY_ADE_DIR_NAME, ADE_DIR_NAME],
+  [ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME],
+  [LEGACY_ADE_ALPHA_HOME_NAME, ADE_ALPHA_HOME_NAME],
+]);
 
 function cloneRegistryFile(file: ProjectRegistryFile): ProjectRegistryFile {
   return { version: 2, projects: file.projects.map((project) => ({ ...project })) };
@@ -472,6 +480,39 @@ export class ProjectRegistry {
   findByRootPath(rootPath: string): ProjectRecord | null {
     const normalized = normalizeRoot(rootPath);
     return this.list().find((record) => record.rootPath === normalized) ?? null;
+  }
+
+  /**
+   * How `rootPath` was registered in the list under this home's other name
+   * (`~/.ade` beside `~/.daex`, or the Alpha pair), when both are real
+   * folders: a move that failed (Windows: a file open inside) left the
+   * person's list in one while a build since read and wrote the other. Null
+   * when the folder is in neither, so a folder no person added stays refused.
+   * Read only: that file is never changed.
+   */
+  findInSiblingHomeRegistry(rootPath: string): ProjectRegistrationIntent | null {
+    const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
+    if (!sibling) return null;
+    const siblingDir = path.join(path.dirname(this.layout.adeDir), sibling);
+    if (!isRealDirectory(this.layout.adeDir) || !isRealDirectory(siblingDir)) return null;
+    let records: unknown;
+    try {
+      records = (JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as { projects?: unknown }).projects;
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(records)) return null;
+    const normalized = normalizeRoot(rootPath);
+    if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) return null;
+    for (const value of records) {
+      const stored = value && typeof value === "object" ? value as Record<string, unknown> : null;
+      if (typeof stored?.rootPath !== "string" || normalizeRoot(stored.rootPath) !== normalized) continue;
+      return {
+        catalogVisibility: stored.catalogVisibility === "recent" ? "recent" : "system",
+        registrationSource: isProjectRegistrationSource(stored.registrationSource) ? stored.registrationSource : "runtime-auto",
+      };
+    }
+    return null;
   }
 
   /**

@@ -39,6 +39,29 @@ describe("ProjectRegistry", () => {
     spawnSyncMock.mockReturnValue({ status: 1, stdout: "" });
   });
 
+  it("finds a project the person added in the list a failed home move stranded under the other name, and no other folder", () => {
+    const root = makeTempRoot();
+    const added = path.join(root, "added");
+    const never = path.join(root, "never-added");
+    fs.mkdirSync(added);
+    fs.mkdirSync(never);
+    const legacyHome = path.join(root, ".ade");
+    const currentHome = path.join(root, ".daex");
+    fs.mkdirSync(legacyHome);
+    fs.mkdirSync(currentHome);
+    const legacy = new ProjectRegistry({ adeDir: legacyHome, projectsPath: path.join(legacyHome, "projects.json") } as any);
+    legacy.add(added, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    const current = new ProjectRegistry({ adeDir: currentHome, projectsPath: path.join(currentHome, "projects.json") } as any);
+
+    expect(current.findByRootPath(added)).toBeNull();
+    expect(current.findInSiblingHomeRegistry(added)).toEqual({ catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    expect(current.findInSiblingHomeRegistry(never)).toBeNull();
+    // Once `.ade` is the link to `.daex` there is one list, not two.
+    fs.rmSync(legacyHome, { recursive: true });
+    createTestDirectoryLink(currentHome, legacyHome);
+    expect(current.findInSiblingHomeRegistry(added)).toBeNull();
+  });
+
   it.each([
     ["folder", "brain", false],
     ["database", "brain", false],
