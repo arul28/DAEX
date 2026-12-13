@@ -202,6 +202,8 @@ import { runXcodebuildTests } from "./appleTestRun";
 import { createExpoPreviewService, resolveExpoAppDir, type ExpoPreviewService } from "../expo/expoPreviewService";
 import { phoneSendReady, phoneSendRefusal, type PhonePreviewFacts } from "../expo/expoPhoneSend";
 import { runAppleLocalRelease } from "../apple/appleLocalRelease";
+import { lookupAscAppRecord } from "../appStoreConnect/ascAppRecordLookup";
+import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import {
@@ -6102,6 +6104,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Agents need a file they can read; the data URL alone forces them to
     // shuttle megabytes of base64 through the transcript.
     const cacheDirectory = path.join(resolveLaneAdeDir(root), ...SCREENSHOT_CACHE_SEGMENTS);
+    if (!requestedOutPath) ignoreCacheFolder(resolveLaneAdeDir(root));
     const filePath = requestedOutPath
       ? path.resolve(root, requestedOutPath)
       : path.join(cacheDirectory, `shot-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
@@ -7294,6 +7297,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const root = await resolveScopedRootForSession({ laneId: frameArgs.laneId }, runtime);
     const requestedOutPath = frameArgs.outPath?.trim();
     const cacheDirectory = path.join(resolveLaneAdeDir(root), ...FRAME_CACHE_SEGMENTS);
+    if (!requestedOutPath) ignoreCacheFolder(resolveLaneAdeDir(root));
     const filePath = requestedOutPath
       ? path.resolve(root, requestedOutPath)
       : path.join(cacheDirectory, `frame-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
@@ -9761,6 +9765,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
         run: (command, commandArgs, options) => run(command, commandArgs, options),
         readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
+        lookupAppRecord: (credential, bundleId, signal) => lookupAscAppRecord(credential, bundleId, signal ? { signal } : {}),
       });
     },
 

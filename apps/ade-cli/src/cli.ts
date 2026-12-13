@@ -343,6 +343,7 @@ import {
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { assertWordNamesFolder } from "./cliStrayWords";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
@@ -1267,6 +1268,8 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-wait-element"
+  | "expo-servers"
   | "apple-release"
   | "apple-lease"
   | "apple-install"
@@ -7644,6 +7647,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
+ * the output switch, and a word after it is a stray argument the verb refuses
+ * (exit 2), never text that silently flips the output to JSON.
+ */
+const APPLE_OUTPUT_ONLY_TEXT_VERBS: ReadonlySet<string> = new Set([
+  "plan", "test", "release", "share", "status", "preview", "preview-render", "run", "build", "stop", "start",
+  "launch", "relaunch", "runtimes", "devices", "logs", "screenshot", "proof", "snapshot", "record",
+]);
+function outputOnlyTextCommand(command: readonly string[]): boolean {
+  const family = command[0]?.toLowerCase() ?? "";
+  if (family === "expo") return true;
+  if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
+  const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
+  return APPLE_OUTPUT_ONLY_TEXT_VERBS.has(verb);
+}
+
 function isCommandTextValue(
   argv: string[],
   index: number,
@@ -7653,6 +7673,7 @@ function isCommandTextValue(
   const token = argv[index];
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
+  if (outputOnlyTextCommand(command)) return false;
   const next = argv[index + 1];
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
@@ -18824,6 +18845,12 @@ function iosSimulatorErrorHint(
   if (message.includes(APPLE_DEVICE_ALREADY_RECORDING_CODE)) {
     return "Another lane is recording this device — stop it there with: daex apple record-stop --lane <lane named above>";
   }
+  // Off a Mac there is nothing to install a runtime into: the message already names the routes that work.
+  if (message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE) && process.platform !== "darwin") {
+    return subcommand === "test" || subcommand === "tests"
+      ? `For tests: ${BRAND.CLI} apple plan test --ask picks a Mac on your ${BRAND.NAME} network or the ${BRAND.CLOUD_NAME} iPhone.`
+      : null;
+  }
   if (message.includes(APPLE_RUNTIME_NOT_INSTALLED_CODE) || message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE)) {
     return "See runtimes: daex apple runtimes · install one (a large download; ask the person first): daex apple runtimes install [--version <v>]";
   }
@@ -19187,6 +19214,11 @@ function buildIosSimulatorPlan(
     || (["expo", "expo-preview"].includes(sub) && args.some((token) => token === "--phone" || token === "--physical" || token === "--on-phone"));
   const rootArgs = (): JsonObject =>
     iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder, publishingVerb);
+  // A plain stray word that names no folder here is the answer (exit 2), not a path for another computer.
+  const checkFolderWord = (command: string, word: string, projectRoot: string | null = null): void => {
+    if (targetMachine) return;
+    assertWordNamesFolder(command, word, { projectRoot: projectRoot ?? globalProjectRoot, createUsageError: (message) => new CliUsageError(message) });
+  };
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
@@ -19257,7 +19289,7 @@ function buildIosSimulatorPlan(
   const appleShareHelperPlan = tryBuildAppleSharePlan(
     sub,
     args,
-    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message) },
+    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message), checkFolderWord },
     {
       shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp"),
       shareRevokeMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareRevoke"),
@@ -19326,6 +19358,12 @@ function buildIosSimulatorPlan(
     if (strict.values.path && strict.positional) {
       throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
     }
+    if (strict.positional && !targetMachine) {
+      assertWordNamesFolder("expo preview", strict.positional, {
+        projectRoot: strict.values.projectRoot ?? globalProjectRoot,
+        createUsageError: (message) => new CliUsageError(message),
+      });
+    }
     const appFolder = strict.values.path ?? strict.positional;
     const expoGo = strict.flags.expoGo === true;
     const build = strict.flags.build === true;
@@ -19382,13 +19420,13 @@ function buildIosSimulatorPlan(
   }
   if (sub === "expo-status") {
     assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
-    return iosAction("Expo Metro servers", "expoPreviewStatus");
+    return { ...iosAction("Expo Metro servers", "expoPreviewStatus"), formatter: "expo-servers" as const };
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
     assertStrictAppleVerbArgs("expo stop", "expo", args, { values: {}, booleans: { "--all": "all", "--here": "here" } }, "none");
     const all = readFlag(args, ["--all"]);
-    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+    return { ...iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {}), formatter: "expo-servers" as const };
   }
   if (sub === "expo-skills") {
     // Its own `--text`: the generic table cut the skill names.
@@ -19731,15 +19769,23 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
+    // Its own words first (a missing --source is exit 2), then whether this computer can render.
+    const sourceFilePath = requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath");
+    // Xcode draws SwiftUI previews, so off a Mac this names the places that can.
+    if (process.platform !== "darwin" && !targetMachine) {
+      throw new CliToolError(
+        `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
+          + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
+          + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
+        { verb: sub },
+      );
+    }
     return {
       // A render that did not happen (Xcode not ready, no preview image) exits 1.
       exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
       ...iosAction("iOS simulator preview render", "renderPreview", {
       ...rootArgs(),
-      sourceFilePath: requireValue(
-        readValue(args, ["--source", "--file"]),
-        "sourceFilePath",
-      ),
+      sourceFilePath,
       previewDefinitionIndexInFile: readNumberOption(
         args,
         ["--index"],
@@ -20372,12 +20418,16 @@ function buildIosSimulatorPlan(
     }
     // A miss (`ok: false`: it never appeared, or never went) exits 1, so
     // `wait-for-element … && tap-element …` stops there.
+    const contains = !exact && query && typeof query.text === "string" ? query.text : null;
     return {
       ...iosAction("iOS simulator wait for element", "waitForElement", {
         ...target,
         ...(timeoutMs == null ? {} : { timeoutMs }),
         ...(gone ? { state: "gone" } : {}),
       }),
+      formatter: "apple-wait-element" as const,
+      // The text a loose `--text` looked for, so the answer says it was found inside a longer one.
+      ...(contains ? { shapeResult: (values: Record<string, unknown>) => ({ ...(unwrapActionEnvelope(values.result) as JsonObject), containsText: contains }) } : {}),
       exitCodeFromResult: appleElementMissExitCode,
     };
   }
@@ -20447,6 +20497,19 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "test" || sub === "tests") {
+    // Every word is a known flag or its value: `--onyl Foo` or a stray word
+    // stops here with a did-you-mean (exit 2), before any build starts.
+    assertStrictAppleVerbArgs("apple test", "apple", args, {
+      repeatable: new Set([...GENERIC_OBJECT_ARG_KEYS, "only", "skip"]),
+      values: {
+        ...GENERIC_OBJECT_ARG_FLAGS,
+        "--target": "target", "--scheme": "scheme",
+        "--project": "project", "--xcodeproj": "project", "--workspace": "project",
+        "--test-plan": "testPlan", "--only": "only", "--only-testing": "only", "--skip": "skip", "--skip-testing": "skip",
+        "--timeout-ms": "timeoutMs", "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: { "--build-only": "buildOnly", "--build-for-testing": "buildOnly" },
+    }, "none");
     // Each value is read ONCE: `readValue` consumes the flag from `args`.
     const readList = (names: string[]): string[] =>
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
@@ -20465,7 +20528,10 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: "Apple tests",
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
-      progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes.",
+      // Off a Mac with no other Mac named, the brain answers with the routes that work; nothing builds here.
+      ...(process.platform === "darwin" || targetMachine
+        ? { progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes." }
+        : {}),
       formatter: "apple-tests" as const,
       // A failed, timed-out or empty run (no test matched --only) exits 1.
       exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { passed?: unknown } | null)?.passed === true ? 0 : 1,
@@ -20502,6 +20568,8 @@ function buildIosSimulatorPlan(
     const releaseArgs = parseAppleReleaseFlags(args, {
       targetMachine,
       createUsageError: (message) => new CliUsageError(message),
+      // The command's own --project-root names the base folder, once read into `scopedRoot`.
+      checkFolderWord: (word) => checkFolderWord("apple release", word, asString(scopedRoot.projectRoot)),
     });
     assertAppleReleasePlatform({
       targetMachine,
@@ -47249,6 +47317,10 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "apple-wait-element":
+      return formatAppleWaitForElement(value);
+    case "expo-servers":
+      return formatExpoServers(value);
     case "expo-preview":
       return formatExpoPreviewText(value);
     case "apple-release":
@@ -50733,7 +50805,9 @@ async function runParsedCli(
     // ADE's folders: the reset is about to remove all of them.
     return await runResetCommand(plan, parsed.options);
   }
-  if (plan.kind === "execute" && plan.progressNotice) {
+  // A command sent to another machine prints nothing before that machine answers:
+  // a mistyped name must not read as work that started.
+  if (plan.kind === "execute" && plan.progressNotice && !parsed.options.machine) {
     process.stderr.write(`${plan.progressNotice}\n`);
   }
   if (
@@ -51485,9 +51559,11 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliUsageError) {
+      // A refusal that already names its fix (a did-you-mean, a help topic) says it once.
+      const namesFix = /\b(?:daex|ade) help\b|Did you mean/i.test(error.message);
       await writeProcessOutput(
         process.stderr,
-        `daex: ${error.message}\nRun 'daex help'.\n`,
+        `daex: ${error.message}\n${namesFix ? "" : "Run 'daex help'.\n"}`,
       );
       process.exitCode = 2;
       return;
@@ -51534,7 +51610,7 @@ async function main(): Promise<void> {
           }
         }
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(error.message) ? 2 : 1;
       return;
     }
     if (error instanceof CliExecutionError) {
@@ -51558,7 +51634,7 @@ async function main(): Promise<void> {
           `${JSON.stringify(error.details, null, 2)}\n`,
         );
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(`${error.message}\n${cause}`) ? 2 : 1;
       return;
     }
     await writeProcessOutput(
@@ -51568,6 +51644,47 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   }
 }
+
+/**
+ * `apple wait-for-element --text`: one line saying whether it was found, what
+ * was found and how long it took. A loose `--text` says it matched inside a
+ * longer text, and how to ask for the whole text.
+ */
+function formatAppleWaitForElement(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const match = isRecord(value.match) ? value.match : null;
+  const element = match && isRecord(match.element) ? match.element : null;
+  const name = element ? asString(element.label) ?? asString(element.value) ?? asString(element.identifier) : null;
+  const seconds = typeof value.waitedMs === "number" ? ` after ${(value.waitedMs / 1000).toFixed(1)} s` : "";
+  const contains = asString(value.containsText);
+  if (value.ok !== true) return `Not found${seconds}. ${asString(value.message) ?? ""}`.trim() + "\n";
+  if (!match) return `Gone${seconds}: it's no longer on screen.\n`;
+  const how = contains && name && name !== contains
+    ? ` ("${contains}" is inside it; add --exact to wait for exactly "${contains}")` : "";
+  const note = asString(value.message);
+  return `Found${name ? ` "${name}"` : ""}${seconds}${how}.${note ? ` ${note}` : ""}\n`;
+}
+
+/** `expo status|stop --text`: one readable line per preview server, running or just stopped. */
+function formatExpoServers(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const stopping = Array.isArray(value.stopped);
+  const servers = (stopping ? value.stopped : value.servers) as unknown;
+  const list = Array.isArray(servers) ? servers.filter(isRecord) : [];
+  if (!list.length) return stopping ? "No Expo preview was running, so nothing stopped.\n" : "No Expo preview is running.\n";
+  const lines = list.map((server) => {
+    const folder = asString(server.projectDir) ?? "?";
+    const since = asString(server.startedAt);
+    const started = since && Number.isFinite(Date.parse(since))
+      ? `, started ${new Date(since).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+    const go = server.supportsExpoGo === false ? " (needs a development build, not Expo Go)" : "";
+    return `  ${path.basename(folder) || folder}: ${asString(server.url) ?? `port ${String(server.port)}`}${started}${go}\n    ${folder}`;
+  });
+  return `${stopping ? `Stopped ${list.length} Expo preview${list.length === 1 ? "" : "s"}:` : `${list.length} Expo preview${list.length === 1 ? "" : "s"} running:`}\n${lines.join("\n")}\n`;
+}
+
+/** A `--machine` name that matches no machine is a usage mistake (exit 2), wherever the refusal came from. */
+const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matches) "/;
 
 function runMainAndExit(): void {
   void main().finally(async () => {

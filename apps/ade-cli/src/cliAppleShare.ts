@@ -17,6 +17,8 @@ export type AppleShareHelperHelpers = {
   rootArgs: () => JsonObject;
   laneId: string | null;
   createUsageError: (message: string) => Error;
+  /** Refuses a plain word that names no folder here (`share --dry-run friend`): exit 2, before any OS check. */
+  checkFolderWord?: (command: string, word: string, projectRoot?: string | null) => void;
 };
 
 export type AppleShareHelperPlan = {
@@ -170,6 +172,9 @@ export function tryBuildAppleSharePlan(
   if (positional && positionalIsIpa && values.ipaPath) throw createUsageError("apple share: pass the .ipa as an argument or with --ipa, not both.");
   if (positional && !positionalIsIpa && values.path) throw createUsageError("apple share: pass the folder as an argument or with --path, not both.");
   if (flags.forceNewLink && values.updateLink) throw createUsageError("apple share: --new makes a new link and --update reuses one; pass only one.");
+  if (positional && !positionalIsIpa) {
+    helpers.checkFolderWord?.("apple share", positional, typeof root.projectRoot === "string" ? root.projectRoot : null);
+  }
   const ipaPath = values.ipaPath ?? (positionalIsIpa ? positional : null);
   const subPath = values.path ?? (positional && !positionalIsIpa ? positional : null);
   if (ipaPath && (flags.preferCloud || flags.clean || values.scheme || values.configuration || values.xcode)) {
@@ -328,7 +333,8 @@ export function formatAppleShareRevokeText(value: unknown): string {
     "already-gone": "already gone on AppDrop",
     kept: "AppDrop did not delete it (still live)",
     "would-delete": "would be deleted",
-    "no-key": "no management key (still live)",
+    // Without the key nothing was asked of AppDrop, so whether the link still works is unknown.
+    "no-key": "no key on this computer to delete it, so it wasn't checked (open the link to see if it still works)",
   };
   const lines = items.map((item) => `  • ${String(item.shareUrl ?? item.dropId)}${item.appName ? ` (${String(item.appName)})` : ""}: ${said[String(item.remote)] ?? String(item.remote)}${item.forgotten ? "; DAEX key removed" : ""}`);
   return [...lines, ...(lines.length ? [""] : []), String(rec.note ?? "")].join("\n").trim();

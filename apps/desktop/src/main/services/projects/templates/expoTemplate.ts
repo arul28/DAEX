@@ -18,8 +18,12 @@ const EXPO_DEPENDENCIES = {
   "react-native": "0.88.2",
 } as const;
 
+/** The test tools too (`jest`, `@types/jest` from SDK 58's related packages; `jest-expo` follows the SDK), so `npm test` runs. */
 const EXPO_DEV_DEPENDENCIES = {
+  "@types/jest": "30.0.0",
   "@types/react": "~19.3.0",
+  jest: "~30.5.2",
+  "jest-expo": "~58.0.16",
   typescript: "~6.0.3",
 } as const;
 
@@ -81,6 +85,14 @@ import App from './App';
 registerRootComponent(App);
 `;
 
+/** One test, so a new app's `npm test` (and `daex apple plan test`) has something to run. */
+const APP_TEST_TSX = `import App from './App';
+
+test('the app has a home screen', () => {
+  expect(typeof App).toBe('function');
+});
+`;
+
 const APP_TSX = `import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, Text, View } from 'react-native';
 
@@ -117,7 +129,9 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
           android: "expo start --android",
           ios: "expo start --ios",
           web: "expo start --web",
+          test: "jest",
         },
+        jest: { preset: "jest-expo" },
         dependencies: EXPO_DEPENDENCIES,
         devDependencies: EXPO_DEV_DEPENDENCIES,
       }),
@@ -146,6 +160,7 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
     { path: "tsconfig.json", contents: json({ extends: "expo/tsconfig.base", compilerOptions: { strict: true } }) },
     { path: "index.ts", contents: INDEX_TS },
     { path: "App.tsx", contents: APP_TSX },
+    { path: "App.test.tsx", contents: APP_TEST_TSX },
     { path: ".gitignore", contents: GITIGNORE },
     {
       path: "README.md",

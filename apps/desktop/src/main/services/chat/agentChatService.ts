@@ -63036,23 +63036,21 @@ export function createAgentChatService(args: {
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
-    const where = childChatWhereabouts(child);
-    const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is blocked on a question and stops until it is answered. `
-        + `The person can also answer it in that chat: [Open "${childTitle}"](${where.link}).`,
-      "",
-      describePendingInputForAgent(child.session.id, { ...request, itemId }),
-      "",
-      "Answer it when the decision is yours to make. When it needs the person (money, credentials, a product call), "
-        + "ask them first, or leave it for them to answer in the subagent's chat.",
-    ].join("\n");
-    void messageSession({
+    void childChatWhereabouts(child).then((where) => messageSession({
       sessionId: parentSessionId,
       kind: "wake",
-      text,
+      text: [
+        `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is blocked on a question and stops until it is answered. `
+          + `The person can also answer it in that chat: [Open "${childTitle}"](${where.link}).`,
+        "",
+        describePendingInputForAgent(child.session.id, { ...request, itemId }),
+        "",
+        "Answer it when the decision is yours to make. When it needs the person (money, credentials, a product call), "
+          + "ask them first, or leave it for them to answer in the subagent's chat.",
+      ].join("\n"),
       // ADE wrote this, not the person: it must not clear the parent's "Needs you".
       metadata: { hostContinuation: { reason: "subagent_question" } },
-    }, { trustedSpawnCompletion: true })
+    }, { trustedSpawnCompletion: true }))
       .then(() => logger.info("agent_chat.subagent_question_relayed", {
         childSessionId: child.session.id,
         parentSessionId,
@@ -63072,21 +63070,43 @@ export function createAgentChatService(args: {
    * here from anywhere, and this computer's name as the account lists it.
    */
   let accountMachineNameForNotices: string | null = null;
-  const childChatWhereabouts = (child: ManagedChatSession): { link: string; machine: string } => {
+  /** The account's name for this computer ("Mac Studio"), kept once read. Null until then or when it can't be read. */
+  const refreshNoticeMachineName = (): Promise<string | null> => localAccountMachineName()
+    .then((name) => {
+      if (name) accountMachineNameForNotices = name;
+      return name;
+    })
+    .catch(() => null);
+  const childChatLink = (child: ManagedChatSession): string => {
     // The computer hint lets a parent on another computer open it there.
     const machineKey = localCrossMachineKey();
-    const link = buildDeeplink({
+    return buildDeeplink({
       kind: "session",
       sessionId: child.session.id,
       ...(child.session.laneId ? { laneId: child.session.laneId } : {}),
       ...(machineKey ? { accountMachineKey: machineKey } : {}),
     });
-    // The account's name for this computer is read once in the background;
-    // until then the host name stands in.
+  };
+  /** The host name without its network suffix ("Mac.lan" → "Mac"): the last resort. */
+  const shortHostName = (): string => localMachineName("this computer").replace(/\.(?:lan|local|home|localdomain)$/i, "");
+  /** Now, for a notice that can't wait: the account's name once read, else the short host name. */
+  const childChatWhereaboutsNow = (child: ManagedChatSession): { link: string; machine: string } => {
+    if (accountMachineNameForNotices == null) void refreshNoticeMachineName();
+    return { link: childChatLink(child), machine: accountMachineNameForNotices ?? shortHostName() };
+  };
+  /**
+   * The account's name for this computer, waited on briefly the first time:
+   * the host name ("Mac.lan") is not what the person calls it.
+   */
+  const childChatWhereabouts = async (child: ManagedChatSession): Promise<{ link: string; machine: string }> => {
     if (accountMachineNameForNotices == null) {
-      void localCrossMachineName().then((name) => { accountMachineNameForNotices = name; }).catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        refreshNoticeMachineName(),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 2_000); }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
     }
-    return { link, machine: accountMachineNameForNotices ?? localMachineName("this computer") };
+    return childChatWhereaboutsNow(child);
   };
 
   /**
@@ -63114,14 +63134,17 @@ export function createAgentChatService(args: {
     const what = request.questions.some((question) => question.isSecret)
       ? "a secret only the user can enter"
       : (request.title?.trim() || request.questions[0]?.question?.trim() || "a permission only the user can give");
-    const where = childChatWhereabouts(child);
-    const summary = `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat (${where.machine}): ${where.link}`;
-    const text = [
-      `Your subagent "${childTitle}" (${child.session.id}) on ${where.machine} is waiting on the user: ${what}.`,
-      `The card is in that chat: [Open "${childTitle}"](${where.link}).`,
+    const where = childChatWhereaboutsNow(child);
+    const summaryAt = (at: { link: string; machine: string }) =>
+      `Waiting on the user: ${what}. It has not finished; it continues when the user answers in that chat (${at.machine}): ${at.link}`;
+    const textAt = (at: { link: string; machine: string }) => [
+      `Your subagent "${childTitle}" (${child.session.id}) on ${at.machine} is waiting on the user: ${what}.`,
+      `The card is in that chat: [Open "${childTitle}"](${at.link}).`,
       "Only the user can answer this card; an agent cannot answer or decline it. The subagent stops until they do.",
       "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
     ].join(" ");
+    const summary = summaryAt(where);
+    const text = textAt(where);
     const router = getExternalParentRouter();
     const notice: ExternalParentWake = {
       parentSessionId,
@@ -63159,13 +63182,14 @@ export function createAgentChatService(args: {
         }
         return queued;
       }
-      void messageSession({
+      // In this process there is time to read the account's name for this computer first.
+      void childChatWhereabouts(child).then((at) => messageSession({
         sessionId: parentSessionId,
         kind: "wake",
-        text,
+        text: textAt(at),
         // ADE wrote this, not the person: it must not clear the parent's "Needs you".
         metadata: { hostContinuation: { reason: "subagent_awaiting_user" } },
-      }, { trustedSpawnCompletion: true })
+      }, { trustedSpawnCompletion: true }))
         .then(() => logger.info("agent_chat.subagent_awaiting_user_relayed", {
           childSessionId: child.session.id,
           parentSessionId,
@@ -66599,7 +66623,9 @@ export function createAgentChatService(args: {
    * chat says where it came from in the person's words. The host name is the
    * fallback; on a cloud machine it is only the instance id.
    */
-  const localCrossMachineName = async (): Promise<string> => {
+  const localCrossMachineName = async (): Promise<string> => (await localAccountMachineName()) ?? localMachineName();
+  /** This machine's name as the account lists it, or null when it can't be read. */
+  async function localAccountMachineName(): Promise<string | null> {
     const machineKey = localCrossMachineKey();
     const listMachines = accountMachineMentions?.listAccountMachines;
     if (machineKey && listMachines) {
@@ -66611,8 +66637,8 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.cross_machine_local_name_failed", { error: getErrorMessage(error) });
       }
     }
-    return localMachineName();
-  };
+    return null;
+  }
 
   // The destination side: batch lane imports and returns to an original chat
   // (crossMachineHandoffDestination.ts). Several of its hooks are defined

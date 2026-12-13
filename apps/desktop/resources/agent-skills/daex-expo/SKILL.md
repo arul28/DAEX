@@ -9,9 +9,13 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
-(exit 3) is not a refusal: the card stays open, so run the same command again
-to read the answer (see **daex-apple**). See **daex-apple** for simulator
+and path on the chosen steps. `--ask` waits about 90 seconds; `No answer yet`
+(exit 3) is not a refusal: the card stays open. Take only the free choice it
+names (never a paid or publishing one), or carry on with other work; DAEX
+messages you when the person picks, and the same command then reads it (see
+**daex-apple**). With the card, explain the options in two or three plain
+sentences, recommend one with a reason, and offer to walk the person through
+its setup one step at a time (no jargon: "virtual iPhone", "install link"). See **daex-apple** for simulator
 controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an

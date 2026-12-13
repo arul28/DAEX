@@ -32,6 +32,7 @@ import {
 } from "../expo/expoProjectDetect";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
+import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
 import { appIconCheck, CHECK_ORDER, dryRunPreflightResult, infoPlistCheck, labeled, SKIPPED_DIRS, type PreflightEntry } from "./appleReleasePreflight";
 
 /**
@@ -84,6 +85,12 @@ export type AppleLocalReleaseDeps = {
   tempBaseDir?: string;
   /** Optional abort signal to cancel an in-flight release and wipe ephemeral keys. */
   signal?: AbortSignal;
+  /**
+   * A dry run's read-only App Store Connect question: is the bundle ID
+   * registered and is there an app record for it (`lookupAscAppRecord`).
+   * Without it those lines say "not checked", never a pass.
+   */
+  lookupAppRecord?: (credential: AppStoreConnectVaultCredential, bundleId: string, signal?: AbortSignal) => Promise<AscAppRecordLookup>;
 };
 
 export type AppleLocalReleaseErrorCode =
@@ -1020,10 +1027,11 @@ async function runAppleLocalReleaseSerialized(
   if (credentialError) failOrThrow("appStoreConnect", credentialError);
   const credential = credHere.state === "ready" ? credHere.credential : null;
   if (credential) {
+    // A dry run asks Apple about the key with the bundle ID below; until then it is only the saved key.
     check({
       id: "appStoreConnect",
-      status: "pass",
-      detail: `Signs with ${credential.teamName ? `team ${credential.teamName}` : "the connected team"} (key ${credential.keyId})${teamSelector ? `, picked by --team ${teamSelector}` : ""}.`,
+      status: dryRun ? "skip" : "pass",
+      detail: `Signs with ${credential.teamName ? `team ${credential.teamName}` : "the connected team"} (key ${credential.keyId})${teamSelector ? `, picked by --team ${teamSelector}` : ""}${dryRun ? "; not checked with Apple without a bundle ID" : ""}.`,
     });
   }
 
@@ -1286,7 +1294,9 @@ async function runAppleLocalReleaseSerialized(
   const buildNumber = explicitBuildNumber ?? settings.CURRENT_PROJECT_VERSION ?? null;
   const teamId = explicitTeamId ?? (settings.DEVELOPMENT_TEAM?.trim() || null);
   const infoPlistFile = settings.INFOPLIST_FILE ?? null;
-  const hasExportCompliance = await hasExportComplianceDeclared(appDir, infoPlistFile, container?.path ?? null);
+  // A generated Info.plist declares it in build settings (`INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO`).
+  const hasExportCompliance = Boolean(settings.INFOPLIST_KEY_ITSAppUsesNonExemptEncryption?.trim())
+    || await hasExportComplianceDeclared(appDir, infoPlistFile, container?.path ?? null);
 
   const exportDestination: "upload" | "export" = exportOnly ? "export" : "upload";
 
@@ -1333,9 +1343,29 @@ async function runAppleLocalReleaseSerialized(
           : { id: "scheme", status: "fail", detail: `Could not determine an Xcode scheme for ${container?.path ?? appDir}. Pass --scheme <name>.` });
     }
     if (!checks.some((entry) => entry.id === "bundleId")) {
-      check(bundleId
-        ? { id: "bundleId", status: "pass", detail: bundleId }
-        : { id: "bundleId", status: generatedByPrebuild ? "skip" : "fail", detail: generatedByPrebuild ? "Set by app.config at prebuild." : "No PRODUCT_BUNDLE_IDENTIFIER found. Set it in Xcode or pass --bundle-id." });
+      if (!bundleId) {
+        check({ id: "bundleId", status: generatedByPrebuild ? "skip" : "fail", detail: generatedByPrebuild ? "Set by app.config at prebuild." : "No PRODUCT_BUNDLE_IDENTIFIER found. Set it in Xcode or pass --bundle-id." });
+        check({ id: "appRecord", status: "skip", detail: "Needs the bundle ID." });
+      } else if (!credential) {
+        check(isPlaceholderBundleId(bundleId)
+          ? { id: "bundleId", status: "fail", detail: `${bundleId} is a starter placeholder. Pick your own bundle ID before releasing.` }
+          : { id: "bundleId", status: "warn", detail: `${bundleId} (not checked with Apple: App Store Connect isn't connected here)` });
+        check({ id: "appRecord", status: "skip", detail: "Needs App Store Connect." });
+      } else {
+        // Asked of Apple, read-only: a bundle ID or app that isn't there is never a pass.
+        const lookup = deps.lookupAppRecord
+          ? await deps.lookupAppRecord(credential, bundleId, deps.signal)
+          : { state: "unchecked" as const, reason: "this computer can't ask App Store Connect", keyRefused: false };
+        const teamLabel = credential.teamName ? `team ${credential.teamName}` : "the connected team";
+        const decided = appRecordChecks(lookup, bundleId, teamLabel);
+        const ascIndex = checks.findIndex((entry) => entry.id === "appStoreConnect");
+        if (ascIndex >= 0) {
+          const picked = teamSelector ? `, picked by --team ${teamSelector}` : "";
+          checks[ascIndex] = labeled({ id: "appStoreConnect", ...decided.appStoreConnect, detail: `${decided.appStoreConnect.detail} (key ${credential.keyId}${picked})` });
+        }
+        check({ id: "bundleId", ...decided.bundleId });
+        check({ id: "appRecord", ...decided.appRecord });
+      }
     }
     const marketingVersion = version ?? (typeof appJson?.expo?.version === "string" ? appJson.expo.version : null);
     const plannedBuild = buildNumber ?? (typeof appJson?.expo?.ios?.buildNumber === "string" ? appJson.expo.ios.buildNumber : null);
@@ -1360,8 +1390,8 @@ async function runAppleLocalReleaseSerialized(
         id: "developmentTeam",
         status: "fail",
         detail: projectKind === "expo"
-          ? "No Apple Developer team: set expo.ios.appleTeamId in app.json or pass --team-id <10-character team ID>."
-          : "No DEVELOPMENT_TEAM: automatic signing needs one. Set it in Xcode (Signing & Capabilities) or pass --team-id <10-character team ID>.",
+          ? "This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership)."
+          : "No Apple team set for signing. Pick one in Xcode (Signing & Capabilities), or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership).",
       });
     check(await infoPlistCheck({
       appDir,

@@ -185,6 +185,17 @@ export function resolveAscProjectKeys(options: {
   return { projectRoot: explicitRoot ?? gitTopLevel, keys };
 }
 
+/**
+ * The App Store Connect key on this computer for `teamSelector` (a team
+ * name, key ID or issuer), else this project's bound team, else the default:
+ * the same key `daex asc` would use. For read-only checks (a release dry run).
+ */
+export function readAscCredentialForCheck(options: { teamSelector: string | null; projectRoot: string | null }): AppStoreConnectCredentialHere {
+  const stores = getMachineAccountStores(QUIET_LOGGER);
+  const project = resolveAscProjectKeys({ cwd: process.cwd(), projectRoot: options.projectRoot, accountUserId: stores.accountUserId() ?? null });
+  return readCredentialHere({ teamSelector: options.teamSelector, projectKeys: project.keys, stores });
+}
+
 function readCredentialHere(options: {
   teamSelector: string | null;
   projectKeys: readonly string[];

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppleLaneDevice } from "../../../shared/types/iosSimulator";
 import { isAdeOwnedLaneDevice } from "../../../shared/types/iosSimulator";
 import { parseSimctlDevices } from "./appleSimulatorCatalog";
@@ -42,7 +43,9 @@ const UNINSTALL_SETTLE_MS = 5_000;
 
 /** Where `daex apple` builds and tests put DerivedData for one build root (a lane worktree). */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
-  return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
+  const adeDir = resolveLaneAdeDir(path.resolve(buildRoot));
+  ignoreCacheFolder(adeDir);
+  return path.join(adeDir, "cache", "ios-simulator", "DerivedData");
 }
 
 /**

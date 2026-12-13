@@ -8,10 +8,17 @@
 
 import { useId, useMemo, useState } from "react";
 import {
+  ArrowClockwise,
+  Camera,
+  CaretRight,
+  Clock,
   Cloud,
   Desktop,
   DeviceMobile,
   Info,
+  LinkSimple,
+  PaperPlaneTilt,
+  Plugs,
   Robot,
   SpinnerGap,
   X,
@@ -36,10 +43,14 @@ import { CardError, CardReceipt } from "./composerCardParts";
 import "./applePlanCard.css";
 
 function OptionGlyph({ option, size = 15 }: { option: ApplePlanCardOption; size?: number }) {
-  if (option.id === "cloud-iphone" || option.id.startsWith("release-cloud")) {
-    return <Cloud size={size} weight="duotone" />;
-  }
-  if (option.id.startsWith("physical-iphone:") || option.id.includes("iphone") || option.id.includes("testflight")) {
+  const id = option.id;
+  if (id === "appdrop") return <LinkSimple size={size} weight="duotone" />;
+  if (id.includes("testflight") || id.startsWith("release-")) return <PaperPlaneTilt size={size} weight="duotone" />;
+  if (id.startsWith("share-static-proof")) return <Camera size={size} weight="duotone" />;
+  if (id === "check-again") return <ArrowClockwise size={size} weight="duotone" />;
+  if (id === "connect-asc") return <Plugs size={size} weight="duotone" />;
+  if (id === "cloud-iphone" || id.startsWith("cloud-mac:")) return <Cloud size={size} weight="duotone" />;
+  if (id.startsWith("physical-iphone:") || id.includes("iphone") || id.startsWith("expo-go")) {
     return <DeviceMobile size={size} weight="duotone" />;
   }
   return <Desktop size={size} weight="duotone" />;
@@ -51,17 +62,21 @@ function friendly(text: string | null | undefined, fallback = ""): string {
 
 function subtitle(option: ApplePlanCardOption): string {
   const text = friendly(option.subtitle);
-  if (text === option.costBadge || /^Runs in the cloud|^Bind this project/i.test(text)) return "";
+  if (text === option.costBadge || /^Bind this project/i.test(text)) return "";
   if (text.includes("daex proof")) return "Capture screenshots for review";
-  if (text.includes("Warm build cache")) return "Ready for a faster build";
-  if (text === "Online on your local network") return "Nearby and online";
   return text;
 }
 
 function questionFor(card: ApplePlanCardMetadata) {
+  // An older brain's simulator question, in the person's words.
   return card.question === "Where should I run the iPhone Simulator?"
-    ? "Where should I preview your app?"
+    ? "Where should I open your app so you can try it?"
     : friendly(card.question, "Which option would you like to use?");
+}
+
+/** A paid outside account (Apple's $99/yr) is not "free" green, though it costs no credits. */
+function badgeKind(option: ApplePlanCardOption): string {
+  return option.costKind === "free" && /\$[1-9]/.test(option.costBadge) ? "external" : option.costKind;
 }
 
 function RefreshPlan({ card, onDecline, responding }: {
@@ -228,32 +243,50 @@ export function ApplePlanComposer({
           {card.options.map((opt) => {
             const active = opt.id === selectedOption?.id;
             const title = cleanOptionTitle(opt.label);
+            const line = subtitle(opt);
             return (
-              <label
+              <div
                 key={opt.id}
-                className={"ade-apple-plan-option" + (active ? " is-selected" : "")}
+                className={"ade-apple-plan-option" + (active ? " is-selected" : "") + (opt.recommended ? " is-recommended" : "")}
                 data-testid={"apple-plan-option-" + opt.id}
               >
-                <input type="radio" name={radioName} checked={active} disabled={responding}
-                  onChange={() => { setSelectedId(opt.id); setPayConfirmed(false); }} />
-                <span className="ade-apple-plan-option-icon" data-cost={opt.costKind} aria-hidden>
-                  <OptionGlyph option={opt} size={15} />
-                </span>
-                <span className="ade-apple-plan-option-text">
-                  <span className="ade-apple-plan-option-top">
-                    <span className="ade-apple-plan-option-title">{title}</span>
-                    <span className="ade-apple-plan-badge" data-cost={opt.costKind}>
-                      {friendly(opt.costBadge, opt.costKind === "free" ? "Free" : "Uses credits")}
-                    </span>
-                    {opt.recommended ? (
-                      <span className="ade-apple-plan-rec">Recommended</span>
-                    ) : null}
+                <label className="ade-apple-plan-option-main">
+                  <input type="radio" name={radioName} checked={active} disabled={responding}
+                    onChange={() => { setSelectedId(opt.id); setPayConfirmed(false); }} />
+                  <span className="ade-apple-plan-option-icon" data-cost={badgeKind(opt)} aria-hidden>
+                    <OptionGlyph option={opt} size={17} />
                   </span>
-                  {subtitle(opt) ? (
-                    <span className="ade-apple-plan-option-sub">{subtitle(opt)}</span>
-                  ) : null}
-                </span>
-              </label>
+                  <span className="ade-apple-plan-option-text">
+                    <span className="ade-apple-plan-option-top">
+                      <span className="ade-apple-plan-option-title">{title}</span>
+                      {opt.recommended ? <span className="ade-apple-plan-rec">Recommended</span> : null}
+                    </span>
+                    {line ? <span className="ade-apple-plan-option-sub">{line}</span> : null}
+                    <span className="ade-apple-plan-option-meta">
+                      <span className="ade-apple-plan-badge" data-cost={badgeKind(opt)}>
+                        {friendly(opt.costBadge, opt.costKind === "free" ? "Free" : "Uses credits")}
+                      </span>
+                      {opt.eta ? (
+                        <span className="ade-apple-plan-eta">
+                          <Clock size={12} weight="regular" aria-hidden />
+                          {opt.eta}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+                </label>
+                {opt.needs?.length ? (
+                  <details className="ade-apple-plan-needs" data-testid={"apple-plan-needs-" + opt.id}>
+                    <summary>
+                      <CaretRight size={11} weight="bold" className="ade-apple-plan-needs-caret" aria-hidden />
+                      See what’s involved
+                    </summary>
+                    <ul>
+                      {opt.needs.map((step) => <li key={step}>{step}</li>)}
+                    </ul>
+                  </details>
+                ) : null}
+              </div>
             );
           })}
         </div>

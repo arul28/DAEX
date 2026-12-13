@@ -134,6 +134,8 @@ export type ApplePlanPhysicalIphone = {
   udid: string;
   name: string;
   osVersion: string | null;
+  /** "iPhone 16 Pro", to tell two phones with one name apart. */
+  model?: string | null;
   transport: "usb" | "wifi" | "unknown";
   paired: boolean;
   developerModeEnabled: boolean | null;
@@ -283,6 +285,10 @@ export type MobilePlanOption = {
   requires: string[];
   /** One plain line for the person on the card. Caveats and requires are for the agent. */
   cardNote?: string | null;
+  /** "What you'll need", step by step, for the person: the setup the option asks of them. */
+  needs?: string[];
+  /** Roughly how long it takes, in the person's words ("About a minute"). */
+  eta?: string | null;
   /** A public link, relay or TestFlight upload always needs an explicit choice. */
   publishes?: boolean;
   steps: MobilePlanStep[];
@@ -352,6 +358,12 @@ export type MobilePlanAnswerWait = {
   /** When the open card stops taking answers. Null once it closed. */
   answerableUntil: string | null;
   message: string;
+  /**
+   * `waiting` only: the safe choice the agent may go ahead with while the
+   * card stays open (`fallbackOptionId`: free, publishes nothing). Never a
+   * paid one; null when there is none, and the agent waits for the person.
+   */
+  freeDefaultOptionId?: string | null;
 };
 
 export type ApplePlanRequestArgs = {
@@ -389,6 +401,10 @@ export type ApplePlanCardOption = {
   id: string;
   label: string;
   subtitle: string;
+  /** "What you'll need", step by step. Absent from an older brain. */
+  needs?: string[];
+  /** Roughly how long it takes ("About a minute"). Absent from an older brain. */
+  eta?: string;
   costKind: "free" | "credits";
   costBadge: string;
   recommended: boolean;
@@ -430,11 +446,16 @@ export function readApplePlanCard(
     const subtitle = typeof opt.subtitle === "string" ? opt.subtitle.trim() : "";
     const costKind = opt.costKind === "credits" ? "credits" : opt.costKind === "free" ? "free" : null;
     const costBadge = typeof opt.costBadge === "string" ? opt.costBadge.trim() : "";
+    const needs = Array.isArray(opt.needs)
+      ? opt.needs.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 8)
+      : [];
     if (!id || !label || !costKind) continue;
     options.push({
       id,
       label,
       subtitle,
+      ...(needs.length ? { needs } : {}),
+      ...(typeof opt.eta === "string" && opt.eta.trim() ? { eta: opt.eta.trim() } : {}),
       costKind,
       costBadge: costBadge || (costKind === "free" ? "Free" : "Uses credits"),
       recommended: opt.recommended === true,
@@ -446,7 +467,7 @@ export function readApplePlanCard(
   const notice = typeof entry.notice === "string" && entry.notice.trim() ? entry.notice.trim() : null;
   const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
     ? entry.rememberScopeLabel.trim()
-    : "Remember for this lane";
+    : "Remember for this workspace";
   const defaultSpendCapMinutes = typeof entry.defaultSpendCapMinutes === "number" && Number.isFinite(entry.defaultSpendCapMinutes) && entry.defaultSpendCapMinutes > 0
     ? Math.round(entry.defaultSpendCapMinutes)
     : APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY;

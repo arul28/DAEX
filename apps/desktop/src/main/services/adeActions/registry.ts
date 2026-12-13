@@ -7017,6 +7017,18 @@ function buildIosSimulatorDomainService(
               : runtime.agentChatService
                 ? (input) => runtime.agentChatService!.requestChatInput(input)
                 : undefined,
+            // A pick made after the agent moved on is told to it, in DAEX's words.
+            tellAgent: cloudApprovals?.tellAgent
+              ?? (runtime.agentChatService
+                ? async (chatSessionId: string, text: string) => {
+                    await runtime.agentChatService!.messageSession({
+                      sessionId: chatSessionId,
+                      kind: "wake",
+                      text,
+                      metadata: { hostContinuation: { reason: "card_answer" } },
+                    });
+                  }
+                : undefined),
           }
         : null,
       getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,

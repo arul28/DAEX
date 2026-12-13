@@ -116,107 +116,23 @@
   color: var(--color-warning);
 }
 
-.ade-apple-plan-options {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 
-.ade-apple-plan-option {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 9px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--color-bg) 65%, transparent);
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 110ms ease, background-color 110ms ease;
-}
 
-.ade-apple-plan-option:hover:not(:has(input:disabled)) {
-  border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-}
 
-.ade-apple-plan-option.is-selected {
-  border-color: color-mix(in srgb, var(--color-accent) 75%, transparent);
-  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
-}
 
-.ade-apple-plan-option:has(input:disabled) {
-  opacity: 0.6;
-  cursor: default;
-}
 
-.ade-apple-plan-option-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  flex-shrink: 0;
-  background: rgba(16, 185, 129, 0.14);
-  color: var(--color-success);
-}
 
-.ade-apple-plan-option-icon[data-cost="credits"] {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--color-warning);
-}
 
-.ade-apple-plan-option-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
 
-.ade-apple-plan-option-top {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
 
-.ade-apple-plan-option-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
 
-.ade-apple-plan-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  background: rgba(16, 185, 129, 0.14);
-  color: var(--color-success);
-}
 
-.ade-apple-plan-badge[data-cost="credits"] {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--color-warning);
-}
 
-.ade-apple-plan-rec {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--color-secondary-fg);
-}
 
-.ade-apple-plan-option-sub {
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--color-secondary-fg);
-}
+
+
+
+
 
 .ade-apple-plan-footer {
   display: flex;
@@ -323,18 +239,7 @@
   color: var(--color-accent-text);
 }
 
-.ade-apple-plan-option input {
-  order: 1;
-  margin: 0;
-  width: 16px;
-  height: 16px;
-  accent-color: var(--color-accent);
-}
 
-.ade-apple-plan-option:has(input:focus-visible) {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
 
 .ade-apple-plan-spend {
   display: grid;
@@ -374,3 +279,229 @@
 @media (pointer: coarse) {
   .ade-apple-plan-cap-picker select, .ade-apple-plan-primary-btn, .ade-apple-plan-secondary-btn, .ade-apple-plan-remember { min-height: 44px; }
 }
+
+/*
+ * The choices: each a small card on the Home kit's plane. The recommended
+ * one is the card's one loud thing (full width, accent edge, lifted); the
+ * rest sit quietly beside each other when there is room. Each shows a title,
+ * one plain line, its cost and roughly how long; the setup folds away.
+ */
+.ade-apple-plan-options {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+@container (min-width: 560px) {
+  .ade-apple-plan-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ade-apple-plan-option.is-recommended { grid-column: 1 / -1; }
+}
+
+.ade-apple-plan-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius-lg, 12px);
+  border: 1px solid var(--kit-card-edge);
+  background: var(--kit-panel-bg);
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 160ms ease;
+}
+
+.ade-apple-plan-option.is-recommended {
+  border-color: color-mix(in srgb, var(--color-accent) 38%, var(--kit-card-edge));
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--color-accent) 9%, transparent), transparent 70%),
+    var(--kit-card-bg);
+  box-shadow: 0 10px 28px -18px color-mix(in srgb, var(--color-accent) 70%, transparent);
+}
+
+.ade-apple-plan-option:hover:not(:has(input:disabled)) {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--kit-card-edge));
+}
+
+.ade-apple-plan-option.is-selected {
+  border-color: var(--color-accent);
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--color-accent) 13%, transparent), transparent 80%),
+    var(--kit-card-bg);
+  box-shadow: 0 0 0 1px var(--color-accent), 0 12px 30px -20px color-mix(in srgb, var(--color-accent) 80%, transparent);
+}
+
+.ade-apple-plan-option:has(input:disabled) { opacity: 0.6; }
+
+.ade-apple-plan-option-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 12px 10px;
+  cursor: pointer;
+}
+
+.ade-apple-plan-option:has(input:disabled) .ade-apple-plan-option-main { cursor: default; }
+
+.ade-apple-plan-option-main input {
+  order: 1;
+  flex: none;
+  margin: 3px 0 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent);
+}
+
+.ade-apple-plan-option:has(input:focus-visible) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.ade-apple-plan-option-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--color-success) 22%, transparent);
+  background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  color: var(--color-success);
+}
+
+.ade-apple-plan-option-icon[data-cost="credits"] {
+  border-color: color-mix(in srgb, var(--color-warning) 26%, transparent);
+  background: color-mix(in srgb, var(--color-warning) 12%, transparent);
+  color: var(--color-warning);
+}
+
+.ade-apple-plan-option-icon[data-cost="external"] {
+  border-color: color-mix(in srgb, var(--color-accent) 26%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  color: var(--color-accent-text, var(--color-accent));
+}
+
+.ade-apple-plan-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ade-apple-plan-option-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.ade-apple-plan-option-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--color-fg);
+}
+
+.ade-apple-plan-rec {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--color-accent);
+  color: var(--color-accent-fg);
+}
+
+.ade-apple-plan-option-sub {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--kit-text-2, var(--color-secondary-fg));
+}
+
+.ade-apple-plan-option-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 4px;
+}
+
+.ade-apple-plan-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-success) 14%, transparent);
+  color: var(--color-success);
+}
+
+.ade-apple-plan-badge[data-cost="credits"] {
+  background: color-mix(in srgb, var(--color-warning) 15%, transparent);
+  color: var(--color-warning);
+}
+
+.ade-apple-plan-badge[data-cost="external"] {
+  background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+  color: var(--color-accent-text, var(--color-accent));
+}
+
+.ade-apple-plan-eta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-apple-plan-needs {
+  margin: 0 12px 10px 57px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--kit-text-2, var(--color-secondary-fg));
+}
+
+.ade-apple-plan-needs summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  list-style: none;
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--color-accent-text, var(--color-accent));
+}
+
+.ade-apple-plan-needs summary::-webkit-details-marker { display: none; }
+
+.ade-apple-plan-needs summary:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.ade-apple-plan-needs-caret { transition: transform 140ms ease; }
+.ade-apple-plan-needs[open] .ade-apple-plan-needs-caret { transform: rotate(90deg); }
+
+.ade-apple-plan-needs ul {
+  display: grid;
+  gap: 4px;
+  list-style: disc;
+  margin: 6px 0 2px;
+  padding: 10px 12px 10px 28px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-fg) 3.5%, transparent);
+}
+
+.ade-apple-plan-needs li::marker { color: var(--kit-text-3, var(--color-muted-fg)); }
+
+@container (max-width: 420px) {
+  .ade-apple-plan-needs { margin-left: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-apple-plan-option, .ade-apple-plan-needs-caret { transition: none; }
+}
+

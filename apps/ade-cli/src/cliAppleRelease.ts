@@ -6,6 +6,7 @@ import { normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/app
 import { parseStrictFlags } from "./cliStrictFlags";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
 import { CLOUD_BUILD_CONFIGURATION, CLOUD_XCODE_VERSION } from "../../desktop/src/shared/cloudPhone";
+import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from "../../desktop/src/main/services/appStoreConnect/ascAppRecordLookup";
 
 /**
  * CLI argument parsing, platform gating, and text formatting for
@@ -113,12 +114,16 @@ export function parseAppleReleaseFlags(
   options: {
     targetMachine?: string | null;
     createUsageError: (message: string) => Error;
+    /** Refuses a plain word that names no folder here (`--dry-run now`): exit 2, before the Mac check. */
+    checkFolderWord?: (word: string) => void;
   },
 ): ParsedAppleReleasePayload {
   const { createUsageError } = options;
   const targetMachine = options.targetMachine?.trim() || null;
   const parsed = parseStrictFlags("apple release", args, { values: VALUE_FLAGS, booleans: BOOLEAN_FLAGS }, {
     createUsageError,
+    // Another Mac's folders aren't here to look at.
+    ...(options.checkFolderWord && !targetMachine ? { onPositional: options.checkFolderWord } : {}),
     onValue: (key, value, flag) => (PATH_FIELDS.has(key as keyof ParsedAppleReleasePayload)
       ? toWirePath(value, flag, { targetMachine, createUsageError })
       : value),
@@ -291,6 +296,12 @@ export function cloudReleaseDryRunResult(input: {
   buildNumberFlag?: string | null;
   configurationFlag?: string | null;
   xcodeFlag?: string | null;
+  /** Apple's read-only answer for the bundle ID (`lookupAscAppRecord`); null when it wasn't asked. */
+  appRecord?: AscAppRecordLookup | null;
+  /** An Expo app's `expo.ios.appleTeamId` from app.json, which prebuild turns into the signing team. */
+  expoAppleTeamId?: string | null;
+  /** The Expo app's team may come from app.config.* or a committed ios/ project, which only the build reads. */
+  expoTeamElsewhere?: boolean;
 }): Record<string, unknown> {
   const checks: CloudReleaseCheck[] = [];
   // The same rules the brain and the server apply to a real cloud release (`CLOUD_RELEASE_ARGS`).
@@ -312,7 +323,9 @@ export function cloudReleaseDryRunResult(input: {
       ? { label: "Bundle ID", status: "fail", detail: `${bundleId}: ${badBundleId}` }
       : mismatched
         ? { label: "Bundle ID", status: "fail", detail: `The app's bundle ID is ${app!.bundleIdentifier}, not ${input.bundleIdFlag}.` }
-        : { label: "Bundle ID", status: "pass", detail: bundleId });
+        : isPlaceholderBundleId(bundleId)
+          ? { label: "Bundle ID", status: "fail", detail: `${bundleId} is a starter placeholder. Pick your own bundle ID before releasing.` }
+          : { label: "Bundle ID", status: "pass", detail: bundleId });
   if (input.configurationFlag && !CLOUD_BUILD_CONFIGURATION.test(input.configurationFlag)) {
     checks.push({ label: "Configuration", status: "fail", detail: `${input.configurationFlag}: a build configuration's name (Debug, Release, or the project's own): letters, digits, _ or -.` });
   }
@@ -330,15 +343,42 @@ export function cloudReleaseDryRunResult(input: {
   const status = input.ascStatus && typeof input.ascStatus === "object" ? input.ascStatus as { teams?: unknown } : null;
   const teams = Array.isArray(status?.teams) ? status.teams as Array<{ teamName?: unknown; isDefault?: unknown }> : [];
   const defaultTeam = teams.find((team) => team.isDefault === true) ?? teams[0];
+  const teamLabel = typeof defaultTeam?.teamName === "string" && defaultTeam.teamName ? defaultTeam.teamName : "your default team";
+  const bundleIdOk = checks.find((check) => check.label === "Bundle ID")?.status === "pass";
+  // Never a pass without Apple's answer: the key, the bundle ID and the app record are asked of App Store Connect.
+  const decided = !refusal && bundleIdOk && bundleId
+    ? appRecordChecks(input.appRecord ?? { state: "unchecked", reason: "App Store Connect wasn't asked", keyRefused: false }, bundleId, teamLabel)
+    : null;
+  if (decided) {
+    const index = checks.findIndex((check) => check.label === "Bundle ID");
+    checks.splice(index, 1, { label: "Bundle ID", ...decided.bundleId }, { label: "App in App Store Connect", ...decided.appRecord });
+  } else {
+    // Unasked is never a pass: a well-formed ID Apple wasn't asked about says so.
+    const index = checks.findIndex((check) => check.label === "Bundle ID" && check.status === "pass");
+    if (index >= 0) checks[index] = { label: "Bundle ID", status: "warn", detail: `${bundleId} (not checked with Apple)` };
+    checks.push({ label: "App in App Store Connect", status: "skip", detail: refusal ? "Needs App Store Connect." : "Needs a valid bundle ID." });
+  }
   checks.push(refusal
     ? { label: "App Store Connect", status: "fail", detail: refusal }
-    : { label: "App Store Connect", status: "pass", detail: `signs with ${typeof defaultTeam?.teamName === "string" ? defaultTeam.teamName : "the default team"}` });
+    : decided
+      ? { label: "App Store Connect", ...decided.appStoreConnect }
+      : { label: "App Store Connect", status: "skip", detail: `signs with ${teamLabel}; not checked with Apple without a valid bundle ID` });
   const badTeam = rule("team", input.teamIdFlag);
+  const expo = app?.stack === "expo-go-compatible" || app?.stack === "native-expo";
   checks.push(input.teamIdFlag
     ? badTeam
       ? { label: "Developer team", status: "fail", detail: `${input.teamIdFlag}: ${badTeam}` }
-      : { label: "Developer team", status: "pass", detail: `DEVELOPMENT_TEAM ${input.teamIdFlag}` }
-    : { label: "Developer team", status: "skip", detail: "the project's own DEVELOPMENT_TEAM (pass --team-id to set it)" });
+      : { label: "Developer team", status: "pass", detail: `${input.teamIdFlag} (from --team-id)` }
+    : expo
+      ? input.expoAppleTeamId
+        ? rule("team", input.expoAppleTeamId)
+          ? { label: "Developer team", status: "fail", detail: `ios.appleTeamId "${input.expoAppleTeamId}" in app.json: ${rule("team", input.expoAppleTeamId)}` }
+          : { label: "Developer team", status: "pass", detail: `${input.expoAppleTeamId} (ios.appleTeamId in app.json)` }
+        : input.expoTeamElsewhere
+          ? { label: "Developer team", status: "skip", detail: "read from app.config or the ios project during the build (pass --team-id to choose it)" }
+        // The cloud build stops without a team; an Expo app names it in app.json.
+        : { label: "Developer team", status: "fail", detail: "This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership)." }
+      : { label: "Developer team", status: "skip", detail: "read from the Xcode project during the build (pass --team-id to choose it)" });
   const ok = checks.every((check) => check.status !== "fail");
   return {
     ok,
