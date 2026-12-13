@@ -608,27 +608,29 @@ async function pinNode(version) {
 /**
  * Static FFmpeg GPL builds from BtbN/FFmpeg-Builds for Linux and Windows
  * (macOS renders demos with ade-media). BtbN prunes daily autobuilds after
- * 14 days and keeps month-end builds long-term (2 years), so we only pin from
- * month-end `autobuild-YYYY-MM-DD-HH-MM` releases where DD is the last day of
- * that month. Checked against `checksums.sha256` and GitHub's asset digests.
+ * 14 days and keeps the last build of each completed month long-term (2 years),
+ * so we only pin from the newest `autobuild-YYYY-MM-DD-HH-MM` release of each
+ * completed past UTC month. Checked against `checksums.sha256` and GitHub's
+ * asset digests.
  */
 const FFMPEG_REPO = "BtbN/FFmpeg-Builds";
 const FFMPEG_TARGETS = ["linux-x64", "linux-arm64", "win32-x64"];
-const FFMPEG_MONTH_END_TAG_RE = /^autobuild-(\d{4})-(\d{2})-(\d{2})-\d{2}-\d{2}$/;
+const FFMPEG_AUTOBUILD_TAG_RE = /^autobuild-(\d{4})-(\d{2})-(\d{2})-\d{2}-\d{2}$/;
 const FFMPEG_ASSET_RE = {
   "linux-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-linux64-gpl-(\d+\.\d+)\.tar\.xz$/,
   "linux-arm64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-linuxarm64-gpl-(\d+\.\d+)\.tar\.xz$/,
   "win32-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)(?:-\d+-g[0-9a-f]+)?-win64-gpl-(\d+\.\d+)\.zip$/,
 };
 
-function isFfmpegMonthEndTag(tagName) {
-  const match = FFMPEG_MONTH_END_TAG_RE.exec(tagName ?? "");
-  if (!match) return false;
+function ffmpegAutobuildMonth(tagName) {
+  const match = FFMPEG_AUTOBUILD_TAG_RE.exec(tagName ?? "");
+  if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  if (month < 1 || month > 12) return false;
-  return day === new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+  return `${match[1]}-${match[2]}`;
 }
 
 function ffmpegReleaseVersions(release) {
@@ -657,31 +659,49 @@ async function fetchFfmpegMonthEndReleases() {
   const headers = { accept: "application/vnd.github+json" };
   if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const releases = await fetchJson(`https://api.github.com/repos/${FFMPEG_REPO}/releases?per_page=100`, { headers });
-  return releases.filter(
-    (release) => !release.draft
-      && !release.prerelease
-      && isFfmpegMonthEndTag(release.tag_name)
-      && release.assets?.some((asset) => asset.name === "checksums.sha256"),
-  );
+  const now = new Date();
+  const currentUtcMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  // BtbN keeps the last successful autobuild of each past calendar month.
+  const latestByMonth = new Map();
+  for (const release of releases) {
+    if (release.draft || release.prerelease) continue;
+    const month = ffmpegAutobuildMonth(release.tag_name);
+    if (!month || month >= currentUtcMonth) continue;
+    if (!release.assets?.some((asset) => asset.name === "checksums.sha256")) continue;
+    const existing = latestByMonth.get(month);
+    if (!existing || release.tag_name > existing.tag_name) latestByMonth.set(month, release);
+  }
+  return [...latestByMonth.entries()]
+    .sort(([left], [right]) => right.localeCompare(left))
+    .map(([, release]) => release);
 }
 
 async function latestFfmpeg() {
   const releases = await fetchFfmpegMonthEndReleases();
+  const versions = new Set();
   for (const release of releases) {
-    const versions = [...ffmpegReleaseVersions(release).keys()].sort(compareDottedVersions);
-    if (versions.length) return versions[versions.length - 1];
+    for (const version of ffmpegReleaseVersions(release).keys()) versions.add(version);
   }
-  fail(`${FFMPEG_REPO} has no month-end release with all required FFmpeg targets.`);
+  const sorted = [...versions].sort(compareDottedVersions);
+  if (sorted.length) return sorted[sorted.length - 1];
+  fail(`${FFMPEG_REPO} has no retained month-end release with all required FFmpeg targets.`);
 }
 
-async function pinFfmpeg(version) {
+async function pinFfmpeg(version, existing) {
   const resolvedVersion = version.replace(/^[nv]/, "");
   if (!/^\d+\.\d+(?:\.\d+)?$/.test(resolvedVersion)) fail(`unexpected ffmpeg version ${version}.`);
   const releases = await fetchFfmpegMonthEndReleases();
-  const match = releases
+  const candidates = releases
     .map((release) => ({ release, assets: ffmpegReleaseVersions(release).get(resolvedVersion) }))
-    .find((candidate) => candidate.assets);
-  if (!match) fail(`${FFMPEG_REPO} has no month-end release with FFmpeg ${resolvedVersion} for all targets.`);
+    .filter((candidate) => candidate.assets);
+  if (!candidates.length) fail(`${FFMPEG_REPO} has no retained month-end release with FFmpeg ${resolvedVersion} for all targets.`);
+  // Re-pinning the same upstream version keeps its existing month-end build so
+  // cached installs and fresh installs do not diverge under one version key.
+  const existingTag = existing?.version === resolvedVersion
+    ? /autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}/.exec(existing.source ?? "")?.[0] ?? null
+    : null;
+  const match = (existingTag && candidates.find((candidate) => candidate.release.tag_name === existingTag))
+    ?? candidates[0];
   const { release, assets } = match;
   const sums = await fetchChecksumList(githubAsset(release, "checksums.sha256").browser_download_url);
   const targets = {};

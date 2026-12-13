@@ -28,25 +28,20 @@ updates:
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
-    # Bucket 1 owns version bumps for all AI provider SDKs; keep security
-    # updates unblocked by scoping ignores to semver version updates.
+    # Bucket 1 (agent-tool-pins.yml) owns all 8 AI provider SDKs: it runs daily,
+    # keeps apps/desktop and apps/ade-cli paired on the same version, and
+    # regenerates toolsManifest.generated.json / muse-release.json. Ignoring
+    # them unconditionally here avoids single-app or manifest-stale PRs while
+    # leaving security PRs unblocked for every other dependency.
     ignore:
       - dependency-name: "@anthropic-ai/claude-agent-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@openai/codex"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@opencode/cli"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@opencode/client"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@cursor/sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@factory/droid-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@microsoft/copilot-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@muse-code/sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     groups:
       sentry:
         patterns:
@@ -81,21 +76,13 @@ updates:
       - "dependencies"
     ignore:
       - dependency-name: "@anthropic-ai/claude-agent-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@openai/codex"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@opencode/cli"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@opencode/client"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@cursor/sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@factory/droid-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@microsoft/copilot-sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "@muse-code/sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     groups:
       sentry:
         patterns:
@@ -194,7 +181,6 @@ updates:
       - "dependencies"
     ignore:
       - dependency-name: "@cursor/sdk"
-        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     groups:
       minor-and-patch:
         patterns:

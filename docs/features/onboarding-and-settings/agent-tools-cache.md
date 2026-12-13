@@ -503,9 +503,9 @@ A bump is a product change: run the new version in DAEX before it merges.
   `asc-skills`), or AI provider SDK with the bump and regenerated manifest, and
   dispatches `ci.yml` on it. It closes the PR when main catches up. Other npm
   dependencies and GitHub Actions are handled weekly by grouped
-  `.github/dependabot.yml` (Bucket 2, ignoring Bucket 1 SDK version bumps so
-  only security alerts overlap), and external API/partner updates are checked
-  daily by `DAEX BOT` (Bucket 3).
+  `.github/dependabot.yml` (Bucket 2, ignoring Bucket 1 SDKs so paired
+  desktop/CLI bumps and manifest regeneration stay owned by Bucket 1), and
+  external API/partner updates are checked daily by `DAEX BOT` (Bucket 3).
 - **Before merging**: `npm run tools:manifest:check` passes (the CI drift gate
   and `pretest`); a chat or terminal, sign-in status, model list and resume work
   on a real machine with a temp `ADE_TOOLS_ROOT`; the self-update switch and
