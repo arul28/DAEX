@@ -236,6 +236,7 @@ export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQ
     lastIdleReleaseAtMs = now;
     desktopQuitReleasedAtMs = now;
     desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
     releasedMemory = true;
   }
