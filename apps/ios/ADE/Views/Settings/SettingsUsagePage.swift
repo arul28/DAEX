@@ -492,7 +492,7 @@ struct SettingsUsagePage: View {
     ) {
       if let snapshot = store.snapshot {
         VStack(alignment: .leading, spacing: 22) {
-          ForEach(quotaProviders(snapshot), id: \.self) { provider in
+          ForEach(adeUsageQuotaProviders(snapshot), id: \.self) { provider in
             ADEUsageLimitsProviderSection(
               provider: provider,
               windows: snapshot.windows.filter { $0.provider == provider },
@@ -524,14 +524,6 @@ struct SettingsUsagePage: View {
 
   /// Claude and Codex always show (they are the two ADE drives); anything else
   /// the host reports is appended rather than dropped.
-  private func quotaProviders(_ snapshot: MobileUsageQuotaSnapshot) -> [String] {
-    var ordered = ["claude", "codex"]
-    for window in snapshot.windows where !ordered.contains(window.provider) {
-      ordered.append(window.provider)
-    }
-    return ordered
-  }
-
   // MARK: Spend caps
 
   /// The other half of what the desktop says this page is: "what you use and

@@ -10960,6 +10960,8 @@ extension MobileUsageResetCreditGroup {
 struct MobileUsageProviderStatus: Codable, Equatable {
   var state: String
   var lastSuccessAt: String?
+  /// Last poll that still had a reading to show (fresh or carried). Older hosts omit it.
+  var lastReadingAt: String?
   var source: String?
   var updatedAt: String?
   var lastAttemptAt: String?
