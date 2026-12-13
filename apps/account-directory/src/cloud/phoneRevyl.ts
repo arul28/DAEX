@@ -333,6 +333,7 @@ async function startRevylPhone(
   // starts under the same idempotency key send an identical `start_device` body.
   let verifiedBuild: { appId: string; buildId: string; bundleId: string | null } | null = null;
   let buildRejected = false;
+  let buildRateLimited = false;
   if (options.buildVersion && UUID.test(options.buildVersion)) {
     if (workspace.app_id) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -353,16 +354,24 @@ async function startRevylPhone(
           }
           break;
         }
-        if (build && build.status >= 400 && build.status < 500) {
+        if (build && build.status === 429) {
+          buildRateLimited = true;
+          continue;
+        }
+        if (build && build.status >= 400 && build.status < 500 && build.status !== 408) {
           buildRejected = true;
           break;
         }
+        buildRateLimited = false;
       }
     }
     // Never boot a billable phone without app context when `buildVersion` was the sole source of it.
     if (!verifiedBuild && !options.appPackage) {
       if (buildRejected) {
         return fail("bad_request", "That app build is not available on this cloud iPhone account.", 400);
+      }
+      if (buildRateLimited) {
+        return fail("phone_busy", "Too many requests to verify the app build. Wait a moment, then try again.", 429);
       }
       return fail("phone_unavailable", "Could not verify the app build before starting the cloud iPhone. Try again in a moment.", 502);
     }
