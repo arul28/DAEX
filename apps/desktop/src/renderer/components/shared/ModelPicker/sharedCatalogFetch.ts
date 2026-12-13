@@ -151,6 +151,7 @@ export function refreshRuntimeCatalogsForMachine(
     // that decides whether this project's model rows can be selected.
     if (!stamp || !scope.pin || isPersonalChatCatalogScopeKey(scope.scopeKey)) return;
     if (!isAccountReadCurrent(stamp) || generation !== runtimeCatalogScopeInvalidationGeneration(scope.scopeKey)) return;
-    await getAiStatusCached({ projectRoot: scope.pin.rootPath, pin: scope.pin, revalidate: true }).catch(() => undefined);
+    // The bound copy also has a preload cache that can predate the switch.
+    await getAiStatusCached({ projectRoot: scope.pin.rootPath, pin: scope.pin, force: true }).catch(() => undefined);
   })).then(() => undefined);
 }

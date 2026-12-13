@@ -52,8 +52,11 @@ function followLoginSwitch(
       if (stopped) return;
       const local = status.providers.find((row) => row.provider === provider)?.local;
       if (!local) return;
-      const present = Boolean(local.key && keys.includes(local.key))
-        || (provider === "codex" && status.codexAccounts?.some((entry) => keys.includes(entry.key)) === true);
+      // Saved Codex accounts also appear on computers that have no copy.
+      const extra = provider === "codex" && status.codexAccounts?.some((entry) =>
+        entry.instanceId != null && keys.includes(entry.key));
+      if (!extra && (local.state === "settling" || local.state === "not_checked")) return;
+      const present = Boolean(extra || (local.key && keys.includes(local.key)));
       if (present !== on) return;
       stop();
       completed();
