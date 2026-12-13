@@ -2204,6 +2204,7 @@ import {
   museMediaUploadChunks,
   museRewindBlockedText,
   museSubagentControlRequest,
+  withMuseCheckpointChildren,
   museTerminalStatus,
   normalizeMuseReasoningEffort,
   parseMuseControlCommand,
@@ -2224,6 +2225,7 @@ import type {
   Item,
   ItemReadOutputResult,
   RecapCompletedParams,
+  ResumedPrunedSubagent,
   SessionReadResult,
   TurnRetractedParams,
   UserInputRequestParams,
@@ -2622,8 +2624,8 @@ function partitionClaudeResultErrors(value: unknown): {
 /**
  * A failed result's `errors`, plus what its startup failure fields add for a
  * person: the broken config file and its backup (`invalid_config_file`,
- * SDK 0.3.325+) when the CLI's words leave them out, and what
- * `sideload_flags_disabled` (0.3.331+) means for an ADE chat.
+ * SDK 0.3.325+) when the CLI's words leave them out, and how to recover
+ * from policy, sign-in and resume refusals.
  */
 function claudeResultErrorsWithStartupDetails(result: Record<string, unknown>): unknown {
   if (result.is_error !== true) return result.errors;
@@ -2631,6 +2633,14 @@ function claudeResultErrorsWithStartupDetails(result: Record<string, unknown>): 
   const reason = stringOrNull(result.startup_failure_reason);
   if (reason === "sideload_flags_disabled") {
     errors.push(`Your organization's managed Claude Code settings block the skills and tools ${BRAND.NAME} adds to a chat, so Claude could not start. Ask your administrator about the disableSideloadFlags setting.`);
+  } else if (reason === "resume_target_not_found") {
+    errors.push("Claude could not find a unique conversation to resume. Check that its transcript is available on this computer and has no duplicate copies.");
+  } else if (reason === "consumer_terms_review_in_terminal") {
+    errors.push("Run claude in a terminal to review the updated terms, then return to this chat.");
+  } else if (reason === "consumer_terms_accept_on_web") {
+    errors.push("Review the updated terms on claude.ai, then return to this chat.");
+  } else if (reason === "org_signin_ended") {
+    errors.push("Your Claude organization sign-in ended. Sign in again to load your organization's settings.");
   }
   const invalidFile = asRecord(result.invalid_config_file);
   const filePath = stringOrNull(invalidFile?.path);
@@ -5241,6 +5251,7 @@ type MuseRuntime = {
    * `childSessionId`.
    */
   subagentItems: Map<string, MuseSubagentItemRef>;
+  checkpointChildren: ResumedPrunedSubagent[];
   /** What ADE sent for each of its own turns, so a retracted turn can be offered again. */
   sentTurnInputs: Map<string, MuseSentTurnInput>;
   /** The in-flight `/recap` (its `recap/request` command id), cancelled by Stop. */
@@ -18493,6 +18504,30 @@ export function createAgentChatService(args: {
       };
     }
 
+    // Auto couldn't run its check. Require a person for this call before
+    // consulting host allows, cached grants or a tool-specific shortcut.
+    const unchecked = sdkOptions?.autoModeUnchecked === true;
+    if (unchecked) {
+      const id = randomUUID();
+      const action = buildClaudeToolApprovalDescription(toolName, input, sdkOptions);
+      const description = `Claude couldn’t check this action in Auto mode. Review it for this call only.\n\n${action}`;
+      const parked = await parkClaudeCard(managed, runtime, {
+        requestId: id, itemId: id, source: "claude", kind: "approval",
+        title: `Allow ${toolName} once?`, description,
+        questions: [{
+          id: "tool_decision", header: toolName, question: description,
+          options: buildClaudeToolApprovalOptions({ defaultToNo: true, suppressAlwaysAllowRule: true }),
+        }],
+        allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+        providerMetadata: { tool: toolName, input, toolUseID: sdkOptions.toolUseID, autoModeUnchecked: true },
+        turnId: runtime.activeTurnId ?? null,
+        ...(claudeSubagent ? { subagent: claudeSubagent } : {}),
+      }, sdkOptions.signal, { kind: claudeShellDialect(toolName) ? "command" : "tool_call", description });
+      if (parked.abandoned || parked.unattended || parked.response.decision !== "accept") {
+        return { behavior: "deny", message: "This action requires one-time approval from a person." };
+      }
+    }
+
     // ── EnterPlanMode interception ──
     // Sync ADE session state when the SDK enters plan mode mid-session so
     // the permission-mode picker in the UI stays in sync.
@@ -18715,7 +18750,7 @@ export function createAgentChatService(args: {
     // `ExitPlanMode`, and `AskUserQuestion` are not gates that an allow-listed
     // tool may bypass, they are how those tools work. Returning allow before
     // them would let a model ask a question the user never sees.
-    if (policyDecision === "allow") return { behavior: "allow", updatedInput: input };
+    if (unchecked || policyDecision === "allow") return { behavior: "allow", updatedInput: input };
     if (policyDecision === "ask") {
       // One class of tool is exempt from asking: Claude's own read-only
       // built-ins. A host on `fallback: "ask"` must not get a card for every
@@ -20882,7 +20917,12 @@ export function createAgentChatService(args: {
       return { ...snapshot, summary: snapshot.finalSummary };
     });
     const historical = await readSubagentSnapshotsFromTranscript(trimmedId, signal);
-    return mergeSubagentSnapshots(historical, live).sort(compareSubagentSnapshotsNewestFirst);
+    const merged = mergeSubagentSnapshots(historical, live);
+    const runtime = managedSessions.get(trimmedId)?.runtime;
+    const rows = runtime?.kind === "muse" && runtime.checkpointChildren.length
+      ? withMuseCheckpointChildren(merged, runtime.checkpointChildren)
+      : merged;
+    return rows.sort(compareSubagentSnapshotsNewestFirst);
   };
 
   const envelopeDedupKey = (entry: AgentChatEventEnvelope): string => {
@@ -47562,6 +47602,7 @@ export function createAgentChatService(args: {
       let viewCursor: string | null = null;
       let sessionModelId: string | null = null;
       let resumedPendingRequests = 0;
+      let checkpointChildren: ResumedPrunedSubagent[] = [];
       let resumedSession = false;
       if (resumeId) {
         try {
@@ -47569,6 +47610,7 @@ export function createAgentChatService(args: {
             session: { sessionId: string; modelId?: string | null };
             viewCursor: string;
             pendingRequests?: unknown[];
+            prunedSubagents?: ResumedPrunedSubagent[];
           }>(
             "session/resume",
             { sessionId: resumeId, excludeItems: true, ...(config ? { config } : {}) },
@@ -47577,6 +47619,7 @@ export function createAgentChatService(args: {
           viewCursor = resumed.viewCursor;
           sessionModelId = resumed.session.modelId ?? null;
           resumedPendingRequests = Array.isArray(resumed.pendingRequests) ? resumed.pendingRequests.length : 0;
+          checkpointChildren = resumed.prunedSubagents ?? [];
           resumedSession = true;
         } catch (error) {
           logger.warn("agent_chat.muse_resume_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
@@ -47688,6 +47731,7 @@ export function createAgentChatService(args: {
         instructionsDelivered: false,
         hostStartedTurnIds: new Set(),
         subagentItems: new Map(),
+        checkpointChildren,
         sentTurnInputs: new Map(),
         pendingRecapCommandId: null,
       };
@@ -48745,6 +48789,12 @@ export function createAgentChatService(args: {
         detail: ask.metadata ?? {},
       });
     };
+    // A managed OpenCode policy can require a human even for a read-only
+    // command the person previously allowed for this chat.
+    if (ask.metadata?.required === true) {
+      raiseCard();
+      return;
+    }
     // Plan mode asks before every shell command. One that only reads (each of
     // OpenCode's parsed commands passes `shellCommandIsReadOnlyOnPlatform`:
     // `git log`, `ade linear issue ADE-296`) is answered once without a card;
@@ -58060,6 +58110,9 @@ export function createAgentChatService(args: {
     try {
       const response = await parkLocalPendingInput(managed, pendingRequest, ui, { signal, ...(decide ? { decide } : {}) });
       const abandoned = signal?.aborted === true && response.decision === "cancel";
+      if (pendingRequest.providerMetadata?.autoModeUnchecked === true && !response.byPerson) {
+        return { abandoned, response: { decision: "decline" } };
+      }
       return {
         abandoned,
         response: {
@@ -58473,6 +58526,9 @@ export function createAgentChatService(args: {
       env: withDaexEnvAliases({ ...claudeEnv }),
       pathToClaudeCodeExecutable: claudeExecutable.path,
       mcpServersDelivery: claudeMcpServersDeliveryForSource(claudeExecutable.source),
+      // Inline settings over stdin need Claude Code 2.1.327+. Keep the
+      // command-line fallback for a user-supplied binary of unknown age.
+      settingsDelivery: claudePluginDelivery ?? "argv",
       // User-configured MCP servers (~/.claude.json, project .mcp.json) load via
       // settingSources below, matching a terminal `claude` session. We previously
       // locked this to managed-only (allowManagedMcpServersOnly + empty allowlist) as
@@ -58783,6 +58839,9 @@ export function createAgentChatService(args: {
         ] as ClaudeSDKOptions["settingSources"]
         : ["user", "project", "local"];
       opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as any;
+      if (claudePluginDelivery && !sessionTurnCollectors.get(managed.session.id)?.unattended) {
+        opts.askWhenAutoModeCannotCheck = true;
+      }
       // Dialogs ride alongside the tool gate and are scoped to the same
       // sessions: a lightweight or embedder-owned personal chat renders no ADE
       // cards, so declaring a kind there would park a dialog with no UI.
@@ -77816,38 +77875,53 @@ export function createAgentChatService(args: {
     else teardownRuntime(managed, "restart");
   };
 
-  /**
-   * Sends the chat's model, effort and context tier to its open Copilot
-   * session. On refusal, reopen on the saved settings for the next turn.
-   */
-  const sendCopilotModelSettings = async (
+  // An omitted compaction decision can spend a request even with the SDK's
+  // interactive telemetry disabled. The worker flags any uncertain history.
+  // Confirm before committing the picker, tearing down or saving a preference.
+  const copilotSwitches = new WeakSet<ManagedChatSession>();
+  const switchCopilotModel = async (
     managed: ManagedChatSession,
-    copilotModelId: string,
-    setting: "model" | "context_tier",
+    model: string,
+    effort: string | null | undefined,
+    contextTier: AgentChatCopilotContextTier,
+    autoTier: AgentChatCopilotAutoTier | null | undefined,
+    automatic: boolean,
   ): Promise<void> => {
-    const runtime = managed.runtime;
-    if (runtime?.kind !== "copilot") return;
-    const contextTier = managed.session.copilotContextTier ?? "default";
-    try {
-      // Back on Auto, the chat's profile goes with it: a Fusion tier is
-      // `setModel("fusion", { fusionTier })` in the worker.
-      const autoTier = copilotModelId === "auto" ? managed.session.copilotAutoTier ?? null : null;
-      await runtime.sdk.setModel(managed.session.id, copilotModelId, managed.session.reasoningEffort, { contextTier, ...(autoTier ? { autoTier } : {}) });
-      if (managed.runtime !== runtime) return;
-      runtime.modelId = copilotModelId;
-      runtime.contextTier = contextTier;
-    } catch (error) {
-      logger.warn("agent_chat.copilot_sdk_set_model_failed", {
-        sessionId: managed.session.id,
-        model: copilotModelId,
-        setting,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      reportCopilotProblem("setting_failed", { error, model: copilotModelId, tags: { "copilot.setting": setting } });
-      if (managed.runtime === runtime) {
-        reopenCopilotForSettings(managed, setting === "model" ? "the new model" : "the new context window", error);
+    const sessionId = managed.session.id;
+    const runtime = await ensureCopilotRuntime(managed);
+    const previousModel = runtime.modelId;
+    const options = { contextTier, ...(model === "auto" && autoTier ? { autoTier } : {}) };
+    const unchanged = () => managed.runtime === runtime && runtime.modelId === previousModel;
+    const cancelled = () => new AdeExpectedError("Copilot kept the current model and conversation.", "user");
+    const first = await runtime.sdk.setModel(sessionId, model, effort, options);
+    if (first.needsConfirmation) {
+      if (!unchanged() || automatic || runtime.busy || sessionTurnCollectors.get(sessionId)?.unattended) {
+        throw cancelled();
       }
+      const body = `Switching to ${model} may require Copilot to summarize earlier messages. This can use one additional model request and may lose details. Keep the current model to leave the conversation unchanged.`;
+      const response = await requestChatInput({
+        chatSessionId: sessionId,
+        title: "Allow Copilot to convert history if needed?",
+        body,
+        timeoutMs: 120_000,
+        allowsFreeform: false,
+        questions: [{
+          id: "conversion", header: "Conversation history", question: body, allowsFreeform: false,
+          options: [
+            { value: "keep", label: "Keep current model" },
+            { value: "convert", label: "Allow conversion and switch" },
+          ],
+        }],
+      });
+      if (!response.byPerson || response.decision === "decline" || response.decision === "cancel"
+        || response.answers.conversion?.length !== 1 || response.answers.conversion[0] !== "convert"
+        || !unchanged() || runtime.busy) throw cancelled();
+      const confirmed = await runtime.sdk.setModel(sessionId, model, effort, { ...options, compactionDecision: "compact" });
+      if (confirmed.needsConfirmation) throw cancelled();
     }
+    if (managed.runtime !== runtime) throw cancelled();
+    runtime.modelId = model;
+    runtime.contextTier = contextTier;
   };
 
   /**
@@ -94022,6 +94096,12 @@ export function createAgentChatService(args: {
       }
       if (pending.replying) throw new Error("This answer is already being sent.");
       const reply = chooseProviderOption(OPENCODE_APPROVAL_OPTIONS, resolvedDecision, pickedOptionCandidates({ answers }))?.id ?? "reject";
+      if (!byPerson && reply !== "reject" && asRecord(pending.request.providerMetadata?.metadata)?.required === true) {
+        throw new AdeExpectedError("OpenCode requires a person to approve this request.", "user");
+      }
+      if (reply === "always" && pending.request.providerMetadata?.persistenceSupported !== true) {
+        throw new AdeExpectedError("OpenCode requires a one-time decision for this request.", "user");
+      }
       // The ask stays open until OpenCode takes the reply: a reply that fails
       // keeps the card (the click shows the error and can be sent again),
       // rather than closing it over an agent that is still parked.
@@ -98106,6 +98186,42 @@ export function createAgentChatService(args: {
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
 
+    // Resume a dormant conversation on its old model before asking Copilot
+    // to change it. Opening it directly on the new one skips the consent step.
+    const editsCopilot = managed.session.provider === "copilot"
+      && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined);
+    if (editsCopilot && copilotSwitches.has(managed)) {
+      throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
+    }
+    const liveCopilotSettings = editsCopilot && (!requestedModel || requestedModel.nextProvider === "copilot")
+      && !requestedPreset && !managed.session.presetId && !managed.session.credentialId
+      && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
+    if (liveCopilotSettings) {
+      const descriptor = requestedModel?.descriptor ?? resolveSessionModelDescriptor(managed.session);
+      const model = descriptor?.providerModelId ?? requestedModel?.nextModel
+        ?? (managed.runtime?.kind === "copilot" ? managed.runtime.modelId : "auto");
+      const changed = requestedModel && (descriptor ? managed.session.modelId !== descriptor.id : managed.session.model !== requestedModel.nextModel);
+      const main = changed && policy.expectedChain !== undefined && managed.session.identityKey === "cto"
+        ? scoutServicesForManaged(managed).state?.getIdentity().modelPreferences : undefined;
+      const returnsToMain = main && main.modelId === descriptor?.id;
+      const contextTier = copilotContextTierFor(descriptor, copilotContextTier
+        ?? (main ? (returnsToMain ? main.copilotContextTier : "default") : managed.session.copilotContextTier));
+      if (changed || reasoningEffort !== undefined || contextTier !== (managed.session.copilotContextTier ?? "default")) {
+        const effort = reasoningEffort !== undefined || (changed && managed.session.reasoningEffort)
+          ? validateSessionReasoningEffort({ provider: "copilot", descriptor, effort: reasoningEffort === undefined ? managed.session.reasoningEffort : reasoningEffort })
+          : managed.session.reasoningEffort;
+        copilotSwitches.add(managed);
+        try {
+          await switchCopilotModel(managed, model, effort, contextTier,
+            copilotAutoTier !== undefined ? copilotAutoTier : (returnsToMain ? main?.copilotAutoTier : managed.session.copilotAutoTier),
+            policy.expectedChain !== undefined);
+          assertExpectedFallbackChain();
+        } finally {
+          copilotSwitches.delete(managed);
+        }
+      }
+    }
+
     // Before the model switch below, so the reports the switch recomputes
     // describe the servers it is switching WITH. Mid-turn the replacement
     // waits for the turn to end (a model switch in the same update, which the
@@ -98288,7 +98404,7 @@ export function createAgentChatService(args: {
         ? savedProviderThread(managed)
         : null;
       if (keptThread) armKeptThreadCheck(managed, managed.session.provider, keptThread.ref);
-      if (managed.runtime && modelChanged && !liveCodexSettings && !liveMuseSettings) {
+      if (managed.runtime && modelChanged && !liveCodexSettings && !liveMuseSettings && !liveCopilotSettings) {
         // A busy Cursor run on the same provider finishes its turn and resets
         // after. A move to another provider stops it now, as every other
         // provider is stopped: left running, it went on editing the worktree
@@ -98506,17 +98622,6 @@ export function createAgentChatService(args: {
         if (modelChanged && !copilotModelOffersLongContext(descriptor)) {
           managed.session.copilotContextTier = "default";
         }
-      }
-
-      if (
-        managed.runtime?.kind === "copilot"
-        && (modelChanged || reasoningEffort !== undefined || copilotContextTier !== undefined)
-      ) {
-        if (copilotContextTier !== undefined) {
-          managed.session.copilotContextTier = copilotContextTierFor(resolveSessionModelDescriptor(managed.session), copilotContextTier);
-        }
-        const copilotModelId = descriptor?.providerModelId ?? managed.runtime.modelId;
-        await sendCopilotModelSettings(managed, copilotModelId, "model");
       }
 
       // Persist the CTO's model choice back into its identity so it becomes the
@@ -98860,10 +98965,6 @@ export function createAgentChatService(args: {
     // turn ran on the old one (ADE-214).
     if (copilotContextTier !== undefined && managed.session.provider === "copilot") {
       managed.session.copilotContextTier = copilotContextTierFor(resolveSessionModelDescriptor(managed.session), copilotContextTier);
-      const runtime = managed.runtime;
-      if (runtime?.kind === "copilot" && runtime.contextTier !== managed.session.copilotContextTier) {
-        await sendCopilotModelSettings(managed, runtime.modelId, "context_tier");
-      }
       // The CTO's window is part of its model pick: a change from anywhere
       // lands in the identity, or the next fresh thread starts on the old one.
       if (managed.session.identityKey === "cto") persistCtoModelPreference(managed, ctoSessionModelId(managed), policy);
@@ -101958,7 +102059,7 @@ export function createAgentChatService(args: {
     // Rewind is Muse's experimental surface: only a build DAEX checked gets the call.
     if (!museRewindBuildChecked(runtime.host.initializeResult)) {
       const version = runtime.host.initializeResult.serverInfo?.version?.trim();
-      return refuse(`${BRAND.NAME} rewinds Muse chats only on Muse 1.4.25, the build it checked; this chat runs ${version ? `Muse ${version}` : "another Muse build"}.`);
+      return refuse(`${BRAND.NAME} hasn't verified conversation rewind for ${version ? `Muse ${version}` : "this Muse build"}.`);
     }
     if (!dryRun && (runtime.busy || runtime.hostStartedTurnIds.size > 0 || managed.session.status === "active")) {
       throw turnInFlightError("Wait for the current Muse turn to finish before rewinding.");
@@ -102078,7 +102179,7 @@ export function createAgentChatService(args: {
       handleMuseNotification(managed, runtime, notification);
     });
     // Answered as `session/resume` is (`SessionResumeResult`).
-    type MuseRewindAttached = { session?: { sessionId?: string }; viewCursor?: string; pendingRequests?: unknown[] };
+    type MuseRewindAttached = { session?: { sessionId?: string }; viewCursor?: string; pendingRequests?: unknown[]; prunedSubagents?: ResumedPrunedSubagent[] };
     let attached: MuseRewindAttached;
     try {
       attached = await runtime.host.command<MuseRewindAttached>("session/rewindAttach", {
@@ -102100,6 +102201,7 @@ export function createAgentChatService(args: {
       });
     }
     runtime.viewCursor = attached.viewCursor ?? null;
+    runtime.checkpointChildren = attached.prunedSubagents ?? [];
     // The source's turns can no longer be retracted or offered again.
     runtime.sentTurnInputs.clear();
     // Rewound to the very first input: the guidance that rode it is gone too.

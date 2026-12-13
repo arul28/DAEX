@@ -64,6 +64,11 @@ const textInput: React.CSSProperties = {
 };
 
 export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
+  const { pin } = useSettingsMachineScope();
+  return <MachineSignIn key={pin?.key ?? "local"} ctx={ctx} />;
+}
+
+function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   /** The machine inside a sentence: "this computer" here, else its name. */
   const where = signInMachineWords(isThisMachine, machineName);
@@ -131,7 +136,9 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
       .then((next) => {
         if (!cancelled) apply(next);
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (!cancelled) setPollError(providerActionMessage(err, "Could not check Antigravity sign-in. Reopen Settings to retry."));
+      });
     return () => {
       cancelled = true;
     };
@@ -209,7 +216,11 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
   }
 
   const busy = isAntigravitySignInRunning(state);
-  const methodHint = METHODS.find((entry) => entry.id === method)?.hint ?? "";
+  const available = METHODS.filter((entry) => state && (state.supportedMethods?.includes(entry.id) ?? true));
+  const selected = available.find((entry) => entry.id === method);
+  const methodHint = selected?.hint ?? (state
+    ? "This version of Antigravity no longer offers separate Gemini Enterprise sign-in. Your saved account is unchanged."
+    : pollError ?? "Checking sign-in methods…");
   // A sign-in the account copied here can land before DAEX's Antigravity
   // does: say it is still being set up, not only "Signed in".
   // Only while a download is on its way: a failed or turned-off download is
@@ -237,11 +248,13 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
             Sign-in method
             <select
-              value={method}
+              value={selected?.id ?? ""}
+              disabled={!state}
               onChange={(event) => setMethod(event.target.value as AntigravityAuthMethod)}
               style={{ ...textInput, fontFamily: SANS_FONT }}
             >
-              {METHODS.map((entry) => (
+              {!selected && <option disabled value="">Choose a sign-in method</option>}
+              {available.map((entry) => (
                 <option key={entry.id} value={entry.id}>{entry.label}</option>
               ))}
             </select>
@@ -256,7 +269,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
           ) : null}
           <button
             type="button"
-            disabled={action.busy === "start"}
+            disabled={!selected || action.busy === "start"}
             onClick={openSheetAndStart}
             style={{ ...outlineButton({ height: 30, padding: "0 14px", fontSize: 12 }), alignSelf: "flex-start" }}
           >

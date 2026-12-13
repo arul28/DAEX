@@ -1214,7 +1214,7 @@ vi.mock("./copilotSdkPool", async (importOriginal) => {
           await mockState.copilotImportHandler?.(pooled, chatId, messages);
         }),
         request: vi.fn(async () => null),
-        setModel: vi.fn(async () => {}),
+        setModel: vi.fn(async () => ({ needsConfirmation: false })),
         setAutoTier: vi.fn(async () => ({ status: "unchanged" })),
         setPermissionMode: vi.fn(async () => ({ mode: "manual", error: null })),
         forkSession: vi.fn(async () => "copilot-forked-1"),

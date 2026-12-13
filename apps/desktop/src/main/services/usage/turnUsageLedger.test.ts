@@ -265,6 +265,10 @@ describe("settling a turn", () => {
     const billed = build(done({ costUsd: 0.3, costSource: "provider", usage: { inputTokens: 10 } }));
     const unsourced = build(done({ costUsd: 0.1, usage: { inputTokens: 10 } }));
     const listPriced = build(done({ costUsd: 0.2, costSource: "list_price", usage: { inputTokens: 10 } }));
+    for (const costBasis of ["managed", "unknown"] as const) {
+      const estimate = build(done({ costUsd: 0.4, costSource: "list_price", costBasis, usage: { inputTokens: 10 } }));
+      expect(estimate).toMatchObject({ costUsd: 0.4, costSource: null, apiEquivalentUsd: unsourced.apiEquivalentUsd });
+    }
     const noCost = build(done({ usage: { inputTokens: 10 } }));
 
     expect(billed).toMatchObject({ costUsd: 0.3, costSource: "provider" });

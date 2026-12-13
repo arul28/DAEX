@@ -53,6 +53,34 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  it.each(["keep", "agent", "convert"])("only spends a Copilot history conversion request with personal consent (%s)", async (answer) => {
+    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
+    const { harness: { service }, session } = await openCopilotChat("full-auto");
+    const sessionId = session.id;
+    const pool = mockState.copilotPooled;
+    pool.setModel.mockResolvedValueOnce({ needsConfirmation: true });
+    const update = service.updateSession({ sessionId, modelId: "github-copilot/other" });
+    const outcome = answer === "convert"
+      ? expect(update).resolves.toMatchObject({ modelId: "github-copilot/other" })
+      : expect(update).rejects.toThrow();
+    const pending = () => service.listPendingInputs({ sessionId }).requests[0];
+    await waitFor(() => Boolean(pending()));
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    expect(pool.setModel.mock.calls[0][3]).not.toHaveProperty("compactionDecision");
+    await service.respondToInput({
+      sessionId, itemId: pending()!.itemId!, decision: "accept",
+      answers: { conversion: [answer === "keep" ? "keep" : "convert"] },
+      ...(answer === "agent" ? { runtimeActor: { kind: "agent", chatSessionId: null } } : {}),
+    } as never);
+    await outcome;
+    if (answer === "convert") {
+      expect(pool.setModel.mock.calls[1][3]).toMatchObject({ compactionDecision: "compact" });
+    } else {
+      expect(pool.setModel).toHaveBeenCalledTimes(1);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    }
+  });
+
   it.each([
     // [level, request, user decision on the card (null: no card expected), Copilot gets]
     ["ask", { kind: "shell", fullCommandText: "rm -rf build" }, "accept", { kind: "approve-once" }],
@@ -174,10 +202,15 @@ describe("copilot chat runtime", () => {
     // symlink targets escaping `sandboxRoot`, or `toolName` shadowing `kind`.
     const sandboxDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-sandbox-")));
     const insideFile = path.join(sandboxDir, "src", "a.ts");
-    const escapeLink = path.join(sandboxDir, "escape-link");
-    const outsideTarget = path.join(tmpHomeRoot, "copilot-outside.txt");
+    const outsideDir = fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-outside-"));
+    const outsideTarget = path.join(outsideDir, "file.txt");
     fs.writeFileSync(outsideTarget, "secret");
-    fs.symlinkSync(outsideTarget, escapeLink);
+    const link = path.join(sandboxDir, "escape-link");
+    // Windows directory junctions exercise the same path resolution without
+    // requiring the test runner to have file-symlink privileges.
+    const windows = process.platform === "win32";
+    fs.symlinkSync(windows ? outsideDir : outsideTarget, link, windows ? "junction" : "file");
+    const escapeLink = windows ? path.join(link, path.basename(outsideTarget)) : link;
     const strictChat = await openCopilotChat("full-auto", {
       permissionPolicy: {
         deniedTools: ["shell"],

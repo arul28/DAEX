@@ -4,7 +4,9 @@ DAEX runs Google's Antigravity CLI, `agy`, two ways: chats run `agy acp` on the
 shared ACP host ([acp-providers-spec.md](acp-providers-spec.md)); terminals run
 the `agy` TUI. ACP lives in the CLI since 1.5.0 (the old standalone
 `agy_acp_server` is gone), so DAEX pins the CLI (tool `antigravity`, currently
-1.5.27). Facts below were verified on 1.5.6 and re-checked on 1.5.19
+1.5.30). On Windows, 1.5.30 reported matching token counts in the turn
+update and the prompt result during a personal-account chat. Earlier checks
+covered 1.5.6 and 1.5.19
 (2026-11-28, Windows x64); 1.5.27's `initialize`, `--help`, and ACP/Swarm
 capabilities were checked on 2026-12-09, and its model catalog
 (`models.availableModels`), per-model effort tiers, and per-family quota
@@ -113,7 +115,7 @@ groups on 2026-12-11. Re-verify when the pin moves.
 
 ## Capabilities
 
-- `authMethods`: `oauth-personal`, `oauth-business`, `gemini-api-key`,
+- `authMethods`: `oauth-personal`, `gemini-api-key`,
   `agent-platform`. Unauthenticated `session/new` → `-32000`.
 - `loadSession`; session `resume`, `close`, `load`, `list`,
   `additionalDirectories`, and `fork` (1.5.23+; wired into `chatProviderFork.ts`,
@@ -561,7 +563,7 @@ proves the login; a flow times out after 5 min.
 | Method | What DAEX does |
 |---|---|
 | Google account (`oauth-personal`, default) | Runs `agy acp --login`. The link's redirect is `https://antigravity.google/oauth-callback`, which shows a code; the user pastes the code (or that page's address). Nothing listens locally, so it works from any machine, phone, web or DAEX Cloud. DAEX validates the link and pasted value before writing to stdin. |
-| Gemini Enterprise (`oauth-business`) | ACP `authenticate`. agy opens the OS browser itself and waits on a `localhost` listener, so it completes only in a browser on the agent's machine. Licence errors become guidance (`enterpriseFailureSentence`); DAEX does not write agy's `gcp` settings block. Not yet run against a real Enterprise account. |
+| Gemini Enterprise (`oauth-business`) | Older machines can still offer this method. Version 1.5.30 no longer advertises it. DAEX keeps the recorded account and requires an explicit choice to change methods. Enterprise access through Google sign-in remains unverified. |
 | Gemini API key (`gemini-api-key`) | `GEMINI_API_KEY` from DAEX's key store (slot `antigravity-gemini`), passed only for this method. agy's `modelProvider: "gemini"` setting outranks `auth.type`, so DAEX reads it as this method. |
 | Agent Platform (`agent-platform`) | `GOOGLE_API_KEY` (slot `antigravity-agent-platform`), or ADC variables plus a project and location kept in `<ADE_HOME>/providers/antigravity.json`. |
 

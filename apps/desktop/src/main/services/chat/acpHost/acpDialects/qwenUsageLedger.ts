@@ -72,15 +72,24 @@ export function qwenUsageFile(dir: string, month: string): string {
 /**
  * The token split of one ledger row: uncached input (the row's `inputTokens`
  * counts `cachedTokens`), cache reads, output, reasoning (`thoughtsTokens`,
- * already inside output), and Qwen's own total. Absent fields stay absent.
+ * included in normalized output), and Qwen's own total. Absent fields stay absent.
  * Pure, so the usage history scanner can read the month files with it.
  */
 export function readQwenUsageRow(row: QwenUsageRow): AcpUsageSample {
   const input = readFiniteNumber(row.inputTokens);
   const cached = readFiniteNumber(row.cachedTokens);
-  const output = readFiniteNumber(row.outputTokens);
+  const candidates = readFiniteNumber(row.outputTokens);
   const thoughts = readFiniteNumber(row.thoughtsTokens);
   const total = readFiniteNumber(row.totalTokens);
+  // Qwen 0.29.10's outputTokenCount uses total minus *inclusive* input
+  // when it lies between candidates and candidates + thoughts. Some backends
+  // include thoughts in candidates, others report them separately. Keep the
+  // original output for older or incomplete rows without corroborating totals.
+  const derived = total !== undefined && input !== undefined ? total - input : undefined;
+  const output = candidates !== undefined && thoughts !== undefined && derived !== undefined
+    && derived > candidates && derived <= candidates + thoughts
+    ? derived
+    : candidates;
   return {
     ...(input !== undefined ? { inputTokens: uncachedInputTokens(input, cached, undefined) } : {}),
     ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
@@ -92,7 +101,8 @@ export function readQwenUsageRow(row: QwenUsageRow): AcpUsageSample {
 
 /**
  * Fold one turn's rows for one session. Rows whose `source` is not `main`
- * are helper or subagent requests and come back grouped by `source`.
+ * are helper or subagent requests. A helper may use multiple models. Keep
+ * each model's counts separate without changing the helper's identity.
  */
 export function summarizeQwenUsageRows(
   rows: readonly QwenUsageRow[],
@@ -104,14 +114,15 @@ export function summarizeQwenUsageRows(
   const usage: AcpUsageSample = {};
   for (const row of main) addTokenCounts(usage, readQwenUsageRow(row));
 
-  const helpers = new Map<string, { usage: AcpSubagentUsage; model?: string }>();
+  const helpers = new Map<string, { source: string; usage: AcpSubagentUsage; model?: string }>();
   for (const row of rows) {
     const source = readTrimmedText(row.source) ?? QWEN_MAIN_USAGE_SOURCE;
     if (source === QWEN_MAIN_USAGE_SOURCE) continue;
-    const entry = helpers.get(source) ?? { usage: {} };
+    const model = readTrimmedText(row.model);
+    const key = JSON.stringify([source, model]);
+    const entry = helpers.get(key) ?? { source, model, usage: {} };
     addTokenCounts(entry.usage, readQwenUsageRow(row));
-    entry.model = readTrimmedText(row.model) ?? entry.model;
-    helpers.set(source, entry);
+    helpers.set(key, entry);
   }
 
   const last = rows[rows.length - 1];
@@ -121,10 +132,10 @@ export function summarizeQwenUsageRows(
     ...(Object.keys(usage).length ? { usage } : {}),
     ...(main.length ? { requestCount: main.length } : {}),
     ...(servedModel ? { servedModel } : {}),
-    account: readAccount(readTrimmedText(last?.authType) ?? null),
-    subagents: [...helpers].map(([source, entry]) => ({
-      agentId: source,
-      label: source,
+    account: readAccount(readTrimmedText(lastMain?.authType) ?? readTrimmedText(last?.authType) ?? null),
+    subagents: [...helpers.values()].map((entry) => ({
+      agentId: entry.source,
+      label: entry.source,
       ...(entry.model ? { model: entry.model } : {}),
       usage: entry.usage,
     })),

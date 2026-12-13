@@ -57,7 +57,7 @@ export const ACP_PROVIDER_METADATA: Readonly<Record<AcpProviderId, AcpProviderMe
     label: "Antigravity",
     statusLabel: "Antigravity",
     loginCommand: null,
-    loginHint: "sign in from Settings > Providers > Antigravity (Google account, Gemini Enterprise, Gemini API key, or Agent Platform)",
+    loginHint: "sign in from Settings > Providers > Antigravity (Google account, Gemini API key, or Agent Platform)",
     // Passed through untouched. The agy CLI keeps its login in the OS
     // keyring and ~/.gemini/antigravity-cli whatever GEMINI_HOME says.
     configHomeEnv: "GEMINI_HOME",

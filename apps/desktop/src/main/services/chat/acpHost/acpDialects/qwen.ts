@@ -1,7 +1,7 @@
 /**
  * Qwen Code dialect. `qwen --acp`, npm package `@qwen-code/qwen-code`.
  *
- * Live handshakes on 0.22.3, 0.25.0 and 0.28.7 are identical apart from the
+ * Live handshakes on 0.29.1 and 0.29.10 are identical apart from the
  * version string: `loadSession`, session list/resume, image + audio prompts,
  * MCP http/sse, `session/set_config_option` for mode/model/reasoning_effort.
  * Slash via `available_commands_update`. The 0.24.0 handshake captured earlier

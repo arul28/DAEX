@@ -118,6 +118,42 @@ describe("createAgentChatService", () => {
         .toEqual([expect.objectContaining({ itemId: "perm-1", resolution: "accepted" })]);
     });
 
+    it("respects OpenCode policy changes after a chat-wide grant and a mandatory read-only ask in Plan", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "opencode",
+        model: "",
+        modelId: "opencode/openai/gpt-5.4",
+        opencodePermissionMode: "plan",
+      });
+      const sessionId = session.id;
+      await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
+      const { client, publish } = mockState.openCodeServer!;
+      const sessionID = (await client.session.create.mock.results[0]!.value).id as string;
+      const ask = async (id: string, command: string, policy: { save?: string[]; metadata?: { required: boolean } }) => {
+        publish({ type: "permission.asked", data: { id, sessionID, action: "shell", resources: [command], ...policy } });
+        await vi.waitFor(() => {
+          expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([id]);
+        });
+      };
+      await ask("saved", "npm run build", { save: ["npm run build"] });
+      await service.respondToInput({ sessionId, itemId: "saved", decision: "accept_for_session" });
+      await ask("no-save", "npm run build", {});
+      await expect(service.respondToInput({ sessionId, itemId: "no-save", decision: "accept_for_session" })).rejects.toThrow();
+      await service.respondToInput({ sessionId, itemId: "no-save", decision: "decline" });
+      await ask("required", "git log", { metadata: { required: true } });
+      await expect(service.respondToInput({
+        sessionId, itemId: "required", decision: "accept", runtimeActor: { kind: "agent", chatSessionId: null },
+      } as never)).rejects.toThrow();
+      expect(client.permission.reply).toHaveBeenCalledTimes(2);
+      expect(client.permission.reply).toHaveBeenLastCalledWith(expect.objectContaining({ requestID: "no-save", decision: "reject" }));
+      await service.respondToInput({ sessionId, itemId: "required", decision: "accept" });
+      expect(client.permission.reply).toHaveBeenLastCalledWith(expect.objectContaining({ requestID: "required", decision: "once" }));
+    });
+
     // The answer Claude receives is what it acts on: picks verbatim, a typed
     // reply marked as the user talking back, and a decline as "stop and ask",
     // never as licence to pick for them.

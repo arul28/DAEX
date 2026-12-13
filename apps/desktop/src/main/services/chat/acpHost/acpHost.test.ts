@@ -2485,6 +2485,9 @@ describe("pooling", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("MCP injection", () => {
+  // Use a native executable for direct stdio. Extensionless Windows commands
+  // go through cmd.exe and have a different argument prefix.
+  const bridgeExecutable = process.platform === "win32" ? "C:\\daex\\daex.exe" : "/opt/daex/bin/daex";
   it("drops an HTTP server when the agent did not advertise HTTP", async () => {
     const harness = makeHarness(qwenDialect, {
       agentCapabilities: { loadSession: true, mcpCapabilities: { http: false, sse: false } },
@@ -2526,7 +2529,7 @@ describe("MCP injection", () => {
           name: "daex-cto",
           url: "http://127.0.0.1:43123/mcp",
           headers: { Authorization: "Bearer tok-123" },
-          stdioBridgeCommand: "/opt/daex/bin/daex",
+          stdioBridgeCommand: bridgeExecutable,
         }],
       }),
     );
@@ -2535,7 +2538,7 @@ describe("MCP injection", () => {
     expect(servers).toEqual([
       {
         name: "daex-cto",
-        command: "/opt/daex/bin/daex",
+        command: bridgeExecutable,
         args: ["mcp", "stdio-bridge"],
         env: [
           { name: "ADE_MCP_BRIDGE_URL", value: "http://127.0.0.1:43123/mcp" },
@@ -2601,7 +2604,7 @@ describe("MCP injection", () => {
         ],
         registryMcpBridge: {
           names: new Set(["HIGGSFIELD", "legacy"]),
-          command: "/opt/daex/bin/daex",
+          command: bridgeExecutable,
           env: { ADE_HOME: "/tmp/test-ade-home" },
         },
       }),
@@ -2611,13 +2614,13 @@ describe("MCP injection", () => {
     expect(servers).toEqual([
       {
         name: "HIGGSFIELD",
-        command: "/opt/daex/bin/daex",
+        command: bridgeExecutable,
         args: ["mcp", "stdio-bridge", "registry", "HIGGSFIELD"],
         env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
       },
       {
         name: "legacy",
-        command: "/opt/daex/bin/daex",
+        command: bridgeExecutable,
         args: ["mcp", "stdio-bridge", "registry", "legacy"],
         env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
       },
