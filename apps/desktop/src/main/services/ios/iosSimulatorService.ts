@@ -9089,6 +9089,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const live = bridge.getLaneTunnelTarget?.(laneKey) ?? null;
     if (live && live.port === server.port && live.metroPid === server.pid && ownedExpoTunnelLanes.has(laneKey)) {
+      args.captureAnalytics?.("expo_sent_to_phone");
       return phoneSendReady(previewId, facts);
     }
     let opened: { phonePreview?: PhonePreviewFacts };
@@ -9107,6 +9108,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         ? phoneSendRefusal("needs-dev-build", previewId, finalFacts)
         : phoneSendRefusal("stopped", previewId, finalFacts);
     }
+    args.captureAnalytics?.("expo_sent_to_phone");
     return phoneSendReady(previewId, finalFacts);
   };
   /** `daex apple share`: the lane's AppDrop link (build, publish, dry run, revoke, crashes). */

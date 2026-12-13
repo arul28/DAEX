@@ -4,6 +4,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { expoPreviewId, newestExpoServer, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { BRAND } from "../../../shared/brand";
 import { Button } from "../ui/Button";
+import { captureError } from "../../../shared/sentry/capture";
 import { useDeviceMachinePin } from "./useDeviceMachinePin";
 
 const POLL_MS = 10_000;
@@ -85,7 +86,8 @@ export function AppleExpoPhoneBar({
     let result: AppleExpoSendToPhoneResult;
     try {
       result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: previewIdRef.current }, pinRef.current);
-    } catch {
+    } catch (error) {
+      captureError(error, { level: "warning", handled: true, fingerprint: ["apple", "expo-send-to-phone"] });
       if (previewKeyRef.current === key) setSend({ kind: "refused", message: "Couldn't send it. Try again." });
       return;
     }
