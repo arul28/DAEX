@@ -349,46 +349,73 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
     const touchedIds = [...new Set(orderedPending.map((entry) => entry.id))];
     const [revisionRows, liveEpoch] = await Promise.all([
       env.DB.prepare(`
-        select item_id, updated_at from password_items
+        select item_id, updated_at, deleted from password_items
         where user_id = ? and item_id in (select value from json_each(?))
-      `).bind(userId, JSON.stringify(touchedIds)).all<{ item_id: string; updated_at: string }>(),
+      `).bind(userId, JSON.stringify(touchedIds)).all<{ item_id: string; updated_at: string; deleted: number }>(),
       currentEpoch(env, userId),
     ]);
-    const revisionById = new Map((revisionRows.results ?? []).map((row) => [row.item_id, row.updated_at]));
+    const storedById = new Map((revisionRows.results ?? []).map((row) => [row.item_id, row]));
 
     let changedCount = 0;
     let nonCapFailures = 0;
-    let possibleCapFailures = 0;
+    const possibleCapEntries: PendingWrite[] = [];
     for (let i = 0; i < orderedPending.length; i += 1) {
       const entry = orderedPending[i]!;
       const changed = (writeOutcomes[i]?.meta?.changes ?? 0) > 0;
+      const storedRow = storedById.get(entry.id) ?? null;
       if (changed) {
         changedCount += 1;
-        results[entry.index] = { id: entry.id, status: "ok", revision: revisionById.get(entry.id) ?? null };
+        results[entry.index] = { id: entry.id, status: "ok", revision: storedRow?.updated_at ?? null };
       } else if (!entry.deleted && liveEpoch !== null && (entry.sealedEpoch === null || entry.sealedEpoch < liveEpoch)) {
         nonCapFailures += 1;
         results[entry.index] = { id: entry.id, status: "stale_key", epoch: liveEpoch };
       } else {
-        if (!entry.deleted && (!entry.ifRevision || (entry.ifRevision === "absent" && !revisionById.has(entry.id)))) {
-          possibleCapFailures += 1;
+        const isPossibleCap = !entry.deleted && (
+          !entry.ifRevision
+          || (entry.ifRevision === "absent" && !storedRow)
+          || (entry.ifRevision !== "absent" && storedRow?.deleted === 1 && storedRow.updated_at === entry.ifRevision)
+        );
+        if (isPossibleCap) {
+          possibleCapEntries.push(entry);
         } else {
           nonCapFailures += 1;
+          results[entry.index] = { id: entry.id, status: "stale", revision: storedRow?.updated_at ?? null };
         }
-        results[entry.index] = { id: entry.id, status: "stale", revision: revisionById.get(entry.id) ?? null };
       }
     }
-    if (changedCount === 0 && possibleCapFailures > 0 && nonCapFailures === 0) {
-      if (await countAndGuard({
+    let limitReached = false;
+    if (possibleCapEntries.length > 0) {
+      const atCap = await countAndGuard({
         env,
         table: "password_items",
         userId,
         adding: 1,
         ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
         extraWhere: " and deleted = 0",
-      })) {
-        return json({ ok: false, error: "password limit reached", code: "password_limit_reached" }, { status: 429 });
+      });
+      if (atCap) {
+        if (changedCount === 0 && nonCapFailures === 0) {
+          return json({ ok: false, error: "password limit reached", code: "password_limit_reached" }, { status: 429 });
+        }
+        // Keep cap-refused items omitted from `results` (instead of reporting
+        // `stale`, which clients treat as another device winning and drop) so
+        // callers keep them queued while still settling the rest of the batch.
+        limitReached = true;
+      } else {
+        for (const entry of possibleCapEntries) {
+          results[entry.index] = {
+            id: entry.id,
+            status: "stale",
+            revision: storedById.get(entry.id)?.updated_at ?? null,
+          };
+        }
       }
     }
+    return json({
+      ok: true,
+      results: results.filter((entry): entry is WriteResult => entry !== null),
+      ...(limitReached ? { limitReached: true } : {}),
+    });
   }
 
   return json({ ok: true, results: results.filter((entry): entry is WriteResult => entry !== null) });

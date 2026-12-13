@@ -199,6 +199,23 @@ describe("passwords relay routes", () => {
       expect.objectContaining({ id: "rotated_0001", status: "ok" }),
       expect.objectContaining({ id: "seed_0000", status: "ok" }),
     ]);
+
+    // If a delete in a delete-and-add batch fails its `ifRevision` check at the
+    // cap, report `stale` only for the delete and omit the cap-refused insert
+    // (with `limitReached: true`) so clients keep the new password queued instead
+    // of dropping it as `stale`.
+    const staleRotate = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [
+        { id: "queued_0001", ciphertext: "ct-queued", ifRevision: "absent" },
+        { id: "seed_0001", deleted: true, ifRevision: "1999-01-01T00:00:00.000Z" },
+      ],
+    });
+    expect(staleRotate.status).toBe(200);
+    expect(staleRotate.body.limitReached).toBe(true);
+    expect(staleRotate.body.results).toEqual([
+      expect.objectContaining({ id: "seed_0001", status: "stale" }),
+    ]);
+
     const liveCount = (raw.prepare("select count(*) as n from password_items where user_id = ? and deleted = 0").get("user_a" as never) as { n: number }).n;
     expect(liveCount).toBe(5_000);
   });
