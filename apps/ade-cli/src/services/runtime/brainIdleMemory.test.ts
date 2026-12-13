@@ -1,7 +1,7 @@
 import type { AdeRuntime } from "../../bootstrap";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { holdIdleReleaseAfterWake, noteDesktopQuitting, noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened } from "./brainIdleMemory";
+import { holdIdleReleaseAfterWake, noteDesktopQuitting, noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened, onDesktopQuitNoted, readBrainClientPresence } from "./brainIdleMemory";
 
 /**
  * The brain's unattended release (`brainIdleMemory.ts`): while no desktop
@@ -157,6 +157,31 @@ describe("unattended agent release", () => {
     expect(releaseMemory).toHaveBeenCalledTimes(1);
 
     noteUserClientClosed("desktop", null);
+  });
+
+  // The clean idle exit (`brainCleanIdleExit.ts`) may only follow the last
+  // window's quit, and any client that comes back cancels it.
+  it("arms the clean idle exit only on the last window's quit, and any reconnect disarms it", () => {
+    const sources = { listRuntimes: vi.fn((): AdeRuntime[] => []) };
+    const armed = vi.fn();
+    const unsubscribe = onDesktopQuitNoted(armed);
+    noteUserClientOpened("desktop");
+    noteUserClientOpened("desktop");
+    noteDesktopQuitting(sources);
+    expect(armed).not.toHaveBeenCalled();
+    expect(readBrainClientPresence().desktopQuitNotedAtMs).toBeNull();
+
+    noteUserClientClosed("desktop", null);
+    noteDesktopQuitting(sources);
+    expect(armed).toHaveBeenCalledTimes(1);
+    expect(readBrainClientPresence().desktopQuitNotedAtMs).not.toBeNull();
+    noteUserClientClosed("desktop", null);
+
+    // A relaunch, a reload or a phone: the pending exit is off.
+    noteUserClientOpened("remote");
+    expect(readBrainClientPresence().desktopQuitNotedAtMs).toBeNull();
+    noteUserClientClosed("remote", null);
+    unsubscribe();
   });
 
   it("gives nothing back for two minutes after a cloud computer wakes, then releases as usual", async () => {

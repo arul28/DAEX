@@ -98,6 +98,33 @@ let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
+/**
+ * `performance.now()` when the last desktop window said it is quitting, until
+ * any client connects again. Read by the clean idle exit
+ * (`brainCleanIdleExit.ts`), the only thing that may end the brain after a quit.
+ */
+let desktopQuitNotedAtMs: number | null = null;
+const desktopQuitListeners = new Set<() => void>();
+
+export type BrainClientPresence = {
+  desktopClients: number;
+  remoteClients: number;
+  desktopQuitNotedAtMs: number | null;
+  wakeHoldLeftMs: number;
+};
+
+/** Who uses this brain now, for the clean idle exit's gate. */
+export function readBrainClientPresence(): BrainClientPresence {
+  return { desktopClients, remoteClients, desktopQuitNotedAtMs, wakeHoldLeftMs: wakeHoldLeftMs() };
+}
+
+/** Told each time the last desktop says it is quitting. Returns the unsubscribe. */
+export function onDesktopQuitNoted(listener: () => void): () => void {
+  desktopQuitListeners.add(listener);
+  return () => {
+    desktopQuitListeners.delete(listener);
+  };
+}
 
 /**
  * A cloud computer woke (or shows a sign of it): no idle release for
@@ -117,6 +144,8 @@ export type UserClientKind = "desktop" | "remote";
 
 export function noteUserClientOpened(kind: UserClientKind): void {
   setBrainLoopWatchdogDormant(false);
+  // Any client back (a relaunch, a reload, a phone) cancels a pending clean idle exit.
+  desktopQuitNotedAtMs = null;
   if (kind === "desktop") {
     desktopClients += 1;
     if (historyTimer) clearTimeout(historyTimer);
@@ -180,6 +209,18 @@ export type DesktopQuittingReleaseResult = {
  * schedules, CLI sessions, and connected sync peers remain untouched.
  */
 export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
+  // The last window quitting is what lets the clean idle exit consider leaving;
+  // every other condition is checked there, after its grace window.
+  if (sources && desktopClients <= 1 && remoteClients === 0) {
+    desktopQuitNotedAtMs = performance.now();
+    for (const listener of [...desktopQuitListeners]) {
+      try {
+        listener();
+      } catch {
+        // A listener never blocks the quit's memory release.
+      }
+    }
+  }
   if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
     return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
   }

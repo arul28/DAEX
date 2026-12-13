@@ -87,6 +87,13 @@ Rules:
   (`shared/sentry/logBridge.ts`); info and debug lines never leave the machine
   except in a diagnostic report's log tail.
 
+The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
+`brain.clean_idle_exit` to `brain.jsonl` and flushes before it exits 0, and
+`brain.clean_idle_exit_held` (`blocker`: a closed code such as `work_running`,
+`paired_devices` or `account_signed_in`) once per change while a condition
+holds it. The Windows supervisor log says `exited cleanly while idle`; the
+macOS watchdog reports `idle_exited`.
+
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
 who wrote what, so a vanished project can be traced.

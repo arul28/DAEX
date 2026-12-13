@@ -15,6 +15,7 @@ import {
   BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
   type BrainLoopWatchdogBreadcrumb,
 } from "./brainLoopWatchdog";
+import { type BrainIdleExitRecord, readBrainIdleExitRecord } from "./brainCleanIdleExit";
 
 /**
  * The one action an external watchdog is allowed to take.
@@ -27,6 +28,14 @@ import {
  * job), because a domain in on-demand-only mode ignores `KeepAlive` and would
  * leave the brain dead. That is still launchd starting launchd's job, not a
  * second supervisor.
+ *
+ * A brain that is simply not running is the other case. launchd leaves the
+ * brain stopped after an exit 0 (`KeepAlive` = `{ SuccessfulExit: false }`),
+ * which is meant only for the clean idle exit (`brainCleanIdleExit.ts`). That
+ * exit leaves a record, so the check leaves such a brain alone
+ * (`idle_exited`); a stopped brain without one asks launchd to start its job
+ * (`startStoppedService`, a no-op while the job runs), so an exit 0 from
+ * anywhere else (an older brain build) never leaves the machine without one.
  */
 export const BRAIN_WATCHDOG_KILL_COMMAND = "external-watchdog";
 
@@ -34,6 +43,7 @@ export type BrainWatchdogCheckResult = {
   ok: true;
   action:
     | "absent"
+    | "idle_exited"
     | "healthy"
     | "self"
     | "already_exited"
@@ -218,6 +228,13 @@ export function runBrainWatchdogCheck(args: {
    * error text, or null when it succeeded.
    */
   restartService?: (pid: number) => string | null;
+  /**
+   * Starts the service's job when no brain runs and none left the clean idle
+   * exit record (macOS: plain `launchctl kickstart`, a no-op on a running job).
+   * Returns the start's error text, or null.
+   */
+  startStoppedService?: () => string | null;
+  readIdleExitRecord?: (runtimeDir: string) => BrainIdleExitRecord | null;
   platform?: NodeJS.Platform;
   /** Injectable so tests never have to inspect a real process. */
   /** Live pid's start time in ms; `null` means "could not tell" (no kill). */
@@ -256,15 +273,42 @@ export function runBrainWatchdogCheck(args: {
     previousStaleBeat: previousRecord?.staleBeat ?? null,
   });
 
-  if (verdict.action === "absent") {
+  /**
+   * No brain runs: leave it stopped when it left through the clean idle exit,
+   * else ask the service to start it. Best effort, never throws.
+   */
+  const whenStopped = (result: BrainWatchdogCheckResult): BrainWatchdogCheckResult => {
+    if (!args.startStoppedService) return result;
+    const idleExit = (args.readIdleExitRecord ?? readBrainIdleExitRecord)(args.runtimeDir);
+    if (idleExit) {
+      return {
+        ...result,
+        action: "idle_exited",
+        pid: idleExit.pid,
+        message: `Brain pid ${idleExit.pid} exited cleanly while idle; it stays stopped until the next daex command or app launch starts it.`,
+      };
+    }
+    let startError: string | null = null;
+    try {
+      startError = args.startStoppedService();
+    } catch (error) {
+      startError = error instanceof Error ? error.message : String(error);
+    }
     return {
+      ...result,
+      message: `${result.message} Asked the service to start it${startError ? `, which failed: ${startError}` : "."}`,
+    };
+  };
+
+  if (verdict.action === "absent") {
+    return whenStopped({
       ok: true,
       action: "absent",
       pid: null,
       ageMs: null,
       staleAfterMs,
       message: "No brain heartbeat to check.",
-    };
+    });
   }
   if (verdict.action === "self") {
     return {
@@ -287,14 +331,14 @@ export function runBrainWatchdogCheck(args: {
     };
   }
   if (verdict.action === "already_exited") {
-    return {
+    return whenStopped({
       ok: true,
       action: "already_exited",
       pid: verdict.pid,
       ageMs: verdict.ageMs,
       staleAfterMs,
       message: `Brain pid ${verdict.pid} already exited — the service supervisor owns the restart.`,
-    };
+    });
   }
   if (verdict.action === "machine_slept") {
     return {
@@ -355,14 +399,14 @@ export function runBrainWatchdogCheck(args: {
     // recycled pid forever, and every later check would re-run this same probe
     // against a process that has nothing to do with ADE.
     try { fs.unlinkSync(brainHeartbeatPath(args.runtimeDir)); } catch { /* already gone */ }
-    return {
+    return whenStopped({
       ok: true,
       action: "already_exited",
       pid: verdict.pid,
       ageMs: verdict.ageMs,
       staleAfterMs,
       message: `Brain pid ${verdict.pid} is no longer the brain that wrote this heartbeat — cleared the stale record instead of stopping it.`,
-    };
+    });
   }
 
   // Wedged. Breadcrumb first, so the record survives even if the kill races.

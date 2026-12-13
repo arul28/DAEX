@@ -1,0 +1,281 @@
+import fs from "node:fs";
+import path from "node:path";
+import { writeJsonAtomic } from "./atomicJson";
+
+/**
+ * The brain's clean idle exit: after the desktop app quits, a brain with
+ * nothing to do and nobody who could reach it leaves, so the machine pays
+ * 0 MB for DAEX instead of the ~115-145 MB an idle brain holds. The next
+ * desktop launch, `daex` command or deeplink starts it again through the
+ * service manager (the same path that wakes a stopped service today).
+ *
+ * The exit code is the whole contract with the supervisors:
+ *
+ * - `0` ({@link BRAIN_CLEAN_IDLE_EXIT_CODE}) only from this exit. launchd
+ *   (`KeepAlive` = `{ SuccessfulExit: false }`), systemd
+ *   (`RestartPreventExitStatus=0`), the Windows supervisor loop and the
+ *   detached Linux supervisor all leave the brain stopped on it.
+ * - {@link BRAIN_SUPERVISOR_RESTART_EXIT_CODE} (75, `EX_TEMPFAIL`) from every
+ *   other orderly stop of a brain the service started: a stop signal, the
+ *   `shutdown` request (Windows' cooperative restart, a desktop retiring an
+ *   older brain), a lost socket, a memory-pressure or freshness restart. Each
+ *   of those relied on the supervisor restarting a brain that exited, and
+ *   still gets that.
+ * - Crashes keep their own non-zero code (or signal), and restart as before.
+ *
+ * The windows and detached supervisors also require the sentinel
+ * ({@link BRAIN_IDLE_EXIT_FILE}) naming the brain they just watched exit, so a
+ * brain from before this change that exits 0 on a restart request is still
+ * restarted. The macOS watchdog reads the same sentinel to leave a cleanly
+ * exited brain alone instead of starting it again.
+ *
+ * Every condition below fails closed: a fact that cannot be read keeps the
+ * brain running.
+ */
+
+export const BRAIN_CLEAN_IDLE_EXIT_CODE = 0;
+/** `EX_TEMPFAIL` (sysexits.h): "try again later", i.e. restart me. */
+export const BRAIN_SUPERVISOR_RESTART_EXIT_CODE = 75;
+
+/**
+ * How long after the desktop said it is quitting the brain waits before it
+ * may leave: a window reload, a quick relaunch or a `daex` command right
+ * after quit reconnects inside it and cancels the exit.
+ */
+export const BRAIN_CLEAN_IDLE_EXIT_GRACE_MS = 8_000;
+/** How often a held exit looks again (a turn finishing, a terminal closing). */
+export const BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS = 30_000;
+
+/** Written to the machine runtime dir right before the clean idle exit; cleared on every brain start. */
+export const BRAIN_IDLE_EXIT_FILE = "brain-idle-exit.json";
+
+export type BrainIdleExitRecord = {
+  pid: number;
+  /** Wall-clock ms of the exit. */
+  ts: number;
+  reason: "clean_idle_exit";
+};
+
+export function brainIdleExitPath(runtimeDir: string): string {
+  return path.join(runtimeDir, BRAIN_IDLE_EXIT_FILE);
+}
+
+export function writeBrainIdleExitRecord(runtimeDir: string, record: BrainIdleExitRecord): void {
+  fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+  writeJsonAtomic(brainIdleExitPath(runtimeDir), record, String(record.pid));
+}
+
+export function readBrainIdleExitRecord(runtimeDir: string): BrainIdleExitRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(brainIdleExitPath(runtimeDir), "utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const record = parsed as Partial<BrainIdleExitRecord>;
+  const pid = Number(record.pid);
+  const ts = Number(record.ts);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(ts) || ts <= 0) return null;
+  if (record.reason !== "clean_idle_exit") return null;
+  return { pid, ts, reason: "clean_idle_exit" };
+}
+
+/** A brain that starts is no longer cleanly exited: the watchdog judges it again. */
+export function clearBrainIdleExitRecord(runtimeDir: string): void {
+  try {
+    fs.unlinkSync(brainIdleExitPath(runtimeDir));
+  } catch {
+    // Absent already.
+  }
+}
+
+/**
+ * The exit code of a brain that finished in order. Only a brain the service
+ * started exits {@link BRAIN_SUPERVISOR_RESTART_EXIT_CODE}: a hand-run
+ * `daex serve`, an app's own brain and an embedded runtime have no supervisor
+ * to read it and exit 0 as before. `supervised` null (the service manager did
+ * not answer) is treated as supervised: a restart that was not needed costs a
+ * start, a brain left down costs the person their phone and automations.
+ */
+export function brainOrderlyExitCode(args: { cleanIdleExit: boolean; supervised: boolean | null }): number {
+  if (args.cleanIdleExit) return BRAIN_CLEAN_IDLE_EXIT_CODE;
+  return args.supervised === false ? 0 : BRAIN_SUPERVISOR_RESTART_EXIT_CODE;
+}
+
+/**
+ * Everything the gate reads. A `null` count or flag means it could not be
+ * read, and holds the brain like a positive one.
+ */
+export type BrainCleanIdleExitFacts = {
+  /** Started by this channel's launchd job, systemd unit or Windows supervisor. */
+  supervised: boolean | null;
+  embedded: boolean;
+  /** A DAEX Cloud computer sleeps through its own rules; it never exits here. */
+  cloudComputer: boolean;
+  /** `performance.now()` when the last desktop said it is quitting; null when none did since a client last came. */
+  desktopQuitNotedAtMs: number | null;
+  nowMs: number;
+  desktopClients: number;
+  remoteClients: number;
+  /** Any open connection on the brain's endpoints (a `daex` command, a window, a test). */
+  openConnections: boolean;
+  wakeHoldLeftMs: number;
+  /** `readMachineRuntimeActivitySummary().idle` (turns, pending approvals, terminals, lane setups, PR watches, recordings). */
+  activityIdle: boolean | null;
+  activeAgentCliSessions: number | null;
+  /** Soonest chat schedule, automation, wait, webhook wake or PR deadline; null when none. */
+  nextScheduledWakeAtMs: number | null;
+  /** The schedule read failed or timed out. */
+  scheduledWakeUnknown: boolean;
+  activeRemoteRuns: number | null;
+  /** The loop watchdog's current command is `idle` (no tracked RPC in flight). */
+  commandIdle: boolean;
+  /** A device on any project's sync host right now. */
+  syncPeersConnected: boolean | null;
+  /** Phones and computers paired to this machine (`sync-paired-devices.json`). */
+  pairedDevices: number | null;
+  /** Signed in to a DAEX account: the phone, the web app and the account's other computers reach this one. */
+  accountSignedIn: boolean | null;
+  /** Enabled automation rules that run here, in any booted project, personal chats or the scouts scope. */
+  automations: number | null;
+  /** A booted project's Linear rules or Linear agent want events. */
+  linearIngress: boolean | null;
+  scouts: number | null;
+  updateInFlight: boolean;
+};
+
+export type BrainCleanIdleExitDecision =
+  | { exit: true }
+  | { exit: false; blocker: BrainCleanIdleExitBlocker; retry: boolean };
+
+export type BrainCleanIdleExitBlocker =
+  | "not_supervised"
+  | "embedded"
+  | "cloud_computer"
+  | "no_desktop_quit"
+  | "grace"
+  | "client_connected"
+  | "wake_hold"
+  | "update_in_flight"
+  | "work_running"
+  | "scheduled_wake"
+  | "remote_run"
+  | "sync_peer_connected"
+  | "paired_devices"
+  | "account_signed_in"
+  | "automations"
+  | "linear_ingress"
+  | "scouts";
+
+/**
+ * Pure: whether the brain may make its clean idle exit now. `retry` false
+ * means nothing short of a client coming back and quitting again can change
+ * the answer (the brain stops looking); true means look again later.
+ */
+export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainCleanIdleExitDecision {
+  const hold = (blocker: BrainCleanIdleExitBlocker, retry = true): BrainCleanIdleExitDecision => ({ exit: false, blocker, retry });
+  // Who the brain is: these never change for this process.
+  if (facts.embedded) return hold("embedded", false);
+  if (facts.cloudComputer) return hold("cloud_computer", false);
+  if (facts.supervised !== true) return hold("not_supervised", false);
+  // The quit itself.
+  if (facts.desktopQuitNotedAtMs == null) return hold("no_desktop_quit", false);
+  if (facts.nowMs - facts.desktopQuitNotedAtMs < BRAIN_CLEAN_IDLE_EXIT_GRACE_MS) return hold("grace");
+  if (facts.desktopClients > 0 || facts.remoteClients > 0 || facts.openConnections) return hold("client_connected");
+  if (facts.wakeHoldLeftMs > 0) return hold("wake_hold");
+  if (facts.updateInFlight) return hold("update_in_flight");
+  // Who could reach it after it left: kept alive for them.
+  if (facts.accountSignedIn !== false) return hold("account_signed_in");
+  if (facts.pairedDevices !== 0) return hold("paired_devices");
+  if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
+  // What would stop running.
+  if (facts.automations !== 0) return hold("automations");
+  if (facts.linearIngress !== false) return hold("linear_ingress");
+  if (facts.scouts !== 0) return hold("scouts");
+  if (facts.activityIdle !== true || facts.activeAgentCliSessions !== 0) return hold("work_running");
+  if (facts.activeRemoteRuns !== 0 || !facts.commandIdle) return hold("remote_run");
+  if (facts.scheduledWakeUnknown || facts.nextScheduledWakeAtMs != null) return hold("scheduled_wake");
+  return { exit: true };
+}
+
+/**
+ * Drives the gate: armed by each desktop quit, it waits out the grace window,
+ * then asks {@link decideBrainCleanIdleExit} and looks again every
+ * {@link BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS} while a held condition can still
+ * clear (a turn finishing). A client that connects disarms it
+ * (`desktopQuitNotedAtMs` goes null, which the next look reads). Calls
+ * `onExit` at most once. Returns the stop.
+ */
+export function startBrainCleanIdleExitMonitor(args: {
+  readFacts: () => Promise<BrainCleanIdleExitFacts>;
+  onDesktopQuitNoted: (listener: () => void) => () => void;
+  onExit: () => void;
+  /**
+   * Synchronous last look right before `onExit`: the fact reads await, and a
+   * client that connected meanwhile must still cancel the exit.
+   */
+  stillClear: () => boolean;
+  logger: { info: (event: string, fields?: Record<string, unknown>) => void };
+  recheckMs?: number;
+}): () => void {
+  const recheckMs = args.recheckMs ?? BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let exited = false;
+  let checking = false;
+  let lastBlocker: string | null = null;
+  const schedule = (delayMs: number): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void check();
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+  };
+  const check = async (): Promise<void> => {
+    if (stopped || exited || checking) return;
+    checking = true;
+    let decision: BrainCleanIdleExitDecision;
+    let facts: BrainCleanIdleExitFacts | null = null;
+    try {
+      facts = await args.readFacts();
+      decision = decideBrainCleanIdleExit(facts);
+    } catch {
+      decision = { exit: false, blocker: "work_running", retry: true };
+    } finally {
+      checking = false;
+    }
+    if (stopped || exited) return;
+    if (decision.exit && !args.stillClear()) {
+      decision = { exit: false, blocker: "client_connected", retry: true };
+    }
+    if (decision.exit) {
+      exited = true;
+      args.logger.info("brain.clean_idle_exit", {});
+      args.onExit();
+      return;
+    }
+    if (decision.blocker !== lastBlocker) {
+      lastBlocker = decision.blocker;
+      // Once per change, so a held exit explains itself in brain.jsonl without a line every 30 s.
+      if (decision.blocker !== "grace") args.logger.info("brain.clean_idle_exit_held", { blocker: decision.blocker });
+    }
+    if (!decision.retry) return;
+    const graceLeftMs = decision.blocker === "grace" && facts?.desktopQuitNotedAtMs != null
+      ? BRAIN_CLEAN_IDLE_EXIT_GRACE_MS - (facts.nowMs - facts.desktopQuitNotedAtMs)
+      : null;
+    schedule(graceLeftMs != null ? graceLeftMs + 50 : recheckMs);
+  };
+  const unsubscribe = args.onDesktopQuitNoted(() => {
+    if (stopped || exited) return;
+    lastBlocker = null;
+    schedule(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS);
+  });
+  return () => {
+    stopped = true;
+    unsubscribe();
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+}

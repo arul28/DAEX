@@ -51,6 +51,7 @@ import {
   resolveMachineAdeLayout,
   resolveReachableMachineRuntimeSocketPath,
 } from "../services/projects/machineLayout";
+import { BRAIN_IDLE_EXIT_FILE } from "../services/runtime/brainCleanIdleExit";
 import { BRAIN_HEARTBEAT_FILE } from "../services/runtime/brainHeartbeat";
 import { BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE } from "../services/runtime/brainLoopWatchdog";
 import {
@@ -1775,6 +1776,7 @@ async function installWindowsServiceImpl(
     mutexName,
     socketPath,
     lastFailurePath: path.win32.join(machineLayout.runtimeDir, "last-failure.json"),
+    idleExitPath: path.win32.join(machineLayout.runtimeDir, BRAIN_IDLE_EXIT_FILE),
   })}`;
   let existingLauncher: string | null = null;
   try {

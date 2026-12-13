@@ -11,11 +11,19 @@ import type { BrainMemoryPressureSample } from "./brainLoopWatchdog";
  * than silently doing nothing.
  *
  * Restarting goes through the service manager, exactly as the freshness monitor
- * does, rather than exiting and trusting the supervisor. All three supervisors
- * do restart on a clean exit -- launchd `KeepAlive`, systemd `Restart=always`,
- * the Windows supervisor loop -- but a brain started by hand from a terminal
- * has no supervisor at all, and exiting there would take ADE away from a
- * developer who never asked for a restart.
+ * does, rather than exiting and trusting the supervisor: a brain started by
+ * hand from a terminal has no supervisor at all, and exiting there would take
+ * ADE away from a developer who never asked for a restart.
+ *
+ * The supervisors no longer restart every exit: exit 0 is the clean idle exit
+ * (`brainCleanIdleExit.ts`), which launchd (`KeepAlive` = `{ SuccessfulExit:
+ * false }`), systemd (`RestartPreventExitStatus=0`) and the Windows supervisor
+ * leave stopped. This restart never exits 0. The service manager stops this
+ * brain with a signal (`launchctl kickstart -k`, `systemctl restart`) or, on
+ * Windows, the cooperative `shutdown` request, and every one of those stops of
+ * a service brain exits `BRAIN_SUPERVISOR_RESTART_EXIT_CODE` (75), so the
+ * replacement starts even where the supervisor, not the restart command,
+ * starts it.
  */
 
 /** How long to wait for the brain to be free before giving up on this run. */

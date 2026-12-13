@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { BRAIN_CLEAN_IDLE_EXIT_CODE, BRAIN_SUPERVISOR_RESTART_EXIT_CODE } from "../services/runtime/brainCleanIdleExit";
 import {
   ADE_RUNTIME_SERVICE_NAME,
   type AdeServiceCommand,
@@ -102,6 +103,14 @@ export function renderSystemdEnvironment(key: string, value: string): string {
  * a failure the caller sees the same way whichever process reads it, so no
  * per-unit policy could change the outcome.
  */
+/*
+ * `Restart=always` with `RestartPreventExitStatus=0`: systemd restarts the
+ * brain after any exit or signal except code 0, which only the clean idle exit
+ * uses (`brainCleanIdleExit.ts`); the next app launch or `daex` command starts
+ * the unit again. `SuccessExitStatus=75` keeps a `systemctl stop` of a brain
+ * that exits 75 (its code for every other orderly stop) from reading as failed.
+ * The same rule as launchd's `KeepAlive` = `{ SuccessfulExit: false }`.
+ */
 export function renderSystemdUnit(command: AdeServiceCommand, options: { runtimeLogDir?: string } = {}): string {
   const envLines = Object.entries(command.env ?? {})
     .map(([key, value]) => renderSystemdEnvironment(key, value))
@@ -122,6 +131,8 @@ Description=${BRAND.NAME} runtime service
 Type=simple
 ExecStart=${renderSystemdExecStart(command)}
 Restart=always
+RestartPreventExitStatus=${BRAIN_CLEAN_IDLE_EXIT_CODE}
+SuccessExitStatus=${BRAIN_SUPERVISOR_RESTART_EXIT_CODE}
 RestartSec=2${outputLines}
 ${envLines}
 

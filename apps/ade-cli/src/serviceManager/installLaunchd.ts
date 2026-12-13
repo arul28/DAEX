@@ -247,6 +247,14 @@ export function parseLaunchdPrintPid(output: string): number | null {
  * failure being fixed here is a filesystem-I/O failure, so the job says out
  * loud that its reads are not low priority instead of inheriting a default.
  *
+ * `KeepAlive` is `{ SuccessfulExit: false }`, not `true`: launchd restarts the
+ * brain after any exit except code 0, and 0 is only the clean idle exit
+ * (`brainCleanIdleExit.ts`): after the app quits, a brain with nothing to do and
+ * nobody who could reach it leaves, and the next app launch, `daex` command or
+ * deeplink starts it again (`launchctl kickstart`, through `--install-service`).
+ * Every other orderly stop of the service brain exits 75 so it is restarted as
+ * before, and a crash restarts on its own code.
+ *
  * All three are optional keys that describe policy, not structure: a macOS old
  * enough not to know one of them still has a complete, loadable job definition
  * without it, and falls back to exactly today's behaviour.
@@ -282,7 +290,10 @@ ${plistArray([command.command, ...command.args]).split("\n").map((line) => `  ${
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ProcessType</key>

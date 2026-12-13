@@ -17,14 +17,18 @@ import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
 /**
  * A second, tiny launch agent whose only job is to notice a wedged brain.
  *
- * The brain's own service (`com.ade.runtime`) has `KeepAlive=true`, which only
- * reacts to an exit. A brain that hangs while staying alive is therefore
- * invisible to launchd -- the 2026-08-05 incident. This agent runs every
- * `StartInterval` seconds, reads the brain's heartbeat file, and SIGKILLs a
- * brain that has stopped beating. KeepAlive then does the restart. The check
- * also runs `launchctl kickstart` on the brain's own job after a kill, because
- * a domain in on-demand-only mode ignores KeepAlive; that asks launchd to start
- * the job it owns, so the watchdog still cannot become a competing supervisor.
+ * The brain's own service (`com.ade.runtime`) has `KeepAlive` =
+ * `{ SuccessfulExit: false }`, which only reacts to an exit. A brain that hangs
+ * while staying alive is therefore invisible to launchd -- the 2026-08-05
+ * incident. This agent runs every `StartInterval` seconds, reads the brain's
+ * heartbeat file, and SIGKILLs a brain that has stopped beating. KeepAlive then
+ * does the restart. The check also runs `launchctl kickstart` on the brain's
+ * own job after a kill, because a domain in on-demand-only mode ignores
+ * KeepAlive; that asks launchd to start the job it owns, so the watchdog still
+ * cannot become a competing supervisor. A brain that is not running at all is
+ * started the same way, unless it left through the clean idle exit
+ * (`brain-idle-exit.json`), which stays stopped until the next app launch or
+ * `daex` command (`brainWatchdogCheck.ts`).
  *
  * It is a separate agent rather than a thread inside the brain because the
  * whole point is to survive the brain being wedged.

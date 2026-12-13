@@ -727,6 +727,50 @@ launch agent's `ThrottleInterval` is 10 s so a restart onto a half-replaced app
 retries slowly. `brainFreshnessMonitor` restarts into new code when the installed
 runtime's hash changes and holds still.
 
+### Clean idle exit
+
+After the desktop app quits, a service brain with nothing to do and nobody who
+could reach it exits, so an idle machine pays 0 MB for DAEX
+(`brainCleanIdleExit.ts`). It arms only on the desktop's explicit quit
+(`runtime/desktopQuitting`, never a window reload), waits 8 s
+(`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects disarms it), then
+looks every 30 s while something holds it. Every condition fails closed (an
+unreadable one holds the brain):
+
+- started by this channel's launchd job, systemd unit or Windows supervisor
+  (`isRuntimeServiceMainProcess`); never embedded, app-owned, hand-run or on a
+  DAEX Cloud computer;
+- no desktop or remote client and no open connection; no cloud wake hold; no
+  update in flight;
+- not signed in to a DAEX account (the phone, the web app and the account's
+  other computers reach a signed-in machine); no paired phone or computer
+  (`sync-paired-devices.json`); no device on a sync host;
+- no enabled automation that runs here, no Linear rule or agent wanting events,
+  no scout, in any booted project, personal chats or the scouts scope;
+- idle activity (no turn, pending approval, terminal, CLI session, lane setup,
+  PR watch or recording; no MCP app run) and no scheduled wake (chat schedules,
+  automations, waits, chat webhooks, PR deadlines).
+
+The exit code is the contract with the supervisors. Only this exit is `0`, and
+launchd (`KeepAlive` = `{ SuccessfulExit: false }`), systemd
+(`Restart=always`, `RestartPreventExitStatus=0`, `SuccessExitStatus=75`), the
+Windows supervisor and the detached Linux supervisor leave the brain stopped on
+it. Every other orderly stop of a service brain (a stop signal, the `shutdown`
+request, a lost socket, a memory or freshness restart) exits `75` and is
+restarted as before; crashes restart on their own code. Right before exiting,
+the brain writes `<home>/runtime/brain-idle-exit.json` (its pid); the next
+brain start deletes it. The Windows and detached supervisors stop only on exit
+`0` with that record naming the pid that exited, so an older brain that exits
+`0` on a restart request still comes back. The macOS watchdog leaves a brain
+with that record stopped (`idle_exited`) and runs `launchctl kickstart` for any
+other stopped brain, since launchd no longer restarts an exit `0` itself.
+
+The next desktop launch (`installServiceBestEffort`), `daex` command
+(`repairMachineRuntimeServiceConnection`) or deeplink starts it again through
+`serve --install-service`, which kickstarts a loaded, stopped launchd job,
+starts the systemd unit, or starts a new Windows supervisor. Login starts it as
+before (`RunAtLoad`, the Run key), and it then stays up until the next quit.
+
 A slow brain is not a broken one: the brain binds `ade.sock` before starting
 sync; installers wait `RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS` (30 s, 15 s on
 Windows) and return `starting: true` for a live but quiet brain; a brain younger

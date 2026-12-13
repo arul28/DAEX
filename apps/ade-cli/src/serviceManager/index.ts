@@ -155,6 +155,40 @@ export function isStartedByRuntimeService(): boolean | null {
 }
 
 /**
+ * Whether this process is the brain the channel's service runs, read once at
+ * the brain's start (`brainCleanIdleExit.ts`). Stricter than
+ * {@link isStartedByRuntimeService}: launchd adopts every orphan, so pid 1 for
+ * a parent proves nothing alone. `null` only when the manager did not answer
+ * and nothing else tells; the exit code treats that as supervised, the clean
+ * idle exit as not.
+ */
+export function isRuntimeServiceMainProcess(): boolean | null {
+  switch (process.platform) {
+    case "darwin": {
+      if (process.ppid !== 1) return false;
+      const servicePid = getLaunchdServiceMainPid(boundedSpawnSync);
+      if (servicePid != null) return servicePid === process.pid;
+      // launchd names its job in this variable; a child of the brain inherits
+      // it, but such a child does not have pid 1 for a parent.
+      return process.env.XPC_SERVICE_NAME === ADE_RUNTIME_SERVICE_NAME ? null : false;
+    }
+    case "win32":
+      // No readable record is a supervisor from before the record (which
+      // restarts on every exit) or none at all: either way not this contract.
+      return isStartedByRuntimeService() === true;
+    case "linux": {
+      // No unit and no detached supervisor answering is "not ours": systemd's
+      // INVOCATION_ID cannot stand in, since every child of any unit (a CI
+      // runner's tests) inherits it.
+      const servicePid = getRuntimeServiceMainPid();
+      return servicePid != null && (servicePid === process.pid || servicePid === process.ppid);
+    }
+    default:
+      return false;
+  }
+}
+
+/**
  * The pid of the channel's running service brain when this process is a brain
  * the service did not start (an agent's or a test's `ade serve`), else null.
  * Such a brain leaves phone sync to the service brain: on 2026-11-04 four of

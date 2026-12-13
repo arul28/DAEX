@@ -443,6 +443,12 @@ export type MultiProjectRpcHandlerOptions = {
   disposeScopesOnDispose?: boolean;
   onShutdown?: (() => void) | null;
   /**
+   * The code an `exit` request ends the process with. A service brain's is 75
+   * (`brainOrderlyExitCode`): exit 0 is reserved for the clean idle exit, which
+   * its supervisor leaves stopped. Absent: 0.
+   */
+  exitRequestCode?: (() => number) | null;
+  /**
    * DAEX Scouts (`services/bots/botHostRouter.ts`): `bots.call` on a scout
    * hosted here, `bots.list`, `bots.subscribeEvents` (registry and status
    * changes, machine-level), and `bots.subscribeChatEvents` (one scout's chat
@@ -6275,7 +6281,7 @@ export function createMultiProjectRpcRequestHandler(
         } catch {
           // Best-effort cleanup before exit.
         }
-        process.exit(0);
+        process.exit(options.exitRequestCode?.() ?? 0);
       });
       return {};
     }
