@@ -266,6 +266,7 @@ describe("connect browser sign-in cancellation", () => {
     const polling = new Promise<void>((resolve) => {
       announceStatus = resolve;
     });
+    let statusAborted = false;
     const client = createConnectClient({
       fetch: async (url, init) => {
         if (String(url).endsWith("/cursor/start")) {
@@ -273,7 +274,14 @@ describe("connect browser sign-in cancellation", () => {
         }
         announceStatus();
         return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              statusAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
         });
       },
     });
@@ -282,5 +290,6 @@ describe("connect browser sign-in cancellation", () => {
     await polling;
     abort.abort();
     await expect(signingIn).rejects.toMatchObject({ code: "sign_in_cancelled" });
+    expect(statusAborted).toBe(true);
   });
 });
