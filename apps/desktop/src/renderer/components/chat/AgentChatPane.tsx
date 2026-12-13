@@ -17686,11 +17686,14 @@ export function AgentChatPane({
     // One that can't be saved sends nothing: the draft keeps the message and
     // every file.
     if (snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+      // One computer for the files and the chat: the copy waits, and the
+      // picker stays open meanwhile.
+      const filesPin = draftExecutionBindingRef.current;
       try {
         const deviceHeld = await prepareDeviceHeldForSend({
           api: agentChatApiRef.current,
           sessionId: null,
-          pin: draftExecutionBindingRef.current,
+          pin: filesPin,
           attachments: snapshot.attachments,
           carriesComments: false,
           machineRests: false,
@@ -17704,6 +17707,11 @@ export function AgentChatPane({
         return;
       }
       if (!paneMountedRef.current) return;
+      if ((draftExecutionBindingRef.current?.key ?? null) !== (filesPin?.key ?? null)) {
+        // The box still holds the files as they were; the next Send copies them to the new computer.
+        setError({ message: "The computer changed while your files were copying. Send again.", kind: "hint" });
+        return;
+      }
     }
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.

@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import type { AgentChatFileRef } from "../../../shared/types";
+import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
+import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
@@ -699,26 +700,20 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   }),
 }));
 
-// A Home prompt no pane took goes back on Home: at once into an empty box,
-// else under what was typed since, when the person asks.
+// A Home prompt no pane took goes back on Home, always: into an empty box, or
+// under what was typed since, its file references renumbered for the merged
+// list. Nothing waits on a toast the person might miss.
 subscribeHomePromptHandoffExpired((handoff) => {
-  const restore = () => {
-    const store = useHomeComposerDraftStore.getState();
-    const typed = store.draft.trim();
-    store.setDraft(typed ? `${store.draft}\n\n${handoff.text}` : handoff.text);
-    store.setAttachments((current) => [...current, ...handoff.attachments]);
-  };
   const store = useHomeComposerDraftStore.getState();
-  if (!store.draft.trim() && store.attachments.length === 0) {
-    restore();
-    showToast({ tone: "warning", title: "Your prompt didn't send", message: "It's back on Home." });
-    return;
-  }
+  const typed = store.draft.trim().length > 0 || store.attachments.length > 0;
+  const merged = mergeAttachments(store.attachments, [...handoff.attachments]);
+  const restoredText = renumberAttachmentTokens(handoff.text, handoff.attachments, merged);
+  store.setAttachments(merged);
+  store.setDraft(store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
   showToast({
     tone: "warning",
     title: "Your prompt didn't send",
-    message: "Put it back on Home, under what you typed?",
-    actions: [{ label: "Put it back", onClick: restore }],
+    message: typed ? "It's back on Home, under what you typed." : "It's back on Home.",
   });
 });
 
