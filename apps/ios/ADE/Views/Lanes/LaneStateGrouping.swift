@@ -307,4 +307,3 @@ struct LaneStateGroupSectionHeader: View {
     .padding(.vertical, 4)
   }
 }
-
