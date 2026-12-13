@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { AdeExpectedError } from "../../../desktop/src/shared/expectedError";
+import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
 import {
   resolveTrustedWindowsTool,
   trustedWindowsToolKernelPath,
@@ -53,7 +54,10 @@ export function normalizeEditorExternalUrl(url: string | undefined | null): stri
 
 function execFileOpen(file: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true }, (error) => {
+    // The opener hands this environment to the app it starts (an editor such
+    // as VS Code is Electron): none of the brain's own Node settings.
+    const env = guiAppLaunchEnv({ ...process.env });
+    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true, env }, (error) => {
       if (error) {
         reject(error);
         return;

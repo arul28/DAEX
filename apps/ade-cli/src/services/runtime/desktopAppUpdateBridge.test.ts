@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -8,9 +9,25 @@ import {
   DESKTOP_APP_UPDATE_INSTALL_METHOD,
   DESKTOP_APP_UPDATE_STATUS_METHOD,
   DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD,
+  openApp,
   requestDesktopAppTrackSwitch,
   requestDesktopAppUpdate,
 } from "./desktopAppUpdateBridge";
+
+const childProcessMock = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  spawn: vi.fn(),
+}));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: childProcessMock.execFile, spawn: childProcessMock.spawn };
+});
+
+vi.mock("../../lib/trustedWindowsTools", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/trustedWindowsTools")>();
+  return { ...actual, resolveTrustedWindowsTool: (tool: string) => `C:\\Windows\\System32\\${tool}.exe` };
+});
 
 const tempDirs: string[] = [];
 const openServers: net.Server[] = [];
@@ -51,6 +68,9 @@ async function startServer(
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
+  childProcessMock.execFile.mockReset();
+  childProcessMock.spawn.mockReset();
   connectSentry(null as unknown as SentryApi);
   for (const socket of openSockets.splice(0)) {
     socket.destroy();
@@ -255,5 +275,80 @@ describe("desktopAppUpdateBridge liveness probe", () => {
         probeMethod: DESKTOP_APP_UPDATE_STATUS_METHOD,
       }),
     );
+  });
+});
+
+describe("openApp from the brain", () => {
+  // The brain is the app's own executable run as Node; the launcher hands the
+  // app this environment (macOS `open` too), and an app that inherits it boots
+  // as plain Node and exits without a window or a desktop bridge.
+  function stubBrainEnv(): void {
+    vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+    vi.stubEnv("NODE_PATH", "/Applications/ADE.app/Contents/Resources/app.asar/node_modules");
+    vi.stubEnv("NODE_COMPILE_CACHE", "/Users/someone/.daex/cache/node-compile");
+    vi.stubEnv("ADE_HOME", "/Users/someone/.daex");
+  }
+
+  function expectAppEnv(env: NodeJS.ProcessEnv | undefined): void {
+    expect(env).toBeDefined();
+    expect(env).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
+    expect(env).not.toHaveProperty("NODE_PATH");
+    expect(env).not.toHaveProperty("NODE_COMPILE_CACHE");
+    // The app keeps the rest of this machine's environment (its ADE home included).
+    expect(env?.ADE_HOME).toBe("/Users/someone/.daex");
+    expect(env?.PATH).toBe(process.env.PATH);
+  }
+
+  it("opens the macOS app through /usr/bin/open without the brain's Node settings", async () => {
+    stubBrainEnv();
+    childProcessMock.execFile.mockImplementation(
+      (_file: string, _args: string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+        callback(null, "", "");
+      },
+    );
+
+    await openApp("/Applications/ADE.app", "darwin");
+
+    expect(childProcessMock.execFile).toHaveBeenCalledTimes(1);
+    const [file, args, options] = childProcessMock.execFile.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
+    expect(file).toBe("/usr/bin/open");
+    expect(args).toEqual(["-g", "-a", "/Applications/ADE.app"]);
+    expectAppEnv(options.env);
+  });
+
+  it("opens the Windows app through cmd start without the brain's Node settings", async () => {
+    stubBrainEnv();
+    childProcessMock.spawn.mockImplementation(() => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0));
+      return child;
+    });
+
+    await openApp("C:\\Users\\someone\\AppData\\Local\\Programs\\ADE\\ADE.exe", "win32");
+
+    expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
+    const [, args, options] = childProcessMock.spawn.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
+    expect(args.slice(0, 4)).toEqual(["/d", "/c", "start", ""]);
+    expectAppEnv(options.env);
+  });
+
+  it("opens the Linux AppImage without the brain's Node settings or the CLI shim's markers", async () => {
+    stubBrainEnv();
+    vi.stubEnv("ADE_APPIMAGE_CLI", "1");
+    vi.stubEnv("APPIMAGE", "/home/someone/Applications/ADE.AppImage");
+    childProcessMock.spawn.mockImplementation(() => {
+      const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+
+    await openApp("/home/someone/Applications/ADE.AppImage", "linux");
+
+    expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
+    const [file, , options] = childProcessMock.spawn.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
+    expect(file).toBe("/home/someone/Applications/ADE.AppImage");
+    expectAppEnv(options.env);
+    expect(options.env).not.toHaveProperty("ADE_APPIMAGE_CLI");
+    expect(options.env).not.toHaveProperty("APPIMAGE");
   });
 });

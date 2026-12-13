@@ -346,7 +346,7 @@ import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
-import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
+import { guiAppLaunchEnv, stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
 import { forgetCliSessionsToReopen } from "../../desktop/src/main/services/pty/cliReopenAfterRestart";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
@@ -33587,7 +33587,9 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   }
 
   if (process.platform === "darwin") {
-    const result = spawnSync("open", ["-a", appName], { encoding: "utf8" });
+    // The installed `daex` runs the app binary as Node, and `open` hands this
+    // environment to the app: unstripped, it would start as Node, not as the app.
+    const result = spawnSync("open", ["-a", appName], { encoding: "utf8", env: guiAppLaunchEnv({ ...process.env }) });
     const detail =
       typeof result.stderr === "string" && result.stderr.trim()
         ? result.stderr.trim()

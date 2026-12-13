@@ -131,6 +131,26 @@ export function withAdeTerminalIdentityEnv<T extends NodeJS.ProcessEnv | Record<
   return env;
 }
 
+/**
+ * Remove, in place, everything of the host's that must not reach a GUI app it
+ * opens: the host-only keys above plus the host's `NODE_PATH` (the brain's
+ * service definition points it into the app's asar). macOS `open` hands the
+ * caller's environment to the app it starts, so the installed app, an editor
+ * or any Electron app opened from the brain would otherwise boot as plain
+ * Node and exit at once without a window. Same in-place, host-value-only
+ * rules as `stripHostRuntimeEnv`. Returns `env` for chaining.
+ */
+export function guiAppLaunchEnv<T extends NodeJS.ProcessEnv | Record<string, string>>(
+  env: T,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): T {
+  stripHostRuntimeEnv(env, hostEnv);
+  if (hostEnv.NODE_PATH !== undefined && env.NODE_PATH === hostEnv.NODE_PATH) {
+    delete (env as Record<string, unknown>).NODE_PATH;
+  }
+  return env;
+}
+
 /** A copy of `base` without the host-only keys this process carries. */
 export function userProcessEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return stripHostRuntimeEnv({ ...base });
