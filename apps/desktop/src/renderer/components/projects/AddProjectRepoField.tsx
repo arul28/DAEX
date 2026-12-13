@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
+import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
 import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
@@ -111,13 +112,20 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     return needle ? repos.repositories.filter((repo) => repo.fullName.toLowerCase().includes(needle)) : repos.repositories;
   }, [repos.repositories, search]);
   const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const signInFailed = github.phase.kind === "failed"
+    ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
+    : null;
+  const readError = repos.error
+    // The copy's title is the short reason ("GitHub rate limit reached"); its body talks about pull requests.
+    ? githubDirectStateCopy(repos.error)?.title ?? "Couldn't load your repositories."
+    : null;
 
   if (!github.connected) {
     return (
       <div className="ade-project-repos">
-        <div className="ade-project-list-note" role="status">
-          <GithubLogo size={17} weight="fill" aria-hidden />
-          <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
+        <div className={signInFailed ? "ade-project-list-note ade-project-error" : "ade-project-list-note"} role={signInFailed ? "alert" : "status"}>
+          {signInFailed ? <WarningCircle size={16} weight="fill" aria-hidden /> : <GithubLogo size={17} weight="fill" aria-hidden />}
+          <span style={{ flex: 1 }}>{signInFailed ?? "Connect GitHub to see your repositories."}</span>
           <button
             type="button"
             className="kit-btn"
@@ -127,7 +135,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
               void startGithubAccountAppSignIn(() => void github.refresh());
             }}
           >
-            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+            {connecting ? "Waiting for GitHub…" : signInFailed ? "Try again" : "Connect GitHub"}
           </button>
         </div>
       </div>
@@ -153,6 +161,12 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
             <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
             Loading your repositories…
           </div>
+        ) : readError && repos.repositories.length === 0 ? (
+          <div className="ade-project-list-note ade-project-error" role="alert">
+            <WarningCircle size={16} weight="fill" aria-hidden />
+            <span style={{ flex: 1 }}>{readError}</span>
+            <button type="button" className="kit-btn" onClick={() => void repos.refresh()}>Try again</button>
+          </div>
         ) : shown.length === 0 ? (
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
@@ -170,6 +184,12 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           ))
         )}
       </div>
+      {repos.truncated && repos.repositories.length > 0 ? (
+        // One page of the most recently pushed: say so, and how to add any other.
+        <div className="ade-project-list-note" role="note">
+          Your {repos.repositories.length} most recent. For another, type owner/repo above.
+        </div>
+      ) : null}
     </div>
   );
 }
