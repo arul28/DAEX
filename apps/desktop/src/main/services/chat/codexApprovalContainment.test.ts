@@ -150,6 +150,52 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat escape-link/*.txt")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd escape-link && ls")).toBe(false);
   });
+
+  // A redirection target is a file written, never the command: it cannot pass
+  // as a trusted system binary by standing where the command head would be.
+  it("checks a redirection target even before the command", () => {
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, ">/usr/local/bin/pwn echo x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >&/usr/local/bin/pwn")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >out.txt 2>&1")).toBe(true);
+  });
+
+  // The approval does not say which shell runs the command. Bash reads
+  // `C:\Users\x` as `C:Usersx`; PowerShell and cmd run the absolute path.
+  it.skipIf(process.platform !== "win32")("refuses Windows path spellings that leave the root", () => {
+    const pwn = path.join(OUTSIDE, "pwn");
+    const drive = OUTSIDE.slice(0, 2);
+    const refused = [
+      `echo x >>${pwn}`,
+      `echo x 2>${pwn}`,
+      `echo x >"${path.join(OUTSIDE, "with space", "x")}"`,
+      `echo x >${pwn.replace(/\\/g, "/")}`,
+      `type \\\\server\\share\\x`,
+      `type \\\\?\\${pwn}`,
+      `type \\Windows\\win.ini`,
+      `type ${drive}pwn`,
+      `type ${pwn.replace(":", "^:")}`,
+      `type %USERPROFILE%\\x`,
+      `type $env:USERPROFILE\\x`,
+      `Get-Content -Path:${pwn}`,
+      `Get-Content FileSystem::${pwn}`,
+      `Get-Content HKCU:\\Software`,
+      `powershell.exe -NoProfile -Command "Get-Content ${pwn}"`,
+      `powershell.exe -EncodedCommand ZQBjAGgAbwA=`,
+    ];
+    for (const command of refused) {
+      expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(false);
+    }
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, path.join(SANDBOX, "app"), null, "Set-Location .. ; Set-Location .. ; type x",
+    )).toBe(false);
+    const inside = path.join(SANDBOX, "src", "a.ts");
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `powershell.exe -NoProfile -Command "Get-Content ${inside}"`,
+    )).toBe(true);
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `powershell.exe -NoProfile -Command 'Get-Content \\\\?\\${inside}'`,
+    )).toBe(true);
+  });
 });
 
 describe("codexPermissionsStayWithinRoot", () => {
