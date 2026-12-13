@@ -9139,6 +9139,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const ownedExpoTunnelLanes = new Set<string>();
   /** In-flight `expoSendToPhone` publishes, by lane and preview. */
   const expoPhoneSends = new Map<string, Promise<AppleExpoSendToPhoneResult>>();
+  /** The last publish queued per lane: a lane publishes one preview at a time. */
+  const expoPhoneLaneTail = new Map<string, Promise<unknown>>();
 
   /**
    * Publishes one running preview for the person's phone. Checks Expo Go fit
@@ -9590,10 +9592,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const key = `${laneKey}\u0000${previewId}`;
       const pending = expoPhoneSends.get(key);
       if (pending) return pending;
-      const send = publishPreviewToPhone(laneKey, server).finally(() => {
+      // One preview at a time per lane: an older preview's request waits for a
+      // newer one's and is then refused as stale, never replacing its link.
+      const before = expoPhoneLaneTail.get(laneKey) ?? Promise.resolve();
+      const send = before.catch(() => undefined).then(() => publishPreviewToPhone(laneKey, server)).finally(() => {
         if (expoPhoneSends.get(key) === send) expoPhoneSends.delete(key);
+        if (expoPhoneLaneTail.get(laneKey) === send) expoPhoneLaneTail.delete(laneKey);
       });
       expoPhoneSends.set(key, send);
+      expoPhoneLaneTail.set(laneKey, send);
       return send;
     },
     expoTunnelStop: async (tunnelArgs?: { laneId?: string | null }) => {
