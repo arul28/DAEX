@@ -12,8 +12,9 @@
 # Every outdated dependency lands in a group: Dependabot opens an individual PR
 # only for a dependency no group matches, and the catch-all groups below match
 # everything. A dependency goes to the FIRST group it matches, so the order of
-# `groups` matters. A week opens at most 8 version-update PRs (7 npm + 1
-# Actions); security-update PRs stay individual and have their own limit.
+# `groups` matters. At most 8 version-update PRs are open at once (7 npm + 1
+# Actions); a group past the limit waits for a slot. Security-update PRs stay
+# individual and have their own limit.
 #
 # Intentionally omitted:
 # - Throwaway/non-production dirs: packages/demo, evals/ade-mcp,
@@ -60,8 +61,9 @@ updates:
       - dependency-name: "@microsoft/copilot-sdk"
       - dependency-name: "@muse-code/sdk"
     groups:
-      # The platform runtimes: each gets its own PR for every update type, so
-      # their release notes and breaking changes are reviewed on their own.
+      # The platform runtimes, down to wrangler: each gets its own PR for
+      # every update type, so their release notes and breaking changes are
+      # reviewed on their own.
       electron:
         patterns:
           - "electron"

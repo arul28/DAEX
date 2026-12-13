@@ -54,10 +54,7 @@ export function normalizeEditorExternalUrl(url: string | undefined | null): stri
 
 function execFileOpen(file: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    // The opener hands this environment to the app it starts (an editor such
-    // as VS Code is Electron): none of the brain's own Node settings.
-    const env = guiAppLaunchEnv({ ...process.env });
-    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true, env }, (error) => {
+    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true, env: guiAppLaunchEnv() }, (error) => {
       if (error) {
         reject(error);
         return;

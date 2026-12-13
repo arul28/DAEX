@@ -7134,9 +7134,7 @@ async function runTool(args: {
         cwd: runtime.projectRoot,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        // A user command, not the brain: `open -a` hands this environment to
-        // the app it starts, and an Electron app given the brain's own Node
-        // settings boots as plain Node with no window.
+        // `open -a` hands this environment to the app it starts.
         env: guiAppLaunchEnv({
           ...process.env,
           ...(options?.env ?? {}),

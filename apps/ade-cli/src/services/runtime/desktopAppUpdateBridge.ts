@@ -423,17 +423,9 @@ export function hostAppPath(
 const CLOSED_APP_ANSWER_WAIT_MS = 60_000;
 const CLOSED_APP_POLL_MS = 2_000;
 
-/**
- * Opens the installed app from this brain. The brain is that same executable
- * run as Node (`ELECTRON_RUN_AS_NODE=1`, with `NODE_PATH` into the app's asar
- * and its own compile cache), and every launcher below hands the app this
- * process's environment: macOS `open` included ("opened applications inherit
- * environment variables"). Left in, the app boots as plain Node and exits 0
- * at once without a window or a desktop bridge (Mac Studio, 2026-12-13: a
- * remote update to a closed app timed out after 60 s with nothing opened).
- */
+/** Opens the installed app from this brain, without the brain's own Node settings (`guiAppLaunchEnv`). */
 export function openApp(appPath: string, platform: NodeJS.Platform = process.platform): Promise<void> {
-  const env = guiAppLaunchEnv({ ...process.env });
+  const env = guiAppLaunchEnv();
   if (platform === "win32") {
     return new Promise((resolve, reject) => {
       // Through `cmd /c start`, which exits at once: the app is then nobody's
@@ -455,11 +447,6 @@ export function openApp(appPath: string, platform: NodeJS.Platform = process.pla
     return new Promise((resolve, reject) => {
       // Launch the recorded AppImage directly in the user's session. Give it
       // its own process group so restarting the brain leaves the app running.
-      // A brain started from the AppImage's CLI shim carries its markers: the
-      // first would start another CLI, not the window.
-      delete env.ADE_APPIMAGE_CLI;
-      delete env.APPIMAGE;
-      delete env.APPDIR;
       const child = spawn(appPath, [], { detached: true, stdio: "ignore", env });
       child.once("error", reject);
       child.once("spawn", () => {

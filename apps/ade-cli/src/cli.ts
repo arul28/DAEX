@@ -346,7 +346,7 @@ import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
-import { guiAppLaunchEnv, stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
 import { forgetCliSessionsToReopen } from "../../desktop/src/main/services/pty/cliReopenAfterRestart";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
@@ -33518,20 +33518,8 @@ async function launchDetachedDesktopApp(
   executablePath: string,
   appName: string,
 ): Promise<Record<string, unknown>> {
-  // The installed CLI wrapper runs ADE.exe as Node. Carrying this flag into
-  // the child would launch another CLI process instead of the desktop UI.
-  // The other host-only keys (the brain's compile cache included) stay behind too.
-  const env = stripHostRuntimeEnv({ ...process.env });
-  // An AppImage CLI's own markers: the first would start another CLI, not the
-  // window, and the others would make a .deb app believe it is that AppImage.
-  delete env.ADE_APPIMAGE_CLI;
-  delete env.APPIMAGE;
-  delete env.APPDIR;
-  // Electron reads this to decide whether to attach to the caller's console;
-  // the launched app keeps the caller's choice, as it did before the strip.
-  if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-    env.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-  }
+  // The installed CLI wrapper runs ADE.exe as Node; the app must not start as one.
+  const env = guiAppLaunchEnv();
   return await new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -33587,9 +33575,7 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   }
 
   if (process.platform === "darwin") {
-    // The installed `daex` runs the app binary as Node, and `open` hands this
-    // environment to the app: unstripped, it would start as Node, not as the app.
-    const result = spawnSync("open", ["-a", appName], { encoding: "utf8", env: guiAppLaunchEnv({ ...process.env }) });
+    const result = spawnSync("open", ["-a", appName], { encoding: "utf8", env: guiAppLaunchEnv() });
     const detail =
       typeof result.stderr === "string" && result.stderr.trim()
         ? result.stderr.trim()
@@ -50070,15 +50056,9 @@ async function runResetCommand(
   }
   if (plan.relaunch) {
     try {
-      // This process runs the app binary as plain Node. Handed down, that
-      // setting would start the relaunched app as Node too, not as ADE.
-      // The other host-only keys (the brain's compile cache included) stay behind too.
-      const appEnv: NodeJS.ProcessEnv = stripHostRuntimeEnv({ ...process.env });
-      // Electron reads this to decide whether to attach to the caller's console;
-      // the relaunched app keeps the caller's choice, as it did before the strip.
-      if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-        appEnv.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-      }
+      // This process runs the app binary as plain Node; the relaunched app
+      // must not start as one, nor keep this reset's own ADE_* settings.
+      const appEnv = guiAppLaunchEnv();
       for (const key of Object.keys(appEnv)) {
         if (key === "NODE_PATH" || key.startsWith("ADE_")) delete appEnv[key];
       }

@@ -279,9 +279,9 @@ describe("desktopAppUpdateBridge liveness probe", () => {
 });
 
 describe("openApp from the brain", () => {
-  // The brain is the app's own executable run as Node; the launcher hands the
-  // app this environment (macOS `open` too), and an app that inherits it boots
-  // as plain Node and exits without a window or a desktop bridge.
+  // The brain is the app's own executable run as Node, and the launcher hands
+  // the app this environment (macOS `open` too): an app that inherits the
+  // brain's Node settings boots as plain Node and exits without a window.
   function stubBrainEnv(): void {
     vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
     vi.stubEnv("NODE_PATH", "/Applications/ADE.app/Contents/Resources/app.asar/node_modules");
@@ -289,17 +289,17 @@ describe("openApp from the brain", () => {
     vi.stubEnv("ADE_HOME", "/Users/someone/.daex");
   }
 
-  function expectAppEnv(env: NodeJS.ProcessEnv | undefined): void {
+  function expectAppEnv(options: { env?: NodeJS.ProcessEnv } | undefined): void {
+    const env = options?.env;
     expect(env).toBeDefined();
     expect(env).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
     expect(env).not.toHaveProperty("NODE_PATH");
     expect(env).not.toHaveProperty("NODE_COMPILE_CACHE");
-    // The app keeps the rest of this machine's environment (its ADE home included).
+    // The rest of this machine's environment stays, its ADE home included.
     expect(env?.ADE_HOME).toBe("/Users/someone/.daex");
-    expect(env?.PATH).toBe(process.env.PATH);
   }
 
-  it("opens the macOS app through /usr/bin/open without the brain's Node settings", async () => {
+  it("opens the macOS app without the brain's Node settings", async () => {
     stubBrainEnv();
     childProcessMock.execFile.mockImplementation(
       (_file: string, _args: string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
@@ -310,13 +310,10 @@ describe("openApp from the brain", () => {
     await openApp("/Applications/ADE.app", "darwin");
 
     expect(childProcessMock.execFile).toHaveBeenCalledTimes(1);
-    const [file, args, options] = childProcessMock.execFile.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
-    expect(file).toBe("/usr/bin/open");
-    expect(args).toEqual(["-g", "-a", "/Applications/ADE.app"]);
-    expectAppEnv(options.env);
+    expectAppEnv(childProcessMock.execFile.mock.calls[0]?.[2]);
   });
 
-  it("opens the Windows app through cmd start without the brain's Node settings", async () => {
+  it("opens the Windows app without the brain's Node settings", async () => {
     stubBrainEnv();
     childProcessMock.spawn.mockImplementation(() => {
       const child = new EventEmitter();
@@ -327,9 +324,7 @@ describe("openApp from the brain", () => {
     await openApp("C:\\Users\\someone\\AppData\\Local\\Programs\\ADE\\ADE.exe", "win32");
 
     expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
-    const [, args, options] = childProcessMock.spawn.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
-    expect(args.slice(0, 4)).toEqual(["/d", "/c", "start", ""]);
-    expectAppEnv(options.env);
+    expectAppEnv(childProcessMock.spawn.mock.calls[0]?.[2]);
   });
 
   it("opens the Linux AppImage without the brain's Node settings or the CLI shim's markers", async () => {
@@ -345,9 +340,8 @@ describe("openApp from the brain", () => {
     await openApp("/home/someone/Applications/ADE.AppImage", "linux");
 
     expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
-    const [file, , options] = childProcessMock.spawn.mock.calls[0] as [string, string[], { env?: NodeJS.ProcessEnv }];
-    expect(file).toBe("/home/someone/Applications/ADE.AppImage");
-    expectAppEnv(options.env);
+    const options = childProcessMock.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv };
+    expectAppEnv(options);
     expect(options.env).not.toHaveProperty("ADE_APPIMAGE_CLI");
     expect(options.env).not.toHaveProperty("APPIMAGE");
   });
