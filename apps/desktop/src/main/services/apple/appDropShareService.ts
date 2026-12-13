@@ -71,6 +71,14 @@ export type AppDropShareServiceDeps = {
   } | null;
 };
 
+/** `folder` relative to the repository it is in (`.` at its top, or with no repository): stable across computers. */
+function repoRelativeFolder(folder: string): string {
+  for (let cursor = folder; ; cursor = path.dirname(cursor)) {
+    if (fs.existsSync(path.join(cursor, ".git"))) return path.relative(cursor, folder).split(path.sep).join("/") || ".";
+    if (path.dirname(cursor) === cursor) return ".";
+  }
+}
+
 export function createAppDropShareService(deps: AppDropShareServiceDeps) {
   /** Lanes whose AppDrop badge this project's service published, and the drop each shows (cleared on dispose). */
   const badgeDropByLane = new Map<string, string>();
@@ -106,7 +114,9 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
   const scopeFor = async (laneId: string | null | undefined, standaloneRoot: string | null = null) => {
     const owner = standaloneRoot ?? deps.projectRoot;
     const identity = await resolveAppDropProjectIdentity(owner);
-    const keys = buildAppDropScopeKeys(owner, standaloneRoot ? "default" : laneId?.trim() || "default", identity);
+    // Two app folders in one repository share its origin: the folder's place
+    // in that repository tells them apart, the same on every computer.
+    const keys = buildAppDropScopeKeys(owner, standaloneRoot ? `folder:${repoRelativeFolder(standaloneRoot)}` : laneId?.trim() || "default", identity);
     return { vaultScopeKey: keys.primary, legacyVaultScopeKeys: keys.legacy };
   };
 

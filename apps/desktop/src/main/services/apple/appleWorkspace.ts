@@ -127,7 +127,8 @@ export function findDaexLaneWorktree(dir: string): { worktree: string; mainCheck
     } catch {
       stat = null;
     }
-    if (stat?.isDirectory()) return null;
+    // A repository (or a plain worktree) inside a lane does not end the walk:
+    // the lane may enclose it.
     if (stat?.isFile()) {
       let gitdir: string | null = null;
       try {
@@ -143,7 +144,6 @@ export function findDaexLaneWorktree(dir: string): { worktree: string; mainCheck
       const segments = cursor.split(/[\\/]/);
       const nestedLane = segments.some((part, index) => (part === ".ade" || part === ".daex") && segments[index + 1] === "worktrees");
       if (mainCheckout && (nestedLane || isProjectDataDir(mainCheckout))) return { worktree: cursor, mainCheckout };
-      return null;
     }
     if (path.dirname(cursor) === cursor) return null;
   }

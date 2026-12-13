@@ -39,9 +39,9 @@ function cloudPhoneSkipsPath(relative: string): boolean {
 }
 
 
-function run(command: string, args: string[], options: { cwd: string; input?: Buffer }): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+function run(command: string, args: string[], options: { cwd: string; input?: Buffer; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: options.cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd: options.cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], ...(options.env ? { env: options.env } : {}) });
     const out: Buffer[] = [];
     let err = "";
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
@@ -139,7 +139,8 @@ async function projectFiles(
   const cwd = prefix ? path.join(root, prefix) : root;
   const git = scratchGitDir ? ["--git-dir", scratchGitDir, "--work-tree", cwd] : [];
   const [listed, staged, autocrlf] = await Promise.all([
-    run("git", [...git, "ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd }),
+    // In English, so "not a git repository" reads the same on a localized Git.
+    run("git", [...git, "ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd, env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" } }),
     run("git", [...git, "ls-files", "-s", "-z"], { cwd }),
     normalizesOnAdd(cwd),
   ]);
