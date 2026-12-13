@@ -8,7 +8,7 @@ import { CloudMark } from "../cloud/CloudMark";
 import { Container, Sheet } from "./Section";
 import { Video } from "./Media";
 import { TestFlightIcon } from "./TestFlightShot";
-import { AppStoreConnectPipeline } from "../../app/pages/product/IosAppsPage";
+import { AppStoreConnectPipeline } from "./AppStoreConnectPipeline";
 import { useInView } from "./useInView";
 
 type Card = { title: string; line: string; tint: string; media: (active: boolean) => ReactNode; mark: ReactNode };

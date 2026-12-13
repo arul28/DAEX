@@ -178,7 +178,7 @@ function SizesSection() {
           <div>
             <Title lines={["Pick a size.", "Small is free."]} />
             <div className="mt-4 flex flex-wrap items-baseline gap-x-5 gap-y-2">
-              <p className="dx-lead text-[color:var(--dx-ink-2)]">Bigger computers use credits only while they run.</p>
+              <p className="dx-lead text-[color:var(--dx-ink-2)]">Small Linux is free on every paid plan (or with ads on Free). Bigger boxes use credits only while awake.</p>
               <Link to="/pricing" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING} className="group inline-flex items-center gap-1.5 whitespace-nowrap text-[15px] font-semibold text-[color:var(--dx-violet-ink)] hover:text-[color:var(--dx-violet)]">
                 Plans and credits <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
               </Link>

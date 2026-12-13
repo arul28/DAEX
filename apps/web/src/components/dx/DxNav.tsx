@@ -123,6 +123,10 @@ export function DxNav() {
     };
   }, [mega, menu]);
 
+  useEffect(() => () => {
+    if (closeTimer.current) window.clearTimeout(closeTimer.current);
+  }, []);
+
   const open = () => {
     if (closeTimer.current) window.clearTimeout(closeTimer.current);
     setMega(true);
@@ -250,7 +254,7 @@ export function DxNav() {
                   </div>
                 </div>
               ))}
-              <Link to="/pricing" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING} className="flex items-center justify-between border-b border-white/[0.08] py-4 text-[22px] font-semibold tracking-[-0.03em] text-white">
+              <Link to="/pricing" onClick={() => setMenu(false)} data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING} className="flex items-center justify-between border-b border-white/[0.08] py-4 text-[22px] font-semibold tracking-[-0.03em] text-white">
                 Pricing <ArrowRight className="h-5 w-5 text-white/40" />
               </Link>
               <a href={LINKS.docs} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_DOCS} className="flex items-center justify-between border-b border-white/[0.08] py-4 text-[22px] font-semibold tracking-[-0.03em] text-white">

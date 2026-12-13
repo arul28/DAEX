@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MousePointer2 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -16,22 +16,17 @@ import { watchMarketingFrameForHuman } from "../../lib/marketingAnalyticsBrowser
 /** The logical screen of a 14-inch MacBook Pro, the size ADE's panels are designed for. */
 export const DEMO_W = 1512;
 export const DEMO_H = 820;
-export const DEMO_URL = "/demo/index.html#/work?sessionId=demo-chat-checkout";
+const DEMO_URL = "/demo/index.html#/work?sessionId=demo-chat-checkout";
 
 const MAX_ATTEMPTS = 3;
+const BOOT_TIMEOUT_MS = 20000;
 
 export function LiveDemo({
   poster,
   className,
-  interactive = true,
-  onReady,
 }: {
   poster?: string;
   className?: string;
-  /** False when the page drives the app (the scroll story): clicks then go to the page, and no hint shows. */
-  interactive?: boolean;
-  /** Called once the app has painted, with its window, for a page that drives it. */
-  onReady?: (app: Window) => void;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -44,6 +39,21 @@ export function LiveDemo({
   const stopWatching = useRef<() => void>();
   useEffect(() => () => stopWatching.current?.(), []);
 
+  const triggerRecover = useCallback(() => {
+    stopWatching.current?.();
+    if (iframeRef.current) iframeRef.current.style.visibility = "hidden";
+    setReady(false);
+    setPointer(null);
+    setAttempt((n) => (n < MAX_ATTEMPTS ? n + 1 : n));
+  }, []);
+
+  // Guard against stalled or never-firing iframe load events too.
+  useEffect(() => {
+    if (scale <= 0 || ready || attempt >= MAX_ATTEMPTS) return;
+    const timer = window.setTimeout(triggerRecover, BOOT_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [scale, ready, attempt, triggerRecover]);
+
   // A load event also fires for failed navigations. Never lift the real capture
   // until the app mounts, and keep watching for RendererErrorBoundary replacing
   // the root long after boot. Reload only the demo, with a bounded retry budget.
@@ -52,7 +62,13 @@ export function LiveDemo({
     const iframe = iframeRef.current;
     const app = iframe?.contentWindow;
     if (!iframe || !app) return;
-    const doc = iframe.contentDocument;
+    let doc: Document | null = null;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      triggerRecover();
+      return;
+    }
     const root = doc?.getElementById("root");
     watchMarketingFrameForHuman(app);
     setReady(false);
@@ -61,33 +77,26 @@ export function LiveDemo({
     let mounted = false;
     const recover = () => {
       if (iframe !== iframeRef.current) return;
-      stopWatching.current?.();
-      iframe.style.visibility = "hidden";
-      setReady(false);
-      setAttempt(attempt + 1);
+      triggerRecover();
     };
     const check = () => {
       if (!root || (mounted && !root.firstElementChild) || root.querySelector("h1")?.textContent === `${BRAND.NAME} needs to reload this window`) {
         recover();
       } else if (!mounted && root.querySelector('[data-testid="project-sidebar"]')) {
         mounted = true;
-        window.clearTimeout(timeout);
         // Only a change to the root matters now, not each keystroke in a chat.
         observer.observe(root, { childList: true });
         setReady(true);
-        onReady?.(app);
       }
     };
     const observer = new MutationObserver(check);
-    const timeout = window.setTimeout(recover, 20000);
     stopWatching.current = () => {
       events.abort();
       observer.disconnect();
-      window.clearTimeout(timeout);
     };
     if (root) observer.observe(root, { childList: true, subtree: true });
     check();
-    if (!doc || !interactive || touched || events.signal.aborted) return;
+    if (!doc || touched || events.signal.aborted) return;
     const { signal } = events;
     doc.addEventListener("pointerdown", () => {
       setTouched(true);
@@ -136,8 +145,8 @@ export function LiveDemo({
           src={DEMO_URL}
           ref={iframeRef}
           onLoad={onFrameLoad}
-          tabIndex={interactive && ready ? undefined : -1}
-          className={cn("absolute -left-px -top-px block origin-top-left border-0 bg-[#0e0d14]", (!interactive || !ready) && "pointer-events-none")}
+          tabIndex={ready ? undefined : -1}
+          className={cn("absolute -left-px -top-px block origin-top-left border-0 bg-[#0e0d14]", !ready && "pointer-events-none")}
           style={{ width: DEMO_W, height: DEMO_H, opacity: ready ? 1 : 0, transform: `scale(${scale})` }}
         />
       ) : null}
@@ -145,7 +154,7 @@ export function LiveDemo({
         aria-hidden
         className={cn(
           "pointer-events-none absolute z-10 transition-opacity duration-500",
-          touched || !ready || !interactive ? "opacity-0" : "opacity-100",
+          touched || !ready ? "opacity-0" : "opacity-100",
         )}
         style={
           pointer

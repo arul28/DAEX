@@ -2,17 +2,27 @@
 export function illuminate(canvas: HTMLCanvasElement) {
   const gl = canvas.getContext("webgl", { alpha: true, antialias: false, depth: false, powerPreference: "low-power" });
   if (!gl) return;
-  const program = gl.createProgram()!;
-  function attach(type: number, src: string) {
-    const shader = gl!.createShader(type)!;
-    gl!.shaderSource(shader, src);
-    gl!.compileShader(shader);
-    gl!.attachShader(program, shader);
-    gl!.deleteShader(shader);
+  const ctx = gl;
+  const program = ctx.createProgram();
+  if (!program) return;
+
+  function attach(type: number, src: string): boolean {
+    const shader = ctx.createShader(type);
+    if (!shader) return false;
+    ctx.shaderSource(shader, src);
+    ctx.compileShader(shader);
+    const ok = Boolean(ctx.getShaderParameter(shader, ctx.COMPILE_STATUS));
+    if (ok) ctx.attachShader(program!, shader);
+    ctx.deleteShader(shader);
+    return ok;
   }
-  attach(gl.VERTEX_SHADER, "attribute vec2 point;varying vec2 uv;void main(){uv=point*.5+.5;gl_Position=vec4(point,0.,1.);}");
-  attach(
-    gl.FRAGMENT_SHADER,
+
+  const vsOk = attach(
+    ctx.VERTEX_SHADER,
+    "attribute vec2 point;varying vec2 uv;void main(){uv=point*.5+.5;gl_Position=vec4(point,0.,1.);}",
+  );
+  const fsOk = attach(
+    ctx.FRAGMENT_SHADER,
     `
     precision highp float;
     varying vec2 uv;
@@ -31,54 +41,81 @@ export function illuminate(canvas: HTMLCanvasElement) {
       gl_FragColor=vec4(light*mist*rim*.46,1.);
     }`,
   );
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    gl.deleteProgram(program);
+  if (!vsOk || !fsOk) {
+    ctx.deleteProgram(program);
     return;
   }
-  gl.useProgram(program);
-  const buffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const at = gl.getAttribLocation(program, "point");
-  gl.enableVertexAttribArray(at);
-  gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
-  const clock = gl.getUniformLocation(program, "clock"),
-    mouse = gl.getUniformLocation(program, "mouse");
-  let x = 0,
-    y = 0,
-    a = 0,
-    b = 0,
-    frame = 0,
-    prev = 0;
+  ctx.linkProgram(program);
+  if (!ctx.getProgramParameter(program, ctx.LINK_STATUS)) {
+    ctx.deleteProgram(program);
+    return;
+  }
+  ctx.useProgram(program);
+  const buffer = ctx.createBuffer();
+  if (!buffer) {
+    ctx.deleteProgram(program);
+    return;
+  }
+  ctx.bindBuffer(ctx.ARRAY_BUFFER, buffer);
+  ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), ctx.STATIC_DRAW);
+  const at = ctx.getAttribLocation(program, "point");
+  ctx.enableVertexAttribArray(at);
+  ctx.vertexAttribPointer(at, 2, ctx.FLOAT, false, 0, 0);
+  const clock = ctx.getUniformLocation(program, "clock");
+  const mouse = ctx.getUniformLocation(program, "mouse");
+  let x = 0;
+  let y = 0;
+  let a = 0;
+  let b = 0;
+  let frame = 0;
+  let prev = 0;
+  let lost = false;
+
   function move(e: PointerEvent) {
     x = e.clientX / innerWidth - 0.5;
     y = e.clientY / innerHeight - 0.5;
   }
+  function onContextLost(e: Event) {
+    e.preventDefault();
+    lost = true;
+    cancelAnimationFrame(frame);
+  }
   function render(time: number) {
+    if (lost) return;
     frame = requestAnimationFrame(render);
     if (time - prev < 50) return;
     prev = time;
     a += (x - a) * 0.12;
     b += (y - b) * 0.12;
-    gl!.uniform1f(clock, time * 0.001);
-    gl!.uniform2f(mouse, a, b);
+    ctx.uniform1f(clock, time * 0.001);
+    ctx.uniform2f(mouse, a, b);
     // Resizing the backing store leaves WebGL's original viewport intact.
     // Cover the entire sky even after a narrow window expands.
-    gl!.viewport(0, 0, gl!.drawingBufferWidth, gl!.drawingBufferHeight);
-    gl!.drawArrays(gl!.TRIANGLES, 0, 3);
+    ctx.viewport(0, 0, ctx.drawingBufferWidth, ctx.drawingBufferHeight);
+    ctx.drawArrays(ctx.TRIANGLES, 0, 3);
   }
-  const io = new IntersectionObserver(([entry]) => {
-    cancelAnimationFrame(frame);
-    if (entry?.isIntersecting) frame = requestAnimationFrame(render);
-  });
-  io.observe(canvas);
+
+  let io: IntersectionObserver | null = null;
+  if (typeof IntersectionObserver !== "undefined") {
+    io = new IntersectionObserver(([entry]) => {
+      cancelAnimationFrame(frame);
+      if (!lost && entry?.isIntersecting) frame = requestAnimationFrame(render);
+    });
+    io.observe(canvas);
+  } else {
+    frame = requestAnimationFrame(render);
+  }
+  canvas.addEventListener("webglcontextlost", onContextLost);
   window.addEventListener("pointermove", move);
   return () => {
     window.removeEventListener("pointermove", move);
-    io.disconnect();
+    canvas.removeEventListener("webglcontextlost", onContextLost);
+    io?.disconnect();
     cancelAnimationFrame(frame);
-    gl.deleteBuffer(buffer);
-    gl.deleteProgram(program);
+    if (!lost) {
+      ctx.deleteBuffer(buffer);
+      ctx.deleteProgram(program);
+      ctx.getExtension("WEBGL_lose_context")?.loseContext();
+    }
   };
 }

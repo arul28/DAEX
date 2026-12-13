@@ -1,19 +1,15 @@
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, BookOpen, Download, Github, Smartphone } from "lucide-react";
 import { LINKS } from "../../lib/links";
-import { CLOUD_SIGNUP_ENTRY } from "../../lib/signupSource";
 import { LINUX_INSTALL_COMMAND, MAC_INSTALL_COMMAND, WINDOWS_INSTALL_COMMAND } from "../../lib/installTargets";
-import {
-  MARKETING_CTA_LABELS,
-  MARKETING_CTA_POSITIONS,
-  MARKETING_FEATURES,
-} from "../../lib/marketingAnalytics";
+import { MARKETING_CTA_LABELS, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
+import { guessPhone, guessPlatform } from "../../lib/usePlatform";
 import { CopyButton } from "../CopyButton";
 import { cn } from "../../lib/cn";
 import { usePricingView } from "../../lib/pricingView";
 import { useInstallDialog } from "../install/InstallDialogProvider";
+import { CLOUD_SIGNUP_HREF } from "../dx/ctas";
 import { AppleMark, LinuxMark, WindowsMark } from "./marks";
-import { guessPhone, guessPlatform } from "./SiteNav";
 import { CloudMark } from "../cloud/CloudMark";
 import { copyInviteLink } from "../../lib/invite";
 
@@ -22,9 +18,6 @@ const secondaryButton =
 
 const primaryButton =
   "focus-ring inline-flex min-h-[52px] max-w-full items-center justify-center gap-2.5 rounded-full bg-white px-6 py-3 text-center text-[15px] font-semibold leading-[1.25] text-black shadow-[0_10px_48px_rgba(167,139,250,0.45)] transition-all hover:-translate-y-px hover:bg-white/90 sm:px-7 sm:text-[16px]";
-
-/** The web app, signed out: its sign-in card makes the account, and the free plan's cloud computer comes with it. */
-const CLOUD_SIGNUP_HREF = `${LINKS.webClient}/?daex_entry=${CLOUD_SIGNUP_ENTRY}`;
 
 const quietLink =
   "inline-flex items-center gap-1 text-white/55 underline decoration-white/15 underline-offset-4 transition-colors hover:text-white";

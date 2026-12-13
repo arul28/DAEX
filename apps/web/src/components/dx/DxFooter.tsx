@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { LINKS } from "../../lib/links";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
@@ -16,11 +16,10 @@ const linkClass = "w-fit text-[15px] text-white/75 transition-colors hover:text-
 export function DxFooter() {
   const { openInstall } = useInstallDialog();
   const { ref, inView } = useInView<HTMLDivElement>({ threshold: 0.2, live: true });
-  const markRef = useRef<HTMLDivElement | null>(null);
   const position = MARKETING_CTA_POSITIONS.FOOTER;
 
   useEffect(() => {
-    const node = markRef.current;
+    const node = ref.current;
     if (!node || reducedMotion() || !window.matchMedia("(pointer: fine)").matches) return;
     let frame = 0;
     const target = { x: 0.5, y: 0.5 };
@@ -92,17 +91,10 @@ export function DxFooter() {
         </div>
       </Container>
       <Container className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] py-5 text-[13.5px] text-white/65">
-        <span>© {new Date().getFullYear()} {BRAND.NAME}</span>
+        <span suppressHydrationWarning>© {new Date().getFullYear()} {BRAND.NAME}</span>
         <span>Every coding agent. Every machine.</span>
       </Container>
-      <div
-        ref={(n) => {
-          markRef.current = n;
-          (ref as { current: HTMLDivElement | null }).current = n;
-        }}
-        aria-hidden
-        className={`dx-wordmark relative flex select-none justify-center overflow-hidden px-3 pb-[0.12em] pt-[0.02em] text-[clamp(112px,30.5vw,540px)] font-semibold leading-[0.84] tracking-[-0.04em] [--wx:50%] [--wy:45%] ${inView ? "is-in" : ""}`}
-      >
+      <div ref={ref} aria-hidden className={`dx-wordmark relative flex select-none justify-center overflow-hidden px-3 pb-[0.12em] pt-[0.02em] text-[clamp(112px,30.5vw,540px)] font-semibold leading-[0.84] tracking-[-0.04em] [--wx:50%] [--wy:45%] ${inView ? "is-in" : ""}`}>
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(28%_70%_at_var(--wx)_var(--wy),rgba(124,92,255,0.28),transparent_72%)]" />
         {BRAND.NAME.split("").map((letter, i) => (
           <span

@@ -1,9 +1,16 @@
 import { useState } from "react";
 import { PRICING_PLANS, formatCount, type PricingPlan } from "../../lib/cloudPricing";
 import { useLivePricing, adPriceRuleSentence } from "../../lib/pricingView";
-import { MARKETING_FEATURES, MARKETING_SCREENS, type MarketingScreen } from "../../lib/marketingAnalytics";
+import { MARKETING_FEATURES, type MarketingScreen } from "../../lib/marketingAnalytics";
 import { captureMarketingFeature } from "../../lib/marketingAnalyticsBrowser";
 import { Container, Sheet } from "./Section";
+
+export const PLAN_SCOUTS: Record<string, string> = {
+  free: "/images/redesign/art/owl.webp",
+  plus: "/images/redesign/art/fox.webp",
+  pro: "/images/redesign/art/penguin.webp",
+  max: "/images/redesign/r4/pricing-bear.webp",
+};
 
 // A comparison, independent of the account's billing preference. Defaults to
 // ad-supported pricing where available so visitors immediately see the lower rates.
@@ -35,7 +42,7 @@ export function useRateComparison(screen: MarketingScreen) {
 
 export function CreditRuler({ comparison }: { comparison: ReturnType<typeof useRateComparison> }) {
   const { view, toggle } = comparison;
-  const [plan, setPlan] = useState<PricingPlan>(PRICING_PLANS[0]!);
+  const [plan, setPlan] = useState<PricingPlan>(PRICING_PLANS[0] ?? { id: "free", name: "Free", priceUsd: 0, hours: 50, computerLimit: 2, idleDays: 3 });
   const [linux, setLinux] = useState(40);
   const [mac, setMac] = useState(50);
   const total = view.credits(plan.hours);
@@ -112,9 +119,4 @@ export function CreditRuler({ comparison }: { comparison: ReturnType<typeof useR
       </Container>
     </Sheet>
   );
-}
-
-export function CloudRuler() {
-  const comparison = useRateComparison(MARKETING_SCREENS.PRODUCT_CLOUD);
-  return <CreditRuler comparison={comparison} />;
 }

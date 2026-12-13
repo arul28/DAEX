@@ -954,21 +954,6 @@ export function Crop({ w, h, box, phone, children, className }: { w: number; h: 
   );
 }
 
-/** A real iPhone screen, rounded like the device. */
-export function PhoneScreen({ src, w, h, alt, className }: { src: string; w: number; h: number; alt: string; className?: string }) {
-  return (
-    <img
-      src={src}
-      width={w}
-      height={h}
-      loading="lazy"
-      decoding="async"
-      alt={alt}
-      className={cn("block h-auto w-full rounded-[clamp(22px,3vw,40px)] shadow-[0_40px_80px_-30px_rgba(4,2,14,0.85)] ring-1 ring-white/10", className)}
-    />
-  );
-}
-
 /** An iPhone: a thin dark bezel and the island around a real (or coded) screen. Size it with a width class. */
 export function Phone({ children, className, glow }: { children: ReactNode; className?: string; glow?: boolean }) {
   return (
@@ -983,24 +968,6 @@ export function Phone({ children, className, glow }: { children: ReactNode; clas
         {children}
         <span aria-hidden className="absolute left-1/2 top-[1.6%] h-[3.6%] w-[30%] -translate-x-1/2 rounded-full bg-black" />
       </div>
-    </div>
-  );
-}
-
-/** Natural dark surface container around a real screenshot — zero fake title bar or traffic lights. */
-export function AppFrame({ children, className }: { children: ReactNode; title?: string; className?: string }) {
-  return (
-    <div className={cn("overflow-hidden rounded-[clamp(14px,1.4vw,20px)] bg-[#111018] shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_0_0_1px_rgba(255,255,255,0.1),0_50px_100px_-40px_rgba(4,2,14,0.95)]", className)}>
-      {children}
-    </div>
-  );
-}
-
-/** Natural dark surface container around a real web/app capture — zero fake browser chrome or URL bar. */
-export function BrowserFrame({ children, className }: { children: ReactNode; title?: string; address?: string; className?: string }) {
-  return (
-    <div className={cn("overflow-hidden rounded-[clamp(14px,1.4vw,20px)] bg-[#111018] shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_0_0_1px_rgba(255,255,255,0.1),0_60px_120px_-40px_rgba(4,2,14,0.95),0_0_90px_-30px_rgba(124,92,255,0.5)]", className)}>
-      <div className="relative">{children}</div>
     </div>
   );
 }

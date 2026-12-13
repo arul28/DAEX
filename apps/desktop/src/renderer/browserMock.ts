@@ -7,6 +7,7 @@ import { browserMockProviderContextInventory } from "./browserMockProviderContex
 import type { GetProviderContextInventoryArgs } from "../shared/types/providerContext";
 import type { TerminalShellSettings } from "../shared/types/terminalShells";
 import type { ProjectHealthIssue } from "../shared/types/projectHealth";
+import type { ProviderLoginStatus } from "../shared/types";
 import {
   ATTENTION_DEVICE_CUSTOM_NAME_MAX,
   cleanAttentionDeviceCustomName,
@@ -1399,16 +1400,6 @@ const BROWSER_MOCK_FILM_HIDDEN_CHAT = "demo-chat-checkout";
 if (BROWSER_MOCK_FILM) startManualDemoClock();
 
 /**
- * The demo's times are written when it is built. Move every timestamp in it
- * forward by the time since then, so "9m ago" stays 9 minutes ago on any day
- * and a working chat never looks stalled.
- */
-/**
- * The demo machine has one saved custom provider, DeepSeek V4.1 Flash from
- * OpenCode Go running in the Claude Code harness, so the model picker's Custom
- * tab shows what the feature is. Written before the app reads its preferences.
- */
-/**
  * `?mockTheme=light` (or `dark`, or any theme id): the preview opens in that
  * theme on every load, so a capture of a light state survives a reload.
  * Written before the app reads its preferences.
@@ -1429,6 +1420,11 @@ if (typeof window !== "undefined") {
   }
 }
 
+/**
+ * The demo machine has one saved custom provider, DeepSeek V4.1 Flash from
+ * OpenCode Go running in the Claude Code harness, so the model picker's Custom
+ * tab shows what the feature is. Written before the app reads its preferences.
+ */
 if (BROWSER_MOCK_DEMO && typeof window !== "undefined") {
   try {
     const key = "ade.userPreferences.v1";
@@ -1534,7 +1530,7 @@ const now = new Date().toISOString();
  * the real store synthesizes on read. Mutable so the mock's create/rename/
  * remove handlers round-trip in the preview instead of looking broken.
  */
-const mockLogins = new Map<string, import("../shared/types").ProviderLoginStatus>();
+const mockLogins = new Map<string, ProviderLoginStatus>();
 
 const mockProviderInstances: Array<{
   id: string;

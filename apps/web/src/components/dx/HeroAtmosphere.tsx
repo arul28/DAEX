@@ -22,10 +22,12 @@ export function HeroAtmosphere({ className }: { className?: string }) {
     size();
     const ro = new ResizeObserver(size);
     ro.observe(canvas);
-    void import("../../lib/atmosphere").then(({ illuminate }) => {
-      if (dead || !canvas) return;
-      stop = illuminate(canvas);
-    });
+    void import("../../lib/atmosphere")
+      .then(({ illuminate }) => {
+        if (dead || !canvas) return;
+        stop = illuminate(canvas);
+      })
+      .catch(() => undefined);
     return () => {
       dead = true;
       ro.disconnect();

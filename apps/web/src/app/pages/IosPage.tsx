@@ -5,7 +5,7 @@ import { Link } from "react-router-dom";
 import { AppleMark } from "../../components/home/marks";
 import { Container } from "../../components/dx/Section";
 import { TestFlightIcon } from "../../components/dx/TestFlightShot";
-import { AppStoreConnectPipeline } from "./product/IosAppsPage";
+import { AppStoreConnectPipeline } from "../../components/dx/AppStoreConnectPipeline";
 import { cn } from "../../lib/cn";
 import { LINKS } from "../../lib/links";
 import { afterScrollRead, clamp01 } from "../../lib/scrollFrame";

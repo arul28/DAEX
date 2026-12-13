@@ -122,9 +122,9 @@ function Reach() {
           })}
         </svg>
         <ul className="absolute right-0 top-0 h-full" style={{ width: `${100 - CARD_X}%` }}>
-          {cards.map((card, i) => (
-            <li key={COMPUTERS[i]!.name} className="absolute inset-x-0 -translate-y-1/2" style={{ top: `${(cardY(i) / STAGE_H) * 100}%` }}>
-              <Reveal from="right" delay={120 + i * 90}>{card}</Reveal>
+          {COMPUTERS.map((computer, i) => (
+            <li key={computer.name} className="absolute inset-x-0 -translate-y-1/2" style={{ top: `${(cardY(i) / STAGE_H) * 100}%` }}>
+              <Reveal from="right" delay={120 + i * 90}>{cards[i]}</Reveal>
             </li>
           ))}
         </ul>
@@ -237,7 +237,7 @@ export function WebPage() {
         }
         ctas={
           <>
-            <OpenWebButton position={POS} className="!border-transparent !bg-[color:var(--dx-violet)] !text-white hover:!bg-[color:var(--dx-violet-2)]" />
+            <OpenWebButton position={POS} tone="violet" />
             <DownloadButton position={POS} tone="ink" className="dx-btn-glass" />
           </>
         }
@@ -305,7 +305,7 @@ export function WebPage() {
 
       <ProductFinal
         title={["Open DAEX", "in your browser."]}
-        primary={<OpenWebButton position={POS} className="!border-transparent !bg-[color:var(--dx-violet)] !text-white hover:!bg-[color:var(--dx-violet-2)]" />}
+        primary={<OpenWebButton position={POS} tone="violet" />}
         secondary={<DownloadButton position={POS} tone="ink" className="dx-btn-glass" />}
         link={<CloudLink />}
       />

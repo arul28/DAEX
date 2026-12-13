@@ -56,11 +56,11 @@ for (const page of PRERENDERED_PAGES) {
   const body = render(page.path);
   if (!body || body.length < 2000) throw new Error(`Prerender of ${page.path} came out empty.`);
   let html = template
-    .replace('<div id="root"></div>', `<div id="root" data-prerendered="${page.path}">${body}</div>`)
-    .replace(/<title>[^<]*<\/title>/, `<title>${escapeText(page.title)}</title>`)
-    .replace(/(<meta\s+name="description"\s+content=")[^"]*(")/, `$1${escapeAttr(page.description)}$2`)
-    .replace(/(<meta\s+property="og:url"\s+content=")[^"]*(")/, `$1https://daex.dev${page.path === "/" ? "" : page.path}$2`)
-    .replace("</head>", `  <link rel="canonical" href="https://daex.dev${page.path === "/" ? "/" : page.path}" />\n  </head>`);
+    .replace('<div id="root"></div>', () => `<div id="root" data-prerendered="${page.path}">${body}</div>`)
+    .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeText(page.title)}</title>`)
+    .replace(/(<meta\s+name="description"\s+content=")[^"]*(")/, (_, start, end) => start + escapeAttr(page.description) + end)
+    .replace(/(<meta\s+property="og:url"\s+content=")[^"]*(")/, (_, start, end) => `${start}https://daex.dev${page.path === "/" ? "" : page.path}${end}`)
+    .replace("</head>", () => `  <link rel="canonical" href="https://daex.dev${page.path === "/" ? "/" : page.path}" />\n  </head>`);
   html = html.replace(
     /(<meta\s+(?:property="og|name="twitter):(title|description)"\s+content=")[^"]*(")/g,
     (_, start, field, end) => start + escapeAttr(page[field]) + end,

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:detach": "nohup vite >> .vite-dev.log 2>&1 & echo \"Vite detached on http://localhost:4180/ (log: .vite-dev.log)\"",
+    "dev:detach": "node ../../scripts/dev-detached.mjs .vite-dev.log npm run dev",
     "build": "node scripts/check-entities.mjs && npm run typecheck && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
     "preview": "vite preview",
     "test": "npm run test:analytics",

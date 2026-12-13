@@ -4,6 +4,7 @@ import { LINKS } from "../../lib/links";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { AppleMark } from "../home/marks";
 import { useHeroHeadline } from "../../lib/heroHeadline";
+import { usePhone } from "../../lib/usePlatform";
 import { afterScrollRead, clamp01, onScrollFrame, useReducedMotion } from "../../lib/scrollFrame";
 import { HeroAtmosphere } from "./HeroAtmosphere";
 import { DEMO_W, DEMO_H, LiveDemo } from "../home/LiveDemo";
@@ -24,6 +25,7 @@ const APP_TOP = 92;
 export function DuskHero() {
   const ref = useRef<HTMLElement>(null);
   const { variant, lines } = useHeroHeadline();
+  const phone = usePhone();
   const still = useReducedMotion();
   const position = MARKETING_CTA_POSITIONS.HERO;
 
@@ -132,7 +134,15 @@ export function DuskHero() {
             <OpenWebButton position={position} tone="glass" />
           </div>
           <div className="mt-5 w-full max-w-[380px] sm:hidden">
-            <PhoneActions position={position} dark />
+            {phone ? (
+              <PhoneActions position={position} dark />
+            ) : (
+              <div className="flex w-full flex-col gap-2">
+                <DownloadButton position={position} className="w-full" />
+                <CloudSignupButton position={position} tone="glass" label="Get a free cloud computer" className="w-full" />
+                <OpenWebButton position={position} tone="glass" className="w-full" />
+              </div>
+            )}
           </div>
         </div>
 

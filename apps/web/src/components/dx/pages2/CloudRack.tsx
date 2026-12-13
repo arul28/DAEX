@@ -20,6 +20,13 @@ type Machine = {
   per: "hour" | "minute";
 };
 
+function rateCaption(machine: Machine, isFree: boolean, withAds: boolean, hasAdsOffer: boolean): string {
+  if (isFree) return hasAdsOffer ? "with ads or paid plan" : "on every paid plan";
+  if (machine.freeSmall) return hasAdsOffer ? "credits / hr (Free w/ ads)" : "credits / hr on Free";
+  const unit = machine.per === "hour" ? "hr" : "min";
+  return withAds ? `credits / ${unit} · w/ ads` : `credits / ${unit}`;
+}
+
 function splitSpecs(specs: string): { specs: string; tags: string[] } {
   const parts = specs.split(", ");
   return { specs: parts.slice(0, 2).join(", "), tags: parts.slice(2).flatMap((part) => part.split(" and ")) };
@@ -58,9 +65,9 @@ function MacBox({ t }: { t: number }) {
 export function CloudRack({ className }: { className?: string }) {
   const { pricing, view, toggle } = useRateComparison(MARKETING_SCREENS.PRODUCT_CLOUD);
   const freeMonthly = view.credits(FREE_PLAN.hours);
-  const maxPlan = PRICING_PLANS[PRICING_PLANS.length - 1]!;
+  const maxPlan = PRICING_PLANS[PRICING_PLANS.length - 1] ?? FREE_PLAN;
   const maxMonthly = view.credits(maxPlan.hours);
-  const discountPct = pricing.withAds?.ads?.discountPct ?? 20;
+  const adsOffer = pricing.withAds?.ads ?? null;
 
   const small: Machine = {
     id: "small",
@@ -104,9 +111,11 @@ export function CloudRack({ className }: { className?: string }) {
             <span className="hidden text-white/65 sm:inline"> · Paid plans up to {formatCount(maxMonthly)} / month</span>
           </p>
           <p className="mt-0.5 text-[13.5px] text-white/75">
-            {view.withAds
-              ? `Showing ad-supported rates (${discountPct}% less — Small Linux is Free).`
-              : `Turn ads on to pay ${discountPct}% less per hour — and make Small Linux completely Free.`}
+            {adsOffer
+              ? view.withAds
+                ? `Showing ad-supported rates (${adsOffer.discountPct}% less — Small Linux is Free).`
+                : `Turn ads on to pay ${adsOffer.discountPct}% less per hour — and make Small Linux completely Free.`
+              : "Small Linux is free on every paid plan; bigger machines use credits only while awake."}
           </p>
         </div>
         {toggle && <div className="shrink-0">{toggle}</div>}
@@ -151,15 +160,11 @@ export function CloudRack({ className }: { className?: string }) {
                     </span>
                   )}
                   <span className="mt-1.5 whitespace-nowrap text-[13px] font-medium text-[color:var(--dx-ink-2)]">
-                    {isFree
-                      ? "with ads or paid plan"
-                      : machine.freeSmall
-                        ? "credits / hr (Free w/ ads)"
-                        : `credits / ${machine.per === "hour" ? "hr" : "min"}${view.withAds ? " · w/ ads" : ""}`}
+                    {rateCaption(machine, isFree, view.withAds, Boolean(adsOffer))}
                   </span>
                 </span>
                 <div className={cn("relative mt-4 flex min-h-[112px] w-full max-w-[150px] flex-col-reverse items-center gap-[6px] md:mt-6 md:h-[222px] md:max-w-[172px]", isFree && "dxp2-free")}>
-                  {machine.mac ? <MacBox t={times[0]!} /> : times.map((t, i) => <Blade key={i} t={t} live={i === 0} />)}
+                  {machine.mac ? <MacBox t={times[0] ?? 0.05} /> : times.map((t, i) => <Blade key={i} t={t} live={i === 0} />)}
                   <span
                     className={cn(
                       "dxp2-unit mb-1.5 grid h-11 w-11 shrink-0 place-items-center rounded-[13px] shadow-[0_14px_24px_-12px_rgba(20,10,60,0.5)] md:h-12 md:w-12 md:rounded-[14px]",

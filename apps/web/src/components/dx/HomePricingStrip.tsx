@@ -9,16 +9,9 @@ import {
 } from "../../lib/cloudPricing";
 import { type Machine, type PricingView } from "../../lib/pricingView";
 import { PLAN_CTAS, planHref } from "../../lib/planLinks";
-import { MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
+import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, SectionHead, Sheet } from "./Section";
-import { useRateComparison } from "./CreditRuler";
-
-const PLAN_SCOUTS: Record<string, string> = {
-  free: "/images/redesign/art/owl.webp",
-  plus: "/images/redesign/art/fox.webp",
-  pro: "/images/redesign/art/penguin.webp",
-  max: "/images/redesign/r4/pricing-bear.webp",
-};
+import { PLAN_SCOUTS, useRateComparison } from "./CreditRuler";
 
 const byId = (view: PricingView, id: Machine["id"]) => view.machines.find((machine) => machine.id === id);
 const byKind = (view: PricingView, kind: Machine["kind"]) => view.machines.find((machine) => machine.kind === kind);
@@ -180,7 +173,7 @@ export function HomePricingStrip() {
             <Link
               to="/pricing"
               data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING}
-              data-ade-analytics-cta="view_pricing"
+              data-ade-analytics-cta={MARKETING_CTA_LABELS.VIEW_PRICING}
               data-ade-analytics-position={MARKETING_CTA_POSITIONS.HOME_CLOUD}
               className="group inline-flex min-h-[42px] items-center gap-1.5 rounded-full bg-white px-4 text-[14px] font-semibold text-[color:var(--dx-violet-ink)] shadow-[0_1px_2px_rgba(20,17,31,0.06)] ring-1 ring-[color:var(--dx-hair-2)] transition-colors hover:bg-[color:var(--dx-violet-soft)]"
             >

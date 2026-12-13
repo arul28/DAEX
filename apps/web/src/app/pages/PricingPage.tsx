@@ -16,13 +16,12 @@ import {
 } from "../../lib/cloudPricing";
 import { type LivePricing, type Machine, type PricingView } from "../../lib/pricingView";
 import { PLAN_CTAS, planHref } from "../../lib/planLinks";
-import { MARKETING_CTA_POSITIONS } from "../../lib/marketingAnalytics";
+import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../components/dx/Section";
 import { CloudSignupButton, DownloadButton, OpenWebButton } from "../../components/dx/ctas";
 import { AppleMark, LinuxMark, WindowsMark } from "../../components/home/marks";
 import { Scout } from "../../components/dx/Scout";
-import { CreditRuler, useRateComparison } from "../../components/dx/CreditRuler";
-import { MARKETING_SCREENS } from "../../lib/marketingAnalytics";
+import { CreditRuler, PLAN_SCOUTS, useRateComparison } from "../../components/dx/CreditRuler";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
@@ -176,14 +175,6 @@ const PLAN_BANDS: Record<string, string> = {
   plus: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(251,146,60,0.34),transparent_60%),linear-gradient(150deg,#4a3a9e_0%,#2b2161_100%)]",
   pro: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(96,165,250,0.4),transparent_60%),linear-gradient(150deg,#7c5cff_0%,#5b37f0_55%,#c2449f_120%)]",
   max: "bg-[radial-gradient(95%_125%_at_100%_0%,rgba(252,211,77,0.38),transparent_58%),radial-gradient(80%_100%_at_0%_100%,rgba(124,92,255,0.34),transparent_62%),linear-gradient(150deg,#2c205c_0%,#140f33_100%)]",
-};
-
-/** Each plan's scout, standing in its band's corner: the same art the app ships. */
-const PLAN_SCOUTS: Record<string, string> = {
-  free: "/images/redesign/art/owl.webp",
-  plus: "/images/redesign/art/fox.webp",
-  pro: "/images/redesign/art/penguin.webp",
-  max: "/images/redesign/r4/pricing-bear.webp",
 };
 
 /**
@@ -383,18 +374,12 @@ const LINUX_TINT: Record<string, string> = {
   large: "bg-[color:var(--dx-violet)] text-white",
   xlarge: "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
 };
-const LINUX_DARK_TINT: Record<string, string> = {
-  small: "bg-[#241f3a] text-[#d5c6ff] ring-1 ring-white/[0.12]",
-  medium: "bg-[#34295c] text-white ring-1 ring-[#c9b8ff]/25",
-  large: "bg-[color:var(--dx-violet)] text-white",
-  xlarge: "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
-};
 
-function MachineMark({ kind, size, dark, className }: { kind: Machine["kind"]; size?: string; dark?: boolean; className?: string }) {
+function MachineMark({ kind, size, className }: { kind: Machine["kind"]; size?: string; className?: string }) {
   const tile = cn("grid h-9 w-9 shrink-0 place-items-center rounded-[11px]", className);
   if (kind === "mac")
     return (
-      <span className={cn(tile, dark ? "bg-[#231e36] text-white ring-1 ring-white/[0.12]" : "bg-[color:var(--dx-ink)] text-white")}>
+      <span className={cn(tile, "bg-[color:var(--dx-ink)] text-white")}>
         <AppleMark className="h-4 w-4 -translate-y-px" />
       </span>
     );
@@ -404,9 +389,8 @@ function MachineMark({ kind, size, dark, className }: { kind: Machine["kind"]; s
         <Smartphone className="h-4 w-4" />
       </span>
     );
-  const map = dark ? LINUX_DARK_TINT : LINUX_TINT;
   return (
-    <span className={cn(tile, map[size ?? "small"] ?? map.small)}>
+    <span className={cn(tile, LINUX_TINT[size ?? "small"] ?? LINUX_TINT.small)}>
       <LinuxMark className="h-[17px] w-[17px]" />
     </span>
   );
@@ -461,7 +445,7 @@ function RateTable({ view }: { view: PricingView }) {
 
 function Faq({ pricing }: { pricing: LivePricing }) {
   const { full, withAds } = pricing;
-  const paid = PRICING_PLANS.find((plan) => plan.priceUsd > 0)!;
+  const paid = PRICING_PLANS.find((plan) => plan.priceUsd > 0) ?? FREE_PLAN;
   const questions: Array<{ q: string; a: ReactNode }> = [
     {
       q: "Is the desktop app free forever?",
