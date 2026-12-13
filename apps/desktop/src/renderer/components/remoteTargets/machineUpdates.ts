@@ -66,8 +66,12 @@ export type MachineUpdatesState = {
    * is (being sent the update, or being checked once it is back).
    */
   canaryPhases: Readonly<Record<string, "updating" | "verifying">>;
-  /** Machines held until a canary is back healthy, by id: which canary. */
-  waitingOn: Readonly<Record<string, { canaryId: string; canaryName: string }>>;
+  /**
+   * Machines held until a canary is back healthy, by id: which canary.
+   * `released`: it came back healthy and this machine's send is starting
+   * (too late to cancel).
+   */
+  waitingOn: Readonly<Record<string, { canaryId: string; canaryName: string; released?: boolean }>>;
 };
 
 /**
@@ -512,7 +516,10 @@ function setCanaryPhase(phase: "updating" | "verifying" | "done", canary: Connec
   const waitingOn = { ...state.waitingOn };
   for (const machine of waiting) {
     if (phase === "done") {
-      if (!released && waitingOn[machine.id]?.canaryId === canary.id) delete waitingOn[machine.id];
+      const entry = waitingOn[machine.id];
+      if (entry?.canaryId !== canary.id) continue;
+      if (released) waitingOn[machine.id] = { ...entry, released: true };
+      else delete waitingOn[machine.id];
     } else {
       waitingOn[machine.id] = { canaryId: canary.id, canaryName: canary.name };
     }
@@ -538,10 +545,12 @@ export function machineCanaryLine(current: MachineUpdatesState, machineId: strin
   const phase = current.canaryPhases[machineId];
   if (phase) return { text: phase === "updating" ? "Updating first (canary)…" : "Verifying health…", waitingFor: null };
   const waiting = current.waitingOn[machineId];
+  // Its send is starting: no Cancel, which could no longer stop it.
+  if (waiting?.released) return { text: "Starting update…", waitingFor: null };
   return waiting
     ? {
         text: `Waiting for ${waiting.canaryName}…`,
-        waitingFor: { ...waiting, cancelLabel: canaryCancelLabel(waiting.canaryName) },
+        waitingFor: { canaryId: waiting.canaryId, canaryName: waiting.canaryName, cancelLabel: canaryCancelLabel(waiting.canaryName) },
       }
     : null;
 }
