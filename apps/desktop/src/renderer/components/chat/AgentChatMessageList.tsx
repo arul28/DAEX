@@ -320,6 +320,7 @@ import { ChatTurnFileChangesPanel, aggregateFiles } from "./ChatFileChangesPanel
 import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel, TURN_FOLD_INTERRUPTED_FALLBACK } from "../../../shared/chatTurnFold";
 import { pluralCount } from "../../../shared/formatting";
 import { sameKeyList, sameMapContents, sameSetContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
+import { useStableBinding } from "../../state/laneMachineRouting";
 import {
   deriveAgentSetupWait,
   getEventTurnId,
@@ -507,7 +508,7 @@ function ResetCreditNoticeRow({
   const { pin } = useChatRuntimeScope();
   const consume = window.ade?.usage?.consumeResetCredit;
   const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome;
-  const spend = useCallback(async () => {
+  const spend = useLatestCallback(async () => {
     if (!accountId) return;
     const call = window.ade?.usage?.consumeResetCredit;
     if (!isAdeAvailable(call)) return;
@@ -527,7 +528,7 @@ function ResetCreditNoticeRow({
       setSpending(false);
       setConfirming(false);
     }
-  }, [accountId, pin]);
+  });
   const chipButton = "rounded border border-border/30 px-1.5 py-[1px] text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/70 hover:bg-fg/[0.06] disabled:opacity-50";
   return (
     <div className={cn(
@@ -596,14 +597,14 @@ function RootFullAccessNoticeRow({
   const [allowed, setAllowed] = useState(false);
   const [busy, setBusy] = useState(false);
   const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed;
-  const allow = useCallback(async () => {
+  const allow = useLatestCallback(async () => {
     setBusy(true);
     try {
       setAllowed(await confirmRootFullAccess(pin));
     } finally {
       setBusy(false);
     }
-  }, [pin]);
+  });
   return (
     <div className={cn(
       "inline-flex max-w-[var(--chat-content-width,52rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 font-sans text-[length:calc(var(--chat-font-size)*10/14)]",
@@ -647,7 +648,7 @@ function SubagentAnswerUnsentNoticeRow({
   const { pin } = useChatRuntimeScope();
   const [sendState, setState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const state = alreadySent ? "sent" : sendState;
-  const send = useCallback(async () => {
+  const send = useLatestCallback(async () => {
     const call = window.ade?.agentChat?.send;
     if (!sessionId || !answerText || !isAdeAvailable(call)) return;
     setState("sending");
@@ -659,7 +660,7 @@ function SubagentAnswerUnsentNoticeRow({
     } catch {
       setState("failed");
     }
-  }, [answerText, pin, sessionId]);
+  });
   return (
     <div className="inline-flex max-w-[var(--chat-content-width,52rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/15 bg-surface-raised/20 px-2.5 py-1.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/60">
       <span className="min-w-0">{message}</span>
@@ -8839,12 +8840,12 @@ function AgentChatMessageListMain({
   // before/after SHAs. It also must not gate on the LATEST turn's file count —
   // every done divider in the thread renders this, so that gate made the
   // control a silent no-op on every turn but the last.
-  const handleReviewChanges = useCallback(() => {
+  const handleReviewChanges = useLatestCallback(() => {
     const state = currentLaneId
       ? { laneId: currentLaneId, ...(runtimePin ? { filesPin: runtimePin } : {}) }
       : undefined;
     navigate("/files", state ? { state } : undefined);
-  }, [currentLaneId, navigate, runtimePin]);
+  });
 
   useEffect(() => {
     stickToBottomRef.current = stickToBottom;
@@ -10511,6 +10512,8 @@ function AgentChatMessageListMain({
   /** Renders a single row with turn-divider logic. Used by both paths. */
   const turnEndFoldByRowKeyRef = useRef(new Map<string, { foldId: string; open: boolean }>());
   const turnEndWakeChainByRowKeyRef = useRef(new Map<string, { chainId: string; checkCount: number; open: boolean }>());
+  // Held by key: a pin rebuilt for the same machine must not redraw every row.
+  const rowRuntimePin = useStableBinding(runtimePin ?? null);
   const renderRow = useCallback((envelope: TranscriptGroupedEnvelope, index: number, virtualized: boolean) => {
     const currentTurn = getGroupedTurnId(envelope);
     // Turn dividers render at the END of a turn (the `done` row) for every
@@ -10662,7 +10665,7 @@ function AgentChatMessageListMain({
           sessionId={sessionId}
           runtimeName={runtimeName}
           jiraIssueSnapshotsById={jiraIssueSnapshotsById}
-          runtimePin={runtimePin}
+          runtimePin={rowRuntimePin}
           anchored={anchored}
           onScrollToRowKey={rowScrollToRowKey}
           assistantTurnCopyText={assistantTurnCopyText}
@@ -10752,7 +10755,7 @@ function AgentChatMessageListMain({
         sessionId={sessionId}
         runtimeName={runtimeName}
         jiraIssueSnapshotsById={jiraIssueSnapshotsById}
-        runtimePin={runtimePin}
+        runtimePin={rowRuntimePin}
         anchored={anchored}
         onScrollToRowKey={rowScrollToRowKey}
         assistantTurnCopyText={assistantTurnCopyText}
@@ -10772,7 +10775,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, runtimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
