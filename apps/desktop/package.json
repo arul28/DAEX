@@ -317,6 +317,10 @@
         "to": "ade-cli/cli-impl.cjs"
       },
       {
+        "from": "../ade-cli/dist/cliFast.cjs",
+        "to": "ade-cli/cli-fast.cjs"
+      },
+      {
         "from": "../ade-cli/dist/layerExec.cjs",
         "to": "ade-cli/layer-exec.cjs"
       },
