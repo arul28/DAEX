@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { normalizeBranchName } from "../shared/utils";
-import { afterWakeSettles } from "../power/wakeSettle";
+import { afterWakeSettles } from "../../../../../ade-cli/src/services/power/wakeSettle";
 
 /**
  * Auto-pull the default (primary) branch so a clean checkout stays current
@@ -330,14 +330,22 @@ export function createDefaultBranchAutoPullService(
     return inflight;
   };
 
+  // Bumped by `stop()`: a pass still waiting out a wake belongs to the run it
+  // was armed in, so it neither runs after a stop nor starts a second timer
+  // chain beside the one a later `start()` armed.
+  let run = 0;
   const schedule = (delayMs: number) => {
     if (disposed) return;
+    const armedIn = run;
+    const current = () => started && !disposed && armedIn === run;
     timer = setTimer(() => {
       timer = null;
       // A timed pass right after a wake waits for it to settle (`wakeSettle.ts`).
-      void afterWakeSettles("default_branch_pull").then(runOnce).finally(() => {
-        if (started && !disposed) schedule(intervalMs);
-      });
+      void afterWakeSettles("default_branch_pull")
+        .then(() => (current() ? runOnce() : undefined))
+        .finally(() => {
+          if (current()) schedule(intervalMs);
+        });
     }, delayMs);
     // Never let a background poll hold the process open.
     (timer as { unref?: () => void }).unref?.();
@@ -352,6 +360,7 @@ export function createDefaultBranchAutoPullService(
     },
     stop() {
       started = false;
+      run += 1;
       if (timer) clearTimer(timer);
       timer = null;
     },

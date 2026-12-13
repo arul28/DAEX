@@ -505,12 +505,17 @@ struct CloudSponsoredDevice: Encodable, Equatable {
   }
 }
 
-/// Apple's App Tracking Transparency for sponsored cards. The prompt shows
-/// once, right before the first card is asked for in an ADE Cloud chat (the
-/// person already said yes to sponsored cards). Whatever the answer, the card
-/// is still asked for: without "authorized" the server leaves the hashed
-/// email out of what Gravity gets.
+/// Apple's App Tracking Transparency for sponsored cards and Free Models. The
+/// prompt shows once, only after its reason is on screen: right before the
+/// first sponsored card is asked for in an ADE Cloud chat (the person already
+/// said yes to sponsored cards), after Agree on the Free Models sheet, or from
+/// a Free Models chat's Allow. A sponsored card is still asked for whatever the
+/// answer: without "authorized" the server leaves the hashed email out of what
+/// Gravity gets, and runs no Free Models call for a chat this iPhone watches.
 enum CloudSponsoredTracking {
+  static let authorized = "authorized"
+  static let notDetermined = "not_determined"
+
   @MainActor static var status: String { name(ATTrackingManager.trackingAuthorizationStatus) }
 
   /// Shows Apple's prompt when it has never been answered and the app is in
@@ -523,11 +528,11 @@ enum CloudSponsoredTracking {
 
   private static func name(_ status: ATTrackingManager.AuthorizationStatus) -> String {
     switch status {
-    case .authorized: return "authorized"
+    case .authorized: return authorized
     case .denied: return "denied"
     case .restricted: return "restricted"
-    case .notDetermined: return "not_determined"
-    @unknown default: return "not_determined"
+    case .notDetermined: return notDetermined
+    @unknown default: return notDetermined
     }
   }
 }
@@ -832,6 +837,9 @@ final class CloudSponsoredStore: ObservableObject {
 
   /// The app is in front (`UIApplication` active): nothing is asked or counted otherwise.
   @Published private(set) var appActive: Bool
+  /// Apple's tracking answer for this app (`CloudSponsoredTracking`), read again
+  /// whenever the app comes to the front (back from Settings, say) and after it asks.
+  @Published private(set) var tracking: String
   /// The chat whose card is on screen now: at most one in the whole app
   /// (Gravity's rule, and ours). Nil: no sponsored card shows.
   @Published private(set) var holder: String?
@@ -906,6 +914,7 @@ final class CloudSponsoredStore: ObservableObject {
 
   private init() {
     appActive = UIApplication.shared.applicationState == .active
+    tracking = CloudSponsoredTracking.status
     let center = NotificationCenter.default
     observers = [
       center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
@@ -922,7 +931,21 @@ final class CloudSponsoredStore: ObservableObject {
     if active {
       lastActiveAt = Date()
       attachActivityMonitors()
+      refreshTracking()
     }
+  }
+
+  /// Apple's prompt, once and only when never answered (`CloudSponsoredTracking.askOnce`).
+  /// Ask only with its reason on screen. A changed answer flips `tracking`, and the
+  /// Free Models report sends it at once (`noteFreeModelsSeen` skips its wait on a change).
+  func askTrackingOnce() async {
+    _ = await CloudSponsoredTracking.askOnce()
+    refreshTracking()
+  }
+
+  private func refreshTracking() {
+    let now = CloudSponsoredTracking.status
+    if tracking != now { tracking = now }
   }
 
   /// Notes user activity (chat open, touch/scroll, message send, foregrounding) for `activeMinutes` checks.

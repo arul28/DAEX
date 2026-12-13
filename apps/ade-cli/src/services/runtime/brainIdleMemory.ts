@@ -1,7 +1,7 @@
-import { performance as nodePerformance, type EventLoopUtilization } from "node:perf_hooks";
 import v8 from "node:v8";
 import vm from "node:vm";
 import type { AdeRuntime } from "../../bootstrap";
+import { CALM_LOOP_SHARE, loopBusyShareSince, loopMark } from "../power/wakeSettle";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { brainLogPath } from "../projects/machineLayout";
 import { createBrainLogger } from "./brainLogger";
@@ -95,9 +95,8 @@ const WAKE_HOLD_MS = 2 * 60_000;
  * after a wake, when the links from before the sleep close (so the brain
  * reads "nobody is connected") while every overdue timer, the reconnecting
  * clients and the queued webhooks all run at once. It waits until the main
- * thread was busy less than this share of the last {@link LOOP_PROBE_MS}.
+ * thread was calm (`CALM_LOOP_SHARE`) over a wait of exactly this long.
  */
-const BUSY_LOOP_UTILIZATION = 0.5;
 const LOOP_PROBE_MS = 3_000;
 
 let desktopClients = 0;
@@ -105,6 +104,7 @@ let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
+let collectTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
@@ -140,6 +140,8 @@ export function noteUserClientOpened(kind: UserClientKind): void {
   idleTimer = null;
   if (agentTimer) clearTimeout(agentTimer);
   agentTimer = null;
+  if (collectTimer) clearTimeout(collectTimer);
+  collectTimer = null;
 }
 
 /**
@@ -294,9 +296,7 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
       machineLogger()?.info("brain.unattended_agents_released", { released, kept });
       // Provider teardown frees runtime closures/buffers after Stage 2 may
       // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
-      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
-        releaseIdleMemory(runtimes);
-      }
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") collectWhenCalm();
     }
     // Look again while a project can still run a chat: the pass above also
     // frees a shared provider process (an OpenCode server, an ACP agent) that
@@ -305,6 +305,33 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (runtimes.length > 0) scheduleUnattendedAgentRelease(UNATTENDED_AGENT_RECHECK_MS);
   }, delayMs);
   agentTimer.unref?.();
+}
+
+/**
+ * The full collection after unattended agents went, held like Stage 2's: it
+ * runs only while nobody is connected and no chat runs, once the main thread
+ * was calm over one probe-long wait, and looks again every
+ * `RETRY_WHILE_BUSY_MS` while it is busy.
+ */
+function collectWhenCalm(delayMs = LOOP_PROBE_MS): void {
+  if (collectTimer) return;
+  const loopAtArm = loopMark();
+  collectTimer = setTimeout(() => {
+    collectTimer = null;
+    if (desktopClients > 0 || remoteClients > 0 || !latestSources || wakeHoldLeftMs() > 0) return;
+    const runtimes = safeList(latestSources);
+    if (anyChatRunning(runtimes)) return;
+    if (delayMs !== LOOP_PROBE_MS) {
+      collectWhenCalm();
+      return;
+    }
+    if (loopBusyShareSince(loopAtArm, LOOP_PROBE_MS / 2) >= CALM_LOOP_SHARE) {
+      collectWhenCalm(RETRY_WHILE_BUSY_MS);
+      return;
+    }
+    releaseIdleMemory(runtimes);
+  }, delayMs);
+  collectTimer.unref?.();
 }
 
 function scheduleHistoryRelease(delayMs: number): void {
@@ -322,7 +349,7 @@ function scheduleHistoryRelease(delayMs: number): void {
 }
 
 function scheduleIdleRelease(delayMs: number): void {
-  const loopAtArm = nodePerformance.eventLoopUtilization();
+  const loopAtArm = loopMark();
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
@@ -348,12 +375,13 @@ function scheduleIdleRelease(delayMs: number): void {
       scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
       return;
     }
-    // A long wait says nothing about the last seconds: look at a short one first.
-    if (delayMs > LOOP_PROBE_MS) {
+    // Judge the main thread over one probe-long wait only: a longer one says
+    // nothing about the last seconds, and a shorter one too little.
+    if (delayMs !== LOOP_PROBE_MS) {
       scheduleIdleRelease(LOOP_PROBE_MS);
       return;
     }
-    if (loopBusyShareSince(loopAtArm) >= BUSY_LOOP_UTILIZATION) {
+    if (loopBusyShareSince(loopAtArm, LOOP_PROBE_MS / 2) >= CALM_LOOP_SHARE) {
       scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
       return;
     }
@@ -362,19 +390,6 @@ function scheduleIdleRelease(delayMs: number): void {
     releaseIdleMemory(runtimes);
   }, delayMs);
   idleTimer.unref?.();
-}
-
-/**
- * The main thread's busy share since `since`. A window too short to judge
- * (under half a probe of real time) says nothing, and reads as 0.
- */
-function loopBusyShareSince(since: EventLoopUtilization): number {
-  try {
-    const window = nodePerformance.eventLoopUtilization(since);
-    return window.idle + window.active >= LOOP_PROBE_MS / 2 ? window.utilization : 0;
-  } catch {
-    return 0;
-  }
 }
 
 function safeList(sources: IdleMemorySources): AdeRuntime[] {

@@ -156,9 +156,10 @@ after a wake and 7 ms after that minute, with the provider's CPU meter near
 zero). The guest counts that wait as CPU time, so the brain's own CPU reading
 says busy; the provider's meter is `cpu_cores` (cores in use), not a percent.
 The brain holds its idle memory release and idle agent stops for two minutes
-after a wake (`brainIdleMemory.ts`), from the first heartbeat that sees the
-gap (within 15 s). Its full collection also waits while the main thread was
-busy half or more of the last 3 s: in the minute after a wake it took 2.2 s
+after a wake (`brainIdleMemory.ts`), from the brain's wake monitor
+(`sharedMachinePowerMonitor.ts`, which checks every second here). Its full
+collection also waits while the main thread was busy half or more of the
+last 3 s: in the minute after a wake it took 2.2 s
 (0.5 s idle), in the middle of the reconnects and overdue timers.
 Memory does not come back by itself: after 3-minute sleeps (2026-12-11) a
 147 MB heap stand-in was still slow 100 s after the wake (full collection
@@ -167,7 +168,9 @@ so on a Linux cloud computer the brain starts one worker thread
 (`wakeMemoryReadIn.ts`, `ADE_WAKE_MEMORY_READ_IN=0` turns it off) that sees
 the wake itself (the clocks a minute apart, or its own 2 s tick a minute late)
 and reads the brain's anonymous mappings (V8 heap, malloc) back in through
-`/proc/self/mem`, 1 MB at a time, logging `brain.wake_memory_read_in`. With it
+`/proc/self/mem`, 1 MB at a time, logging `brain.wake_memory_read_in`. Pages in
+swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
+`pagemap`, `pagemapMisses` in the log). With it
 the stand-in was fast from 70 s on and half its clicks waited under 24 s
 (53 s without); three readers finished no sooner than one. Code is left out
 (it grew the RSS by 64 MB), and a page never written reads as the shared zero

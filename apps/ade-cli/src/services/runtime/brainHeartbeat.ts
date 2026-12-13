@@ -278,11 +278,6 @@ export function startBrainHeartbeat(args: {
    * it must not enter the log at the same level as a failure.
    */
   info?: (event: string, meta: Record<string, unknown>) => void;
-  /**
-   * Called on the first beat after a suspend gap, within one interval of the
-   * wake. Never throws into the beat.
-   */
-  onSuspendGap?: (gapMs: number) => void;
 }): BrainHeartbeatHandle {
   const env = args.env ?? process.env;
   if (env.ADE_DISABLE_BRAIN_HEARTBEAT === "1") return () => {};
@@ -308,11 +303,6 @@ export function startBrainHeartbeat(args: {
       // Falls back to `warn` so the fact survives when no info sink is wired,
       // matching `brainLoopWatchdog`.
       (args.info ?? args.warn)?.("brain.suspend_gap", { source: "heartbeat", gapMs: record.suspendGapMs });
-      try {
-        args.onSuspendGap?.(record.suspendGapMs);
-      } catch {
-        // A listener's failure must not stop the heartbeat.
-      }
     }
     try {
       writeBrainHeartbeat(args.runtimeDir, record);

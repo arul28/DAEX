@@ -24,9 +24,6 @@ function harness(options: { busy?: () => number } = {}) {
       pending = { at: mono + delayMs, run };
       return pending;
     },
-    clearTimer: () => {
-      pending = null;
-    },
   });
   const advance = async (ms: number): Promise<void> => {
     const until = mono + ms;
@@ -46,7 +43,13 @@ function harness(options: { busy?: () => number } = {}) {
   const sleep = (ms: number) => {
     wall += ms;
   };
-  return { settle, advance, sleep };
+  /** Whether a job asked for now would run at once (no wake holding work). */
+  const settled = async (): Promise<boolean> => {
+    const job = track(settle.afterSettles("probe"));
+    await Promise.resolve();
+    return job.done();
+  };
+  return { settle, advance, sleep, settled };
 }
 
 function track(promise: Promise<void>): { done: () => boolean } {
@@ -59,19 +62,15 @@ function track(promise: Promise<void>): { done: () => boolean } {
 
 describe("wakeSettle", () => {
   it("never holds work outside a wake", async () => {
-    const { settle } = harness();
-    const job = track(settle.afterSettles("pr_watch"));
-    await Promise.resolve();
-    expect(job.done()).toBe(true);
-    expect(settle.settling()).toBe(false);
+    const { settled } = harness();
+    expect(await settled()).toBe(true);
   });
 
   it("sees a wake at the first call after the clock jump, and lets held jobs go one per calm tick", async () => {
-    const { settle, advance, sleep } = harness();
+    const { settle, advance, sleep, settled } = harness();
     sleep(WAKE_CLOCK_JUMP_MS * 10);
     const first = track(settle.afterSettles("github_relay"));
     const second = track(settle.afterSettles("pr_watch"));
-    expect(settle.settling()).toBe(true);
 
     await advance(WAKE_SETTLE_MIN_MS - WAKE_SETTLE_TICK_MS);
     expect(first.done()).toBe(false);
@@ -83,12 +82,12 @@ describe("wakeSettle", () => {
     await advance(WAKE_SETTLE_TICK_MS);
     expect(second.done()).toBe(true);
     await advance(WAKE_SETTLE_TICK_MS);
-    expect(settle.settling()).toBe(false);
+    expect(await settled()).toBe(true);
   });
 
   it("lets every held job go past the limit even when the main thread never calms", async () => {
-    const { settle, advance } = harness({ busy: () => 1 });
-    settle.noteWake("heartbeat");
+    const { settle, advance, settled } = harness({ busy: () => 1 });
+    settle.noteWake("power_monitor");
     const jobs = [track(settle.afterSettles("a")), track(settle.afterSettles("b"))];
 
     await advance(WAKE_SETTLE_MAX_MS - WAKE_SETTLE_TICK_MS);
@@ -96,20 +95,18 @@ describe("wakeSettle", () => {
 
     await advance(WAKE_SETTLE_TICK_MS * 3);
     expect(jobs.every((job) => job.done())).toBe(true);
-    expect(settle.settling()).toBe(false);
+    expect(await settled()).toBe(true);
   });
 
   it("counts later signs of the same wake once", async () => {
-    const { settle, advance } = harness();
-    settle.noteWake("heartbeat");
+    const { settle, advance, settled } = harness();
+    settle.noteWake("power_monitor");
     await advance(WAKE_SETTLE_MIN_MS + WAKE_SETTLE_TICK_MS);
-    expect(settle.settling()).toBe(false);
+    expect(await settled()).toBe(true);
 
     // The keep-awake's sign of the same wake, a minute in: no second window.
     await advance(30_000);
     settle.noteWake("cloud_keep_awake");
-    const job = track(settle.afterSettles("default_branch_pull"));
-    await Promise.resolve();
-    expect(job.done()).toBe(true);
+    expect(await settled()).toBe(true);
   });
 });

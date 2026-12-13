@@ -15,6 +15,7 @@
 
 import type { AttachmentMediaKind } from "./attachmentMedia";
 import { BRAND } from "./brand";
+import type { ChatErrorPresentation } from "./chatErrorPresentation";
 
 /** The OpenCode provider id every ADE Free Model runs under: `opencode/ade-free/<alias>`. */
 export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
@@ -120,6 +121,38 @@ export const ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE = `${OWN_CHAT_RULE} Pick a
 export const ADE_FREE_MODELS_REPORTING_CHANGE_SHORT = "Not with a free model";
 /** The model picker's line on a Free Models row in a chat that reports to its parent. */
 export const ADE_FREE_MODELS_REPORTING_ROW_LINE = "Only in a chat of its own";
+
+/**
+ * The account server's `free_models_consent` refusal when the iPhone watching
+ * the chat has tracking off: Gravity takes no call without the hashed email,
+ * and the iPhone sends it only with tracking allowed. The chat's error card
+ * finds this sentence (`adeFreeModelsConsentPresentation`).
+ */
+export const ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL =
+  `${BRAND.NAME} Free Models need tracking allowed for ${BRAND.NAME} on the iPhone watching this chat (iOS Settings > Privacy > Tracking).`;
+
+/**
+ * The card for a `free_models_consent` refusal, which comes back on every
+ * retry until the person changes a setting: the server's own sentence, and
+ * that setting where the card would say "Retry". The iPhone shows it as sent;
+ * desktop and web show the server's sentence as the line. "On this iPhone",
+ * not "in iOS Settings": until Apple has asked, Settings has no tracking
+ * switch for the app, and the chat's notice offers Allow instead.
+ */
+export function adeFreeModelsConsentPresentation(serverMessage: string): ChatErrorPresentation {
+  return serverMessage.includes(ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL)
+    ? {
+        title: `${BRAND.NAME} Free Models need tracking allowed`,
+        body: serverMessage,
+        nextAction: `Allow tracking for ${BRAND.NAME} on this iPhone, or switch model.`,
+      }
+    : {
+        // Not agreed yet, or agreed while the account's email couldn't be read: either way the switch.
+        title: `${BRAND.NAME} Free Models can't run yet`,
+        body: serverMessage,
+        nextAction: `Turn ${BRAND.NAME} Free Models on (or off and on again), or switch model.`,
+      };
+}
 
 /** A refusal from the account server for an ADE Free Model: its `CloudFreeModelsErrorCode` and its own sentence. */
 export type AdeFreeModelsServerRefusal = { code: string; message: string };

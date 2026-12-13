@@ -16,27 +16,46 @@ import { performance, type EventLoopUtilization } from "node:perf_hooks";
  * Catch-up work nobody is waiting on calls {@link afterWakeSettles} first.
  * Outside a wake it resolves at once. After a wake it waits until the wake has
  * lasted {@link WAKE_SETTLE_MIN_MS} and the main thread is calm (busy less
- * than {@link WAKE_SETTLE_CALM_SHARE} of the last tick), then lets the waiting
- * jobs go one per calm tick, so the queue never becomes a second rush. Past
+ * than {@link CALM_LOOP_SHARE} of the last tick), then lets the waiting jobs
+ * go one per calm tick, so the queue never becomes a second rush. Past
  * {@link WAKE_SETTLE_MAX_MS} the rest go one per tick, calm or not: nothing
- * waits longer than that plus its place in the queue. What a person asks for
- * never waits here.
+ * waits longer than that after the last wake, plus its place in the queue.
+ * What a person asks for never waits here.
  *
- * A wake is seen three ways: the brain heartbeat's suspend gap
- * (`brainHeartbeat.ts`, within one 15 s beat), the DAEX Cloud keep-awake's
- * wake sign, and here at a call, when the wall clock moved a minute more than
- * the monotonic clock since the last look (the monotonic clock stops while a
- * DAEX Cloud computer is frozen), so the first job after a wake waits even
- * before the heartbeat has beaten. Every time is on the monotonic clock: a
+ * A wake is seen two ways: {@link noteMachineWake}, which the brain calls on
+ * its power monitor's resume (`sharedMachinePowerMonitor.ts`, within a second
+ * on a DAEX Cloud computer) and on the DAEX Cloud keep-awake's wake sign; and
+ * here at a call, when the wall clock moved a minute more than the monotonic
+ * clock since the last look (the monotonic clock stops while a DAEX Cloud
+ * computer is frozen), so a job that runs in the same turn as the thaw waits
+ * even before any timer has fired. Every time is on the monotonic clock: a
  * wake steps the wall clock.
  */
 
 export const WAKE_SETTLE_MIN_MS = 15_000;
 export const WAKE_SETTLE_MAX_MS = 90_000;
 export const WAKE_SETTLE_TICK_MS = 1_000;
-export const WAKE_SETTLE_CALM_SHARE = 0.5;
 /** Wall time past monotonic time since the last look that reads as a sleep. */
 export const WAKE_CLOCK_JUMP_MS = 60_000;
+/**
+ * A main thread busy less than this share of a window is calm: catch-up work
+ * and the brain's full idle collection (`brainIdleMemory.ts`) wait for it.
+ */
+export const CALM_LOOP_SHARE = 0.5;
+
+/** Where a busy-share window starts: pass it to {@link loopBusyShareSince} later. */
+export function loopMark(): EventLoopUtilization {
+  return performance.eventLoopUtilization();
+}
+
+/**
+ * The main thread's busy share (0 to 1) since `mark` ({@link loopMark}). A window shorter than `minWindowMs`
+ * of real time is too little to judge, and reads as calm (0).
+ */
+export function loopBusyShareSince(mark: EventLoopUtilization, minWindowMs = 0): number {
+  const window = performance.eventLoopUtilization(mark);
+  return window.idle + window.active >= minWindowMs ? window.utilization : 0;
+}
 
 type WakeSettleLogger = { info(event: string, meta?: Record<string, unknown>): void };
 
@@ -49,27 +68,21 @@ export type WakeSettleDeps = {
    */
   loopBusyShare?: () => number;
   setTimer?: (handler: () => void, delayMs: number) => unknown;
-  clearTimer?: (handle: unknown) => void;
 };
 
 export type WakeSettle = {
   /** A sign of a wake. Signs of the same wake (within the limit) count once. */
   noteWake(source: string): void;
-  /** True while a wake has not settled or its held jobs have not all gone. */
-  settling(): boolean;
   /** Resolves when `job` may run: at once outside a wake. Never rejects. */
   afterSettles(job: string): Promise<void>;
   setLogger(logger: WakeSettleLogger | null): void;
-  /** Lets every held job go and stops the tick (tests, shutdown). */
-  dispose(): void;
 };
 
-function defaultLoopBusyShare(): () => number {
-  let last: EventLoopUtilization | null = null;
+function tickLoopBusyShare(): () => number {
+  let mark = loopMark();
   return () => {
-    const now = performance.eventLoopUtilization();
-    const share = last ? performance.eventLoopUtilization(now, last).utilization : 0;
-    last = now;
+    const share = loopBusyShareSince(mark);
+    mark = loopMark();
     return share;
   };
 }
@@ -77,19 +90,29 @@ function defaultLoopBusyShare(): () => number {
 export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
   const monotonicNow = deps.monotonicNow ?? (() => performance.now());
   const wallNow = deps.wallNow ?? Date.now;
-  const loopBusyShare = deps.loopBusyShare ?? defaultLoopBusyShare();
+  const loopBusyShare = deps.loopBusyShare ?? tickLoopBusyShare();
   const setTimer = deps.setTimer ?? ((handler: () => void, delayMs: number) => {
     const handle = setTimeout(handler, delayMs);
     // Never hold a process open for a wake that no job waits on.
     handle.unref?.();
     return handle;
   });
-  const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
   let logger: WakeSettleLogger | null = null;
+  const log = (event: string, meta: Record<string, unknown>): void => {
+    try {
+      logger?.info(event, meta);
+    } catch {
+      // Nowhere left to say it; a logger's failure must never hold catch-up work.
+    }
+  };
   let anchor = { wall: wallNow(), mono: monotonicNow() };
-  /** When the last wake was first seen; its later signs within the limit are the same wake. */
-  let lastWakeAt: number | null = null;
+  /**
+   * When the last wake was first seen, on both clocks. A later sign is the same
+   * wake while it comes within the limit with no sleep since (the wall clock
+   * did not run ahead of the monotonic one, which stands still while asleep).
+   */
+  let lastWake: { wall: number; mono: number } | null = null;
   let wake: {
     source: string;
     startedAt: number;
@@ -97,13 +120,13 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
     longestWaitMs: number;
   } | null = null;
   const queue: Array<{ job: string; queuedAt: number; release: () => void }> = [];
-  let timer: unknown = null;
+  let ticking = false;
 
   const end = (reason: "calm" | "limit"): void => {
     const current = wake;
     if (!current) return;
     wake = null;
-    logger?.info("power.wake_settle_ended", {
+    log("power.wake_settle_ended", {
       source: current.source,
       reason,
       settledAfterMs: Math.round(monotonicNow() - current.startedAt),
@@ -120,10 +143,10 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
   };
 
   const tick = (): void => {
-    timer = null;
+    ticking = false;
     if (!wake) return;
     const elapsed = monotonicNow() - wake.startedAt;
-    const calm = loopBusyShare() < WAKE_SETTLE_CALM_SHARE;
+    const calm = loopBusyShare() < CALM_LOOP_SHARE;
     const overLimit = elapsed >= WAKE_SETTLE_MAX_MS;
     if (elapsed >= WAKE_SETTLE_MIN_MS && (calm || overLimit)) {
       if (queue.length === 0) {
@@ -132,21 +155,31 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
       }
       releaseNext();
     }
-    timer = setTimer(tick, WAKE_SETTLE_TICK_MS);
+    ticking = true;
+    setTimer(tick, WAKE_SETTLE_TICK_MS);
   };
 
   const noteWake = (source: string): void => {
     const now = monotonicNow();
-    anchor = { wall: wallNow(), mono: now };
-    if (lastWakeAt !== null && now - lastWakeAt < WAKE_SETTLE_MAX_MS) return;
-    lastWakeAt = now;
-    if (!wake) {
-      wake = { source, startedAt: now, held: new Map(), longestWaitMs: 0 };
-      logger?.info("power.wake_settle_started", { source });
+    const wall = wallNow();
+    anchor = { wall, mono: now };
+    if (lastWake) {
+      const awakeMs = now - lastWake.mono;
+      const sleptMs = (wall - lastWake.wall) - awakeMs;
+      if (awakeMs < WAKE_SETTLE_MAX_MS && sleptMs < WAKE_CLOCK_JUMP_MS) return;
     }
+    lastWake = { wall, mono: now };
+    const started = !wake;
+    if (started) wake = { source, startedAt: now, held: new Map(), longestWaitMs: 0 };
+    // A new sleep while the last wake was still settling: its rush starts now.
+    else if (wake) wake.startedAt = now;
     // The first share read starts the window it measures.
     loopBusyShare();
-    if (timer === null) timer = setTimer(tick, WAKE_SETTLE_TICK_MS);
+    if (!ticking) {
+      ticking = true;
+      setTimer(tick, WAKE_SETTLE_TICK_MS);
+    }
+    if (started) log("power.wake_settle_started", { source });
   };
 
   /** A wake nobody announced yet: the wall clock ran on while the monotonic clock stood. */
@@ -160,10 +193,6 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
 
   return {
     noteWake,
-    settling(): boolean {
-      checkClock();
-      return wake !== null || queue.length > 0;
-    },
     afterSettles(job: string): Promise<void> {
       checkClock();
       if (!wake) return Promise.resolve();
@@ -174,12 +203,6 @@ export function createWakeSettle(deps: WakeSettleDeps = {}): WakeSettle {
     },
     setLogger(next: WakeSettleLogger | null): void {
       logger = next;
-    },
-    dispose(): void {
-      if (timer !== null) clearTimer(timer);
-      timer = null;
-      while (queue.length > 0) queue.shift()!.release();
-      wake = null;
     },
   };
 }
@@ -194,10 +217,6 @@ export function noteMachineWake(source: string): void {
 /** Resolves when catch-up work `job` may run: at once outside a wake. */
 export function afterWakeSettles(job: string): Promise<void> {
   return shared.afterSettles(job);
-}
-
-export function machineWakeSettling(): boolean {
-  return shared.settling();
 }
 
 /** Where the start and end of each wake's settle are logged. */

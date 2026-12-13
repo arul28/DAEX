@@ -1912,8 +1912,8 @@ Unfinished state is recovered and cleaned on reload.
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
   live turns, pending sends, pending input and claimed background work. On a
   DAEX Cloud computer, every idle release waits two minutes after a wake
-  (`holdIdleReleaseAfterWake`, fed by the brain heartbeat's suspend gap and
-  the keep-awake's `onWakeSign`): the
+  (`holdIdleReleaseAfterWake`, fed by the brain's wake monitor and the
+  keep-awake's `onWakeSign`): the
   links that close then died in the sleep, and the message that woke the
   computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`

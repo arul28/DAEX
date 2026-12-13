@@ -34,7 +34,7 @@ import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
-import { afterWakeSettles } from "../power/wakeSettle";
+import { afterWakeSettles } from "../../../../../ade-cli/src/services/power/wakeSettle";
 
 /** GitHub's own webhook payload limit; the hosted relay enforces the same 25 MB. */
 const MAX_GITHUB_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;

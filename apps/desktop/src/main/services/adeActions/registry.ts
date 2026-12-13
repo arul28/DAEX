@@ -423,7 +423,7 @@ import { listIntegrationConnections, requestIntegrationConnect } from "../integr
 import { createMcpRegistryService } from "../mcp/mcpRegistryService";
 import { scanProviderMcpConfigs } from "../mcp/mcpProviderConfigScan";
 import { listMcpRegistry, mcpRegistryVaultFromStore, requestMcpServer, requestMcpServerRemoval, type McpServerRequestDeps } from "../mcp/mcpServerRequest";
-import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
 import { isClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
@@ -6661,11 +6661,12 @@ function savedChatReads(credentials: CloudAccessDeps): {
  */
 const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
-/** After the brain builds the domain: soon, then again for an account still loading its sign-in. */
+/** After the brain's first action call: soon, then again for an account still loading its sign-in. */
 const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
 const composioStartupWarmScheduled = new Set<string>();
 
-function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+/** The account client and cache warm-up the Composio domain and its startup warm-up share. */
+function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const client = createComposioAccountClient({
@@ -6697,15 +6698,30 @@ function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueSe
         });
     }
   };
-  // A chat attaches the connected-apps bridge only when this cache already
-  // names an app, and the cache otherwise fills only on a bridge call or a
-  // Settings read: a computer nobody opened Settings on (a DAEX Cloud
-  // computer) never got one. Warmed shortly after the brain builds this,
-  // once per computer, and again for an account still loading its sign-in.
-  if (!composioStartupWarmScheduled.has(layout.adeDir)) {
-    composioStartupWarmScheduled.add(layout.adeDir);
-    for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
-  }
+  return { layout, client, warmActiveCache };
+}
+
+/**
+ * A chat attaches the connected-apps bridge only when this cache already
+ * names an app, and the cache otherwise fills only on a bridge call or a
+ * Settings read: a computer nobody opened Settings on (a DAEX Cloud computer)
+ * never got one. Warmed shortly after the brain's first action call, once per
+ * computer, and again for an account still loading its sign-in. Called on
+ * every `getAdeActionDomainServices` as well as by the domain's builder: a
+ * project's domains are built lazily, and a computer may never read this one.
+ */
+function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+  // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
+  const adeDir = resolveMachineAdeDir();
+  if (composioStartupWarmScheduled.has(adeDir)) return;
+  composioStartupWarmScheduled.add(adeDir);
+  const { warmActiveCache } = composioAccountParts(runtime);
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+}
+
+function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+  scheduleComposioStartupWarm(runtime);
+  const { layout, client, warmActiveCache } = composioAccountParts(runtime);
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,
@@ -7080,6 +7096,8 @@ function buildIosSimulatorDomainService(
   };
 }
 
+type DomainServiceBuilder = () => OpaqueService | null | undefined;
+
 /**
  * Each domain is built the first time it is read, then kept on the returned
  * object. Every action call asks for this map and reads one or two domains,
@@ -7087,22 +7105,22 @@ function buildIosSimulatorDomainService(
  * cost about 30 ms a call on a DAEX Cloud computer: a phone or window that
  * reconnects after a wake asks for each chat's summary at once, and the
  * builds alone held the brain's main thread for over a second. A domain whose
- * builder throws now fails only the calls that read it.
+ * builder throws now fails only the calls that read it. `Object.keys` builds
+ * nothing; reading every value (`Object.values`, a spread) builds them all.
  */
 function lazyDomainServices(
-  builders: Partial<Record<AdeActionDomain, () => OpaqueService | null | undefined>>,
+  builders: Partial<Record<AdeActionDomain, DomainServiceBuilder>>,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
   const services: Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> = {};
-  const keep = (domain: AdeActionDomain, value: OpaqueService | null | undefined) => {
-    Object.defineProperty(services, domain, { value, enumerable: true, configurable: true, writable: true });
-    return value;
-  };
-  for (const domain of Object.keys(builders) as AdeActionDomain[]) {
+  for (const [domain, build] of Object.entries(builders) as Array<[AdeActionDomain, DomainServiceBuilder]>) {
     Object.defineProperty(services, domain, {
       enumerable: true,
       configurable: true,
-      get: () => keep(domain, builders[domain]!()),
-      set: (value: OpaqueService | null | undefined) => keep(domain, value),
+      get: () => {
+        const value = build();
+        Object.defineProperty(services, domain, { value, enumerable: true, configurable: true, writable: true });
+        return value;
+      },
     });
   }
   return services;
@@ -7111,6 +7129,10 @@ function lazyDomainServices(
 export function getAdeActionDomainServices(
   runtime: AdeRuntime,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
+  // The two domain builds with a side effect every call relied on while every
+  // domain was built eagerly: run them here so a lazy domain never skips them.
+  scheduleComposioStartupWarm(runtime);
+  registerCloudPhoneCapRuntime(runtime);
   const automationsEnabled = areAutomationsEnabledForPackagedState(Boolean(runtime.isPackaged));
   let cloud: ReturnType<typeof buildCloudDomainBundle> | null = null;
   const cloudBundle = () => (cloud ??= buildCloudDomainBundle(runtime));
