@@ -217,18 +217,45 @@ final class ChatThreadRegistry {
 
   /// Forget/unpair: drop every warm chat of that machine and its disk cache.
   func purgeMachine(_ machineKey: String) {
-    for key in Array(models.keys) where key.machineKey == machineKey {
+    let matchingKeys = Array(models.keys.filter { $0.machineKey == machineKey })
+    let engines = matchingKeys.compactMap { models[$0]?.engine }
+    for key in matchingKeys {
       evict(key)
     }
+    for engine in engines {
+      engine.persistTask.cancel()
+      engine.persistContinuation.finish()
+    }
     guard let store else { return }
-    Task { await store.purgeMachine(machineKey) }
+    Task { @MainActor [weak self] in
+      for engine in engines {
+        await engine.persistTask.value
+      }
+      let activeLogKeys: Set<ChatLogKey> = self.map { registry in
+        Set(registry.models.keys.filter { $0.machineKey == machineKey }.map(\.logKey))
+      } ?? []
+      await store.purgeMachine(machineKey, keeping: activeLogKeys)
+    }
   }
 
   /// Sign-out / account switch.
   func purgeAll() {
+    let engines = models.values.map(\.engine)
     for key in Array(models.keys) { evict(key) }
+    for engine in engines {
+      engine.persistTask.cancel()
+      engine.persistContinuation.finish()
+    }
     guard let store else { return }
-    Task { await store.purgeAll() }
+    Task { @MainActor [weak self] in
+      for engine in engines {
+        await engine.persistTask.value
+      }
+      let activeLogKeys: Set<ChatLogKey> = self.map { registry in
+        Set(registry.models.keys.map(\.logKey))
+      } ?? []
+      await store.purgeAll(keeping: activeLogKeys)
+    }
   }
 
   /// `purgeAll()` that returns once the store has closed and deleted its

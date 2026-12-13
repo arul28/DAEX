@@ -300,6 +300,12 @@ final class PushNotificationService: ObservableObject {
         accountPreferenceFlushTask = nil
         isUpdatingAccountPreferences = false
         setAccountMutedSessions([], ownerId: nil)
+        // Clear legacy per-device mutes on account sign-out/switch so the next
+        // account's `refreshAccountMutedSessions()` never uploads the prior
+        // account's muted session IDs to the new account on the relay.
+        if !prefs.mutedSessionIds.isEmpty {
+            updatePrefs { $0.mutedSessionIds = [] }
+        }
         // Delivered notifications name the account's chats and quote them:
         // they leave Notification Center with the account.
         let center = UNUserNotificationCenter.current()

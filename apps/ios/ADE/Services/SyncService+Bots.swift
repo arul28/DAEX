@@ -1757,9 +1757,7 @@ final class BotsStore: ObservableObject {
 
   /// `BotRegistry.nowISO()` writes fractional seconds.
   private static func heldDate(_ text: String) -> Date? {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+    BotRegistry.parseISODate(text)
   }
 
   private static let heldKey = "daex.bots.heldFirstMessages.v1"

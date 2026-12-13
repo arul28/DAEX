@@ -227,6 +227,7 @@ final class GitHubAccountConnection: ObservableObject {
   /// A token answer that needs no new request before `until`.
   private var negative: (failure: GitHubAccountTokenFailure, until: Date)?
   private var tokenTask: Task<Result<String, GitHubAccountTokenFailure>, Never>?
+  private var tokenTaskRejectedSha256: String?
   /// Bumps when the sign-in changes (account switch, connect, disconnect): a
   /// token answer asked for before it is dropped.
   private var grantGeneration = 0
@@ -365,8 +366,11 @@ final class GitHubAccountConnection: ObservableObject {
     grantGeneration &+= 1
     tokenTask?.cancel()
     tokenTask = nil
+    tokenTaskRejectedSha256 = nil
     statusTask?.cancel()
     statusTask = nil
+    webSession?.cancel()
+    webSession = nil
     record = nil
     negative = nil
     lastStatusAt = nil
@@ -458,7 +462,8 @@ final class GitHubAccountConnection: ObservableObject {
   /// token GitHub answered 401 to: the server then checks it and answers a
   /// renewed one, or says the sign-in ended.
   func token(afterRejected rejected: String? = nil) async -> Result<String, GitHubAccountTokenFailure> {
-    guard userId != nil else { return .failure(.signedOut) }
+    guard let initiatingUserId = userId else { return .failure(.signedOut) }
+    let initiatingGeneration = grantGeneration
     let now = Date()
     if rejected == nil, let record, record.useUntil > now.timeIntervalSince1970 {
       return .success(record.accessToken)
@@ -466,14 +471,47 @@ final class GitHubAccountConnection: ObservableObject {
     if rejected == nil, let negative, negative.until > now {
       return .failure(negative.failure)
     }
-    if let tokenTask { return await tokenTask.value }
+    let rejectedSha = rejected.map(Self.sha256Hex)
+    while let existingTask = tokenTask {
+      let existingRejectedSha = tokenTaskRejectedSha256
+      let result = await existingTask.value
+      // Clear the finished task immediately so any waiter that resumes before
+      // the task's creator cannot re-await the same completed task in a loop.
+      if tokenTask == existingTask {
+        tokenTask = nil
+        tokenTaskRejectedSha256 = nil
+      }
+      guard userId == initiatingUserId else {
+        return .failure(userId == nil ? .signedOut : .accountChanged)
+      }
+      // If a concurrent refresh did not report `rejected` and returned the same
+      // rejected token, loop to either coalesce onto another caller's rejection
+      // task or start a single shared rejection request (same grant generation).
+      if let rejected,
+         existingRejectedSha != rejectedSha,
+         case .success(let returned) = result,
+         returned == rejected {
+        guard grantGeneration == initiatingGeneration else {
+          return .failure(.accountChanged)
+        }
+        continue
+      }
+      return result
+    }
+    guard userId == initiatingUserId, grantGeneration == initiatingGeneration else {
+      return .failure(userId == nil ? .signedOut : .accountChanged)
+    }
     let task = Task { @MainActor [weak self] () -> Result<String, GitHubAccountTokenFailure> in
       guard let self else { return .failure(.signedOut) }
       return await self.requestToken(rejected: rejected)
     }
     tokenTask = task
+    tokenTaskRejectedSha256 = rejectedSha
     let result = await task.value
-    if tokenTask == task { tokenTask = nil }
+    if tokenTask == task {
+      tokenTask = nil
+      tokenTaskRejectedSha256 = nil
+    }
     return result
   }
 
@@ -529,6 +567,7 @@ final class GitHubAccountConnection: ObservableObject {
     grantGeneration &+= 1
     tokenTask?.cancel()
     tokenTask = nil
+    tokenTaskRejectedSha256 = nil
     record = nil
     dropStoredToken()
   }
@@ -719,7 +758,8 @@ final class GitHubAccountConnection: ObservableObject {
   }
 
   private func presentWebSheet(url: URL) async -> URL? {
-    await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+    defer { webSession = nil }
+    return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
       let once = WebAuthResumeOnce(continuation)
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ade") { callbackURL, _ in
         once.resume(with: .success(callbackURL))

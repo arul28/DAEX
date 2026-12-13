@@ -53,13 +53,20 @@ final class DictationController: ObservableObject {
     /// original composer and the dictated input is preserved via clipboard.
     @Published private(set) var clipboardNotice: ClipboardNotice?
 
-    // Republished mirrors of the nested SpeechDictationService state. SwiftUI
-    // does NOT observe a nested ObservableObject reached via `controller.service`,
-    // so views must read these `@Published` controller properties instead —
-    // otherwise audioLevel/elapsedTime/isRecording changes never trigger a
-    // re-render (the waveform stayed frozen / never "lit up", the timer froze).
-    @Published private(set) var audioLevel: Float = 0
-    @Published private(set) var elapsedTime: TimeInterval = 0
+    /// High-frequency waveform & timer publisher kept off the root
+    /// `DictationController` so 30–60Hz audio level updates only re-render the
+    /// active recording pill, never root screens or composers holding
+    /// `@EnvironmentObject var dictationController`.
+    @MainActor
+    final class MeterModel: ObservableObject {
+        @Published fileprivate(set) var audioLevel: Float = 0
+        @Published fileprivate(set) var elapsedTime: TimeInterval = 0
+    }
+
+    let meter = MeterModel()
+
+    var audioLevel: Float { meter.audioLevel }
+    var elapsedTime: TimeInterval { meter.elapsedTime }
     @Published private(set) var isRecording = false
     @Published private(set) var isStarting = false
     @Published private(set) var isPreparing = false
@@ -103,12 +110,12 @@ final class DictationController: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] level in
                 guard let self else { return }
-                self.audioLevel = level   // drives the in-app waveform
+                self.meter.audioLevel = level   // drives only the recording pill waveform
             }
             .store(in: &cancellables)
         service.$elapsedTime
             .receive(on: RunLoop.main)
-            .sink { [weak self] value in self?.elapsedTime = value }
+            .sink { [weak self] value in self?.meter.elapsedTime = value }
             .store(in: &cancellables)
         service.$isRecording
             .receive(on: RunLoop.main)
@@ -265,10 +272,9 @@ final class DictationController: ObservableObject {
             let cleaned = DictationCleanup.clean(trimmed, glossary: glossary.forLanguage(DictationLanguage.activeLanguageCode))
             UIPasteboard.general.string = cleaned.isEmpty ? trimmed : cleaned
             ADEHaptics.success()
-        }
-
-        if origin != .composer && !originalTargetVisible {
-            showClipboardNotice()
+            if origin != .composer && !originalTargetVisible {
+                showClipboardNotice()
+            }
         }
         ProductAnalytics.shared.captureFeature(
             .voiceDictation,

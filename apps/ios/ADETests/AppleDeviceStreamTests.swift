@@ -357,6 +357,20 @@ final class AppleDeviceStreamTests: XCTestCase {
     XCTAssertEqual(items.first(where: { $0.name == "path" })?.value, "/apple/stream/t-6?token=inline")
   }
 
+  func testRelayForwardedPathWithExistingQueryUsesAmpersandForToken() throws {
+    let url = try XCTUnwrap(
+      appleStreamSocketURL(
+        ticketURL: nil,
+        path: "/apple/stream/t-9?fps=30",
+        token: "tok12345",
+        connectedAddress: "wss://relay.ade.app/connect/machine-key",
+        fallbackPort: 4599
+      )
+    )
+    let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+    XCTAssertEqual(items.first(where: { $0.name == "path" })?.value, "/apple/stream/t-9?fps=30&token=tok12345")
+  }
+
   func testDirectPathKeepsItsOwnQueryAndIsNotGivenASecondToken() throws {
     let url = try XCTUnwrap(
       appleStreamSocketURL(

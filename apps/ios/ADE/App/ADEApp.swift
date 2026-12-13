@@ -313,9 +313,9 @@ private final class ADESyncIntentBridge: ADEIntentCommandBridge {
     // An account push names the machine that asked. Approve or deny THAT
     // machine's request, never whichever host happens to be focused: connect to
     // it first, and send nothing if it cannot be reached.
-    if let machineKey = (payload["accountMachineKey"] as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-      !machineKey.isEmpty {
+    let targetMachineKey = (payload["accountMachineKey"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let machineKey = targetMachineKey, !machineKey.isEmpty {
       // A machine that cannot be verified is never assumed to be the focused
       // one: sending there could approve another machine's request.
       var reached = await Self.accountMachinesReady()
@@ -344,6 +344,21 @@ private final class ADESyncIntentBridge: ADEIntentCommandBridge {
       for _ in 0..<20 where sync.connectionState != .connected {
         try? await Task.sleep(nanoseconds: 250_000_000)
       }
+    }
+    guard sync.connectionState == .connected else {
+      let name = targetMachineKey
+        .flatMap { key in AccountService.shared.machines.first { $0.machineKey == key }?.displayName }
+        ?? sync.hostName
+        ?? "your computer"
+      sync.landOnHub(notice: "Could not reach \(name) in time. Nothing was sent.")
+      return
+    }
+    if let machineKey = targetMachineKey, !machineKey.isEmpty,
+       !sync.accountMachineIsCurrent(machineKey) {
+      let name = AccountService.shared.machines
+        .first { $0.machineKey == machineKey }?.displayName ?? "that computer"
+      sync.landOnHub(notice: "Switched away from \(name). Nothing was sent.")
+      return
     }
     await sync.sendRemoteCommand(mapped, payload: payload)
   }

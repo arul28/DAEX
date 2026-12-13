@@ -4842,7 +4842,7 @@ private struct WorkChatComposerDraftInput: View {
   }
 
   private var draftsAvailable: Bool {
-    !isPersonalChat && syncService.canInvokeRemoteAction("chat.listDrafts")
+    !isPersonalChat && syncService.canInvokeChatRemoteAction("chat.listDrafts", sessionId: sessionId)
   }
 
   /// The fold is a gesture, not a control: a downward swipe anywhere on the
@@ -5464,7 +5464,7 @@ private struct WorkChatComposerDraftInput: View {
       attachmentsAvailable: attachmentsAvailable,
       onDictate: { dictationCoordinator.requestStart() },
       draftsAvailable: draftsAvailable,
-      scheduleAvailable: syncService.canInvokeRemoteAction("chat.createDraft"),
+      scheduleAvailable: !isPersonalChat && syncService.canInvokeChatRemoteAction("chat.createDraft", sessionId: sessionId),
       scope: WorkDraftScope(chatSessionId: sessionId),
       provider: chatSummary.provider,
       modelId: chatSummary.currentModelId,
@@ -5511,7 +5511,7 @@ private struct WorkChatComposerDraftInput: View {
   /// Child-chat stop modes shipped with `chat.restartSession`.
   private var activeChildChatCount: Int {
     let parentId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !parentId.isEmpty, syncService.supportsRemoteAction("chat.restartSession") else { return 0 }
+    guard !parentId.isEmpty, syncService.supportsChatRemoteAction("chat.restartSession", sessionId: parentId) else { return 0 }
     return syncService.chatSummaryCache.values.reduce(into: 0) { count, summary in
       if summary.orchestrationParentSessionId == parentId && summary.status == "active" { count += 1 }
     }

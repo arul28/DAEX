@@ -1521,7 +1521,13 @@ extension WorkRootListScreen {
       // Presenting a sheet into that dismissal drops it silently.
       try? await Task.sleep(for: .milliseconds(450))
       do {
-        let snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+        let snapshots: [LaneListSnapshot]
+        if let remoteRef = workParseRemoteLaneId(lane.id),
+           let repo = inputs.remoteMachineRepos.first(where: { $0.machineKey == remoteRef.machineKey }) {
+          snapshots = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+        } else {
+          snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+        }
         guard let snapshot = snapshots.first(where: { $0.lane.id == lane.id }) else {
           actionErrorMessage = "That lane is no longer on this machine."
           return
