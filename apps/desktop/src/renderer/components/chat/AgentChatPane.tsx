@@ -6027,6 +6027,16 @@ export function AgentChatPane({
     snapshot: ComposerDraftStorageSnapshot | null;
     buildSnapshot: (overrideText?: string, overrideUpdatedAt?: string, overrideKeepsMachineDefaults?: boolean) => ComposerDraftStorageSnapshot;
   } | null>(null);
+  /**
+   * The items a draft launch just sent, removed from any save of those draft
+   * keys still queued. A save queued by the post-send text clear is built from
+   * the render before the files left the box; the flush when the pane moves to
+   * the new chat would otherwise write the sent files back into the draft.
+   */
+  const sentDraftItemsClearRef = useRef<{
+    storageKeys: ReadonlySet<string>;
+    clear: (saved: ComposerDraftStorageSnapshot) => ComposerDraftStorageSnapshot;
+  } | null>(null);
   const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
     storageKey: string;
@@ -15154,7 +15164,9 @@ export function AgentChatPane({
     const pending = pendingComposerDraftWriteRef.current;
     pendingComposerDraftWriteRef.current = null;
     if (!pending) return;
-    const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+    const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+    const sent = sentDraftItemsClearRef.current;
+    const snapshot = sent?.storageKeys.has(pending.storageKey) ? sent.clear(built) : built;
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
@@ -15166,6 +15178,8 @@ export function AgentChatPane({
   useEffect(() => {
     return () => {
       flushPendingComposerDraftWrite();
+      // The sent items are out of that draft now; a later draft may hold the same file again.
+      sentDraftItemsClearRef.current = null;
     };
   }, [composerDraftStorageKeyValue, flushPendingComposerDraftWrite]);
   // A window that goes away (Quit, a closed window, an update restart) never
@@ -15771,7 +15785,9 @@ export function AgentChatPane({
       pendingComposerDraftWriteRef.current = null;
       composerDraftWriteTimerRef.current = null;
       if (pending) {
-        const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+        const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+        const sent = sentDraftItemsClearRef.current;
+        const snapshot = sent?.storageKeys.has(pending.storageKey) ? sent.clear(built) : built;
         rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
         writeComposerDraftSnapshot(pending.storageKey, snapshot);
       }
@@ -16442,6 +16458,7 @@ export function AgentChatPane({
     };
 
     const storageKeys = new Set(composerDraftStorageKeyValues);
+    sentDraftItemsClearRef.current = { storageKeys, clear: clearSubmittedContent };
     // A detached renderer-owned launch callback may outlive a newer pane.
     // That pane flushes its composer draft on unmount, so persisted storage is
     // authoritative once this instance is gone.
