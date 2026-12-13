@@ -1693,8 +1693,11 @@ function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
     const [cli, family, verb] = step.argv;
     if (cli !== "daex" || step.argv.includes("--machine") || step.argv.includes("--phone")) return false;
     if (family === "expo") return verb === "preview";
-    // `apple plan … --path <app>`: the pick between several apps in the folder, planned again here.
-    return family === "apple" && (verb === "launch" || verb === "test" || verb === "plan");
+    // `apple plan … --path <app>` only as the pick between several apps in the
+    // folder (it remembers `target_app`); "check again" or a TestFlight
+    // re-plan would only plan the same folder again or reach a release.
+    if (family === "apple" && verb === "plan") return option.prefWrite?.slot === "target_app";
+    return family === "apple" && (verb === "launch" || verb === "test");
   });
   const options = plan.options.filter(thisMacOnly).map((option) => ({
     ...option,
