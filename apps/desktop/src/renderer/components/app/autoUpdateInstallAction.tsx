@@ -10,6 +10,7 @@ import { rendererRuntimeTarget } from "../../lib/platform";
 import { checkboxConfirmDialog, confirmDialog, type ConfirmDialogChoices } from "../ui/dialog/confirm";
 import {
   cancelCanaryRollout,
+  hasActiveCanaryRollout,
   isMachineInCanaryRollout,
   listOutdatedConnectedMachines,
   machineUpdatesNow,
@@ -59,11 +60,16 @@ function followCanaryInToast(machines: readonly MachineToUpdate[]): () => void {
   const names = new Map(machines.map((machine) => [machine.id, machine.name]));
   let shown = "";
   let cancelled = false;
+  let hadWaiting = false;
   const render = () => {
     const { canaryPhases, waitingOn } = machineUpdatesNow();
     const canaryId = Object.keys(canaryPhases).find((id) => names.has(id));
     const phase = canaryId ? canaryPhases[canaryId] : undefined;
     const waiting = machines.filter((machine) => canaryId && waitingOn[machine.id]?.canaryId === canaryId).length;
+    // Cancel from a machine row clears the waiting machines while the canary
+    // still runs: the same "cancelled" as the toast's own button.
+    if (canaryId && phase && waiting === 0 && hadWaiting) cancelled = true;
+    if (waiting > 0) hadWaiting = true;
     const key = `${canaryId ?? ""}:${phase ?? ""}:${waiting}:${cancelled}`;
     if (key === shown) return;
     shown = key;
@@ -165,6 +171,7 @@ async function updateOtherMachinesFirst(
       tone: "warning",
       title: `${busy.map((machine) => machine.name).join(", ")} still updating`,
       message: "Restart this computer once that update finishes.",
+      report: false,
     });
     return false;
   }
@@ -351,15 +358,25 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
     // then. Look again: new unsaved work or dictation stops the restart here
     // (a full install would not hold for it) and the toast says why.
     if (Date.now() - startedAt > CONSENT_STALE_AFTER_MS) {
+      // The old yes has expired either way: main checks a fast layer again
+      // itself, and still applies a clean one.
+      unsavedWorkConfirmed = false;
       const fresh = await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
       if (fresh && await showHeldForWorkToast(fresh)) {
         captureUpdatePromptDecision(snapshot, "deferred");
         return false;
       }
-      // Unread: let main hold a fast layer for work it finds.
-      if (!fresh) unsavedWorkConfirmed = false;
-      else resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
+      // Only an answered read changes the chat decision; an explicit "off" always wins.
+      if (fresh?.checked) resumeAfter = resumableChatCount(fresh) > 0 && fresh.continueAfterRestart !== false;
+      else if (fresh?.continueAfterRestart === false) resumeAfter = false;
     }
+  }
+  // A rollout started elsewhere (Settings "Update all") is still out: a
+  // restart here would end its wait and leave the rest unsent.
+  if (hasActiveCanaryRollout()) {
+    showToast({ tone: "warning", title: "Other computers are still updating", message: "Restart this computer once that update finishes.", report: false });
+    captureUpdatePromptDecision(snapshot, "deferred");
+    return false;
   }
   const started = await startInstall(snapshot, { resumeChats: resumeAfter, unsavedWorkConfirmed }, onAccepted);
   if (!started && !unsavedWorkConfirmed && await showHeldForWorkToast()) return false;

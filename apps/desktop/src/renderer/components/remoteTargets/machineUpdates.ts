@@ -43,6 +43,7 @@ import {
   type CanaryVerdict,
 } from "./canaryFleetUpdate";
 import { askAfterCanaryStopped, type CanaryStoppedChoice } from "./CanaryStoppedDialog";
+import { showToast } from "../app/toast/toastStore";
 import { remoteConnectionSnapshotNow, subscribeRemoteConnectionSnapshot } from "../../state/projectMachines";
 
 /**
@@ -390,6 +391,13 @@ async function runMachineCall(
   return attempt;
 }
 
+/** A machine a released rollout reserved stops waiting: its own send is claiming it now. */
+function releaseWaiting(machineId: string): void {
+  if (!state.waitingOn[machineId]) return;
+  const { [machineId]: _released, ...waitingOn } = state.waitingOn;
+  setState({ waitingOn });
+}
+
 /**
  * Sends machines their updates, each reading its live state once per batch
  * first: a machine that already runs its target (the list read a stale
@@ -415,16 +423,23 @@ function machineUpdateSender<T extends MachineUpdateTarget>(): { send: (machine:
       const existing = state.attempts[machine.id];
       if (existing?.ok && existing.pendingVersion && (!targetVersion || existing.pendingVersion === targetVersion)) {
         const view = liveMachine ? { ...liveMachine, connected: true } : { ...machine, connected: false };
-        if (describeMachineUpdateAttempt(existing, view, Date.now()).inFlight) return existing;
+        if (describeMachineUpdateAttempt(existing, view, Date.now()).inFlight) {
+          releaseWaiting(machine.id);
+          return existing;
+        }
       }
       if (targetVersion) {
         const liveVersion = liveMachine?.version ?? null;
         if (isMachineVersionCurrent(liveVersion, targetVersion)) {
           const attempt = alreadyCurrentAttempt(liveVersion ?? targetVersion);
+          releaseWaiting(machine.id);
           setState({ attempts: { ...state.attempts, [machine.id]: attempt } });
           return attempt;
         }
       }
+      // Released and claimed with no await between: no other request can
+      // take the machine in the gap (`runMachineCall` marks it updating first).
+      releaseWaiting(machine.id);
       return await runMachineUpdate(machine, targetVersion);
     },
   };
@@ -437,7 +452,9 @@ function canaryViewFromSnapshot(
 ): CanaryView | null {
   const connection = snapshot?.connections.find((entry) => entry.target.id === machine.id);
   if (!connection) return null;
-  if (connection.state === "connected") return { ...connectedMachineFromConnection(connection), connected: true };
+  // A dropped link held as "connected" while it comes back is not healthy.
+  const ready = connection.state === "connected" && connection.reconnectingSinceMs == null;
+  if (ready) return { ...connectedMachineFromConnection(connection), connected: true };
   return {
     version: machine.version,
     track: machine.track,
@@ -485,12 +502,17 @@ export function cancelCanaryRollout(canaryId: string): void {
   setState({ waitingOn });
 }
 
-function setCanaryPhase(phase: "updating" | "verifying" | "done", canary: ConnectedMachine, waiting: readonly ConnectedMachine[]): void {
+/**
+ * Moves the store with the rollout. On "done" the waiting machines are let go,
+ * unless the rollout `released` them: then each stays reserved until its own
+ * send claims it (`releaseWaiting`), so no other request can take it between.
+ */
+function setCanaryPhase(phase: "updating" | "verifying" | "done", canary: ConnectedMachine, waiting: readonly ConnectedMachine[], released = false): void {
   const { [canary.id]: _phase, ...otherPhases } = state.canaryPhases;
   const waitingOn = { ...state.waitingOn };
   for (const machine of waiting) {
     if (phase === "done") {
-      if (waitingOn[machine.id]?.canaryId === canary.id) delete waitingOn[machine.id];
+      if (!released && waitingOn[machine.id]?.canaryId === canary.id) delete waitingOn[machine.id];
     } else {
       waitingOn[machine.id] = { canaryId: canary.id, canaryName: canary.name };
     }
@@ -538,6 +560,11 @@ function captureCanaryOutcome(outcome: Exclude<CanaryFleetOutcome, "single">): v
   }).catch(() => undefined);
 }
 
+/** Any canary-first rollout still running (a canary out, or machines waiting on one). */
+export function hasActiveCanaryRollout(): boolean {
+  return Object.keys(state.canaryPhases).length > 0 || Object.keys(state.waitingOn).length > 0;
+}
+
 /** A canary of a rollout in progress, or a machine waiting on one. */
 export function isMachineInCanaryRollout(machineId: string): boolean {
   return Boolean(state.canaryPhases[machineId] || state.waitingOn[machineId]);
@@ -573,16 +600,21 @@ export async function runMachineUpdates<T extends CanaryCandidate>(
   const result = await runCanaryFleetUpdate(machines.filter(canSendMachineUpdate), {
     update: sender.send,
     waitForHealthy: waitForMachineHealthy,
-    onPhase: (phase, canary, waiting) => {
+    onPhase: (phase, canary, waiting, released) => {
       if (phase === "updating") rolloutControllers.set(canary.id, controller);
       if (phase === "done") {
         if (rolloutControllers.get(canary.id) === controller) rolloutControllers.delete(canary.id);
         // The rest is judged on versions read after the canary.
         sender.fresh();
       }
-      setCanaryPhase(phase, canary, waiting);
+      setCanaryPhase(phase, canary, waiting, released);
     },
   }, { signal: controller.signal });
+  // A send that threw before claiming its machine must not leave it reserved.
+  if (result.outcome !== "single") {
+    const left = Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId === result.canary.id);
+    if (left.length > 0) setState({ waitingOn: Object.fromEntries(Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId !== result.canary.id)) });
+  }
   if (result.outcome !== "single") captureCanaryOutcome(result.outcome);
   if (isStoppedByCanary(result)) {
     // Grouped by outcome only: never a machine name, a version or a path.
@@ -639,6 +671,13 @@ export async function settleCanaryRollout<T extends CanaryCandidate>(
       restartLabel: options.restartLabel,
     });
     if (choice !== "retry") break;
+    // "Try again" goes canary first or not at all: a canary another request
+    // holds now would leave the rest sent with no health check.
+    if (!canSendMachineUpdate(final.canary)) {
+      showToast({ tone: "warning", title: `${final.canary.name} is busy`, message: "Try again once its update finishes.", report: false });
+      choice = null;
+      break;
+    }
     final = await rerun([final.canary, ...final.untouched]);
     record(final.results);
   }

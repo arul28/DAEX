@@ -65,8 +65,13 @@ export type CanaryFleetDeps<T extends CanaryCandidate> = {
   update: (machine: T) => Promise<MachineUpdateAttempt>;
   /** Waits until the canary is back healthy on its target, failed, timed out, or cancelled. */
   waitForHealthy: (machine: T, attempt: MachineUpdateAttempt, signal: AbortSignal) => Promise<CanaryVerdict>;
-  /** The rollout moved on: the canary is being sent, being verified, or the wait is over. */
-  onPhase?: (phase: "updating" | "verifying" | "done", canary: T, waiting: readonly T[]) => void;
+  /**
+   * The rollout moved on: the canary is being sent, being verified, or the
+   * wait is over. On "done", `released` says the rest is about to be sent
+   * (the canary came back healthy), so the caller can keep them reserved
+   * until each send claims its machine.
+   */
+  onPhase?: (phase: "updating" | "verifying" | "done", canary: T, waiting: readonly T[], released?: boolean) => void;
 };
 
 /** Work an update would stop there; null when the machine could not say. */
@@ -117,7 +122,9 @@ export function canaryTimeoutMs(attempt: MachineUpdateAttempt, platformOrArch: s
     ? MACHINE_UPDATE_DOWNLOAD_GRACE_MS
     : Math.max(CANARY_MIN_INSTALL_TIMEOUT_MS, machineUpdateDisconnectMaskMs(platformOrArch) + CANARY_RECONNECT_SLACK_MS);
   const graceLeft = attempt.startedAtMs + machineUpdateGraceMs(attempt) - nowMs - CANARY_GRACE_MARGIN_MS;
-  return Math.max(1_000, Math.min(base, graceLeft));
+  // No floor: with no safe wait left the last look runs now, inside the
+  // grace margin, so it still reads as a timeout rather than a failure.
+  return Math.max(0, Math.min(base, graceLeft));
 }
 
 /**
@@ -252,6 +259,7 @@ export async function runCanaryFleetUpdate<T extends CanaryCandidate>(
   const rest = machines.filter((machine) => machine !== canary);
   const signal = options.signal ?? new AbortController().signal;
 
+  let released = false;
   const step = await (async (): Promise<{ attempt: MachineUpdateAttempt; verdict: CanaryVerdict }> => {
     deps.onPhase?.("updating", canary, rest);
     try {
@@ -261,10 +269,12 @@ export async function runCanaryFleetUpdate<T extends CanaryCandidate>(
       deps.onPhase?.("verifying", canary, rest);
       const verdict = await deps.waitForHealthy(canary, attempt, signal);
       // Cancelled while a healthy verdict was landing: the rest still waits.
-      return { attempt, verdict: verdict.kind === "healthy" && signal.aborted ? { kind: "cancelled" } : verdict };
+      const final: CanaryVerdict = verdict.kind === "healthy" && signal.aborted ? { kind: "cancelled" } : verdict;
+      released = final.kind === "healthy";
+      return { attempt, verdict: final };
     } finally {
       // Every way out of the canary step ends the wait, before the rest is sent.
-      deps.onPhase?.("done", canary, rest);
+      deps.onPhase?.("done", canary, rest, released);
     }
   })();
   const results: Sent<T> = [{ machine: canary, attempt: step.attempt }];

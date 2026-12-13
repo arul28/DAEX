@@ -563,10 +563,10 @@ function machinesBehindItem(
               const run = await requestMachineUpdates(updatable);
               // Nothing asked, a no, or a rollout the person cancelled.
               if (!run || run.sent.length === 0 || run.final.outcome === "cancelled") return "superseded";
-              // A canary that did not come back healthy stopped the rest: not "done".
-              if (run.untouched.length > 0 && isStoppedByCanary(run.final)) {
-                throw new Error(`Stopped after ${run.final.canary.name}: ${run.final.reason}`);
-              }
+              // A canary that did not come back healthy stopped the rest: not
+              // "done". Its dialog already said why (and the rollout sent its
+              // own scrubbed warning), so no error toast repeats the names.
+              if (run.untouched.length > 0 && isStoppedByCanary(run.final)) return "superseded";
               const results = run.sent;
               const failed = results.filter((entry) => !entry.attempt.ok);
               if (failed.length > 0) {

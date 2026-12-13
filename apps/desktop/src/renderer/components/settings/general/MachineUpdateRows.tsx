@@ -222,7 +222,11 @@ function MachineUpdateRow({
   // Canary-first "Update all": the canary's step (also while it is offline,
   // restarting), or the canary this one waits for.
   const canary = machine.isThisMachine || cloudBox ? null : machineCanaryLine(updates, machine.machineId);
-  if (canary) status = { ok: true, message: canary.text };
+  if (canary) {
+    status = { ok: true, message: canary.text };
+    // Its update is already under way: no Update button beside the step.
+    action = null;
+  }
   if (canary?.waitingFor) {
     const { canaryId, cancelLabel } = canary.waitingFor;
     action = (

@@ -505,8 +505,9 @@ Beta is an update track of the normal install, not a separate app: same
   machine updates as before. A canary already on its target counts as healthy
   at once. With machines on different tracks, each is checked against its own
   target, and one canary (of either track) gates the whole set. Needs
-  attention's "Update all" fails with the canary's reason when the rollout
-  stops, instead of reading done.
+  attention's "Update all" never reads done for a stopped rollout (the
+  stopped dialog says why). While any rollout is out, this computer's own
+  restart waits for it.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 

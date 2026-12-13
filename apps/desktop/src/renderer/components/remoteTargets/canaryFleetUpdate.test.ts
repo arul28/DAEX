@@ -245,8 +245,14 @@ describe("waitForCanaryHealthy", () => {
       timeoutReason: "late",
       signal: controller.signal,
     });
-    if (abort) controller.abort();
-    else await vi.advanceTimersByTimeAsync(120_000);
+    if (abort) {
+      // Back on the old build: the settle re-check is armed beside the timeout.
+      events.push({ version: "1.0.0", connected: true, hostStartedAt: T0 + 1_000 });
+      expect(vi.getTimerCount()).toBe(2);
+      controller.abort();
+    } else {
+      await vi.advanceTimersByTimeAsync(120_000);
+    }
     await expect(verdict).resolves.toEqual(expected);
     expect(events.unsubscribed).toBe(true);
     expect(vi.getTimerCount()).toBe(0);

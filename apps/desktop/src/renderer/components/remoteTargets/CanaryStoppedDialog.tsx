@@ -1,6 +1,8 @@
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { counted } from "./MachineUpdateImpact";
 
+let stoppedDialogSeq = 0;
+
 /** What the person picked after a canary stopped the rollout; null closes it with nothing more done. */
 export type CanaryStoppedChoice = "retry" | "remaining" | "restart_only" | null;
 
@@ -27,8 +29,8 @@ export function askAfterCanaryStopped(args: {
       resolve(choice);
       close();
     };
-    // Keyed per canary: two rollouts stopped at once each keep their own
-    // question (a shared key would drop the first and hang its rollout).
+    // Keyed per question: two stopped rollouts (even on the same canary) each
+    // keep their own (a shared key would drop the first and hang its rollout).
     const left = `${counted(args.untouchedCount, "other computer was", "other computers were")} left untouched.`;
     openDialog((close) => {
       const actions: DialogAction[] = [
@@ -54,6 +56,6 @@ export function askAfterCanaryStopped(args: {
           actions={actions}
         />
       );
-    }, { key: `canary-fleet-stopped:${args.canaryId}` });
+    }, { key: `canary-fleet-stopped:${args.canaryId}:${++stoppedDialogSeq}` });
   });
 }
