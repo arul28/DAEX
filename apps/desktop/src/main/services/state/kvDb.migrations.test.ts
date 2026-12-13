@@ -4,6 +4,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { createLaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
+import { pathKey } from "../shared/pathCompare";
 import { openKvDb } from "./kvDb";
 import { isCrsqliteAvailable } from "./crsqliteExtension";
 
@@ -526,10 +527,15 @@ describe("kvDb migrations - lane worktree lock schema", () => {
         ownerLabel: "Conflict resolution for PR #123",
       });
 
+      // The lock key is a local comparison key (case-folded on Windows); the
+      // path the lock reports keeps the on-disk spelling.
+      const expectedKey = process.platform === "win32" ? pathKey(key) : key;
       expect(acquired.token).toBeTruthy();
-      expect(acquired.lock.worktreeKey).toBe(key);
+      expect(acquired.lock.worktreeKey).toBe(expectedKey);
+      expect(acquired.lock.worktreePath).toBe(key);
       expect(acquired.lock.laneId).toBe("lane-new");
-      expect(db.get<{ count: number }>("select count(1) as count from lane_worktree_locks where worktree_key = ?", [key])?.count).toBe(1);
+      expect(db.get<{ count: number }>("select count(1) as count from lane_worktree_locks")?.count).toBe(1);
+      expect(db.get<{ count: number }>("select count(1) as count from lane_worktree_locks where worktree_key = ?", [expectedKey])?.count).toBe(1);
     } finally {
       db.close();
     }
