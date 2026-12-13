@@ -1143,6 +1143,7 @@ export function registerRuntimeBridge({
       uploadAttachment: (binding, input) => remoteConnectionService.uploadChatAttachment({
         targetId: requireRemoteTarget(binding.targetId).id,
         projectId: binding.projectId,
+        projectRootPath: pinFolder(binding.rootPath),
         sourcePath: input.sourcePath,
         filename: input.filename,
       }),
@@ -2218,13 +2219,16 @@ export function registerRuntimeBridge({
     ): Promise<{ path: string }> => {
       const id = typeof arg?.id === "string" ? arg.id.trim() : "";
       const projectId = typeof arg?.projectId === "string" ? arg.projectId.trim() : "";
-      const projectRootPath = pinFolder(arg?.projectRootPath);
       const filename = typeof arg?.filename === "string" ? arg.filename.trim() : "";
       if (!id) throw new Error("Remote target id is required.");
       if (!projectId) throw new Error("Remote project is required.");
       const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
-      const localBinding = getWindowSession?.(windowId)?.binding;
-      const localProjectRoot = localBinding?.kind === "local" ? localBinding.rootPath ?? null : null;
+      const windowBinding = getWindowSession?.(windowId)?.binding;
+      const localProjectRoot = windowBinding?.kind === "local" ? windowBinding.rootPath ?? null : null;
+      const projectRootPath = pinFolder(arg?.projectRootPath)
+        ?? (windowBinding?.kind === "remote" && windowBinding.projectId === projectId
+          ? pinFolder(windowBinding.rootPath)
+          : undefined);
       const target = await targetForAction(id, "chat", "saveTempAttachment");
       if (arg && "data" in arg && typeof arg.data === "string" && arg.data) {
         return await remoteConnectionService.uploadChatAttachmentBytes({
@@ -2835,11 +2839,16 @@ export function registerRuntimeBridge({
       // loops after an explicit Disconnect.
       cleanupAllRuntimeEventSubscriptions((subscription) => {
         if (!subscription.bindingKey.startsWith("remote:")) return false;
+        if (
+          subscription.bindingKey.startsWith(`remote:${id}:`)
+          || subscription.bindingKey.startsWith(`remote:${resolvedTargetId}:`)
+        ) {
+          return true;
+        }
         const rest = subscription.bindingKey.slice("remote:".length);
-        const sep = rest.indexOf(":");
+        const sep = rest.lastIndexOf(":");
         const subTargetId = sep >= 0 ? rest.slice(0, sep) : rest;
         if (!subTargetId) return false;
-        if (subTargetId === id || subTargetId === resolvedTargetId) return true;
         return savedOrGoneTarget(subTargetId)?.id === resolvedTargetId;
       });
       remoteConnectionService.disconnect(resolvedTargetId, { manual: arg.manual !== false });

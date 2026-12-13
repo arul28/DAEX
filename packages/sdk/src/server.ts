@@ -162,12 +162,15 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
     const stopProvider = client.providers.onChange((statuses) => send({ push: "providers", statuses }));
     const stopClientEvents: Unsubscribe[] = DAEX_CLIENT_EVENTS.map((event) =>
       client.on(event, (payload) => {
-        const key = (event === "threadLifecycle" || event === "usageLimit")
-          && payload && typeof payload === "object" && "key" in payload
-          && typeof (payload as { key?: unknown }).key === "string"
-          ? (payload as { key: string }).key
-          : null;
-        if (key && options.allowThreadKey) {
+        const isThreadScopedEvent = event === "threadLifecycle" || event === "usageLimit";
+        if (isThreadScopedEvent && options.allowThreadKey) {
+          const key = payload && typeof payload === "object" && "key" in payload
+            && typeof (payload as { key?: unknown }).key === "string"
+            ? (payload as { key: string }).key.trim()
+            : "";
+          // Fail closed: never broadcast thread-scoped events with an empty or
+          // missing key when allowThreadKey isolation is enabled.
+          if (!key) return;
           void Promise.resolve(
             options.allowThreadKey(key, `event.${event}`, { key }, socket),
           ).then(

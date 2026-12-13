@@ -1758,6 +1758,8 @@ describe("createDaexServer security boundaries (CLI-001, CLI-002)", () => {
     try {
       emitClient("threadLifecycle", { key: "tenant-b", kind: "deleted" });
       emitClient("usageLimit", { key: "tenant-b", provider: "codex" });
+      emitClient("usageLimit", { key: "", provider: "codex", status: { alternateAccount: "other-user" } });
+      emitClient("threadLifecycle", { key: "", kind: "deleted" });
       emitClient("threadLifecycle", { key: "tenant-a", kind: "archived" });
       emitClient("usageLimit", { key: "tenant-a", provider: "codex" });
       await new Promise((resolve) => setImmediate(resolve));
