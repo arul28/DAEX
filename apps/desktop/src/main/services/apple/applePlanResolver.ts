@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -1511,6 +1512,160 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const cloudCache = snapshotCache<RawCloudIphoneFact>(now, freshMs, maxStaleMs);
   // Never recommend a disconnected phone from a stale-while-revalidate result.
   const physicalCache = snapshotCache<PhysicalSnapshot>(now, 12_000, 12_000);
+  // Mtime-fingerprinted cache for app-stack detection so warm `daex apple plan` skips repeated monorepo scans
+  // while immediately invalidating if manifests, app directories, or Xcode containers change.
+  const APP_FACT_CACHE_MAX = 16;
+  const appFactCache = new Map<string, { atMs: number; fingerprint: string; value: MobilePlanFacts["app"] }>();
+  const appFactFingerprint = (roots: readonly string[]): string => {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    const probes = [
+      "",
+      "package.json",
+      "pubspec.yaml",
+      "app.json",
+      "app.config.json",
+      "app.config.js",
+      "app.config.ts",
+      "app.config.cjs",
+      "app.config.mjs",
+      "capacitor.config.ts",
+      "capacitor.config.json",
+      "eas.json",
+      "Matchfile",
+      "fastlane/Matchfile",
+      ".xcode-version",
+      "Project.swift",
+      "Package.swift",
+      "project.yml",
+      "Podfile",
+      "node_modules",
+      "ios",
+      "ios/Podfile",
+      "apps",
+      "packages",
+    ];
+    const siblingProbes = [
+      "",
+      "package.json",
+      "pubspec.yaml",
+      "app.json",
+      "app.config.json",
+      "app.config.js",
+      "app.config.ts",
+      "app.config.cjs",
+      "app.config.mjs",
+      "capacitor.config.ts",
+      "capacitor.config.json",
+      "eas.json",
+      "Matchfile",
+      "fastlane/Matchfile",
+      ".xcode-version",
+      "Project.swift",
+      "Package.swift",
+      "project.yml",
+      "Podfile",
+      "ios",
+    ];
+    const lstatTag = (candidate: string): string => {
+      try {
+        const st = fs.lstatSync(candidate, { bigint: true });
+        const kind = st.isSymbolicLink() ? "L" : st.isDirectory() ? "D" : "F";
+        return `${candidate}=${kind}:${st.ino}:${st.mtimeNs}:${st.size}`;
+      } catch {
+        return `${candidate}=0`;
+      }
+    };
+    const isRealDir = (dir: string): boolean => {
+      try {
+        return fs.lstatSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+    const probeXcodeAndSources = (dir: string, depth: number, budget: { left: number }): void => {
+      if (depth < 0 || budget.left <= 0 || !isRealDir(dir)) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (budget.left <= 0) break;
+        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "Pods" || entry.name === "build" || entry.name === "DerivedData") {
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        if (entry.isSymbolicLink()) {
+          parts.push(lstatTag(full));
+          budget.left -= 1;
+          continue;
+        }
+        if (entry.isDirectory()) {
+          if (entry.name.endsWith(".xcodeproj")) {
+            parts.push(lstatTag(path.join(full, "project.pbxproj")));
+            budget.left -= 1;
+          } else if (entry.name.endsWith(".xcworkspace")) {
+            parts.push(lstatTag(path.join(full, "contents.xcworkspacedata")));
+            budget.left -= 1;
+          } else if (depth > 0) {
+            parts.push(lstatTag(full));
+            budget.left -= 1;
+            probeXcodeAndSources(full, depth - 1, budget);
+          }
+        } else if (
+          entry.name.endsWith(".entitlements")
+          || entry.name === "Info.plist"
+          || entry.name.endsWith(".swift")
+          || entry.name === "Podfile"
+          || entry.name === "project.yml"
+        ) {
+          parts.push(lstatTag(full));
+          budget.left -= 1;
+        }
+      }
+    };
+    const probeContainerChildren = (containerDir: string): void => {
+      if (!isRealDir(containerDir)) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(containerDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+        const childDir = path.join(containerDir, entry.name);
+        if (entry.isSymbolicLink()) {
+          parts.push(lstatTag(childDir));
+          continue;
+        }
+        if (!entry.isDirectory()) continue;
+        for (const rel of siblingProbes) {
+          parts.push(lstatTag(rel ? path.join(childDir, rel) : childDir));
+        }
+        const childBudget = { left: 48 };
+        probeXcodeAndSources(childDir, 1, childBudget);
+        probeXcodeAndSources(path.join(childDir, "ios"), 1, childBudget);
+      }
+    };
+    for (const rootDir of roots) {
+      if (!rootDir || seen.has(rootDir)) continue;
+      seen.add(rootDir);
+      for (const rel of probes) {
+        parts.push(lstatTag(rel ? path.join(rootDir, rel) : rootDir));
+      }
+      const budget = { left: 160 };
+      probeXcodeAndSources(rootDir, 1, budget);
+      probeXcodeAndSources(path.join(rootDir, "ios"), 2, budget);
+      probeContainerChildren(path.join(rootDir, "apps"));
+      probeContainerChildren(path.join(rootDir, "packages"));
+    }
+    return parts.join("|");
+  };
 
   const defaultCloudFact: RawCloudIphoneFact = {
     available: false,
@@ -1552,22 +1707,60 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // A cwd is a discovery hint, not an explicit app. Scan its children
     // (e.g. apps/) and, from a source folder, find the nearest enclosing app.
     const detect = async () => {
-      let appFact = await detectAppleAppFact({
-        rootPath: discoveryRoot,
-        explicitSubpath: requested,
-        introspectDynamicConfig: deps.introspectDynamicConfig,
-      });
-      if (cwd && appFact.stack === "other") {
-        for (let dir = cwd; dir !== effectiveRoot && dir !== path.dirname(dir);) {
-          dir = path.dirname(dir);
-          const enclosing = await detectAppleAppFact({
-            rootPath: effectiveRoot,
-            explicitSubpath: dir,
-            introspectDynamicConfig: deps.introspectDynamicConfig,
+      const discoveryMode = cwd ? "cwd" : "explicit";
+      const cacheKey = JSON.stringify([discoveryMode, discoveryRoot, requested ?? "", effectiveRoot]);
+      const buildRootsToCheck = (detectedRoot: string | null): string[] => {
+        const list = [discoveryRoot];
+        if (detectedRoot && detectedRoot !== discoveryRoot) list.push(detectedRoot);
+        if (cwd) {
+          for (let dir = cwd; dir !== effectiveRoot && dir !== path.dirname(dir);) {
+            dir = path.dirname(dir);
+            list.push(dir);
+            if (detectedRoot && dir === detectedRoot) break;
+          }
+        }
+        return list;
+      };
+      const nowMs = now().getTime();
+      const cachedEntry = !deps.introspectDynamicConfig ? appFactCache.get(cacheKey) : undefined;
+      let appFact: MobilePlanFacts["app"] | null = null;
+      if (cachedEntry && nowMs - cachedEntry.atMs <= freshMs) {
+        const rootsToCheck = buildRootsToCheck(cachedEntry.value.root ?? null);
+        if (appFactFingerprint(rootsToCheck) === cachedEntry.fingerprint) {
+          appFact = structuredClone(cachedEntry.value);
+        }
+      }
+      if (!appFact) {
+        appFact = await detectAppleAppFact({
+          rootPath: discoveryRoot,
+          explicitSubpath: requested,
+          introspectDynamicConfig: deps.introspectDynamicConfig,
+        });
+        if (cwd && appFact.stack === "other") {
+          for (let dir = cwd; dir !== effectiveRoot && dir !== path.dirname(dir);) {
+            dir = path.dirname(dir);
+            const enclosing = await detectAppleAppFact({
+              rootPath: effectiveRoot,
+              explicitSubpath: dir,
+              introspectDynamicConfig: deps.introspectDynamicConfig,
+            });
+            if (enclosing.stack !== "other") {
+              appFact = enclosing;
+              break;
+            }
+          }
+        }
+        if (!deps.introspectDynamicConfig) {
+          const rootsToCheck = buildRootsToCheck(appFact.root ?? null);
+          appFactCache.delete(cacheKey);
+          appFactCache.set(cacheKey, {
+            atMs: nowMs,
+            fingerprint: appFactFingerprint(rootsToCheck),
+            value: structuredClone(appFact),
           });
-          if (enclosing.stack !== "other") {
-            appFact = enclosing;
-            break;
+          if (appFactCache.size > APP_FACT_CACHE_MAX) {
+            const oldest = appFactCache.keys().next().value;
+            if (oldest !== undefined) appFactCache.delete(oldest);
           }
         }
       }
@@ -1945,6 +2138,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     cloudCache.clear();
     physicalCache.clear();
     hostCache.clear();
+    appFactCache.clear();
   };
 
   return {

@@ -302,7 +302,7 @@ async function startRevylPhone(
   device: CloudPhoneDevice | undefined,
   idleSeconds: number,
   now: number,
-  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean } = {},
+  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean; appPackage?: string; buildVersion?: string } = {},
 ): Promise<{ session: RevylPhoneSession; reused: boolean } | Response> {
   const workspace = await workspaceOf(env, userId, now);
   if (workspace instanceof Response) return workspace;
@@ -325,6 +325,29 @@ async function startRevylPhone(
     return { session: discovered.session, reused: true };
   }
   const target = REVYL_DEVICES[named];
+  // When starting for a known build or app bundle ID (e.g. Expo Go, compiled launch, prebuilt install),
+  // forward app_package (and verified build_id/app_id with skip_app_install) so Revyl initializes the
+  // `device_state` sampler at session boot while DAEX keeps full control of install/launch.
+  // Bound the build metadata lookup tightly (3s) so desktop start timeouts are never exceeded, and skip
+  // fresh lookup during reservation recovery so retried starts do not diverge under an existing key.
+  let verifiedBuild: { appId: string; buildId: string; bundleId: string | null } | null = null;
+  if (!options.recovering && options.buildVersion && UUID.test(options.buildVersion) && workspace.app_id) {
+    const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(options.buildVersion)}`, {
+      timeoutMs: 3_000,
+    }).catch(() => null);
+    if (build && build.status === 200 && build.body?.app_id === workspace.app_id) {
+      const rawBundle = typeof (build.body.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
+        ? (build.body.metadata as { bundle_id: string }).bundle_id.trim()
+        : typeof build.body.package_name === "string"
+          ? build.body.package_name.trim()
+          : "";
+      const bundleId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(rawBundle) ? rawBundle : null;
+      verifiedBuild = { appId: workspace.app_id, buildId: options.buildVersion, bundleId };
+    }
+  }
+  // Prefer authoritative bundle metadata from the verified compiled build over any local heuristic guess.
+  const resolvedAppPackage = verifiedBuild?.bundleId ?? options.appPackage ?? null;
+  const hasAppContext = Boolean(resolvedAppPackage || verifiedBuild);
   const started = await workspaceJson(env, workspace, "POST", "/execution/start_device", {
     body: {
       platform: "ios",
@@ -332,9 +355,12 @@ async function startRevylPhone(
       idle_timeout_seconds: Math.max(MIN_IDLE_SECONDS, idleSeconds),
       device_model: target.model,
       os_version: target.os,
+      ...(verifiedBuild ? { app_id: verifiedBuild.appId, build_id: verifiedBuild.buildId } : {}),
+      ...(resolvedAppPackage ? { app_package: resolvedAppPackage } : {}),
       // Request standard diagnostics capture so live network, perf, and `device_state` samplers are enabled.
       run_config: {
         diagnostics_mode: "standard",
+        ...(hasAppContext ? { execution_mode: { skip_app_install: true } } : {}),
       },
     },
     idempotencyKey: options.idempotencyKey,
@@ -1042,8 +1068,8 @@ export const REVYL_PHONE: PhoneProviderServer = {
   // Builds run on Revyl's build runners, before a phone starts (`routeRevylBuild`).
   toolchain: (env) => ({ ...revylToolchainOf(revylDefaultImage(env)), buildsBeforePhone: true }),
 
-  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering }) {
-    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering });
+  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering, appPackage, buildVersion }) {
+    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering, appPackage, buildVersion });
     return started instanceof Response ? started : { session: { ...started.session, provider: "revyl" }, reused: started.reused };
   },
 

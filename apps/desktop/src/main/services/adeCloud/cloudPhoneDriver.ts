@@ -12,6 +12,8 @@
  * in the contract): the service checks it before it calls the driver.
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import {
   withoutPhoneProviderNames,
   type CloudPhoneBuildNeed,
@@ -19,9 +21,177 @@ import {
   type CloudPhoneMinutes,
   type CloudPhoneProvider,
 } from "../../../../../account-directory/src/cloud/contract";
+import { isPathInside } from "../shared/pathCompare";
 import { markExpected } from "../../../shared/expectedError";
 import type { CloudProvider } from "./cloudProvider";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
+
+export const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
+export const STOREKIT_FILENAME_PATTERN = /^[A-Za-z0-9._ -]{1,120}\.storekit$/i;
+export const STOREKIT_RESERVED_PATTERN = /^(?:status|get|clear|reset|delete|disable|off|none)$/i;
+export const STOREKIT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type VerifiedStoreKitFile = { filename: string; bytes: Buffer };
+
+/** True when a `storekit` value is a built-in subcommand or uploaded file UUID rather than a local path. */
+export function isStorekitReservedOrUuid(value: string): boolean {
+  const trimmed = value.trim();
+  return !trimmed || STOREKIT_RESERVED_PATTERN.test(trimmed) || STOREKIT_UUID_PATTERN.test(trimmed);
+}
+
+function sameBigIntFileIdentity(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+  if (a.ino !== b.ino) return false;
+  // On Windows Node 22.13 stat.dev may be 0 while fstat.dev is the volume serial.
+  if (a.dev !== 0n && b.dev !== 0n && a.dev !== b.dev) return false;
+  return true;
+}
+
+/**
+ * Safely reads a local `.storekit` file from a single verified handle: reconstructs
+ * the target path from the canonical `authorizedRoot` + validated relative segments,
+ * rejects symlinks/junctions on every ancestor and on the file itself, verifies
+ * ancestor and file bigint identities before and after open, and reads with a hard
+ * byte cap (`STOREKIT_MAX_BYTES + 1`).
+ */
+export async function readVerifiedStoreKitFile(
+  rawPath: string,
+  authorizedRoot?: string,
+): Promise<VerifiedStoreKitFile | { error: string }> {
+  if (!rawPath || rawPath.includes("\0")) {
+    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
+  }
+  if (!authorizedRoot) {
+    return { error: "StoreKit file upload requires an authorized workspace directory." };
+  }
+  const absRoot = path.resolve(authorizedRoot);
+  const resolved = path.resolve(absRoot, rawPath);
+  const filename = path.basename(resolved);
+  if (!resolved.toLowerCase().endsWith(".storekit")) {
+    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
+  }
+  if (!STOREKIT_FILENAME_PATTERN.test(filename) || filename.includes("..")) {
+    return { error: "StoreKit filename must use letters, digits, spaces, dots, hyphens, or underscores (up to 120 characters before .storekit)." };
+  }
+  // Reject lexical escapes before touching the filesystem (`isPathInside(candidate, parent)`).
+  if (!isPathInside(resolved, absRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  let realRoot: string;
+  try {
+    realRoot = await fs.promises.realpath(absRoot);
+  } catch {
+    return { error: "StoreKit source directory could not be verified." };
+  }
+  // Derive relative segments against the authorized root, then reconstruct the target
+  // exclusively under `realRoot` so case-sensitive sibling directories cannot cross boundaries.
+  const relFromRoot = path.relative(absRoot, resolved);
+  const segments = relFromRoot.split(path.sep).filter(Boolean);
+  if (!segments.length || segments.some((seg) => seg === "." || seg === "..") || path.isAbsolute(relFromRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  const candidate = path.join(realRoot, ...segments);
+  // Walk every ancestor and the target under `realRoot`, rejecting symlinks/junctions and capturing identities.
+  const ancestorChecks: Array<{ dir: string; stat: fs.BigIntStats }> = [];
+  const rootStat = await fs.promises.lstat(realRoot, { bigint: true }).catch(() => null);
+  if (!rootStat || !rootStat.isDirectory()) {
+    return { error: "StoreKit source directory could not be verified." };
+  }
+  ancestorChecks.push({ dir: realRoot, stat: rootStat });
+  let cur = realRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = path.join(cur, segments[i]!);
+    const segStat = await fs.promises.lstat(cur, { bigint: true }).catch(() => null);
+    if (!segStat) {
+      return { error: `Could not read ${resolved}.` };
+    }
+    if (segStat.isSymbolicLink()) {
+      return {
+        error: i === segments.length - 1
+          ? "StoreKit configuration cannot be a symbolic link."
+          : "StoreKit configuration path cannot traverse symbolic links.",
+      };
+    }
+    if (i < segments.length - 1) {
+      if (!segStat.isDirectory()) {
+        return { error: `Could not read ${resolved}.` };
+      }
+      ancestorChecks.push({ dir: cur, stat: segStat });
+    }
+  }
+  const lstat = await fs.promises.lstat(candidate, { bigint: true }).catch(() => null);
+  if (!lstat) {
+    return { error: `Could not read ${resolved}.` };
+  }
+  if (lstat.isSymbolicLink()) {
+    return { error: "StoreKit configuration cannot be a symbolic link." };
+  }
+  if (!lstat.isFile()) {
+    return { error: "StoreKit configuration must be a regular .storekit file." };
+  }
+  let realPath: string;
+  try {
+    realPath = await fs.promises.realpath(candidate);
+  } catch {
+    return { error: `Could not read ${resolved}.` };
+  }
+  if (!isPathInside(realPath, realRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  // On case-sensitive filesystems (including Windows case-sensitive directories), verify the
+  // canonical directory still shares the exact `realRoot` prefix (never crossed to a differently-cased sibling).
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  if (!realPath.startsWith(rootPrefix)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(candidate, flags);
+  } catch {
+    return { error: `Could not safely open ${resolved}.` };
+  }
+  try {
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isFile() || fdStat.size <= 0n || fdStat.size > BigInt(STOREKIT_MAX_BYTES)) {
+      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
+    }
+    if (!sameBigIntFileIdentity(fdStat, lstat)) {
+      return { error: "StoreKit configuration changed while being read." };
+    }
+    // Re-verify every ancestor directory and final target after open to close ancestor-swap races.
+    for (const check of ancestorChecks) {
+      const after = await fs.promises.lstat(check.dir, { bigint: true }).catch(() => null);
+      if (!after || after.isSymbolicLink() || !after.isDirectory() || !sameBigIntFileIdentity(after, check.stat)) {
+        return { error: "StoreKit configuration changed while being read." };
+      }
+    }
+    const finalLstat = await fs.promises.lstat(candidate, { bigint: true }).catch(() => null);
+    if (!finalLstat || finalLstat.isSymbolicLink() || !finalLstat.isFile() || !sameBigIntFileIdentity(finalLstat, fdStat)) {
+      return { error: "StoreKit configuration changed while being read." };
+    }
+    // Bounded incremental read so a concurrently growing file cannot allocate unbounded memory.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const remaining = STOREKIT_MAX_BYTES + 1 - total;
+      const toRead = Math.min(chunkBuf.length, remaining);
+      const { bytesRead } = await handle.read(chunkBuf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > STOREKIT_MAX_BYTES) {
+        return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    if (total <= 0) {
+      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
+    }
+    return { filename, bytes: Buffer.concat(chunks, total) };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
 
 /** The phone this brain drives, and the account it was started for (a phone and its token belong to one account). */
 export type CloudPhoneHeld = {
@@ -220,7 +390,7 @@ export type CloudPhoneDriver = {
    * appearance, … A launch's `args` are its launch arguments, one token each
    * (a provider that takes one string gets them joined); `env`, its env values.
    */
-  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string; skipSettle?: boolean }): Promise<CloudPhoneToolAnswer>;
+  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string; storekitFile?: VerifiedStoreKitFile; skipSettle?: boolean }): Promise<CloudPhoneToolAnswer>;
   logs(phone: CloudPhoneHeld, input: { app?: string; since?: string; grep?: string; waitFor?: string; crashes?: boolean }): Promise<CloudPhoneToolAnswer>;
   /** `start`, then `stop`: the stop answers the video. */
   record(phone: CloudPhoneHeld, action: "start" | "stop"): Promise<{ answer: CloudPhoneToolAnswer; video: { bytes: Buffer; extension: "mp4" | "mov" } | null }>;
@@ -232,7 +402,7 @@ export type CloudPhoneDriver = {
   networkRequests?(phone: CloudPhoneHeld, input: { limit?: number; cursor?: string; grep?: string }): Promise<CloudPhoneToolAnswer>;
   /** The `a11yAudit` ability: run a WCAG accessibility audit on the current screen. */
   a11yAudit?(phone: CloudPhoneHeld): Promise<CloudPhoneToolAnswer>;
-  /** The `a11ySettings` ability: read, update, or reset device accessibility settings (`increase_contrast`, `bold_text`, `reduce_motion`). */
+  /** The `a11ySettings` ability: read, update, or reset iOS simulator accessibility settings (`increase_contrast`). */
   a11ySettings?(phone: CloudPhoneHeld, input: { action: "get" | "set" | "reset"; boldText?: boolean; reduceMotion?: boolean; increaseContrast?: boolean; displaySize?: string }): Promise<CloudPhoneToolAnswer>;
   /** The `deviceState` ability: inspect on-device UserDefaults and read-only SQLite databases. */
   deviceState?(phone: CloudPhoneHeld, input: { action: "list" | "snapshot" | "diff" | "userdefaults" | "sqlite"; snapshotId?: string; plistPath?: string; key?: string; dbPath?: string; sql?: string; params?: string[] }): Promise<CloudPhoneToolAnswer>;

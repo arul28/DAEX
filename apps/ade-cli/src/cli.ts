@@ -50749,6 +50749,61 @@ async function writeProcessOutput(
   });
 }
 
+/** True when the CLI caller requested human-readable `--text` output, using the real CLI parser. */
+function wantsTextErrorOutput(argv: readonly string[]): boolean {
+  try {
+    return parseCliArgs([...argv]).options.text;
+  } catch {
+    return false;
+  }
+}
+
+/** Formats safe human-readable recovery fields from error `details` for `--text` mode without internal `frames`. */
+function formatTextErrorRecoveryLines(errorMessage: string, details: unknown): string[] {
+  if (!isRecord(details)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>([errorMessage.trim()]);
+  const pushLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    if (errorMessage.includes(trimmed)) return;
+    seen.add(trimmed);
+    lines.push(trimmed);
+  };
+  if (typeof details.cause === "string" && details.cause.trim()) {
+    pushLine(details.cause);
+  }
+  if (typeof details.hint === "string" && details.hint.trim()) {
+    pushLine(details.hint);
+  }
+  if (typeof details.nextAction === "string" && details.nextAction.trim()) {
+    pushLine(details.nextAction);
+  }
+  const sessionId = typeof details.sessionId === "string" ? details.sessionId.trim()
+    : typeof details.chatSessionId === "string" ? details.chatSessionId.trim() : "";
+  if (sessionId && !lines.some((line) => line.includes(sessionId))) {
+    pushLine(`Session ID: ${sessionId}`);
+  }
+  if (Array.isArray(details.availableLanes) && details.availableLanes.length > 0) {
+    const laneNames = details.availableLanes
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (isRecord(item)) {
+          const id = typeof item.id === "string" ? item.id.trim() : "";
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          if (name && id && name !== id) return `${name} (${id})`;
+          return name || id;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (laneNames.length > 0) {
+      pushLine(`Available lanes: ${laneNames.join(", ")}`);
+    }
+  }
+  return lines;
+}
+
 /**
  * A network setup failure (an unusable proxy setting, an unreadable OS trust
  * store) goes to stderr, where the brain's other startup notes go; stdout
@@ -50879,6 +50934,8 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliToolError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       // Mac Desktop errors arrive as `MAC_DESKTOP_*: sentence`; the code is the
       // hint table's key, not something a reader needs to see twice.
       await writeProcessOutput(
@@ -50887,7 +50944,7 @@ async function main(): Promise<void> {
       );
       const iosHint = iosSimulatorErrorHint(
         error.message,
-        iosSimulatorSubcommandFromArgv(process.argv.slice(2)),
+        iosSimulatorSubcommandFromArgv(rawArgs),
       );
       if (iosHint) await writeProcessOutput(process.stderr, `${iosHint}\n`);
       // A refusal from another machine (`--machine`) is about that machine,
@@ -50897,43 +50954,51 @@ async function main(): Promise<void> {
       if (desktopHint) await writeProcessOutput(process.stderr, `${desktopHint}\n`);
       const androidHint = androidEmulatorErrorHint(error.message);
       if (androidHint) await writeProcessOutput(process.stderr, `${androidHint}\n`);
-      const machineHint = await chatNotFoundHintNamingMachine(error.message, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(error.message, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
-        // The brain's code frames (`function:line`) are for its crash report, not for a person reading `--text`.
-        const textOutput = (() => {
-          try {
-            return parseCliArgs(process.argv.slice(2)).options.text;
-          } catch {
-            return false;
+        if (error.detailsOnStdout || !textMode) {
+          // Even if a command explicitly writes structured details to stdout under `--text`,
+          // keep internal brain stack frames (`function:line`) out of text output.
+          const details = textMode && isRecord(error.details) && "frames" in error.details
+            ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
+            : error.details;
+          await writeProcessOutput(
+            error.detailsOnStdout ? process.stdout : process.stderr,
+            `${JSON.stringify(details, null, 2)}\n`,
+          );
+        } else {
+          for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+            await writeProcessOutput(process.stderr, `${line}\n`);
           }
-        })();
-        const details = textOutput && isRecord(error.details) && "frames" in error.details
-          ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
-          : error.details;
-        await writeProcessOutput(
-          error.detailsOnStdout ? process.stdout : process.stderr,
-          `${JSON.stringify(details, null, 2)}\n`,
-        );
+        }
       }
       process.exitCode = 1;
       return;
     }
     if (error instanceof CliExecutionError) {
+      const rawArgs = process.argv.slice(2);
+      const textMode = wantsTextErrorOutput(rawArgs);
       await writeProcessOutput(process.stderr, `daex: ${error.message}\n`);
       // `executePlan` wraps a raw failure as "Failed while running …" and keeps
       // the original text in `details.cause`.
       const cause = typeof error.details.cause === "string" ? error.details.cause : "";
-      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, process.argv.slice(2));
+      const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, rawArgs);
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(`${error.message}\n${cause}`, null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
-      await writeProcessOutput(
-        process.stderr,
-        `${JSON.stringify(error.details, null, 2)}\n`,
-      );
+      if (textMode) {
+        for (const line of formatTextErrorRecoveryLines(error.message, error.details)) {
+          await writeProcessOutput(process.stderr, `${line}\n`);
+        }
+      } else {
+        await writeProcessOutput(
+          process.stderr,
+          `${JSON.stringify(error.details, null, 2)}\n`,
+        );
+      }
       process.exitCode = 1;
       return;
     }

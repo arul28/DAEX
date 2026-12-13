@@ -787,6 +787,9 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // `providers`: the phones this brain can drive; a server picks Revyl only for a brain that names it.
       // `launchValues`: this brain passes launch arguments and env values to every provider's launch.
       return await request("POST", CLOUD_PATHS.phone, {
+        // Provider device boot (especially Revyl cold start + build metadata check) can exceed 20s;
+        // match the Worker's start budget so desktop never times out while a billable phone is starting.
+        timeoutMs: 135_000,
         body: {
           ...(input.device ? { device: input.device } : {}),
           ...(input.attach ? { attach: true } : {}),
@@ -797,6 +800,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(input.strictProvider === true ? { strictProvider: true } : {}),
           ...(typeof input.maxMinutes === "number" && Number.isFinite(input.maxMinutes) && input.maxMinutes >= 1 ? { maxMinutes: Math.floor(input.maxMinutes) } : {}),
           ...(typeof input.dailyCapMinutes === "number" && Number.isFinite(input.dailyCapMinutes) && input.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(input.dailyCapMinutes) } : {}),
+          ...(input.appPackage ? { appPackage: input.appPackage } : {}),
+          ...(input.buildVersion ? { buildVersion: input.buildVersion } : {}),
           providers: CLOUD_PHONE_PROVIDERS,
           launchValues: true,
         },
