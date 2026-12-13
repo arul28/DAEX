@@ -354,6 +354,8 @@ export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
   "expo_go_preview",
   "expo_dev_build_preview",
   "starter_scaffolded",
+  /* The person put a running preview on their phone ("Open on this iPhone" / "Send to my iPhone"). */
+  "expo_sent_to_phone",
   /* AppDrop: a share link was published or updated, or a link was deleted on AppDrop by `share revoke`. */
   "appdrop_shared",
   "appdrop_revoked",
@@ -376,6 +378,8 @@ export const APPLE_USER_ONLY_ACTIONS = [
   "clearPlanPreference",
   "setSpendConsent",
   "clearSpendConsent",
+  /* Publishes the lane's running Expo preview for the person's phone (desktop "Send to my iPhone"). */
+  "expoSendToPhone",
 ] as const;
 
 /** The live recording, as `getStatus` reports it. */
@@ -588,7 +592,23 @@ export type AppleExpoPreviewServer = {
   /** `http://127.0.0.1:<port>` */
   url: string;
   startedAt: string;
+  /** Metro lists Expo Go among its runtimes; false means only a development build can open it. */
+  supportsExpoGo?: boolean;
 };
+
+/** One running preview, as the phone and the desktop name it when asking for it (not secret). */
+export function expoPreviewId(server: { pid: number; port: number }): string {
+  return `${server.pid}-${server.port}`;
+}
+
+/** The lane's most recently started Metro: the one a phone request means. */
+export function newestExpoServer<T extends { startedAt: string }>(servers: readonly T[]): T | null {
+  let newest: T | null = null;
+  for (const server of servers) {
+    if (!newest || server.startedAt > newest.startedAt) newest = server;
+  }
+  return newest;
+}
 
 export type AppleExpoPreviewResult = {
   route: AppleExpoPreviewRoute;
@@ -621,6 +641,23 @@ export type AppleExpoPreviewResult = {
   /** Why the route came out as it did, in plain words. */
   reasons: string[];
   timingsMs: Record<string, number>;
+};
+
+/**
+ * `expoSendToPhone`: the lane's running preview, asked for on the person's
+ * phone. Never carries the link; DAEX Mobile fetches it when the person opens it.
+ */
+export type AppleExpoSendToPhoneResult = {
+  ready: boolean;
+  /** Why it was not sent; null when `ready`. */
+  reason: "not-running" | "needs-dev-build" | "unavailable" | "stopped" | null;
+  /** The preview this answer is about (`expoPreviewId`); null when none runs. */
+  previewId: string | null;
+  /** One plain sentence for the person; null when `ready`. */
+  message: string | null;
+  projectName: string | null;
+  sdkMajor: number | null;
+  compatibleWithAppStoreExpoGo: boolean | null;
 };
 
 export type AppleExpoPreviewStatusArgs = {

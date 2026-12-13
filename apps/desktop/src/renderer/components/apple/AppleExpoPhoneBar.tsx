@@ -1,0 +1,136 @@
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { DeviceMobile } from "@phosphor-icons/react";
+import type { OpenProjectBinding } from "../../../shared/types/core";
+import { expoPreviewId, newestExpoServer, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
+import { BRAND } from "../../../shared/brand";
+import { Button } from "../ui/Button";
+import { captureError } from "../../../shared/sentry/capture";
+import { useDeviceMachinePin } from "./useDeviceMachinePin";
+
+const POLL_MS = 10_000;
+
+type SendState =
+  | { kind: "idle" }
+  | { kind: "sending" }
+  | { kind: "sent" }
+  | { kind: "refused"; message: string };
+
+/**
+ * "Send to my iPhone" for the lane's running Expo preview.
+ *
+ * Shown only while a preview runs on the lane's machine (any OS: Metro runs on
+ * Windows too, so this sits above the simulator body, not inside it). The send
+ * puts the preview on the person's phone; the link itself is never shown here
+ * and never reaches an agent — DAEX Mobile fetches it when the person taps.
+ */
+export function AppleExpoPhoneBar({
+  laneId,
+  pinRef,
+  pinKey,
+  hidden,
+}: {
+  laneId: string | null;
+  pinRef: MutableRefObject<OpenProjectBinding>;
+  /** Changes when the lane's machine does: the running preview is re-read there. */
+  pinKey: string;
+  hidden: boolean;
+}) {
+  const [projectName, setProjectName] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const [send, setSend] = useState<SendState>({ kind: "idle" });
+  /** The preview a result is about, so a restart onto another Metro clears it. */
+  const previewKeyRef = useRef<string | null>(null);
+  /** The newest preview's id (`expoPreviewId`), sent back so a restart since is refused. */
+  const previewIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setRunning(false);
+    setProjectName(null);
+    setSend({ kind: "idle" });
+    previewKeyRef.current = null;
+    if (!laneId || hidden) return undefined;
+    let cancelled = false;
+    let timer: number | null = null;
+    const poll = async () => {
+      try {
+        const { servers } = await window.ade.iosSimulator.expoPreviewStatus({ laneId }, pinRef.current);
+        if (cancelled) return;
+        const newest = newestExpoServer(servers);
+        // The machine is part of the key: the same pid and port elsewhere is another preview.
+        const key = newest ? `${pinKey}|${expoPreviewId(newest)}` : null;
+        previewIdRef.current = newest ? expoPreviewId(newest) : null;
+        if (key !== previewKeyRef.current) {
+          previewKeyRef.current = key;
+          setSend({ kind: "idle" });
+        }
+        setRunning(Boolean(newest));
+        setProjectName(newest ? newest.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null : null);
+      } catch {
+        // A machine that cannot answer has nothing to send; the pane says why elsewhere.
+        if (!cancelled) setRunning(false);
+      }
+      if (!cancelled) timer = window.setTimeout(() => { void poll(); }, POLL_MS);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [hidden, laneId, pinKey, pinRef]);
+
+  if (!laneId || !running) return null;
+
+  const sendToPhone = async () => {
+    setSend({ kind: "sending" });
+    const key = previewKeyRef.current;
+    let result: AppleExpoSendToPhoneResult;
+    try {
+      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: previewIdRef.current }, pinRef.current);
+    } catch (error) {
+      captureError(error, { level: "warning", handled: true, fingerprint: ["apple", "expo-send-to-phone"] });
+      if (previewKeyRef.current === key) setSend({ kind: "refused", message: "Couldn't send it. Try again." });
+      return;
+    }
+    if (previewKeyRef.current !== key) return;
+    setSend(result.ready ? { kind: "sent" } : { kind: "refused", message: result.message ?? "Couldn't send it. Try again." });
+  };
+
+  const name = projectName ?? "This app";
+  const sentence = send.kind === "sent"
+    ? `Ready on your iPhone. Open ${BRAND.NAME} there and tap Open on this iPhone.`
+    : send.kind === "refused"
+      ? send.message
+      : `${name} is running. Send it to your iPhone for 4 hours.`;
+
+  return (
+    <div
+      data-apple-expo-phone=""
+      className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 font-sans text-xs text-fg"
+    >
+      <DeviceMobile size={16} weight="duotone" className="shrink-0 text-accent" aria-hidden />
+      <span className="min-w-0 flex-[1_1_14rem]" role="status" aria-live="polite">{sentence}</span>
+      <Button
+        variant={send.kind === "sent" ? "outline" : "primary"}
+        size="sm"
+        casing="sentence"
+        className="ml-auto min-h-8"
+        disabled={send.kind === "sending"}
+        onClick={() => { void sendToPhone(); }}
+      >
+        {send.kind === "sending" ? "Sending…" : send.kind === "sent" ? "Send again" : "Send to my iPhone"}
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * The same bar where there is no simulator pane to hold it: a Windows or Linux
+ * lane's iOS tool, where Metro still runs. Null with no machine to ask.
+ */
+export function LaneExpoPhoneBar({ laneId, runtimePin }: { laneId: string | null; runtimePin: OpenProjectBinding | null }) {
+  const pin = useDeviceMachinePin(runtimePin);
+  const pinRef = useRef<OpenProjectBinding | null>(pin);
+  pinRef.current = pin;
+  if (!pin || !laneId) return null;
+  return <AppleExpoPhoneBar laneId={laneId} pinRef={pinRef as MutableRefObject<OpenProjectBinding>} pinKey={pin.key} hidden={false} />;
+}

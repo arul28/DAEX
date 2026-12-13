@@ -57,6 +57,7 @@ import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { AndroidCloudComputerNotice, cloudComputerWithoutAndroid } from "../android/AndroidCloudComputerNotice";
 import { isCloudChatPin } from "../../state/cloudSavedChats";
+import { LaneExpoPhoneBar } from "../apple/AppleExpoPhoneBar";
 
 /** App Control loads when its tool is first opened; the chat pane shares the chunk. */
 const ChatAppControlPanel = lazy(() => import("../chat/ChatAppControlPanel")
@@ -285,7 +286,7 @@ function CloudAndroidMoveOffer({ pin, name }: { pin: OpenProjectBinding | null; 
 }
 
 /** The machines other than the chat's that can run `kind`, offline ones too, one press each. */
-function PickMachine({ kind, deviceChoice, runtimePin }: WorkToolPanelProps & { kind: DeviceKind }) {
+function PickMachine({ kind, deviceChoice, runtimePin, laneId }: WorkToolPanelProps & { kind: DeviceKind }) {
   const { choose } = deviceChoice;
   const able = deviceChoice.machines.filter((machine) => !machine.isChat && machineRunsKind(kind, machine));
   const onAdeCloud = chatCloudKind(deviceChoice.machines);
@@ -300,7 +301,10 @@ function PickMachine({ kind, deviceChoice, runtimePin }: WorkToolPanelProps & { 
       viewOnly={deviceChoice.viewOnly}
       onChoose={choose ? (machine) => choose(kind, machine) : null}
       note={note}
-      notice={kind === "android" && onAdeCloud === "linux" ? <CloudAndroidMoveOffer pin={runtimePin} name={chat?.name ?? null} /> : null}
+      notice={kind === "android" && onAdeCloud === "linux"
+        ? <CloudAndroidMoveOffer pin={runtimePin} name={chat?.name ?? null} />
+        // A lane with no simulator here can still run its Expo app's preview.
+        : kind === "ios" ? <LaneExpoPhoneBar laneId={laneId} runtimePin={runtimePin} /> : null}
     />
   );
 }
