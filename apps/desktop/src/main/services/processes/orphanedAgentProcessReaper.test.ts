@@ -27,12 +27,26 @@ describe("orphanedAgentProcessReaper", () => {
     ]);
   });
 
-  it("terminates each orphaned process group once", async () => {
+  it("filters by UID and detects Linux systemd --user subreaper orphans", () => {
+    const stdout = [
+      " 501 1842 1 1842 /lib/systemd/systemd --user",
+      " 501 19097 1842 19097 node /Users/arul/ADE/.ade/worktrees/lane/apps/desktop/node_modules/.bin/codex exec --experimental-json",
+      " 502 19098 1 19098 node /Users/other/ADE/.ade/worktrees/lane/apps/desktop/node_modules/.bin/codex exec --experimental-json",
+    ].join("\n");
+
+    expect(parseOrphanedAdeAgentProcesses(stdout, { currentUid: 501, includeUserSubreapers: true })).toEqual([
+      expect.objectContaining({ uid: 501, pid: 19097, ppid: 1842, pgid: 19097 }),
+    ]);
+  });
+
+  it("signals -pgid only for process-group leaders and falls back to pid for shared groups", async () => {
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     execFileMock.mockImplementation((_cmd, _args, _opts, cb) => {
       cb(null, {
         stdout: [
-          " 19097 1 15207 node /Users/arul/ADE/.ade/worktrees/lane/apps/desktop/node_modules/.bin/codex exec --experimental-json",
-          " 19121 1 15207 /Users/arul/ADE/.ade/worktrees/lane/apps/desktop/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex exec --experimental-json",
+          ` ${uid} 19097 1 15207 node /Users/arul/ADE/.ade/worktrees/lane/apps/desktop/node_modules/.bin/codex exec --experimental-json`,
+          ` ${uid} 19121 1 19121 /Users/arul/ADE/.ade/worktrees/lane/apps/desktop/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex exec --experimental-json`,
+          ` ${uid + 1} 19999 1 19999 node /Users/other/ADE/.ade/worktrees/lane/node_modules/.bin/codex exec`,
         ].join("\n"),
       });
     });
@@ -42,7 +56,8 @@ describe("orphanedAgentProcessReaper", () => {
     const recovered = await recoverOrphanedAdeAgentProcesses({ logger, processKill });
 
     expect(recovered).toHaveLength(2);
-    expect(processKill).toHaveBeenCalledTimes(1);
-    expect(processKill).toHaveBeenCalledWith(-15207, "SIGTERM");
+    expect(processKill).toHaveBeenCalledTimes(2);
+    expect(processKill).toHaveBeenCalledWith(19097, "SIGTERM");
+    expect(processKill).toHaveBeenCalledWith(-19121, "SIGTERM");
   });
 });

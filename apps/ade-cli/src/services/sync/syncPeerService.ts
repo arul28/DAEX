@@ -84,7 +84,45 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   let heartbeatIntervalMs = DEFAULT_PEER_HEARTBEAT_INTERVAL_MS;
   let connectionDraft: SyncDesktopConnectionDraft | null = null;
   let latestBrainStatus: SyncBrainStatusPayload | null = null;
-  let outboundLocalDbVersion = args.db.sync.getDbVersion();
+  // Persist the peer's outbound local db_version cursor in the local-only
+  // (non-CRR) `sync_peer_changeset_watermarks` table so saving it never
+  // advances `crsql_db_version` or emits a replicated changeset loop.
+  const OUTBOUND_WATERMARK_PEER_ID = "__local_outbound__";
+  const readPersistedOutboundLocalDbVersion = (): number | null => {
+    try {
+      const localSiteId = args.deviceRegistryService.getLocalSiteId();
+      if (!localSiteId) return null;
+      const row = args.db.get<{ db_version?: number }>(
+        "select db_version from sync_peer_changeset_watermarks where peer_device_id = ? and host_site_id = ?",
+        [OUTBOUND_WATERMARK_PEER_ID, localSiteId],
+      );
+      const version = Number(row?.db_version);
+      if (Number.isFinite(version) && version >= 0) {
+        return Math.min(Math.floor(version), args.db.sync.getDbVersion());
+      }
+    } catch {
+      // Fall back to current db_version when the local-only watermark table is unavailable.
+    }
+    return null;
+  };
+  const persistOutboundLocalDbVersion = (version: number): void => {
+    try {
+      const localSiteId = args.deviceRegistryService.getLocalSiteId();
+      if (!localSiteId) return;
+      const normalized = Math.max(0, Math.floor(version));
+      args.db.run(
+        `insert into sync_peer_changeset_watermarks (peer_device_id, host_site_id, db_version, updated_at)
+         values (?, ?, ?, ?)
+         on conflict(peer_device_id, host_site_id) do update set
+           db_version = excluded.db_version,
+           updated_at = excluded.updated_at`,
+        [OUTBOUND_WATERMARK_PEER_ID, localSiteId, normalized, nowIso()],
+      );
+    } catch {
+      // Best-effort persistence; in-memory cursor stays accurate for this process.
+    }
+  };
+  let outboundLocalDbVersion = readPersistedOutboundLocalDbVersion() ?? args.db.sync.getDbVersion();
   let latestRemoteDbVersion = 0;
   // Required by `SYNC_CHANGESET_ACK_WINDOW_CAPABILITY`: after a batch fails to
   // apply, reject subsequent pipelined batches past this cursor until the host
@@ -474,7 +512,10 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         const host = payload.host ?? payload.brain;
         negotiatedOutboundCompression = payload.compression?.codec === "deflate" ? "deflate" : null;
         changesetApplyBlockedCursor = null;
-        latestRemoteDbVersion = Math.max(0, Math.floor(payload.serverDbVersion ?? 0));
+        // Do NOT advance `latestRemoteDbVersion` to `payload.serverDbVersion`
+        // before catch-up `changeset_batch` frames are actually applied, and do
+        // NOT clamp `outboundLocalDbVersion` to `getDbVersion()` (which would
+        // silently drop local edits made while disconnected).
         status.state = "connected";
         status.connectedAt = nowIso();
         status.message = `Connected to host ${host.deviceName}.`;
@@ -482,10 +523,6 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         status.brainDeviceId = payload.brain.deviceId;
         status.hostDeviceId = host.deviceId;
         status.hostName = host.deviceName;
-        if (connectionDraft) {
-          connectionDraft.lastRemoteDbVersion = latestRemoteDbVersion;
-        }
-        outboundLocalDbVersion = Math.max(outboundLocalDbVersion, args.db.sync.getDbVersion());
         emitStatus();
         startRelay();
         scheduleHeartbeatFallback(payload.heartbeatIntervalMs);
@@ -566,16 +603,11 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         }
         if (payload.toDbVersion < pendingOutboundChangeset.payload.toDbVersion) break;
         const recoveryLevel = outboundChangesetRecoveryLevel;
-        const acknowledgedRemoteVersion = Math.max(
-          latestRemoteDbVersion,
-          pendingOutboundChangeset.payload.toDbVersion,
-          Math.floor(payload.toDbVersion ?? 0),
-        );
-        latestRemoteDbVersion = acknowledgedRemoteVersion;
-        if (connectionDraft) {
-          connectionDraft.lastRemoteDbVersion = acknowledgedRemoteVersion;
-        }
+        // `payload.toDbVersion` echoes this peer's LOCAL db_version, never the
+        // host's remote db_version — keep the two clocks strictly separate so
+        // outbound ACKs never corrupt `latestRemoteDbVersion`.
         outboundLocalDbVersion = Math.max(outboundLocalDbVersion, pendingOutboundChangeset.payload.toDbVersion);
+        persistOutboundLocalDbVersion(outboundLocalDbVersion);
         pendingOutboundChangeset = null;
         outboundChangesetRecoveryLevel = 0;
         outboundChangesetRecoveryNotBeforeMs = 0;
@@ -789,6 +821,7 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
       outboundChangesetRecoveryLevel = 0;
       outboundChangesetRecoveryNotBeforeMs = 0;
       outboundLocalDbVersion = args.db.sync.getDbVersion();
+      persistOutboundLocalDbVersion(outboundLocalDbVersion);
     },
 
     async executeRemoteCommand(action: SyncRemoteCommandAction | (string & {}), commandArgs: Record<string, unknown>): Promise<unknown> {

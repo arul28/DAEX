@@ -30,7 +30,7 @@ import type {
 import { createArtifactDisplayCopies, type ArtifactDisplayCopies } from "./artifactDisplayCopy";
 import { PROOF_LISTING_ARTIFACT_FILTER, SCENE_STILL_METADATA_KIND } from "../../../shared/types/computerUseArtifacts";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { normalizeComputerUseArtifactKind } from "../../../shared/proofArtifacts";
 import {
   PROOF_PROVENANCE_METADATA_KEYS,
@@ -196,14 +196,14 @@ function isDeniedArtifactSource(absolutePath: string, deniedRoots: string[]): bo
   const normalized = realpathOrSelf(path.resolve(absolutePath));
   return deniedRoots.some((root) => {
     const normalizedRoot = realpathOrSelf(path.resolve(root));
-    return normalized === normalizedRoot || normalized.startsWith(normalizedRoot + path.sep);
+    return isPathInside(normalized, normalizedRoot);
   });
 }
 
 /** Realpath when the path exists; the resolved input otherwise. */
 function realpathOrSelf(candidate: string): string {
   try {
-    return fs.realpathSync(candidate);
+    return fs.realpathSync.native(candidate);
   } catch {
     return candidate;
   }
@@ -1800,8 +1800,7 @@ export function createComputerUseArtifactBrokerService(args: {
               join terminal_sessions s on s.id = l2.owner_id
               where l2.artifact_id = a.id
                 and l2.owner_kind = 'chat_session'
-                and s.lane_id is not null
-                and s.lane_id <> ?
+                and (s.lane_id is null or s.lane_id <> ?)
             )
         `,
         [projectId, laneId, laneId, laneId],

@@ -106,6 +106,16 @@ export function createRuntimeEventSubscriptionRegistry() {
     return released;
   }
 
+  function cleanupAllRuntimeEventSubscriptions(
+    predicate?: (subscription: RuntimeEventWindowSubscription) => boolean,
+  ): number {
+    let released = 0;
+    for (const senderId of [...subscriptions.keys()]) {
+      released += cleanupRuntimeEventSubscriptions(senderId, predicate);
+    }
+    return released;
+  }
+
   function sweepRuntimeEventSubscriptions(): void {
     const now = Date.now();
     for (const [senderId, bySender] of [...subscriptions]) {
@@ -193,5 +203,6 @@ export function createRuntimeEventSubscriptionRegistry() {
     refreshRuntimeEventSubscription,
     removeRuntimeEventSubscription,
     cleanupRuntimeEventSubscriptions,
+    cleanupAllRuntimeEventSubscriptions,
   };
 }
