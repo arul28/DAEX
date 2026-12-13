@@ -8,7 +8,8 @@ import {
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
-  APPLE_PLAN_SPEND_CAP_QUESTION_ID,
+  APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
+  APPLE_PLAN_SPEND_CONFIRM_VALUE,
   MOBILE_PLAN_SCHEMA_VERSION,
   MOBILE_PLAN_VALIDITY_MS,
   type AppleHostReadiness,
@@ -29,16 +30,16 @@ import {
 } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
 import {
+  CARD_REQUEST_DEFAULT_TIMEOUT_MS,
   cardTimeoutMs,
   cardWasDeclined,
   firstAnswer,
-  joinInFlight,
   type CardRequestChatInput,
 } from "../chat/chatCardRequest";
 import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./applePlanAppDetect";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts } from "../adeCloud/cloudPhoneEligibility";
-import { APPDROP_TRANSPARENT_NOTICE, ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
+import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
 import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 
@@ -46,7 +47,6 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_SNAPSHOT_FRESH_MS = 30_000;
 const DEFAULT_SNAPSHOT_MAX_STALE_MS = 5 * 60_000;
-const DEFAULT_SPEND_CONSENT_TTL_MS = 30 * 24 * 60 * 60_000;
 
 export type RawPeerMacFact = {
   machineKey: string;
@@ -318,6 +318,11 @@ export function classifyMacReadiness(input: {
   };
 }
 
+/** A host name without its network suffix: "Mac.lan" -> "Mac". */
+function tidyHostName(name: string): string {
+  return name.trim().replace(/\.(?:local|lan|home|localdomain|internal)$/i, "");
+}
+
 export async function defaultProbeHost(input: {
   minXcodeVersion: string | null;
 }): Promise<RawHostProbeResult> {
@@ -329,7 +334,7 @@ export async function defaultProbeHost(input: {
         ? "linux"
         : "unknown";
   const isCloudHost = Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim() || process.env.DAEX_CLOUD_INSTANCE_ID?.trim());
-  const machineName = os.hostname() || null;
+  const machineName = tidyHostName(os.hostname()) || null;
 
   if (platform === "win32") {
     return {
@@ -350,7 +355,8 @@ export async function defaultProbeHost(input: {
     };
   }
 
-  const [devDirRes, verRes, sdkRes, runtimesRes] = await Promise.all([
+  const [computerNameRes, devDirRes, verRes, sdkRes, runtimesRes] = await Promise.all([
+    runQuick("scutil", ["--get", "ComputerName"], 2_000),
     runQuick("xcode-select", ["-p"]),
     runQuick("xcodebuild", ["-version"]),
     runQuick("xcrun", ["--sdk", "iphoneos", "--show-sdk-version"]),
@@ -392,7 +398,8 @@ export async function defaultProbeHost(input: {
     platform: "darwin",
     readiness: classified.readiness,
     isCloudHost,
-    machineName,
+    // The name the person gave this Mac ("Sam's MacBook Air"), not "Mac.lan".
+    machineName: (computerNameRes.ok ? computerNameRes.stdout.trim() : "") || machineName,
     xcodeVersion,
     iosSdkVersion,
     detail: classified.detail,
@@ -472,6 +479,12 @@ function capabilityCaveats(app: MobilePlanFacts["app"]): string[] {
     out.push("Dynamic app.config could not be verified. Confirm the bundle ID and native plugins before building.");
   }
   return out;
+}
+
+/** The app's folder name, never its bundle id: what a person calls it. */
+function appDisplayName(app: MobilePlanFacts["app"]): string {
+  const base = app.root ? path.basename(app.root) : "";
+  return base && base !== "." ? base : "your app";
 }
 
 function pathFlags(appPath: string | null | undefined): string[] {
@@ -655,20 +668,6 @@ function resolveFreeFallbackId(intent: MobilePlanIntent, options: readonly Mobil
   return freeOpt ? freeOpt.id : "stop";
 }
 
-function spendConsentAllowsOption(
-  option: MobilePlanOption,
-  spendConsent: MobilePlanFacts["spendConsent"],
-): boolean {
-  if (!option.cost.requiresSpendConsent) return true;
-  const neededResource = option.prefWrite?.spendResource
-    ?? (option.id === "cloud-iphone" ? "cloud_iphone" : option.id.startsWith("cloud-mac:") ? "cloud_mac" : null);
-  if (!neededResource) return false;
-  return spendConsent.active
-    && spendConsent.withinCap
-    && !spendConsent.expired
-    && spendConsent.resource === neededResource;
-}
-
 export function resolveMobilePlan(input: {
   intent: MobilePlanIntent;
   facts: MobilePlanFacts;
@@ -703,6 +702,7 @@ export function resolveMobilePlan(input: {
     supportsSpendConsent: boolean;
     block?: MobilePlan["block"];
     offlineFallbackNotice?: string | null;
+    cardNotice?: string | null;
   }): MobilePlan => {
     const finalFacts: MobilePlanFacts = draft.offlineFallbackNotice !== undefined
       ? {
@@ -766,6 +766,7 @@ export function resolveMobilePlan(input: {
       },
       block: draft.block ?? null,
       stale,
+      ...(draft.cardNotice !== undefined ? { cardNotice: draft.cardNotice } : {}),
     };
   };
 
@@ -790,7 +791,7 @@ export function resolveMobilePlan(input: {
     const options: MobilePlanOption[] = facts.app.candidateTargets.map((cand, idx) => ({
       id: `target:${cand.path}`,
       label: `${cand.name} · Free`,
-      subtitle: `${cand.path} (${cand.stack})`,
+      subtitle: cand.path,
       recommended: idx === 0,
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: [],
@@ -836,13 +837,23 @@ export function resolveMobilePlan(input: {
     const options: MobilePlanOption[] = [];
     if (intent === "test" && !facts.app.hasXCTestTarget) {
       const js = (facts.app.jsTestRunners ?? []).map((runner) => runner === "jest" ? "Jest" : "Vitest");
-      const message = "No XCTest target found." + (js.length ? ` This project uses ${js.join(" and ")} for JavaScript tests.` : "");
+      const expo = facts.app.stack === "expo-go-compatible" || facts.app.stack === "native-expo";
+      const onMac = facts.host.platform === "darwin";
+      const message = expo
+        ? (js.length ? `This Expo app tests with ${js.join(" and ")}, not Xcode.` : "This Expo app has no tests yet. Expo apps test with Jest, not Xcode.")
+        : "This app has no iOS test target yet.";
+      const nextSteps = expo
+        ? (js.length ? ["Run the project's test script (`npm test`)."]
+          : ["Add Jest with `npx expo install jest-expo jest -- --save-dev`, add `\"test\": \"jest\"` to package.json, then run `npm test`."])
+        : [
+            ...(js.length ? [`Run the project's ${js.join(" and ")} script (\`npm test\`) for its JavaScript tests.`] : []),
+            onMac
+              ? "Add a unit test target (File > New > Target > Unit Testing Bundle in Xcode, or a test target in project.yml), then plan again."
+              : `Add a test target in project.yml, then run the tests on a Mac or the ${BRAND.CLOUD_NAME} iPhone.`,
+          ];
       return finalize({
         mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
-        block: { code: "no_xctest_target", message, nextSteps: [
-          ...(js.length ? ["Run the project's JavaScript test script."] : []),
-          "Choose an app with an iOS unit or UI test target, or add one in Xcode.",
-        ] },
+        block: { code: "no_xctest_target", message, nextSteps },
       });
     }
     const platformFitsCloudIphone = cloudIphoneSupportsAppPlatform(facts.app);
@@ -956,6 +967,7 @@ export function resolveMobilePlan(input: {
           requiresSpendConsent: true,
         },
         caveats: cloudMac.sleeping ? [...capsCaveats, "This computer is asleep — waking bills hours while it runs."] : capsCaveats,
+        cardNote: cloudMac.sleeping ? "It's asleep. Waking it uses credits while it runs." : null,
         requires: [],
         steps: previewOrTestSteps({
           intent,
@@ -1022,26 +1034,23 @@ export function resolveMobilePlan(input: {
     if (savedPref) {
       const matched = findMatchingOption(options, savedPref.value);
       if (matched) {
-        if (spendConsentAllowsOption(matched, facts.spendConsent)) {
+        const ordered = [matched, ...options.filter((o) => o.id !== matched.id)].map((o, idx) => ({ ...o, recommended: idx === 0 }));
+        if (!matched.cost.requiresSpendConsent) {
           return finalize({
             mode: "auto",
-            why: `Using your saved choice: ${matched.label}.`,
-            options: [matched, ...options.filter((o) => o.id !== matched.id)].map((o, idx) => ({ ...o, recommended: idx === 0 })),
+            why: `Using your saved choice: ${matched.label.split(" · ")[0]}.`,
+            options: ordered,
             chosen: { optionId: matched.id, source: "saved-pref" },
             rememberSlot: "sim_target",
-            supportsSpendConsent: matched.cost.requiresSpendConsent,
+            supportsSpendConsent: false,
           });
         }
-        // Saved credit option lacks active/within-cap spend consent -> ALWAYS ask!
-        const consentWhy = facts.spendConsent.expired
-          ? `Your saved credit permission expired — confirm before starting ${matched.label.split(" · ")[0]}.`
-          : !facts.spendConsent.withinCap && facts.spendConsent.capMinutesPerDay
-            ? `Today's ${facts.spendConsent.capMinutesPerDay}-minute credit cap was reached — confirm before using more credits.`
-            : `Confirm before spending credits on ${matched.label.split(" · ")[0]}.`;
+        // A saved credit option is preselected, never started on its own:
+        // every run that spends credits asks first.
         return finalize({
           mode: "ask",
-          why: consentWhy,
-          options: [matched, ...options.filter((o) => o.id !== matched.id)].map((o, idx) => ({ ...o, recommended: idx === 0 })),
+          why: `Confirm before spending credits on ${matched.label.split(" · ")[0]}.`,
+          options: ordered,
           rememberSlot: "sim_target",
           supportsSpendConsent: true,
         });
@@ -1108,7 +1117,7 @@ export function resolveMobilePlan(input: {
     if (onlineFreePeers.length > 1) {
       return finalize({
         mode: "ask",
-        why: "Choose which Mac should run the iPhone Simulator.",
+        why: "Choose where to preview your app.",
         options,
         rememberSlot: "sim_target",
         supportsSpendConsent: options.some((o) => o.cost.requiresSpendConsent),
@@ -1125,7 +1134,7 @@ export function resolveMobilePlan(input: {
     });
   }
 
-  // A physical install, a Metro relay, an unsigned upload and TestFlight are
+  // A phone install, an Expo Go preview, an install link and TestFlight are
   // different actions. None inherits a simulator selection as its destination.
   if (intent === "my-iphone" || intent === "share") {
     const options: MobilePlanOption[] = [];
@@ -1134,43 +1143,63 @@ export function resolveMobilePlan(input: {
     const free = { kind: "free" as const, label: "$0", requiresSpendConsent: false };
     const localFlags = [...laneFlags(laneId), ...pathFlags(explicitSubpath)];
     const notices: string[] = [];
+    // The same notes for the person: no commands, package names or paths.
+    const personNotices: string[] = [];
     const app = facts.app;
     const iosApp = app.stack !== "other" && cloudIphoneSupportsAppPlatform(app);
     const compatibility = app.expoGoPhysical;
-    if (iosApp && compatibility) {
-      if (compatibility.compatible && !compatibility.offline && !laneId) {
-        notices.push("Expo Go phone previews require a lane-owned Metro server. Plan again with --lane <id>.");
-      } else if (compatibility.compatible && !compatibility.offline) {
+    // Expo Go previews and install links run from a lane's copy of the app.
+    // Without one their steps would fail, so they are not offered.
+    const laneOnly = !laneId && iosApp;
+    if (laneOnly) {
+      notices.push("Phone previews and install links run in a lane. Ask your agent to open a lane for this app, then try again.");
+      personNotices.push("Phone previews and install links run in a lane. Ask your agent to open a lane for this app, then try again.");
+    }
+    if (iosApp && compatibility && !laneOnly) {
+      if (compatibility.compatible && !compatibility.offline) {
         const metroOnly = facts.host.platform === "darwin" && !localReady;
         options.push({
           id: "expo-go-phone",
           label: "Open in Expo Go · $0",
-          subtitle: "Publish a temporary Metro relay and tap Open in Expo Go in DAEX Mobile.",
-          cost: free, recommended: true, publishes: true,
-          requires: ["App Store Expo Go, DAEX Mobile and Relay enabled"],
-          caveats: ["Keep Metro running. Anyone with the relay link can reach this preview. Keep the link private."],
+          subtitle: phone
+            ? "Needs the Expo Go app on the iPhone. With DAEX Mobile it opens in one tap."
+            : "Only people with Expo Go and DAEX Mobile can open it.",
+          cost: free, recommended: phone, publishes: true,
+          requires: [],
+          caveats: ["Keep the preview running while it's open. Anyone with the link can open it, so keep it private."],
+          cardNote: "Keep the preview running while it's open. Anyone with the link can open it.",
           steps: [{
-            label: "Start the phone preview and confirm the relay is ready",
+            label: "Start the phone preview and confirm it's ready",
             argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
           }],
           prefWrite: { slot, value: "expo-go-phone", label: "Expo Go" },
         });
       } else {
         const reason = compatibility.offline
-          ? "Offline. Could not verify the current App Store Expo Go SDK."
+          ? "Couldn't check the Expo Go version (offline)."
           : compatibility.reason;
-        const upgrade = compatibility.appStoreSdk && compatibility.projectSdk && compatibility.appStoreSdk > compatibility.projectSdk
-          ? " Or use the expo-upgrade skill to update the project." : "";
-        notices.push(`${reason} Use a development build or AppDrop.${upgrade}`);
+        notices.push(`${reason} Create an install link instead.`);
+        personNotices.push(compatibility.offline
+          ? "Couldn't check the Expo Go version. Create an install link instead."
+          : "This app can't open in the App Store version of Expo Go. Create an install link instead.");
       }
     }
 
     // Direct installation requires a generated container. The AppDrop
     // builders on both Mac and cloud can generate it from project.yml.
-    if (phone && xcodeGen) notices.push("Generate the Xcode project before installing directly on an iPhone.");
+    if (phone && xcodeGen) {
+      notices.push("Generate the Xcode project before installing directly on an iPhone.");
+      personNotices.push("This app's Xcode project has to be made before it can install straight onto an iPhone.");
+    }
     if (phone && iosApp && !xcodeGen) {
-      if (facts.physicalIphone.hint && facts.host.platform === "darwin") notices.push(facts.physicalIphone.hint);
-      if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) notices.push(facts.host.detail);
+      if (facts.physicalIphone.hint && facts.host.platform === "darwin") {
+        notices.push(facts.physicalIphone.hint);
+        personNotices.push("To install straight onto an iPhone, plug it into this Mac or keep it on the same Wi-Fi, unlocked.");
+      }
+      if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) {
+        notices.push(facts.host.detail);
+        personNotices.push("This Mac isn't set up to build iPhone apps yet.");
+      }
       const ready = canArchive ? facts.physicalIphone.devices.filter(isPhoneReady) : [];
       for (const device of ready) {
         const transport = device.transport === "wifi" ? "Wi-Fi" : "USB";
@@ -1178,9 +1207,9 @@ export function resolveMobilePlan(input: {
         // when a second phone connects between planning and installation.
         options.push({
           id: `physical-iphone:${device.udid}`, label: `Run on ${device.name} · $0`,
-          subtitle: `Direct development build over ${transport}${device.osVersion ? ` · iOS ${device.osVersion}` : ""}`,
+          subtitle: `Installs over ${transport}${device.osVersion ? ` · iOS ${device.osVersion}` : ""}`,
           recommended: device.udid === facts.physicalIphone.savedUdid, cost: free,
-          caveats: capsCaveats, requires: ["Unlocked, trusted iPhone and Xcode signing"],
+          caveats: capsCaveats, requires: ["Keep the iPhone unlocked and trusted"],
           steps: [{
             label: `Build, install and run on ${device.name}`,
             argv: ["daex", "apple", "run", "--on", device.udid, "--no-save", ...localFlags, "--text"],
@@ -1188,31 +1217,41 @@ export function resolveMobilePlan(input: {
           prefWrite: { slot: "physical_iphone_udid", value: device.udid, label: device.name },
         });
       }
+      // Every paired phone is named, ready or not, so none looks missing.
+      const waiting = facts.physicalIphone.devices.filter((device) => !ready.includes(device));
+      if (waiting.length) {
+        const line = `Not reachable right now: ${waiting.map((device) => device.name).join(", ")}. Unlock ${waiting.length > 1 ? "them" : "it"} and keep ${waiting.length > 1 ? "them" : "it"} on the same Wi-Fi or plugged in.`;
+        personNotices.push(line);
+        notices.push(`Not reachable right now: ${waiting.map((device) => device.name).join(", ")}. Unlock ${waiting.length > 1 ? "them" : "it"} and keep ${waiting.length > 1 ? "them" : "it"} on the same Wi-Fi or plugged in.`);
+      }
     }
 
     const cloudUnsigned = input.eligibility?.capabilities.unsignedIpa.eligible ?? facts.cloudIphone.available;
     // A share preview runs here. A peer-only upload could not verify its
     // builder or saved link before publishing, so never advertise one.
-    if (iosApp && (canArchive || cloudUnsigned)) {
+    if (iosApp && !laneOnly && (canArchive || cloudUnsigned)) {
       const upload = ["daex", "apple", "share", ...localFlags, ...(canArchive ? [] : ["--cloud"])];
       const warnings = (Object.keys(app.capabilities) as Array<keyof typeof app.capabilities>)
         .filter((key) => app.capabilities[key]).map((key) => ENTITLEMENT_WARNING_TEMPLATES[key].detail);
       const caveats = [
-        APPDROP_TRANSPARENT_NOTICE,
-        "The unsigned IPA goes to Expo’s AppDrop. Anyone with the link can install it. An existing link may be updated unless you choose --new.",
-        ...(!canArchive ? ["The cloud runner receives this checkout to build the IPA. No cloud phone minutes are used."] : []),
+        "Anyone with the link can install the app, so share it only with people you trust. Sharing again updates the same link.",
+        "The first install walks each person through a one-time setup on their iPhone.",
+        ...(!canArchive ? [`${BRAND.CLOUD_NAME} builds the app from this checkout. No cloud iPhone time is used.`] : []),
         ...warnings,
       ];
       options.push({
-        id: "appdrop", label: "Share with AppDrop · $0",
-        subtitle: `Build ${canArchive ? "on this Mac" : "in DAEX Cloud"} and upload to AppDrop.`,
-        cost: free, recommended: false, publishes: true,
-        caveats, requires: ["Approve the upload after reviewing setup and signing restrictions"],
+        id: "appdrop", label: "Create an install link · $0",
+        subtitle: phone
+          ? `Builds ${canArchive ? "on this Mac" : `in ${BRAND.CLOUD_NAME}`} and makes a link to open on the iPhone.`
+          : "Works for anyone with an iPhone. No extra apps needed to start.",
+        cost: free, recommended: !phone, publishes: true,
+        caveats, requires: [],
+        cardNote: "Anyone with the link can install it. Sharing again updates the same link.",
         steps: [
-          { label: "Review the build and signing warnings before publishing", argv: [...upload, "--dry-run", "--text"] },
-          { label: "Only after approval, upload to AppDrop", argv: [...upload, "--text"] },
+          { label: "Check the build before anything is published", argv: [...upload, "--dry-run", "--text"] },
+          { label: "Only after the person approves, create the link", argv: [...upload, "--text"] },
         ],
-        prefWrite: { slot, value: "appdrop", label: "AppDrop" },
+        prefWrite: { slot, value: "appdrop", label: "Install link" },
       });
     }
 
@@ -1221,10 +1260,10 @@ export function resolveMobilePlan(input: {
       if (shipping.options.some((option) => option.publishes)) {
         options.push({
           id: phone ? "testflight-my-iphone" : "share-testflight",
-          label: "Distribute via TestFlight",
-          subtitle: "Choose the signing team and upload destination in the release plan.",
+          label: "Send with TestFlight",
+          subtitle: "Testers get it from Apple's TestFlight app. You pick the team before anything uploads.",
           cost: free, recommended: false, publishes: true, caveats: capsCaveats,
-          requires: ["Apple Developer membership and upload approval"],
+          requires: ["Paid Apple Developer membership"],
           steps: [{ label: "Review the TestFlight upload", argv: ["daex", "apple", "plan", "ship", ...localFlags, "--ask"] }],
           prefWrite: { slot, value: "testflight", label: "TestFlight" },
         });
@@ -1242,33 +1281,49 @@ export function resolveMobilePlan(input: {
         const peer = route.id.startsWith("peer-mac:");
         const target = cloud ? ["--machine", "cloud"] : peer ? ["--machine", route.id.slice("peer-mac:".length)] : localSimulatorFlags(laneId);
         const cli = peer || cloud ? peerCli : ["daex"];
-        const caption = app.bundleIdentifier || "App preview";
+        const caption = `${appDisplayName(app)} preview`;
         const destination = route.label.split(" · ")[0];
         options.push({
           id: cloud ? "share-static-proof-cloud" : "share-static-proof",
           label: `Screenshot on ${destination} · ${route.cost.label}`,
-          subtitle: "Launch the selected app and verify its screen before capturing proof.",
+          subtitle: "Opens the app and takes a picture of the screen to share.",
           cost: route.cost, recommended: false, caveats: [
             "Stop if launch fails or the snapshot does not show the expected app and screen. Return the capture’s proof ID.",
             ...(cloud ? ["Stop only the cloud phone you started, on the same slot."] : []),
           ],
-          requires: ["Verify the foreground app and requested screen"],
+          requires: [],
           steps: [
             ...route.steps,
-            { label: `Confirm ${caption} is in front and the expected screen is visible, otherwise stop`, argv: [...cli, "apple", "snapshot", ...target, "--text"] },
+            { label: `Confirm ${appDisplayName(app)} is in front and the expected screen is visible, otherwise stop`, argv: [...cli, "apple", "snapshot", ...target, "--text"] },
             { label: "Capture the verified screen and return its proof ID", argv: [...cli, "apple", cloud || peer ? "screenshot" : "proof", ...target, ...(peer ? [] : ["--caption", caption]), "--json"] },
           ],
-          prefWrite: { slot, value: cloud ? "static-proof-cloud" : "static-proof", label: "Static proof", spendResource: cloud ? "cloud_iphone" : null },
+          prefWrite: { slot, value: cloud ? "static-proof-cloud" : "static-proof", label: "Screenshot", spendResource: cloud ? "cloud_iphone" : null },
         });
       }
     }
 
+    // A phone that was asleep or out of reach a moment ago may be ready now.
+    if (phone && iosApp) {
+      options.push({
+        id: "check-again", label: "Check again · $0",
+        subtitle: "Look for iPhones again after unlocking or plugging one in.",
+        cost: free, recommended: false, caveats: [], requires: [],
+        steps: [{ label: "Look for iPhones again", argv: ["daex", "apple", "plan", "my-iphone", ...localFlags, "--ask"] }],
+      });
+    }
+
+    // An install link works for anyone with an iPhone; Expo Go needs apps a
+    // friend may not have. Sharing leads with the link.
+    if (!phone) options.sort((a, b) => Number(b.id === "appdrop") - Number(a.id === "appdrop"));
     const saved = facts.preferences.resolved[slot];
     const preferred = (phone && facts.physicalIphone.savedUdid
       ? options.find((o) => o.id === `physical-iphone:${facts.physicalIphone.savedUdid}`) : null)
       ?? (saved ? findMatchingOption(options, saved.value) : null);
-    const question = phone ? "How would you like to run this app on your iPhone?" : "How would you like to share this app?";
-    const unavailable = "No compatible delivery target is available. Check the app folder, connect an iPhone to a Mac, or check DAEX Cloud access.";
+    const question = QUESTION_TITLE_BY_INTENT[intent];
+    const unavailable = "Nothing can deliver this app right now. Check the app folder, connect an iPhone to a Mac, or check your DAEX Cloud plan.";
+    // "Check again" alone delivers nothing: without another option it blocks.
+    const delivering = options.filter((o) => o.id !== "check-again");
+    if (!delivering.length) options.length = 0;
     return finalize({
       mode: options.length ? "ask" : "block",
       why: [...notices, options.length ? question : unavailable].join(" "),
@@ -1276,6 +1331,7 @@ export function resolveMobilePlan(input: {
       rememberSlot: slot,
       supportsSpendConsent: options.some((option) => option.cost.requiresSpendConsent),
       block: options.length ? null : { code: "no_delivery_target", message: unavailable, nextSteps: notices },
+      cardNotice: personNotices.length ? personNotices.join(" ") : null,
     });
   }
 
@@ -1296,10 +1352,16 @@ export function resolveMobilePlan(input: {
   }
 
   if (!facts.asc.connected) {
+    // Everything a first upload needs, so a first-timer sees the whole list.
+    const checklist = [
+      "A paid Apple Developer membership (developer.apple.com, $99 a year).",
+      "App Store Connect connected to DAEX.",
+      "A 1024×1024 app icon and the export compliance setting (DAEX checks both before uploading).",
+    ];
     const connectOpt: MobilePlanOption = {
       id: "connect-asc",
       label: "Connect App Store Connect · Free",
-      subtitle: "1-click Apple ID sign-in or .p8 key in your encrypted DAEX vault",
+      subtitle: "Sign in with your Apple ID. Needs a paid Apple Developer membership.",
       recommended: true,
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: [],
@@ -1311,7 +1373,7 @@ export function resolveMobilePlan(input: {
     };
     return finalize({
       mode: facts.surface.interactive ? "ask" : "block",
-      why: "Connect App Store Connect first before shipping a build.",
+      why: `Before uploading to TestFlight you need: ${checklist.join(" ")}`,
       options: [connectOpt],
       rememberSlot: null,
       supportsSpendConsent: false,
@@ -1320,7 +1382,10 @@ export function resolveMobilePlan(input: {
         : {
             code: "asc_not_connected",
             message: "App Store Connect is not connected yet.",
-            nextSteps: ["Run `daex integrations connect appstore --reason \"Ship build to TestFlight\"`."],
+            nextSteps: [
+              ...checklist,
+              "Run `daex integrations connect appstore --reason \"Ship build to TestFlight\"`.",
+            ],
           },
     });
   }
@@ -1340,8 +1405,13 @@ export function resolveMobilePlan(input: {
   }
   // Carry a one-time issuer choice in the actual release, never in an
   // unrelated ASC listing. Only a Mac can select a non-default issuer.
+  // A team's name only when it is that team's: never the default's name on
+  // another team's upload.
   const choices = multiple ? teams : [{ id: selected, name: teams.find((team) => team.id === selected)?.name
-    ?? facts.asc.boundTeamName ?? facts.asc.defaultTeamName }];
+    ?? (selected && selected === facts.asc.boundTeamId ? facts.asc.boundTeamName : null)
+    ?? (selected && selected === facts.asc.defaultTeamId ? facts.asc.defaultTeamName : null) }];
+  const nameCounts = new Map<string, number>();
+  for (const team of choices) if (team.name) nameCounts.set(team.name, (nameCounts.get(team.name) ?? 0) + 1);
   const shipOptions: MobilePlanOption[] = [];
   const cloudBuilder = (input.eligibility?.capabilities.signedRelease.eligible ?? facts.cloudIphone.kindB === "ok")
     && cloudIphoneSupportsAppPlatform(facts.app);
@@ -1358,7 +1428,10 @@ export function resolveMobilePlan(input: {
   const cloudNote = "Cloud release uploads the checkout and signs only with the default App Store Connect team in the account vault.";
   for (const team of choices) {
     const cloudAllowed = facts.asc.storage !== "device" && team.id && team.id === facts.asc.defaultTeamId;
-    const teamLabel = team.name || team.id || "App Store Connect";
+    // Two teams with one name stay apart by their id.
+    const teamLabel = team.name
+      ? ((nameCounts.get(team.name) ?? 0) > 1 && team.id ? `${team.name} (${team.id})` : team.name)
+      : team.id ? `team ${team.id}` : "your App Store Connect team";
     for (const destination of destinations) {
       const { machine, name } = destination;
       const cloud = destination.id === "release-cloud";
@@ -1370,8 +1443,11 @@ export function resolveMobilePlan(input: {
       ];
       shipOptions.push({
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
-        label: `Upload on ${name} · ${teamLabel}`,
-        subtitle: cloud ? cloudNote : `Archive, sign and upload to TestFlight with ${teamLabel}.`,
+        // (A single team's id stays the destination's, so a saved release host matches; its argv
+        // carries --team, and a late answer is refused when that argv changed.)
+        // The team stays in the title: two teams on one Mac must not read alike.
+        label: `Upload with ${teamLabel} on ${name} · ${cloud ? "Included on plan" : "Free"}`,
+        subtitle: cloud ? `Builds in ${BRAND.CLOUD_NAME} and uploads with your default team.` : `Builds, signs and uploads to TestFlight with ${teamLabel}.`,
         recommended: !multiple && shipOptions.length === 0,
         cost: { kind: "free", label: cloud ? "Included on plan" : "Free", requiresSpendConsent: false },
         publishes: true,
@@ -1418,8 +1494,8 @@ export function resolveMobilePlan(input: {
 
 const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   preview: "Where should I run the iPhone Simulator?",
-  "my-iphone": "How would you like to run this on your iPhone?",
-  share: "How would you like to share this build?",
+  "my-iphone": "How would you like to run this app on your iPhone?",
+  share: "How would you like to share this app?",
   ship: "Where should I build and upload this release?",
   test: "Where should I run the iOS tests?",
 };
@@ -1431,8 +1507,10 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
       ? "Which team and Mac or cloud builder should upload this app?"
       : QUESTION_TITLE_BY_INTENT[plan.intent];
 
+  // The why may end with the question itself; the card shows that once.
+  const why = plan.why.endsWith(question) ? plan.why.slice(0, -question.length).trim() : plan.why;
   const notice = plan.facts.preferences.offlineFallbackNotice
-    ?? (plan.mode === "ask" && plan.why && plan.why !== question ? plan.why : null);
+    ?? (plan.cardNotice !== undefined ? plan.cardNotice : plan.mode === "ask" && why && why !== question ? why : null);
 
   return {
     v: 1,
@@ -1443,7 +1521,7 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     options: plan.options.map((opt) => ({
       id: opt.id,
       label: opt.label,
-      subtitle: [opt.subtitle, ...opt.caveats, ...opt.requires].join(" "),
+      subtitle: [opt.subtitle, opt.cardNote].filter(Boolean).join(" "),
       costKind: opt.cost.kind,
       costBadge: opt.cost.label,
       recommended: opt.recommended,
@@ -1499,7 +1577,35 @@ type TargetedMobilePlan = MobilePlan & {
   target: { machine: string; laneId: string | null; projectRoot: string; appRoot: string | null };
 };
 
-const inFlightPlanAsks = new Map<string, Promise<TargetedMobilePlan>>();
+/** How long `--ask` waits for a pick when the caller names no wait: inside an agent's tool timeout. */
+export const APPLE_PLAN_DEFAULT_ASK_WAIT_MS = 5 * 60_000;
+/** A settled answer nobody read yet is kept this long for the same command run again. */
+const APPLE_PLAN_ANSWER_KEEP_MS = 30 * 60_000;
+
+type OpenPlanAsk = {
+  result: Promise<TargetedMobilePlan>;
+  answerableUntil: number;
+  settledAt: number | null;
+  /** The answer was handed to a run already. */
+  consumed: boolean;
+};
+
+/**
+ * The same choice at the same price with the same steps (the team, app and
+ * machine are in the argv). Not the id: remembering a team drops its
+ * `:team:` suffix while the upload stays the same.
+ */
+function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
+  return a.label === b.label
+    && a.cost.kind === b.cost.kind
+    && a.cost.requiresSpendConsent === b.cost.requiresSpendConsent
+    && (a.cost.ratePerMin ?? null) === (b.cost.ratePerMin ?? null)
+    && a.cost.label === b.cost.label
+    && JSON.stringify(a.steps.map((step) => step.argv)) === JSON.stringify(b.steps.map((step) => step.argv));
+}
+
+/** One open card per chat, lane, intent and app: a re-run joins it and reads its answer. */
+const openPlanAsks = new Map<string, OpenPlanAsk>();
 
 export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const now = deps.now ?? (() => new Date());
@@ -1663,7 +1769,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         isCloudHost: hostRaw.isCloudHost === true,
         asleepCloudLinux: hostRaw.asleepCloudLinux === true,
         machineKey: hostRaw.machineKey ?? null,
-        machineName: hostRaw.machineName ?? os.hostname(),
+        machineName: hostRaw.machineName ?? (tidyHostName(os.hostname()) || null),
         xcodeVersion: hostRaw.xcodeVersion ?? null,
         iosSdkVersion: hostRaw.iosSdkVersion ?? null,
         hasLaneSimulator: hostRaw.hasLaneSimulator === true,
@@ -1760,184 +1866,258 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       return resolved;
     }
 
-    // Post the user-only non-technical question card & await human's pick
-    const askKey = `${deps.projectId}\u0000${laneId ?? ""}\u0000${chatSessionId}\u0000${resolved.planId}`;
-    return await joinInFlight(inFlightPlanAsks, askKey, async () => {
-      const card = buildApplePlanCardMetadata(resolved);
-      let pickedOption: MobilePlanOption | null = null;
-      let remembered = false;
-      let spendConsentGranted = false;
-      const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
-
-      const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
-        {
-          id: APPLE_PLAN_OPTION_QUESTION_ID,
-          header: "Apple target",
-          question: card.notice ? `${card.question} (${card.notice})` : card.question,
-          allowsFreeform: false,
-          options: card.options.map((opt) => ({
-            label: opt.label,
-            value: opt.id,
-            description: opt.subtitle,
-            recommended: opt.recommended,
-          })),
-        },
-        ...(card.canRemember
-          ? [{
-              id: APPLE_PLAN_REMEMBER_QUESTION_ID,
-              header: "Remember",
-              question: card.rememberScopeLabel,
-              allowsFreeform: false,
-              options: [
-                {
-                  label: card.rememberScopeLabel,
-                  value: resolved.remember.defaultScope,
-                  recommended: false,
-                },
-                { label: "Just this once", value: "once", recommended: true },
-              ],
-            }]
-          : []),
-        ...(hasAnySpendOption
-          ? [{
-              id: APPLE_PLAN_SPEND_CAP_QUESTION_ID,
-              header: "Daily credit cap",
-              question: "Daily cap if remembering a cloud option",
-              allowsFreeform: false,
-              options: [
-                { label: "15 min/day", value: "15" },
-                { label: "30 min/day", value: "30" },
-                { label: "60 min/day", value: "60", recommended: true },
-                { label: "120 min/day", value: "120" },
-              ],
-            }]
-          : []),
-      ];
-
-      const beforeAccept = async (answers: Record<string, string[]>): Promise<void> => {
-        if (now().getTime() > Date.parse(resolved.validUntil)) {
-          throw new Error("This plan expired while waiting for an answer. Run `daex apple plan` again.");
-        }
-
-        const chosenId = firstAnswer(answers, APPLE_PLAN_OPTION_QUESTION_ID).trim();
-        const found = resolved.options.find((o) => o.id === chosenId) ?? null;
-        if (!found) {
-          throw new Error("Pick one of the listed options to continue.");
-        }
-
-        // Re-verify Cloud iPhone is not under an active human hold right before accepting!
-        if (found.id === "cloud-iphone" || found.id === "share-static-proof-cloud") {
-          const liveHold = deps.hasHumanCloudPhoneHold?.({ chatSessionId, laneId }) === true;
-          if (liveHold) {
-            throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
-          }
-          if (deps.probeCloudIphone) {
-            const liveCloud = await deps.probeCloudIphone({ chatSessionId, laneId }).catch(() => null);
-            if (liveCloud?.humanHoldActive) {
-              throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
-            }
-            if (!liveCloud?.available || liveCloud.kindA !== "ok") {
-              throw new Error(`The ${BRAND.CLOUD_NAME} iPhone is no longer available right now.`);
-            }
-          }
-        }
-
-        pickedOption = found;
-
-        const rememberAnswer = firstAnswer(answers, APPLE_PLAN_REMEMBER_QUESTION_ID).trim().toLowerCase();
-        const wantsRemember = rememberAnswer === "lane" || rememberAnswer === "project" || rememberAnswer === "yes";
-        const targetScopeLaneId = rememberAnswer === "project" || !laneId ? null : laneId;
-
-        if (wantsRemember && found.prefWrite) {
-          deps.prefs.setPreference(
-            {
-              projectId: deps.projectId,
-              laneId: targetScopeLaneId,
-              slot: found.prefWrite.slot,
-              value: found.prefWrite.value,
-              label: found.prefWrite.label ?? null,
-            },
-            { writer: "plan-ask-card" },
-          );
-          remembered = true;
-        }
-
-        // Only persist durable spend consent when the person chose to remember!
-        // "Just this once" authorizes this single plan answer only — never 30 days of auto-spend.
-        if (wantsRemember && found.cost.requiresSpendConsent && found.prefWrite?.spendResource) {
-          const capRaw = Number.parseInt(firstAnswer(answers, APPLE_PLAN_SPEND_CAP_QUESTION_ID), 10);
-          const capMinutesPerDay = Number.isFinite(capRaw) && capRaw >= 1
-            ? capRaw
-            : APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY;
-          deps.prefs.setSpendConsent(
-            {
-              projectId: deps.projectId,
-              laneId: targetScopeLaneId,
-              resource: found.prefWrite.spendResource,
-              capMinutesPerDay,
-              expiresAt: new Date(now().getTime() + DEFAULT_SPEND_CONSENT_TTL_MS).toISOString(),
-            },
-            { writer: "plan-ask-card" },
-          );
-          spendConsentGranted = true;
-        }
-
-        // Only update the persistent chat device override when the person chose to remember.
-        if (wantsRemember && found.prefWrite?.slot === "sim_target" && deps.setChatIosOverride) {
-          if (found.id === "cloud-iphone") {
-            await deps.setChatIosOverride(chatSessionId, { kind: "cloud" });
-          } else if (found.id === "local-mac") {
-            await deps.setChatIosOverride(chatSessionId, { kind: "here" });
-          } else {
-            const machineKey = found.id.replace(/^(?:peer-mac|cloud-mac):/, "");
-            const machineName = found.prefWrite.label?.trim() || machineKey;
-            await deps.setChatIosOverride(chatSessionId, { kind: "machine", machineKey, machineName });
-          }
-        }
+    // Post the user-only question card. The card outlives this call's wait:
+    // a person who answers later is read by the same command run again.
+    const appKey = appFact.root ?? explicitSubpath ?? "";
+    const askKey = [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000");
+    const nowMs = now().getTime();
+    for (const [key, entry] of openPlanAsks) {
+      if (entry.settledAt != null && nowMs - entry.settledAt > APPLE_PLAN_ANSWER_KEEP_MS) openPlanAsks.delete(key);
+    }
+    const waitMs = Math.min(Math.max(1_000, Math.floor(rawArgs.timeoutMs ?? APPLE_PLAN_DEFAULT_ASK_WAIT_MS)), 2 * 60 * 60_000);
+    let ask = openPlanAsks.get(askKey);
+    if (!ask) {
+      const lifetimeMs = cardTimeoutMs({ timeoutMs: Math.max(waitMs, CARD_REQUEST_DEFAULT_TIMEOUT_MS) });
+      const created: OpenPlanAsk = {
+        answerableUntil: nowMs + lifetimeMs,
+        settledAt: null,
+        consumed: false,
+        result: askPerson(resolved, rawArgs, { laneId, chatSessionId, lifetimeMs }),
       };
-
-      // Cap the open question card timeout to the plan's validity window so a card never
-      // stays open after `resolved.validUntil` has already expired and stopped accepting answers.
-      const remainingPlanTtlMs = Math.max(5_000, Date.parse(resolved.validUntil) - now().getTime());
-      const effectiveTimeoutMs = Math.min(cardTimeoutMs(rawArgs as Record<string, unknown>), remainingPlanTtlMs);
-
-      const response = await deps.requestChatInput!({
-        chatSessionId,
-        title: card.question,
-        body: card.notice ?? resolved.why,
-        timeoutMs: effectiveTimeoutMs,
-        allowsFreeform: false,
-        eventDescription: card.question,
-        providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: card },
-        questions,
-        beforeAccept,
-      });
-
-      if (response.timedOut) {
-        return {
-          ...resolved,
-          chosen: { optionId: "stop", source: "headless-fallback", declined: true },
-        };
-      }
-
-      if (cardWasDeclined(response) || !pickedOption) {
-        return {
-          ...resolved,
-          chosen: { optionId: "stop", source: "user-card", declined: true },
-        };
-      }
-
-      const finalChoice: MobilePlanOption = pickedOption;
+      const evict = () => { if (openPlanAsks.get(askKey) === created) openPlanAsks.delete(askKey); };
+      // A failed ask, a card that closed unanswered and a card refreshed
+      // after its options expired leave nothing to read: the next run asks again.
+      void created.result.then((settled) => {
+        created.settledAt = now().getTime();
+        if (settled.answerWait?.state === "closed") evict();
+      }, evict);
+      openPlanAsks.set(askKey, created);
+      ask = created;
+    }
+    const current = ask;
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    // A wait that covers the card's whole life reads the card's own end.
+    const answered = nowMs + waitMs >= current.answerableUntil
+      ? await current.result
+      : await Promise.race([
+        current.result,
+        new Promise<null>((resolve) => { waitTimer = setTimeout(() => resolve(null), waitMs); }),
+      ]).finally(() => { if (waitTimer) clearTimeout(waitTimer); });
+    if (!answered) {
+      const until = new Date(current.answerableUntil).toISOString();
       return {
         ...resolved,
-        chosen: {
-          optionId: finalChoice.id,
-          source: "user-card",
-          remembered,
-          spendConsentGranted,
+        chosen: null,
+        answerWait: {
+          state: "waiting",
+          answerableUntil: until,
+          message: "No answer yet. The card stays open in the chat; run the same command again to read the answer.",
         },
       };
+    }
+    // An answer is read once, by one run: a second reader of the same pick
+    // (a concurrent or repeated command) never gets runnable steps from it.
+    if (openPlanAsks.get(askKey) === current) openPlanAsks.delete(askKey);
+    if (current.consumed && answered.chosen && !answered.chosen.declined) {
+      return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "Another run already used this answer. Nothing ran here." } };
+    }
+    current.consumed = true;
+    // The pick is re-checked against this run's fresh facts before it is
+    // handed out: the same choice, at the same price, running the same steps.
+    const picked = answered.chosen && !answered.chosen.declined
+      ? answered.options.find((option) => option.id === answered.chosen!.optionId) ?? null : null;
+    if (picked && !resolved.options.some((option) => sameRoute(option, picked))) {
+      return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "The person's choice is no longer available. Nothing ran; plan again." } };
+    }
+    return answered;
+  };
+
+  /** Shows the card and resolves with the person's answer, a "Not now", or `closed` when nobody answered. */
+  const askPerson = async (
+    resolved: TargetedMobilePlan,
+    rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string },
+    scope: { laneId: string | null; chatSessionId: string; lifetimeMs: number },
+  ): Promise<TargetedMobilePlan> => {
+    const { laneId, chatSessionId } = scope;
+    const card = buildApplePlanCardMetadata(resolved);
+    let pickedOption: MobilePlanOption | null = null;
+    let answeredPlan: TargetedMobilePlan = resolved;
+    let remembered = false;
+    let creditsConfirmed = false;
+    // Options expired under the card: its "Not now" is a refresh, not a refusal.
+    let expiredSeen = false;
+    const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
+
+    const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
+      {
+        id: APPLE_PLAN_OPTION_QUESTION_ID,
+        header: "Apple target",
+        question: card.notice ? `${card.question} (${card.notice})` : card.question,
+        allowsFreeform: false,
+        options: card.options.map((opt) => ({
+          label: opt.label,
+          value: opt.id,
+          description: opt.subtitle,
+          recommended: opt.recommended,
+        })),
+      },
+      ...(card.canRemember
+        ? [{
+            id: APPLE_PLAN_REMEMBER_QUESTION_ID,
+            header: "Remember",
+            question: card.rememberScopeLabel,
+            allowsFreeform: false,
+            options: [
+              { label: card.rememberScopeLabel, value: resolved.remember.defaultScope, recommended: false },
+              { label: "Just this once", value: "once", recommended: true },
+            ],
+          }]
+        : []),
+      ...(hasAnySpendOption
+        ? [{
+            id: APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
+            header: "Credits",
+            question: "Using a cloud option spends credits. Confirm to spend them for this run.",
+            allowsFreeform: false,
+            // A free pick answers "no": a form that needs every question answered still submits it.
+            options: [
+              { label: "Spend credits for this run", value: APPLE_PLAN_SPEND_CONFIRM_VALUE },
+              { label: "Don't spend credits", value: "no", recommended: true },
+            ],
+          }]
+        : []),
+    ];
+
+    const beforeAccept = async (answers: Record<string, string[]>): Promise<void> => {
+      const chosenId = firstAnswer(answers, APPLE_PLAN_OPTION_QUESTION_ID).trim();
+      let found = resolved.options.find((o) => o.id === chosenId) ?? null;
+      if (!found) throw new Error("Pick one of the listed options to continue.");
+      let basis = resolved;
+      // An answer after the plan's window is checked against fresh facts: the
+      // same choice, at the same cost, must still be on offer.
+      if (now().getTime() > Date.parse(resolved.validUntil)) {
+        const fresh = await plan({ ...rawArgs, ask: false });
+        const again = fresh.options.find((o) => o.id === chosenId) ?? null;
+        // A changed price, team, app or machine is a different choice.
+        if (!again || !sameRoute(again, found)) {
+          expiredSeen = true;
+          throw new Error("These options have expired. That choice isn't available any more.");
+        }
+        found = again;
+        basis = fresh;
+      }
+
+      // Saving a device never pays for it: every credit run is confirmed here.
+      if (found.cost.requiresSpendConsent
+        && firstAnswer(answers, APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID).trim() !== APPLE_PLAN_SPEND_CONFIRM_VALUE) {
+        throw new Error("Confirm the credit cost to continue.");
+      }
+
+      // Re-verify Cloud iPhone is not under an active human hold right before accepting!
+      if (found.id === "cloud-iphone" || found.id === "share-static-proof-cloud") {
+        const liveHold = deps.hasHumanCloudPhoneHold?.({ chatSessionId, laneId }) === true;
+        if (liveHold) {
+          throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
+        }
+        if (deps.probeCloudIphone) {
+          const liveCloud = await deps.probeCloudIphone({ chatSessionId, laneId }).catch(() => null);
+          if (liveCloud?.humanHoldActive) {
+            throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
+          }
+          if (!liveCloud?.available || liveCloud.kindA !== "ok") {
+            throw new Error(`The ${BRAND.CLOUD_NAME} iPhone is no longer available right now.`);
+          }
+        }
+      }
+
+      // Phones are probed again on the next plan, not read from the cache.
+      if (found.id === "check-again") physicalCache.clear();
+      pickedOption = found;
+      answeredPlan = basis;
+      creditsConfirmed = found.cost.requiresSpendConsent;
+
+      const rememberAnswer = firstAnswer(answers, APPLE_PLAN_REMEMBER_QUESTION_ID).trim().toLowerCase();
+      const wantsRemember = rememberAnswer === "lane" || rememberAnswer === "project" || rememberAnswer === "yes";
+      const targetScopeLaneId = rememberAnswer === "project" || !laneId ? null : laneId;
+
+      // Remembering saves the preferred device only. A saved credit option is
+      // still asked about (and paid for) each time; it is just preselected.
+      if (wantsRemember && found.prefWrite) {
+        deps.prefs.setPreference(
+          {
+            projectId: deps.projectId,
+            laneId: targetScopeLaneId,
+            slot: found.prefWrite.slot,
+            value: found.prefWrite.value,
+            label: found.prefWrite.label ?? null,
+          },
+          { writer: "plan-ask-card" },
+        );
+        remembered = true;
+      }
+
+      // The chat's device override routes later commands without a plan, so
+      // only a free destination may become it.
+      if (wantsRemember && found.prefWrite?.slot === "sim_target" && deps.setChatIosOverride && !found.cost.requiresSpendConsent) {
+        if (found.id === "local-mac") {
+          await deps.setChatIosOverride(chatSessionId, { kind: "here" });
+        } else if (found.id.startsWith("peer-mac:")) {
+          const machineKey = found.id.slice("peer-mac:".length);
+          const machineName = found.prefWrite.label?.trim() || machineKey;
+          await deps.setChatIosOverride(chatSessionId, { kind: "machine", machineKey, machineName });
+        }
+      }
+    };
+
+    const response = await deps.requestChatInput!({
+      chatSessionId,
+      title: card.question,
+      body: card.notice ?? resolved.why,
+      timeoutMs: scope.lifetimeMs,
+      allowsFreeform: false,
+      eventDescription: card.question,
+      providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: card },
+      questions,
+      beforeAccept,
     });
+
+    if (response.timedOut) {
+      return {
+        ...resolved,
+        chosen: null,
+        answerWait: {
+          state: "closed",
+          answerableUntil: null,
+          message: "No answer. The card closed without a pick and nothing ran.",
+        },
+      };
+    }
+
+    if (expiredSeen && (cardWasDeclined(response) || !pickedOption)) {
+      return {
+        ...resolved,
+        chosen: null,
+        answerWait: { state: "closed", answerableUntil: null, message: "The options expired before a pick. Nothing ran; plan again." },
+      };
+    }
+
+    if (cardWasDeclined(response) || !pickedOption) {
+      return {
+        ...resolved,
+        chosen: { optionId: "stop", source: "user-card", declined: true },
+      };
+    }
+
+    const finalChoice: MobilePlanOption = pickedOption;
+    return {
+      ...answeredPlan,
+      chosen: {
+        optionId: finalChoice.id,
+        source: "user-card",
+        remembered,
+        ...(creditsConfirmed ? { creditsConfirmed: true } : {}),
+      },
+    };
   };
 
   const invalidateCache = (): void => {

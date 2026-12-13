@@ -755,6 +755,7 @@ import {
   isApplePlanCommand,
   parseApplePlanArgs,
   applePlanActionArgs,
+  applePlanExitCode,
   stripApplePlanMachineFlags,
 } from "./cliApplePlan";
 import {
@@ -18995,7 +18996,8 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: `apple plan ${parsedPlan.intent}`,
       formatter: "apple-plan",
-      ...(parsedPlan.ask ? { minTimeoutMs: 30 * 60_000 } : {}),
+      exitCodeFromResult: applePlanExitCode,
+      ...(parsedPlan.ask ? { minTimeoutMs: 2 * 60 * 60_000 + 60_000 } : {}),
       steps: [
         actionStep(
           "result",

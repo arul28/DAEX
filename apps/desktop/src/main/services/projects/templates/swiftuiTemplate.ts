@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ProjectTemplateFile, ProjectTemplateNames } from "./types";
 import { markdownHeading, pbxprojString, swiftStringLiteral, xmlEscape } from "./projectTemplateNames";
+import { placeholderIconPng } from "./placeholderIcon";
 
 /**
  * A SwiftUI iPhone/iPad app as Xcode 16+ makes it: a ready `.xcodeproj` (no
@@ -31,6 +32,17 @@ function objectIds(seed: string) {
     targetConfigs: id("targetConfigs"),
     targetDebug: id("targetDebug"),
     targetRelease: id("targetRelease"),
+    testsFolder: id("testsFolder"),
+    testsProductRef: id("testsProductRef"),
+    testsTarget: id("testsTarget"),
+    testsSources: id("testsSources"),
+    testsFrameworks: id("testsFrameworks"),
+    testsResources: id("testsResources"),
+    testsConfigs: id("testsConfigs"),
+    testsDebug: id("testsDebug"),
+    testsRelease: id("testsRelease"),
+    testsDependency: id("testsDependency"),
+    testsProxy: id("testsProxy"),
   };
 }
 
@@ -79,6 +91,22 @@ function targetSettings(names: ProjectTemplateNames): string {
 				TARGETED_DEVICE_FAMILY = "1,2";`;
 }
 
+/** The unit test bundle: hosted in the app so `@testable import` reaches its types. */
+function testTargetSettings(names: ProjectTemplateNames): string {
+  const name = names.swiftModuleName;
+  return `				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ${pbxprojString(`${names.bundleIdentifier}Tests`)};
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/${name}.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/${name}";`;
+}
+
 function pbxproj(names: ProjectTemplateNames): string {
   const name = names.swiftModuleName;
   const ids = objectIds(name);
@@ -90,8 +118,19 @@ function pbxproj(names: ProjectTemplateNames): string {
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXContainerItemProxy section */
+		${ids.testsProxy} /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = ${ids.project} /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = ${ids.target};
+			remoteInfo = ${name};
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		${ids.productRef} /* ${name}.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ${name}.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		${ids.testsProductRef} /* ${name}Tests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ${name}Tests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -100,10 +139,22 @@ function pbxproj(names: ProjectTemplateNames): string {
 			path = ${name};
 			sourceTree = "<group>";
 		};
+		${ids.testsFolder} /* ${name}Tests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ${name}Tests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		${ids.frameworks} /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		${ids.testsFrameworks} /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -117,6 +168,7 @@ function pbxproj(names: ProjectTemplateNames): string {
 			isa = PBXGroup;
 			children = (
 				${ids.appFolder} /* ${name} */,
+				${ids.testsFolder} /* ${name}Tests */,
 				${ids.productsGroup} /* Products */,
 			);
 			sourceTree = "<group>";
@@ -125,6 +177,7 @@ function pbxproj(names: ProjectTemplateNames): string {
 			isa = PBXGroup;
 			children = (
 				${ids.productRef} /* ${name}.app */,
+				${ids.testsProductRef} /* ${name}Tests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -154,6 +207,29 @@ function pbxproj(names: ProjectTemplateNames): string {
 			productReference = ${ids.productRef} /* ${name}.app */;
 			productType = "com.apple.product-type.application";
 		};
+		${ids.testsTarget} /* ${name}Tests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = ${ids.testsConfigs} /* Build configuration list for PBXNativeTarget "${name}Tests" */;
+			buildPhases = (
+				${ids.testsSources} /* Sources */,
+				${ids.testsFrameworks} /* Frameworks */,
+				${ids.testsResources} /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				${ids.testsDependency} /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				${ids.testsFolder} /* ${name}Tests */,
+			);
+			name = ${name}Tests;
+			packageProductDependencies = (
+			);
+			productName = ${name}Tests;
+			productReference = ${ids.testsProductRef} /* ${name}Tests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -166,6 +242,10 @@ function pbxproj(names: ProjectTemplateNames): string {
 				TargetAttributes = {
 					${ids.target} = {
 						CreatedOnToolsVersion = 16.0;
+					};
+					${ids.testsTarget} = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = ${ids.target};
 					};
 				};
 			};
@@ -184,12 +264,20 @@ function pbxproj(names: ProjectTemplateNames): string {
 			projectRoot = "";
 			targets = (
 				${ids.target} /* ${name} */,
+				${ids.testsTarget} /* ${name}Tests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		${ids.resources} /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		${ids.testsResources} /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -206,7 +294,22 @@ function pbxproj(names: ProjectTemplateNames): string {
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		${ids.testsSources} /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		${ids.testsDependency} /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = ${ids.target} /* ${name} */;
+			targetProxy = ${ids.testsProxy} /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		${ids.projectDebug} /* Debug */ = {
@@ -254,6 +357,20 @@ ${targetSettings(names)}
 			};
 			name = Release;
 		};
+		${ids.testsDebug} /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+${testTargetSettings(names)}
+			};
+			name = Debug;
+		};
+		${ids.testsRelease} /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+${testTargetSettings(names)}
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -271,6 +388,15 @@ ${targetSettings(names)}
 			buildConfigurations = (
 				${ids.targetDebug} /* Debug */,
 				${ids.targetRelease} /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		${ids.testsConfigs} /* Build configuration list for PBXNativeTarget "${name}Tests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				${ids.testsDebug} /* Debug */,
+				${ids.testsRelease} /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -314,6 +440,19 @@ function scheme(names: ProjectTemplateNames): string {
       selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
       shouldUseLaunchSchemeArgsEnv = "YES">
+      <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "${objectIds(names.swiftModuleName).testsTarget}"
+               BuildableName = "${name}Tests.xctest"
+               BlueprintName = "${name}Tests"
+               ReferencedContainer = "container:${name}.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+      </Testables>
    </TestAction>
    <LaunchAction
       buildConfiguration = "Debug"
@@ -385,6 +524,7 @@ const ACCENT_COLOR = `{
 const APP_ICON = `{
   "images" : [
     {
+      "filename" : "AppIcon.png",
       "idiom" : "universal",
       "platform" : "ios",
       "size" : "1024x1024"
@@ -471,6 +611,21 @@ struct ContentView: View {
     { path: `${assets}/Contents.json`, contents: ASSET_CATALOG_INFO },
     { path: `${assets}/AccentColor.colorset/Contents.json`, contents: ACCENT_COLOR },
     { path: `${assets}/AppIcon.appiconset/Contents.json`, contents: APP_ICON },
+    // A plain placeholder so the release check's icon row passes from the start.
+    { path: `${assets}/AppIcon.appiconset/AppIcon.png`, contents: placeholderIconPng() },
+    {
+      path: `${name}Tests/${name}Tests.swift`,
+      contents: `import XCTest
+@testable import ${name}
+
+/// A first test so \`daex apple test\` has something to run. Add yours here.
+final class ${name}Tests: XCTestCase {
+    func testContentViewBuilds() {
+        _ = ContentView()
+    }
+}
+`,
+    },
     { path: ".gitignore", contents: GITIGNORE },
     {
       path: "README.md",

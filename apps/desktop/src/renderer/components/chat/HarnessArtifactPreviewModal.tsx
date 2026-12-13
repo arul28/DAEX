@@ -9,6 +9,13 @@ import {
   useHarnessArtifactPreviewRequest,
 } from "./harnessArtifactPreviewStore";
 
+/** "task_plan.md" -> "Task plan": a file name read as a title. */
+function readableArtifactTitle(name: string): string {
+  const base = name.replace(/\.(?:md|markdown|txt|json)$/i, "").replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!base || /\s/.test(name.trim())) return name.trim() || "Checklist";
+  return base.charAt(0).toUpperCase() + base.slice(1);
+}
+
 /**
  * Read-only preview modal for AI harness markdown/text artifacts
  * (`~/.gemini/antigravity-cli/brain/<id>/*.md`, `~/.claude/plans/*.md`).
@@ -66,7 +73,7 @@ export function HarnessArtifactPreviewModal() {
 
   if (!request) return null;
 
-  const displayTitle = artifact?.title ?? request.path.split(/[\\/]/).pop() ?? request.path;
+  const displayTitle = readableArtifactTitle(artifact?.title ?? request.path.split(/[\\/]/).pop() ?? request.path);
   const displayPath = artifact?.path ?? request.path;
 
   const handleCopyPath = async () => {
@@ -85,40 +92,41 @@ export function HarnessArtifactPreviewModal() {
         if (!open) closeHarnessArtifactPreview();
       }}
       title={displayTitle}
-      description={copy === "failed" ? (
-        <span role="alert">
-          Couldn't copy — select path
-          <input readOnly value={displayPath} aria-label="Artifact path" autoFocus
-            onFocus={(event) => event.target.select()} className="block w-full select-text bg-transparent text-fg" />
-        </span>
-      ) : (
-        <span className="block truncate text-left" dir="rtl" title={displayPath}>
-          <bdi dir="ltr">{displayPath}</bdi>
-        </span>
-      )}
       icon={<FileText className="h-4 w-4 text-muted-fg" />}
       size="lg"
       width="min(56rem, 92vw)"
       maxHeight="85vh"
       scrollBody
       headerExtra={(
-        <div className="flex items-center gap-2">
-          <span className="rounded bg-fg/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-muted-fg">
-            Read-only
-          </span>
-          <button
-            type="button"
-            onClick={handleCopyPath}
-            className="inline-flex items-center gap-1 rounded-md border border-border/60 px-2 py-1 text-[11px] text-muted-fg transition hover:bg-fg/[0.06] hover:text-fg"
-            title="Copy path"
-          >
-            {copy === "copied" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-            <span aria-live="polite">{copy === "copied" ? "Copied" : "Copy path"}</span>
-          </button>
-        </div>
+        <span className="rounded bg-fg/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-muted-fg">
+          Read-only
+        </span>
       )}
     >
       <div data-testid="harness-artifact-preview-modal">
+        {/* Where the file lives is a detail: the title says what it is. */}
+        <details className="mb-3 text-[11.5px] text-muted-fg">
+          <summary className="cursor-pointer select-none">File details</summary>
+          <div className="mt-1.5 flex items-center gap-2">
+            {copy === "failed" ? (
+              <input readOnly value={displayPath} aria-label="Artifact path" autoFocus
+                onFocus={(event) => event.target.select()} className="min-w-0 flex-1 select-text bg-transparent font-mono text-fg" />
+            ) : (
+              <span className="min-w-0 flex-1 truncate font-mono" dir="rtl" title={displayPath}>
+                <bdi dir="ltr">{displayPath}</bdi>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleCopyPath}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/60 px-2 py-1 text-[11px] text-muted-fg transition hover:bg-fg/[0.06] hover:text-fg"
+              title="Copy path"
+            >
+              {copy === "copied" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              <span aria-live="polite">{copy === "copied" ? "Copied" : copy === "failed" ? "Couldn't copy — select it" : "Copy path"}</span>
+            </button>
+          </div>
+        </details>
         {loading ? (
           <div className="py-10 text-center text-[12.5px] text-muted-fg">Loading artifact…</div>
         ) : error ? (
