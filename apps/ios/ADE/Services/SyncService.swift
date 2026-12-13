@@ -14817,7 +14817,8 @@ final class SyncService: ObservableObject {
       rawGroupIds: rawGroupIds,
       memberIds: memberIds,
       rawIdByMember: baseline.mapValues(\.id),
-      // Already gone is what a dissolve wants.
+      // Already gone (a zero count, or desktop's "not found") is what a
+      // dissolve wants.
       zeroIsFailure: false
     ) { groupId in ["groupId": groupId] }
     try settleWorkGroupWrite(
@@ -14868,6 +14869,13 @@ final class SyncService: ObservableObject {
             scopeError = workGroupNotFoundError()
           }
         } catch {
+          // Desktop refuses a group it no longer holds ("was not found")
+          // instead of answering `updated: 0`. For a dissolve that is the
+          // goal already reached, not a failure to roll back.
+          if !zeroIsFailure, workGroupErrorIsNotFound(error) {
+            applied += 1
+            continue
+          }
           syncConnectLog.error(
             "work group command failed action=\(action, privacy: .public) group=\(groupId, privacy: .public) error=\(String(describing: error), privacy: .public)"
           )
@@ -14881,6 +14889,12 @@ final class SyncService: ObservableObject {
       }
     }
     return (failedIds, firstError)
+  }
+
+  /// Desktop's `AdeExpectedError("Workstream group '…' was not found.")`.
+  private func workGroupErrorIsNotFound(_ error: Error) -> Bool {
+    let message = error.localizedDescription.lowercased()
+    return message.contains("workstream group") && message.contains("not found")
   }
 
   private func workGroupNotFoundError() -> Error {
@@ -14904,9 +14918,8 @@ final class SyncService: ObservableObject {
     var rollbackError: Error?
     for id in failedIds {
       guard let previous = baseline[id], let ours = written[id] else { continue }
-      guard database.fetchSession(id: id)?.workGroup == ours else { continue }
       do {
-        try database.setSessionWorkGroup(sessionIds: [id], group: previous)
+        try database.restoreSessionWorkGroup(sessionId: id, to: previous, ifStill: ours)
       } catch {
         syncConnectLog.error(
           "work group rollback failed session=\(id, privacy: .public) error=\(String(describing: error), privacy: .public)"

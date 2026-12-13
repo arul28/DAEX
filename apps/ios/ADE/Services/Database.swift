@@ -2382,6 +2382,38 @@ final class DatabaseService {
     }
   }
 
+  /// Roll one row back to `previous`, but only while it still holds `written`
+  /// (what the failed write put there): one statement under one lock, so a
+  /// newer write, local or synced in, always wins over the rollback.
+  func restoreSessionWorkGroup(
+    sessionId: String,
+    to previous: SessionWorkGroup?,
+    ifStill written: SessionWorkGroup?
+  ) throws {
+    let previousJson = SessionWorkGroupCoding.encode(previous)
+    let writtenJson = SessionWorkGroupCoding.encode(written)
+    try withLock {
+      let changed = try execute(
+        "update terminal_sessions set work_group_json = ? where id = ? and work_group_json is ?"
+      ) { statement in
+        if let previousJson {
+          try self.bindText(previousJson, to: statement, index: 1)
+        } else {
+          sqlite3_bind_null(statement, 1)
+        }
+        try self.bindText(sessionId, to: statement, index: 2)
+        if let writtenJson {
+          try self.bindText(writtenJson, to: statement, index: 3)
+        } else {
+          sqlite3_bind_null(statement, 3)
+        }
+      }
+      if changed > 0 {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+  }
+
   /// One group write as one transaction: a failure part-way leaves no member
   /// changed, so the caller's rollback never meets a half-applied batch.
   /// Listeners hear about it only after the commit.

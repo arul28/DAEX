@@ -3111,9 +3111,9 @@ struct WorkRootListScreen: View, Equatable {
           // Compactness is scoped to LANE groups on purpose. A quiet lane folds
           // to compact rows because its header still names the lane, but the
           // Snoozed and Settled shelves span lanes by construction and their
-          // headers name none — and `compactBody` has no lane chip to render.
-          // Folding a shelf to compact would leave three snoozed rows from three
-          // different lanes visually indistinguishable.
+          // headers name none. A compact row names its lane only in small type,
+          // so folding a shelf to compact would leave rows from different lanes
+          // hard to tell apart at a glance.
           workSessionRows(
             session,
             compact: group.isQuiet && group.laneId != nil,
