@@ -4479,11 +4479,9 @@ export async function createAdeRuntime(args: {
           return read?.length ? [...read] : scoutProjectScope ? [scoutProjectScope] : [];
         };
         const hasProjectCtoTombstone = (): boolean => {
-          const preLink = scopeBeforeFirstRemote();
           const ids = new Set<BotId>([
             ...(projectScoutId ? [projectScoutId] : []),
             ...resolvedProjectCtoScopes().map(ctoBotIdFor),
-            ...(preLink ? [ctoBotIdFor(preLink)] : []),
           ]);
           for (const id of ids) {
             if (link.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey("deleted", id)) !== undefined) return true;
