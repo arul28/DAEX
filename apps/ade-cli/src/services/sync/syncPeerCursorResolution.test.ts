@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
 
+import { openKvDb } from "../../../../desktop/src/main/services/state/kvDb";
+import { createDeviceRegistryService } from "./deviceRegistryService";
 import { resolveInitialPeerCursor } from "./syncPeerCursorResolution";
+import { createSyncPeerService } from "./syncPeerService";
 
 describe("resolveInitialPeerCursor", () => {
   it("replays from zero when the host has no delivery record, even for a plausible claim", () => {
@@ -128,5 +134,41 @@ describe("resolveInitialPeerCursor", () => {
         rewound: false,
         claimExceededHostDbVersion: false,
       });
+  });
+});
+
+describe("syncPeerService outbound cursor persistence", () => {
+  it("persists outboundLocalDbVersion in local-only watermarks without advancing getDbVersion()", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-peer-cursor-"));
+    const db = openKvDb(path.join(tmpDir, "ade.db"));
+    try {
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
+      const deviceRegistryService = createDeviceRegistryService({
+        db,
+        logger,
+        projectRoot: tmpDir,
+        localDeviceIdPath: path.join(tmpDir, "sync-device-id"),
+      });
+      const peer = createSyncPeerService({ db, logger, deviceRegistryService });
+
+      db.setJson("sync_peer_test_seed", { ok: true });
+      const beforeVersion = db.sync.getDbVersion();
+
+      peer.acknowledgeLocalDbVersion();
+      const afterVersion = db.sync.getDbVersion();
+
+      expect(afterVersion).toBe(beforeVersion);
+      const row = db.get<{ db_version: number }>(
+        "select db_version from sync_peer_changeset_watermarks where peer_device_id = ? and host_site_id = ?",
+        ["__local_outbound__", deviceRegistryService.getLocalSiteId()],
+      );
+      expect(row?.db_version).toBe(beforeVersion);
+      if (db.sync.isEnabled()) {
+        expect(db.sync.exportChangesSince(beforeVersion)).toEqual([]);
+      }
+    } finally {
+      db.raw.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

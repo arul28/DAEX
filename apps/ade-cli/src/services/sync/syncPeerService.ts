@@ -84,22 +84,40 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   let heartbeatIntervalMs = DEFAULT_PEER_HEARTBEAT_INTERVAL_MS;
   let connectionDraft: SyncDesktopConnectionDraft | null = null;
   let latestBrainStatus: SyncBrainStatusPayload | null = null;
-  const OUTBOUND_LOCAL_DB_VERSION_KEY = "sync_peer_outbound_local_db_version";
+  // Persist the peer's outbound local db_version cursor in the local-only
+  // (non-CRR) `sync_peer_changeset_watermarks` table so saving it never
+  // advances `crsql_db_version` or emits a replicated changeset loop.
+  const OUTBOUND_WATERMARK_PEER_ID = "__local_outbound__";
   const readPersistedOutboundLocalDbVersion = (): number | null => {
     try {
-      const saved = args.db.getJson?.<{ version?: unknown }>(OUTBOUND_LOCAL_DB_VERSION_KEY);
-      const version = Number(saved?.version);
+      const localSiteId = args.deviceRegistryService.getLocalSiteId();
+      if (!localSiteId) return null;
+      const row = args.db.get<{ db_version?: number }>(
+        "select db_version from sync_peer_changeset_watermarks where peer_device_id = ? and host_site_id = ?",
+        [OUTBOUND_WATERMARK_PEER_ID, localSiteId],
+      );
+      const version = Number(row?.db_version);
       if (Number.isFinite(version) && version >= 0) {
         return Math.min(Math.floor(version), args.db.sync.getDbVersion());
       }
     } catch {
-      // Fall back to current db_version when kv store is unavailable.
+      // Fall back to current db_version when the local-only watermark table is unavailable.
     }
     return null;
   };
   const persistOutboundLocalDbVersion = (version: number): void => {
     try {
-      args.db.setJson?.(OUTBOUND_LOCAL_DB_VERSION_KEY, { version: Math.max(0, Math.floor(version)) });
+      const localSiteId = args.deviceRegistryService.getLocalSiteId();
+      if (!localSiteId) return;
+      const normalized = Math.max(0, Math.floor(version));
+      args.db.run(
+        `insert into sync_peer_changeset_watermarks (peer_device_id, host_site_id, db_version, updated_at)
+         values (?, ?, ?, ?)
+         on conflict(peer_device_id, host_site_id) do update set
+           db_version = excluded.db_version,
+           updated_at = excluded.updated_at`,
+        [OUTBOUND_WATERMARK_PEER_ID, localSiteId, normalized, nowIso()],
+      );
     } catch {
       // Best-effort persistence; in-memory cursor stays accurate for this process.
     }
