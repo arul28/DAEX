@@ -17773,11 +17773,12 @@ export function AgentChatPane({
     // Files Home handed over are saved now where this draft saves its own, so
     // every launch below carries them as it carries those: files kept on this
     // device (Home holds them for a project this window could not write to
-    // before its tab opened, and for DAEX Cloud), and files saved on another
-    // computer (Home could not copy them before that computer was connected).
+    // before its tab opened), and files saved on another computer (Home could
+    // not copy them before that computer was connected).
     // One that can't be saved sends nothing: the draft keeps the message and
     // every file.
-    if (snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+    // A DAEX Cloud launch uploads files from this computer itself (`carryAttachments`).
+    if (!cloudSend && snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
       // One computer for the files and the chat: the copy waits, and the
       // picker stays open meanwhile.
       const filesPin = draftExecutionBindingRef.current;

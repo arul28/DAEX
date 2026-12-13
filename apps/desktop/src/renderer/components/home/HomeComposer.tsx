@@ -57,6 +57,8 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
 import { captureHomePromptSent } from "./homeAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
+import { isHeldAttachmentPath } from "../chat/heldChatAttachments";
+import { showToast } from "../app/toast/toastStore";
 import {
   homePickerPlaceholder,
   homePickKey,
@@ -557,14 +559,17 @@ export default function HomeComposer({
   const attachmentBinding = destinationBinding && !(pick?.kind === "remote" && pick.needsConnection) ? destinationBinding : null;
   // Files stay on this device, and Work saves them when it sends, for a
   // destination this window can't write to yet: a local project with no open
-  // tab, DAEX Cloud (a lane's own computer, made by the send), and on the web
-  // a personal chat or a computer still to connect.
+  // tab, and on the web a personal chat or a computer still to connect. A
+  // DAEX Cloud lane has no computer until the send makes one, and a cloud tab
+  // can't take files before that, as in Work: they are attached in the chat.
   const openTabRoots = useAppStore((state) => state.openProjectTabRoots);
-  const holdFilesOnDevice = isCloudTarget
-    || (webMode && selected != null && !attachmentBinding)
+  const holdFilesOnDevice = !isCloudTarget && (
+    (webMode && selected != null && !attachmentBinding)
     || (destinationBinding?.kind === "local"
-      && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
-  const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;
+      && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath))));
+  const attachmentUnavailable = isCloudTarget
+    ? `Attach files once the ${BRAND.CLOUD_NAME} chat starts.`
+    : webMode && !selected ? "Pick a project to add files." : null;
 
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
@@ -573,6 +578,16 @@ export default function HomeComposer({
     // No destination yet: open the picker and keep the draft.
     if (!selected || (!personal && !pick)) {
       setProjectMenuOpen(true);
+      return;
+    }
+    // Files kept on this device for another destination have no copy on this
+    // computer for a DAEX Cloud launch to upload.
+    if (isCloudTarget && attachments.some((attachment) => isHeldAttachmentPath(attachment.path))) {
+      showToast({
+        tone: "warning",
+        title: `${BRAND.CLOUD_NAME} can't take these files yet`,
+        message: "Remove them and send, then attach them in the chat.",
+      });
       return;
     }
     sendInFlightRef.current = true;

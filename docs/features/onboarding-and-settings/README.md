@@ -158,10 +158,13 @@ Renderer components are under `renderer/components/`.
   or Personal Chats via `renderer/lib/homePromptHandoff.ts`. Files go one of
   two ways: saved where the destination can take them, or kept on this device
   (`holdFilesOnDevice`) when this window can't write there yet (a local
-  project with no open tab, DAEX Cloud, and on the web a personal chat or a
-  computer still to connect). Work's draft launch saves held files and copies
-  files saved on another computer before it launches. A prompt no pane takes
-  within a minute comes back on Home; an account change drops it. The
+  project with no open tab, and on the web a personal chat or a computer
+  still to connect). A DAEX Cloud destination takes files once its chat
+  starts, as a Work cloud tab does. Work's draft launch saves held files and
+  copies files saved on another computer before it launches (a DAEX Cloud
+  launch uploads them itself). One Home prompt is on its way at a time; one no
+  pane takes within a minute comes back on Home, and an account change drops
+  it. The
   destination pane covers its draft with the prompt as the chat's first
   message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why
   it stopped, so the draft never shows filling and sending. A Work draft the

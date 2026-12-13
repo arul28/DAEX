@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { queueHomePromptHandoff, setPendingWorktreeHomeSend } from "../../lib/homePromptHandoff";
+import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend } from "../../lib/homePromptHandoff";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
@@ -50,6 +50,12 @@ export function useHomeComposerSend(args: {
 
   const submit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
     if (submittingRef.current) return false;
+    // One prompt on its way at a time: a second would replace the first, which
+    // Home has already cleared. It is taken within moments, or comes back here.
+    if (peekHomePromptHandoff()) {
+      setRowError("Your last prompt is still opening. Send this one in a moment.");
+      return false;
+    }
     submittingRef.current = true;
     setRowError(null);
     setSubmitting(true);
