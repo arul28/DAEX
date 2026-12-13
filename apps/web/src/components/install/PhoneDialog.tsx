@@ -22,7 +22,7 @@ const FOCUSABLE =
   'a[href], button:not([disabled]), input, [tabindex]:not([tabindex="-1"])';
 
 const choiceClass =
-  "focus-ring group inline-flex items-center justify-between gap-3 rounded-[2px] border border-[color:var(--color-hairline-strong)] px-4 py-3 text-left transition-colors hover:border-[color:var(--color-cream)] hover:bg-white/[0.05]";
+  "focus-ring group inline-flex items-center justify-between gap-3 rounded-xl border border-[color:var(--color-hairline-strong)] px-4 py-3 text-left transition-colors hover:border-[color:var(--color-cream)] hover:bg-white/[0.05]";
 
 function Choice({
   href,
@@ -83,11 +83,13 @@ export function PhoneDialog({
   kind,
   inviteCode,
   onClose,
+  onDesktop,
 }: {
   kind: PhoneKind;
   /** The invite page's code: the web app link carries it (`?invite=`), so the web sign-up has it filled in. */
   inviteCode?: string | null;
   onClose: () => void;
+  onDesktop: () => void;
 }) {
   const reduceMotion = useReducedMotion() ?? true;
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -177,7 +179,7 @@ export function PhoneDialog({
         transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
         className={cn(
           "relative w-full max-w-[460px] max-h-[calc(100dvh-2rem)] overflow-y-auto outline-none",
-          "rounded-[2px] border border-[color:var(--color-hairline-strong)] bg-[color:var(--color-bg)]",
+          "rounded-3xl border border-white/15 bg-[#110f20]",
           "text-[color:var(--color-cream)] shadow-[0_28px_80px_rgba(0,0,0,0.65)]",
         )}
       >
@@ -191,7 +193,7 @@ export function PhoneDialog({
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="focus-ring absolute right-3 top-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-[2px] text-[color:var(--color-cream-faint)] transition-colors hover:bg-white/[0.06] hover:text-[color:var(--color-cream)]"
+          className="focus-ring absolute right-3 top-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-xl text-[color:var(--color-cream-faint)] transition-colors hover:bg-white/[0.06] hover:text-[color:var(--color-cream)]"
         >
           <X className="h-4 w-4" aria-hidden />
         </button>
@@ -227,6 +229,13 @@ export function PhoneDialog({
               />
             ) : null}
             {webApp}
+            <button
+              type="button"
+              onClick={onDesktop}
+              className="focus-ring mt-2 min-h-11 text-[14px] font-medium text-[#c9b8ff] hover:underline"
+            >
+              Downloads for macOS, Windows and Linux
+            </button>
           </div>
 
           {kind === "android" ? (
@@ -234,7 +243,7 @@ export function PhoneDialog({
               <h3 className="m-0 text-[13px] font-semibold uppercase tracking-[0.12em] text-[color:var(--color-cream)]">
                 Open on your computer
               </h3>
-              <div className="mt-3 flex items-center gap-2 rounded-[2px] border border-[color:var(--color-hairline-strong)] bg-black/30 py-2 pl-3 pr-2">
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-[color:var(--color-hairline-strong)] bg-black/30 py-2 pl-3 pr-2">
                 <code className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-[color:var(--color-cream)]">{pageLink}</code>
                 <CopyButton
                   value={pageLink}

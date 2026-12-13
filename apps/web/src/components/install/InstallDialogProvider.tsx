@@ -72,13 +72,14 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
             <AnimatePresence>
               {openPlatform ? (
                 <InstallDialog
-                  key={openPlatform}
+                  key="desktop"
+                  onSelectPlatform={setOpenPlatform}
                   target={INSTALL_TARGETS[openPlatform]}
                   inviteCode={inviteCode}
                   onClose={closeInstall}
                 />
               ) : openPhoneKind ? (
-                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} inviteCode={inviteCode} onClose={closeInstall} />
+                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} onDesktop={() => openInstall("mac", { inviteCode })} inviteCode={inviteCode} onClose={closeInstall} />
               ) : null}
             </AnimatePresence>,
             document.body,

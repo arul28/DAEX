@@ -1,6 +1,6 @@
 ---
 name: release
-description: 'DAEX release conductor: detect whether desktop, iOS, and/or the Cloudflare web tier actually changed, bump desktop patch versions, give each stable that ships iOS the next iPhone marketing version (one build to every TestFlight group and to App Store review), ship desktop through the GitHub Actions release workflow, distribute TestFlight builds to all beta users, and reconcile every Cloudflare surface (Pages web client, the five Workers, D1 migrations, R2 buckets and lifecycle rules, Durable Object migration tags, cron triggers, vars and secrets) against what actually exists in the Cloudflare account.'
+description: 'DAEX release conductor: detect whether desktop, iOS, and/or the Cloudflare web tier actually changed, bump desktop patch versions, give each stable that ships iOS the next iPhone marketing version (one build to every TestFlight group and to App Store review), ship desktop through the GitHub Actions release workflow, distribute TestFlight builds to all beta users, and reconcile every Cloudflare surface (Pages web client, the six Workers, D1 migrations, R2 buckets and lifecycle rules, Durable Object migration tags, cron triggers, vars and secrets) against what actually exists in the Cloudflare account.'
 ---
 
 # DAEX Release
@@ -16,7 +16,7 @@ Wayland or installed-package proof. The deb update path offers a download.
 
 DAEX ships three independent tiers: **desktop** (GitHub Actions, macOS, Windows and Linux),
 **iOS** (TestFlight, built on this Mac), and **Cloudflare** (the web client and
-five Workers, deployed by `deploy-web.yml` on every push to `main`).
+six Workers, deployed by `deploy-web.yml` on every push to `main`).
 
 The mechanical steps are scripts. **Run them; do not retype their commands.**
 Every hand-typed step in past releases is where the mistakes came from.
@@ -299,6 +299,13 @@ release's drive scripts: `daex secrets exec --env nomac_key -- sh -c 'NOMAC_API_
 then `daex secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs mac-template <channel> --drive adem:template:<channel> --min-version <V>` (owner's call: it changes a server setting).
 
 ### 5. Cloudflare
+
+The public site (`website`) deploys independently of the Pages client
+(`webclient`). Use the root Wrangler install and the separate `apps/web`
+lockfile. Run production through `deploy-web.yml` on main so only that build
+gets the marketing analytics settings. Verify the homepage, `/docs/welcome`,
+`/download/windows`, `/open` and the Apple association file on the serving
+hosts. See [site deployment and rollback](../../../apps/web/README.md#cloudflare-deployment).
 
 When `scope.sh` shows every surface at `undeployed_commits=0`, CI already
 deployed everything. Spot-check and move on:

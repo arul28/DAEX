@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import site from "../../web/worker/index.ts";
 import { parse as parseYaml } from "yaml";
 import {
   isGithubSafeAssetName,
@@ -26,13 +27,6 @@ const appUpdate = parseYaml(fs.readFileSync(path.join(desktopRoot, "resources", 
 // Downloads moved out of a dedicated page and into the home hero, one button
 // per platform. The gate disclosure moved with them, so this reads the hero.
 const heroDownloads = fs.readFileSync(path.join(repoRoot, "apps", "web", "src", "components", "home", "Hero.tsx"), "utf8");
-// The hero button opens the install dialog rather than linking at GitHub, so
-// the Windows install path runs through the files below, from button to asset.
-const webVercelConfig = fs.readFileSync(path.join(repoRoot, "apps", "web", "vercel.json"), "utf8");
-const webDownloadEndpoint = fs.readFileSync(
-  path.join(repoRoot, "apps", "web", "api", "releaseAssets.ts"),
-  "utf8",
-);
 const winArtifactValidator = fs.readFileSync(
   path.join(desktopRoot, "scripts", "validate-win-artifacts.mjs"),
   "utf8",
@@ -787,30 +781,22 @@ test("the Windows download is permanently live and carries dedicated analytics",
   assert.match(heroDownloads, /Windows 10\/11 x64\. Per-user installer, no administrator rights\./);
 });
 
-test("the /download/windows endpoint is routed and resolves the signed installer", () => {
-  // The rewrite has to exist or the SPA catch-all swallows /download/windows
-  // and the dialog's download button lands on the marketing page.
-  const rewrites = JSON.parse(webVercelConfig).rewrites;
-  assert.ok(
-    rewrites.some(
-      (rewrite) =>
-        rewrite.source === "/download/:slug" && rewrite.destination.includes("kind=app"),
-    ),
-    "vercel.json must rewrite /download/:slug to the download function",
-  );
-  assert.ok(
-    rewrites.some((rewrite) => rewrite.source === "/install.ps1"),
-    "vercel.json must rewrite /install.ps1 to the install function",
-  );
-  // Suffix, not a rebuilt filename: this is what has to keep matching the
-  // artifact name electron-builder actually produces.
-  assert.match(webDownloadEndpoint, /windows: \{ suffix: "-win-x64\.exe"/);
-  // The endpoint matches by suffix, so prove the suffix actually selects the
-  // installer electron-builder produces -- and nothing else in the release.
+test("the Worker routes Windows downloads and PowerShell installs to the release assets", async (t) => {
   const installerName = windowsInstallerArtifactName(resolveWindowsPackageIdentity("stable"))
     .replace("${version}", "1.2.3")
     .replace("${arch}", "x64")
     .replace("${ext}", "exe");
-  assert.equal(installerName.endsWith("-win-x64.exe"), true);
-  assert.equal(`${installerName}.blockmap`.endsWith("-win-x64.exe"), false);
+  const releases = "https://github.com/arul28/DAEX/releases";
+  const assets = [installerName + ".blockmap", installerName].map((name) => ({
+    name, browser_download_url: `${releases}/download/v1.2.3/${name}`,
+  }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ assets }));
+  for (const [path, target] of [
+    ["/download/windows", `${releases}/download/v1.2.3/${installerName}`],
+    ["/install.ps1", `${releases}/latest/download/install.ps1`],
+  ]) {
+    const response = await site.fetch(new Request("https://daex.dev" + path), {});
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), target);
+  }
 });

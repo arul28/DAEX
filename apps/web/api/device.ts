@@ -1,10 +1,10 @@
 /**
- * Vercel serverless function behind /device — the sign-in link that
+ * Worker handler behind /device — the sign-in link that
  * `ade connect` prints and draws as a QR code:
  *
  *   https://ade-app.dev/device?user_code=ABCD-EFGH
  *
- * On a phone with ADE Mobile a link that carries a code never reaches this
+ * On a phone with DAEX for iPhone a link that carries a code never reaches this
  * function: it is a universal link (`public/.well-known/apple-app-site-association`),
  * so the app opens on its Approve screen. Every other visitor is a browser, and
  * gets a 302 to the account directory's own confirmation page, which is where
@@ -17,14 +17,7 @@
  * Deliberately analytics-free, like the other functions here (docs/logging.md).
  */
 
-import {
-  FALLBACK_CACHE_CONTROL,
-  pickQuery,
-  rejectDisallowedMethod,
-  sendRedirect,
-  type VercelReq,
-  type VercelRes,
-} from "./releaseAssets.js";
+import { FALLBACK_CACHE_CONTROL, sendRedirect } from "./releaseAssets.ts";
 
 const ACCOUNT_DIRECTORY_DEVICE_PAGE =
   "https://ade-account-directory-production.arulsharma1028.workers.dev/device";
@@ -43,8 +36,7 @@ function deviceRedirectLocation(rawUserCode: string | undefined): string {
   return `${ACCOUNT_DIRECTORY_DEVICE_PAGE}?user_code=${encodeURIComponent(dashed)}`;
 }
 
-export default function handler(req: VercelReq, res: VercelRes): void {
-  if (rejectDisallowedMethod(req, res)) return;
-  // Never cached: the code in the query is single-use and short-lived.
-  sendRedirect(res, deviceRedirectLocation(pickQuery(req.query.user_code)), FALLBACK_CACHE_CONTROL);
+export default function device(url: URL): Response {
+  const code = url.searchParams.get("user_code") ?? undefined;
+  return sendRedirect(deviceRedirectLocation(code), FALLBACK_CACHE_CONTROL);
 }

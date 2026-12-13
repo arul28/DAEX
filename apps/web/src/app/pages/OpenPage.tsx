@@ -650,12 +650,7 @@ export function OpenPage() {
     return () => link.remove();
   }, [webUrl]);
 
-  // Set dynamic OpenGraph tags so unfurlers that execute JS pick them up.
-  // CAVEAT: most chat-app unfurlers (Slack, Discord, iMessage) do NOT execute
-  // JS; for full unfurl coverage the apps/web build should be migrated to a
-  // static-site pre-render step that bakes per-route OG tags into the served
-  // HTML. og:image intentionally omitted until an actual asset exists at
-  // /og/open.png.
+  // The Worker sets the initial tags for unfurlers. Keep them current on client navigation.
   useEffect(() => {
     setOgTag("og:title", title);
     setOgTag("og:description", summary);

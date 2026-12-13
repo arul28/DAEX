@@ -246,7 +246,7 @@ const sections: Section[] = [
     body: [
       "Unless you turn website analytics off on this page, the site records a daily visit signal, an allowlisted page category, allowlisted button and feature-demo clicks, coarse browser error categories, and a daily event-budget summary. To understand where visitors come from, each event also carries the page address you are on, the site that linked you here, and any campaign tags (utm_source, utm_medium, utm_campaign, utm_term, utm_content) in the link you followed, plus the first such source this browser arrived from. Each event also carries your browser's user-agent string (browser name and version, and operating system) so that crawlers can be told apart from people. Page addresses keep only the path and campaign tags; other query parameters and fragments are removed, and only the linking site's address without its query is kept. It never sends an error message or stack trace.",
       "With website analytics on, the site also records session replays and heatmaps: the page layout, its public text, and where you click and how far you scroll. Anything you type is masked, all text on the /open and /pair link pages is masked, embedded demos and videos are not recorded, and the /open and /pair pages get no heatmap. Website analytics is on by default; before October 29, 2026 the site asked first.",
-      "The site uses a random browser ID in local storage for retention analysis, and keeps the visit's arrival source in session storage and the first arrival source in local storage. Nothing is sent until the page sees a mouse move, touch, key press or scroll, so automated link checkers are not counted; a flag in local storage remembers that this browser passed. Its own analytics events are capped at 40 per UTC day. Requests omit credentials, disable PostHog person profiles and location lookup, and use no analytics cookies. Like any HTTPS service, PostHog and Vercel, which hosts this site, still receive network details needed to answer the request. The site has no advertising pixels; one ran from October 20 to November 17, 2026 (see Changes).",
+      "The site uses a random browser ID in local storage for retention analysis, and keeps the visit's arrival source in session storage and the first arrival source in local storage. Nothing is sent until the page sees a mouse move, touch, key press or scroll, so automated link checkers are not counted; a flag in local storage remembers that this browser passed. Its own analytics events are capped at 40 per UTC day. Requests omit credentials, disable PostHog person profiles and location lookup, and use no analytics cookies. Like any HTTPS service, PostHog and Cloudflare, which hosts this site, still receive network details needed to answer the request. The site has no advertising pixels; one ran from October 20 to November 17, 2026 (see Changes).",
     ],
   },
   {
@@ -259,7 +259,7 @@ const sections: Section[] = [
           "Clerk — sign-in and account profiles.",
           "Stripe — payments and billing.",
           "Resend — DAEX's emails.",
-          "Cloudflare — DAEX's servers, databases and storage, the connection relay, the vault and key service, and diagnostic reports.",
+          "Cloudflare — this website, DAEX's servers, databases and storage, the connection relay, the vault and key service, and diagnostic reports.",
           "PostHog — product analytics, session replay, a copy of error reports, and the operational logs of DAEX's servers, in the United States.",
           "Sentry — error and crash reports, in the United States.",
           "OpenCode — Smart decisions and OpenCode Zen's free models.",
@@ -271,7 +271,6 @@ const sections: Section[] = [
           "Google and GitHub — sign-in, when you use them to sign in. GitHub also hosts DAEX's releases and receives the git and GitHub requests your agents make.",
           "AI providers you use — your prompts and the content your agents send, under each provider's terms.",
           "ipinfo.io and Open-Meteo — the weather widget.",
-          "Vercel — hosts this website.",
           "Mintlify — serves the documentation at /docs.",
           "Gravity (IRIS Inc.) — DAEX’s ad partner for ads in chats that use DAEX Cloud, and the host of DAEX Free Models; see Ads in DAEX Cloud chats below.",
           "OpenRouter — a routing service for model providers, used for some DAEX Free Models requests; see Ads in DAEX Cloud chats below.",

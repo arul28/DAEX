@@ -12,7 +12,16 @@ import { HOME_TITLE } from "./app/pages/HomePage";
 import { PRICING_TITLE } from "./app/pages/PricingPage";
 import { PRODUCT_ROUTES } from "./app/pages/product/pages";
 
-export const PRERENDERED_PAGES: ReadonlyArray<{ path: string; file: string; title: string; description: string }> = [
+// Pages without a dedicated card inherit the shared image and alt text in index.html.
+const cardAlts: Record<string, string> = {
+  "/cloud": "DAEX Cloud offers free Linux and macOS boxes. Two agents run a Linux checkout test and Xcode with an iPhone simulator.",
+  "/ios-apps": "Build and ship iOS apps without a Mac. A DAEX Cloud iPhone preview beside App Store Connect and TestFlight.",
+  "/models": "Free AI coding models in DAEX. DeepSeek V4.1 Flash and GLM 5.3 Flash need no API key. DAEX supports 13 agents and 200+ model providers.",
+  "/scouts": "Always-on helpers work while you sleep. Fox, owl and penguin Scouts above a research report in DAEX Cloud.",
+  "/testing": "DAEX agents test your app and record video proof. An agent tests a recipe app on a folding iPhone Duo.",
+};
+
+export const PRERENDERED_PAGES: ReadonlyArray<{ path: string; file: string; title: string; description: string; cardAlt?: string }> = [
   {
     path: "/",
     file: "index.html",
@@ -38,6 +47,7 @@ export const PRERENDERED_PAGES: ReadonlyArray<{ path: string; file: string; titl
     file: `${route.path.slice(1)}.html`,
     title: route.title,
     description: route.description,
+    cardAlt: cardAlts[route.path],
   })),
 ];
 

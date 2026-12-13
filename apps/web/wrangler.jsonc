@@ -1,0 +1,30 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "daex-web-staging",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-06-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // Keep device codes and shared link queries out of invocation logs.
+  "observability": { "enabled": true, "head_sampling_rate": 0.1, "logs": { "invocation_logs": false } },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    // Images bypass compute. Videos need byte ranges and only hashed bundles are immutable.
+    "run_worker_first": ["/pair/*", "/assets/*", "/demo/assets/*", "/film/*", "/videos/*"]
+  },
+  "env": {
+    "production": {
+      "name": "daex-web-production",
+      // Only the approved production deploy attaches routes. DNS stays under zone control.
+      "routes": [
+        { "pattern": "daex.dev/*", "zone_name": "daex.dev" },
+        { "pattern": "www.daex.dev/*", "zone_name": "daex.dev" },
+        { "pattern": "ade-app.dev/*", "zone_name": "ade-app.dev" },
+        { "pattern": "www.ade-app.dev/*", "zone_name": "ade-app.dev" }
+      ]
+    }
+  }
+}

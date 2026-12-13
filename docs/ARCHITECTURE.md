@@ -476,9 +476,12 @@ in the browser, and it renders only the front project (no
 
 The public site at daex.dev: marketing, pricing, downloads, the smart-QR / App
 Clip pairing handoff, the deeplink landing page, privacy and terms. A Vite/React
-SPA deployed on Vercel (`apps/web/vercel.json`); not a runtime dependency of the
-desktop app. `apps/web/api/` holds the serverless functions: installers and
-downloads (`install.ts`, `download.ts`), `/device` (the account sign-in link,
+site prerenders 11 pages and ships with the Cloudflare Worker in
+`apps/web/worker/index.ts`. The `ASSETS` binding serves `dist/`. Static images
+and the Apple association file take their headers from `public/_headers`.
+The Worker handles video byte ranges, immutable hashed bundles, Mintlify docs,
+the pairing page and the SPA fallback. `apps/web/api/` holds its handlers for
+installers and downloads (`install.ts`, `download.ts`), `/device` (the account sign-in link,
 redirected to the account directory's page) and `/open` (`open.ts`, the HTTPS
 half of the deeplink scheme, which rewrites OpenGraph tags for link unfurls and
 then tries the `daex://` link in the browser; see
@@ -487,10 +490,9 @@ then tries the `daex://` link in the browser; see
 `apps/desktop`. Public-site analytics is separately consented
 (`ade_marketing_*`, `marketingAnalytics.ts`); see [logging.md](./logging.md).
 
-The same Vercel project serves `ade-app.dev`. The first three `redirects` in
-`vercel.json` send its pages, versioned changelog pages included, to the same
-path and query on daex.dev with a 301 (`www.ade-app.dev` reaches the apex first
-through Vercel's domain-level 308). What stays on ade-app.dev: any other path
+The same Worker serves `ade-app.dev` and `www.ade-app.dev`. It redirects public
+pages, including versioned changelogs, to the same path and query on daex.dev
+with a 301. The old hosts still serve any other path
 with a dot (the AASA file under `/.well-known/`, which Apple fetches without
 following redirects;
 `/install.sh`, `/install.ps1`; images such as the PR-footer `/icon-flat.png`
@@ -502,8 +504,10 @@ that script sends any other `/` it renders (`?home`, a `#section`) to daex.dev.
 
 ### 2.6 Cloudflare Workers (`apps/push-relay/`, `apps/tunnel-relay/`, `apps/account-directory/`, `apps/webhook-relay/`)
 
-Four independent Workers, each with its own package, lockfile and
-`wrangler.jsonc`. Worker, D1, R2 and Durable Object names keep `ade-*` names
+The five backend Workers (including `apps/password-key-service/`) share the
+root npm lockfile. Each has its own package and `wrangler.jsonc`. The public
+site keeps a separate lockfile and uses the same pinned Wrangler in CI. Existing
+Worker, D1, R2 and Durable Object names keep `ade-*` names
 (frozen: a rename is a new, empty resource).
 
 - **`apps/account-directory/`**: Clerk-authenticated machine directory (D1),
@@ -1353,7 +1357,7 @@ apps/
   ade-cli/            # brain, manual runtime, `daex` CLI
   desktop/            # Electron client; also builds the hosted web client and /demo
   ios/                # SwiftUI controller (Xcode project ADE.xcodeproj, scheme ADE)
-  web/                # public site (Vite + React, Vercel)
+  web/                # public site (Vite + React, Cloudflare Worker with Static Assets)
   account-directory/  # Worker + D1: machines, device login, DAEX Cloud
   push-relay/         # Worker + D1: vault, settings, Activity, APNs
   tunnel-relay/       # Worker + Durable Object: DAEX Relay, DAEX MCP transport

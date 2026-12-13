@@ -15,7 +15,7 @@ DAEX ships **three independent tiers**, and a release conductor owns all three:
 
 - **desktop** — GitHub Actions release workflow, macOS, Windows and Linux assets
 - **iOS** — local ASC archive/export/upload to TestFlight
-- **Cloudflare web tier** — the `ade-web-client` Pages project and five Workers,
+- **Cloudflare web tier** — the `ade-web-client` Pages project and six Workers,
   plus the account-side state they depend on (D1 databases and their applied
   migrations, R2 buckets and their lifecycle rules, Durable Object migration
   tags, cron triggers, vars, secrets). Phase 5.5 owns this. Neither the desktop
@@ -1118,14 +1118,14 @@ a web change landed before the last desktop tag and its `deploy-web.yml` job
 failed or never ran, a `LAST_TAG..origin/main` diff reports that surface
 unchanged forever. Derive each surface's baseline from what actually deployed —
 the newest run whose **job for that surface** concluded `success`. Job names are
-`webclient`, `account-directory`, `webhook-relay`, `tunnel-relay`,
+`website`, `webclient`, `account-directory`, `webhook-relay`, `tunnel-relay`,
 `password-key-service`, `push-relay`;
 a skipped job is not a success and does not appear in `jobs` at all.
 
 ```bash
 runs="$(gh run list --repo arul28/DAEX --workflow deploy-web.yml --branch main \
   --json databaseId --limit 20 --jq '.[].databaseId')"
-for surface in webclient account-directory webhook-relay tunnel-relay password-key-service push-relay; do
+for surface in website webclient account-directory webhook-relay tunnel-relay password-key-service push-relay; do
   base=""
   for id in $runs; do
     sha="$(gh run view "$id" --repo arul28/DAEX --json headSha,jobs \
@@ -1146,6 +1146,7 @@ Then diff each surface against its own baseline (`$base` from above), using
 `deploy-web.yml`'s paths-filter verbatim:
 
 ```bash
+git log <base>..origin/main --oneline -- apps/web apps/account-directory/src/cloud/{plans,contract}.ts apps/desktop/src/shared/brand.ts package-lock.json  # website
 git log <base>..origin/main --oneline -- apps/account-directory   # account-directory
 git log <base>..origin/main --oneline -- apps/webhook-relay       # webhook-relay
 git log <base>..origin/main --oneline -- apps/tunnel-relay        # tunnel-relay
@@ -1191,6 +1192,7 @@ release changes one; do not trust this table over the file.
 
 | Surface | Config | Bindings and account resources | Deploy entry point |
 |---|---|---|---|
+| `daex-web-production` | `apps/web/wrangler.jsonc` | Static Assets `ASSETS` and the apex and www routes of daex.dev and ade-app.dev | `deploy-web.yml` job `website` |
 | `ade-web-client` (Pages) | none in repo; built by `apps/desktop/vite.webclient.config.ts` | custom domain `app.ade-app.dev`, Pages URL `ade-web-client.pages.dev` | `npx wrangler@4.105.0 pages deploy apps/desktop/dist/web-client --project-name ade-web-client` |
 | `ade-account-directory` / `ade-account-directory-production` | `apps/account-directory/wrangler.jsonc` | D1 `DB` → `ade-account-directory` (`215bebd4-6601-4705-ab6e-e6f2d1397156`) / `ade-account-directory-production` (`38ebe0bb-ac4d-4b39-b73e-bab2f0092971`), `migrations_dir: migrations`; R2 `DIAGNOSTICS` → `ade-diagnostics` / `ade-diagnostics-production`; vars `ONLINE_WINDOW_MS`, `WEB_CLIENT_ORIGIN`, `PUSH_RELAY_URL`, `DIAGNOSTICS_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_RETENTION_DAYS`, `USAGE_RESEARCH_STORAGE_CEILING_MB`; secrets `DIRECTORY_AUTH_SECRET`, `CLERK_JWKS_URL`, `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID`; cron `* * * * *`; observability on | `npm run deploy:production` |
 | `ade-github-webhook-relay` | `apps/webhook-relay/wrangler.jsonc` | D1 `DB` → `ade-github-relay` (`65e81b4d-2894-444f-9546-390815533b3b`), `migrations_dir: migrations`; Durable Object `REPO_EVENTS` → `RepoEventsDurableObject`, migration tag `v1` (`new_sqlite_classes`); secret `GITHUB_BETA_DISPATCH_TOKEN` (Beta timer); cron `17,47 * * * *` | `npm run deploy` |
@@ -1218,15 +1220,16 @@ deploying, and verify it post-deploy.
 
 ### Step 3: Drift preflight — declared bindings vs the account
 
-Run this **before** any deploy. The five Workers are one npm workspace (the
+Run this **before** any deploy. The five backend Workers are one npm workspace (the
 root `package.json` lists them under `workspaces`, with one root
-`package-lock.json`), so one `npm ci` at the repo root installs every Worker and
+`package-lock.json`), so one `npm ci` at the repo root installs those Workers and
 pins wrangler. Without that install, `npx wrangler` has nothing local to resolve
 and silently fetches whatever is newest on npm. Install first, then keep every
 invocation inside a Worker directory:
 
 ```bash
-npm ci                                                  # repo root: all five Workers
+npm ci                                                  # repo root: five backend Workers and Wrangler
+npm --prefix apps/web ci                                # public site
 (cd apps/account-directory && npx wrangler --version)   # expect 4.112.0
 (cd apps/account-directory && npx wrangler whoami)      # CLOUDFLARE_ACCOUNT_ID → right account
 ```
