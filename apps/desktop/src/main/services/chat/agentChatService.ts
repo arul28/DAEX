@@ -12085,7 +12085,7 @@ export function buildComputerUseDirective(
       "Before screen, app, simulator or browser work read **daex-computer-use**. Never close, quit or hide apps you didn't open. Never use `@oai/sky`.",
       ownScreen
         ? "Only on request: user's screen, `mcp__computer_use`, `osascript`, `cliclick`, `screencapture`."
-        : "User's screen only on request. `mcp__computer_use` drives it: start with `list_apps` or `get_app_state`, honor per-app approvals.",
+        : "User's screen only on request. If `mcp__computer_use` is available, it drives that screen: start with `list_apps` or `get_app_state` and honor per-app approvals.",
       // Only an external backend has a status to read.
       ...(hasExternalBackends
         ? ["Call `get_computer_use_backend_status` first if exposed, else proceed. Honor the requested backend. If unavailable, stop and report, never switch."]
