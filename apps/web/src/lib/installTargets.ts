@@ -6,10 +6,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 /**
  * Everything the install dialog says, per platform, in one place.
  *
- * The Windows release contract test reads this module to pin the wording of
- * the Windows install path, so the copy here is a contract, not decoration.
- * Nothing auto-detects OS or architecture anywhere in this flow — visitors
- * pick their own machine.
+ * The browser suggests the initial OS. Visitors pick their own architecture.
  */
 export type InstallPlatform = "mac" | "windows" | "linux";
 
@@ -24,10 +21,6 @@ export type InstallDownload = {
 
 export type InstallTarget = {
   platform: InstallPlatform;
-  /** Dialog heading. */
-  title: string;
-  /** One line under the heading, when there is one. */
-  subtitle?: string;
   terminal: {
     heading: string;
     command: string;
@@ -68,14 +61,13 @@ export const BREW_INSTALL_COMMAND = "brew install --cask arul28/daex/daex";
 export const INSTALL_TARGETS: Readonly<Record<InstallPlatform, InstallTarget>> = Object.freeze({
   mac: {
     platform: "mac",
-    title: `Get ${BRAND.NAME} for Mac`,
     terminal: {
-      heading: "Install from your terminal",
+      heading: "Terminal",
       command: MAC_INSTALL_COMMAND,
       analyticsFeature: MARKETING_FEATURES.COPY_INSTALL_COMMAND_MAC,
     },
     downloads: {
-      heading: "or Download from file",
+      heading: "Choose your installer",
       options: [
         {
           href: LINKS.downloadMacArm64,
@@ -86,13 +78,13 @@ export const INSTALL_TARGETS: Readonly<Record<InstallPlatform, InstallTarget>> =
         {
           href: LINKS.downloadMacX64,
           label: "Intel",
-          detail: "x86_64 Macs",
+          detail: "Intel-based Macs",
           analyticsCta: MARKETING_CTA_LABELS.DOWNLOAD_MAC_X64,
         },
       ],
     },
     footnote: {
-      text: "Homebrew, if you prefer:",
+      text: "Homebrew",
       command: BREW_INSTALL_COMMAND,
       commandAnalyticsFeature: MARKETING_FEATURES.COPY_BREW_COMMAND,
     },
@@ -100,14 +92,13 @@ export const INSTALL_TARGETS: Readonly<Record<InstallPlatform, InstallTarget>> =
   },
   windows: {
     platform: "windows",
-    title: `Get ${BRAND.NAME} for Windows`,
     terminal: {
-      heading: "Install from your terminal",
+      heading: "PowerShell",
       command: WINDOWS_INSTALL_COMMAND,
       analyticsFeature: MARKETING_FEATURES.COPY_INSTALL_COMMAND_WINDOWS,
     },
     downloads: {
-      heading: "or Download from file",
+      heading: "Choose your installer",
       options: [
         {
           href: LINKS.downloadWindows,
@@ -131,7 +122,6 @@ export const INSTALL_TARGETS: Readonly<Record<InstallPlatform, InstallTarget>> =
   },
   linux: {
     platform: "linux",
-    title: `Get ${BRAND.NAME} for Linux`,
     terminal: {
       heading: "No desktop? Install just the brain",
       command: LINUX_INSTALL_COMMAND,

@@ -3,10 +3,9 @@
  * Writes `/`, `/pricing` and the product pages as real HTML after `vite build`
  * (`src/entry-server.tsx`, built with `vite build --ssr`):
  *
- * - `dist/index.html`: the home page, prerendered (Vercel serves it for `/`);
- * - `dist/pricing.html`: the pricing page (`vercel.json` rewrites `/pricing`);
- * - `dist/<name>.html`: each product page, `/cloud`, `/scouts` and the rest
- *   (`vercel.json` rewrites each one);
+ * - `dist/index.html`: the home page, prerendered;
+ * - `dist/pricing.html`: the pricing page;
+ * - `dist/<name>.html`: each product page, `/cloud`, `/scouts` and the rest;
  * - `dist/spa.html`: the empty shell every other route gets, so no other page
  *   ever flashes the home page's markup.
  *
@@ -65,6 +64,14 @@ for (const page of PRERENDERED_PAGES) {
     /(<meta\s+(?:property="og|name="twitter):(title|description)"\s+content=")[^"]*(")/g,
     (_, start, field, end) => start + escapeAttr(page[field]) + end,
   );
+  if (page.cardAlt) {
+    const image = `https://daex.dev/og${page.path}.png`;
+    if (!fs.existsSync(path.join(dist, "og", page.path.slice(1) + ".png"))) throw new Error(`Missing ${image}`);
+    html = html.replace(
+      /(<meta\s+(?:property="og|name="twitter):image(:alt)?"\s+content=")[^"]*(")/g,
+      (_, start, alt, end) => start + escapeAttr(alt ? page.cardAlt : image) + end,
+    );
+  }
   fs.writeFileSync(path.join(dist, page.file), html);
   console.log(`prerendered ${page.path} -> dist/${page.file} (${Math.round(html.length / 1024)} KB)`);
 }

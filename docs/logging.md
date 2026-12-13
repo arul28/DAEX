@@ -575,9 +575,11 @@ mounted by `MarketingAnalyticsBridge.tsx`. Default-on with a browser-local
 opt-out on `/privacy`. One saved on ade-app.dev moves to daex.dev only when a
 page still loads there (a signed-in `/`); ade-app.dev pages otherwise 301 to
 daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 40 events per
-browser per UTC day. It sends straight from the browser to PostHog (no Vercel
-function, no Vercel analytics, no log drain). Production gets the public
-`VITE_POSTHOG_*` values; Preview and Development stay inert.
+browser per UTC day. The browser sends events directly to PostHog through the
+first-party `/_t/` path. The website Worker streams requests to the US ingestion
+and asset hosts, drops cookies and authorization, and never creates analytics
+events. Invocation logging is off to keep device codes and share URLs out of logs.
+Only the production build receives the public `VITE_POSTHOG_*` values.
 
 ### LLM analytics
 
@@ -711,14 +713,14 @@ Build validation rejects a personal `phx_` key.
 - Hosted web client build (deploy-web.yml): `VITE_POSTHOG_PROJECT_TOKEN` from
   the `ADE_POSTHOG_PROJECT_TOKEN` secret (`vite.webclient.config.ts` rejects
   non-`phc_` tokens).
-- Vercel Production: `VITE_POSTHOG_PROJECT_TOKEN`, `VITE_POSTHOG_HOST`
+- Public site production build (`deploy-web.yml`, `website` job): `VITE_POSTHOG_PROJECT_TOKEN`, `VITE_POSTHOG_HOST`
   (`apps/web/vite.config.ts` rejects non-`phc_` tokens).
 - Capture origin `https://us.i.posthog.com`; management API
   `https://us.posthog.com`.
 
 The full-access personal key lives only in encrypted DAEX secrets; map it to
 `POSTHOG_PERSONAL_API_KEY` (with `POSTHOG_PROJECT_ID`, `POSTHOG_HOST`) for the
-provisioner process only. Never put it in GitHub Actions, Vercel, an app bundle,
+provisioner process only. Never put it in GitHub Actions, a Worker, an app bundle,
 an `.env` file, source control, logs or a command argument.
 
 Release workflows use a second, scoped personal key (GitHub secrets

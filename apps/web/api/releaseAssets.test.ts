@@ -14,12 +14,8 @@ import {
   resolveVersionedRedirect,
   selectAssetUrl,
   stableAssetUrl,
-  type VercelRes,
 } from "./releaseAssets.js";
-import deviceHandler from "./device.js";
-import downloadHandler from "./download.js";
-import installHandler from "./install.js";
-import openHandler, { describeOpenTarget, fallbackShell, parseOpenTarget } from "./open.js";
+import worker from "../worker/index.ts";
 
 const DOWNLOAD_PREFIX = "https://github.com/arul28/DAEX/releases/download/v1.2.52";
 
@@ -181,41 +177,12 @@ test("resolveVersionedRedirect falls back to the releases page, uncached", async
   }
 });
 
+const env = { ASSETS: { async fetch() { return new Response(null, { status: 404 }); } } };
 
-
-
-
-type CapturedResponse = {
-  res: VercelRes;
-  headers: Record<string, string>;
-  statusCode: number | null;
-  body: string | undefined;
-};
-
-function captureResponse(): CapturedResponse {
-  const captured: CapturedResponse = {
-    headers: {},
-    statusCode: null,
-    body: undefined,
-    res: undefined as unknown as VercelRes,
-  };
-  const res: VercelRes = {
-    status(code) {
-      captured.statusCode = code;
-      return res;
-    },
-    setHeader(name, value) {
-      captured.headers[name] = value;
-    },
-    end(body) {
-      captured.body = body;
-    },
-  };
-  captured.res = res;
-  return captured;
+function visit(path: string, method = "GET", host = "daex.dev", cookie = "") {
+  return worker.fetch(new Request(`https://${host}${path}`, { method, headers: { cookie } }), env);
 }
 
-/** Runs a handler with analytics configured and every capture POST counted. */
 async function withCountedCaptures(
   run: () => Promise<void>,
 ): Promise<number> {
@@ -245,61 +212,40 @@ async function withCountedCaptures(
   return captures;
 }
 
-test("a write verb is refused before it can redirect or record a download", async () => {
-  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
-    const download = captureResponse();
-    const install = captureResponse();
-    const captures = await withCountedCaptures(async () => {
-      await downloadHandler(
-        { method, query: { kind: "brain", target: "linux-x64" }, headers: {} },
-        download.res,
-      );
-      await installHandler({ method, query: { script: "sh" }, headers: {} }, install.res);
-    });
-    for (const answer of [download, install]) {
-      assert.equal(answer.statusCode, 405);
-      assert.equal(answer.headers.Allow, "GET, HEAD");
-      assert.equal(answer.headers.Location, undefined);
-      assert.equal(answer.headers["Cache-Control"], FALLBACK_CACHE_CONTROL);
+test("writes to link and release endpoints cannot redirect or reach analytics", async () => {
+  const captures = await withCountedCaptures(async () => {
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      for (const path of ["/device", "/open", "/download/brain/linux-x64", "/download/windows", "/install.sh", "/install.ps1"]) {
+        const response = await visit(path, method);
+        assert.equal(response.status, 405);
+        assert.equal(response.headers.get("Allow"), "GET, HEAD");
+        assert.equal(response.headers.get("Location"), null);
+        assert.equal(response.headers.get("Cache-Control"), FALLBACK_CACHE_CONTROL);
+      }
     }
-    assert.equal(captures, 0, `${method} must not reach analytics`);
-  }
+  });
+  assert.equal(captures, 0);
 });
 
-// docs/logging.md pins the public site to browser-only PostHog capture, so the
-// redirect endpoints must never reach analytics for ANY method.
-test("HEAD gets the same redirect as GET and neither reaches analytics", async () => {
-  const headDownload = captureResponse();
-  const getDownload = captureResponse();
-  const headInstall = captureResponse();
-  const getInstall = captureResponse();
-
-  const headCaptures = await withCountedCaptures(async () => {
-    await downloadHandler(
-      { method: "HEAD", query: { kind: "brain", target: "linux-x64" }, headers: {} },
-      headDownload.res,
-    );
-    await installHandler({ method: "HEAD", query: { script: "sh" }, headers: {} }, headInstall.res);
+test("release paths control the download even with conflicting queries and never capture analytics", async () => {
+  const captures = await withCountedCaptures(async () => {
+    for (const method of ["HEAD", "GET"]) {
+      for (const [path, location, cache] of [
+        ["/download/brain/linux-x64?target=win32-x64", DOWNLOAD_PREFIX + "/daex-linux-x64", REDIRECT_CACHE_CONTROL],
+        ["/download/brain/%6Cinux-x64", DOWNLOAD_PREFIX + "/daex-linux-x64", REDIRECT_CACHE_CONTROL],
+        ["/download/%ZZ", RELEASES_LATEST_PAGE, FALLBACK_CACHE_CONTROL],
+        ["/install.sh?script=ps1", stableAssetUrl("install.sh"), SCRIPT_CACHE_CONTROL],
+        ["/download/unknown?slug=windows", RELEASES_LATEST_PAGE, FALLBACK_CACHE_CONTROL],
+      ]) {
+        const response = await visit(path, method, "ade-app.dev");
+        assert.equal(response.status, 302);
+        assert.equal(response.headers.get("Location"), location);
+        assert.equal(response.headers.get("Cache-Control"), cache);
+        assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+      }
+    }
   });
-  const getCaptures = await withCountedCaptures(async () => {
-    await downloadHandler(
-      { method: "GET", query: { kind: "brain", target: "linux-x64" }, headers: {} },
-      getDownload.res,
-    );
-    await installHandler({ method: "GET", query: { script: "sh" }, headers: {} }, getInstall.res);
-  });
-
-  assert.equal(headCaptures, 0);
-  assert.equal(getCaptures, 0);
-  assert.deepEqual(headDownload.headers, getDownload.headers);
-  assert.deepEqual(headInstall.headers, getInstall.headers);
-  assert.equal(headDownload.statusCode, 302);
-  assert.equal(headInstall.statusCode, 302);
-  assert.equal(getDownload.headers.Location, `${DOWNLOAD_PREFIX}/daex-linux-x64`);
-  assert.equal(getDownload.headers["Cache-Control"], REDIRECT_CACHE_CONTROL);
-  assert.equal(getDownload.headers["Referrer-Policy"], "no-referrer");
-  assert.equal(getInstall.headers.Location, stableAssetUrl("install.sh"));
-  assert.equal(getInstall.headers["Cache-Control"], SCRIPT_CACHE_CONTROL);
+  assert.equal(captures, 0);
 });
 
 // /device is the sign-in link `ade connect` prints and draws as a QR code. In a
@@ -323,137 +269,107 @@ test("the sign-in link forwards a well-formed code to the account directory, and
     ["ABCD-EFGH\r\nSet-Cookie: x=1", page],
     [["ABCD-EFGH", "https://evil.example"], `${page}?user_code=ABCD-EFGH`],
   ];
-  for (const [userCode, location] of cases) {
-    const answer = captureResponse();
-    const captures = await withCountedCaptures(async () => {
-      await deviceHandler({ method: "GET", query: { user_code: userCode }, headers: {} }, answer.res);
-    });
-    assert.equal(answer.statusCode, 302, `status for ${JSON.stringify(userCode)}`);
-    assert.equal(answer.headers.Location, location, `location for ${JSON.stringify(userCode)}`);
-    // The code is single-use and short-lived, so the hop is never cached.
-    assert.equal(answer.headers["Cache-Control"], FALLBACK_CACHE_CONTROL);
-    assert.equal(captures, 0, "the redirect must not reach analytics");
-  }
-
-  const write = captureResponse();
-  await deviceHandler({ method: "POST", query: { user_code: "ABCD-EFGH" }, headers: {} }, write.res);
-  assert.equal(write.statusCode, 405);
-  assert.equal(write.headers.Location, undefined);
+  const captures = await withCountedCaptures(async () => {
+    for (const [userCode, location] of cases) {
+      const query = new URLSearchParams();
+      for (const code of [userCode].flat()) if (code !== undefined) query.append("user_code", code);
+      const response = await visit("/device?" + query, "GET", "ade-app.dev");
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get("Location"), location);
+      assert.equal(response.headers.get("Cache-Control"), FALLBACK_CACHE_CONTROL);
+    }
+  });
+  assert.equal(captures, 0);
 });
 
-// /open reflects query parameters into CDN-cached OG HTML and serves fallback HTML
-// when the SPA shell cannot be fetched; enforce method checks, target parity,
-// control-char/length bounds, and preserving /open on fallback.
-test("/open rejects write methods, answers HEAD without body, and preserves /open in fallback HTML", async () => {
-  const captureOpen = () => {
-    const captured = {
-      headers: {} as Record<string, string>,
-      statusCode: null as number | null,
-      body: undefined as string | undefined,
-    };
-    const res = {
-      status(code: number) {
-        captured.statusCode = code;
-        return res;
-      },
-      setHeader(name: string, value: string) {
-        captured.headers[name] = value;
-      },
-      send(body: string) {
-        captured.body = body;
-      },
-      end(body?: string) {
-        captured.body = body;
-      },
-    };
-    return { captured, res };
-  };
-
-  const post = captureOpen();
-  await openHandler(
-    { method: "POST", url: "/open?type=pr&number=42", query: { type: "pr", number: "42" }, headers: {} },
-    post.res,
-  );
-  assert.equal(post.captured.statusCode, 405);
-  assert.equal(post.captured.headers.Allow, "GET, HEAD");
-  assert.equal(post.captured.headers["Cache-Control"], FALLBACK_CACHE_CONTROL);
-
-  const head = captureOpen();
-  await openHandler(
-    { method: "HEAD", url: "/open?type=lane-share&id=ls_0123456789abcdef0123456789abcdef", query: { type: "lane-share", id: "ls_0123456789abcdef0123456789abcdef" }, headers: {} },
-    head.res,
-  );
-  assert.equal(head.captured.statusCode, 200);
-  assert.equal(head.captured.body, undefined);
-
-  const html = fallbackShell(
-    "Open a shared lane in DAEX",
-    "Someone shared a lane with you.",
-    "https://ade-app.dev/open?type=lane-share&id=ls_0123456789abcdef0123456789abcdef",
-    "?type=lane-share&id=ls_0123456789abcdef0123456789abcdef",
-  );
-  assert.match(html, /https:\/\/app\.ade-app\.dev\/open\?type=lane-share&amp;id=ls_0123456789abcdef0123456789abcdef/);
-  assert.doesNotMatch(html, /window\.location\.replace\("\/"/);
-
-  // Long valid encoded file links (>2,048 chars) still preserve their target in
-  // the fallback link even while og:url stays bounded.
-  const longQuery = `?type=file&path=${encodeURIComponent(`docs/${"日本語/".repeat(260)}notes.md`)}`;
-  assert.ok(longQuery.length > 2048);
-  const degraded = captureOpen();
+test("docs and analytics proxies keep site credentials and vendor cookies on their own origins", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
-    throw new Error("offline");
-  }) as typeof fetch;
+  const docs = "https://ade-ac1c6011.mintlify.dev";
+  const assets = "https://us-assets.i.posthog.com";
+  const cases = [
+    ["/_t/i/v0/e/?ip=0", "https://us.i.posthog.com/i/v0/e/?ip=0", "POST"],
+    ["/_t/static/array.js", assets + "/static/array.js", "GET"],
+    ["/_t/array/config.js", assets + "/array/config.js", "GET"],
+    ["/docs", docs + "/docs", "GET"],
+    ["/media/current/demo.png", docs + "/docs/media/current/demo.png", "GET"],
+  ] as const;
   try {
-    await openHandler(
-      { method: "GET", url: `/open${longQuery}`, query: { type: "file", path: "docs/notes.md" }, headers: {} },
-      degraded.res,
-    );
+    for (const [path, upstream, method] of cases) {
+      globalThis.fetch = async (input, init) => {
+        assert.equal(String(input), upstream);
+        assert.equal(init?.method, method);
+        assert.equal(init?.redirect, "manual");
+        const headers = new Headers(init?.headers);
+        for (const name of ["Cookie", "Authorization", "Referer"]) assert.equal(headers.has(name), false, name);
+        assert.equal(headers.get("X-Forwarded-Host"), "daex.dev");
+        if (method === "POST") assert.equal(await new Response(init?.body).text(), "event");
+        return new Response(null, {
+          status: path === "/docs" ? 307 : 204,
+          headers: { "Set-Cookie": "vendor=1", ...(path === "/docs" && { Location: docs + "/docs/welcome?q=1" }) },
+        });
+      };
+      const response = await worker.fetch(new Request("https://daex.dev" + path, {
+        method,
+        headers: { Cookie: "ade_signed_in=1", Authorization: "Bearer example", Referer: "https://daex.dev/open" },
+        body: method === "POST" ? "event" : undefined,
+      }), env);
+      assert.equal(response.status, path === "/docs" ? 307 : 204);
+      assert.equal(response.headers.has("Set-Cookie"), false);
+      if (path === "/docs") assert.equal(response.headers.get("Location"), "https://daex.dev/docs/welcome?q=1");
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(degraded.captured.statusCode, 200);
-  assert.match(degraded.captured.body ?? "", /property="og:url" content="https:\/\/ade-app\.dev\/open"/);
-  assert.ok(
-    (degraded.captured.body ?? "").includes(`href="https://app.ade-app.dev/open${longQuery.replace(/&/g, "&amp;")}"`),
-    "fallback link must preserve long /open query",
-  );
 });
 
-test("/open parses lane-share, automation-run, and ownership-only pr targets while bounding and sanitizing OG fields", () => {
-  assert.equal(
-    parseOpenTarget({ type: "lane-share", id: "ls_0123456789abcdef0123456789abcdef" }).kind,
-    "lane-share",
-  );
-  assert.equal(
-    parseOpenTarget({ type: "lane-share-link", id: "lk_0123456789abcdef0123456789abcdef" }).kind,
-    "lane-share-link",
-  );
-  assert.equal(parseOpenTarget({ type: "lane-share", id: "ls_bad" }).kind, "unknown");
-  assert.equal(
-    parseOpenTarget({ type: "automation-run", rule: "rule-1", id: "run-2" }).kind,
-    "automation-run",
-  );
-  assert.deepEqual(
-    parseOpenTarget({ type: "pr", number: "99", accountMachineKey: "mac-1", projectId: "proj-1" }),
-    { kind: "pr", number: 99 },
-  );
-  assert.equal(parseOpenTarget({ type: "pr", number: "99", accountMachineKey: "mac-1" }).kind, "unknown");
-  assert.deepEqual(
-    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" }),
-    { kind: "session", sessionId: "chat-1" },
-  );
-  assert.equal(
-    describeOpenTarget(parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" })).title,
-    "Open chat in DAEX",
-  );
-  assert.equal(
-    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1", projectId: "" }).kind,
-    "unknown",
-  );
+test("old hosts preserve the signed-in handoff and never send app links to marketing", async () => {
+  const shell = { ASSETS: { async fetch() { return new Response(); } } };
+  for (const host of ["ade-app.dev", "www.ade-app.dev"]) {
+    for (const path of ["/", "/pricing?q=1", "/docs/changelog/v1.2.3", "/opening"]) {
+      const response = await visit(path, "GET", host, "other_ade_signed_in=1; ade_signed_in=10");
+      assert.equal(response.status, 301);
+      assert.equal(response.headers.get("Location"), "https://daex.dev" + path);
+      assert.equal(response.headers.get("Cache-Control"), "no-store");
+    }
+    for (const [path, cookie] of [
+      ["/", "other=2; ade_signed_in=1; third=3"], ["/?from=daex.dev", ""],
+      ["/invite/abc", ""], ["/pair/", ""], ["/link-status", ""], ["/download", ""],
+    ]) {
+      const response = await worker.fetch(new Request(`https://${host}${path}`, { headers: { cookie } }), shell);
+      assert.equal(response.status, 200, path);
+    }
+  }
+});
 
-  const longInjectedPath = `src/${"a".repeat(250)}\r\n<script>alert(1)</script>`;
-  const described = describeOpenTarget(parseOpenTarget({ type: "file", path: longInjectedPath }));
-  assert.ok(described.description.length <= 160, "OG description must stay bounded");
-  assert.doesNotMatch(described.description, /[\x00-\x1f\x7f]/);
+test("shared links use the bundled shell, escape target data and keep the canonical origin", async () => {
+  const query = new URLSearchParams({ type: "branch", repo: 'a"><script>', branch: "$&" });
+  const response = await worker.fetch(new Request("https://ade-app.dev/open?" + query), {
+    ASSETS: {
+      async fetch(request) {
+        assert.equal(request.url, "https://ade-app.dev/spa.html");
+        return new Response('<meta property="og:title" content=""><meta property="og:url" content=""><meta name="twitter:title" content="">');
+      },
+    },
+  });
+  const body = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(body.match(/a&quot;&gt;&lt;script&gt;.*?\$&amp;/g)?.length, 2);
+  assert.ok(body.includes("https://ade-app.dev/open?" + query.toString().replaceAll("&", "&amp;")));
+  assert.doesNotMatch(body, /<script>/);
+});
+
+test("handoff routes isolate private links and preserve a long target when the shell is unavailable", async () => {
+  const env = { ASSETS: { fetch: async () => new Response(null, { status: 503 }) } };
+  const query = new URLSearchParams({ type: "file", path: "docs/" + "日本語/".repeat(260) + "notes.md" });
+  for (const path of ["/open?" + query, "/pair/", "/invite/example", "/device"]) {
+    const response = await worker.fetch(new Request("https://ade-app.dev" + path), env);
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+    assert.equal(response.headers.get("Content-Security-Policy"), "frame-ancestors 'none'");
+    if (path.startsWith("/open")) {
+      assert.equal(response.status, 200);
+      const html = await response.text();
+      assert.ok(html.includes('property="og:url" content="https://ade-app.dev/open"'));
+      assert.ok(html.includes(`href="https://app.ade-app.dev/open?${query.toString().replaceAll("&", "&amp;")}"`));
+    }
+  }
 });

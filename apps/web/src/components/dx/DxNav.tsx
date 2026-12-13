@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, Bot, CreditCard, Download, ChevronDown, Cloud, FlaskConical, Globe, GitPullRequest, Layers, Menu, Monitor, Smartphone, Sparkles, X, type LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { GithubStars, ProductHuntBadge, useGithubStars } from "./Community";
 import { LINKS } from "../../lib/links";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, type MarketingFeature } from "../../lib/marketingAnalytics";
 import { usePhone, usePlatform } from "../../lib/usePlatform";
@@ -76,7 +77,8 @@ function AnnouncementBar() {
       className="dx-announce group relative flex h-10 items-center justify-center gap-3 overflow-hidden px-4 text-[14px] font-semibold text-white"
     >
       <span className="rounded-full bg-white px-2.5 py-0.5 text-[12px] font-bold text-[color:var(--dx-violet-ink)] shadow-[0_0_18px_rgba(255,255,255,0.6)]">New</span>
-      <span className="truncate">Build and ship iOS apps without a Mac — for free</span>
+      <span className="truncate max-sm:hidden">Build and ship iOS apps without a Mac — for free</span>
+      <span className="text-[13px] sm:hidden">Ship iOS apps free without a Mac</span>
       <ArrowRight className="h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5" />
     </Link>
   );
@@ -88,6 +90,7 @@ function AnnouncementBar() {
  */
 export function DxNav() {
   const { openInstall, openPhone } = useInstallDialog();
+  const stars = useGithubStars();
   const platform = usePlatform();
   const phone = usePhone();
   const location = useLocation();
@@ -153,7 +156,7 @@ export function DxNav() {
     <>
       <AnnouncementBar />
       <header className="dx-navbar sticky top-0 z-50 -mb-[var(--dx-nav-h)] h-[var(--dx-nav-h)] px-3 pt-3 sm:px-5" ref={megaRef} onPointerLeave={(e) => e.pointerType === "mouse" && closeSoon()}>
-        <div className="relative mx-auto flex h-[58px] max-w-[1040px] items-center justify-between gap-4 rounded-full bg-[#150f2e]/[0.93] pl-4 pr-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_0_0_1px_rgba(201,184,255,0.16),0_18px_50px_-18px_rgba(109,74,255,0.6)] backdrop-blur-xl backdrop-saturate-150 sm:pl-5">
+        <div className="relative mx-auto flex h-[58px] max-w-[1180px] items-center justify-between gap-4 rounded-full bg-[#150f2e]/[0.93] pl-4 pr-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_0_0_1px_rgba(201,184,255,0.16),0_18px_50px_-18px_rgba(109,74,255,0.6)] backdrop-blur-xl backdrop-saturate-150 sm:pl-5">
           <div className="flex items-center gap-5 lg:gap-7">
             <DxLogo />
             <nav aria-label="Main" className="hidden items-center gap-1 min-[960px]:flex">
@@ -175,7 +178,13 @@ export function DxNav() {
               </a>
             </nav>
           </div>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-2 whitespace-nowrap">
+            <div className="mr-2 hidden min-[1160px]:flex">
+              <ProductHuntBadge />
+            </div>
+            <div className="hidden min-[960px]:flex">
+              <GithubStars stars={stars} />
+            </div>
             <a
               href={LINKS.webClient}
               target="_blank"
@@ -251,8 +260,12 @@ export function DxNav() {
         {mega && <div aria-hidden className="fixed inset-0 -z-20 hidden bg-[#0b0910]/40 backdrop-blur-[6px] min-[960px]:block" />}
 
         {menu && (
-          <div className="fixed inset-x-0 bottom-0 top-[var(--dx-nav-h)] z-40 overflow-y-auto bg-[#110f1a] min-[960px]:hidden">
-            <nav id="dx-menu" aria-label="Main" className="px-5 pb-10 pt-4">
+          <div className="absolute inset-x-0 top-full z-40 h-[calc(100dvh-var(--dx-nav-h))] overflow-y-auto overscroll-contain bg-[#110f1a] min-[960px]:hidden">
+            <nav id="dx-menu" aria-label="Main" className="px-5 pb-20 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+                <GithubStars stars={stars} drawer />
+                <ProductHuntBadge />
+              </div>
               {PRODUCT.map((group) => (
                 <div key={group.title} className="border-b border-white/[0.08] py-4">
                   <p className="mb-1 text-[13px] font-semibold text-white/50">{group.title}</p>

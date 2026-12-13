@@ -119,6 +119,15 @@
     0 16px 40px -12px rgba(6, 3, 23, 0.88),
     0 0 54px -10px rgba(124, 92, 255, 0.78);
 }
+/* Keep the clouds at both edges of the home hero on tall laptop screens.
+   Fade the artwork into the sky behind the workspace on taller tablets. */
+@media (min-width: 768px) and (max-aspect-ratio: 3/2) {
+  .dx-rise [data-layer="sky"] img {
+    height: min(100%, 76vw);
+    object-fit: fill;
+    mask-image: linear-gradient(#000 76%, transparent);
+  }
+}
 @media (min-width: 768px) and (prefers-reduced-motion: no-preference) {
   .dx-rise [data-layer="sky"] { transform: scale(calc(1 + var(--p) * 0.18)); transform-origin: 50% 70%; }
   .dx-rise [data-layer="copy"] {

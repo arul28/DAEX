@@ -1,5 +1,5 @@
 /**
- * Vercel serverless function behind /install.sh and /install.ps1 — the two
+ * Worker handler behind /install.sh and /install.ps1 — the two
  * URLs printed in the install dialog's one-liners:
  *
  *   curl -fsSL https://daex.dev/install.sh | sh
@@ -11,32 +11,17 @@
  * the final hop itself, GitHub supplies the Content-Type. Nothing here proxies
  * script bytes, so a compromised function cannot rewrite what people pipe into
  * a shell.
- *
- * Deliberately analytics-free: docs/logging.md pins the public site to direct
- * browser-to-PostHog capture with zero Vercel-side analytics compute, and the
- * install dialog already records the click that produced this request.
  */
-
 import {
-  RELEASES_LATEST_PAGE,
-  SCRIPT_CACHE_CONTROL,
-  FALLBACK_CACHE_CONTROL,
+  fallbackRedirect,
   installScript,
-  pickQuery,
-  rejectDisallowedMethod,
+  resolveStableRedirect,
+  SCRIPT_CACHE_CONTROL,
   sendRedirect,
-  stableAssetUrl,
-  type VercelReq,
-  type VercelRes,
-} from "./releaseAssets.js";
+} from "./releaseAssets.ts";
 
-export default async function handler(req: VercelReq, res: VercelRes): Promise<void> {
-  if (rejectDisallowedMethod(req, res)) return;
-
-  const entry = installScript(pickQuery(req.query.script));
-
-  const location = entry ? stableAssetUrl(entry.asset) : RELEASES_LATEST_PAGE;
-  const cacheControl = entry ? SCRIPT_CACHE_CONTROL : FALLBACK_CACHE_CONTROL;
-
-  sendRedirect(res, location, cacheControl);
+export default function install(script: string | undefined): Response {
+  const entry = installScript(script);
+  const redirect = entry ? resolveStableRedirect(entry.asset, SCRIPT_CACHE_CONTROL) : fallbackRedirect();
+  return sendRedirect(redirect.location, redirect.cacheControl);
 }
