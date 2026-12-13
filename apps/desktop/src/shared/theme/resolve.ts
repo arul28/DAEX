@@ -101,7 +101,7 @@ export const THEME_BASE_DEFAULTS: Record<ThemeBaseMode, ModeDefaults> = {
     bg: "#f5f3f0",
     surface: "#faf8f5",
     card: "#ffffff",
-    accent: "#049068",
+    accent: "#04855F",
     mutedFg: "#636370",
     border: "#d6d3ce",
     success: "#15803d",

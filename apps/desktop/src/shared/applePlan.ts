@@ -279,6 +279,8 @@ export type MobilePlanOption = {
   cost: MobilePlanCost;
   caveats: string[];
   requires: string[];
+  /** One plain line for the person on the card. Caveats and requires are for the agent. */
+  cardNote?: string | null;
   /** A public link, relay or TestFlight upload always needs an explicit choice. */
   publishes?: boolean;
   steps: MobilePlanStep[];
@@ -295,6 +297,8 @@ export type MobilePlanChosen = {
   source: "auto" | "saved-pref" | "user-card" | "headless-fallback";
   remembered?: boolean;
   spendConsentGranted?: boolean;
+  /** The person confirmed this run's credit cost on the card. */
+  creditsConfirmed?: boolean;
   declined?: boolean;
 };
 
@@ -331,6 +335,21 @@ export type MobilePlan = {
   };
   block?: MobilePlanBlock | null;
   stale?: MobilePlanStaleNotice | null;
+  /**
+   * `--ask` ended without a pick. Never a refusal: `waiting` means the card is
+   * still open and the same command returns the person's answer once they
+   * pick; `closed` means the card closed unanswered and nothing ran.
+   */
+  answerWait?: MobilePlanAnswerWait | null;
+  /** The card's note in plain words, when `why` carries agent-only detail. */
+  cardNotice?: string | null;
+};
+
+export type MobilePlanAnswerWait = {
+  state: "waiting" | "closed";
+  /** When the open card stops taking answers. Null once it closed. */
+  answerableUntil: string | null;
+  message: string;
 };
 
 export type ApplePlanRequestArgs = {
@@ -355,6 +374,12 @@ export const APPLE_PLAN_CARD_METADATA_KEY = "applePlanChoice" as const;
 export const APPLE_PLAN_OPTION_QUESTION_ID = "apple_plan_option" as const;
 export const APPLE_PLAN_REMEMBER_QUESTION_ID = "apple_plan_remember" as const;
 export const APPLE_PLAN_SPEND_CAP_QUESTION_ID = "apple_plan_spend_cap" as const;
+/**
+ * The explicit payment answer a credit option needs (`confirm`). Saving a
+ * device never authorizes spending: every credit run asks again.
+ */
+export const APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID = "apple_plan_spend_confirm" as const;
+export const APPLE_PLAN_SPEND_CONFIRM_VALUE = "confirm" as const;
 
 export const APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY = 60;
 

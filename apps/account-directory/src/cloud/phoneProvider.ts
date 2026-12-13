@@ -90,6 +90,8 @@ export type PhoneProviderServer = {
       idempotencyKey?: string;
       reservationDevice?: CloudPhoneDevice | null;
       recovering?: boolean;
+      appPackage?: string;
+      buildVersion?: string;
     },
   ): Promise<{ session: PhoneSession; reused: boolean } | Response>;
   /** Extends a running phone session by `minutes` (NoMac's `/extend`); absent when the server owns the time limit directly. */

@@ -66,7 +66,7 @@ requesting a diagnostic. Never post raw network data or private app state.
 daex apple network --limit 20 --filter api --machine cloud
 daex apple a11y-audit --machine cloud
 daex apple a11y-settings get --machine cloud
-daex apple a11y-settings set --increase-contrast --reduce-motion --machine cloud
+daex apple a11y-settings set --increase-contrast --machine cloud
 daex apple a11y-settings reset --machine cloud
 daex apple device-state list --machine cloud
 daex apple device-state snapshot --machine cloud
@@ -74,7 +74,10 @@ daex apple device-state diff <snapshot-id> --machine cloud
 daex apple control storekit ./Products.storekit --machine cloud
 ```
 
-iOS settings support contrast, reduced motion and `--display-size`. Restore
+Cloud iOS simulators support `--increase-contrast` here (plus `content-size`
+and `appearance`); `--bold-text`, `--reduce-motion`, and `--display-size` are
+Android-only and refused on iOS simulators (use a Mac simulator's
+`daex apple accessibility` for reduced motion). Restore
 the prior settings after checking. For a listed app file, use `device-state
 userdefaults --plist <path> [--key <key>]` or `device-state sqlite --db <path>
 --sql "<read query>"`. StoreKit simulation never validates live purchases.

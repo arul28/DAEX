@@ -53,8 +53,13 @@ export function applePlanHelpText(): string {
     "  --project-root <dir>  Plan from this project folder",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for an answer",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 300000 = 5 minutes). The card stays",
+    "                    open for 30 minutes either way: run the same command again to read a later answer",
     "  --json / --text   Machine-readable MobilePlan JSON or compact human summary",
+    "",
+    "Exit codes:",
+    "  0  A route was chosen, the person said Not now, or the plan needs no answer",
+    "  3  No answer yet (the card is still open) or the card closed unanswered. Never a refusal",
   ].join("\n");
 }
 
@@ -273,9 +278,23 @@ export function formatApplePlanText(raw: unknown): string {
     ? (plan.options ?? []).find((o) => o.id === plan.chosen?.optionId) ?? null
     : null;
 
+  if (plan.answerWait) {
+    lines.push("");
+    if (plan.answerWait.state === "waiting") {
+      const until = plan.answerWait.answerableUntil ? new Date(plan.answerWait.answerableUntil) : null;
+      const time = until && Number.isFinite(until.getTime())
+        ? until.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+      lines.push(`No answer yet. The card stays open in the chat${time ? ` until ${time}` : ""}.`);
+      lines.push("Nothing ran. Run this same command again to read the person's answer; do not pick for them.");
+    } else {
+      lines.push(`${plan.answerWait.message || "No answer. The card closed without a pick and nothing ran."} Ask the person in the chat before planning again.`);
+    }
+    return lines.join("\n");
+  }
+
   if (plan.chosen?.declined) {
     lines.push("");
-    lines.push("Choice declined — stopped without running any command.");
+    lines.push("The person chose Not now. Nothing ran.");
     return lines.join("\n");
   }
 
@@ -303,6 +322,15 @@ export function formatApplePlanText(raw: unknown): string {
   }
 
   return lines.join("\n");
+}
+
+/** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
+export function applePlanExitCode(raw: unknown): number {
+  const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
+    ? (raw as { result: unknown }).result : raw;
+  const inner = value && typeof value === "object" && "result" in value && !("planId" in value)
+    ? (value as { result: unknown }).result : value;
+  return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 
 /** Bind paths and claims once for both the bundled read and the full CLI. */

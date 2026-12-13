@@ -1908,6 +1908,20 @@ async function startPhone(
     }
     dailyCapMinutes = body.dailyCapMinutes;
   }
+  let appPackage: string | undefined;
+  if (body.appPackage !== undefined) {
+    if (typeof body.appPackage !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(body.appPackage.trim())) {
+      return fail("bad_request", "appPackage must be a valid iOS bundle identifier.", 400);
+    }
+    appPackage = body.appPackage.trim();
+  }
+  let buildVersion: string | undefined;
+  if (body.buildVersion !== undefined) {
+    if (typeof body.buildVersion !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.buildVersion.trim())) {
+      return fail("bad_request", "buildVersion must be a valid build version UUID.", 400);
+    }
+    buildVersion = body.buildVersion.trim();
+  }
   let device = readDevice(body.device);
   if (device === null) return fail("bad_request", `device is one of ${CLOUD_PHONE_DEVICES.join(", ")}.`, 400);
   const needs = cloudPhoneAbilitiesOf(body.needs);
@@ -2117,7 +2131,18 @@ async function startPhone(
         env,
         route,
         userId,
-        { userId, label: context.label, slot, device, minutes, lastPhoneId: context.lastPhoneId, now, rateMilli: context.startRateMilli },
+        {
+          userId,
+          label: context.label,
+          slot,
+          device,
+          minutes,
+          lastPhoneId: context.lastPhoneId,
+          now,
+          rateMilli: context.startRateMilli,
+          ...(appPackage ? { appPackage } : {}),
+          ...(buildVersion ? { buildVersion } : {}),
+        },
         { priorUnsure: unsure, existingReservation: slotReservation },
       );
       if (begun instanceof Response) {

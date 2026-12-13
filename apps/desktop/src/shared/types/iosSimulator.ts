@@ -722,6 +722,7 @@ export type AppleReleasePreflightCheck = {
     | "xcode"
     | "appStoreConnect"
     | "project"
+    | "cocoapods"
     | "scheme"
     | "bundleId"
     | "version"

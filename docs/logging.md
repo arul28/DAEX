@@ -435,6 +435,14 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+- `canary_fleet_update` (`mode: "manual"`, `renderer_route`): `completed`,
+  `canary_failed`, `canary_timeout` or `cancelled` when a canary-first
+  "Update all" (two or more other machines, from Settings or this computer's
+  install dialog) ends, one-hour dedupe per outcome. A stopped rollout
+  (`canary_failed` / `canary_timeout`) also sends one scrubbed Sentry warning
+  fingerprinted `machine-updates / canary-stopped / <outcome>`, with the
+  outcome and the untouched-machine count as tags; never a machine name,
+  version, path or reason.
 - `brain_kickstart_restart` (`mode: "automatic"`, `desktop`): `completed`
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),

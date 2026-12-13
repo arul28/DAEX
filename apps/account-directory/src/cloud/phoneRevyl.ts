@@ -302,7 +302,7 @@ async function startRevylPhone(
   device: CloudPhoneDevice | undefined,
   idleSeconds: number,
   now: number,
-  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean } = {},
+  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean; appPackage?: string; buildVersion?: string } = {},
 ): Promise<{ session: RevylPhoneSession; reused: boolean } | Response> {
   const workspace = await workspaceOf(env, userId, now);
   if (workspace instanceof Response) return workspace;
@@ -325,6 +325,60 @@ async function startRevylPhone(
     return { session: discovered.session, reused: true };
   }
   const target = REVYL_DEVICES[named];
+  // When starting for a known build or app bundle ID (e.g. Expo Go, compiled launch, prebuilt install),
+  // forward app_package (and verified build_id/app_id with skip_app_install) so Revyl initializes the
+  // `device_state` sampler at session boot while DAEX keeps full control of install/launch.
+  // Bound each build metadata lookup tightly (3s, retried once on transient timeout/5xx) so desktop
+  // start timeouts are never exceeded. Keep running it during recovery retries as well so retried
+  // starts under the same idempotency key send an identical `start_device` body.
+  let verifiedBuild: { appId: string; buildId: string; bundleId: string | null } | null = null;
+  let buildRejected = false;
+  let buildRateLimited = false;
+  if (options.buildVersion && UUID.test(options.buildVersion)) {
+    if (workspace.app_id) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const build = await workspaceJson(env, workspace, "GET", `/apps/builds/${encodeURIComponent(options.buildVersion)}`, {
+          timeoutMs: 3_000,
+        }).catch(() => null);
+        if (build && build.status === 200) {
+          if (build.body?.app_id === workspace.app_id) {
+            const rawBundle = typeof (build.body.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
+              ? (build.body.metadata as { bundle_id: string }).bundle_id.trim()
+              : typeof build.body.package_name === "string"
+                ? build.body.package_name.trim()
+                : "";
+            const bundleId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(rawBundle) ? rawBundle : null;
+            verifiedBuild = { appId: workspace.app_id, buildId: options.buildVersion, bundleId };
+          } else {
+            buildRejected = true;
+          }
+          break;
+        }
+        if (build && build.status === 429) {
+          buildRateLimited = true;
+          continue;
+        }
+        if (build && build.status >= 400 && build.status < 500 && build.status !== 408) {
+          buildRejected = true;
+          break;
+        }
+        buildRateLimited = false;
+      }
+    }
+    // Never boot a billable phone without app context when `buildVersion` was the sole source of it.
+    if (!verifiedBuild && !options.appPackage) {
+      if (buildRejected) {
+        return fail("bad_request", "That app build is not available on this cloud iPhone account.", 400);
+      }
+      if (buildRateLimited) {
+        return fail("phone_busy", "Too many requests to verify the app build. Wait a moment, then try again.", 429);
+      }
+      return fail("phone_unavailable", "Could not verify the app build before starting the cloud iPhone. Try again in a moment.", 502);
+    }
+  }
+  // Prefer authoritative bundle metadata from the verified compiled build over any local heuristic guess.
+  const resolvedAppPackage = verifiedBuild?.bundleId ?? options.appPackage ?? null;
+  const hasAppContext = Boolean(resolvedAppPackage || verifiedBuild);
   const started = await workspaceJson(env, workspace, "POST", "/execution/start_device", {
     body: {
       platform: "ios",
@@ -332,9 +386,12 @@ async function startRevylPhone(
       idle_timeout_seconds: Math.max(MIN_IDLE_SECONDS, idleSeconds),
       device_model: target.model,
       os_version: target.os,
+      ...(verifiedBuild ? { app_id: verifiedBuild.appId, build_id: verifiedBuild.buildId } : {}),
+      ...(resolvedAppPackage ? { app_package: resolvedAppPackage } : {}),
       // Request standard diagnostics capture so live network, perf, and `device_state` samplers are enabled.
       run_config: {
         diagnostics_mode: "standard",
+        ...(hasAppContext ? { execution_mode: { skip_app_install: true } } : {}),
       },
     },
     idempotencyKey: options.idempotencyKey,
@@ -1042,8 +1099,8 @@ export const REVYL_PHONE: PhoneProviderServer = {
   // Builds run on Revyl's build runners, before a phone starts (`routeRevylBuild`).
   toolchain: (env) => ({ ...revylToolchainOf(revylDefaultImage(env)), buildsBeforePhone: true }),
 
-  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering }) {
-    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering });
+  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering, appPackage, buildVersion }) {
+    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering, appPackage, buildVersion });
     return started instanceof Response ? started : { session: { ...started.session, provider: "revyl" }, reused: started.reused };
   },
 
