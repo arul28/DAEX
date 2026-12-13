@@ -3829,6 +3829,8 @@ type PendingCodexApproval = {
 type CodexFileChanges = {
   changes: Array<{ path: string; kind: "create" | "modify" | "delete" }>;
   paths: string[];
+  /** Every change in the item was read. A partial list may hide a path. */
+  complete: boolean;
 };
 
 type CodexSubagentThreadState = {
@@ -9611,7 +9613,7 @@ function mapFileChangeKind(raw: unknown): "create" | "modify" | "delete" {
 function codexFileChanges(raw: unknown) {
   const changes: Array<{ path: string; kind: "create" | "modify" | "delete"; diff: string }> = [];
   const paths: string[] = [];
-  if (!Array.isArray(raw)) return { changes, paths };
+  if (!Array.isArray(raw)) return { changes, paths, complete: false };
   for (const entry of raw) {
     const change = asRecord(entry);
     if (typeof change?.path !== "string" || !change.path) continue;
@@ -9627,7 +9629,7 @@ function codexFileChanges(raw: unknown) {
     if (move) paths.push(move);
   }
   // One unreadable change makes the whole list unusable for approval.
-  return { changes, paths: changes.length === raw.length ? paths : [] };
+  return { changes, paths, complete: changes.length === raw.length };
 }
 
 function mapCodexTurnStatus(raw: unknown): "completed" | "interrupted" | "failed" {
@@ -36074,8 +36076,13 @@ export function createAgentChatService(args: {
         decision: mapApprovalDecisionForCodex("accept"),
       });
     } else if (pending.kind === "file_change") {
+      const knownPaths = metadata.pathsComplete === true && Array.isArray(metadata.paths)
+        ? metadata.paths
+        : metadata.pathsComplete === false
+          ? []
+          : null;
       if (!codexFileApprovalStaysWithinRoot(
-        codexContainmentRoot(managed), metadata.grantRoot, metadata.paths, !hasPolicySandboxRoot,
+        codexContainmentRoot(managed), metadata.grantRoot, knownPaths, !hasPolicySandboxRoot,
       )) return;
       runtime.sendResponse(pending.requestId, {
         decision: mapApprovalDecisionForCodex("accept"),
@@ -50185,11 +50192,14 @@ export function createAgentChatService(args: {
       const thread = threadId && threadId !== managed.session.threadId
         ? runtime.codexSubagentThreads.get(threadId)
         : runtime;
-      const paths = thread && requestTurnId && thread.itemTurnIdByItemId.get(itemId) === requestTurnId
-        ? thread.fileChangesByItemId.get(itemId)?.paths ?? []
-        : [];
+      const fileChange = thread && requestTurnId && thread.itemTurnIdByItemId.get(itemId) === requestTurnId
+        ? thread.fileChangesByItemId.get(itemId)
+        : null;
+      // Null: no item was read, so only a requested grant root can answer.
+      // Empty: an item was read but its list is not whole; always ask.
+      const approvalPaths = fileChange ? (fileChange.complete ? fileChange.paths : []) : null;
       if (codexSessionAutoAccepts(managed) && codexFileApprovalStaysWithinRoot(
-        codexContainmentRoot(managed), params.grantRoot, paths, !managed.session.permissionPolicy?.sandboxRoot?.trim(),
+        codexContainmentRoot(managed), params.grantRoot, approvalPaths, !managed.session.permissionPolicy?.sandboxRoot?.trim(),
       )) {
         runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
         return;
@@ -50210,7 +50220,10 @@ export function createAgentChatService(args: {
           reason: params.reason ?? null,
           // The files this change touches (from its item, which Codex sends
           // first), so "Accept all" can be remembered for exactly these files.
-          paths,
+          paths: fileChange?.paths ?? [],
+          // `null` when no item had started; `false` when the list could not be
+          // read whole. Neither may be answered on a switch to Full.
+          pathsComplete: fileChange ? fileChange.complete : null,
         },
         turnId: requestTurnId,
         ...subagentField,
@@ -53808,8 +53821,8 @@ export function createAgentChatService(args: {
     }
 
     if (itemType === "fileChange") {
-      const { changes, paths } = codexFileChanges(item.changes);
-      runtime.fileChangesByItemId.set(itemId, { changes: changes.map(({ path, kind }) => ({ path, kind })), paths });
+      const { changes, paths, complete } = codexFileChanges(item.changes);
+      runtime.fileChangesByItemId.set(itemId, { changes: changes.map(({ path, kind }) => ({ path, kind })), paths, complete });
       evictOldestEntries(runtime.fileChangesByItemId, MAX_SESSION_MAP_ENTRIES);
       if (eventKind === "started") {
         emitChatEvent(managed, {

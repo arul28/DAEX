@@ -114,12 +114,39 @@ export async function writeProjectCtoRows(args: {
   const linkLocal = local?.kind === "cto" && local.project && !local.project.origin
     && !local.project.addresses?.length && local.project.localDeviceId === args.project.deviceId;
   const repoId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
+  const localId = localScope ? ctoBotIdFor(localScope) : null;
+  const localTombstone = localId ? args.registry.read().deleted.find((entry) => entry.id === localId) : undefined;
+  const repoLive = args.registry.get(repoId);
+  if (localTombstone) {
+    // The folder's CTO was deleted before it had a remote. The repository's
+    // address names the same CTO, so the delete covers it: carry the tombstone
+    // over so a duplicate an older build made goes too. A repository CTO made
+    // after that delete is a new one the person chose and is left alone.
+    const tombstoneAt = Date.parse(localTombstone.deletedAt || "");
+    const repoMadeAfterDelete = repoLive != null
+      && (!Number.isFinite(tombstoneAt) || Date.parse(repoLive.createdAt) > tombstoneAt);
+    if (repoMadeAfterDelete) return { outcome: "present", botId: repoId };
+    if (!args.registry.isDeleted(repoId)) {
+      try {
+        await args.registry.write([{
+          part: "deleted",
+          botId: repoId,
+          value: { v: 1, deletedAt: localTombstone.deletedAt || (args.now?.() ?? new Date()).toISOString() },
+        }]);
+      } catch (error) {
+        args.logger?.warn("bots.migration_local_delete_carry_failed", {
+          botId: repoId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { outcome: "deleted", botId: repoId };
+  }
   // Either tombstone is final, at every address the CTO now has: the
-  // repository's, its other names, or the folder's own before the link. A
-  // deleted CTO is never made again.
-  const tombstoneIds = [repoId, ...addressIds, ...(localScope ? [ctoBotIdFor(localScope)] : [])];
-  if (!args.registry.get(repoId) && tombstoneIds.some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId: repoId };
-  if (!args.registry.get(repoId) && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
+  // repository's or its other names. A deleted CTO is never made again.
+  const tombstoneIds = [repoId, ...addressIds];
+  if (!repoLive && tombstoneIds.some((id) => args.registry.isDeleted(id))) return { outcome: "deleted", botId: repoId };
+  if (!repoLive && args.keys && !args.keys.aliasesKnown && args.waitForAddresses) {
     return { outcome: "unavailable", botId: repoId, reason: "addresses_unknown" };
   }
   const botId = linkLocal ? local.id : repoId;

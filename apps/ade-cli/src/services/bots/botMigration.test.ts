@@ -34,7 +34,7 @@ const identity = () => ({ name: "Atlas", avatar: null, personality: null });
 
 describe("a project's CTO becomes a scout once, and never again after a delete", () => {
   it.each([false, true])("keeps the local CTO, home and main selection after linking GitHub (duplicate already exists: %s)", async (duplicate) => {
-    const { registry } = accountRows();
+    const { settings, registry } = accountRows();
     const local = { ...project, origin: null };
     const localId = projectCtoBotId(local)!;
     const thisMachine = { deviceId: project.deviceId, name: () => "Studio" };
@@ -56,6 +56,14 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
         project: { origin: project.origin, mainAt: "2026-12-01T00:00:00.000Z" },
       });
     }
+
+    // The person moving the CTO after the link still reaches the scout the
+    // folder's own id names, so routing follows the new machine.
+    const keys: RepositoryKeys = { own: "repo:github.com/acme/app", write: "repo:github.com/acme/app", read: ["repo:github.com/acme/app"], unproven: [], aliasesKnown: true };
+    const laptop = { version: 1 as const, deviceId: "device-b", name: "Laptop", hostname: null, chosenAt: "2026-12-05T00:00:00.000Z" };
+    settings.set(keys.write, CTO_HOME_SETTING_KEY, laptop);
+    settleCtoHome(settings, keys);
+    expect(registry.get(localId)?.home).toMatchObject({ kind: "machine", deviceId: "device-b", name: "Laptop" });
   });
 
   it("writes its rows on the first open, homed on the computer that made it, and nothing on a later open anywhere", async () => {
@@ -101,12 +109,29 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     const localId = projectCtoBotId(local)!;
     await writeProjectCtoRows({ registry, project: local, identity });
     await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-02T00:00:00.000Z" } }]);
-    const writesBefore = settings.set.mock.calls.length;
     // The repository address is a new way to name the same CTO, not a new CTO.
     await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toEqual({ outcome: "deleted", botId: ID });
-    expect(settings.set.mock.calls.length).toBe(writesBefore);
     expect(registry.isDeleted(localId)).toBe(true);
     expect(registry.get(ID)).toBeNull();
+    // The delete is carried to the repository's own address, so every client sees it.
+    expect(registry.isDeleted(ID)).toBe(true);
+    expect(settings.get("all", botSettingKey("bot", ID))).toBeUndefined();
+  });
+
+  it.each([
+    ["an older build's duplicate falls to the delete", 2, "deleted"],
+    ["a CTO the person made after the delete stays", 4, "present"],
+  ])("a delete before the first remote: %s", async (_label, duplicateDay, expected) => {
+    const { registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity, now: () => new Date("2026-12-01") });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" } }]);
+    await writeProjectCtoRows({
+      registry, project: { ...project, deviceId: "device-b" }, identity: () => null, now: () => new Date(`2026-12-0${duplicateDay}`),
+    });
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toMatchObject({ outcome: expected, botId: ID });
+    expect(registry.get(ID) === null).toBe(expected === "deleted");
   });
 
   it("is never written by a computer that hasn't read the account, where it looks missing", async () => {

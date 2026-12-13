@@ -870,6 +870,11 @@ describe("createAgentChatService", () => {
       await vi.waitFor(() => expect(events.some(({ event }) =>
         event.type === "approval_request" && event.itemId === "file-switch"
       )).toBe(true));
+      // An incomplete list is not answered by a switch, even with an in-lane root.
+      requestFileChange("file-incomplete-switch", [edit, { kind: { type: "delete" } }], tmpRoot);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-incomplete-switch"
+      )).toBe(true));
       await service.updateSession({
         sessionId: session.id,
         permissionMode: "full-auto",
@@ -879,6 +884,7 @@ describe("createAgentChatService", () => {
         expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-switch")).toMatchObject({
           result: { decision: "accept" },
         });
+        expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-incomplete-switch")).toBeUndefined();
         expect(mockState.codexRequestPayloads.find((payload) => payload.id === "cmd-switch-1")).toMatchObject({
           result: { decision: "accept" },
         });
@@ -948,13 +954,18 @@ describe("createAgentChatService", () => {
       requestFileChange("move", [{ ...edit, kind: { type: "update", movePath: outside } }]);
       requestFileChange("move-with-root", [{ ...edit, kind: { type: "update", move_path: outside } }], tmpRoot);
       requestFileChange("incomplete", [edit, { kind: { type: "delete" } }]);
+      requestFileChange("incomplete-with-root", [edit, { kind: { type: "delete" } }], tmpRoot);
       requestFileChange("empty", []);
+      requestFileChange("empty-with-root", [], tmpRoot);
       requestFileChange("outside-root", [edit], outsideLane);
       await vi.waitFor(() => {
         expect(mockState.codexRequestPayloads.find((payload) => payload.id === "in-lane")).toMatchObject({
           result: { decision: "accept" },
         });
-        for (const id of ["mixed", "move", "move-with-root", "incomplete", "empty", "outside-root"]) {
+        for (const id of [
+          "mixed", "move", "move-with-root", "incomplete", "incomplete-with-root",
+          "empty", "empty-with-root", "outside-root",
+        ]) {
           expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === id)).toBe(true);
         }
       });

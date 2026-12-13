@@ -58,14 +58,19 @@ const homeKey = (home: CtoHomeMachineRecord): string => `${home.deviceId ?? home
  * replaces it.
  */
 export function settleCtoHome(settings: CtoHomeSettings, keys: RepositoryKeys): void {
-  const ids = new Set<BotId>(keys.read.map(ctoBotIdFor));
   const rows = settings.list(BOT_SETTING_SCOPE);
-  const cto: BotSummary | null = parseBotRows(rows).bots.find((bot) => ids.has(bot.id)) ?? null;
+  const parsed = parseBotRows(rows);
+  // A folder's first remote keeps the CTO's local id; each address it proved
+  // resolves to that one through the registry's own alias map.
+  const addressIds = keys.read.map(ctoBotIdFor);
+  const canonical = (id: BotId): BotId => parsed.merged?.[id] ?? id;
+  const ids = new Set<BotId>(addressIds.map(canonical));
+  const cto: BotSummary | null = parsed.bots.find((bot) => ids.has(bot.id)) ?? null;
   if (!cto) return;
 
   const choices: CtoHomeMachineRecord[] = [];
   const automatic = new Set<string>();
-  for (const id of ids) {
+  for (const id of addressIds) {
     // Each CTO alone: one at another address is left out of the whole list.
     const bot = parseBotRows(rows.filter((row) => row.key.endsWith(`.${id}`))).bots[0];
     const home = bot?.home ? botHomeToCtoHomeRecord(bot.home) : null;
