@@ -468,7 +468,7 @@ export function createSyncListenerPortController(
   };
 
   /** Move to `port`. Call under the move lock. */
-  const migrateToPortLocked = async (port: number): Promise<number | null> => {
+  const migrateToPortLocked = async (port: number, backgroundRetry = false): Promise<number | null> => {
     if (listeningPromise) await listeningPromise.catch(() => null);
     const fromPort = currentPort();
     if (closed || fromPort == null || server == null || httpServer == null) return null;
@@ -484,7 +484,7 @@ export function createSyncListenerPortController(
     const previousHttp = httpServer;
     let nextPort: number;
     try {
-      nextPort = await bindOnce([target], { migrate: true });
+      nextPort = await bindOnce([target], { migrate: true, backgroundRetry });
     } catch (error) {
       logger.debug?.("sync_listener.canonical_port_still_busy", {
         port: target,
@@ -545,7 +545,7 @@ export function createSyncListenerPortController(
     if (canonicalBusyBackoff && Date.now() < canonicalBusyBackoff.recheckAtMs) {
       return;
     }
-    const migrated = await migrateToPortLocked(canonicalPort).catch(() => null);
+    const migrated = await migrateToPortLocked(canonicalPort, true).catch(() => null);
     if (migrated === canonicalPort) {
       canonicalBusyBackoff = null;
     } else if (!closed) {

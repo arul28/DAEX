@@ -639,7 +639,7 @@ function withRetainedRelayEndpoints(
 }
 
 function isPublisherSignedOut(
-  status: PublisherAccountStatus | null,
+  status: Pick<PublisherAccountStatus, "signedIn" | "source"> | null,
 ): boolean {
   return status !== null
     && !status.signedIn
@@ -2593,7 +2593,8 @@ export function createBrainAccountMachinePublisherService(options: {
   // second poll loop and a second gap detector answering the same question
   // differently from the one the chat service is watching.
   const powerSource = options.powerSource === undefined
-    ? borrowSharedMachinePowerSource()
+    ? borrowSharedMachinePowerSource(() =>
+      options.isSyncEnabled() && !isPublisherSignedOut(accountAuthService.getStatus()))
     : options.powerSource;
   let repairedRemoval: string | null = null;
   const publisher: AccountMachinePublisherService = createAccountMachinePublisherService({

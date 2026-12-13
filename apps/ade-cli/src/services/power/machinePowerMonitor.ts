@@ -74,6 +74,8 @@ export type MachinePowerSource = {
 export type MachinePowerMonitorOptions = {
   now?: () => number;
   pollMs?: number;
+  /** Only gates periodic reads. Startup, resume and sleep detection stay independent. */
+  shouldPollPower?: () => boolean;
   readPower?: (deps?: MachinePowerReaderDeps) => Promise<MachinePower | null>;
   createGapDetector?: (onGap: (gapMs: number) => void) => SuspendGapDetector;
 };
@@ -205,6 +207,10 @@ export function createMachinePowerMonitor(
     const delayMs = power && !power.battery ? Math.max(pollMs, MACHINE_POWER_NO_BATTERY_POLL_MS) : pollMs;
     pollTimer = setTimeout(() => {
       pollTimer = null;
+      if (options.shouldPollPower?.() === false) {
+        schedulePoll();
+        return;
+      }
       void refreshPower().finally(schedulePoll);
     }, delayMs);
     pollTimer.unref?.();

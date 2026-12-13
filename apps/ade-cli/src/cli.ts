@@ -38994,9 +38994,6 @@ async function runServe(
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
     );
-    const { borrowSharedMachinePowerSource } = await import(
-      "./services/power/sharedMachinePowerMonitor"
-    );
     // Match the active sync-host/desktop project priority so a project Clerk
     // issuer cannot send the brain to a different directory Worker.
     const accountProjectRoots = () => {
@@ -39178,12 +39175,6 @@ async function runServe(
         secretsDir: layout.secretsDir,
         runningVersion: VERSION,
         projectRoots: accountProjectRoots,
-        // The one monitor this brain has, shared with the chat service and with
-        // the desktop's forwarded suspend beat. Borrowed rather than owned: the
-        // publisher is rebuilt on every sync-host handoff, and disposing the
-        // machine's power tracking along with it would leave chats blind to
-        // sleep until the next one started.
-        powerSource: borrowSharedMachinePowerSource(),
         isSyncEnabled: () => syncEnabled,
         logger: headlessProjectLogger,
         getSnapshot: async () => {

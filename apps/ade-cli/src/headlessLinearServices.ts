@@ -719,7 +719,12 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
     // The folder is in the key: linked worktrees share the common git dir, and
     // with `extensions.worktreeConfig` each can name its own origin.
     configKey
-      ? { key: `remote-url:origin:${repoKey}:${configKey}`, cacheClass: "stable" }
+      ? {
+        key: `remote-url:origin:${repoKey}:${configKey}`,
+        cacheClass: "stable",
+        // A remote add changes configKey. Keep other failures on the short TTL.
+        isKnownAnswer: (answer) => !answer.timedOut && /no such remote/i.test(answer.stderr),
+      }
       : { key: `remote-url:origin:${repoKey}`, cacheClass: "volatile" },
   );
   if (result.exitCode === 0 || gitSaysNoOrigin(result)) {

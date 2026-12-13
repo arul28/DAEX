@@ -8,7 +8,7 @@ import { androidAvdHome } from "../android/androidSdk";
 import { AndroidEmulatorOwnersStore, machineAndroidEmulatorOwnersPath } from "../android/androidEmulatorOwners";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
-import { getSessionLifecycleSettings } from "./sessionLifecycleSettings";
+import { readReleaseLaneResources } from "./sessionLifecycleSettings";
 
 /**
  * Releases what a lane's chats were using once they have all settled: its
@@ -139,7 +139,7 @@ export function createSettledLaneReleaseService(deps: SettledLaneReleaseDeps) {
 
   const sweep = async (): Promise<void> => {
     if (sweeping) return;
-    if (!getSessionLifecycleSettings(deps.db).releaseLaneResourcesOnSettle) return;
+    if (!readReleaseLaneResources()) return;
     sweeping = true;
     try {
       const byLane = new Map<string, TerminalSessionSummary[]>();
