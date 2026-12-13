@@ -62,12 +62,13 @@ function fallbackShell(title: string, description: string, canonical: string, se
 <meta property="og:description" content="${esc(description)}" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="${esc(canonical)}" />
-<meta property="og:image" content="https://daex.dev/og-image.png?v=3" />
+<meta property="og:image" content="https://daex.dev/og-image.png?v=4" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
-<meta property="og:image:alt" content="DAEX runs coding agents in parallel and includes free cloud computers and AI models. A fox Scout peeks over a workspace with a live iPhone preview." />
+<meta property="og:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:image" content="https://daex.dev/og-image.png?v=3" />
+<meta name="twitter:image" content="https://daex.dev/og-image.png?v=4" />
+<meta name="twitter:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
 <meta name="twitter:title" content="${esc(title)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <style>
