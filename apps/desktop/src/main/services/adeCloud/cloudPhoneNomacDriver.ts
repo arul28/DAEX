@@ -314,34 +314,28 @@ function nomacUnpackFolders(folder: string): Set<string> {
 }
 
 /**
- * The `.app` the phone found in an unpacked app archive, accepted only inside this archive's own
- * folder (`nomacUnpackFolders`; a relative answer is read under `root`): `.` parts and `./`
- * are dropped, any `..` is refused, no other folder's leftovers (a reused `app` folder), and only
- * the bundle by its own name. Answered as the phone named it.
+ * The `.app` the phone found in an unpacked app archive, as the absolute path to install: accepted only
+ * as the archive's one top-level bundle, by its own name, directly inside the root this fetch answered,
+ * and only when that root is an absolute POSIX path ending in this archive's own folder
+ * (`nomacUnpackFolders`). `.` parts and `./` are dropped; `..`, a backslash (the phone is a Mac, so it
+ * is never a separator there) or any other place is refused, so no other build's leftovers are installed.
  */
 function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string): string {
-  const { app } = placed;
-  // The phone is a Mac: its paths are POSIX, absolute or relative to the unpacked root (backslashes read as `/`).
-  const partsOf = (value: string): string[] => value.replace(/\\/g, "/").split("/").filter((part) => part && part !== ".");
+  const { root, app } = placed;
+  const partsOf = (value: string): string[] => value.split("/").filter((part) => part && part !== ".");
   if (!app || !partsOf(app).length) throw new CloudPhoneError("The cloud iPhone couldn't find the app in what was uploaded.", "fetch_failed");
-  const root = partsOf(placed.root);
-  const parts = app.replace(/\\/g, "/").startsWith("/") ? partsOf(app) : [...root, ...partsOf(app)];
-  const own = nomacUnpackFolders(folder);
-  const lastOwn = (list: string[]): number => list.reduce((found, part, index) => (own.has(part) ? index : found), -1);
-  const at = lastOwn(parts);
-  const inside = at >= 0 ? parts.slice(at + 1) : [];
-  const last = inside[inside.length - 1] ?? "";
-  // When the root this fetch answered is the app's own folder, the bundle sits under that root, not a namesake elsewhere.
-  const rootAt = lastOwn(root);
-  const underRoot = rootAt < 0 || (at === rootAt && root.slice(0, rootAt + 1).every((part, index) => parts[index] === part));
-  if (!inside.length || !underRoot || parts.includes("..") || root.includes("..") || !/\.app$/i.test(last)) {
-    throw new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
-  }
+  const elsewhere = () => new CloudPhoneError(`The cloud iPhone unpacked the app somewhere ${BRAND.NAME} doesn't expect, so it wasn't installed.`, "fetch_failed");
+  const rootParts = partsOf(root);
+  if (!root.startsWith("/") || /\\/.test(root) || /\\/.test(app) || rootParts.includes("..")) throw elsewhere();
+  if (!nomacUnpackFolders(folder).has(rootParts[rootParts.length - 1] ?? "")) throw elsewhere();
+  const parts = app.startsWith("/") ? partsOf(app) : [...rootParts, ...partsOf(app)];
+  if (parts.includes("..") || parts.length !== rootParts.length + 1 || !rootParts.every((part, index) => parts[index] === part)) throw elsewhere();
+  const last = parts[parts.length - 1]!;
   // A Mac may answer a name decomposed (NFD) that this machine spelled composed: the same name.
-  if (last.normalize("NFC") !== bundleName.normalize("NFC")) {
+  if (!/\.app$/i.test(last) || last.normalize("NFC") !== bundleName.normalize("NFC")) {
     throw new CloudPhoneError(`The cloud iPhone found ${last} instead of ${bundleName}, so it wasn't installed.`, "fetch_failed");
   }
-  return app;
+  return `/${parts.join("/")}`;
 }
 
 /** That folder in the phone's unpacked copy. */
@@ -893,9 +887,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const body = response.body;
       if (isGone(response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, `Unpacking ${what}`);
-      if (body?.state === "failed") throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body.error ?? "unknown")}.`, "fetch_failed");
-      if (body?.state !== "running" && typeof body?.root === "string") {
+      const state = body?.state;
+      // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
+      if ((state === undefined || state === "done") && typeof body?.root === "string") {
         return { root: body.root, app: typeof body.app === "string" ? body.app : null };
+      }
+      if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
+        throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`, "fetch_failed");
       }
       await sleep(CALL_POLL_MS);
     }

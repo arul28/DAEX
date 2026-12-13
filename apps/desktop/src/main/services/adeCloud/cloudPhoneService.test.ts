@@ -737,7 +737,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const fetched: string[] = [];
     const installedPaths: unknown[] = [];
     let installs = 0;
-    let answerFetch = (folder: string): { root: string; app: string } => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
+    let answerFetch = (folder: string): { root: string; app: string; state?: string } => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
     let installedText = "Installed com.example.demo.";
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === "PUT") return new Response(null, { status: 200 });
@@ -815,8 +815,9 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       answerFetch = shape;
       await driver.install(phone, { app: appOf("7".repeat(64)) });
     }
-    const live = uploadFolder(`app-${"7".repeat(32)}`);
-    expect(installedPaths).toEqual([`/Volumes/nmw-x/src/${live}/Demo.app`, "./Demo.app", `/Volumes/nmw-x/src/${live}/./Demo.app/`]);
+    // Always the checked absolute path, never the phone's spelling of it.
+    const live = `/Volumes/nmw-x/src/${uploadFolder(`app-${"7".repeat(32)}`)}/Demo.app`;
+    expect(installedPaths).toEqual([live, live, live]);
     expect(installs).toBe(10);
 
     // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one,
@@ -832,6 +833,11 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `..\\${uploadFolder(folder)}\\Demo.app` }),
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/old/${uploadFolder(folder)}/Demo.app` }),
       (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/Old.app` }),
+      (folder: string) => ({ root: "", app: `/old/${uploadFolder(folder)}/Demo.app` }),
+      (folder: string) => ({ root: `src/${uploadFolder(folder)}`, app: "Demo.app" }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}\\Demo.app` }),
+      (folder: string) => ({ root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/backup/Demo.app` }),
+      (folder: string) => ({ state: "cancelled", root: `/src/${uploadFolder(folder)}`, app: `/src/${uploadFolder(folder)}/Demo.app` }),
     ]) {
       answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });

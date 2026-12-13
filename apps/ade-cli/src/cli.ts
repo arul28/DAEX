@@ -50903,7 +50903,14 @@ async function main(): Promise<void> {
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
         // The brain's code frames (`function:line`) are for its crash report, not for a person reading `--text`.
-        const details = process.argv.includes("--text") && isRecord(error.details) && "frames" in error.details
+        const textOutput = (() => {
+          try {
+            return parseCliArgs(process.argv.slice(2)).options.text;
+          } catch {
+            return false;
+          }
+        })();
+        const details = textOutput && isRecord(error.details) && "frames" in error.details
           ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
           : error.details;
         await writeProcessOutput(

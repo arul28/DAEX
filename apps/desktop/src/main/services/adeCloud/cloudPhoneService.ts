@@ -343,7 +343,15 @@ export function createLazyCloudPhoneApp(
     options.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
     return null;
   });
-  const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= tracked(packAppFn(appPath)));
+  // The contents read as the pack finishes, not when a driver later asks: an app packed early (an install
+  // packs before the phone starts) and rebuilt meanwhile never names its folder by the new contents.
+  const pack = (): Promise<CloudPhonePacked> => {
+    if (!archive.packed) {
+      archive.packed = tracked(packAppFn(appPath));
+      archive.packedTarDigest = archive.packed.then(readDigest, () => null);
+    }
+    return archive.packed;
+  };
   const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= tracked(packAppZipFn(appPath)));
   return {
     app: {
@@ -351,7 +359,7 @@ export function createLazyCloudPhoneApp(
       packZip,
       digest: () => (archive.digest ??= readDigest()),
       packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
-      packedTarDigest: () => (archive.packedTarDigest ??= pack().then(readDigest)),
+      packedTarDigest: () => (pack(), archive.packedTarDigest!),
       bundleName: path.basename(appPath),
       bundleId: options.bundleId ?? null,
       ...(options.stillWanted ? { stillWanted: options.stillWanted } : {}),
