@@ -1,4 +1,10 @@
-import { ADE_FREE_MODELS, adeFreeModelByAlias, adeFreeModelById, type AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
+import {
+  ADE_FREE_MODELS,
+  ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
+  adeFreeModelByAlias,
+  adeFreeModelById,
+  type AdeFreeModel,
+} from "../../../desktop/src/shared/adeFreeModels";
 import { readBoundedBody } from "../sinkUtils";
 import type { CloudWaitUntil } from "./analytics";
 import {
@@ -369,7 +375,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const emailHash = hashedEmailFor(viewer, consent.email_hash);
   if (!emailHash) {
     return refuse("free_models_consent", consent.email_hash
-      ? "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat (iOS Settings > Privacy > Tracking)."
+      ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
   // No card asked for in too long: paused, or slowed to a few calls a minute across every chat.

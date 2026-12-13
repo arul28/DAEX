@@ -7,7 +7,6 @@ import {
   aiStatusRootMatches,
   aiStatusUpdatedRoot,
   getAiStatusCached,
-  statusCachePin,
   peekAiStatusCached,
   type AiStatusCacheInvalidatedEventDetail,
 } from "../../../lib/aiDiscoveryCache";
@@ -237,13 +236,11 @@ function probeBinary(scopeKey: string, pin?: OpenProjectBinding | null): Promise
  * hook, the chat pane) follows the update event.
  */
 export function revalidateProviderAuthStatus(
-  runtimePin: OpenProjectBinding | null | undefined,
-  /** Read by the caller from its own store, the one this hook reads too. */
-  store: { tabBindingKey: string | null; activeProjectRoot: string | null },
+  pin: OpenProjectBinding | null | undefined,
+  activeProjectRoot: string | null,
 ): void {
   if (typeof window.ade?.ai?.getStatus !== "function") return;
-  const pin = statusCachePin(runtimePin, store.tabBindingKey);
-  const projectRoot = pin?.rootPath ?? store.activeProjectRoot;
+  const projectRoot = pin?.rootPath ?? activeProjectRoot;
   void getAiStatusCached({ projectRoot, pin, revalidate: true }).catch(() => undefined);
 }
 
@@ -260,13 +257,10 @@ export function useProviderAuthStatus(options?: {
   binaryProbed: boolean;
   loaded: boolean;
 } {
-  const runtimePin = options?.runtimePin ?? null;
+  // A pane's own binding can differ from the window's active project.
+  // Keep its pin. The cache already shares entries for the active copy.
+  const authPin = options?.runtimePin ?? null;
   const projectBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
-  // Catalogs always key off the composer machine, even when it equals the
-  // project tab. Auth does not: Settings writes the unpinned `projectRoot`
-  // bucket, and a same-as-tab pin used to isolate every Work composer into
-  // `root::pin:<key>` so a Cursor unlock never reached the prompt box.
-  const authPin = statusCachePin(runtimePin, projectBindingKey);
   const runtimePinKey = authPin?.key ?? null;
   const runtimePinRef = useRef<OpenProjectBinding | null>(authPin);
   runtimePinRef.current = authPin;

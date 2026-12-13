@@ -1,0 +1,226 @@
+import { Worker } from "node:worker_threads";
+
+/**
+ * A DAEX Cloud computer's brain memory, read back in on another thread the
+ * moment the computer wakes.
+ *
+ * A DAEX Cloud computer is a container that is frozen when it sleeps. When it
+ * resumes, its memory comes back only as it is touched, slowly: each 4 KB page
+ * written before the sleep costs a millisecond or more the first time. The
+ * brain's main thread pays that for every object it reaches, and a full
+ * garbage collection walks the whole heap. A page another thread has already
+ * read is fast for the main thread at once.
+ *
+ * Measured on a 4-core computer after 3-minute sleeps (2026-12-11), with a
+ * 147 MB heap stand-in clicked every 250 ms: without a read-in, memory was
+ * still slow 100 s after the wake (a full collection took 26 s, every click
+ * waited over a second, half over 53 s). With it, the read-in was done 70 s
+ * after the wake and the process was fast from then on (half the clicks under
+ * 24 s, the full collection 1.3-6 s). Three readers finished no sooner than
+ * one (74 s): the restore sets the pace, and more readers only competed with
+ * the main thread.
+ *
+ * So one worker thread starts with the brain, looking every `TICK_MS` for a
+ * wake: the wall clock running a minute past the monotonic clock (which stands
+ * still while the container is frozen), or its own tick arriving a minute
+ * late. Then it reads the brain's readable anonymous mappings through
+ * `/proc/self/mem` (where the V8 heap and malloc live), 1 MB at a time. The
+ * reads copy into a scratch buffer and change nothing: a page never written
+ * reads as the shared zero page, so the brain's own memory does not grow
+ * (measured: it did not; its page tables grew about 5 MB). A page in swap
+ * (zram on a DAEX Cloud computer) would come back into memory, so
+ * `/proc/self/pagemap` is read first and those pages are left where they are.
+ * Code is left out: read in, the executable's pages added 64 MB to the RSS for
+ * little gain. A mapping that cannot be read is skipped.
+ *
+ * Linux only (`/proc/self/mem`), and only on a DAEX Cloud computer: anywhere
+ * else a wake brings the memory back as it was.
+ * `ADE_WAKE_MEMORY_READ_IN=0` turns it off. Each wake logs
+ * `brain.wake_memory_read_in` once the read-in is done.
+ */
+
+const TICK_MS = 2_000;
+/** A gap this long between the clocks, or this late a tick, is a wake. */
+const WAKE_JUMP_MS = 60_000;
+const CHUNK_BYTES = 1024 * 1024;
+/** No wake reads more than this, whatever the mappings add up to. */
+const MAX_BYTES = 3 * 1024 * 1024 * 1024;
+export const WAKE_MEMORY_READ_IN_ENV = "ADE_WAKE_MEMORY_READ_IN";
+
+// A string, not a function's source: the bundle is minified, and a function
+// stringified into a worker loses the names it reached outside itself.
+const WORKER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const fs = require("node:fs");
+const { performance } = require("node:perf_hooks");
+const { tickMs, jumpMs, chunkBytes, maxBytes } = workerData;
+
+function anonymousMappings() {
+  const ranges = [];
+  for (const line of fs.readFileSync("/proc/self/maps", "utf8").split("\\n")) {
+    const m = /^([0-9a-f]+)-([0-9a-f]+) (\\S{4}) \\S+ \\S+ \\S+\\s*(.*)$/.exec(line);
+    if (!m || m[3][0] !== "r" || m[3][3] !== "p") continue;
+    const name = m[4];
+    if (name === "" || name === "[heap]" || name === "[stack]") ranges.push([parseInt(m[1], 16), parseInt(m[2], 16)]);
+  }
+  return ranges;
+}
+
+/** The kernel's page size: /proc/self/pagemap holds one 8-byte entry per page. */
+function pageSize() {
+  let fd = -1;
+  try {
+    fd = fs.openSync("/proc/self/smaps", "r");
+    const head = Buffer.alloc(4096);
+    const n = fs.readSync(fd, head, 0, head.length, 0);
+    const m = /KernelPageSize:\\s+(\\d+) kB/.exec(head.toString("utf8", 0, n));
+    return m ? Number(m[1]) * 1024 : 4096;
+  } catch {
+    return 4096;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function readIn(jumpedMs) {
+  const startedAt = performance.now();
+  let fd = -1;
+  let mapFd = -1;
+  let bytes = 0;
+  let swapped = 0;
+  let pagemapMisses = 0;
+  let failed = 0;
+  try {
+    fd = fs.openSync("/proc/self/mem", "r");
+    // A page in swap would be read back into memory: it stays in swap. With no
+    // pagemap to tell, every page is read.
+    try { mapFd = fs.openSync("/proc/self/pagemap", "r"); } catch {}
+    const page = pageSize();
+    const scratch = Buffer.allocUnsafe(chunkBytes);
+    const entries = Buffer.allocUnsafe(Math.ceil(chunkBytes / page) * 8);
+    const read = (at, length) => {
+      try {
+        bytes += fs.readSync(fd, scratch, 0, length, at);
+      } catch {
+        failed += 1;
+      }
+    };
+    for (const [start, end] of anonymousMappings()) {
+      for (let at = start; at < end && bytes < maxBytes; at += chunkBytes) {
+        const length = Math.min(chunkBytes, end - at);
+        const pages = Math.ceil(length / page);
+        let got = 0;
+        if (mapFd >= 0) {
+          try { got = fs.readSync(mapFd, entries, 0, pages * 8, (at / page) * 8); } catch {}
+          if (got < pages * 8) pagemapMisses += 1;
+        }
+        if (got < pages * 8) {
+          read(at, length);
+          continue;
+        }
+        // Bit 62 of each little-endian entry: the page is in swap. Read the runs between.
+        let run = -1;
+        for (let i = 0; i <= pages; i += 1) {
+          const inSwap = i < pages && (entries[i * 8 + 7] & 0x40) !== 0;
+          if (i < pages && !inSwap) {
+            if (run < 0) run = i;
+            continue;
+          }
+          if (run >= 0) {
+            const from = at + run * page;
+            read(from, Math.min((i - run) * page, end - from));
+            run = -1;
+          }
+          if (inSwap) swapped += page;
+        }
+      }
+    }
+  } catch (error) {
+    parentPort.postMessage({ type: "failed", error: String((error && error.message) || error) });
+    return;
+  } finally {
+    for (const open of [fd, mapFd]) {
+      if (open >= 0) {
+        try { fs.closeSync(open); } catch {}
+      }
+    }
+  }
+  parentPort.postMessage({
+    type: "done",
+    jumpedMs,
+    ms: Math.round(performance.now() - startedAt),
+    mb: Math.round(bytes / 1048576),
+    swappedMb: Math.round(swapped / 1048576),
+    pagemap: mapFd >= 0,
+    // Chunks read whole because their pagemap read failed (swapped pages came back with them).
+    pagemapMisses,
+    failedReads: failed,
+  });
+}
+
+let anchor = { wall: Date.now(), mono: performance.now() };
+setInterval(() => {
+  const wall = Date.now();
+  const mono = performance.now();
+  const jumped = (wall - anchor.wall) - (mono - anchor.mono);
+  const late = mono - anchor.mono - tickMs;
+  anchor = { wall, mono };
+  if (jumped < jumpMs && late < jumpMs) return;
+  readIn(Math.round(Math.max(jumped, late)));
+  // The read-in's own time is not a sleep.
+  anchor = { wall: Date.now(), mono: performance.now() };
+}, tickMs);
+`;
+
+type ReadInMessage =
+  | { type: "done"; jumpedMs: number; ms: number; mb: number; swappedMb: number; pagemap: boolean; pagemapMisses: number; failedReads: number }
+  | { type: "failed"; error: string };
+
+type Logger = {
+  info(event: string, meta?: Record<string, unknown>): void;
+  warn(event: string, meta?: Record<string, unknown>): void;
+};
+
+export function startWakeMemoryReadIn(args: {
+  logger: Logger;
+  env?: NodeJS.ProcessEnv;
+}): () => void {
+  const env = args.env ?? process.env;
+  if (process.platform !== "linux") return () => {};
+  if (env[WAKE_MEMORY_READ_IN_ENV]?.trim() === "0") return () => {};
+  let warned = false;
+  const warnOnce = (error: unknown) => {
+    if (warned) return;
+    warned = true;
+    args.logger.warn("brain.wake_memory_read_in_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  };
+  let worker: Worker;
+  try {
+    worker = new Worker(WORKER_SOURCE, {
+      eval: true,
+      workerData: { tickMs: TICK_MS, jumpMs: WAKE_JUMP_MS, chunkBytes: CHUNK_BYTES, maxBytes: MAX_BYTES },
+      // Small: it holds a regex, a line list and a 1 MB scratch buffer.
+      resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8 },
+    });
+  } catch (error) {
+    warnOnce(error);
+    return () => {};
+  }
+  worker.unref();
+  worker.on("error", warnOnce);
+  worker.on("message", (message: ReadInMessage) => {
+    if (message.type === "failed") {
+      warnOnce(message.error);
+    } else {
+      const { type: _type, ...meta } = message;
+      args.logger.info("brain.wake_memory_read_in", meta);
+    }
+  });
+  return () => {
+    void worker.terminate().catch(() => undefined);
+  };
+}

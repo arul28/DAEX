@@ -1916,7 +1916,8 @@ Unfinished state is recovered and cleaned on reload.
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
   live turns, pending sends, pending input and claimed background work. On a
   DAEX Cloud computer, every idle release waits two minutes after a wake
-  (`holdIdleReleaseAfterWake`, fed by the keep-awake's `onWakeSign`): the
+  (`holdIdleReleaseAfterWake`, fed by the brain's wake monitor and the
+  keep-awake's `onWakeSign`): the
   links that close then died in the sleep, and the message that woke the
   computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`
@@ -2355,7 +2356,9 @@ knowing:
 - `ade.agentChat.modelCatalog({ mode?, refreshProvider? }, pin?)` answers for the
   machine that served it; composers pass their machine's pin.
   Opening the OpenAI list rechecks stale Codex models on that machine. Refresh
-  asks again immediately. When Codex reports a revoked or expired sign-in,
+  asks again immediately. Checking or unchecking an online computer under a
+  provider account refreshes that computer's model list in open composers.
+  When Codex reports a revoked or expired sign-in,
   its bundled list cannot establish which models the account can use. Sign
   back in to Codex on the affected computer and refresh the list.
 - `ade.agentChat.saveTempAttachment` (base64, 10 MB) /

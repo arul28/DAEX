@@ -1,6 +1,6 @@
 ---
 name: daex-asc
-description: "Any App Store Connect task: TestFlight, App Store releases and review, builds, signing (certificates, profiles, bundle IDs), app creation, privacy declarations, metadata, screenshots, IAP/subscriptions, crashes, feedback, reviews, and CloudKit. Run every step through `daex asc …` with the account's key; connect with `daex integrations connect appstore`, never ask for a .p8 or Apple ID password in chat. Also how to compile and ship an iOS or Expo app when this computer is not a Mac."
+description: "App Store Connect: TestFlight, releases/review, builds, signing (certificates, profiles, bundle IDs), app creation, privacy declarations, metadata, screenshots, IAP/subscriptions, crashes, feedback, reviews, CloudKit. Compile/ship iOS or Expo without a Mac. Always use `daex asc` with account key. `daex integrations connect appstore`, never ask for .p8 or Apple ID password in chat."
 ---
 
 # DAEX App Store Connect

@@ -87,6 +87,13 @@ Rules:
   (`shared/sentry/logBridge.ts`); info and debug lines never leave the machine
   except in a diagnostic report's log tail.
 
+The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
+`brain.clean_idle_exit` to `brain.jsonl` and flushes before it exits 0, and
+`brain.clean_idle_exit_held` (`blocker`: a closed code such as `work_running`,
+`paired_devices` or `account_signed_in`) once per change while a condition
+holds it. The Windows supervisor log says `exited cleanly while idle`; the
+macOS watchdog reports `idle_exited`.
+
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
 who wrote what, so a vanished project can be traced.
@@ -449,6 +456,11 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
   or `failed`, one-hour dedupe.
+- `brain_idle_exit` (`mode: "automatic"`, `cli`): `completed` when the brain
+  made its clean idle exit after the app quit, or the coarse reason it stayed
+  (`hold_account`, `hold_devices`, `hold_automations`, `hold_work`,
+  `hold_schedule`) from `brainCleanIdleExit.ts`. One per quit at most, four-hour
+  dedupe per outcome; never which device, automation or account.
 - `automatic_whats_new` (`desktop`): `suppressed` (`mode: "automatic"`, full
   What's New overlay stayed quiet after an automatic install), `opened`
   (`mode: "manual"`, user clicked the quiet pill), or `dismissed`

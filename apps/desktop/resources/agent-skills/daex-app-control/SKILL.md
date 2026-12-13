@@ -1,6 +1,6 @@
 ---
 name: daex-app-control
-description: "Run or drive a local Electron/desktop app via `daex app-control`: launch or attach to its renderer, read its logs, answer its terminal prompts, click and type, record video, file proof, show it to the user, pull screenshot-backed DOM/source context."
+description: "Run/drive local Electron or desktop app (`daex app-control`): launch/attach renderer, read logs, answer terminal prompts, click/type, record video, file proof, show user, screenshot-backed DOM/source context."
 ---
 
 # DAEX App Control

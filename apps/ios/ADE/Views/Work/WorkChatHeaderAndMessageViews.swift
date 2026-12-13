@@ -1848,6 +1848,7 @@ struct WorkModelHandoffDivider: View {
 /// it — the credit is gone either way, and a live button invites a second spend.
 struct WorkResetCreditNoticeView: View {
   let card: WorkEventCardModel
+  var sessionId: String? = nil
 
   /// Not `@EnvironmentObject`: renders inside a transcript cell (see
   /// `WorkSyncServiceReference`).
@@ -1864,6 +1865,9 @@ struct WorkResetCreditNoticeView: View {
     #if DEBUG
     if let canSpendOverride { return canSpendOverride }
     #endif
+    if let sessionId {
+      return syncReference.service?.canInvokeChatRemoteAction("usage.consumeResetCredit", sessionId: sessionId) == true
+    }
     return syncReference.service?.canInvokeRemoteAction("usage.consumeResetCredit") == true
   }
 
@@ -1927,7 +1931,7 @@ struct WorkResetCreditNoticeView: View {
     defer { spending = false }
     do {
       outcome = workResetCreditOutcomeText(
-        try await syncService.consumeUsageResetCredit(accountId: accountId, kind: .full),
+        try await syncService.consumeUsageResetCredit(accountId: accountId, kind: .full, sessionId: sessionId),
         kind: .full
       )
     } catch {

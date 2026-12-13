@@ -4,6 +4,7 @@ import { createGithubIssueOps } from "../../desktop/src/main/services/github/git
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
 import { createRepeatedFailureGate } from "../../desktop/src/main/services/logging/repeatedFailure";
 import { resolveGithubRepoRef } from "../../desktop/src/main/services/github/githubSshAlias";
+import { resolveGitDirViaFs } from "../../desktop/src/main/services/git/gitHeadFs";
 import { gitPushError } from "../../desktop/src/main/services/git/gitPushFailure";
 import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemote";
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
@@ -719,7 +720,12 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
     // The folder is in the key: linked worktrees share the common git dir, and
     // with `extensions.worktreeConfig` each can name its own origin.
     configKey
-      ? { key: `remote-url:origin:${repoKey}:${configKey}`, cacheClass: "stable" }
+      ? {
+        key: `remote-url:origin:${repoKey}:${configKey}`,
+        cacheClass: "stable",
+        // A remote add changes configKey. Keep other failures on the short TTL.
+        isKnownAnswer: (answer) => !answer.timedOut && /no such remote/i.test(answer.stderr),
+      }
       : { key: `remote-url:origin:${repoKey}`, cacheClass: "volatile" },
   );
   if (result.exitCode === 0 || gitSaysNoOrigin(result)) {
@@ -754,9 +760,21 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
 async function repoConfigFileKey(projectRoot: string): Promise<string | null> {
   const commonGitDir = await gitCommonDirFor(projectRoot);
   if (!commonGitDir) return null;
-  try {
-    const stat = await fs.promises.stat(path.join(commonGitDir, "config"), { bigint: true });
+  const gitDir = await resolveGitDirViaFs(projectRoot);
+  if (!gitDir) return null;
+  const stamp = async (file: string) => {
+    const stat = await fs.promises.stat(file, { bigint: true });
     return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+  };
+  try {
+    // A linked checkout may add its first origin in config.worktree alone.
+    // Key absence too, so creation and deletion both invalidate the result.
+    const common = await stamp(path.join(commonGitDir, "config"));
+    const local = await stamp(path.join(gitDir, "config.worktree")).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+      throw error;
+    });
+    return `${common}:${local}`;
   } catch {
     return null;
   }

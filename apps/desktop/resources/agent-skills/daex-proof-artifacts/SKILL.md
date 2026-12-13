@@ -1,6 +1,6 @@
 ---
 name: daex-proof-artifacts
-description: "Proof, a demo, screenshots, video, an image to show in your answer, something to post or show off, test evidence, computer-use captures, or work for DAEX's proof drawer. Read it before capturing anything a person will see."
+description: "Before capturing anything people see: proof, demo, screenshots, video, image in your answer, post or show off, test evidence, computer-use captures, DAEX proof drawer."
 ---
 
 # DAEX proof and artifacts

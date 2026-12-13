@@ -1,6 +1,6 @@
 ---
 name: daex-computer-use
-description: "Any computer use: drive an app, screen, simulator or web page; click, type, screenshot, record, or prove a UI change works. Picks the DAEX surface (`daex apple`, `daex screen` for the lane's own desktop, `daex app-control`, `daex browser`), so you never drive the user's screen."
+description: "Any computer use: drive app, screen, simulator or web page, click, type, screenshot, record, prove UI changes. Use `daex apple`, `daex screen` (lane desktop), `daex app-control` or `daex browser`, never the user's screen."
 ---
 
 # DAEX computer use

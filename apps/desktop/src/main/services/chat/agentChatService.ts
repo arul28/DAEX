@@ -690,6 +690,7 @@ import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_CREATE_MESSAGE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
+  adeFreeModelsConsentPresentation,
   adeFreeModelsRefusalOfError,
   chatReportsToParent,
   isAdeFreeModelId,
@@ -12109,16 +12110,18 @@ export function buildComputerUseDirective(
   // the proof commands, `--real-screen`, the requested-backend rule and the
   // full real-screen rule live in ade-computer-use and ade-proof-artifacts;
   // the proof pointer and the `cite:` rule are in the `## ADE` image line.
-  // The 2026-11-16 discovery bench found no loss with this short form.
+  // The 2026-11-16 discovery bench covered the original short form. Keep the
+  // skill pointer and real-screen safeguards ahead of any tool use.
   sections.push(
     [
       "## Computer Use",
+      "Before screen, app, simulator or browser work read **daex-computer-use**. Never close, quit or hide apps you didn't open. Never use `@oai/sky`.",
       ownScreen
-        ? "For any screen, app, simulator or browser work, read **daex-computer-use** first. The user's own screen and windows are not yours: never close, quit or hide an app you did not open; use `mcp__computer_use`, `osascript`, `cliclick` or `screencapture` only when asked, never `@oai/sky`."
-        : "For any screen, app, simulator or browser work, read **daex-computer-use** first. The user's own screen and windows are not yours: never close, quit or hide an app you did not open, and act on them only when asked. When the `mcp__computer_use` tools are present, they drive that screen: start with `list_apps` or `get_app_state`, honor their per-app approval prompts, and never use `@oai/sky`.",
+        ? "Only on request: user's screen, `mcp__computer_use`, `osascript`, `cliclick`, `screencapture`."
+        : "User's screen only on request. If `mcp__computer_use` is available, it drives that screen: start with `list_apps` or `get_app_state` and honor per-app approvals.",
       // Only an external backend has a status to read.
       ...(hasExternalBackends
-        ? ["If `get_computer_use_backend_status` is exposed, call it before computer use; if it is not exposed, do not stall. Respect the backend the user requested: if it is unavailable, stop and report instead of switching."]
+        ? ["Call `get_computer_use_backend_status` first if exposed, else proceed. Honor the requested backend. If unavailable, stop and report, never switch."]
         : []),
     ].join("\n"),
   );
@@ -39256,7 +39259,12 @@ export function createAgentChatService(args: {
     message: string;
     /** The account server's refusal code of an ADE Free Model (`free_models_*`), for the renderer to read. */
     detail?: string;
-    errorInfo: { category: "auth" | "rate_limit" | "network" | "unknown"; provider?: string; model?: string };
+    errorInfo: {
+      category: "auth" | "rate_limit" | "network" | "unknown";
+      provider?: string;
+      model?: string;
+      presentation?: ChatErrorPresentation;
+    };
   } => {
     const readStatusCode = (value: unknown, seen = new Set<unknown>()): number | null => {
       if (!value || typeof value !== "object" || seen.has(value)) return null;
@@ -39322,10 +39330,14 @@ export function createAgentChatService(args: {
     // account run again.
     const freeModelsRefusal = adeFreeModelsRefusalOfError(error);
     if (freeModelsRefusal) {
+      // A consent refusal names the setting that ends it, not "Retry" (the iPhone's card reads this).
+      const presentation = freeModelsRefusal.code === "free_models_consent"
+        ? adeFreeModelsConsentPresentation(freeModelsRefusal.message)
+        : null;
       return {
         message: freeModelsRefusal.message,
         detail: freeModelsRefusal.code,
-        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName },
+        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
       };
     }
 
@@ -94780,7 +94792,8 @@ export function createAgentChatService(args: {
    * provider's discovery) publishes these, not the reads it made when it
    * started, so it cannot put back a list another build has since replaced.
    */
-  const latestProviderModelReads = new Map<string, AgentChatModelInfo[]>();
+  let providerModelReads = { generation: providerModelsGeneration(), models: new Map<string, AgentChatModelInfo[]>() };
+  let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
   const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
     provider === "cursor" ? `cursor:${cursorSource ?? "all"}` : provider;
@@ -95545,7 +95558,9 @@ export function createAgentChatService(args: {
     const mode = catalogArgs?.mode ?? "refresh-stale";
     const refreshProvider = catalogArgs?.refreshProvider;
     const userRefresh = catalogArgs?.userRefresh === true && refreshProvider ? ":user" : "";
-    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}`;
+    // Rechecking a computer can overlap a build started by unchecking it.
+    // The new login must not join that earlier catalog request.
+    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}:${providerModelsGeneration()}`;
   };
 
   const buildModelCatalog = async (catalogArgs?: AgentChatModelCatalogArgs): Promise<AgentChatModelCatalog> => {
@@ -95558,6 +95573,12 @@ export function createAgentChatService(args: {
     if (mode === "cached" && modelCatalogCache) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale());
     }
+    // Concurrent builds share discoveries only within the same sign-in.
+    // Late replies from the previous login still write to their original map.
+    if (providerModelReads.generation !== modelsGenerationAtStart) {
+      providerModelReads = { generation: modelsGenerationAtStart, models: new Map() };
+    }
+    const latestProviderModelReads = providerModelReads.models;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
     const shouldRefreshProvider = (provider: AgentChatModelCatalogRefreshProvider): boolean =>
@@ -95647,8 +95668,7 @@ export function createAgentChatService(args: {
     // can finish after another build already read some provider again. So each
     // provider publishes its last completed read across builds, and an ACP
     // provider that listed models takes its rows again from the registry now:
-    // whichever build publishes last carries the newest lists, and no build
-    // has to be ranked against another.
+    // whichever build publishes last carries the newest lists for that login.
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
       latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
     // Qwen's settings are the one await left (they name its models), so they
@@ -95659,6 +95679,11 @@ export function createAgentChatService(args: {
     const qwenConfiguredIds = readModelsByProvider.some(({ provider }) => provider === "qwen" && latestRead(provider).length)
       ? await mergeQwenSettingsModels().catch(() => [])
       : [];
+    // No awaits from here through publication. A later login may already
+    // have published a different set of enabled providers while we waited.
+    if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
+      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
+    }
     const modelsByProvider = readModelsByProvider.map(({ provider }) => {
       const models = latestRead(provider);
       if (!isAcpChatProvider(provider) || !models.length) return { provider, models };
@@ -95934,6 +95959,7 @@ export function createAgentChatService(args: {
         })),
       })),
     };
+    publishedModelsGeneration = modelsGenerationAtStart;
     modelCatalogCache = catalog;
     modelCatalogBuiltInputsKey = inputsKeyAtBuild;
     modelCatalogBuiltCopilotGen = copilotGenAtBuild;
@@ -105724,7 +105750,7 @@ ${schedule.prompt}`
     refreshScheduledWork,
     rearmScheduledWorkAfterFreeze,
     /** This machine's soonest scheduled send (ms since the epoch), so a sleeping computer wakes for it. */
-    nextScheduledDraftAt: (minAt?: number): number | null => draftScheduler.nextWakeAt(minAt),
+    nextScheduledDraftAt: (minAt?: number, options?: { strict?: boolean }): number | null => draftScheduler.nextWakeAt(minAt, options),
     /** The soonest deadline of a chat wait this brain fires (ms since the epoch). */
     nextChatWaitExpiryAt: (minAt?: number): number | null => chatWaitRegistry.nextExpiryAt(minAt),
     /** When this brain next posts a chat webhook: a queued retry or an end (ms since the epoch). */

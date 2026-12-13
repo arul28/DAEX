@@ -38,7 +38,7 @@ export type SyncListenerLogger = {
   warn?: (message: string, fields?: Record<string, unknown>) => void;
 };
 
-export type SyncListenerBindOptions = { migrate?: boolean };
+export type SyncListenerBindOptions = { migrate?: boolean; backgroundRetry?: boolean };
 
 export type SyncListenerBindDeps = {
   logger: SyncListenerLogger;
@@ -171,6 +171,9 @@ export function createListenerBinder(
     ) ?? null;
   };
 
+  // Keep trying the actual bind on every heal. Only throttle the expensive
+  // holder lookup after a conflict was already diagnosed on this listener.
+  let lastInspection: { port: number; at: number } | null = null;
   const bindOnce = async (
     portCandidates: number[],
     bindOptions: SyncListenerBindOptions = {},
@@ -210,6 +213,12 @@ export function createListenerBinder(
         if (cached) return cached;
       }
       const diagnosis = await inspectPort(port);
+      // Timeouts and unreadable owners need another chance at the next
+      // bind, as does a same-channel holder we could not safely reclaim.
+      const knownOther = diagnosis.holders.length > 0
+        && diagnosis.holders.every((holder) => holder.command?.trim())
+        && !findStaleHolder(diagnosis);
+      lastInspection = diagnosis.confirmedEmpty || knownOther ? { port, at: performance.now() } : null;
       portDiagnoses.set(port, diagnosis);
       return diagnosis;
     };
@@ -306,6 +315,8 @@ export function createListenerBinder(
           (error as NodeJS.ErrnoException | null | undefined)?.code === "EADDRINUSE"
           && attemptedPort > 0
           && !zombieReapedPorts.has(attemptedPort)
+          && !(bindOptions.backgroundRetry && lastInspection?.port === attemptedPort
+            && performance.now() - lastInspection.at < 5 * 60_000)
         ) {
           diagnosis = await diagnosePort(attemptedPort);
           const staleHolder = attemptedPort >= DEFAULT_SYNC_HOST_PORT
@@ -376,13 +387,13 @@ export function createListenerBinder(
         if (!retryable) throw error;
       }
     }
-    const candidateDiagnosis = await Promise.all(
-      [...new Set(candidates)]
-        .filter((port) => port > 0)
-        .slice(0, 5)
-        .map((port) => diagnosePort(port)),
-    );
     if (!bindOptions.migrate) {
+      const candidateDiagnosis = await Promise.all(
+        [...new Set(candidates)]
+          .filter((port) => port > 0)
+          .slice(0, 5)
+          .map((port) => diagnosePort(port)),
+      );
       logger.warn?.("sync_listener.bind_exhausted", {
         candidates: candidateDiagnosis,
         error: lastError instanceof Error ? lastError.message : String(lastError),

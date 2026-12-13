@@ -10,12 +10,15 @@
  * unchecking it stops the pass there; the pass itself stays in the account.
  */
 import { useEffect, useRef, useState } from "react";
-import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import type { OpenProjectBinding } from "../../../../../shared/types";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
 import { BRAND } from "../../../../../shared/brand";
 import { ipcErrorMessage } from "../../../../lib/format";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
+import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../../../shared/ModelPicker/sharedCatalogFetch";
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
@@ -24,6 +27,46 @@ import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnly
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
+
+/** A switch can finish after the menu's follow-up read. Listen on the
+ * destination until that account arrives or leaves, even if Settings closes.
+ * Stop listening if we lose the account or the computer never answers. */
+function followLoginSwitch(
+  pin: OpenProjectBinding | null,
+  provider: ProviderLoginProvider,
+  keys: readonly string[],
+  on: boolean,
+  completed: () => void,
+): void {
+  const bridge = window.ade?.providerLogins;
+  if (!bridge?.onChanged || !bridge.status || !keys.length) return;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    unsubscribe();
+    offAccount();
+    window.clearTimeout(deadline);
+  };
+  const check = () => {
+    void bridge.status({ provider }, pin).then((status) => {
+      if (stopped) return;
+      const local = status.providers.find((row) => row.provider === provider)?.local;
+      if (!local) return;
+      // Saved Codex accounts also appear on computers that have no copy.
+      const extra = provider === "codex" && status.codexAccounts?.some((entry) =>
+        entry.instanceId != null && keys.includes(entry.key));
+      if (!extra && (local.state === "settling" || local.state === "not_checked")) return;
+      const present = Boolean(extra || (local.key && keys.includes(local.key)));
+      if (present !== on) return;
+      stop();
+      completed();
+    }).catch(() => undefined);
+  };
+  const unsubscribe = bridge.onChanged(check, pin);
+  const deadline = window.setTimeout(stop, 60_000);
+  const offAccount = onAccountScopeChange(stop);
+  check();
+}
 
 export type AccountComputerRow = {
   computer: SignInComputer;
@@ -143,11 +186,6 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   useEffect(() => {
     if (!shown) setPicks(new Set());
   }, [shown]);
-  const timers = useRef(new Set<number>());
-  useEffect(() => {
-    const running = timers.current;
-    return () => running.forEach((timer) => window.clearTimeout(timer));
-  }, []);
 
   const here = computers.find((computer) => computer.kind === "this") ?? null;
   /** The account in a sentence, and at its start. Some sign-ins name nobody. */
@@ -310,24 +348,47 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
 
   const run = async (computer: SignInComputer, on: boolean, work: () => Promise<ProviderLoginChange | null>) => {
     settle(computer.id, { on });
+    const stamp = accountReadStamp();
+    const target = signIns.reach(computer.id);
     const asked = [computer.id, ...(here ? [here.id] : [])];
     try {
       const done = await work();
+      if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
       if (done?.result === "sign_in_there") {
         settle(computer.id, null);
         onSignIn([computer]);
         return;
       }
       if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(onComputer(done.message, computer));
-      if (done) await signIns.askAgain(asked);
+      const refreshModels = () => target && refreshRuntimeCatalogsForMachine(target.pin, {
+        refreshProvider: catalogRefreshProviderOf(provider),
+        revalidateStatus: true,
+      });
+      let refreshed: Promise<void> | null = null;
       if (done?.result === "finishing") {
-        const timer = window.setTimeout(() => {
-          timers.current.delete(timer);
-          void signIns.askAgain(asked).finally(() => settle(computer.id, null));
-        }, FINISHING_MS);
-        timers.current.add(timer);
-        return;
+        if (target) followLoginSwitch(target.pin, provider, account.keys, on, () => {
+          if (!isAccountReadCurrent(stamp)) return;
+          refreshed = refreshModels();
+          void refreshed?.then(() => {
+            if (isAccountReadCurrent(stamp)) return signIns.askAgain(asked);
+          });
+        });
+        await signIns.askAgain(asked);
+        await new Promise((resolve) => window.setTimeout(resolve, FINISHING_MS));
+        if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
       }
+      if (target && (done?.result === "done" || done?.result === "finishing")) {
+        refreshed ??= refreshModels();
+        // A Codex probe can clear an earlier refusal. Read the account row
+        // after that verdict when recovering an already broken sign-in.
+        const read = signIns.reads.get(computer.id);
+        if (on && provider === "codex" && read?.state === "ok" && read.instances?.some((entry) =>
+          entry.provider === provider && entry.loginBroken && accountOfInstance(where.accounts, entry, computer.id) === account)) {
+          await refreshed;
+          if (!isAccountReadCurrent(stamp)) return settle(computer.id, null);
+        }
+      }
+      if (done) await signIns.askAgain(asked);
       settle(computer.id, null);
     } catch (error) {
       const problem = isUnsupportedAdeActionError(error)

@@ -266,8 +266,9 @@ final class MachineConnection {
     linkProbeTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: timeout)
       guard let self else { return }
+      guard !Task.isCancelled, self.generation == probeGeneration else { return }
       self.linkProbeTask = nil
-      guard !Task.isCancelled, self.generation == probeGeneration, let socket = self.socket,
+      guard let socket = self.socket,
             self.lastInboundUptime < sentAt
       else { return }
       machineConnectionLog.notice("fleet probe unanswered machine=\(self.machineKey, privacy: .public) trigger=\(trigger, privacy: .public)")
@@ -376,6 +377,11 @@ final class MachineConnection {
         }
       } catch is CancellationError {
         guard generation == dialGeneration, !Task.isCancelled else { return }
+        if !mayDial(syncService) {
+          // Transient hold (for example while the focused connection handshakes):
+          // re-enter the `mayDial` wait without burning the retry budget.
+          continue
+        }
       } catch let requirement as SyncRelayAuthorizationRequirement {
         setPhase(.needsAttention(message: SyncUserFacingError.message(for: requirement)))
         runTask = nil
@@ -475,7 +481,7 @@ final class MachineConnection {
     // the hello expires (about a minute). Renew it like the focused
     // connection does, or every relay-connected machine drops and redials
     // once a minute.
-    if syncIsFullWebSocketRoute(result.address),
+    if syncIsTrustedRelayRoute(result.address),
        let lease = (payload["relayAuthorization"] as? [String: Any]).flatMap(SyncRelayAuthorizationLease.init) {
       startRelayReauthorization(lease: lease, generation: generation)
     }
@@ -499,6 +505,8 @@ final class MachineConnection {
     }
     heartbeatTask?.cancel()
     heartbeatTask = nil
+    linkProbeTask?.cancel()
+    linkProbeTask = nil
     relayReauthorizationTask?.cancel()
     relayReauthorizationTask = nil
     for (_, task) in snapshotWatchdogs { task.cancel() }
@@ -771,25 +779,40 @@ final class MachineConnection {
         ]
       )
     }
+    try Task.checkCancellation()
     let lateWrite = lateWriteAction.map { LateWriteWaiter(action: $0, machineName: lateWriteMachineName) }
-    return try await withCheckedThrowingContinuation { continuation in
-      let timeoutTask = Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-        guard !Task.isCancelled else { return }
-        self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage)
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        let timeoutTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+          guard !Task.isCancelled else { return }
+          self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage)
+        }
+        pending[requestId] = PendingRequest(
+          continuation: continuation,
+          timeoutTask: timeoutTask,
+          accept: accept,
+          lateWrite: lateWrite
+        )
+        if !send(type: type, requestId: requestId, payload: payload, projectId: projectId) {
+          resolve(requestId: requestId, result: .failure(NSError(
+            domain: "ADE",
+            code: 14,
+            userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage]
+          )))
+        }
       }
-      pending[requestId] = PendingRequest(
-        continuation: continuation,
-        timeoutTask: timeoutTask,
-        accept: accept,
-        lateWrite: lateWrite
-      )
-      if !send(type: type, requestId: requestId, payload: payload, projectId: projectId) {
-        resolve(requestId: requestId, result: .failure(NSError(
-          domain: "ADE",
-          code: 14,
-          userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage]
-        )))
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, let pendingRequest = self.pending[requestId] else { return }
+        if let lateWrite = pendingRequest.lateWrite {
+          self.recordLateWriteWaiter(requestId: requestId, waiter: lateWrite)
+        }
+        self.resolve(requestId: requestId, result: .failure(CancellationError()))
       }
     }
   }

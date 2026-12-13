@@ -901,6 +901,13 @@ export type UsageProviderStatus = {
   updatedAt?: string | null;
   /** ISO timestamp of the most recent attempted refresh. */
   lastAttemptAt?: string | null;
+  /**
+   * ISO timestamp of the last poll that still had a reading to show, fresh or
+   * carried forward. After a sign-in expires, carried windows keep the provider
+   * on screen until they reset; this marks when that ended, so the popover's
+   * signed-out grace counts from there rather than from `lastSuccessAt`.
+   */
+  lastReadingAt?: string | null;
   /** Typed failure classification for stale/error/unauthed states. */
   errorKind?: UsageProviderErrorKind;
   /** ISO timestamp before which automatic refresh should remain backed off. */

@@ -32,6 +32,7 @@ import {
   resolveBrainHeartbeatStaleMs,
   runBrainWatchdogCheck,
 } from "./brainWatchdogCheck";
+import { clearBrainIdleExitRecord, writeBrainIdleExitRecord } from "./brainCleanIdleExit";
 import {
   BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
   readBrainLoopWatchdogLastWedge,
@@ -147,6 +148,25 @@ describe("runBrainWatchdogCheck", () => {
     });
     expect(result.action).toBe("already_exited");
     expect(kill).not.toHaveBeenCalled();
+  });
+
+  // launchd leaves an exit 0 stopped (`KeepAlive` = `{ SuccessfulExit: false }`).
+  // Only the clean idle exit may stay stopped; any other stopped brain is started.
+  it("leaves a cleanly idle-exited brain stopped and starts any other stopped brain", () => {
+    const runtimeDir = tempRuntimeDir();
+    const startStoppedService = vi.fn((): string | null => null);
+    writeBrainIdleExitRecord(runtimeDir, { pid: 4242, ts: NOW - 60_000, reason: "clean_idle_exit" });
+    const idle = runBrainWatchdogCheck({ runtimeDir, now: () => NOW, pidAlive: () => false, startStoppedService });
+    expect(idle.action).toBe("idle_exited");
+    expect(startStoppedService).not.toHaveBeenCalled();
+
+    // The next brain clears the record at start; if it then stops without one, it comes back.
+    clearBrainIdleExitRecord(runtimeDir);
+    expect(runBrainWatchdogCheck({ runtimeDir, now: () => NOW, pidAlive: () => false, startStoppedService }).action).toBe("absent");
+    writeBrainHeartbeat(runtimeDir, { pid: 4242, ts: NOW - 600_000, seq: 3, startedAt: 1 });
+    expect(runBrainWatchdogCheck({ runtimeDir, now: () => NOW, selfPid: 1, pidAlive: () => false, startStoppedService }).action)
+      .toBe("already_exited");
+    expect(startStoppedService).toHaveBeenCalledTimes(2);
   });
 
   it("kills a wedged brain and leaves a breadcrumb the next start promotes", () => {

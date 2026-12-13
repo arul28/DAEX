@@ -4256,6 +4256,7 @@ export class LocalRuntimeConnectionPool {
     // it and it will answer, so waiting is right and restarting it is not.
     const deadline = Date.now() + LOCAL_RUNTIME_SERVICE_REPAIR_CONNECT_TIMEOUT_MS;
     let lastError: unknown = null;
+    let repairConnectRetries = 0;
     for (;;) {
       // Outside the `try` on purpose: the catch below exists to absorb connect
       // failures and keep retrying, so a disposed pool would be retried until
@@ -4274,7 +4275,12 @@ export class LocalRuntimeConnectionPool {
       } catch (error) {
         lastError = error;
         if (Date.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 750));
+        // Short and bounded (100, 200, then 300 ms): the brain this install
+        // just started answers moments after its socket binds, and a relaunch
+        // that lands on a brain's clean idle exit must reconnect within a beat
+        // of the replacement coming up, not 750 ms later.
+        repairConnectRetries += 1;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(300, 100 * repairConnectRetries)));
       }
     }
     if (lastError instanceof LocalRuntimeCompatibilityError) {

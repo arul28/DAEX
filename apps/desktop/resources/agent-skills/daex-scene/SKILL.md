@@ -1,6 +1,6 @@
 ---
 name: daex-scene
-description: "A chart, status across many items, a changed number, a comparison, a timeline, DAEX's lanes, chats or PRs, or a pick or small form for the user: a fenced ```scene block DAEX renders live (`daex scene preview`)."
+description: "Chart, status across many items, changed number, comparison, timeline, DAEX lanes/chats/PRs, user pick or small form: live fenced ```scene block (`daex scene preview`)."
 ---
 
 # DAEX scenes

@@ -140,9 +140,8 @@ struct DictationMicButton: View {
   @ViewBuilder
   private var content: some View {
     if isDictationUIActive {
-      RecordingPill(
-        elapsedTime: controller.elapsedTime,
-        audioLevel: controller.audioLevel,
+      InlineMeteredRecordingPill(
+        meter: controller.meter,
         isStarting: controller.recordingPillIsStarting,
         isFinishing: controller.isFinishing,
         startupLabel: controller.recordingPillStartupLabel,
@@ -350,5 +349,26 @@ struct DictationRawUndoChip: View {
     draft.replaceSubrange(swiftRange, with: span.rawTranscript)
     coordinator.clear()
     ADEHaptics.light()
+  }
+}
+
+private struct InlineMeteredRecordingPill: View {
+  @ObservedObject var meter: DictationController.MeterModel
+  let isStarting: Bool
+  let isFinishing: Bool
+  let startupLabel: String
+  let onCancel: () -> Void
+  let onDone: () -> Void
+
+  var body: some View {
+    RecordingPill(
+      elapsedTime: meter.elapsedTime,
+      audioLevel: meter.audioLevel,
+      isStarting: isStarting,
+      isFinishing: isFinishing,
+      startupLabel: startupLabel,
+      onCancel: onCancel,
+      onDone: onDone
+    )
   }
 }

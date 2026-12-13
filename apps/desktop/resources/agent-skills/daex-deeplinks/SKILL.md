@@ -1,6 +1,6 @@
 ---
 name: daex-deeplinks
-description: "Make, share or open DAEX deeplinks (lane, chat or CLI session, file, commit, artifact, branch, PR, Linear issue) to paste in GitHub, Linear, Slack, email, a terminal or the phone (`daex link`)."
+description: "Make/share/open DAEX deeplinks (`daex link`): lane, chat or CLI session, file, commit, artifact, branch, PR, Linear issue for GitHub, Linear, Slack, email, terminal or phone."
 ---
 
 # DAEX deeplinks

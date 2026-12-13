@@ -33,6 +33,7 @@ import {
   type TerminatePidDeps,
 } from "./common";
 import { refuseSelfServiceMutation, withoutOwnAncestors } from "./processAncestry";
+import { awaitBrainCleanIdleExit } from "../services/runtime/brainCleanIdleExit";
 import {
   installLaunchdWatchdogAgent,
   uninstallLaunchdWatchdogAgent,
@@ -247,6 +248,14 @@ export function parseLaunchdPrintPid(output: string): number | null {
  * failure being fixed here is a filesystem-I/O failure, so the job says out
  * loud that its reads are not low priority instead of inheriting a default.
  *
+ * `KeepAlive` is `{ SuccessfulExit: false }`, not `true`: launchd restarts the
+ * brain after any exit except code 0, and 0 is only the clean idle exit
+ * (`brainCleanIdleExit.ts`): after the app quits, a brain with nothing to do and
+ * nobody who could reach it leaves, and the next app launch, `daex` command or
+ * deeplink starts it again (`launchctl kickstart`, through `--install-service`).
+ * Every other orderly stop of the service brain exits 75 so it is restarted as
+ * before, and a crash restarts on its own code.
+ *
  * All three are optional keys that describe policy, not structure: a macOS old
  * enough not to know one of them still has a complete, loadable job definition
  * without it, and falls back to exactly today's behaviour.
@@ -282,7 +291,10 @@ ${plistArray([command.command, ...command.args]).split("\n").map((line) => `  ${
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ProcessType</key>
@@ -552,6 +564,20 @@ export async function installLaunchdService(
   const plistUnchanged = existingPlist === plist;
   const forceRestart = env.ADE_FORCE_RUNTIME_SERVICE_RESTART === "1";
   let loaded = getLoadedLaunchdState(run);
+  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
+  const sleep = deps.sleep ?? serviceHandoverSleep;
+  // A brain mid clean idle exit (an app relaunched or a command run inside its
+  // teardown) is waited for, first: it may still answer a probe for a moment,
+  // and must not be taken for a running service. Once it is gone the job is
+  // loaded and stopped, and the kickstart below starts the next brain.
+  if (plistUnchanged && loaded?.running === true && await awaitBrainCleanIdleExit({
+    runtimeDir: path.join(adeHome, "runtime"),
+    pid: loaded.pid,
+    isAlive,
+    sleep,
+  })) {
+    loaded = getLoadedLaunchdState(run);
+  }
   if (!forceRestart && plistUnchanged && loaded?.running === true) {
     if (
       deps.probeResponsiveness === false
@@ -570,8 +596,6 @@ export async function installLaunchdService(
       };
     }
   }
-  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
-  const sleep = deps.sleep ?? serviceHandoverSleep;
   const timeoutMs = Math.max(0, deps.handoverTimeoutMs ?? RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS);
   const pollMs = Math.max(10, deps.handoverPollMs ?? 100);
   const pidElapsedMs = deps.pidElapsedMs ?? readPidElapsedMs;

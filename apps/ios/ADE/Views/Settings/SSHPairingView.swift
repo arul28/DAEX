@@ -136,7 +136,7 @@ struct SSHPairingView: View {
       }
       Toggle("Save key on this iPhone", isOn: $retainCredential)
       Text(retainCredential
-        ? "Face ID or Touch ID is required before \(Brand.name) can use it again."
+        ? "Face ID, Touch ID, or your device passcode is required before \(Brand.name) can use it again."
         : "The key is used only for this setup, then removed.")
         .font(.footnote)
         .foregroundStyle(.secondary)

@@ -313,7 +313,7 @@ struct WorkRootSyncInputs: Equatable {
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
     projectIconDataUrl = activeProject?.iconDataUrl
-    showsLinear = sync.activeProjectId != nil
+    showsLinear = sync.activeProjectId != nil || sync.linearReadsThroughAccount
     showsCursorCloud = sync.activeProjectId != nil
       && sync.cursorCloudConnected
       && sync.supportsRemoteAction("ai.cursorCloudFleet")
@@ -3034,6 +3034,12 @@ struct WorkRootListScreen: View, Equatable {
     WorkSessionLaneMenuActions(
       colorAvailable: inputs.laneColorAvailable,
       manageAvailable: inputs.laneManageAvailable,
+      isColorAvailable: { [syncService] lane in
+        syncService.canInvokeRemoteAction("lanes.updateAppearance", targetProjectId: nil, laneId: lane.id)
+      },
+      isManageAvailable: { [syncService] lane in
+        syncService.canInvokeRemoteAction("lanes.rename", targetProjectId: nil, laneId: lane.id)
+      },
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
       onStartChat: startChatInLane,
@@ -3418,8 +3424,8 @@ struct WorkRootListScreen: View, Equatable {
       onCopyDeepLink: copySessionDeepLink,
       onGoToLane: goToLane,
       onOpenPullRequest: openPullRequest,
-      lifecycleAvailable: inputs.lifecycleAvailable,
-      snoozeAvailable: inputs.snoozeAvailable,
+      lifecycleAvailable: syncService.supportsChatRemoteAction("session.settleSessions", sessionId: session.id),
+      snoozeAvailable: syncService.supportsChatRemoteAction("session.snoozeSession", sessionId: session.id),
       onSettle: settleSession,
       onDismissAndSettle: dismissAndSettleSession,
       onUnsettle: unsettleSession,
@@ -3435,12 +3441,12 @@ struct WorkRootListScreen: View, Equatable {
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },
-      spawnKindUpdateAvailable: inputs.spawnKindUpdateAvailable,
-      deleteSessionAvailable: inputs.deleteSessionAvailable,
+      spawnKindUpdateAvailable: syncService.supportsChatRemoteAction("chat.setSpawnKind", sessionId: session.id),
+      deleteSessionAvailable: syncService.canInvokeChatRemoteAction("work.deleteSession", sessionId: session.id),
       onDeleteSession: deleteWorkSession,
       // An archived lane's row keeps its chip but offers no lane actions.
       laneMenu: laneById[session.laneId]?.archivedAt == nil ? workLaneMenuActions : nil,
-      generateNamesAvailable: inputs.generateNamesAvailable,
+      generateNamesAvailable: syncService.canInvokeChatRemoteAction("chat.regenerateSessionMetadata", sessionId: session.id),
       onGenerateNames: generateSessionNames,
       // Per chat: a chat on another machine (or in another project) is served
       // by that brain, so each item asks the host that owns THIS chat.
