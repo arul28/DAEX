@@ -497,9 +497,15 @@ A bump is a product change: run the new version in DAEX before it merges.
   `settings.json` names a mode (`keepPiCacheWarmingDuringRuns`); Pi 1.5.1 also
   waits for OAuth refreshes on exit, so the worker awaits
   `ModelRuntime.settleCredentialWrites()` before it exits.
-- **Daily workflow** `.github/workflows/agent-tool-pins.yml` opens one
-  `pins/<item>` PR per tool or SDK with the bump and regenerated manifest, and
-  dispatches `ci.yml` on it. It closes the PR when main catches up.
+- **Daily workflow** `.github/workflows/agent-tool-pins.yml` (Bucket 1) opens
+  one `pins/<item>` PR per pinned tool (`apps/ade-cli/scripts/pins/*.json`,
+  including `ffmpeg` month-end builds), pinned skills repo (`expo-skills`,
+  `asc-skills`), or AI provider SDK with the bump and regenerated manifest, and
+  dispatches `ci.yml` on it. It closes the PR when main catches up. Other npm
+  dependencies and GitHub Actions are handled weekly by grouped
+  `.github/dependabot.yml` (Bucket 2, ignoring Bucket 1 SDK version bumps so
+  only security alerts overlap), and external API/partner updates are checked
+  daily by `DAEX BOT` (Bucket 3).
 - **Before merging**: `npm run tools:manifest:check` passes (the CI drift gate
   and `pretest`); a chat or terminal, sign-in status, model list and resume work
   on a real machine with a temp `ADE_TOOLS_ROOT`; the self-update switch and

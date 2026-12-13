@@ -5,9 +5,9 @@
  *
  * These tools are not in any ADE lockfile, so their per-target URL and
  * integrity come from the vendor: npm registry metadata (droid, grok), the
- * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, kimi
- * `.sha256` sidecars, each cross-checked against GitHub's asset digests;
- * devin `manifest.json`), a
+ * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, ffmpeg
+ * `checksums.sha256`, kimi `.sha256` sidecars, each cross-checked against
+ * GitHub's asset digests; devin `manifest.json`), a
  * locked dependency tree (pi), or, for Antigravity, which publishes no
  * checksum file, GitHub's asset digest, checked by downloading every target
  * (re-pinning the same version must reproduce it).
@@ -606,6 +606,104 @@ async function pinNode(version) {
 }
 
 /**
+ * Static FFmpeg GPL builds from BtbN/FFmpeg-Builds for Linux and Windows
+ * (macOS renders demos with ade-media). BtbN prunes daily autobuilds after
+ * 14 days and keeps month-end builds long-term (2 years), so we only pin from
+ * month-end `autobuild-YYYY-MM-DD-HH-MM` releases where DD is the last day of
+ * that month. Checked against `checksums.sha256` and GitHub's asset digests.
+ */
+const FFMPEG_REPO = "BtbN/FFmpeg-Builds";
+const FFMPEG_TARGETS = ["linux-x64", "linux-arm64", "win32-x64"];
+const FFMPEG_MONTH_END_TAG_RE = /^autobuild-(\d{4})-(\d{2})-(\d{2})-\d{2}-\d{2}$/;
+const FFMPEG_ASSET_RE = {
+  "linux-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-linux64-gpl-(\d+\.\d+)\.tar\.xz$/,
+  "linux-arm64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-linuxarm64-gpl-(\d+\.\d+)\.tar\.xz$/,
+  "win32-x64": /^ffmpeg-n(\d+\.\d+(?:\.\d+)?)-[^-]+-g[0-9a-f]+-win64-gpl-(\d+\.\d+)\.zip$/,
+};
+
+function isFfmpegMonthEndTag(tagName) {
+  const match = FFMPEG_MONTH_END_TAG_RE.exec(tagName ?? "");
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  return day === new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function ffmpegReleaseVersions(release) {
+  const byVersion = new Map();
+  for (const asset of release.assets ?? []) {
+    for (const target of FFMPEG_TARGETS) {
+      const match = FFMPEG_ASSET_RE[target].exec(asset.name ?? "");
+      if (!match) continue;
+      const version = match[1];
+      let bucket = byVersion.get(version);
+      if (!bucket) {
+        bucket = {};
+        byVersion.set(version, bucket);
+      }
+      bucket[target] = asset;
+    }
+  }
+  const complete = new Map();
+  for (const [version, assets] of byVersion) {
+    if (FFMPEG_TARGETS.every((target) => assets[target])) complete.set(version, assets);
+  }
+  return complete;
+}
+
+async function fetchFfmpegMonthEndReleases() {
+  const headers = { accept: "application/vnd.github+json" };
+  if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const releases = await fetchJson(`https://api.github.com/repos/${FFMPEG_REPO}/releases?per_page=40`, { headers });
+  return releases.filter((release) => !release.draft && !release.prerelease && isFfmpegMonthEndTag(release.tag_name));
+}
+
+async function latestFfmpeg() {
+  const releases = await fetchFfmpegMonthEndReleases();
+  for (const release of releases) {
+    const versions = [...ffmpegReleaseVersions(release).keys()].sort(compareDottedVersions);
+    if (versions.length) return versions[versions.length - 1];
+  }
+  fail(`${FFMPEG_REPO} has no month-end release with all required FFmpeg targets.`);
+}
+
+async function pinFfmpeg(version) {
+  const resolvedVersion = version.replace(/^[nv]/, "");
+  if (!/^\d+\.\d+(?:\.\d+)?$/.test(resolvedVersion)) fail(`unexpected ffmpeg version ${version}.`);
+  const releases = await fetchFfmpegMonthEndReleases();
+  const match = releases
+    .map((release) => ({ release, assets: ffmpegReleaseVersions(release).get(resolvedVersion) }))
+    .find((candidate) => candidate.assets);
+  if (!match) fail(`${FFMPEG_REPO} has no month-end release with FFmpeg ${resolvedVersion} for all targets.`);
+  const { release, assets } = match;
+  const sums = await fetchChecksumList(githubAsset(release, "checksums.sha256").browser_download_url);
+  const targets = {};
+  for (const target of FFMPEG_TARGETS) {
+    const asset = assets[target];
+    const sha256 = requireSha256(sums.get(asset.name), `checksums.sha256 ${asset.name}`);
+    const digest = githubDigest(asset);
+    if (digest && digest !== sha256) fail(`${asset.name}: checksums.sha256 says ${sha256}, GitHub says ${digest}.`);
+    requireHost(asset.browser_download_url, VENDOR_DOWNLOAD_HOSTS.ffmpeg, asset.name);
+    targets[target] = {
+      format: "archive",
+      package: `ffmpeg-${target}`,
+      version: resolvedVersion,
+      url: asset.browser_download_url,
+      archive: asset.name.endsWith(".zip") ? "zip" : "tar.xz",
+      stripComponents: 1,
+      sha256,
+      size: asset.size,
+    };
+  }
+  return {
+    version: resolvedVersion,
+    source: `github ${FFMPEG_REPO} ${release.tag_name} (a month-end build, kept long-term) checksums.sha256`,
+    targets,
+  };
+}
+
+/**
  * Per tool: the vendor's newest stable version (small metadata reads only),
  * and the pinner. A version-less pin uses `latest`, so the two always agree.
  */
@@ -619,6 +717,7 @@ const TOOLS = {
   pi: { latest: () => npmLatest(PI_PACKAGE), pin: pinPi },
   "copilot-cli": { latest: () => npmLatest("@github/copilot"), pin: pinCopilotCli },
   "cursor-cli": { latest: latestCursorCli, pin: pinCursorCli },
+  ffmpeg: { latest: latestFfmpeg, pin: pinFfmpeg },
   node: { latest: latestNode, pin: pinNode },
   asc: { latest: () => latestGithubVersion(ASC_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAsc },
 };
