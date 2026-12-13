@@ -807,7 +807,11 @@ launch while respecting an active `wentBackFrom` rollback pause (keeping
 `automaticInstall: false` and setting `pausedAutomaticInstall: true` so a newer
 build later restores it cleanly), preserving any subsequent user opt-out
 permanently, and never scheduling automatic installs on `manualInstallOnly`
-builds (such as Linux `.deb`).
+builds (such as Linux `.deb`). The steps live in `autoUpdateDefaultOn.ts`, and the
+closed-app Brain runs the same ones once per start
+(`reconcileHeadlessAutoUpdatePreferences`) on a machine whose desktop never opens,
+only with the desktop closed and never on DAEX Cloud, dev or manual-install builds.
+A box with no desktop data folder has no `ade-state.json` and is left as is.
 
 - With idle-only on, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity

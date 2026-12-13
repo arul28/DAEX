@@ -103,6 +103,8 @@ export type BotAskRelay = {
   onTurnSettled(sessionId: string, finalText: string | null, outcome: BotAskOutcome, requestId?: string | null): void;
   /** Pending asks of one scout session (for diagnostics and the status line). */
   pendingFor(sessionId: string): BotAskArgs[];
+  /** The scout sessions that still owe an answer, once each (the chat service drains them at start). */
+  pendingSessionIds(): string[];
   dispose(): void;
 };
 
@@ -447,6 +449,7 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     forgetSession,
     onTurnSettled,
     pendingFor: (sessionId) => state.pending.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.ask),
+    pendingSessionIds: () => [...new Set(state.pending.map((entry) => entry.sessionId))],
     dispose: () => {
       disposed = true;
     },

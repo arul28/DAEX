@@ -1772,6 +1772,7 @@ describe("createAgentChatService", () => {
           forgetSession,
           onTurnSettled: vi.fn(),
           pendingFor: () => [],
+          pendingSessionIds: () => [],
           dispose: vi.fn(),
         },
       });
@@ -1876,6 +1877,53 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
+    it("starts the asks a scout chat had queued when the brain stopped, though the stop ended its row", async () => {
+      const first = createService();
+      const cto = await first.service.ensureIdentitySession({
+        identityKey: "cto",
+        laneId: "lane-1",
+        modelId: "claude-sonnet-4-6",
+      }, { skipIntro: true });
+      first.service.forceDisposeAll();
+      // The stop ended the row; the ask it had queued stays in the chat's state.
+      first.sessionService.end({ sessionId: cto.id, status: "completed" });
+      writePersistedChatState(cto.id, {
+        ...readPersistedChatState(cto.id),
+        pendingBotAsks: [{
+          requestId: "req-after-restart",
+          text: "What shipped today?",
+          displayText: "What shipped today?",
+          sentBy: { kind: "chat", sessionId: "asker-1", machineKey: "m-1", requestId: "req-after-restart", hops: 0 },
+          acceptedAt: new Date().toISOString(),
+        }],
+      });
+      const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-ask-after-restart", responseText: "Two PRs merged." });
+      const onTurnSettled = vi.fn();
+
+      const second = createService({
+        botAskRelay: {
+          admit: () => null,
+          noteAsk: () => true,
+          forgetAsk: vi.fn(),
+          forgetSession: vi.fn(() => true),
+          onTurnSettled,
+          pendingFor: () => [],
+          pendingSessionIds: () => [cto.id],
+          dispose: vi.fn(),
+        },
+      });
+
+      await vi.waitFor(() => {
+        expect(send).toHaveBeenCalledWith(expect.stringContaining("What shipped today?"));
+      }, { timeout: 10_000 });
+      await vi.waitFor(() => {
+        // The ask's turn ended, so its asker hears back for that request.
+        expect(onTurnSettled.mock.calls.map((call) => [call[0], call[3]])).toEqual([[cto.id, "req-after-restart"]]);
+      }, { timeout: 10_000 });
+      expect(readPersistedChatState(cto.id).pendingBotAsks).toBeUndefined();
+      second.service.forceDisposeAll();
+    });
+
     it("holds a scout's askBot relay reply until spawned child subagents finish and wake the scout", async () => {
       const scoutBotId = "cto_aaaaaaaaaaaaaaaaaaaa";
       const onTurnSettled = vi.fn();
@@ -1906,6 +1954,7 @@ describe("createAgentChatService", () => {
           forgetSession: vi.fn(() => true),
           onTurnSettled,
           pendingFor: () => [],
+          pendingSessionIds: () => [],
           dispose: vi.fn(),
         },
       });

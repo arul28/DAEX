@@ -959,11 +959,11 @@ import {
   dropLiveTurnProjectsAfterCrash,
   enableLiveTurnProjectsRecord,
   noteBrainStopIntent,
-  noteLiveTurnProjectOpening,
   recordPlannedBrainStop,
-  settleLiveTurnProjectAfterCrash,
   takeLiveTurnProjectsFromStoppedBrains,
 } from "../../desktop/src/main/services/runtime/liveTurnProjects";
+import { openLiveTurnScopesAfterStop } from "./services/runtime/liveTurnProjectsOpen";
+import { isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../desktop/src/shared/chatAutoResume";
 import type { UpdateRequestedBy } from "../../desktop/src/shared/types/remoteRuntime";
 import {
@@ -39358,28 +39358,20 @@ async function runServe(
       } else {
         void (async () => {
           const startedMs = Date.now();
-          let opened = 0;
-          for (const root of roots) {
-            if (serveShutdownStarted) break;
-            const record = projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root));
-            if (!record) {
-              settleLiveTurnProjectAfterCrash(root);
-              continue;
-            }
-            noteLiveTurnProjectOpening(root);
-            try {
-              await scopeRegistry.get(record.projectId);
-              opened += 1;
-              settleLiveTurnProjectAfterCrash(root);
-            } catch (error) {
-              // Kept on disk: if this brain crashes too, the next one tries it again.
-              noteLiveTurnProjectOpening(null);
-              headlessProjectLogger.warn("brain.project_after_crash_open_failed", {
-                projectId: record.projectId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-          }
+          // A scout cut off mid-turn ran in the bots scope, whose root is no registered project.
+          const botsScope = scouts
+            ? {
+                isRoot: (root: string) => isBotsScopeRoot(root, scouts.botsStateRoot),
+                open: () => scouts.botsScope.runtimeForDelivery(),
+              }
+            : null;
+          const { opened } = await openLiveTurnScopesAfterStop(roots, {
+            projectIdAt: (root) => projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
+            openProject: (projectId) => scopeRegistry.get(projectId),
+            botsScope,
+            stopping: () => serveShutdownStarted,
+            logger: headlessProjectLogger,
+          });
           headlessProjectLogger.info("brain.projects_opened_after_crash", {
             projects: roots.length,
             opened,

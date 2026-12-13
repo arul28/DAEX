@@ -31,6 +31,8 @@ import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
 import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/machineLayout";
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
 import { findDeniedUpdateVersion, resolveDesktopGlobalStatePath } from "./updatePolicyStore";
+import { readGlobalStateForUpdate, writeGlobalStateStrict } from "../../../../desktop/src/main/services/state/globalState";
+import { reconcileAutoUpdatePreferences } from "../../../../desktop/src/main/services/updates/autoUpdateDefaultOn";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack } from "./updateTrackStore";
 import {
   activateStagedFastLayer,
@@ -263,6 +265,51 @@ export async function readDesktopAutomaticInstallEnabled(
   }
 }
 
+export type HeadlessAutoUpdatePreferenceOutcome = "no_state_file" | "unchanged" | "reconciled" | "failed";
+
+/**
+ * The desktop's launch steps for the automatic-install preference
+ * (`reconcileAutoUpdatePreferences`: the Go back pause ending, then the
+ * one-time default-on migration), for a machine whose desktop does not run
+ * (a headless Linux box, an SSH host, a Mac driven remotely). Without it, a
+ * machine that saved the legacy `automaticInstall: false` and never opens the
+ * desktop again kept it forever.
+ *
+ * The caller runs it only with the desktop closed, never on DAEX Cloud, dev
+ * or manual-install builds. A read-modify-write that refuses an unreadable or
+ * corrupt file (`readGlobalStateForUpdate`) and writes atomically, so it never
+ * wipes or half-writes `ade-state.json`. Idempotent: a second run (here or in
+ * the desktop) finds the flag and changes nothing, and a person's opt-out after
+ * the flag is never touched. No desktop data folder: nothing to read or make.
+ */
+export function reconcileHeadlessAutoUpdatePreferences(args: {
+  currentVersion: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  logger?: BrainQuietAutoUpdaterDeps["logger"];
+}): HeadlessAutoUpdatePreferenceOutcome {
+  const statePath = resolveDesktopGlobalStatePath(args.env ?? process.env, args.platform ?? process.platform);
+  if (!statePath) return "no_state_file";
+  try {
+    const live = readGlobalStateForUpdate(statePath);
+    const result = reconcileAutoUpdatePreferences(live, args.currentVersion);
+    if (result.state === live) return "unchanged";
+    writeGlobalStateStrict(statePath, result.state);
+    if (result.wentBackCleared) {
+      args.logger?.info("brainQuietAutoUpdate.went_back_cleared", { ...result.wentBackCleared, currentVersion: args.currentVersion });
+    }
+    if (result.defaultOnMigrated) {
+      args.logger?.info("brainQuietAutoUpdate.default_on_migrated", { ...result.defaultOnMigrated });
+    }
+    return "reconciled";
+  } catch (error) {
+    args.logger?.warn("brainQuietAutoUpdate.default_on_migration_failed", {
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+    });
+    return "failed";
+  }
+}
+
 export function isBrainQuietAutoUpdateEligible(
   currentVersion: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -292,6 +339,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
   let quietRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let quietFirstSeen: { version: string; atMs: number } | null = null;
+  let preferencesReconciled = false;
   let reportedStartupStatus = false;
 
   const emitAnalytics = (
@@ -604,6 +652,13 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     if (await isDesktopOpen()) {
       quietFirstSeen = null;
       return { status: "skipped", reason: "desktop_app_open" };
+    }
+
+    // The desktop's own launch steps for the preference, once per Brain, while it is closed
+    // (checked just above: the desktop, which owns the file, is not running).
+    if (!preferencesReconciled) {
+      preferencesReconciled = true;
+      reconcileHeadlessAutoUpdatePreferences({ currentVersion: deps.currentVersion, env, platform, logger: deps.logger });
     }
 
     await reconcileDetachedStatusOnce();

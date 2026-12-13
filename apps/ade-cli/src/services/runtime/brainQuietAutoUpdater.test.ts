@@ -205,6 +205,75 @@ describe("createBrainQuietAutoUpdater", () => {
   });
 });
 
+describe("closed-app Brain: the automatic-install preference on a machine whose desktop never opens", () => {
+  /** A Brain on a headless box: its desktop's `ade-state.json` in a temp folder, the desktop closed unless said. */
+  const headlessBrain = (args: { userData: string; version?: string; desktopOpen?: boolean }) => createBrainQuietAutoUpdater({
+    currentVersion: args.version ?? "1.2.150",
+    env: { ADE_HOME: path.join(args.userData, "home"), ADE_DESKTOP_USER_DATA_PATH: args.userData },
+    platform: "linux",
+    arch: "x64",
+    readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+    isDesktopAppOpen: async () => args.desktopOpen === true,
+    readActivity: async () => ({ idle: true }),
+    trafficCopBaseUrl: () => null,
+    // Up to date: the check ends after the preference is read.
+    fetchGithubManifestImpl: async () => ({ version: args.version ?? "1.2.150", tag: `v${args.version ?? "1.2.150"}`, track: "stable", dbCompat: DB_COMPAT_LEVEL }),
+    applyUpdate: vi.fn(async () => ({ ok: true })),
+  });
+  const writeState = (userData: string, state: Record<string, unknown>) => {
+    fs.writeFileSync(path.join(userData, "ade-state.json"), JSON.stringify(state));
+  };
+  const readState = (userData: string) => JSON.parse(fs.readFileSync(path.join(userData, "ade-state.json"), "utf8")) as Record<string, any>;
+
+  it("turns the legacy off on once, then keeps a later opt-out for good", async () => {
+    const userData = makeTempHome();
+    writeState(userData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: false }, recentProjects: [] });
+
+    expect(await headlessBrain({ userData }).checkNow()).not.toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData)).toMatchObject({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: false },
+      recentProjects: [],
+    });
+
+    // The person turns it off again; the next Brain leaves it off.
+    writeState(userData, { ...readState(userData), autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: false } });
+    expect(await headlessBrain({ userData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData).autoUpdatePreferences).toEqual({ automaticInstall: false, onlyWhenIdle: false });
+  });
+
+  it("keeps it off through a Go back pause, and turns it back on past the build Go back left", async () => {
+    const userData = makeTempHome();
+    const wentBackFrom = { version: "1.2.151", toVersion: "1.2.150", at: "2026-12-12T00:00:00.000Z" };
+    writeState(userData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true }, wentBackFrom });
+
+    expect(await headlessBrain({ userData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData)).toMatchObject({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: false },
+      wentBackFrom: { ...wentBackFrom, pausedAutomaticInstall: true },
+    });
+
+    // A newer build (installed by hand) ends the pause.
+    await headlessBrain({ userData, version: "1.2.152" }).checkNow();
+    const after = readState(userData);
+    expect(after.wentBackFrom).toBeUndefined();
+    expect(after.autoUpdatePreferences.automaticInstall).toBe(true);
+  });
+
+  it("never writes while the desktop is open, and never rewrites a file it cannot read", async () => {
+    const openData = makeTempHome();
+    writeState(openData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true } });
+    expect(await headlessBrain({ userData: openData, desktopOpen: true }).checkNow()).toEqual({ status: "skipped", reason: "desktop_app_open" });
+    expect(readState(openData).autoUpdateDefaultOnMigratedV1).toBeUndefined();
+
+    const corruptData = makeTempHome();
+    fs.writeFileSync(path.join(corruptData, "ade-state.json"), "{\"autoUpdatePreferences\": {");
+    expect(await headlessBrain({ userData: corruptData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(fs.readFileSync(path.join(corruptData, "ade-state.json"), "utf8")).toBe("{\"autoUpdatePreferences\": {");
+  });
+});
+
 describe("createBrainQuietAutoUpdater fast layers (closed app, macOS & Windows)", () => {
   function fastLayerDeps(args: {
     layersRootDir: string;

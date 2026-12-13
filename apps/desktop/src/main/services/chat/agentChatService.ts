@@ -91791,10 +91791,16 @@ export function createAgentChatService(args: {
         }
   );
 
-  /** Is the scout's chat free to start the next ask now? */
+  /**
+   * Is the scout's chat free to start the next ask now? A chat that rested
+   * through a brain stop loads ended (`closed`, status `ended`); the ask's
+   * send reopens it the way the person's send does. Refusing it held every
+   * ask after a restart until the person typed into the chat (2026-12-11:
+   * four asks to a project CTO waited across five restarts).
+   */
   const botAskCanStart = (managed: ManagedChatSession): boolean =>
     !managed.deleted
-    && !managed.closed
+    && (!managed.closed || managed.session.status === "ended")
     && managed.session.status !== "active"
     && !runtimeMidTurn(managed)
     && !hasLivePendingInput(managed)
@@ -92171,6 +92177,43 @@ export function createAgentChatService(args: {
     onScoutAskAccepted?.({ from: ask.from.kind });
     drainBotAsks(managed);
     return { accepted: true, requestId, delivery: "live" };
+  };
+
+  /**
+   * Once at start: each scout chat that still owes an answer (the relay's
+   * `bot-asks.json`) takes its queued asks now. Without this, asks a stopped
+   * brain had queued waited for a new ask or the person's next message.
+   * Only chats this brain may take up on its own (`chatAutoAdoptable`): a dev
+   * brain leaves the machine brain's scout alone. A bots-scope scout whose
+   * services are not set yet drains when the scope hosts it
+   * (`ensureIdentitySession`); starting it now would refuse and fail the ask.
+   * One file read when no scout here owes anything.
+   */
+  const drainBotAsksAfterRestart = (): void => {
+    if (serviceDisposed) return;
+    const sessionIds = getBotAskRelay()?.pendingSessionIds() ?? [];
+    if (sessionIds.length === 0) return;
+    let drained = 0;
+    let skipped = 0;
+    for (const sessionId of sessionIds) {
+      if (serviceDisposed) return;
+      const row = sessionService.get(sessionId);
+      const persisted = row ? readPersistedState(sessionId) : null;
+      if (
+        !row
+        || persisted?.identityKey !== "cto"
+        || !chatAutoAdoptable(sessionId, persisted, { quiet: true })
+        || scoutChatNotHostedHere(sessionId)
+      ) {
+        skipped += 1;
+        continue;
+      }
+      const managed = ensureManagedSession(sessionId);
+      if (managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) continue;
+      drainBotAsks(managed);
+      drained += 1;
+    }
+    logger.info("agent_chat.bot_ask_restart_drain", { drained, skipped });
   };
 
   /* Status for the list: working, needs you, and the newest reply, on change only. */
@@ -104184,6 +104227,9 @@ ${schedule.prompt}`
   // After the scheduler starts: a mid-turn CLI's reopen is a scheduled row.
   void reopenCliSessionsAfterRestart().catch((error: unknown) => {
     logger.warn("agent_chat.cli_reopen_failed", { error: error instanceof Error ? error.message : String(error) });
+  });
+  void scheduledWorkReady.then(() => drainBotAsksAfterRestart()).catch((error: unknown) => {
+    logger.warn("agent_chat.bot_ask_restart_drain_failed", { error: getErrorMessage(error) });
   });
 
   /**

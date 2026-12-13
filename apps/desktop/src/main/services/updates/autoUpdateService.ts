@@ -27,6 +27,7 @@ import {
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
+import { autoUpdateDefaultOnFacts, clearPassedWentBack, withAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
 import {
   classifyUpdateError,
   downloadedUpdateArchivePresent,
@@ -1225,24 +1226,16 @@ export function createAutoUpdateService({
 
   // Past the build "Go back" left: the skip is no longer needed, and
   // automatic install comes back on if Go back is what turned it off.
-  const wentBackFrom = initialState.state.wentBackFrom;
-  if (
-    wentBackFrom
-    && typeof wentBackFrom.version === "string"
-    && compareUpdateVersions(currentVersion, wentBackFrom.version) > 0
-  ) {
-    const resume = wentBackFrom.pausedAutomaticInstall === true
-      && initialState.state.autoUpdatePreferences?.automaticInstall === false;
-    initialState.state = {
-      ...initialState.state,
-      wentBackFrom: undefined,
-      ...(resume
-        ? { autoUpdatePreferences: { ...initialState.state.autoUpdatePreferences!, automaticInstall: true } }
-        : {}),
-    };
+  const wentBackCleared = clearPassedWentBack(initialState.state, currentVersion);
+  if (wentBackCleared) {
+    initialState.state = wentBackCleared.state;
     try {
       writeGlobalState(globalStatePath, initialState.state);
-      logger.info("autoUpdate.went_back_cleared", { leftVersion: wentBackFrom.version, currentVersion, automaticInstallResumed: resume });
+      logger.info("autoUpdate.went_back_cleared", {
+        leftVersion: wentBackCleared.leftVersion,
+        currentVersion,
+        automaticInstallResumed: wentBackCleared.resumed,
+      });
     } catch (error) {
       logger.warn("autoUpdate.went_back_clear_failed", { message: formatErrorMessage(error) });
     }
@@ -1255,39 +1248,10 @@ export function createAutoUpdateService({
   // still on the legacy default, and preserves any subsequent user opt-out
   // permanently across restarts and future updates.
   if (!initialState.state.autoUpdateDefaultOnMigratedV1) {
+    // The same decision the closed-app Brain makes on a machine whose desktop never opens (`autoUpdateDefaultOn.ts`).
     const activeWentBack = initialState.state.wentBackFrom;
-    const rollbackPauseActive = Boolean(
-      activeWentBack
-      && typeof activeWentBack.version === "string"
-      && compareUpdateVersions(currentVersion, activeWentBack.version) <= 0,
-    );
-    const preservedOnlyWhenIdle = typeof initialState.state.autoUpdatePreferences?.onlyWhenIdle === "boolean"
-      ? initialState.state.autoUpdatePreferences.onlyWhenIdle
-      : DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle;
-    const previousAutomaticInstall = initialState.state.autoUpdatePreferences?.automaticInstall;
-    const buildMigratedState = (base: GlobalState): GlobalState => (
-      rollbackPauseActive && activeWentBack
-        ? {
-            ...base,
-            autoUpdateDefaultOnMigratedV1: true,
-            autoUpdatePreferences: {
-              automaticInstall: false,
-              onlyWhenIdle: preservedOnlyWhenIdle,
-            },
-            wentBackFrom: {
-              ...activeWentBack,
-              pausedAutomaticInstall: true,
-            },
-          }
-        : {
-            ...base,
-            autoUpdateDefaultOnMigratedV1: true,
-            autoUpdatePreferences: {
-              automaticInstall: true,
-              onlyWhenIdle: preservedOnlyWhenIdle,
-            },
-          }
-    );
+    const migration = autoUpdateDefaultOnFacts(initialState.state, currentVersion);
+    const buildMigratedState = (base: GlobalState): GlobalState => withAutoUpdateDefaultOn(base, migration, activeWentBack);
     initialState.state = buildMigratedState(initialState.state);
     try {
       // Read-modify-write via `readGlobalStateForUpdate` so a transiently
@@ -1306,12 +1270,7 @@ export function createAutoUpdateService({
         });
         writeGlobalStateStrict(globalStatePath, persistedState);
         initialState.state = persistedState;
-        logger.info("autoUpdate.default_on_migrated", {
-          previousAutomaticInstall: typeof previousAutomaticInstall === "boolean" ? previousAutomaticInstall : null,
-          deferredForRollback: rollbackPauseActive,
-          onlyWhenIdle: preservedOnlyWhenIdle,
-          manualInstallOnly,
-        });
+        logger.info("autoUpdate.default_on_migrated", { ...migration, manualInstallOnly });
       }
     } catch (error) {
       logger.warn("autoUpdate.default_on_migration_failed", {
