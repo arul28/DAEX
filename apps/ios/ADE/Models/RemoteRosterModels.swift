@@ -207,9 +207,12 @@ extension RemoteRosterChat {
       merged.attentionRequestedAt = local.attentionRequestedAt
       merged.attentionMessage = local.attentionMessage
       merged.lastTurnFailedAt = local.lastTurnFailedAt
-      // Like `settledAt`: a fresher local row that left its group is nil on
-      // purpose, so the remote group must not come back through `??`.
-      merged.workGroup = local.workGroup
+      // A group change does not move the lifecycle timestamp, so a tie says
+      // nothing about it: a local nil only wins when the local row is strictly
+      // newer (it left the group). Otherwise a group just set on another
+      // computer would vanish until its row syncs here.
+      let localStrictlyNewer = remoteLifecycle.map { localLifecycle.date > $0.date } ?? true
+      merged.workGroup = local.workGroup ?? (localStrictlyNewer ? nil : workGroup)
       merged.exitCode = local.exitCode
       merged.lifecycleUpdatedAt = local.lifecycleUpdatedAt ?? localLifecycle.timestamp
     }

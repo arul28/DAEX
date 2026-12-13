@@ -244,7 +244,7 @@ struct LaneStateGroupSectionHeader: View {
   let onToggle: () -> Void
   /// How many of the group's lanes this computer can manage; lanes of other
   /// computers are listed but not batch-managed from here.
-  var manageableCount: Int = 0
+  let manageableCount: Int
   /// Opens the batch manage sheet for the group's local lanes.
   let onManage: () -> Void
 

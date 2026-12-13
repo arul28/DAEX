@@ -2385,7 +2385,6 @@ final class DatabaseService {
   /// machine). Scoped to the members because group ids come from names: the
   /// same id can exist in another project on this phone. Returns each touched
   /// row's group as it was, for the caller's rollback.
-  @discardableResult
   func updateSessionWorkGroupMeta(
     sessionIds: [String],
     groupIds: [String],
@@ -2417,7 +2416,6 @@ final class DatabaseService {
 
   /// Optimistic local dissolve: the member rows lose their group. Returns each
   /// cleared row's group as it was, for the caller's rollback.
-  @discardableResult
   func dissolveSessionWorkGroup(sessionIds: [String]) throws -> [String: SessionWorkGroup] {
     var previous: [String: SessionWorkGroup] = [:]
     try withLock {

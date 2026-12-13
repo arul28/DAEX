@@ -3381,8 +3381,8 @@ struct WorkRootListScreen: View, Equatable {
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
     let groupActionsAvailable = syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
-    let assignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
-    let createWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
+    let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
+    let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
     return WorkSessionListRow(
       session: session,
       lane: laneById[session.laneId],
@@ -3446,9 +3446,9 @@ struct WorkRootListScreen: View, Equatable {
       tagAvailable: syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id),
       onSetTag: beginSetTag,
       workGroups: workStreamGroupsForAssignment,
-      // Per chat, like the items above: the chat's own computer takes the command.
-      onAssignWorkGroup: assignWorkGroup,
-      onCreateWorkGroup: createWorkGroup,
+      // Asked of the chat's own computer, which takes the command.
+      onAssignWorkGroup: rowAssignWorkGroup,
+      onCreateWorkGroup: rowCreateWorkGroup,
       restartAvailable: syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id),
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       localHandoffAvailable: syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id),

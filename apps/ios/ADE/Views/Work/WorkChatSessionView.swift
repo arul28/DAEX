@@ -3469,6 +3469,13 @@ struct WorkChatSessionView: View {
     }
   }
 
+  /// The thread's width. A Work chat uses the whole column on every device;
+  /// the CTO chat (the one carrying `ctoLive`) keeps its reading width, as the
+  /// CTO's other pages do.
+  private var chatColumnMaxWidth: CGFloat {
+    ctoLive == nil ? .infinity : workChatReadableWidth
+  }
+
   /// Layout half of the chat column (structure + geometry preferences).
   /// Split from `body` so the type-checker sees bounded expressions; the
   /// behavior chain (onChange/sheet/task) stays in `body`.
@@ -3478,13 +3485,6 @@ struct WorkChatSessionView: View {
   /// which the header's inset is part of) and under the composer, and gets the
   /// covered bands back as content insets measured from the real chrome — so
   /// the first and last messages can still scroll fully clear.
-  /// The thread's width. A Work chat uses the whole column on every device;
-  /// the CTO chat (the one carrying `ctoLive`) keeps its reading width, as the
-  /// CTO's other pages do.
-  private var chatColumnMaxWidth: CGFloat {
-    ctoLive == nil ? .infinity : workChatReadableWidth
-  }
-
   @ViewBuilder
   private var chatColumn: some View {
     ZStack(alignment: .bottom) {

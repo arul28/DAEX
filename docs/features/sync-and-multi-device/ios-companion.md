@@ -811,8 +811,8 @@ Stale is no open PR and no commit for fourteen days (a lane read back from the
 phone's cache, which has no commit time, is never Stale); Quiet is the rest.
 Done, Stale and Quiet start folded. The "…" on Done, Stale and Behind opens the
 batch manage sheet for the group's lanes on this computer, where archive and
-delete ask first. The filter
-chip switches between State and the flat List.
+delete ask first. The filter chip switches between State and the flat List. The
+Archived filter is always a flat list.
 Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 
 List rows have render signatures. Detail is full-screen with collapsible
