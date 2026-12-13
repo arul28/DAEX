@@ -29,8 +29,10 @@ import * as Sentry from "@sentry/cloudflare";
 import {
   accountPageResult,
   buildAccountPageQuery,
+  countAndGuard,
   json,
   parseSinceParam,
+  readJsonBodyWithinLimit,
   type AttentionRelayEnv,
 } from "./attentionShared";
 
@@ -41,6 +43,8 @@ export type PasswordsEnv = AttentionRelayEnv & {
 
 const MAX_ITEMS_PER_READ = 500;
 const MAX_ITEMS_PER_WRITE = 200;
+const MAX_PASSWORD_ITEMS_PER_ACCOUNT = 5_000;
+const MAX_PASSWORDS_BODY_BYTES = 256 * 1024;
 /** A sealed item: small JSON envelope. Generous, but bounded. */
 const MAX_CIPHERTEXT_CHARS = 64 * 1024;
 const ITEM_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
@@ -56,13 +60,22 @@ type ItemRow = { item_id: string; ciphertext: string; updated_at: string; delete
 const unavailable = () => json({ ok: false, error: "passwords unavailable", code: "passwords_unavailable" }, { status: 503 });
 const badRequest = (error: string) => json({ ok: false, error }, { status: 400 });
 
-async function readBody(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const value = (await request.json()) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-  } catch {
-    return null;
+async function readBody(
+  request: Request,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+  const parsed = await readJsonBodyWithinLimit(request, MAX_PASSWORDS_BODY_BYTES);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      response: parsed.status === 413
+        ? json({ ok: false, error: "payload too large" }, { status: 413 })
+        : badRequest("invalid json"),
+    };
   }
+  if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+    return { ok: false, response: badRequest("invalid json") };
+  }
+  return { ok: true, body: parsed.value as Record<string, unknown> };
 }
 
 /** Call the key service; null when it is unreachable or unconfigured. */
@@ -155,65 +168,257 @@ async function handleRead(env: PasswordsEnv, userId: string, url: URL): Promise<
  * can merge and retry; nothing is overwritten silently.
  */
 async function handleWrite(request: Request, env: PasswordsEnv, userId: string): Promise<Response> {
-  const body = await readBody(request);
-  const items = Array.isArray(body?.items) ? body.items : null;
+  const parsed = await readBody(request);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body;
+  const items = Array.isArray(body.items) ? body.items : null;
   if (!items || items.length === 0) return badRequest("items required");
   if (items.length > MAX_ITEMS_PER_WRITE) return badRequest("too many items");
-  const deviceId = typeof body?.deviceId === "string" && DEVICE_ID_PATTERN.test(body.deviceId) ? body.deviceId : null;
+  const deviceId = typeof body.deviceId === "string" && DEVICE_ID_PATTERN.test(body.deviceId) ? body.deviceId : null;
   const now = new Date().toISOString();
-  const results: Array<{ id: string; status: "ok" | "stale" | "invalid" | "stale_key"; revision?: string | null; epoch?: number }> = [];
   const epoch = await currentEpoch(env, userId);
 
-  for (const raw of items) {
+  type WriteResult = { id: string; status: "ok" | "stale" | "invalid" | "stale_key"; revision?: string | null; epoch?: number };
+  type PendingWrite = {
+    index: number;
+    id: string;
+    deleted: boolean;
+    ifRevision: string | null;
+    sealedEpoch: number | null;
+    statement: D1PreparedStatement;
+  };
+  const results: Array<WriteResult | null> = new Array(items.length).fill(null);
+  const pending: PendingWrite[] = [];
+
+  for (let index = 0; index < items.length; index += 1) {
+    const raw = items[index];
     const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
     const id = typeof item.id === "string" ? item.id : "";
     const deleted = item.deleted === true;
     const ciphertext = typeof item.ciphertext === "string" ? item.ciphertext : "";
     const ifRevision = typeof item.ifRevision === "string" ? item.ifRevision : null;
     if (!ITEM_ID_PATTERN.test(id) || (!deleted && (!ciphertext || ciphertext.length > MAX_CIPHERTEXT_CHARS))) {
-      results.push({ id, status: "invalid" });
+      results[index] = { id, status: "invalid" };
       continue;
     }
     // A write sealed under a key from before the last reset would be unreadable
     // to every computer that holds the new key: refused, and told the epoch.
     const sealedEpoch = deleted ? null : envelopeEpoch(ciphertext);
     if (!deleted && epoch !== null && (sealedEpoch === null || sealedEpoch < epoch)) {
-      results.push({ id, status: "stale_key", epoch });
+      results[index] = { id, status: "stale_key", epoch };
       continue;
     }
     const stored = deleted ? "" : ciphertext;
+    // Atomic epoch guard inside SQL so a concurrent POST /passwords/reset
+    // cannot have its wipe resurrected by an in-flight pre-reset PUT.
+    const epochGuardSql = deleted
+      ? "1"
+      : sealedEpoch !== null
+        ? "not exists (select 1 from password_keys where user_id = ? and epoch > ?)"
+        : "not exists (select 1 from password_keys where user_id = ?)";
+    const epochGuardBinds: unknown[] = deleted
+      ? []
+      : sealedEpoch !== null
+        ? [userId, sealedEpoch]
+        : [userId];
+
+    // Atomic per-account live-item ceiling enforced inside SQL so concurrent
+    // writers can never push live rows past MAX_PASSWORD_ITEMS_PER_ACCOUNT while
+    // existing live rows remain updatable and delete-and-add batches succeed.
     let statement: D1PreparedStatement;
     if (ifRevision === "absent") {
+      const capGuardSql = deleted
+        ? ""
+        : " and (select count(*) from password_items where user_id = ? and deleted = 0) < ?";
+      const capGuardBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted)
-        values (?, ?, ?, ?, ?, ?)
+        select ?, ?, ?, ?, ?, ?
+        where ${epochGuardSql}${capGuardSql}
         on conflict(user_id, item_id) do nothing
-      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0);
+      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0, ...epochGuardBinds, ...capGuardBinds);
     } else if (ifRevision) {
+      const capGuardSql = deleted
+        ? ""
+        : " and (deleted = 0 or (select count(*) from password_items where user_id = ? and deleted = 0) < ?)";
+      const capGuardBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         update password_items
         set ciphertext = ?, updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, deleted = ?
-        where user_id = ? and item_id = ? and updated_at = ?
-      `).bind(stored, now, now, deviceId, deleted ? 1 : 0, userId, id, ifRevision);
+        where user_id = ? and item_id = ? and updated_at = ? and ${epochGuardSql}${capGuardSql}
+      `).bind(stored, now, now, deviceId, deleted ? 1 : 0, userId, id, ifRevision, ...epochGuardBinds, ...capGuardBinds);
     } else {
+      const insertCapSql = deleted
+        ? ""
+        : " and ((select count(*) from password_items where user_id = ? and deleted = 0) < ? or exists (select 1 from password_items where user_id = ? and item_id = ? and deleted = 0))";
+      const insertCapBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT, userId, id];
+      const updateCapSql = deleted
+        ? ""
+        : " and (password_items.deleted = 0 or (select count(*) from password_items where user_id = ? and deleted = 0) < ?)";
+      const updateCapBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted)
-        values (?, ?, ?, ?, ?, ?)
+        select ?, ?, ?, ?, ?, ?
+        where ${epochGuardSql}${insertCapSql}
         on conflict(user_id, item_id) do update set
           ciphertext = excluded.ciphertext,
           updated_at = ${NEXT_UPDATED_AT},
           writer_device_id = excluded.writer_device_id,
           deleted = excluded.deleted
-      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0, now, now);
+        where ${epochGuardSql}${updateCapSql}
+      `).bind(
+        userId,
+        id,
+        stored,
+        now,
+        deviceId,
+        deleted ? 1 : 0,
+        ...epochGuardBinds,
+        ...insertCapBinds,
+        now,
+        now,
+        ...epochGuardBinds,
+        ...updateCapBinds,
+      );
     }
-    const outcome = await statement.run();
-    const row = await env.DB.prepare(
-      "select updated_at from password_items where user_id = ? and item_id = ?",
-    ).bind(userId, id).first<{ updated_at: string }>();
-    const changed = (outcome.meta?.changes ?? 0) > 0;
-    results.push({ id, status: changed ? "ok" : "stale", revision: row?.updated_at ?? null });
+    pending.push({ index, id, deleted, ifRevision, sealedEpoch, statement });
   }
-  return json({ ok: true, results });
+
+  if (pending.length > 0) {
+    const addingLive = pending.filter((entry) => !entry.deleted).length;
+    if (addingLive > 0) {
+      const wouldExceed = await countAndGuard({
+        env,
+        table: "password_items",
+        userId,
+        adding: addingLive,
+        ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
+        extraWhere: " and deleted = 0",
+      });
+      if (wouldExceed) {
+        // Compute net live delta across the batch (accounting for both updates to
+        // existing live rows and deletes of existing live rows in the same batch)
+        // so accounts at their cap can update existing passwords or rotate items
+        // in a single delete-and-add batch.
+        const finalDeletedById = new Map<string, boolean>();
+        for (const entry of pending) finalDeletedById.set(entry.id, entry.deleted);
+        const batchIds = [...finalDeletedById.keys()];
+        const existingRows = await env.DB.prepare(`
+          select item_id from password_items
+          where user_id = ? and deleted = 0 and item_id in (select value from json_each(?))
+        `).bind(userId, JSON.stringify(batchIds)).all<{ item_id: string }>();
+        const existingLiveSet = new Set((existingRows.results ?? []).map((row) => row.item_id));
+        let netDelta = 0;
+        for (const [id, finalDeleted] of finalDeletedById) {
+          const wasLive = existingLiveSet.has(id);
+          if (!finalDeleted && !wasLive) netDelta += 1;
+          else if (finalDeleted && wasLive) netDelta -= 1;
+        }
+        if (netDelta > 0 && await countAndGuard({
+          env,
+          table: "password_items",
+          userId,
+          adding: netDelta,
+          ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
+          extraWhere: " and deleted = 0",
+        })) {
+          return json({ ok: false, error: "password limit reached", code: "password_limit_reached" }, { status: 429 });
+        }
+      }
+    }
+
+    // Run independent deletes before inserts/updates in the same atomic D1 batch
+    // so a delete-and-add batch at the ceiling frees slots before inserting, while
+    // preserving relative order for any item ID touched more than once.
+    const deletesFirst: PendingWrite[] = [];
+    const rest: PendingWrite[] = [];
+    const earlierLiveIds = new Set<string>();
+    for (const entry of pending) {
+      if (entry.deleted && !earlierLiveIds.has(entry.id)) {
+        deletesFirst.push(entry);
+      } else {
+        if (!entry.deleted) earlierLiveIds.add(entry.id);
+        rest.push(entry);
+      }
+    }
+    const orderedPending = [...deletesFirst, ...rest];
+
+    // Execute all writes in one D1 batch (instead of up to 400 sequential round-trips),
+    // followed by one batched revision + epoch lookup.
+    const writeOutcomes = await env.DB.batch(orderedPending.map((entry) => entry.statement));
+    const touchedIds = [...new Set(orderedPending.map((entry) => entry.id))];
+    const [revisionRows, liveEpoch] = await Promise.all([
+      env.DB.prepare(`
+        select item_id, updated_at, deleted from password_items
+        where user_id = ? and item_id in (select value from json_each(?))
+      `).bind(userId, JSON.stringify(touchedIds)).all<{ item_id: string; updated_at: string; deleted: number }>(),
+      currentEpoch(env, userId),
+    ]);
+    const storedById = new Map((revisionRows.results ?? []).map((row) => [row.item_id, row]));
+
+    let changedCount = 0;
+    let nonCapFailures = 0;
+    const possibleCapEntries: PendingWrite[] = [];
+    for (let i = 0; i < orderedPending.length; i += 1) {
+      const entry = orderedPending[i]!;
+      const changed = (writeOutcomes[i]?.meta?.changes ?? 0) > 0;
+      const storedRow = storedById.get(entry.id) ?? null;
+      if (changed) {
+        changedCount += 1;
+        results[entry.index] = { id: entry.id, status: "ok", revision: storedRow?.updated_at ?? null };
+      } else if (!entry.deleted && liveEpoch !== null && (entry.sealedEpoch === null || entry.sealedEpoch < liveEpoch)) {
+        nonCapFailures += 1;
+        results[entry.index] = { id: entry.id, status: "stale_key", epoch: liveEpoch };
+      } else {
+        const isPossibleCap = !entry.deleted && (
+          !entry.ifRevision
+          || (entry.ifRevision === "absent" && !storedRow)
+          || (entry.ifRevision !== "absent" && storedRow?.deleted === 1 && storedRow.updated_at === entry.ifRevision)
+        );
+        if (isPossibleCap) {
+          possibleCapEntries.push(entry);
+        } else {
+          nonCapFailures += 1;
+          results[entry.index] = { id: entry.id, status: "stale", revision: storedRow?.updated_at ?? null };
+        }
+      }
+    }
+    let limitReached = false;
+    if (possibleCapEntries.length > 0) {
+      const atCap = await countAndGuard({
+        env,
+        table: "password_items",
+        userId,
+        adding: 1,
+        ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
+        extraWhere: " and deleted = 0",
+      });
+      if (atCap) {
+        if (changedCount === 0 && nonCapFailures === 0) {
+          return json({ ok: false, error: "password limit reached", code: "password_limit_reached" }, { status: 429 });
+        }
+        // Keep cap-refused items omitted from `results` (instead of reporting
+        // `stale`, which clients treat as another device winning and drop) so
+        // callers keep them queued while still settling the rest of the batch.
+        limitReached = true;
+      } else {
+        for (const entry of possibleCapEntries) {
+          results[entry.index] = {
+            id: entry.id,
+            status: "stale",
+            revision: storedById.get(entry.id)?.updated_at ?? null,
+          };
+        }
+      }
+    }
+    return json({
+      ok: true,
+      results: results.filter((entry): entry is WriteResult => entry !== null),
+      ...(limitReached ? { limitReached: true } : {}),
+    });
+  }
+
+  return json({ ok: true, results: results.filter((entry): entry is WriteResult => entry !== null) });
 }
 
 async function recordRelease(env: PasswordsEnv, userId: string, deviceId: string, machineKind: string): Promise<void> {
@@ -251,30 +456,44 @@ async function releaseKey(env: PasswordsEnv, userId: string, body: Record<string
   } else {
     const created = await keyService(env, "/v1/create", { accountId: userId });
     if (!created?.dek || !created.wrappedDek) return unavailable();
-    const previous = await env.DB.prepare("select epoch from password_keys where user_id = ?")
-      .bind(userId)
-      .first<{ epoch: number }>();
-    epoch = (previous?.epoch ?? 0) + 1;
+    const nowIso = new Date().toISOString();
     // First key (insert only) or a reset (replace and wipe the items). A first
     // key racing another device's first key keeps whichever landed first.
+    // Concurrent resets increment `password_keys.epoch` atomically in SQL so two
+    // resets can never share an epoch number; reading back the winning row ensures
+    // every caller returns a (dek, epoch) pair that matches the stored vault key.
     if (reset) {
       await env.DB.batch([
         env.DB.prepare(`
-          insert into password_keys(user_id, wrapped_dek, epoch, created_at) values (?, ?, ?, ?)
-          on conflict(user_id) do update set wrapped_dek = excluded.wrapped_dek, epoch = excluded.epoch, created_at = excluded.created_at
-        `).bind(userId, created.wrappedDek, epoch, new Date().toISOString()),
+          insert into password_keys(user_id, wrapped_dek, epoch, created_at) values (?, ?, 1, ?)
+          on conflict(user_id) do update set
+            wrapped_dek = excluded.wrapped_dek,
+            epoch = password_keys.epoch + 1,
+            created_at = excluded.created_at
+        `).bind(userId, created.wrappedDek, nowIso),
         env.DB.prepare(`
           update password_items
           set ciphertext = '', deleted = 1, updated_at = ${NEXT_UPDATED_AT}
           where user_id = ? and deleted = 0
-        `).bind(new Date().toISOString(), new Date().toISOString(), userId),
+        `).bind(nowIso, nowIso, userId),
       ]);
-      dek = created.dek;
+      const winner = await env.DB.prepare("select wrapped_dek, epoch from password_keys where user_id = ?")
+        .bind(userId)
+        .first<{ wrapped_dek: string; epoch: number }>();
+      if (!winner) return unavailable();
+      if (winner.wrapped_dek === created.wrappedDek) {
+        dek = created.dek;
+      } else {
+        const opened = await keyService(env, "/v1/unwrap", { accountId: userId, wrappedDek: winner.wrapped_dek });
+        if (!opened?.dek) return unavailable();
+        dek = opened.dek;
+      }
+      epoch = winner.epoch;
     } else {
       await env.DB.prepare(`
-        insert into password_keys(user_id, wrapped_dek, epoch, created_at) values (?, ?, ?, ?)
+        insert into password_keys(user_id, wrapped_dek, epoch, created_at) values (?, ?, 1, ?)
         on conflict(user_id) do nothing
-      `).bind(userId, created.wrappedDek, epoch, new Date().toISOString()).run();
+      `).bind(userId, created.wrappedDek, nowIso).run();
       const winner = await env.DB.prepare("select wrapped_dek, epoch from password_keys where user_id = ?")
         .bind(userId)
         .first<{ wrapped_dek: string; epoch: number }>();
@@ -315,11 +534,16 @@ export async function handlePasswordsRoute(
   const tail = route.slice(1).join("/");
   if (tail === "items" && request.method === "GET") return await handleRead(env, userId, url);
   if (tail === "items" && request.method === "PUT") return await handleWrite(request, env, userId);
-  if (tail === "key" && request.method === "POST") return await releaseKey(env, userId, await readBody(request), false);
+  if (tail === "key" && request.method === "POST") {
+    const parsed = await readBody(request);
+    if (!parsed.ok) return parsed.response;
+    return await releaseKey(env, userId, parsed.body, false);
+  }
   if (tail === "reset" && request.method === "POST") {
-    const body = await readBody(request);
-    if (body?.confirm !== "reset") return badRequest("confirm required");
-    return await releaseKey(env, userId, body, true);
+    const parsed = await readBody(request);
+    if (!parsed.ok) return parsed.response;
+    if (parsed.body.confirm !== "reset") return badRequest("confirm required");
+    return await releaseKey(env, userId, parsed.body, true);
   }
   if (tail === "releases" && request.method === "GET") return await handleReleases(env, userId);
   return null;

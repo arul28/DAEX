@@ -2870,4 +2870,84 @@ describe("mid-turn messages", () => {
     expect(outcome.usage).toMatchObject({ outputTokens: 7 });
     expect(session.midTurnAvailable).toBe(false);
   });
+
+  it("re-enables mid-turn steering on the next turn after a transient permission-wait refusal", async () => {
+    const harness = midTurnHarness();
+    let promptCount = 0;
+    let releaseTurn1!: () => void;
+    let releaseTurn2!: () => void;
+    const turn1Out = new Promise<void>((resolve) => {
+      harness.agent.on(ACP_METHOD.sessionPrompt, async () => {
+        promptCount += 1;
+        if (promptCount === 1) {
+          resolve();
+          await new Promise<void>((done) => { releaseTurn1 = done; });
+          return { result: { stopReason: "end_turn" } };
+        }
+        if (promptCount === 2) {
+          return { error: { code: -32000, message: "the running prompt is waiting for a permission or question" } };
+        }
+        if (promptCount === 3) {
+          await new Promise<void>((done) => { releaseTurn2 = done; });
+          return { result: { stopReason: "end_turn" } };
+        }
+        return { result: { stopReason: "end_turn" } };
+      });
+    });
+    const session = await withDeadline("open", harness.open());
+    const turn1 = session.prompt({ turnId: "t1", blocks: [textPromptBlock("go")] });
+    await withDeadline("turn1", turn1Out);
+    let onLateRefusal!: (reason: string) => void;
+    const refused = new Promise<string>((resolve) => { onLateRefusal = resolve; });
+    await expect(session.sendMidTurn(midTurnArgs(onLateRefusal))).resolves.toEqual({ delivered: true });
+    await expect(withDeadline("refused", refused)).resolves.toMatch(/permission/);
+    // Paused for the current turn, then restored on the next turn.
+    expect(session.midTurnAvailable).toBe(false);
+    releaseTurn1();
+    await withDeadline("turn1 end", turn1);
+
+    const turn2 = session.prompt({ turnId: "t2", blocks: [textPromptBlock("go again")] });
+    await vi.waitFor(() => expect(promptCount).toBe(3));
+    expect(session.midTurnAvailable).toBe(true);
+    releaseTurn2();
+    await withDeadline("turn2 end", turn2);
+  });
+
+  it("settles ACP file_change rows on diff-less terminal updates and surfaces diff-less failed edits", () => {
+    const translator = createAcpEventTranslator();
+    translator.beginTurn("turn-fc");
+    const opened = translator.translate({
+      sessionUpdate: "tool_call",
+      toolCallId: "edit-1",
+      title: "Edit file",
+      kind: "edit",
+      status: "in_progress",
+      content: [{ type: "diff", path: "src/a.ts", oldText: "a", newText: "b" }],
+    });
+    expect(opened).toEqual([expect.objectContaining({ type: "file_change", itemId: "edit-1:0", status: "running" })]);
+
+    const completed = translator.translate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "edit-1",
+      status: "completed",
+    });
+    expect(completed).toEqual([expect.objectContaining({ type: "file_change", itemId: "edit-1:0", status: "completed" })]);
+
+    const failedNoDiff = translator.translate({
+      sessionUpdate: "tool_call",
+      toolCallId: "edit-2",
+      title: "Edit file",
+      kind: "edit",
+      status: "failed",
+      rawOutput: "hunk failed",
+    });
+    expect(failedNoDiff).toEqual([expect.objectContaining({
+      type: "tool_result",
+      itemId: "edit-2",
+      status: "failed",
+      result: "hunk failed",
+    })]);
+    translator.endTurn();
+    expect(translator.rowKindFor("edit-1")).toBeNull();
+  });
 });

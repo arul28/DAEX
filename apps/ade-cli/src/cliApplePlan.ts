@@ -1,5 +1,5 @@
-import path from "node:path";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
+import { nearestFlag } from "./cliStrictFlags";
 import {
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
@@ -27,6 +27,7 @@ export type ApplePlanParsedArgs = {
 };
 
 const PLAN_LEADING_VALUE_FLAGS = new Set([
+  "--workspace-root",
   "--lane",
   "--lane-id",
   "--path",
@@ -39,6 +40,9 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--timeout-ms",
 ]);
 
+/** Every flag `apple plan` takes, for the did-you-mean on a typo. */
+const PLAN_FLAGS = ["--ask", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+
 export function applePlanHelpText(): string {
   return [
     `${BRAND.NAME} — Apple & Mobile Capability Planner`,
@@ -50,11 +54,18 @@ export function applePlanHelpText(): string {
     "Options:",
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
-    "  --project-root <dir>  Plan from this project folder",
+    "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
+    "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
+    "                    Run from an app folder outside the lane, the plan uses that folder.",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for an answer",
-    "  --json / --text   Machine-readable MobilePlan JSON or compact human summary",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 300000 = 5 minutes). The card stays",
+    "                    open for 30 minutes either way: run the same command again to read a later answer",
+    "  --json | --text   Machine-readable MobilePlan JSON or compact human summary (one, not both)",
+    "",
+    "Exit codes:",
+    "  0  A route was chosen, the person said Not now, or the plan needs no answer",
+    "  3  No answer yet (the card is still open) or the card closed unanswered. Never a refusal",
   ].join("\n");
 }
 
@@ -173,7 +184,8 @@ export function parseApplePlanArgs(
       ask = true;
       continue;
     }
-    if (/^--(?:root|project-root)(?:=|$)/.test(token)) {
+    // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
+    if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
       const taken = takeValue(rawArgs, i, token);
       projectRoot = taken.value.trim();
@@ -212,7 +224,9 @@ export function parseApplePlanArgs(
       continue;
     }
     if (token.startsWith("-")) {
-      throw new Error(`Unknown option '${token}' for '${BRAND.CLI} apple plan'. Run '${BRAND.CLI} apple plan --help'.`);
+      const name = token.split("=")[0]!;
+      const near = nearestFlag(name, PLAN_FLAGS);
+      throw new Error(`Unknown option '${name}' for '${BRAND.CLI} apple plan'.${near ? ` Did you mean ${near}?` : ""} Run \`${BRAND.CLI} help apple plan\` for its flags.`);
     }
     const lower = token.toLowerCase();
     if (!intent) {
@@ -273,9 +287,23 @@ export function formatApplePlanText(raw: unknown): string {
     ? (plan.options ?? []).find((o) => o.id === plan.chosen?.optionId) ?? null
     : null;
 
+  if (plan.answerWait) {
+    lines.push("");
+    if (plan.answerWait.state === "waiting") {
+      const until = plan.answerWait.answerableUntil ? new Date(plan.answerWait.answerableUntil) : null;
+      const time = until && Number.isFinite(until.getTime())
+        ? until.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+      lines.push(`No answer yet. The card stays open in the chat${time ? ` until ${time}` : ""}.`);
+      lines.push("Nothing ran. Run this same command again to read the person's answer; do not pick for them.");
+    } else {
+      lines.push(`${plan.answerWait.message || "No answer. The card closed without a pick and nothing ran."} Ask the person in the chat before planning again.`);
+    }
+    return lines.join("\n");
+  }
+
   if (plan.chosen?.declined) {
     lines.push("");
-    lines.push("Choice declined — stopped without running any command.");
+    lines.push("The person chose Not now. Nothing ran.");
     return lines.join("\n");
   }
 
@@ -305,21 +333,27 @@ export function formatApplePlanText(raw: unknown): string {
   return lines.join("\n");
 }
 
+/** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
+export function applePlanExitCode(raw: unknown): number {
+  const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
+    ? (raw as { result: unknown }).result : raw;
+  const inner = value && typeof value === "object" && "result" in value && !("planId" in value)
+    ? (value as { result: unknown }).result : value;
+  return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
+}
+
 /** Bind paths and claims once for both the bundled read and the full CLI. */
 export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProjectRoot: string | null) {
   const effectiveLaneId = parsedPlan.laneId ?? asString(process.env.ADE_LANE_ID) ?? null;
   const projectRoot = parsedPlan.projectRoot ?? globalProjectRoot;
-  // Coordinator shells may inherit a lane while standing in a different
-  // checkout. Only use their cwd as a hint inside the inherited worktree.
-  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim();
-  const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
-  const inWorkspace = relativeCwd != null && relativeCwd !== ".."
-    && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
   // Keep monorepo paths lane-relative even from inside an app. A leading
   // dot segment explicitly selects the shell cwd unless a base was named.
   const appPath = parsedPlan.path && /^\.{1,2}(?:[\\/]|$)/.test(parsedPlan.path) && !parsedPlan.laneId && !projectRoot
     ? resolveCliPathArg(parsedPlan.path) : parsedPlan.path;
-  const useCwd = !appPath && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
+  // The shell's folder is a hint, inside the lane or out of it: the brain plans
+  // an app folder outside the lane only when this caller may name one, and
+  // otherwise plans the lane and says which folder it used.
+  const useCwd = !appPath && !parsedPlan.laneId;
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);
   return {
     intent: parsedPlan.intent,

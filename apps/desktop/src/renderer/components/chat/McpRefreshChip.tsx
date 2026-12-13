@@ -9,8 +9,8 @@ import { captureError } from "../../../shared/sentry/capture";
 import { restartAgentSession } from "../terminals/sessionLifecycleActions";
 import { useMcpSignIn } from "../settings/mcp/mcpSignIn";
 import { StatusChip } from "../ui/notice/StatusChip";
-import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 
 /**
  * "New integration added · Refresh chat" (or removed, or changed), in the
@@ -61,7 +61,7 @@ export function McpRefreshChip({
 
   React.useEffect(() => {
     const read = window.ade?.mcpRegistry?.chatStatus;
-    if (typeof read !== "function") {
+    if (typeof read !== "function" || !isAdeAvailable(read)) {
       setStatus(NO_CHANGES);
       setNeedsSignIn([]);
       return undefined;

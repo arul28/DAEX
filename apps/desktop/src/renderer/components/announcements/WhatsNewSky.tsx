@@ -1,8 +1,8 @@
 import { memo, useId } from "react";
 
 /**
- * The sky every "What's new" page sits on: daex.dev's hero dusk, the same one
- * the launch ad plays on (apps/web/src/components/cloud/HeroSky.tsx). Stars at
+ * The sky every "What's new" page sits on: the dusk of daex.dev's first hero,
+ * the same one the launch ad plays on. Stars at
  * the top, a violet and rose horizon, two slow clouds high up and a bank of
  * clouds along the bottom that the footer rests on.
  *

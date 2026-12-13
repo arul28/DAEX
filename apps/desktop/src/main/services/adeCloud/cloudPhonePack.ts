@@ -349,7 +349,7 @@ function expoAppOf(root: string, files: ReadonlySet<string>, folder: string): st
  * The folder inside the upload to build, from the files that go up, and
  * whether it is an Expo app (`isExpoApp`). The phone looks only at the
  * folder it is given, so with no `path`, ADE finds the project where a Mac's
- * own `ade apple launch` looks (`discoverXcodeProjectPaths` in
+ * own `daex apple launch` looks (`discoverXcodeProjectPaths` in
  * `iosSimulatorService.ts`): the top, each folder at the top, and `apps/*`.
  * A `.xcodeproj`, `.xcworkspace` or XcodeGen `project.yml` marks a folder; a
  * `Package.swift` at the top leaves the choice to the phone; an Expo app's

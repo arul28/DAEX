@@ -113,6 +113,13 @@ const RULES: readonly Rule[] = [
     sentence: "Could not connect to the video stream.",
     action: "reconnect",
   },
+  // The account's cloud iPhone is taken by another run. Say so in words a
+  // person can act on, never the `devices use ios@<Mac>` command it came with.
+  {
+    test: matches(/\bcloud iPhone\b[^.]*(?:is already running|is in use|already in use|is busy)/i),
+    sentence: "Another cloud iPhone is in use. Try again in a few minutes, or use your Mac.",
+    notice: true,
+  },
   // The preload refuses a change while the project tab is switching, because
   // the project it was meant for is ambiguous. Nothing is wrong with the device.
   { test: matches(/Project is switching/i), sentence: `${BRAND.NAME} was switching projects. Try again.` },

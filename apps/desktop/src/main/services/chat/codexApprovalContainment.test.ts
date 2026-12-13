@@ -123,6 +123,104 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, {
       fileSystem: { write: [path.join(SANDBOX, "x.txt")] },
     })).toBe(true);
+    // Network escalation or commands targeting paths outside sandboxRoot: refused.
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, {
+      network: { enabled: true },
+    })).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "ls")).toBe(true);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat ~/.ssh/id_rsa")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, `rm -rf ${OUTSIDE}`)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat ../elsewhere/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, `echo x >${path.join(OUTSIDE, "pwn")}`)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "cd .. && cd .. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "echo ok\ncd ../..\ncat secret")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "cd -P ../.. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "if cd ../..; then ls; fi")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "(cd app && ls) && cat ../elsewhere/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "pushd .. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "popd")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd src && cat index.ts")).toBe(true);
+
+    // Relative symlink pointing outside sandboxRoot must be refused.
+    const escapeLink = path.join(SANDBOX, "escape-link");
+    if (!fs.existsSync(escapeLink)) {
+      fs.symlinkSync(OUTSIDE, escapeLink, process.platform === "win32" ? "junction" : "dir");
+    }
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat escape-link/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat escape-link/*.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd escape-link && ls")).toBe(false);
+  });
+
+  // A redirection target is a file written, never the command: it cannot pass
+  // as a trusted system binary by standing where the command head would be.
+  // A `cd` that fails (or never runs) leaves the shell where it was, so a
+  // relative path after it must stay inside from both directories.
+  it("checks redirection targets, and paths after a cd that may not have run", () => {
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, ">/usr/local/bin/pwn echo x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >&/usr/local/bin/pwn")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "echo x >out.txt 2>&1")).toBe(true);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd missing/deep ; cat ../../x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "false && cd app/src ; cat ../../x")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "bash -lc \"sl status -m\"")).toBe(true);
+    // A wrapper is the program that runs, and PowerShell groups keep their Set-Location.
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `${path.join(OUTSIDE, "pwsh")} -NoProfile -Command 'echo ok'`,
+    )).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, path.join(SANDBOX, "app"), null, `pwsh -NoProfile -Command "(Set-Location ..); Set-Content ../pwn x"`,
+    )).toBe(false);
+    // Every cd can double the directories in play; past a bound the check asks instead.
+    const manyCds = Array.from({ length: 8 }, (_, n) => `cd d${n}`).join(" ; ");
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, manyCds)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "pwsh -NoProfile -Command 'echo ok'")).toBe(true);
+  });
+
+  // The approval does not say which shell runs the command. Bash reads
+  // `C:\Users\x` as `C:Usersx`; PowerShell and cmd run the absolute path.
+  it.skipIf(process.platform !== "win32")("refuses Windows path spellings that leave the root", () => {
+    const pwn = path.join(OUTSIDE, "pwn");
+    const drive = OUTSIDE.slice(0, 2);
+    const refused = [
+      `echo x >>${pwn}`,
+      `echo x 2>${pwn}`,
+      `echo x >"${path.join(OUTSIDE, "with space", "x")}"`,
+      `echo x >${pwn.replace(/\\/g, "/")}`,
+      `type \\\\server\\share\\x`,
+      `type \\\\?\\${pwn}`,
+      `type \\Windows\\win.ini`,
+      `type ${drive}pwn`,
+      `type ${pwn.replace(":", "^:")}`,
+      `type %USERPROFILE%\\x`,
+      `type $env:USERPROFILE\\x`,
+      `Get-Content -Path:${pwn}`,
+      `Get-Content FileSystem::${pwn}`,
+      `Get-Content HKCU:\\Software`,
+      `powershell.exe -NoProfile -Command "Get-Content ${pwn}"`,
+      `powershell.exe -EncodedCommand ZQBjAGgAbwA=`,
+      `tar -xf${pwn}`,
+      `bash -lc "cat /tmp/x"`,
+    ];
+    for (const command of refused) {
+      expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(false);
+    }
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, path.join(SANDBOX, "app"), null, "Set-Location .. ; Set-Location .. ; type x",
+    )).toBe(false);
+    const inside = path.join(SANDBOX, "src", "a.ts");
+    for (const command of [
+      `pwsh -NoProfile -Command "Get-Content ./README.md -Encoding utf8"`,
+      `pwsh -NoProfile -Command "Set-Location -LiteralPath src; Get-Content a.ts"`,
+      `rg -F "std::string" src`,
+      `rg '$schema' src`,
+    ]) {
+      expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(true);
+    }
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `powershell.exe -NoProfile -Command "Get-Content ${inside}"`,
+    )).toBe(true);
+    expect(codexCommandApprovalStaysWithinRoot(
+      SANDBOX, SANDBOX, null, `powershell.exe -NoProfile -Command 'Get-Content \\\\?\\${inside}'`,
+    )).toBe(true);
   });
 });
 
@@ -174,8 +272,9 @@ describe("codexPermissionsStayWithinRoot", () => {
     })).toBe(false);
   });
 
-  it("accepts an absent permissions payload and refuses a malformed one", () => {
+  it("accepts an absent permissions payload and refuses a malformed or non-filesystem one", () => {
     expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, null)).toBe(true);
     expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, "nonsense")).toBe(false);
+    expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, { network: { enabled: true } })).toBe(false);
   });
 });

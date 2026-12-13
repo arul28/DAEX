@@ -66,7 +66,7 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
   return (
     <InstallDialogContext.Provider value={api}>
       {children}
-      {typeof document === "undefined"
+      {typeof document === "undefined" || (openPlatform === null && openPhoneKind === null)
         ? null
         : createPortal(
             <AnimatePresence>

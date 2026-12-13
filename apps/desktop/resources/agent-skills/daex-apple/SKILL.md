@@ -30,17 +30,35 @@ choosing how to share/ship, run the deterministic resolver:
 (`daex expo plan <intent> --ask` is an alias for `daex apple plan`.)
 
 Planning checks Xcode, peer Macs, cloud eligibility and rates, app stack,
-capabilities, ASC teams, saved choices and spend consent without waking a
-computer. Keep `--here` for a one-time local simulator choice. Only
-my-iphone scans attached phones. Follow `auto` for a ready or
-approved route. For `ask`, use `--ask` to let the person choose and optionally
-remember a target or cap. Stop on a refusal. Without a person, follow only
-`fallbackOptionId` (non-publishing $0 or `stop`). A recommendation never
-authorizes upload. Recheck with `--plan <planId>` if facts may have changed.
+capabilities, ASC teams and saved choices without waking a computer. Keep
+`--here` for a one-time local simulator choice. Only my-iphone scans attached
+phones. Follow `auto` for a ready free route. For `ask`, use `--ask` to let the
+person choose and optionally remember the device. Every option that spends
+credits asks the person each time (a remembered cloud choice is preselected,
+never started on its own). Stop when they choose Not now. Without a person,
+follow only `fallbackOptionId` (non-publishing $0 or `stop`). A recommendation
+never authorizes upload. Recheck with `--plan <planId>` if facts may have changed.
+
+**Waiting for the person.** `--ask` waits up to 5 minutes by default. Do not
+pass a shorter `--timeout-ms`: a person needs time to read the card. If it
+prints `No answer yet` (exit code 3, `answerWait.state: "waiting"` in JSON),
+nothing ran and the card is still open for 30 minutes. Tell the person in one
+line that a choice is waiting in the chat, then run the same command again
+(now, or after a wake-up) to read their answer. Never treat it as a refusal and
+never pick for them. `answerWait.state: "closed"` means the card closed
+unanswered: ask the person in the chat before planning again.
 
 Use `--json` to inspect `target.appRoot`, `facts` and each option’s `steps`.
 Use `--path apps/mobile` to select one app or `--project-root <dir>` to discover
 apps below a folder. Check the returned root, especially in a chat lane.
+The person's own app folder outside the project (`/tmp/x/my-app`,
+`$env:TEMP\my-app`) works: run the plan from that folder, or pass
+`--project-root <its absolute path>`; its steps carry the same
+`--project-root`. Such a plan offers only this Mac's simulator (preview,
+test, launch); sharing, a phone, a release or another machine need the
+folder opened as its own project (`daex projects add <folder>`). Another lane's worktree, the primary checkout and another
+DAEX project are refused in one line that names your lane's folder. `--json`
+and `--text` are one or the other.
 Run the chosen argv in order, replacing argv[0] (`daex`) with
 `"$DAEX_CLI_PATH"`. Keep its lane, workspace and machine flags. Planning runs
 here. A one-time destination needs no `devices use`, which changes later calls.
@@ -64,8 +82,11 @@ A sleeping Cloud Mac bills for time awake. Read its rate from `daex cloud status
 
 New project? `daex apple scaffold --template swiftui MyApp` or
 `daex expo init my-app` writes the offline starter. Plan from that app folder.
-If the plan reports no XCTest target, use the project’s Jest or Vitest script
-when available or add a native test target first.
+A new SwiftUI starter includes a unit test target, a placeholder app icon and
+the export compliance setting. If the plan reports no XCTest target: for an
+Expo app use its Jest or Vitest script (Expo apps don't test in Xcode); for a
+native app add a test target (on Windows, in `project.yml`, then run the tests
+on a Mac or the Cloud iPhone).
 
 - **Expo app:** run `"$DAEX_CLI_PATH" expo preview --text` (see **daex-expo**).
   Do not run `apple launch` on an Expo Go app on a Mac.
@@ -80,7 +101,8 @@ when available or add a native test target first.
   when already installed; use `apple apps --text` only when choosing among
   multiple targets.
 - **Tests:** `"$DAEX_CLI_PATH" apple test --scheme <scheme> --text` (add
-  `--only Suite/Test` to filter; see `references/tests.md`). A passing unit test
+  `--only Target/Class/test` to filter, e.g. `MyAppTests/LoginTests/testValid`;
+  see `references/tests.md`). A failed run, or one where no test ran, exits 1. A passing unit test
   never substitutes for simulator visual proof when visual proof was requested.
 - **One device per lane:** `"$DAEX_CLI_PATH" apple start --text` creates or
   boots the lane's own simulator without asking. Never create simulators with
@@ -169,6 +191,7 @@ Mac simulator examples
 ```bash
 "$DAEX_CLI_PATH" apple screenshot --out shot.png --text       # files proof + prints cite:
 "$DAEX_CLI_PATH" apple screenshot --no-proof --out /abs/tmp.png --text  # scratch only
+"$DAEX_CLI_PATH" proof attach /abs/tmp.png --caption "Home" --text      # file that scratch shot as proof
 "$DAEX_CLI_PATH" apple frame --out shot.png --text            # fast decoded frame while streaming
 "$DAEX_CLI_PATH" apple proof --caption "Home screen" --text
 "$DAEX_CLI_PATH" apple record-start --overlays on --label "flow" --text

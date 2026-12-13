@@ -379,7 +379,7 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
         {facts.live ? (
           <span
             aria-label={facts.live === "running" ? "Running" : "Needs you"}
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${facts.live === "running" ? "animate-pulse bg-emerald-400" : "bg-amber-400"}`}
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${facts.live === "running" ? "ade-stepped-pulse bg-emerald-400" : "bg-amber-400"}`}
           />
         ) : null}
       </span>

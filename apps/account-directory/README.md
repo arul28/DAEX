@@ -438,6 +438,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
+| `POST /updates/health` | Required account bearer + `x-ade-machine-key` of a registered machine | One machine's update health check-in (`healthy`, `rolled_back`, `failed`, closed `failureReason` slug). Deduplicated per machine; a failing check-in runs the auto-brake at once. |
+| `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
+| `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
+| `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
 | `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. |
 
 - **Caching invariant:** Authenticated responses always set
@@ -447,6 +451,57 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
+- **Health check-ins, auto-brake and auto-promotion** (migration
+  `0120_update_health_rollout_policies.sql`, `src/updates/healthReports.ts`,
+  `src/updates/rolloutGuard.ts`):
+  - `update_health_reports` keeps one row per machine per
+    `(app, track, version, platform)`; `machine_hash` is SHA-256 of
+    `(app, account, machine key)` made on the server, and `ring_name` is the
+    account's ring read on the server. Only machines the version was served
+    to (`in_audience`: their ring's full-update pin or layer offer, or
+    `default`'s when the ring pins nothing for the platform; when neither
+    pins it, the version GitHub currently serves on that track; a late
+    report counts while the version is still pinned somewhere and the ring
+    has since moved past it) drive the brake and promotion; others show as `outsideAudience`. A crash-looping machine
+    counts once. A failure sticks over a later `healthy` (which only sets `recovered`).
+    `failure_reason` is a closed slug (anything else is stored as `other`);
+    the wire lists live in `apps/desktop/src/shared/updateHealth.ts`. The
+    version must belong to the reported track. The host only counts machines
+    registered to the account (`machines`), and one account may touch 50 rows
+    an hour (429 after). Rows not touched for 30 days are pruned (cron minute
+    23, 500 a tick).
+  - `update_rollout_policies` (per `(app, track)`) starts **observe-only**:
+    `auto_brake_enabled = 0`, `auto_promote_enabled = 0`. Defaults: brake at
+    `>= 2` failing accounts and `>= 10%` of the accounts that reported the
+    version on one platform (distinct accounts, so one account cannot trip it
+    by registering machines; `brake_founder_single_failure` trips on any
+    failing machine of the owner-assigned founder ring); promote `founder ->
+    friends` at 2 healthy founder machines after a 2 h soak and `friends ->
+    default` at 5 healthy friends machines after 6 h, with zero failing
+    machines anywhere for that version.
+  - **Auto-brake**: when on and tripped, revokes the version on that platform
+    (`revoked_releases`, reason `auto_brake:<failing>/<total accounts>_failed_on_<platform>`)
+    and records it in `update_auto_brakes`, in one batch. Only versions pinned
+    in a ring of that track (`unpinned` otherwise); the cron sweeps every
+    pinned version. Never twice for the same count; while revoked the ledger
+    follows the count, so a revocation the owner removed (the brake's, or the
+    owner's own, recorded as `owner_revoked:`) stays removed until a new
+    account fails. Ledger rows are pruned with the check-ins. Observe mode reports
+    `would_trip` and writes nothing.
+  - **Auto-promotion** runs at cron minute 3 of every ten (only for policies
+    with a switch on) and on `evaluate-rollouts`. It never promotes a halted,
+    revoked or auto-braked version, never backwards, never into an unpinned
+    `default` (that ring follows GitHub). Into `default` it copies only the
+    platforms `default` already pins; into another ring the source must pin
+    every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
+    (refusing if the source pin or a halt changed since the checks), which
+    drops layer offers, so `default` never gets one. The healthy count is
+    across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
+    `ready_to_promote`.
+  - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
+    `policy --track beta --auto-brake on --auto-promote on ...`, and
+    `evaluate --track beta [--apply]`; `status` shows the policy and
+    auto-brake alerts.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
   accept optional `runningVersion`, stored on `machines.running_version`.
 - **DAEX Cloud safe return & `/booted` health:** `cloud/updates.ts` reads

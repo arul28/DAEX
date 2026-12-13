@@ -1371,6 +1371,14 @@ async function runAppleLocalReleaseSerialized(
       generated: generatedByPrebuild || settings.GENERATE_INFOPLIST_FILE === "YES",
     }));
     check(await appIconCheck({ appDir, projectKind, iconName: settings.ASSETCATALOG_COMPILER_APPICON_NAME ?? "AppIcon", appJsonIcon: appJson?.expo?.ios?.icon ?? appJson?.expo?.icon ?? null }));
+    // A real release runs `pod install` here: say now when CocoaPods is
+    // missing, not after the archive has started.
+    if (needsPodInstall) {
+      const hasPod = await deps.run("pod", ["--version"], { cwd: podDir, env: cleanBaseEnv, timeoutMs: 30_000, signal: deps.signal }).then(() => true, () => false);
+      check(hasPod
+        ? { id: "cocoapods", status: "pass", detail: "Installed. The release runs pod install first." }
+        : { id: "cocoapods", status: "fail", detail: "This release runs pod install, and CocoaPods isn't installed on this Mac. Install it with `brew install cocoapods`, then try again." });
+    }
     check(hasExportCompliance
       ? { id: "exportCompliance", status: "pass", detail: "ITSAppUsesNonExemptEncryption is declared." }
       : { id: "exportCompliance", status: "warn", detail: "ITSAppUsesNonExemptEncryption is not set: App Store Connect asks about encryption before TestFlight. Set it in Info.plist (or expo.ios.config.usesNonExemptEncryption)." });

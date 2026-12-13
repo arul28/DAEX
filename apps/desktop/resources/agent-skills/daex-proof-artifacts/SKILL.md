@@ -248,6 +248,7 @@ can have distinct capture and filing commands.
 - `daex proof capture --caption "…"`, `daex proof record`, `daex proof attach <path> --caption "…"`, `daex apple proof`, `daex app-control proof`, `daex browser proof`, `daex screen proof --caption "…"`, a captioned `daex screen record` and a captioned `daex app-control record` **do** file.
 - `daex proof capture` and `daex proof record` never take the user's real screen unless you pass `--real-screen`. For desktop app work on a Mac, work on the lane's own screen (see the **daex-computer-use** skill) and record there.
 - A scratch screenshot (`daex screen observe`, `daex browser screenshot`, `daex apple screenshot --no-proof`) **does not**: it gives you a file for your own look. Promote one with `daex proof attach <that path> --caption "…"` when a reviewer should see it.
+- An app in a folder outside your lane (the person's own `/tmp/x/my-app`) still files proof into your chat's lane: the device is the lane's. Run `daex apple proof` from your chat as usual and name the app with the command's own `--project-root`. `Computer-use ingestion requires an authorized lane worktree` means the call reached no lane of yours (a chat with no lane, or a shell outside every lane): take `daex apple screenshot --no-proof --out /tmp/shot.png`, then `daex proof attach /tmp/shot.png` from your lane's chat.
 
 Artifacts worth filing:
 

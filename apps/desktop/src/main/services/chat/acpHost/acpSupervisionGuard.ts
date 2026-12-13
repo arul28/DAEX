@@ -132,15 +132,17 @@ export function acpUnsupervisedNoticeMessage(providerLabel: string, sawExecute: 
  * picking one. Rendered as the collapsible body under the one-line message.
  */
 export function acpUnsupervisedNoticeDetail(providerLabel: string): string {
-  return [
+  const lines = [
     `${BRAND.NAME} received no approval request for this turn, so its approval cards had nothing to gate.`,
     ``,
     `Two things cause that, and ${BRAND.NAME} cannot tell them apart from here:`,
     `• ${providerLabel} is approving the work itself.`,
     `• You already granted an "always allow" for this project. ${providerLabel} remembers those outside ${BRAND.NAME}, including grants made in its own terminal UI.`,
-    ``,
-    `Run \`${providerLabel.toLowerCase()} inspect\` in this folder to see which permissions it loaded.`,
-  ].join("\n");
+  ];
+  if (providerLabel.trim().toLowerCase() === "grok") {
+    lines.push(``, `Run \`grok inspect\` in this folder to see which permissions it loaded.`);
+  }
+  return lines.join("\n");
 }
 
 /** Copy for the case ADE could not verify in advance. Never claims it happened. */

@@ -321,7 +321,7 @@
   --color-muted: #ece9e4;
   --color-muted-fg: #636370;
   --color-border: #d6d3ce;
-  --color-accent: #049068;
+  --color-accent: #04855F; /* white text 4.6:1 (WCAG AA) */
   --color-accent-fg: #ffffff;
   --color-accent-muted: rgba(4, 144, 104, 0.10);
   /* Light never defined these, so every light surface that reached for them —

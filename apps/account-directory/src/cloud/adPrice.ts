@@ -25,7 +25,7 @@ import { readCloudSettings, settingChangedAt, type CloudSettings } from "./setti
 import { readConsent, sponsoredRequester, startsOnFor, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { freeRuleCharges, smallLookUntil } from "./sponsoredSmall";
 import { adTerms, gravitySwitches, pricingV3Mode, pricingV3Reaches, type PricingV3Mode, type SponsoredMode } from "./sponsoredSwitch";
-import { isPendingId, loadAccount, logCloud, reportCloudFailure, restartStretchAtStatements, shownPlanIdOf, statusGuard, type AccountRow, type ComputerRow } from "./store";
+import { isPendingId, loadAccount, logCloud, reportCloudFailure, settleStatements, shownPlanIdOf, statusGuard, stretchChargeEnd, type AccountRow, type ComputerRow, type StatusGuard } from "./store";
 
 /**
  * Pricing v3: the ad price (`docs/features/ade-cloud/README.md`, "Plans,
@@ -278,9 +278,11 @@ export const adsOnHere = (env: GravityEnv, consent: ConsentRow | null, account: 
   || (knowsV3 && toldHere(env, consent, who)
     && (account.ad_notice_shown_at != null || account.ad_first_proof_at == null || now < account.ad_first_proof_at + UNANSWERED_PROOF_MS));
 
-/** A reply's ad request delivered the notice to an account told where ads start on (`gravity.ts` `handleAd`): ads show from the next reply. */
-export async function markNoticeShown(env: GravityEnv, userId: string, now: number): Promise<void> {
-  await env.DB.prepare("update cloud_accounts set ad_notice_shown_at = coalesce(ad_notice_shown_at, ?), updated_at = ? where user_id = ?").bind(now, now, userId).run();
+/** A reply's ad request delivered the notice to an account told where ads start on (`gravity.ts` `handleAd`): ads show from the next reply. Returns true only for the single request that claimed delivery. */
+export async function markNoticeShown(env: GravityEnv, userId: string, now: number): Promise<boolean> {
+  const result = await env.DB.prepare("update cloud_accounts set ad_notice_shown_at = ?, updated_at = ? where user_id = ? and ad_notice_shown_at is null")
+    .bind(now, now, userId).run();
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 type ContextConsent = Pick<ConsentRow, "consent" | "notice_seen_at" | "looked_at">;
@@ -340,17 +342,37 @@ function v2RateMilli(computer: ComputerRow, ctx: AdContext, now: number): number
  */
 export function rateMoveStatements(env: GravityEnv, computer: ComputerRow, rate: number, adFull: number | null, edge: number, proofsRead?: Pick<AdTargetRow, "proof_at" | "fm_proof_at"> | null): D1PreparedStatement[] {
   if (computer.multiplier_milli === rate && (computer.ad_full_milli ?? null) === adFull) return [];
-  const guard = statusGuard(computer);
+  const awakePredicate = computer.awake_since == null ? "awake_since is null" : "awake_since = ?";
+  const awakeBinds = computer.awake_since == null ? [] : [computer.awake_since];
   // `proofsRead`: a move off the ad price holds only while no newer proof came in since they were read
   // (a proof landing between the tick's read and its write keeps the ad price).
   const noNewProof = proofsRead === undefined ? "" : " and not exists (select 1 from cloud_ad_targets where target = ? and (coalesce(proof_at, 0) > ? or coalesce(fm_proof_at, 0) > ?))";
-  const statements: D1PreparedStatement[] = [
-    env.DB.prepare(`update cloud_computers set multiplier_milli = ?, ad_full_milli = ? where instance_id = ? and multiplier_milli = ? and ad_full_milli is ? and ${guard.sql}${noNewProof}`)
-      .bind(rate, adFull, computer.instance_id, computer.multiplier_milli, computer.ad_full_milli ?? null, ...guard.binds,
-        ...(proofsRead === undefined ? [] : [computer.instance_id, proofsRead?.proof_at ?? 0, proofsRead?.fm_proof_at ?? 0])),
-  ];
+  const noNewProofBinds = proofsRead === undefined ? [] : [computer.instance_id, proofsRead?.proof_at ?? 0, proofsRead?.fm_proof_at ?? 0];
+  const whereSql = `instance_id = ? and status = ? and ${awakePredicate} and multiplier_milli = ? and ad_full_milli is ?${noNewProof}`;
+  const whereBinds = [computer.instance_id, computer.status, ...awakeBinds, computer.multiplier_milli, computer.ad_full_milli ?? null, ...noNewProofBinds];
+  const fullGuard: StatusGuard = {
+    sql: `exists (select 1 from cloud_computers where ${whereSql})`,
+    binds: whereBinds,
+  };
+  const statements: D1PreparedStatement[] = [];
   const running = computer.awake_since != null && isMeteredStatus(computer.status);
-  if (running) statements.push(...restartStretchAtStatements(env, computer, Math.max(computer.awake_since!, edge)));
+  if (running) {
+    // Settle the old-rate stretch FIRST under the exact full rate+proof guard,
+    // then atomically update rate + awake_since in one statement under the same guard.
+    const edgeAt = Math.max(computer.awake_since!, edge);
+    const restartAt = stretchChargeEnd(computer, edgeAt, true);
+    statements.push(
+      ...settleStatements(env, computer, edgeAt, fullGuard, { partial: true }),
+      env.DB.prepare(`update cloud_computers set multiplier_milli = ?, ad_full_milli = ?, awake_since = ? where ${whereSql}`)
+        .bind(rate, adFull, restartAt, ...whereBinds),
+    );
+    computer.awake_since = restartAt;
+  } else {
+    statements.push(
+      env.DB.prepare(`update cloud_computers set multiplier_milli = ?, ad_full_milli = ? where ${whereSql}`)
+        .bind(rate, adFull, ...whereBinds),
+    );
+  }
   computer.multiplier_milli = rate;
   computer.ad_full_milli = adFull;
   return statements;
@@ -769,7 +791,9 @@ export const notMarkerSql = (table = ""): string => `substr(${table}turn_id, 1, 
  * with one, in any letter case, is refused on every ask (`gravity.ts`), so a
  * reply's proof is never read as a mark or a message's row.
  */
-const ROW_PREFIXES = [SAVED_PREFIX, "new:", COVERED_PREFIX, ...MARKER_PREFIXES] as const;
+/** Server-owned prefix for a one-time notice delivery proof (grants its window without counting as a Gravity card request). */
+export const NOTICE_KEY_PREFIX = "notice:";
+const ROW_PREFIXES = [SAVED_PREFIX, "new:", COVERED_PREFIX, NOTICE_KEY_PREFIX, ...MARKER_PREFIXES] as const;
 export const isServerRowId = (turnId: string): boolean => {
   const lower = turnId.toLowerCase();
   return ROW_PREFIXES.some((prefix) => lower.startsWith(prefix));
@@ -837,14 +861,14 @@ type TargetColumn = "instance_id" | "phone_id";
 export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
 
 const NOT_SIDEBAR = `substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'`;
+const NOT_NOTICE = `substr(turn_id, 1, ${NOTICE_KEY_PREFIX.length}) <> '${NOTICE_KEY_PREFIX}'`;
 
 /**
- * A routed or sidebar background card's proof (`sponsoredCards.ts`, keys
- * `routed:<ms>` and `sidebar:<ms>`, matched case-exactly): one window for its
- * background computer or phone and nothing more. Nobody looked at that lane,
- * so it is no card request there: it backs no message and clears no opening.
+ * A routed, sidebar, or notice-only proof (`sponsoredCards.ts` / `gravity.ts`, keys
+ * `routed:<ms>`, `sidebar:<ms>`, `notice:<turnId>`, matched case-exactly): one window
+ * and nothing more. No Gravity card request went for it, so it backs no message and clears no opening.
  */
-const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR})`;
+const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR} and ${NOT_NOTICE})`;
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"

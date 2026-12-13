@@ -49,7 +49,7 @@ export type ChatProviderForkFailure =
   | { kind: "start_failed"; provider: "opencode" | "droid" | "muse"; error: unknown }
   /** OpenCode started without error, yet the chat's runtime is not OpenCode. */
   | { kind: "not_started"; provider: "opencode" }
-  | { kind: "busy"; provider: "copilot" | "muse" }
+  | { kind: "busy"; provider: "copilot" | "muse" | "droid" | "kimi" | "antigravity" }
   | { kind: "no_fork_id"; provider: "codex" | "opencode" | "droid" | "muse"; sourceId: string };
 
 export type ChatProviderForkOptions = {
@@ -103,7 +103,7 @@ export type ChatProviderForkDeps<
     /** The live OpenCode session, or null when the chat's runtime is not OpenCode. */
     handleOf: (managed: TManaged) => OpenCodeSessionHandle | null;
   };
-  droid: { ensureRuntime: (managed: TManaged) => Promise<{ sdk: DroidSdkPooled }> };
+  droid: { ensureRuntime: (managed: TManaged) => Promise<{ busy: boolean; sdk: DroidSdkPooled }> };
   copilot: {
     ensureRuntime: (managed: TManaged) => Promise<{ busy: boolean; sdk: CopilotSdkPooled; sdkSessionId: string }>;
   };
@@ -113,7 +113,7 @@ export type ChatProviderForkDeps<
   /** The chat's live Pi runtime, started when there is none. */
   pi: { runtimeOf: (managed: TManaged) => Promise<{ sdk: PiSdkPooled }> };
   /** ACP providers that support standard `session/fork` (`kimi`, `antigravity`). */
-  acp: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
+  acp: { ensureRuntime: (managed: TManaged) => Promise<{ busy: boolean; session: AcpSession }> };
 };
 
 export function createChatProviderFork<
@@ -164,8 +164,13 @@ export function createChatProviderFork<
    * Fork an ACP chat's whole session (`kimi`, `antigravity` 1.5.23+) with
    * standard ACP `session/fork` and answer the new session's id.
    */
-  const forkAcpSession = async (source: TManaged, provider: "kimi" | "antigravity"): Promise<string> => {
+  const forkAcpSession = async (
+    source: TManaged,
+    provider: "kimi" | "antigravity",
+    options: ChatProviderForkOptions,
+  ): Promise<string> => {
     const acpRuntime = await deps.acp.ensureRuntime(source);
+    if (acpRuntime.busy) throw options.failure({ kind: "busy", provider });
     const label = acpRuntime.session.dialect.displayName;
     const connection = acpRuntime.session.connection;
     const capabilities = connection.initializeResult?.agentCapabilities;
@@ -202,17 +207,6 @@ export function createChatProviderFork<
       || "";
     if (!sourceThreadId) throw options.failure({ kind: "no_history", provider: "codex" });
     const runtime = await deps.codex.ensureRuntime(source);
-    if (options.codexGoal === "clear_source_first") {
-      try {
-        // Tidying the source thread before a fork is ADE's own housekeeping.
-        await deps.codex.clearThreadGoal(runtime, sourceThreadId);
-      } catch (error) {
-        logger.warn("agent_chat.codex_goal_clear_before_fork_failed", {
-          sessionId: source.session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
     const beforeTurnId = options.codexBeforeTurnId?.(runtime.serverVersion) ?? null;
     // Not on `runtime`: the process that forks keeps the new thread's writer
     // lock, and the forked chat resumes it from its own app-server.
@@ -234,6 +228,18 @@ export function createChatProviderFork<
       sessionId: source.session.id,
     });
     if (!forkedThreadId) throw options.failure({ kind: "no_fork_id", provider: "codex", sourceId: sourceThreadId });
+    if (options.codexGoal === "clear_source_first") {
+      try {
+        // Clear the source thread's goal only after the ephemeral fork succeeded
+        // so a failed or timed-out fork never destroys the source chat's active goal.
+        await deps.codex.clearThreadGoal(runtime, sourceThreadId);
+      } catch (error) {
+        logger.warn("agent_chat.codex_goal_clear_before_fork_failed", {
+          sessionId: source.session.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     return async (created) => {
       created.session.threadId = forkedThreadId;
       deps.codex.markThreadUnresumed(created);
@@ -279,12 +285,13 @@ export function createChatProviderFork<
     source: TManaged,
     options: ChatProviderForkOptions,
   ): Promise<ChatProviderForkPointer<TManaged>> => {
-    let droidRuntime: { sdk: DroidSdkPooled };
+    let droidRuntime: { busy: boolean; sdk: DroidSdkPooled };
     try {
       droidRuntime = await deps.droid.ensureRuntime(source);
     } catch (error) {
       throw options.failure({ kind: "start_failed", provider: "droid", error });
     }
+    if (droidRuntime.busy) throw options.failure({ kind: "busy", provider: "droid" });
     const forkResult = await droidRuntime.sdk.request<{ newSessionId?: string }>("fork_session");
     const forkedId = typeof forkResult?.newSessionId === "string" ? forkResult.newSessionId.trim() : "";
     if (!forkedId) throw options.failure({ kind: "no_fork_id", provider: "droid", sourceId: source.session.id });
@@ -378,7 +385,7 @@ export function createChatProviderFork<
       case "antigravity": {
         // ACP `session/fork` forks an idle session; each caller sends a mid-turn
         // request away first.
-        const forkedId = await forkAcpSession(source, provider === "kimi" ? "kimi" : "antigravity");
+        const forkedId = await forkAcpSession(source, provider === "kimi" ? "kimi" : "antigravity", options);
         pointer = async (created) => {
           deps.seedForkedProviderPointer(created, { acpSessionId: forkedId });
         };

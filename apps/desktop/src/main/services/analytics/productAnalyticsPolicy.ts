@@ -252,6 +252,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // `daex update` in its terminal (surface `cli`), recorded by the brain that
   // ran it (feature "updates"). completed | failed.
   "remote_machine_update",
+  // Canary-first "Update all" from this computer (feature "updates", mode
+  // manual, renderer): one machine updates first and the rest wait until it is
+  // back healthy. completed | canary_failed | canary_timeout | cancelled, once
+  // per outcome an hour; never a machine, a version or the reason.
+  "canary_fleet_update",
   "machine_reconnect",
   // Feature "connections". `remote_connect`: an automatic or manual dial to
   // another machine failed, or came back after failing. `work_first_load`: the
@@ -954,6 +959,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "crash_strike", "quarantined", "rolled_back", "rollback_failed",
     "revoked", "halted",
     "skipped_compat", "skipped_halted", "skipped_revoked",
+    // Canary-first "Update all" stopped by its first machine (`canary_fleet_update`).
+    "canary_failed", "canary_timeout",
     // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
     // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
     "fallback", "suppressed", "dismissed",

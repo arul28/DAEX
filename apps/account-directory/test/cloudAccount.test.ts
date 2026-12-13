@@ -12604,7 +12604,7 @@ describe("Pricing v3's ad price", () => {
     expect(priced()).toEqual({ rate: 0, adFull: 500 });
     // The first reply's ad request delivers the notice: a proof, no ad, nothing reaches Gravity or is kept; the notice is marked delivered.
     expect(await card("turn-1")).toEqual({ ad: null, reason: "notice" });
-    expect(proofs()).toEqual(["msg:m-1", "turn-1"]);
+    expect(proofs()).toEqual(["msg:m-1", "notice:turn-1"]);
     expect([gravity.length, kept(), shownAt()]).toEqual([0, 0, clock]);
     expect(await ads()).toMatchObject({ on: true, noticeSeen: false, noticeDue: false });
     // The next reply's ad: from Gravity, as after a yes, with no hashed email; still no answer saved.
@@ -12672,17 +12672,17 @@ describe("Pricing v3's ad price", () => {
     expect([proofs(), shownAt(), asked(), priced()]).toEqual([[], null, 0, { rate: 500, adFull: null }]);
     // The reply's end delivers it, and is the reply's proof: the price with ads.
     expect(await card("key-1")).toEqual({ ad: null, reason: "notice" });
-    expect([proofs(), shownAt(), asked(), priced()]).toEqual([["key-1"], clock, 0, { rate: 0, adFull: 500 }]);
+    expect([proofs(), shownAt(), asked(), priced()]).toEqual([["notice:key-1"], clock, 0, { rate: 0, adFull: 500 }]);
     // The next turn: its send's ask is Gravity's one request, and no proof.
     clock += 2 * HOUR;
     await harness.tick();
     expect(priced()).toEqual({ rate: 500, adFull: null });
     expect((await card("key-2", undefined, atSend)).ad).toMatchObject({ brand: "Neon" });
-    expect([proofs(), asked(), priced()]).toEqual([["key-1"], 1, { rate: 500, adFull: null }]);
+    expect([proofs(), asked(), priced()]).toEqual([["notice:key-1"], 1, { rate: 500, adFull: null }]);
     expect(marks()).toEqual([{ turn_id: "ask:key-2", target_at: null }]);
     // Its reply's end: the proof, and the held card with nothing more sent.
     expect((await card("key-2")).ad).toMatchObject({ brand: "Neon" });
-    expect([proofs(), asked(), priced()]).toEqual([["key-1", "key-2"], 1, { rate: 0, adFull: 500 }]);
+    expect([proofs(), asked(), priced()]).toEqual([["key-2", "notice:key-1"], 1, { rate: 0, adFull: 500 }]);
   });
 
   // The account's day behind its proofs: Gravity answers no card to every ask; `asked` counts the requests.

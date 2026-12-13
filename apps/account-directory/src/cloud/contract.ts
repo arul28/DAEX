@@ -285,7 +285,7 @@ export const CLOUD_PATHS = {
   accountLedgerEntries: "/account/ledger/entries",
   /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
-   * `{ device?, attach?, providers?, needs? }` starts the account's phone or
+   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
    * `attach` it never starts one and answers 409 `phone_not_running`);
    * `providers` lists the `CloudPhoneProvider`s the client can drive (none

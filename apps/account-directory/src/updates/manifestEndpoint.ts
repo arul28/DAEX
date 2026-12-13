@@ -15,10 +15,20 @@
 
 import { authenticate, type CallerTokenEnv } from "../callerToken";
 import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
-import { refuseSignedOutMachine } from "../machineGrants";
+import { refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
+import {
+  accountHashFor,
+  accountOverReportLimit,
+  machineHashFor,
+  parseHealthReportBody,
+  recordHealthReport,
+  versionServedToRing,
+  type UpdateHealthReportInput,
+} from "./healthReports";
 import { findRevocation } from "./killSwitch";
+import { evaluateAutoBrake } from "./rolloutGuard";
 import {
   getAccountRing,
   resolveEffectiveAccountTrack,
@@ -40,6 +50,7 @@ import {
   normalizeTrack,
   normalizeVersion,
   parseStoredLayerOffer,
+  RingValidationError,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -71,6 +82,18 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
   resolveUpstreamReleaseBaseUrl?: (appId: string, version: string) => string | null;
   /** Host callback resolving a legacy account's fallback track when `account_update_tracks` has no row. */
   resolveFallbackTrack?: (userId: string, now: number) => Promise<UpdateTrack | null>;
+  /**
+   * Host check that `machineKey` is one of the account's own registered
+   * machines, so a health check-in cannot invent machines to inflate failure
+   * counts. Absent: any machine key of an authenticated account is accepted.
+   */
+  verifyMachine?: (userId: string, machineKey: string) => Promise<boolean>;
+  /**
+   * Host callback naming the version the upstream feed serves on `track`, for
+   * a check-in from a machine its ring and `default` leave to that feed.
+   * Absent or null: such check-ins do not count toward shared decisions.
+   */
+  resolveUpstreamVersion?: (appId: string, track: UpdateTrack) => Promise<string | null>;
 };
 
 const UPSTREAM_TIMEOUT_MS = 8_000;
@@ -715,6 +738,75 @@ async function handleSetTrackRequest(
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
 }
 
+/**
+ * `POST /updates/health`: one machine's check-in on the update it runs.
+ * Same sign-in as `/updates/policy`, plus the machine key header; the server
+ * makes the machine hash and reads the ring itself. A failing check-in runs
+ * the auto-brake for its version and platform at once.
+ */
+async function handleHealthReportRequest(
+  request: Request,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "POST") return fail("bad_request", "That method isn't allowed here.", 405);
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+    const machineKey = requestMachineKey(request);
+    if (!machineKey) return fail("machine_key_required", "Health check-ins need this computer's machine key.", 400);
+    const body = await readJson(request);
+    if (!body) return fail("bad_request", "That request could not be read.", 400);
+    let input: UpdateHealthReportInput;
+    try {
+      input = parseHealthReportBody(body);
+    } catch (error) {
+      if (error instanceof RingValidationError) return fail("bad_request", error.message, 400);
+      throw error;
+    }
+    if (options.verifyMachine && !(await options.verifyMachine(auth.userId, machineKey))) {
+      return fail("unknown_machine", "This computer isn't registered to your account yet.", 403);
+    }
+    const now = options.now ?? Date.now();
+    const [machineHash, accountHash, ringName] = await Promise.all([
+      machineHashFor(input.appId, auth.userId, machineKey),
+      accountHashFor(input.appId, auth.userId),
+      getAccountRing(env.DB, auth.userId, input.appId),
+    ]);
+    if (await accountOverReportLimit(env.DB, input.appId, accountHash, now)) {
+      return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
+    }
+    const served = await versionServedToRing(env.DB, { ...input, ringName });
+    const inAudience = served === "upstream"
+      ? (await options.resolveUpstreamVersion?.(input.appId, input.track)) === input.version
+      : served;
+    const stored = await recordHealthReport(env.DB, { ...input, machineHash, accountHash, ringName, inAudience, now });
+    // Only a machine newly turning failing can move the brake's counts.
+    if (stored.newFailure) {
+      try {
+        await evaluateAutoBrake(env.DB, {
+          appId: input.appId,
+          track: input.track,
+          version: input.version,
+          platform: input.platform,
+          apply: true,
+          now,
+          hooks: options,
+        });
+      } catch (error) {
+        // The check-in is stored; the cron's sweep retries the brake.
+        options.onFailure?.("updates.auto_brake_failed", {
+          code: error instanceof Error ? error.name : "brake_error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return json({ ok: true, outcome: stored.outcome });
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
 export async function handleUpdatesRequest(
   request: Request,
   env: UpdatesEnv,
@@ -740,7 +832,7 @@ export async function handleUpdatesRequest(
       headers: {
         "access-control-allow-origin": corsOrigin,
         "access-control-allow-headers": "authorization, content-type, x-ade-machine-key",
-        "access-control-allow-methods": "GET, HEAD, PUT, OPTIONS",
+        "access-control-allow-methods": "GET, HEAD, PUT, POST, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
       },
@@ -758,6 +850,9 @@ export async function handleUpdatesRequest(
   }
   if (section === "track" && third === undefined) {
     return handleSetTrackRequest(request, env, corsOrigin, options);
+  }
+  if (section === "health" && third === undefined) {
+    return handleHealthReportRequest(request, env, corsOrigin, options);
   }
   if (section === "feed" && third && fourth) {
     const track = normalizeTrack(third);

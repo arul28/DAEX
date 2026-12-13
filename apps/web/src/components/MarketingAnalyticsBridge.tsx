@@ -1,4 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
+
+/** A layout effect in the browser; nothing during the prerender (`entry-server.tsx`). */
+const useBrowserLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 import { useLocation } from "react-router-dom";
 
 import {
@@ -78,7 +81,7 @@ export function MarketingAnalyticsBridge() {
 
   // A layout effect, so /open and /pair are marked for text masking before the
   // recorder sees their content.
-  useLayoutEffect(() => {
+  useBrowserLayoutEffect(() => {
     markMarketingReplayRoute(location.pathname);
   }, [location.pathname]);
 

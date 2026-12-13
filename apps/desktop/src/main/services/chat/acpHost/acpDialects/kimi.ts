@@ -470,6 +470,7 @@ export const kimiDialect = defineAcpDialect({
   // omits a given option returns its normal ACP error, which the runtime
   // already logs and degrades.
   sessionConfig: capability(standardSetConfigOption),
+  modeSetupRequired: true,
   modelSelection: capabilityAbsent,
   mcpInjection: capability(transportGatedMcpInjection),
   imagePrompts: capability(inlineImagePrompt),

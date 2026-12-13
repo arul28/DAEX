@@ -449,16 +449,24 @@ export const grokDialect = defineAcpDialect({
   initializeMeta: { clientIdentifier: "ade" },
   clientInfo: ADE_CLIENT_INFO,
 
-  postSessionNewNotifications: () => [
-    // Kept as a best-effort extra. Grok 1.0.13 answers this with
-    // "Method not found"; the spawn `--permission-mode` flag plus
-    // `_GROK_CLAUDE_MARKER_OVERRIDE=1` are what actually defeat the
-    // Claude-settings leak. Older builds may still honor this.
-    {
-      method: GROK_YOLO_MODE_CHANGED_METHOD,
-      params: { auto_mode: false, permission_mode: "ask" },
-    },
-  ],
+  postSessionNewNotifications: ({ permissionMode }) => {
+    // Only send the legacy ask-mode notification when the chat is actually in
+    // an asking/plan posture; sending `auto_mode: false, permission_mode: "ask"`
+    // in `full-auto`/`auto`/`auto-edit` would downgrade builds that honor it.
+    if (permissionMode === "full-auto" || permissionMode === "auto" || permissionMode === "auto-edit") {
+      return [];
+    }
+    return [
+      // Kept as a best-effort extra. Grok 1.0.13 answers this with
+      // "Method not found"; the spawn `--permission-mode` flag plus
+      // `_GROK_CLAUDE_MARKER_OVERRIDE=1` are what actually defeat the
+      // Claude-settings leak. Older builds may still honor this.
+      {
+        method: GROK_YOLO_MODE_CHANGED_METHOD,
+        params: { auto_mode: false, permission_mode: "ask" },
+      },
+    ];
+  },
 
   // Grok re-sends its command list repeatedly. The translator dedupes; nothing
   // needs filtering here.

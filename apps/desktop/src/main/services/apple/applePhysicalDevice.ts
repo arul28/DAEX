@@ -77,6 +77,7 @@ export type PhysicalDeviceErrorCode =
   | "xcode_device_support_outdated"
   | "free_apple_id_limit"
   | "wifi_unreachable"
+  | "device_unreachable"
   | "build_failed"
   | "install_failed"
   | "launch_failed";
@@ -410,7 +411,7 @@ export function classifyPhysicalDeviceError(input: {
   }
 
   const phase = input.phase ?? "launch";
-  const tail = combined.trim().split(/\r?\n/).filter(Boolean).slice(-4).join(" | ").slice(0, 400);
+  const tail = failureLines(combined);
   if (phase === "discover") {
     return {
       code: "discover_failed",
@@ -441,6 +442,21 @@ export function classifyPhysicalDeviceError(input: {
     suggestion: "Unlock your iPhone and open the app manually, or try again.",
     retryable: false,
   };
+}
+
+/**
+ * The lines of a failed xcodebuild or devicectl run that say what went wrong:
+ * its `error:` lines (xcodebuild's own first), else the last few lines. Whole
+ * lines, each at most 300 characters, never a 400-character slice that cut
+ * the real error mid-word (`… | Build s`).
+ */
+export function failureLines(combined: string): string {
+  const lines = combined.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const clip = (line: string) => (line.length > 300 ? `${line.slice(0, 299)}…` : line);
+  const errors = [...new Set(lines.filter((line) => /(?:^|\s|:)error: /i.test(line)))]
+    .sort((left, right) => Number(/^xcodebuild: error:/i.test(right)) - Number(/^xcodebuild: error:/i.test(left)));
+  const picked = errors.length ? errors.slice(0, 3) : lines.filter((line) => !/^\*\* .* \*\*$/.test(line)).slice(-3);
+  return picked.map(clip).join("\n");
 }
 
 /** Parses `xcrun devicectl list devices --json-output` JSON into normalized physical Apple devices. */
@@ -990,6 +1006,23 @@ export async function runOnPhysicalDevice(
       errorCode: "wifi_unreachable",
       message: "Your iPhone is paired over Wi-Fi but couldn't be reached (Wi-Fi client isolation, guest Wi-Fi, or Tailscale/VPN can block CoreDevice).",
       suggestion: `Connect your iPhone via USB, or use \`${BRAND.CLI} apple share\` (AppDrop) / \`${BRAND.CLI} expo preview\` instead.`,
+    };
+  }
+  if (device.readiness === "disconnected") {
+    // The verdict `apple devices --physical` and the planner read
+    // (`summarizePhysicalDeliveryReadiness`): not reachable now, so nothing is built.
+    return {
+      ok: false,
+      device,
+      bundleId: input.bundleId ?? null,
+      appPath: input.appPath ?? null,
+      installed: false,
+      launched: false,
+      pid: null,
+      warnings,
+      errorCode: "device_unreachable",
+      message: `${device.name} is paired but not reachable right now, so nothing was built. ${device.readinessMessage ?? PHYSICAL_DEVICE_UNKNOWN_CONNECTION_HINT}`,
+      suggestion: `Plug it in with a USB cable and unlock it, then check \`${BRAND.CLI} apple devices --physical --text\` says ready. Or use \`${BRAND.CLI} apple share\` (AppDrop).`,
     };
   }
   if (device.readiness === "ddi_unavailable") {

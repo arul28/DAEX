@@ -153,7 +153,7 @@ export function EditorGroup(props: EditorGroupProps) {
         // Keep the cached payload in step with the write so clean-model
         // consumers (markdown preview, CSV table) render the saved text
         // immediately instead of waiting for the watcher echo.
-        updateCachedFileContentText(activeContext.workspaceId, activeTab.path, text);
+        updateCachedFileContentText(props.files, activeContext.workspaceId, activeTab.path, text);
         onDirtyChange(activeTab.id, false);
       })
       .catch((err) => {

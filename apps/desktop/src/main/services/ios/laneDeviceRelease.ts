@@ -40,7 +40,7 @@ type ReleaseLogger = {
 /** The wait between the last uninstall and the power-off; see `endLaneDeviceOnDisk`. */
 const UNINSTALL_SETTLE_MS = 5_000;
 
-/** Where `ade apple` builds and tests put DerivedData for one build root (a lane worktree). */
+/** Where `daex apple` builds and tests put DerivedData for one build root (a lane worktree). */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
   return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
 }
