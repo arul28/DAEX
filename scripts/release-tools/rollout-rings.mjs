@@ -18,6 +18,10 @@
 //   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform win32 --auto
 //   node scripts/release-tools/rollout-rings.mjs clear-layer-offer beta founder --platform darwin --no-auto
 //   node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder 1.2.145-beta.2
+//   node scripts/release-tools/rollout-rings.mjs health --track beta
+//   node scripts/release-tools/rollout-rings.mjs policy --track beta --auto-brake on --auto-promote off
+//   node scripts/release-tools/rollout-rings.mjs evaluate --track beta          (dry run)
+//   node scripts/release-tools/rollout-rings.mjs evaluate --track beta --apply
 
 import fs from "node:fs";
 import path from "node:path";
@@ -40,7 +44,24 @@ const USAGE = `Usage: node scripts/release-tools/rollout-rings.mjs <command> [ar
 
 Commands:
   status [--app daex] [--json]
-      Show active ring pins, account assignments, halts, revocations, and pinned tags.
+      Show active ring pins, account assignments, halts, revocations, rollout policy
+      (observe vs active), auto-brake revocations, and pinned tags.
+
+  health [version] [--track beta|stable] [--json]
+      Unique-machine update health check-ins (healthy / rolled back / failed) per ring and
+      platform, top failure reasons, auto-brake status, and promotion readiness. Without a
+      version: every version pinned on the track.
+
+  policy [--track beta|stable] [--auto-brake on|off] [--auto-promote on|off]
+         [--min-failures N] [--failure-rate 0.1] [--founder-single-failure on|off]
+         [--founder-min-healthy N] [--founder-soak-hours H]
+         [--friends-min-healthy N] [--friends-soak-hours H]
+      Show (no setting flags) or change the auto-brake / auto-promotion policy of a track.
+      Both start off (observe-only): nothing is revoked or promoted until turned on.
+
+  evaluate [--track beta|stable] [--apply]
+      One auto-brake + auto-promotion pass now. A dry run unless --apply; even with --apply,
+      each part acts only when its policy switch is on.
 
   pinned-tags [--app daex|*] [--json]
       Print every version/tag currently pinned in update_rings (for CI prune exemptions).
@@ -158,9 +179,18 @@ const VALUE_FLAGS = new Set([
   "reason",
   "track",
   "ring",
+  "auto-brake",
+  "auto-promote",
+  "min-failures",
+  "failure-rate",
+  "founder-single-failure",
+  "founder-min-healthy",
+  "founder-soak-hours",
+  "friends-min-healthy",
+  "friends-soak-hours",
 ]);
 
-const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto"]);
+const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto", "apply"]);
 
 export function parseCliArgs(argv) {
   const positionals = [];
@@ -325,6 +355,87 @@ export async function buildLayerOffer(
   };
 }
 
+function onOff(raw, flag) {
+  const value = String(raw).trim().toLowerCase();
+  if (["on", "true", "1", "yes"].includes(value)) return true;
+  if (["off", "false", "0", "no"].includes(value)) return false;
+  throw new Error(`--${flag} must be on or off.`);
+}
+
+function wholeNumber(raw, flag) {
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`--${flag} must be a whole number.`);
+  return value;
+}
+
+function soakMs(raw, flag) {
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours < 0) throw new Error(`--${flag} must be a number of hours.`);
+  return Math.round(hours * 60 * 60 * 1000);
+}
+
+/** The `POST /updates/admin/policy` patch for the `policy` command's flags (empty: only show). */
+export function buildPolicyPatch(flags) {
+  const patch = {};
+  if (flags["auto-brake"] !== undefined) patch.autoBrakeEnabled = onOff(flags["auto-brake"], "auto-brake");
+  if (flags["auto-promote"] !== undefined) patch.autoPromoteEnabled = onOff(flags["auto-promote"], "auto-promote");
+  if (flags["founder-single-failure"] !== undefined) {
+    patch.brakeFounderSingleFailure = onOff(flags["founder-single-failure"], "founder-single-failure");
+  }
+  if (flags["min-failures"] !== undefined) patch.brakeMinFailures = wholeNumber(flags["min-failures"], "min-failures");
+  if (flags["failure-rate"] !== undefined) {
+    const rate = Number(flags["failure-rate"]);
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 1) throw new Error("--failure-rate must be above 0 and at most 1 (0.1 = 10%).");
+    patch.brakeFailureRate = rate;
+  }
+  if (flags["founder-min-healthy"] !== undefined) patch.founderMinHealthy = wholeNumber(flags["founder-min-healthy"], "founder-min-healthy");
+  if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = soakMs(flags["founder-soak-hours"], "founder-soak-hours");
+  if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = wholeNumber(flags["friends-min-healthy"], "friends-min-healthy");
+  if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = soakMs(flags["friends-soak-hours"], "friends-soak-hours");
+  return patch;
+}
+
+const hours = (ms) => `${Math.round((ms / 3_600_000) * 10) / 10}h`;
+
+function policyLine(policy) {
+  const brake = policy.autoBrakeEnabled ? "ACTIVE" : "observe";
+  const promote = policy.autoPromoteEnabled ? "ACTIVE" : "observe";
+  return `[${policy.track}] auto-brake ${brake} (>= ${policy.brakeMinFailures} failing & >= ${Math.round(policy.brakeFailureRate * 100)}%`
+    + `${policy.brakeFounderSingleFailure ? ", any founder failure" : ""}), auto-promote ${promote}`
+    + ` (founder ${policy.founderMinHealthy} healthy/${hours(policy.founderMinSoakMs)}, friends ${policy.friendsMinHealthy} healthy/${hours(policy.friendsMinSoakMs)})`;
+}
+
+function stageLine(stage) {
+  const versions = `${stage.sourceVersion ?? "-"} -> ${stage.targetVersion ?? "-"}`;
+  const detail = stage.blockers.length ? ` [${stage.blockers.join(", ")}]` : "";
+  return `${stage.fromRing} -> ${stage.toRing}: ${stage.status} (${versions}; ${stage.healthy}/${stage.minHealthy} healthy, ${stage.failing} failing)${detail}`;
+}
+
+function countsLine(counts) {
+  return `${counts.healthy} healthy, ${counts.rolledBack} rolled back, ${counts.failed} failed (${counts.machines} machines)`;
+}
+
+function printHealth(data) {
+  console.log(`Update Health (app: ${data.appId}, track: ${data.track})`);
+  console.log(`  ${policyLine(data.policy)}`);
+  if (!data.versions?.length) console.log("  (no versions pinned on this track)");
+  for (const version of data.versions ?? []) {
+    console.log("");
+    console.log(`${version.version}: ${countsLine(version.total)}`);
+    for (const [ring, counts] of Object.entries(version.byRing ?? {})) console.log(`  ring ${ring.padEnd(10)} ${countsLine(counts)}`);
+    for (const [platform, counts] of Object.entries(version.byPlatform ?? {})) console.log(`  ${platform.padEnd(15)} ${countsLine(counts)}`);
+    if (version.topFailureReasons?.length) {
+      console.log(`  top failures: ${version.topFailureReasons.map((r) => `${r.reason} (${r.machines})`).join(", ")}`);
+    }
+    for (const brake of version.brakes ?? []) {
+      if (brake.status !== "ok") console.log(`  brake ${brake.platform}: ${brake.status}${brake.reason ? ` — ${brake.reason}` : ""}`);
+    }
+  }
+  console.log("");
+  console.log("Promotion readiness:");
+  for (const stage of data.promotions ?? []) console.log(`  ${stageLine(stage)}`);
+}
+
 function printStatus(data) {
   console.log(`Rollout Rings Status (app: ${data.appId})`);
   console.log("");
@@ -368,6 +479,19 @@ function printStatus(data) {
     }
   }
   console.log("");
+  console.log("Rollout Policy:");
+  for (const policy of data.rolloutPolicies ?? []) console.log(`  ${policyLine(policy)}`);
+  if (!data.rolloutPolicies?.length) console.log("  (server has no rollout policy yet)");
+  const brakes = data.autoBrakes ?? [];
+  if (brakes.length) {
+    console.log("");
+    console.log("Auto-Brake Alerts:");
+    for (const brake of brakes) {
+      const stillRevoked = (data.revokedReleases ?? []).some((rev) => rev.version === brake.version && (rev.platform === brake.platform || rev.platform === "*"));
+      console.log(`  [${brake.track}] ${brake.version} (${brake.platform}) — ${brake.reason}${stillRevoked ? "" : " (unrevoked by owner)"}`);
+    }
+  }
+  console.log("");
   console.log(`Pinned Tags (${data.pinnedTags?.length ?? 0}): ${(data.pinnedTags ?? []).join(", ") || "(none)"}`);
 }
 
@@ -375,6 +499,38 @@ const COMMANDS = {
   status: async ({ call, appId }) => {
     const data = await call("GET", `/updates/admin/status?appId=${encodeURIComponent(appId)}`);
     return { data, print: () => printStatus(data) };
+  },
+  health: async ({ call, appId, args, flags }) => {
+    const [version] = args;
+    const track = flags.track ?? "beta";
+    const query = `appId=${encodeURIComponent(appId)}&track=${encodeURIComponent(track)}${version ? `&version=${encodeURIComponent(version)}` : ""}`;
+    const data = await call("GET", `/updates/admin/health?${query}`);
+    return { data, print: () => printHealth(data) };
+  },
+  policy: async ({ call, appId, flags }) => {
+    const track = flags.track ?? "beta";
+    const patch = buildPolicyPatch(flags);
+    const data = Object.keys(patch).length
+      ? await call("POST", "/updates/admin/policy", { appId, track, ...patch })
+      : await call("GET", `/updates/admin/policy?appId=${encodeURIComponent(appId)}&track=${encodeURIComponent(track)}`);
+    return {
+      data,
+      print: () => console.log(`${Object.keys(patch).length ? "Updated" : "Current"} rollout policy (${appId}): ${policyLine(data.policy)}`),
+    };
+  },
+  evaluate: async ({ call, appId, flags }) => {
+    const track = flags.track ?? "beta";
+    const data = await call("POST", "/updates/admin/evaluate-rollouts", { appId, track, dryRun: !flags.apply });
+    return {
+      data,
+      print: () => {
+        console.log(`${data.dryRun ? "Dry run" : "Evaluated"} (${appId}): ${policyLine(data.policy)}`);
+        const brakes = (data.brakes ?? []).filter((brake) => brake.status !== "ok");
+        if (!brakes.length) console.log("  auto-brake: nothing over the thresholds");
+        for (const brake of brakes) console.log(`  brake ${brake.version} (${brake.platform}): ${brake.status}${brake.reason ? ` — ${brake.reason}` : ""}`);
+        for (const stage of data.promotions ?? []) console.log(`  ${stageLine(stage)}`);
+      },
+    };
   },
   "pinned-tags": async ({ call, appId }) => {
     const data = await call("GET", `/updates/admin/pinned-tags?appId=${encodeURIComponent(appId)}`);

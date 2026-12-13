@@ -520,8 +520,14 @@ account (so retries dedupe):
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
   `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
   one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
-  it moved a pin. One event per action, key and minute; never versions in free
-  text, URLs, emails or notes.
+  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  auto_brake`) when the Traffic Cop auto-brake revokes a version on one
+  platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
+  staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event
+  per action, key and minute; never versions in free text, URLs, emails or
+  notes. The auto-brake is also a Sentry warning
+  (`updates.auto_brake_triggered`: track, platform, version, failing and total
+  machine counts) and auto-promotion a log line (`updates.auto_promoted`).
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).

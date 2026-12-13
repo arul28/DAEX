@@ -627,6 +627,11 @@ import {
   runNativeUpdateInstall,
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
+import {
+  collectLaunchHealthReports,
+  createFileSentKeysStore,
+  createUpdateHealthReporter,
+} from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
@@ -3192,6 +3197,11 @@ app.whenReady().then(async () => {
     if (reveal) reveal();
   });
   let layerHealthyReported = false;
+  // Settles once the renderer reports a healthy boot (update health check-ins wait on it).
+  let markLayerHealthySeen: () => void = () => {};
+  const layerHealthySeen = new Promise<void>((resolve) => {
+    markLayerHealthySeen = resolve;
+  });
   const trustedLayerHealthyHandle = createTrustedIpcHandle(getMachineMainLogger());
   trustedLayerHealthyHandle(IPC.layerHealthy, () => {
     if (!layerHealthyReported) {
@@ -3204,6 +3214,7 @@ app.whenReady().then(async () => {
         throw new Error("Failed to persist boot health marker");
       }
       layerHealthyReported = true;
+      markLayerHealthySeen();
       if (desktopCrashReferee) {
         const refereeForGc = desktopCrashReferee;
         setTimeout(() => {
@@ -5705,6 +5716,44 @@ app.whenReady().then(async () => {
       .finally(() => {
         localRuntimePool.endUpdateWindow("post_update_transaction");
       });
+  }
+
+  // Update health check-ins (`updateHealthReporter.ts`): once this launch's
+  // boot is healthy and its update transaction has finished, tell Traffic Cop
+  // how the running version went, plus any recent crash rollback or install
+  // that did not land. One send per version and outcome; signed out, offline
+  // or a development build sends nothing. Never waits on startup.
+  if (app.isPackaged && hasUpdateFeed) {
+    const healthReporter = createUpdateHealthReporter({
+      store: createFileSentKeysStore(path.join(app.getPath("userData"), "update-health-reports.json")),
+      getBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+      getAuth: getTrafficCopAuthContext,
+      logger: updateLogger,
+    });
+    void Promise.all([layerHealthySeen, postUpdateTransactionDone ?? Promise.resolve()])
+      .then(() => new Promise<void>((resolve) => {
+        setTimeout(resolve, DEFERRED_LAUNCH_JOBS_DELAY_MS).unref?.();
+      }))
+      .then(async () => {
+        const snapshot = autoUpdateService.getSnapshot();
+        let quarantined: readonly { version: string; quarantinedAtMs: number }[] = [];
+        try {
+          quarantined = desktopCrashReferee?.crashReferee.readState().quarantinedVersions ?? [];
+        } catch {
+          // An unreadable referee state reports no rollbacks; the running version still checks in.
+        }
+        const reports = collectLaunchHealthReports({
+          runningVersion: runningAppVersion,
+          shellVersion: runningShellVersion,
+          layerApplied: runningLayerApplied,
+          transaction: snapshot.updateTransaction ?? null,
+          lastInstallFailed: snapshot.lastInstallFailed,
+          quarantined,
+          now: Date.now(),
+        });
+        for (const report of reports) await healthReporter.report(report);
+      })
+      .catch(() => undefined);
   }
 
   // Only the in-process runtime reaches this (see __ADE_IN_PROCESS_PROJECT_RUNTIME__);

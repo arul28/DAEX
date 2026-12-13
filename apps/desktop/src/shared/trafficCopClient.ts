@@ -346,6 +346,53 @@ export async function setTrafficCopAccountTrack(args: {
   return { ok: true, track: savedTrack, updatedAt };
 }
 
+export type TrafficCopUpdateHealthReport = {
+  version: string;
+  track: UpdateTrack;
+  outcome: "healthy" | "rolled_back" | "failed";
+  updateKind?: "full" | "layer_fast" | "layer_renderer_only";
+  /** Closed slug (`UPDATE_FAILURE_REASONS` on the server); never a message or path. */
+  failureReason?: string | null;
+  shellVersion?: string | null;
+};
+
+/**
+ * `POST /updates/health`: this machine's check-in on the update it runs.
+ * Needs the account token and the machine key (the server derives the
+ * machine hash and ring itself). Resolves with the HTTP status; throws only
+ * on a network error or timeout.
+ */
+export async function reportTrafficCopUpdateHealth(args: {
+  baseUrl: string;
+  accessToken: string;
+  machineKey: string;
+  report: TrafficCopUpdateHealthReport;
+  platform?: TrafficCopPlatform;
+  appId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; status: number }> {
+  const base = normalizeTrafficCopBaseUrl(args.baseUrl);
+  if (!base) throw new Error("traffic_cop_no_base_url");
+  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/health`, {
+    method: "POST",
+    headers: buildTrafficCopHeaders(
+      { accessToken: args.accessToken, machineKey: args.machineKey },
+      { accept: "application/json", "content-type": "application/json" },
+    ),
+    body: JSON.stringify({
+      appId: args.appId?.trim() || TRAFFIC_COP_APP_ID,
+      platform: args.platform ?? trafficCopPlatformSlug(),
+      ...args.report,
+    }),
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
+  });
+  await response.body?.cancel().catch(() => undefined);
+  return { ok: response.ok, status: response.status };
+}
+
 export type TrafficCopManifestFetchResult =
   | { kind: "ok"; body: unknown; version: string | null; ring: string | null; source: string | null }
   | { kind: "revoked"; version: string | null; reason: string | null }

@@ -44,6 +44,14 @@ export async function daexLegacyHeartbeatTrack(
   return legacyBeta != null ? "beta" : null;
 }
 
+/** Health check-ins count only the account's own registered machines (`machines`). */
+export async function daexMachineRegistered(db: D1Database, userId: string, machineKey: string): Promise<boolean> {
+  const row = await db.prepare(
+    "select 1 as found from machines where user_id = ? and machine_key = ? limit 1",
+  ).bind(userId, machineKey).first<{ found: number }>();
+  return row != null;
+}
+
 export function daexUpdatesOptions(
   env: Pick<UpdatesEnv, "DB" | "CLERK_SECRET_KEY"> & {
     POSTHOG_PROJECT_TOKEN?: string;
@@ -57,6 +65,7 @@ export function daexUpdatesOptions(
     resolveUpstreamReleaseBaseUrl: daexUpstreamReleaseBaseUrl,
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
+    verifyMachine: (userId, machineKey) => daexMachineRegistered(env.DB, userId, machineKey),
     onFailure: (event, meta) => reportCloudFailure(event, meta, "updates"),
     onControlEvent: (userId: string | null, event: UpdateControlEvent, key: string, now: number) =>
       captureUpdateControl(env, waitUntil, userId, event, key, now),

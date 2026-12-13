@@ -31,6 +31,14 @@ import {
 } from "./rolloutRings";
 import { setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
 import {
+  getRolloutPolicy,
+  listAutoBrakes,
+  listRolloutPolicies,
+  parseRolloutPolicyPatch,
+  setRolloutPolicy,
+} from "./healthReports";
+import { buildHealthReport, evaluateRollouts } from "./rolloutGuard";
+import {
   ALL_PLATFORMS,
   ALL_RINGS,
   ALL_TRACKS,
@@ -374,6 +382,26 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     return json({ ok: true, halt });
   },
 
+  // Owner switches and thresholds for auto-brake and auto-promotion. Both
+  // start off (observe-only) until set here.
+  policy: async ({ env, appId, body, now }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const patch = parseRolloutPolicyPatch(body);
+    const policy = await setRolloutPolicy(env.DB, { appId, track, patch, now });
+    return json({ ok: true, policy });
+  },
+
+  // One evaluation pass now. Dry run unless `dryRun: false`; even then each
+  // part acts only when its policy switch is on.
+  "evaluate-rollouts": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return fail("bad_request", "dryRun must be a boolean.", 400);
+    const evaluation = await evaluateRollouts(env.DB, { appId, track, dryRun: body.dryRun !== false, now, hooks: options });
+    return json({ ok: true, ...evaluation });
+  },
+
   resume: async ({ env, appId, body, now, options }) => {
     const track = normalizeHaltTrackScope(body.track, ALL_TRACKS);
     if (!track) return fail("bad_request", "track must be 'stable', 'beta', or '*'.", 400);
@@ -405,15 +433,42 @@ async function dispatchAdmin(
     return json({ ok: true, ...summary });
   }
 
+  if (action === "health") {
+    if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
+    const appId = normalizeAppId(url.searchParams.get("appId"));
+    if (!appId) return fail("bad_request", "Invalid appId.", 400);
+    const track = normalizeTrack(url.searchParams.get("track") ?? "beta");
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const rawVersion = url.searchParams.get("version");
+    const version = rawVersion ? normalizeVersion(rawVersion) : null;
+    if (rawVersion && !version) return fail("bad_request", "Invalid version.", 400);
+    const report = await buildHealthReport(env.DB, { appId, track, version, now: options.now ?? Date.now() });
+    return json({ ok: true, ...report });
+  }
+
+  if (action === "policy" && request.method === "GET") {
+    const appId = normalizeAppId(url.searchParams.get("appId"));
+    if (!appId) return fail("bad_request", "Invalid appId.", 400);
+    const rawTrack = url.searchParams.get("track");
+    if (rawTrack) {
+      const track = normalizeTrack(rawTrack);
+      if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+      return json({ ok: true, policy: await getRolloutPolicy(env.DB, appId, track) });
+    }
+    return json({ ok: true, policies: await listRolloutPolicies(env.DB, appId) });
+  }
+
   if (action === "status") {
     if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
     const appId = normalizeAppId(url.searchParams.get("appId"));
     if (!appId) return fail("bad_request", "Invalid appId.", 400);
-    const [rings, assignments, halts, revokedReleases] = await Promise.all([
+    const [rings, assignments, halts, revokedReleases, rolloutPolicies, autoBrakes] = await Promise.all([
       listUpdateRings(env.DB, appId),
       listAccountRingAssignments(env.DB, appId),
       listRolloutHalts(env.DB, appId),
       listRevokedReleases(env.DB, appId),
+      listRolloutPolicies(env.DB, appId),
+      listAutoBrakes(env.DB, appId),
     ]);
     const pinned = summarizePinnedVersions(rings);
     return json({
@@ -423,6 +478,8 @@ async function dispatchAdmin(
       assignments,
       halts,
       revokedReleases,
+      rolloutPolicies,
+      autoBrakes,
       pinnedTags: pinned.tags,
       pinnedVersions: pinned.versions,
     });

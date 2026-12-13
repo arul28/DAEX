@@ -405,7 +405,9 @@ export type UpdateControlTelemetryAction =
   | "rollout_halted"
   | "rollout_resumed"
   | "layer_offer_set"
-  | "layer_offer_cleared";
+  | "layer_offer_cleared"
+  | "auto_brake_triggered"
+  | "auto_promoted";
 
 export type UpdateControlTelemetryEvent = {
   action: UpdateControlTelemetryAction;

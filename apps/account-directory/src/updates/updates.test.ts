@@ -21,6 +21,7 @@ import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
+import { runUpdateRolloutCron } from "./rolloutGuard";
 import { setAccountUpdateTrack } from "./rolloutRings";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -40,7 +41,7 @@ function makeHarness() {
     WEB_CLIENT_ORIGIN: "https://app.daex.dev",
   };
 
-  async function admin(method: "GET" | "POST", path: string, body?: unknown, token = OWNER_TOKEN) {
+  async function admin(method: "GET" | "POST", path: string, body?: unknown, token = OWNER_TOKEN, now = NOW) {
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -51,7 +52,7 @@ function makeHarness() {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
       env,
-      daexUpdatesOptions(env, { now: NOW }),
+      daexUpdatesOptions(env, { now }),
     );
   }
 
@@ -1097,5 +1098,192 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", cloudComp.instance_id, NOW);
     await h.DB.batch(closedComputerStatements({ DB: h.DB } as unknown as CloudEnv, cloudComp, { who: "user", reason: "deleted", events: null }, NOW + 1000));
     expect(h.rows("select * from cloud_computer_update_meta where instance_id = ?", cloudComp.instance_id)).toEqual([]);
+  });
+});
+
+describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", () => {
+  const HOUR = 60 * 60_000;
+
+  function registerMachines(h: ReturnType<typeof makeHarness>, userId: string, keys: readonly string[]) {
+    for (const key of keys) h.exec("insert into machines (user_id, machine_key, created_at) values (?, ?, ?)", userId, key, NOW);
+  }
+
+  async function checkIn(
+    h: ReturnType<typeof makeHarness>,
+    userId: string | null,
+    machineKey: string | null,
+    body: Record<string, unknown>,
+    now = NOW,
+  ) {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (userId) headers.authorization = `Bearer ${await mintToken({ sub: userId, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID })}`;
+    if (machineKey) headers["x-ade-machine-key"] = machineKey;
+    return handleUpdatesRequest(
+      new Request("https://account.ade-app.dev/updates/health", { method: "POST", headers, body: JSON.stringify(body) }),
+      h.env,
+      daexUpdatesOptions(h.env, { now }),
+    );
+  }
+
+  type BrakeRow = { platform: string; status: string; failing: number; machines: number; reason: string | null };
+  async function health(h: ReturnType<typeof makeHarness>, version: string, now = NOW) {
+    const res = await h.admin("GET", `/updates/admin/health?track=beta&version=${version}`, undefined, OWNER_TOKEN, now);
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      versions: { total: { healthy: number; rolledBack: number; failed: number; machines: number }; brakes: BrakeRow[]; topFailureReasons: { reason: string }[] }[];
+    };
+  }
+  const revocations = async (h: ReturnType<typeof makeHarness>) =>
+    ((await (await h.admin("GET", "/updates/admin/status")).json()) as { revokedReleases: { version: string; platform: string; reason: string }[] }).revokedReleases;
+
+  it("dedupes check-ins per machine with sticky failures, and auto-brakes only when enabled, once, respecting a manual unrevoke", async () => {
+    const h = makeHarness();
+    const V = "1.2.170-beta.1";
+    const report = (key: string, outcome: string, extra: Record<string, unknown> = {}) =>
+      checkIn(h, REGULAR, key, { track: "beta", version: V, platform: "darwin", outcome, ...extra });
+    registerMachines(h, REGULAR, ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"]);
+
+    // Same sign-in as /updates/policy, plus a registered machine key; bad fields are refused.
+    expect((await checkIn(h, null, "m1", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(401);
+    expect((await checkIn(h, REGULAR, null, { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, REGULAR, "not-registered", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(403);
+    expect((await report("m1", "exploded")).status).toBe(400);
+    expect((await checkIn(h, REGULAR, "m1", { track: "beta", version: V, platform: "*", outcome: "failed" })).status).toBe(400);
+    expect(h.rows("select * from update_health_reports")).toHaveLength(0);
+
+    // A crash-looping machine counts once, and a later healthy check-in never hides its failure.
+    for (let i = 0; i < 10; i += 1) expect((await report("m1", "failed", { failureReason: "/Users/someone/secret path" })).status).toBe(200);
+    const sticky = await report("m1", "healthy");
+    expect(await sticky.json()).toEqual({ ok: true, outcome: "failed" });
+    expect(h.rows("select outcome, recovered, failure_reason, machine_hash from update_health_reports")).toEqual([
+      expect.objectContaining({ outcome: "failed", recovered: 1, failure_reason: "other" }),
+    ]);
+    expect(String(h.rows("select machine_hash from update_health_reports")[0]?.machine_hash)).not.toContain("m1");
+    let view = await health(h, V);
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 0, failed: 1, machines: 1 });
+    expect(view.versions[0]?.brakes).toEqual([expect.objectContaining({ platform: "darwin", status: "ok", failing: 1 })]);
+
+    // Healthy first, rolled back later (a delayed quarantine): the failure wins. Observe-only: would trip, writes nothing.
+    await report("m2", "healthy");
+    await report("m2", "rolled_back", { failureReason: "crash_loop" });
+    view = await health(h, V);
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 1, failed: 1, machines: 2 });
+    expect(view.versions[0]?.brakes[0]).toMatchObject({ status: "would_trip", reason: "auto_brake:2/2_failed_on_darwin" });
+    expect(await revocations(h)).toEqual([]);
+    expect(h.rows("select * from update_auto_brakes")).toEqual([]);
+
+    // Brake on: the next failing check-in revokes the version on that platform only.
+    const policySet = await h.admin("POST", "/updates/admin/policy", { track: "beta", autoBrakeEnabled: true });
+    expect(await policySet.json()).toMatchObject({ policy: { autoBrakeEnabled: true, autoPromoteEnabled: false, brakeMinFailures: 2 } });
+    await report("m3", "failed", { failureReason: "transaction_health" });
+    expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin", reason: "auto_brake:3/3_failed_on_darwin" })]);
+    expect((await h.authed(REGULAR, "GET", "/updates/policy?platform=win32")).status).toBe(200);
+
+    // Idempotent: more failures from machines already counted change nothing.
+    await report("m3", "failed");
+    await report("m1", "failed");
+    expect(h.rows("select failed_count, reason from update_auto_brakes")).toEqual([{ failed_count: 3, reason: "auto_brake:3/3_failed_on_darwin" }]);
+    expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("braked");
+
+    // The owner unrevokes: the brake holds off until a NEW machine fails.
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "darwin" });
+    await report("m1", "failed");
+    for (const key of ["m5", "m6", "m7", "m8", "m9", "m10"]) await report(key, "healthy");
+    expect(await revocations(h)).toEqual([]);
+    expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("held_by_owner");
+    await report("m4", "failed");
+    expect(await revocations(h)).toEqual([expect.objectContaining({ platform: "darwin", reason: "auto_brake:4/10_failed_on_darwin" })]);
+
+    // Check-ins past 30 days are pruned by the cron (minute 23).
+    const later = NOW + 31 * 24 * HOUR + 23 * 60_000;
+    expect((await runUpdateRolloutCron(h.DB, later)).pruned).toBe(10);
+    expect(h.rows("select * from update_health_reports")).toEqual([]);
+  });
+
+  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards and never with a layer offer", async () => {
+    const h = makeHarness();
+    const OLD = "1.2.170-beta.1";
+    const NEW = "1.2.171-beta.1";
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    registerMachines(h, FOUNDER, ["f1", "f2"]);
+    registerMachines(h, FRIEND, ["fr1", "fr2", "fr3", "fr4", "fr5"]);
+    registerMachines(h, REGULAR, ["r1"]);
+    const pin = (ringName: string, version: string, layerOffer?: unknown) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName,
+      targetVersion: version,
+      platforms: [
+        { platform: "darwin", manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX.zip\n` },
+        { platform: "win32", manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX.exe\n` },
+      ],
+      ...(layerOffer ? { layerOffer } : {}),
+    });
+    expect((await pin("founder", NEW, {
+      releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${NEW}/layer-release.json`,
+      signatureUrl: `https://github.com/arul28/DAEX/releases/download/v${NEW}/layer-release.json.sig`,
+      version: NEW,
+      tag: `v${NEW}`,
+      seq: 1002171001,
+      shellCompat: { minShellVersion: OLD },
+      kind: "renderer_only",
+    })).status).toBe(200);
+    expect((await pin("friends", OLD)).status).toBe(200);
+    expect((await pin("default", OLD)).status).toBe(200);
+    for (const key of ["f1", "f2"]) await checkIn(h, FOUNDER, key, { track: "beta", version: NEW, platform: "darwin", outcome: "healthy" });
+
+    type Stage = { fromRing: string; toRing: string; status: string; blockers: string[] };
+    const evaluate = async (now: number, dryRun = true) => {
+      const res = await h.admin("POST", "/updates/admin/evaluate-rollouts", { track: "beta", dryRun }, OWNER_TOKEN, now);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { promotions: Stage[] }).promotions;
+    };
+    const ringVersions = (ring: string) => h.rows("select target_version, layer_offer_json from update_rings where track = 'beta' and ring_name = ?", ring);
+
+    // Soaking, then ready; observe-only never moves a pin even when asked to apply.
+    expect((await evaluate(NOW + HOUR))[0]).toMatchObject({ status: "blocked", blockers: ["soaking"] });
+    expect((await evaluate(NOW + HOUR))[1]).toMatchObject({ status: "blocked", blockers: expect.arrayContaining(["not_newer"]) });
+    expect((await evaluate(NOW + 3 * HOUR, false))[0]).toMatchObject({ status: "ready_to_promote", blockers: [] });
+    expect(ringVersions("friends").every((row) => row.target_version === OLD)).toBe(true);
+
+    // Halts and revocations block it.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "friends", reason: "hold" });
+    expect((await evaluate(NOW + 3 * HOUR))[0]?.blockers).toContain("halted");
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "friends" });
+    await h.admin("POST", "/updates/admin/revoke", { version: NEW, platform: "win32", reason: "bad installer" });
+    expect((await evaluate(NOW + 3 * HOUR))[0]?.blockers).toContain("revoked");
+    await h.admin("POST", "/updates/admin/unrevoke", { version: NEW, platform: "win32" });
+
+    // On: founder -> friends moves every platform, drops the layer offer, and the second stage starts its own soak.
+    await h.admin("POST", "/updates/admin/policy", { track: "beta", autoPromoteEnabled: true });
+    const first = await evaluate(NOW + 3 * HOUR, false);
+    expect(first[0]).toMatchObject({ status: "promoted" });
+    expect(first[1]).toMatchObject({ status: "blocked", blockers: expect.arrayContaining(["soaking", "not_enough_healthy"]) });
+    expect(ringVersions("friends")).toEqual([
+      { target_version: NEW, layer_offer_json: null },
+      { target_version: NEW, layer_offer_json: null },
+    ]);
+
+    // friends -> default once five friends machines are healthy and six hours have passed; default never gets a layer offer.
+    for (const key of ["fr1", "fr2", "fr3", "fr4", "fr5"]) await checkIn(h, FRIEND, key, { track: "beta", version: NEW, platform: "win32", outcome: "healthy" });
+    const second = await runUpdateRolloutCron(h.DB, NOW + 10 * HOUR + 3 * 60_000);
+    expect(second.evaluated).toBe(1);
+    expect(ringVersions("default")).toEqual([
+      { target_version: NEW, layer_offer_json: null },
+      { target_version: NEW, layer_offer_json: null },
+    ]);
+
+    // Never backwards: an older founder pin is not newer than friends.
+    expect((await pin("founder", OLD)).status).toBe(200);
+    expect((await evaluate(NOW + 20 * HOUR))[0]?.blockers).toContain("not_newer");
+
+    // One failing machine anywhere blocks the version, even with enough healthy founders.
+    const NEXT = "1.2.172-beta.1";
+    expect((await pin("founder", NEXT)).status).toBe(200);
+    for (const key of ["f1", "f2"]) await checkIn(h, FOUNDER, key, { track: "beta", version: NEXT, platform: "darwin", outcome: "healthy" });
+    await checkIn(h, REGULAR, "r1", { track: "beta", version: NEXT, platform: "darwin", outcome: "rolled_back", failureReason: "layer_quarantined" });
+    const blocked = await evaluate(NOW + 30 * HOUR, false);
+    expect(blocked[0]).toMatchObject({ status: "blocked", blockers: ["failures_reported"] });
+    expect(ringVersions("friends").every((row) => row.target_version === NEW)).toBe(true);
   });
 });
