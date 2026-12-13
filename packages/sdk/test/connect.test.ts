@@ -11,6 +11,7 @@ import {
   type CodexCredential,
   type ConnectStorage,
 } from "../src/connect/index.js";
+import { createConnectClient } from "../src/connect/browser.js";
 
 // Only process boundaries are faked: OpenAI over `fetch`, and Cursor's SDK
 // package (handed in with `provideCursorSdk`). Vault, handler and AI code run real.
@@ -232,5 +233,63 @@ describe("connect handler: a browser cannot act with the server's authority or f
     expect(stolen!.status).toBe(400);
     expect(((await stolen!.json()) as { error: { code: string } }).error.code).toBe("sign_in_failed");
     expect(await vault.load("mallory", "codex")).toBeNull();
+  });
+});
+
+describe("connect browser sign-in cancellation", () => {
+  it("cancels ChatGPT while waiting for the pasted callback", async () => {
+    let announcePrompt: () => void = () => undefined;
+    const prompting = new Promise<void>((resolve) => {
+      announcePrompt = resolve;
+    });
+    let closed = false;
+    const client = createConnectClient({
+      fetch: async () => Response.json({ signInId: "attempt", url: "https://auth.openai.com/authorize" }),
+    });
+    const abort = new AbortController();
+    const signingIn = client.signIn("codex", {
+      signal: abort.signal,
+      open: () => ({ close: () => { closed = true; } }),
+      askForRedirectUrl: () => {
+        announcePrompt();
+        return new Promise<string>(() => undefined);
+      },
+    });
+    await prompting;
+    abort.abort();
+    await expect(signingIn).rejects.toMatchObject({ code: "sign_in_cancelled" });
+    expect(closed).toBe(true);
+  });
+
+  it("cancels an in-flight Cursor status request", async () => {
+    let announceStatus: () => void = () => undefined;
+    const polling = new Promise<void>((resolve) => {
+      announceStatus = resolve;
+    });
+    let statusAborted = false;
+    const client = createConnectClient({
+      fetch: async (url, init) => {
+        if (String(url).endsWith("/cursor/start")) {
+          return Response.json({ signInId: "attempt", url: "https://cursor.com/sign-in" });
+        }
+        announceStatus();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              statusAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    const abort = new AbortController();
+    const signingIn = client.signIn("cursor", { signal: abort.signal, open: () => null, pollMs: 0 });
+    await polling;
+    abort.abort();
+    await expect(signingIn).rejects.toMatchObject({ code: "sign_in_cancelled" });
+    expect(statusAborted).toBe(true);
   });
 });
