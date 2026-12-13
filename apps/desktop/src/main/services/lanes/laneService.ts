@@ -2737,6 +2737,7 @@ export function createLaneService({
    */
   let laneListEpoch = 0;
   const rebaseRuns = new Map<string, RebaseRun>();
+  const rebasePreRemoteHeadByRun = new Map<string, Map<string, string | null>>();
   const autoLaneIdentityInFlight = new Set<string>();
 
   const invalidateLaneListCache = (): void => {
@@ -8836,6 +8837,12 @@ export function createLaneService({
       };
 
       rebaseRuns.set(runId, run);
+      const preRemoteHeadByLane = new Map<string, string | null>();
+      rebasePreRemoteHeadByRun.set(runId, preRemoteHeadByLane);
+      if (rebasePreRemoteHeadByRun.size > 64) {
+        const oldestKey = rebasePreRemoteHeadByRun.keys().next().value;
+        if (oldestKey && oldestKey !== runId) rebasePreRemoteHeadByRun.delete(oldestKey);
+      }
       emitRunLog({ runId, laneId: null, message: `Starting rebase onto ${rebaseOnto}` });
       emitRunUpdated(run);
 
@@ -8895,6 +8902,25 @@ export function createLaneService({
 
         run.currentLaneId = lane.id;
         laneItem.preHeadSha = await getHeadSha(lane.worktree_path);
+        const remoteBranchForLease = branchNameFromLaneRef(lane.branch_ref);
+        let preRemoteHeadSha: string | null = null;
+        if (remoteBranchForLease) {
+          const upstreamRes = await runGit(["rev-parse", "--verify", "--quiet", "@{upstream}"], {
+            cwd: lane.worktree_path,
+            timeoutMs: 8_000,
+          }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+          const remoteTrackingRes = upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()
+            ? upstreamRes
+            : await runGit(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${remoteBranchForLease}`], {
+                cwd: lane.worktree_path,
+                timeoutMs: 8_000,
+              }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+          const candidateSha = remoteTrackingRes.exitCode === 0 ? remoteTrackingRes.stdout.trim() : "";
+          if (/^[0-9a-f]{40}$/i.test(candidateSha)) {
+            preRemoteHeadSha = candidateSha;
+          }
+        }
+        preRemoteHeadByLane.set(lane.id, preRemoteHeadSha);
         if (!laneItem.preHeadSha) {
           failRunAtLane(laneItem, lane.id, index, `Unable to resolve HEAD for ${lane.name}`);
           break;
@@ -9066,8 +9092,9 @@ export function createLaneService({
         if (!lane) continue;
 
         const remoteBranchName = branchNameFromLaneRef(lane.branch_ref);
-        const leaseArg = laneItem.preHeadSha && remoteBranchName
-          ? `--force-with-lease=refs/heads/${remoteBranchName}:${laneItem.preHeadSha}`
+        const preRemoteHeadSha = rebasePreRemoteHeadByRun.get(run.runId)?.get(laneId) ?? null;
+        const leaseArg = preRemoteHeadSha && remoteBranchName
+          ? `--force-with-lease=refs/heads/${remoteBranchName}:${preRemoteHeadSha}`
           : "--force-with-lease";
         await runGitPushOrThrow(["push", leaseArg], {
           cwd: lane.worktree_path,

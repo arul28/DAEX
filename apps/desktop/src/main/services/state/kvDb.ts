@@ -593,19 +593,19 @@ const CRR_CONVERSION_BUDGET_MS = 30_000;
  * The conversion is idempotent: a table the last attempt converted is skipped.
  * The attempt after the budget uses the default wait and throws as before.
  */
-async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): Promise<void> {
+async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): Promise<boolean> {
   const deadline = Date.now() + CRR_CONVERSION_BUDGET_MS;
   for (let attempt = 1; Date.now() < deadline; attempt += 1) {
     try {
-      withAttemptBusyTimeout(db, () => ensureCrrTables(db, logger));
+      const clean = withAttemptBusyTimeout(db, () => ensureCrrTables(db, logger));
       if (attempt > 1) logger?.info("db.crr_conversion_settled", { attempt });
-      return;
+      return clean;
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
     }
     await waitForPeerLockRetry();
   }
-  ensureCrrTables(db, logger);
+  return ensureCrrTables(db, logger);
 }
 
 function openRawDatabase(dbPath: string): DatabaseSyncType {
@@ -2547,10 +2547,11 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
   }
 }
 
-function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
+function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
   removeOrphanedCrrMetadata(db, logger);
   removeExcludedCrrMetadata(db, logger);
 
+  let allClean = true;
   const repairTargets = new Set<string>(PHONE_CRITICAL_CRR_TABLES);
   /**
    * Turn one table into a CRR, or repair the triggers of one that already is.
@@ -2574,6 +2575,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       // it would turn a loud failure into a table that silently stops
       // replicating.
       if (!hasCrrRefusedSchema(db, tableName)) throw error;
+      allClean = false;
       logger?.warn("db.crr_conversion_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2617,6 +2619,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       rebuildCrrTableWithBackfill(db, tableName);
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
+        allClean = false;
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           baseRowCount: remainingMismatch.baseRowCount,
@@ -2629,12 +2632,14 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       // A lock is the sibling process, not a failed repair: the caller waits and
       // runs the whole pass again.
       if (isSqliteBusyOrLockedError(error)) throw error;
+      allClean = false;
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   }
+  return allClean;
 }
 
 const LOCAL_SITE_ID_PATTERN = /^[0-9a-f]{32}$/;
@@ -2655,22 +2660,72 @@ function ensureLocalSiteIdFile(dbPath: string): string {
   if (existing) return existing;
 
   const candidate = randomBytes(16).toString("hex");
+  const tmpPath = `${siteIdPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  let published = false;
   try {
-    // Exclusive create prevents concurrent desktop + brain startup from
-    // truncating or overwriting each other's `sync-site-id`.
-    fs.writeFileSync(siteIdPath, candidate, { flag: "wx", mode: 0o600 });
-    return candidate;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    // Write full 32-char site id to a private temp file first, then publish
+    // atomically via `linkSync` so concurrent desktop + brain opens NEVER see
+    // a 0-byte file and NEVER overwrite a winning sibling's site id.
+    fs.writeFileSync(tmpPath, candidate, { mode: 0o600 });
+    try {
+      fs.linkSync(tmpPath, siteIdPath);
+      published = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        // Another process already published `siteIdPath`.
+      } else if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV" || code === "ENOSYS") {
+        try {
+          fs.writeFileSync(siteIdPath, candidate, { flag: "wx", mode: 0o600 });
+          published = true;
+        } catch (wxError) {
+          if ((wxError as NodeJS.ErrnoException)?.code !== "EEXIST") throw wxError;
+        }
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
   }
+  if (published) return candidate;
 
-  // Another process won the exclusive create; wait briefly if it is mid-write.
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const winner = readValidLocalSiteIdFile(siteIdPath);
-    if (winner) return winner;
+  const winner = readValidLocalSiteIdFile(siteIdPath);
+  if (winner) return winner;
+
+  // Existing file is corrupt/empty. Serialize repair via an exclusive lockfile
+  // so two concurrent openers cannot both repair to different site IDs.
+  const lockPath = `${siteIdPath}.repair.lock`;
+  let acquiredLock = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockPath, String(process.pid), { flag: "wx", mode: 0o600 });
+      acquiredLock = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") break;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 5_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      break;
+    }
   }
-  // File exists on disk but is empty/corrupt: repair atomically via temp+rename.
-  writeFileAtomic(siteIdPath, candidate, { mode: 0o600 });
+  if (acquiredLock) {
+    try {
+      const rechecked = readValidLocalSiteIdFile(siteIdPath);
+      if (rechecked) return rechecked;
+      writeFileAtomic(siteIdPath, candidate, { mode: 0o600 });
+      return candidate;
+    } finally {
+      try { fs.unlinkSync(lockPath); } catch { /* best-effort cleanup */ }
+    }
+  }
   return readValidLocalSiteIdFile(siteIdPath) ?? candidate;
 }
 
@@ -5853,7 +5908,46 @@ async function openKvDbOnce(
       }
     };
 
+    const runRecurringDataCleanups = (): void => {
+      const coalesceTableDuplicates = (table: string, partitionBy: string, orderBy: string): void => {
+        try {
+          const hasDup = crrAwareDb.get<{ dup: number }>(`
+            select 1 as dup
+            from ${table}
+            group by ${partitionBy}
+            having count(*) > 1
+            limit 1
+          `);
+          if (!hasDup) return;
+          crrAwareDb.run(`
+            with ranked as (
+              select rowid as rid,
+                     row_number() over (
+                       partition by ${partitionBy}
+                       order by ${orderBy}
+                     ) as rn
+              from ${table}
+            )
+            delete from ${table}
+            where rowid in (select rid from ranked where rn > 1)
+          `);
+        } catch {
+          // Best-effort cleanup; app-layer upsert path also deduplicates.
+        }
+      };
+      coalesceTableDuplicates("lane_linear_issues", "project_id, lane_id", "updated_at desc, id asc");
+      coalesceTableDuplicates("lane_linear_issue_links", "project_id, lane_id, issue_id, role", "updated_at desc, id asc");
+      coalesceTableDuplicates("session_linear_issues", "project_id, session_id, issue_id, role", "updated_at desc, id asc");
+      coalesceTableDuplicates(
+        "lane_branch_profiles",
+        "project_id, lane_id, normalized_branch_ref",
+        "coalesce(last_checked_out_at, updated_at) desc, updated_at desc, id asc",
+      );
+    };
+
     const usedSchemaFastPath = readFastPathEligible();
+    let hasAmbiguousRebuildTables = false;
+    let crrTablesClean = true;
     if (!usedSchemaFastPath) {
       // Resolve interrupted table rebuilds BEFORE migrate(): a rebuild that
       // crashed between drop and rename left the data only in the staging
@@ -5861,6 +5955,7 @@ async function openKvDbOnce(
       // original empty — turning a completable rename into an ambiguous state.
       const rebuildRecovery = recoverInterruptedTableRebuilds(db, logger);
       const ambiguousRebuildTables = new Set(rebuildRecovery.ambiguous);
+      hasAmbiguousRebuildTables = ambiguousRebuildTables.size > 0;
 
       migrate(crrAwareDb, db);
       removeExcludedCrrMetadata(db, logger);
@@ -5939,12 +6034,17 @@ async function openKvDbOnce(
 
       removeLegacyQueueStorage(db, logger);
       retireLaneStacking(db);
+    } else {
+      // Keep recurring duplicate-row data cleanups outside the schema-only
+      // fast-path gate; each is gated by a cheap `HAVING count(*) > 1 LIMIT 1`
+      // pre-check so clean databases skip writes in <0.2 ms.
+      runRecurringDataCleanups();
     }
 
     if (crsqliteLoaded) {
       loadCrsqliteIfAvailable();
       if (!usedSchemaFastPath) {
-        await ensureCrrTablesYielding(db, logger);
+        crrTablesClean = await ensureCrrTablesYielding(db, logger);
       } else {
         // Schema DDL is unchanged, so skip full sqlite_master/trigger scans,
         // but still verify the 7 phone-critical CRR tables against data-only
@@ -5976,7 +6076,7 @@ async function openKvDbOnce(
     }
 
     runStatement(db, "pragma foreign_keys = on");
-    if (!usedSchemaFastPath) {
+    if (!usedSchemaFastPath && !hasAmbiguousRebuildTables && crrTablesClean) {
       stampSchemaFastPath();
     }
   } catch (err) {

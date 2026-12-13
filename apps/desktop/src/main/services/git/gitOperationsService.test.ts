@@ -865,7 +865,7 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
     expect(expectedErrorKind(missingShaErr)).toBe("user");
   });
 
-  it.each(["a/..", "a/../b", "..", "C:foo.txt", ":(top)secret.txt", ":!excluded"])(
+  it.each(["a/..", "a/../b", "..", "C:foo.txt", ":(top)secret.txt", ":!excluded", "./:(glob)**"])(
     "rejects traversal, drive-relative, and pathspec-magic path %s",
     async (badPath) => {
       const { repo } = makeRepoWithWorktrees();

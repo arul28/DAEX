@@ -725,7 +725,7 @@ function bundleIdentityStamp(appPath: string): string | null {
 }
 
 const execFileAsync = promisify(execFile);
-const spotlightRefreshInFlight = new Set<string>();
+const spotlightRefreshInFlight = new Map<string, Promise<string | null>>();
 
 async function bundleSignatureAsync(
   appPath: string,
@@ -820,15 +820,54 @@ async function refreshSpotlightAppPathAsync(bundleId: string, env: NodeJS.Proces
  * `codesign` discovery asynchronously off the event loop so callers never stall
  * for up to 61.5 s on synchronous `mdfind` / `codesign --verify --strict`.
  */
+function ensureSpotlightRefreshAsync(bundleId: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const cached = spotlightAppByBundleId.get(bundleId);
+  if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) {
+    return Promise.resolve(cached.path);
+  }
+  const existing = spotlightRefreshInFlight.get(bundleId);
+  if (existing) return existing;
+  const promise = refreshSpotlightAppPathAsync(bundleId, env).finally(() => {
+    if (spotlightRefreshInFlight.get(bundleId) === promise) {
+      spotlightRefreshInFlight.delete(bundleId);
+    }
+  });
+  spotlightRefreshInFlight.set(bundleId, promise);
+  return promise;
+}
+
+/**
+ * Prime macOS Spotlight + `codesign` discovery off the event loop and return
+ * the discovered app bundle path (or null). Async startup paths can await this
+ * before declaring an installed helper unavailable when the app lives outside
+ * `/Applications` or `~/Applications`.
+ */
+export function warmSpotlightNativeHelperDiscovery(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+  if (platform !== "darwin") return Promise.resolve(null);
+  return ensureSpotlightRefreshAsync(resolveAssociatedAppBundleId(env), env);
+}
+
+// Pre-warm Spotlight discovery asynchronously on macOS when no standard
+// `/Applications` or `~/Applications` bundle is present, so the first helper
+// request succeeds immediately without ever blocking the event loop.
+if (
+  process.platform === "darwin"
+  && !process.env.VITEST
+  && !readInstalledDesktopApp({ platform: "darwin", env: process.env })
+) {
+  const timer = setTimeout(() => {
+    void warmSpotlightNativeHelperDiscovery(process.env, "darwin");
+  }, 0);
+  timer.unref?.();
+}
+
 function spotlightAppPath(bundleId: string, env: NodeJS.ProcessEnv): string | null {
   const cached = spotlightAppByBundleId.get(bundleId);
   if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) return cached.path;
-  if (!spotlightRefreshInFlight.has(bundleId)) {
-    spotlightRefreshInFlight.add(bundleId);
-    void refreshSpotlightAppPathAsync(bundleId, env).finally(() => {
-      spotlightRefreshInFlight.delete(bundleId);
-    });
-  }
+  void ensureSpotlightRefreshAsync(bundleId, env);
   return cached?.path ?? null;
 }
 

@@ -282,6 +282,7 @@ function ensureRelativeRepoPath(relPath: string): string {
   }
   const normalized = path.posix.normalize(raw).replace(/^\.\/+/, "").replace(/\/+$/, "");
   if (!normalized.length || normalized === ".") throw new Error("Path must point to a file");
+  if (normalized.startsWith(":")) throw new Error("Pathspec magic is not allowed");
   if (normalized === ".." || normalized.startsWith("../")) {
     throw new Error("Path escapes lane root");
   }

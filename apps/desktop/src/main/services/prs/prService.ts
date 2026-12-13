@@ -9953,7 +9953,10 @@ export function createPrService({
   const githubStackMerge = createGithubStackMerge({
     githubService,
     // Declared further down; read at call time.
-    githubStackStore: { reconcile: (repo, stackNumber) => githubStackStore.reconcile(repo, stackNumber) },
+    githubStackStore: {
+      reconcile: (repo, stackNumber) => githubStackStore.reconcile(repo, stackNumber),
+      list: (repo) => githubStackStore.list(repo),
+    },
     operationService,
     laneService,
     logger,

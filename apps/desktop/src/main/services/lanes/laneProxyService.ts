@@ -165,7 +165,9 @@ export function createLaneProxyService({
       proxyRes.pipe(res, { end: true });
     });
 
+    let clientClosed = false;
     const abortUpstream = () => {
+      clientClosed = true;
       if (!proxyReq.destroyed) proxyReq.destroy();
     };
     req.on("aborted", abortUpstream);
@@ -174,7 +176,7 @@ export function createLaneProxyService({
     });
 
     proxyReq.on("error", (err) => {
-      if (res.destroyed || req.destroyed) return;
+      if (res.destroyed || clientClosed) return;
       logger.warn("lane_proxy.upstream_error", {
         targetPort,
         error: err.message,
