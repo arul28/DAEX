@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { backgroundPath, dmgDSStore, volumeName } from "./dmg-ds-store.mjs";
 import { retryTransient } from "./release-retry.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -67,48 +68,86 @@ const arch = readFlag("--arch");
 const dmgPath =
   resolveAbsolute(readFlag("--dmg")) ??
   path.join(releaseDir, `DAEX-${version}-${arch || "universal"}.dmg`);
-const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "ade-dmg-stage-"));
 
-await assertPathExists(appPath, "universal ADE.app bundle");
-await fs.mkdir(releaseDir, { recursive: true });
-await fs.rm(dmgPath, { force: true });
-await fs.rm(`${dmgPath}.blockmap`, { force: true });
+const busyRetry = { attempts: 5, delayMs: 10_000, isTransient: /Resource busy/i };
+
+async function addFinderLayout(stagingDir) {
+  const build = path.join(appDir, "build");
+  const background = path.join(stagingDir, backgroundPath);
+  await fs.mkdir(path.dirname(background));
+  await run("tiffutil", [
+    "-cathidpicheck",
+    path.join(build, "dmg-background.png"),
+    path.join(build, "dmg-background@2x.png"),
+    "-out", background,
+  ]);
+  await fs.copyFile(path.join(build, "icon.icns"), path.join(stagingDir, ".VolumeIcon.icns"));
+  await fs.writeFile(path.join(stagingDir, ".DS_Store"), dmgDSStore());
+}
+
+async function markVolumeIcon(image) {
+  // -srcfolder drops the staging directory's custom-icon bit. Set it on the
+  // actual volume without showing it to Finder. Never recursively remove a
+  // mount point, even when attach/detach fails.
+  const mount = await fs.mkdtemp(path.join(os.tmpdir(), "ade-dmg-mount-"));
+  try {
+    await run("hdiutil", ["attach", image, "-noautoopen", "-nobrowse", "-mountpoint", mount]);
+    try {
+      await run("SetFile", ["-a", "C", mount]);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      console.warn("[release:mac] SetFile unavailable, using the default volume icon");
+    }
+  } finally {
+    // An attach can fail after mounting. Only eject our own private path.
+    const [root, parent] = await Promise.all([fs.stat(mount), fs.stat(path.dirname(mount))]);
+    if (root.dev !== parent.dev) {
+      await retryTransient("detach DMG", () => run("hdiutil", ["detach", mount]), {
+        attempts: 4, delayMs: 1_000, isTransient: /busy|in use|couldn't be unmounted/i,
+      }).catch(() => run("hdiutil", ["detach", "-force", mount]));
+    }
+    await fs.rmdir(mount).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+}
+
+await assertPathExists(appPath, "ADE.app bundle");
+await fs.mkdir(path.dirname(dmgPath), { recursive: true });
+const work = await fs.mkdtemp(path.join(os.tmpdir(), "ade-dmg-stage-"));
+const stagingDir = path.join(work, "contents");
+const writable = path.join(work, "writable.dmg");
 
 try {
+  await fs.mkdir(stagingDir);
+  await fs.rm(`${dmgPath}.blockmap`, { force: true });
   const stagedAppPath = path.join(stagingDir, "ADE.app");
   console.log(`[release:mac] Staging DMG app with ditto: ${appPath}`);
   await run("ditto", ["--rsrc", "--extattr", "--acl", appPath, stagedAppPath]);
   await fs.symlink("/Applications", path.join(stagingDir, "Applications"));
   await verifyAppSignature(stagedAppPath, "staged DMG app signature");
 
+  await addFinderLayout(stagingDir);
+
   console.log(`[release:mac] Creating ${arch || "universal"} DMG with hdiutil: ${dmgPath}`);
-  // "Resource busy" is hdiutil racing the copy it was just handed; it clears
-  // within seconds and cost five release jobs a full rebuild before this retry.
-  await retryTransient(
-    `hdiutil create for ${path.basename(dmgPath)}`,
-    async () => {
-      await fs.rm(dmgPath, { force: true });
-      await run("hdiutil", [
-        "create",
-        "-volname",
-        // The mounted disk's shown name only; the app inside stays ADE.app
-        // (docs/brand/desktop-packaging.md). DAEX is BRAND.NAME.
-        "DAEX",
-        "-srcfolder",
-        stagingDir,
-        "-ov",
-        "-format",
-        "UDZO",
-        dmgPath,
-      ]);
-    },
-    { attempts: 5, delayMs: 10_000, isTransient: /Resource busy/i },
-  );
+  // "Resource busy" can occur just after either a large copy or an eject.
+  await retryTransient("hdiutil create", async () => {
+    await fs.rm(writable, { force: true });
+    await run("hdiutil", [
+      "create", "-volname", volumeName, "-fs", "HFS+", "-srcfolder", stagingDir,
+      "-ov", "-format", "UDRW", writable,
+    ]);
+  }, busyRetry);
+  await markVolumeIcon(writable);
+  await retryTransient("hdiutil convert", async () => {
+    await fs.rm(dmgPath, { force: true });
+    await run("hdiutil", ["convert", writable, "-format", "UDZO", "-o", dmgPath]);
+  }, busyRetry);
   // The staged app (signed via ditto --extattr, verified above) is what hdiutil
   // packs, so the dmg's app signature is intact. We deliberately do NOT re-verify
   // by mounting the dmg: codesign --verify on an app inside a read-only mounted
   // dmg returns a false "not signed at all" for the Electron Framework.
   console.log(`[release:mac] ${arch || "universal"} DMG created with intact signature: ${dmgPath}`);
 } finally {
-  await fs.rm(stagingDir, { recursive: true, force: true });
+  await fs.rm(work, { recursive: true, force: true });
 }

@@ -613,6 +613,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
+  // A prompt sent from the Home prompt box, by where it went (a project on this
+  // computer, on another computer, on DAEX Cloud, or a chat with no project).
+  // Never the prompt, its files, the project, the computer, or the model.
+  "prompt_sent",
   // The Work tab's new-chat page (feature "work"): which layout a project's
   // page uses (Focus, prompt on top, prompt at the bottom) and which widget
   // was added to it. Never a project, machine, lane, layout detail, or a
@@ -1072,6 +1076,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
     "tab_browser", "tab_music",
+    // Where a Home prompt went (action "prompt_sent"), prefixed like the others.
+    "dest_local", "dest_remote", "dest_cloud", "dest_personal",
     // Which home widget was added, prefixed for the same reason. Closed to the
     // widget types in `renderer/components/home/homeLayout.ts`: a new widget
     // has to be added here deliberately rather than arriving as free text.

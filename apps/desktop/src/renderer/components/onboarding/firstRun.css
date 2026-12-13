@@ -15,12 +15,12 @@
 .ade-fr-welcome,
 .ade-fr-projects {
   /* .ade-fr-agents reuses the projects card's frame. */
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 74%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 66%, #130d32 14%);
 }
 
 [data-theme="light"] .ade-fr-welcome,
 [data-theme="light"] .ade-fr-projects {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 78%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 85%, transparent);
 }
 
 .ade-glass-primary.ade-fr-cta {
@@ -99,8 +99,11 @@
   background: var(--gate-chip-fill);
 }
 
+/* Set off from the card's content by a rule, the same space on both sides. */
 .ade-fr-foot {
-  margin-top: 18px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--gate-rule);
   display: flex;
   align-items: center;
   gap: 12px;
@@ -153,7 +156,8 @@
   }
 
   .ade-fr-foot {
-    margin-top: 14px;
+    margin-top: 12px;
+    padding-top: 12px;
   }
 }
 
@@ -173,6 +177,18 @@
 }
 
 @keyframes ade-fr-skeleton {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
+  50% { opacity: .45; }
+}
+
+.ade-fr-head > .ade-fr-title:first-child { margin: 0; }
+.ade-fr-sub { overflow-wrap: anywhere; }
+
+@media (max-width: 560px) {
+  .ade-glass-card.ade-fr-projects { padding: 20px 12px 14px; }
+  .ade-fr-foot { gap: 6px; flex-wrap: wrap; justify-content: space-between; }
+  .ade-fr-summary { order: -1; flex-basis: 100%; text-align: center; }
+  .ade-fr-summary:empty { display: none; }
+  .ade-glass-primary.ade-fr-cta { min-width: 0; padding: 0 12px; }
+  .ade-fr-list-head { padding: 6px 8px; height: auto; gap: 6px; }
+  .ade-fr-text-btn { flex-shrink: 0; }
 }

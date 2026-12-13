@@ -1,33 +1,11 @@
-import { useCallback, useState, type CSSProperties } from "react";
+import { useCallback, useState } from "react";
 import { CircleNotch, GithubLogo, Key } from "@phosphor-icons/react";
 import { extractError } from "../../lib/format";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { isImeComposing } from "../../lib/imeComposition";
-import {
-  COLORS,
-  LABEL_STYLE,
-  MONO_FONT,
-  SANS_FONT,
-  cardStyle,
-  fgTint,
-  outlineButton,
-  primaryButton,
-} from "../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
+import "./projectFlow.css";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
-
-const inputStyle: CSSProperties = {
-  height: 36,
-  padding: "0 12px",
-  fontSize: 13,
-  fontFamily: SANS_FONT,
-  color: COLORS.textPrimary,
-  background: fgTint(4),
-  border: `1px solid ${COLORS.border}`,
-  borderRadius: 8,
-  outline: "none",
-  width: "100%",
-  boxSizing: "border-box",
-};
 
 /**
  * Asks for GitHub access when the repository list cannot load: `gh auth
@@ -71,29 +49,10 @@ export function ConnectGithubPrompt({
   }, [onConnected, token]);
 
   return (
-    <div
-      style={cardStyle({
-        padding: 18,
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
-      })}
-    >
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        <span
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            width: 32,
-            height: 32,
-            borderRadius: 8,
-            background:
-              "color-mix(in srgb, var(--color-accent) 15%, transparent)",
-            color: COLORS.accent,
-          }}
-        >
-          <GithubLogo size={18} weight="fill" />
+    <div className="ade-project-form ade-project-connect">
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <span className="ade-project-well">
+          <GithubLogo size={22} weight="fill" aria-hidden />
         </span>
         <div>
           <div
@@ -104,7 +63,7 @@ export function ConnectGithubPrompt({
               color: COLORS.textPrimary,
             }}
           >
-            Connect GitHub to browse your repos
+            Connect GitHub
           </div>
           <div
             style={{
@@ -114,21 +73,23 @@ export function ConnectGithubPrompt({
               marginTop: 2,
             }}
           >
-            Run gh auth login, then retry. You can also paste a personal access token.
+            Run <code>gh auth login</code> and retry, or enter a token below.
           </div>
         </div>
       </div>
 
       <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <span style={{ ...LABEL_STYLE, letterSpacing: "0.08em" }}>
-          PERSONAL ACCESS TOKEN
+        <span className="ade-project-label">
+          Personal access token
         </span>
         <input
           type="password"
+          autoComplete="off"
+          spellCheck={false}
           value={token}
           onChange={(event) => setToken(event.target.value)}
           placeholder="ghp_... or github_pat_..."
-          style={{ ...inputStyle, fontFamily: MONO_FONT, fontSize: 12 }}
+          className="ade-project-input font-mono"
           onKeyDown={(event) => {
             if (isImeComposing(event)) return;
             if (event.key === "Enter" && !pending) {
@@ -151,10 +112,10 @@ export function ConnectGithubPrompt({
         />
       ) : null}
 
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+      <div className="ade-project-actions">
         <button
           type="button"
-          style={outlineButton()}
+          className="kit-btn"
           onClick={onCancel}
           disabled={pending}
         >
@@ -162,7 +123,7 @@ export function ConnectGithubPrompt({
         </button>
         <button
           type="button"
-          style={primaryButton({ minWidth: 130 })}
+          className="kit-btn ade-project-primary"
           onClick={() => {
             void handleSave();
           }}

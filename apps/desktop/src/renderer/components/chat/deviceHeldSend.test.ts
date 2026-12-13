@@ -132,6 +132,22 @@ describe("prepareDeviceHeldForSend", () => {
     saveTempAttachment.mockClear();
     await expect(send(ready.attachments)).resolves.toMatchObject({ attachments: ready.attachments });
     expect(saveTempAttachment).not.toHaveBeenCalled();
+
+    // A draft's first send leaves them alone (its own files follow its machine),
+    // unless the launch asks: files Home handed over go to the chat's machine too.
+    const draftSend = (copySavedElsewhere: boolean) => prepareDeviceHeldForSend({
+      api: { saveTempAttachment } as unknown as AgentChatApi,
+      sessionId: null,
+      pin: CHAT,
+      attachments: box,
+      carriesComments: false,
+      machineRests: false,
+      machineName: "Studio",
+      copySavedElsewhere,
+    });
+    await expect(draftSend(false)).resolves.toMatchObject({ attachments: box });
+    expect(saveTempAttachment).not.toHaveBeenCalled();
+    await expect(draftSend(true)).resolves.toMatchObject({ attachments: ready.attachments });
   });
 
   it("routes held thread comments on a synthetic cloud-saved pin through chatSendReach and reuses the woken pin across comments", async () => {

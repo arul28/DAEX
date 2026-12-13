@@ -4,9 +4,8 @@ import React, {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
 } from "react";
-import { CircleNotch, FolderOpen, Warning } from "@phosphor-icons/react";
+import { CircleNotch, Desktop, FolderOpen, FolderPlus, Warning } from "@phosphor-icons/react";
 import type {
   CreateProjectInput,
   CreateProjectResult,
@@ -15,16 +14,9 @@ import type {
 } from "../../../shared/types";
 import { extractError } from "../../lib/format";
 import { abbreviateHome, arePathsEqual, joinParentAndName } from "../../lib/pathUtils";
-import {
-  COLORS,
-  LABEL_STYLE,
-  MONO_FONT,
-  SANS_FONT,
-  outlineButton,
-  primaryButton,
-  fgTint,
-} from "../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { isImeComposing } from "../../lib/imeComposition";
+import "./projectFlow.css";
 import { Banner } from "../ui/notice";
 
 export type CreateProjectFormProps = {
@@ -65,31 +57,6 @@ function validateName(rawName: string): NameValidation {
     return { ok: false, reason: "Name cannot contain / or \\" };
   return { ok: true };
 }
-
-function formatLocationDisplay(
-  parentDirLoading: boolean,
-  previewPath: string,
-  parentDir: string,
-): string {
-  if (parentDirLoading) return "Finding a default folder…";
-  if (previewPath) return abbreviateHome(previewPath);
-  if (parentDir) return abbreviateHome(parentDir);
-  return "Choose a folder";
-}
-
-const inputStyle: CSSProperties = {
-  height: 40,
-  padding: "0 12px",
-  fontSize: 14,
-  fontFamily: SANS_FONT,
-  color: COLORS.textPrimary,
-  background: fgTint(4),
-  border: `1px solid ${COLORS.border}`,
-  borderRadius: 10,
-  outline: "none",
-  width: "100%",
-  boxSizing: "border-box",
-};
 
 export function CreateProjectForm({
   onCancel,
@@ -145,11 +112,6 @@ export function CreateProjectForm({
   const previewPath = useMemo(
     () => (parentDir && trimmedName ? joinParentAndName(parentDir, trimmedName) : ""),
     [parentDir, trimmedName],
-  );
-  const locationDisplay = formatLocationDisplay(
-    parentDirLoading,
-    previewPath,
-    parentDir,
   );
 
   useEffect(() => {
@@ -239,15 +201,8 @@ export function CreateProjectForm({
   }, [create, onCreated, parentDir, pathExists, trimmedName, unavailableReason, validation.ok]);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 18,
-        width: "100%",
-      }}
-    >
-      <Field label="Name">
+    <div className="ade-project-form">
+      <Field label="Project name">
         <input
           autoFocus
           type="text"
@@ -261,60 +216,37 @@ export function CreateProjectForm({
               void handleSubmit();
             }
           }}
-          style={inputStyle}
+          className="ade-project-input"
           disabled={pending}
           aria-label="Project name"
+          aria-invalid={showNameError && !validation.ok}
         />
         {showNameError && !validation.ok ? (
           <InlineHint tone="danger">{validation.reason}</InlineHint>
-        ) : (
-          <InlineHint tone="muted">This becomes the folder name.</InlineHint>
-        )}
+        ) : null}
       </Field>
 
       {unavailableReason ? (
         <InlineHint tone="danger">{unavailableReason}</InlineHint>
       ) : machineName ? (
-        <InlineHint tone="muted">Creating on {machineName}</InlineHint>
+        <InlineHint tone="muted"><Desktop size={15} weight="duotone" aria-hidden />Creating on {machineName}</InlineHint>
       ) : null}
 
-      <Field label="Location">
+      <Field label="Parent folder">
         <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-          <div
-            title={previewPath || parentDir || "Choose a folder"}
-            style={{
-              ...inputStyle,
-              flex: 1,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "flex-start",
-              textAlign: "left",
-              fontFamily: MONO_FONT,
-              fontSize: 12,
-              color: parentDir ? COLORS.textPrimary : COLORS.textMuted,
-              overflow: "hidden",
-            }}
-          >
-            <span
-              style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {locationDisplay}
-            </span>
-          </div>
+          <input
+            type="text"
+            value={parentDir}
+            onChange={(event) => setParentDir(event.target.value)}
+            placeholder={parentDirLoading ? "Loading…" : "Parent folder"}
+            aria-label="Parent folder"
+            className="ade-project-input min-w-0 flex-1 font-mono"
+            disabled={pending || parentDirLoading}
+          />
           {pickDirectory ? (
             <button
               type="button"
-              style={{
-                ...outlineButton({ minWidth: 108, height: 40 }),
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 6,
-              }}
+              className="kit-btn ade-project-browse"
               disabled={pickerPending || pending}
               onClick={() => {
                 void handleChooseParent();
@@ -323,36 +255,24 @@ export function CreateProjectForm({
               {pickerPending ? (
                 <CircleNotch size={13} weight="bold" className="animate-spin" />
               ) : (
-                <FolderOpen size={14} weight="regular" />
+                <span className="ade-project-well" data-tone="folder"><FolderOpen size={17} weight="duotone" aria-hidden /></span>
               )}
-              Change
+              Browse
             </button>
           ) : null}
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <input
-            type="text"
-            value={parentDir}
-            onChange={(event) => setParentDir(event.target.value)}
-            placeholder={parentDirLoading ? "Loading…" : "Parent folder"}
-            aria-label="Parent folder"
-            style={{
-              ...inputStyle,
-              height: 34,
-              fontFamily: MONO_FONT,
-              fontSize: 12,
-              color: parentDir ? COLORS.textPrimary : COLORS.textMuted,
-            }}
-            disabled={pending || parentDirLoading}
-          />
-          {pathExists ? (
-            <InlineHint tone="danger">A folder already exists at that path</InlineHint>
-          ) : (
-            <InlineHint tone="muted">
-              Default is fine — Change or edit the folder if you want it somewhere else.
-            </InlineHint>
-          )}
-        </div>
+        {pathExists ? (
+          <InlineHint tone="danger">A folder already exists at that path.</InlineHint>
+        ) : (
+          <div className="ade-project-preview">
+            <FolderPlus size={15} weight="duotone" aria-hidden />
+            {previewPath && validation.ok ? (
+              <span className="truncate font-mono" title={previewPath}>{abbreviateHome(previewPath)}</span>
+            ) : (
+              <span>A new folder will use your project name.</span>
+            )}
+          </div>
+        )}
       </Field>
 
       {error ? (
@@ -367,17 +287,10 @@ export function CreateProjectForm({
         />
       ) : null}
 
-      <div
-        style={{
-          display: "flex",
-          gap: 8,
-          justifyContent: "flex-end",
-          marginTop: 4,
-        }}
-      >
+      <div className="ade-project-actions">
         <button
           type="button"
-          style={outlineButton()}
+          className="kit-btn"
           onClick={onCancel}
           disabled={pending}
         >
@@ -385,11 +298,7 @@ export function CreateProjectForm({
         </button>
         <button
           type="button"
-          style={primaryButton({
-            opacity: canSubmit ? 1 : 0.55,
-            cursor: canSubmit ? "pointer" : "not-allowed",
-            minWidth: 108,
-          })}
+          className="kit-btn ade-project-primary"
           onClick={() => {
             void handleSubmit();
           }}
@@ -418,16 +327,7 @@ function Field({
 }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <span
-        style={{
-          ...LABEL_STYLE,
-          letterSpacing: "0.04em",
-          fontSize: 11,
-          color: COLORS.textMuted,
-        }}
-      >
-        {label}
-      </span>
+      <span className="ade-project-label">{label}</span>
       {children}
     </div>
   );

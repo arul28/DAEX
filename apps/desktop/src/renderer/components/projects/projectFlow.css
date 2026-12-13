@@ -1,0 +1,374 @@
+/* Shared by the project views in the palette and standalone copy / publish
+   dialogs. The overlay already blurs the window, so only tint the panel. */
+.ade-project-panel {
+  border: 1px solid color-mix(in srgb, var(--color-fg) 15%, transparent);
+  border-radius: 18px;
+  background:
+    radial-gradient(100% 84% at 0% 0%, rgb(164 140 255 / 11%), transparent 65%),
+    linear-gradient(152deg, color-mix(in srgb, var(--color-fg) 3%, transparent), transparent),
+    color-mix(in srgb, var(--color-popup-bg) 96%, transparent);
+  box-shadow: inset 0 1px rgb(255 255 255 / 15%), 0 32px 90px -24px rgb(6 4 24 / 58%), 0 10px 24px -14px rgb(6 4 24 / 25%);
+}
+
+/* Keep the folder browser on the original material. The project flows and
+   standalone dialogs share one rim, with no second backdrop filter. */
+.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud {
+  --project-ease: cubic-bezier(.16, 1, .3, 1);
+  --project-accent: #c9b8ff;
+  --project-focus: #ac94ff;
+  --project-live: #45db9c;
+  --project-amber: #ffc987;
+  --project-blue: #93ccff;
+  --project-surface: #16141e;
+  --project-inset: rgb(7 5 16 / 47%);
+  --project-edge: color-mix(in srgb, var(--color-fg) 14%, transparent);
+  --project-glint: rgb(255 255 255 / 14%);
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="light"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) {
+  --project-accent: #5233ce;
+  --project-focus: #6d4aff;
+  --project-live: #067657;
+  --project-amber: #995003;
+  --project-blue: #176994;
+  --project-surface: #faf9f7;
+  --project-inset: #fff;
+  --project-glint: rgb(255 255 255 / 92%);
+}
+.ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
+  border-color: var(--project-edge);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--project-surface) 97%, transparent);
+  box-shadow: inset 0 1px var(--project-glint), 0 34px 90px -28px rgb(8 5 27 / 55%), 0 9px 24px -16px rgb(8 5 27 / 36%);
+}
+.ade-project-heading {
+  flex: none;
+  grid-template-columns: 72px minmax(0, 1fr) 72px;
+  align-items: center;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--kit-rule);
+  isolation: isolate;
+}
+.ade-project-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 32px;
+}
+.ade-project-title h2, .ade-dialog-panel.ade-project-panel h2 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+.ade-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+  min-width: 0;
+}
+.ade-project-label {
+  font: 600 13px/1.4 var(--font-sans);
+  letter-spacing: -.012em;
+  color: var(--color-fg);
+}
+.ade-project-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.ade-project-actions .kit-btn {
+  height: 36px;
+  border-radius: 10px;
+  padding-inline: 15px;
+  font-family: var(--font-sans);
+}
+.ade-project-actions .ade-project-primary {
+  min-width: 118px;
+  border-color: transparent;
+  background: #6d4aff;
+  color: white;
+  font-weight: 600;
+  box-shadow: inset 0 1px rgb(255 255 255 / 25%), 0 6px 16px -8px rgb(109 74 255 / 70%);
+}
+.ade-project-actions .ade-project-primary:hover:enabled { background: #6140ea; }
+.ade-project-actions .ade-project-primary:disabled { box-shadow: none; }
+.ade-dialog-panel.ade-project-panel > div > .ade-notice-btn { min-height: 34px; }
+.ade-project-symbol { color: var(--project-accent); }
+.ade-project-ok { color: var(--project-live); }
+
+.ade-project-input-wrap { position: relative; display: flex; flex: 1; min-width: 0; align-items: center; color: var(--project-accent); }
+.ade-project-input-wrap > svg { position: absolute; left: 13px; pointer-events: none; }
+.ade-project-input, :where(.ade-project-panel) .ade-gh-publish-field .kit-input {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--project-edge);
+  background: var(--project-inset);
+  color: var(--color-fg);
+  font-size: 14px;
+}
+.ade-project-input:disabled { opacity: .65; }
+.ade-project-input.font-mono, .ade-project-folders .kit-input.font-mono { font: 12.5px var(--font-mono); }
+.ade-project-input-wrap .ade-project-input { padding-left: 39px; }
+.ade-project-form input::placeholder { color: var(--kit-text-3); }
+.ade-project-panel :is(button, select, .ade-project-tick):focus-visible {
+  outline: 2px solid var(--project-focus, var(--color-accent));
+  outline-offset: 2px;
+}
+:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) :is(.ade-project-input, .kit-input):focus-within {
+  border-color: var(--project-focus);
+  outline: 1px solid var(--project-focus);
+  outline-offset: -1px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--project-focus) 16%, transparent);
+}
+:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) :is(.ade-project-input, .kit-input)[aria-invalid="true"] {
+  --project-focus: var(--kit-crit);
+  border-color: var(--project-focus);
+}
+.ade-project-form .kit-btn.ade-project-browse {
+  height: 40px;
+  padding: 0 12px 0 7px;
+  gap: 8px;
+  border-radius: 10px;
+}
+.ade-project-repos, .ade-project-destinations, .ade-project-connect, .ade-project-link {
+  overflow: hidden;
+  border: 1px solid var(--project-edge);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+}
+.ade-project-repos .ade-project-input {
+  height: 36px;
+  border: 0;
+  border-bottom: 1px solid var(--project-edge);
+  border-radius: 0;
+  font-size: 12.5px;
+}
+.ade-project-panel .ade-project-repos :is(input, button):focus-visible { outline-offset: -2px; }
+.ade-project-repo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ade-project-repo-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-project-repo-when { font-family: var(--font-sans); font-size: 11px; color: var(--color-muted-fg); }
+.ade-project-list-note, .ade-project-error, .ade-project-preview {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--kit-text-2);
+  overflow-wrap: anywhere;
+}
+:is(.ade-project-list-note, .ade-project-error, .ade-project-preview) svg { flex: none; }
+.ade-project-list-note { padding: 17px 13px; }
+.ade-project-error { color: var(--kit-crit); }
+.ade-project-preview svg { color: var(--project-accent); }
+.ade-project-form.ade-project-connect {
+  gap: 14px;
+  padding: 16px;
+}
+.ade-project-connect code { color: var(--project-accent); }
+
+.ade-project-well {
+  --well: var(--project-accent);
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--well);
+  background: color-mix(in srgb, var(--well) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--well) 20%, transparent);
+  box-shadow: inset 0 1px var(--project-glint);
+}
+.ade-project-well[data-tone="folder"] { --well: var(--project-amber); }
+.ade-project-well[data-tone="local"] { --well: var(--project-blue); }
+.ade-project-browse .ade-project-well { width: 26px; height: 26px; border-radius: 7px; }
+.ade-project-destinations { container-type: inline-size; }
+.ade-project-destinations .ade-project-machine {
+  display: grid;
+  grid-template-columns: 16px min(180px, 36%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 0;
+  font-size: 12.5px;
+  color: var(--color-fg);
+}
+.ade-project-machine-name { display: flex; align-items: center; gap: 10px; font-weight: 500; }
+.ade-project-detail { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--kit-text-2); }
+.ade-project-machine .font-mono { font-size: 11.5px; }
+.ade-project-machine .ade-project-well { width: 30px; height: 30px; border-radius: 8px; }
+.ade-project-well[data-online]::after {
+  content: "";
+  position: absolute;
+  bottom: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--kit-text-3);
+  box-shadow: 0 0 0 2px var(--project-surface);
+}
+.ade-project-well[data-online="true"]::after {
+  background: #19b97b;
+  box-shadow: 0 0 0 2px var(--project-surface), 0 0 9px #19b97b66;
+}
+.ade-project-tick { margin: 0; flex: none; width: 16px; height: 16px; cursor: inherit; accent-color: #6d4aff; }
+.ade-project-folders [role="radio"] { min-height: 42px; border-radius: 9px; text-align: left; }
+.ade-project-form label.ade-project-machine:has(input:checked),
+.ade-project-folders [aria-checked="true"], .ade-project-form .ade-project-browse[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--project-focus) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--project-focus) 40%, transparent);
+}
+.ade-project-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 18px;
+  border-top: 1px solid var(--kit-rule);
+}
+.ade-project-more label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--kit-text-2);
+  min-width: 0;
+}
+.ade-project-more select { max-width: 168px; min-width: 0; }
+.ade-project-link {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: 11px;
+  padding: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--color-fg);
+  cursor: pointer;
+  box-shadow: inset 0 1px color-mix(in srgb, var(--project-glint) 44%, transparent);
+}
+.ade-project-link small { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 400; color: var(--kit-text-2); }
+.ade-project-link > svg { margin-left: auto; flex: none; color: var(--kit-text-3); }
+.ade-project-link:hover, .ade-project-form .ade-project-browse:hover {
+  border-color: color-mix(in srgb, var(--project-focus) 55%, transparent);
+  background: color-mix(in srgb, var(--project-focus) 8%, transparent);
+}
+.ade-project-link:hover > svg { color: var(--project-accent); }
+
+.ade-project-cloud.kit-card {
+  background: var(--kit-card-bg);
+  border-color: var(--project-edge);
+  box-shadow: inset 0 1px var(--project-glint);
+}
+.ade-project-cloud .kit-card-head { min-height: 46px; height: auto; padding-block: 7px; font-weight: 600; letter-spacing: -.012em; }
+.ade-project-cloud .ade-project-well { width: 32px; height: 28px; border-radius: 8px; }
+.ade-project-cloud .ade-step[data-state="running"] .ade-step-mark { color: var(--project-accent); }
+.ade-project-cloud .ade-step[data-state="done"] .ade-step-mark { color: var(--project-live); }
+/* The shared steps draw the SVG stroke. Here the finished check scales in. */
+.ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark-check { animation: none; stroke-dashoffset: 0; }
+.ade-project-success {
+  position: relative;
+  display: grid;
+  place-items: center;
+  margin-block: 8px;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  color: var(--project-live);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  box-shadow: inset 0 1px var(--project-glint), 0 8px 30px -12px color-mix(in srgb, currentColor 50%, transparent);
+}
+.ade-project-success::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+
+@container (max-width: 440px) {
+  .ade-project-destinations .ade-project-machine {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    row-gap: 6px;
+  }
+  .ade-project-detail { grid-area: 2 / 2 / auto / -1; }
+}
+@container (max-width: 310px) {
+  .ade-project-destinations .ade-project-machine { grid-template-columns: 16px minmax(0, 1fr); }
+  .ade-project-machine > :nth-child(4) { grid-column: 2; justify-self: start; }
+}
+@media (max-height: 540px) {
+  .ade-project-heading { padding-block: 9px; }
+}
+@media (max-width: 460px) {
+  .ade-project-heading { padding-inline: 8px; grid-template-columns: 64px minmax(0, 1fr) 64px; gap: 0; }
+  .ade-project-title h2 { font-size: 14px; }
+}
+
+/* Only transforms and opacity move. Gate all motion, including the kit's
+   transitions and spinners, on both the OS and the in-app preference. */
+:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) :is(button, .kit-row, .kit-input) {
+  transition: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) {
+    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) button:enabled {
+      transition: transform 190ms var(--project-ease);
+    }
+    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) button:enabled:active { transform: scale(.98); }
+    .ade-project-link > svg { transition: transform 240ms var(--project-ease); }
+    .ade-project-link:hover > svg { transform: translateX(2px); }
+    .ade-project-title, .ade-project-repos, .ade-project-connect, .ade-project-view > :first-child, .ade-dialog-body > .ade-gh-publish-body {
+      animation: project-enter 270ms var(--project-ease) backwards;
+    }
+    .ade-project-tick:checked, .ade-project-ok, .ade-project-folders [aria-checked="true"] .ade-project-symbol,
+    .ade-gh-publish-choice[aria-checked="true"] .ade-project-well, .ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark {
+      animation: project-check 300ms var(--project-ease) backwards;
+    }
+    .ade-project-success { animation: project-check 450ms var(--project-ease) backwards; }
+    .ade-project-success::after { animation: project-ring 560ms var(--project-ease) 65ms backwards; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud),
+  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud),
+html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) * {
+  animation: none !important;
+  transition: none !important;
+}
+@keyframes project-enter {
+  from { transform: translateY(6px); opacity: 0; }
+}
+@keyframes project-check {
+  from { transform: scale(.75); opacity: .4; }
+  64% { transform: scale(1.05); }
+}
+@keyframes project-ring {
+  from { transform: scale(.72); opacity: 0; }
+}

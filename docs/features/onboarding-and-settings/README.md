@@ -142,8 +142,34 @@ Renderer components are under `renderer/components/`.
   <machine> to see its size". A DAEX Cloud copy is listed and never read, so
   the page wakes no cloud computer; an offline copy says when the account
   last saw it.
-- `components/home/`: the widget home. `homeGridPack.ts` fits widgets without
-  scroll; `homeLayout.ts` keeps named layouts per computer. Main side
+- `components/home/`: the chat-first and widget home. `homeLayout.ts` keeps
+  named layouts and the Home view mode (`chat` Chat Focus, `hybrid` Prompt +
+  Widgets, `dashboard` Dashboard) per computer; brand-new installs default to
+  `chat` while existing stored layouts stay on `dashboard`. `HomeComposer.tsx`
+  renders the Work New Chat composer itself (`AgentChatComposer`) and the Work
+  launch shelf under it (project, Run on, lane: New lane, Main checkout, or one of
+  the project's lanes on that computer). `HomeProjectPicker.tsx` and
+  `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
+  its Open folder, New project and From GitHub buttons open the same dialogs
+  as the command palette. Hybrid has no title: the prompt box heads the page.
+  `projects/useHomeComposerSend.ts` opens the destination (a personal chat,
+  DAEX Cloud, a remote copy or a local folder) and its Work draft, then hands
+  the text, the file refs and the model, permission, effort and lane to Work
+  or Personal Chats via `renderer/lib/homePromptHandoff.ts`. Files go one of
+  two ways: saved where the destination can take them, or kept on this device
+  (`holdFilesOnDevice`) when this window can't write there yet (a local
+  project with no open tab, and on the web a personal chat or a computer
+  still to connect). A DAEX Cloud destination takes files once its chat
+  starts, as a Work cloud tab does. Work's draft launch saves held files and
+  copies files saved on another computer before it launches (a DAEX Cloud
+  launch uploads them itself). One Home prompt is on its way at a time; one no
+  pane takes within a minute comes back on Home, and an account change drops
+  it. The
+  destination pane covers its draft with the prompt as the chat's first
+  message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why
+  it stopped, so the draft never shows filling and sending. A Work draft the
+  send displaced is kept (`chat/homeHandoffDraftStash.ts`, account-scoped).
+  `homeGridPack.ts` fits widgets without scroll. Main side
   `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
   `projectCopyJobs.ts`: **Add project** puts the project on the account and
@@ -172,8 +198,12 @@ Renderer components are under `renderer/components/`.
 **First run and help**
 
 - `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
-  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`: first-run setup.
-  `onboarding/OnboardingBootstrap.tsx` re-shows it over the app.
+  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
+  2-step desktop first-run setup (Sign in → `FirstRunProjects` to pick local
+  git projects and optional chat imports, landing directly on Focus Home with
+  the top imported project pre-selected while local agents auto-detect in the
+  background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
+  ("Show me around again").
 - `onboarding/useOnboardingChatImport.ts`,
   `renderer/onboarding/pendingChatImports.ts`: chat import on first open.
 - `onboarding/tour/`: the guided tour; `renderer/onboarding/onboardingProgress.ts`.

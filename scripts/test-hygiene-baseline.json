@@ -52,9 +52,6 @@
     "apps/desktop/src/main/services/adeCloud/cloudLaneLaunchService.test.ts": {
       "no-wall-clock-sleep": 3
     },
-    "apps/desktop/src/main/services/adeCloud/cloudPhoneService.test.ts": {
-      "no-wall-clock-sleep": 1
-    },
     "apps/desktop/src/main/services/ai/grokPermissionPreflight.test.ts": {
       "no-wall-clock-sleep": 1
     },

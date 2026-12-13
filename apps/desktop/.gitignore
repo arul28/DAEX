@@ -4,6 +4,8 @@ src/generated/*.ts
 *.png
 
 !build/icons/*.png
+!build/dmg-background.png
+!build/dmg-background@2x.png
 # The Linux lane screen's wallpaper mark, compiled into the helper (include_bytes!).
 !native/ADEDesktopDriverLinux/assets/*.png
 

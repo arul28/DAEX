@@ -11,7 +11,13 @@ import {
 import { useNavigate } from "react-router-dom";
 import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { fadeScale } from "../../lib/motion";
-import { abbreviateHome } from "../../lib/pathUtils";
+import { abbreviateHome, arePathsEqual } from "../../lib/pathUtils";
+import {
+  consumePendingWorktreeHomeSend,
+  queueHomePromptHandoff,
+  setPendingWorktreeHomeSend,
+} from "../../lib/homePromptHandoff";
+import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { useAppStore } from "../../state/appStore";
 import {
   COLORS,
@@ -50,8 +56,35 @@ export function WorktreeOpenDialog() {
   const close = useCallback(() => {
     if (busy) return;
     setError(null);
+    setPendingWorktreeHomeSend(null);
     dismiss();
   }, [busy, dismiss]);
+
+  const resumePendingHomeSend = useCallback((laneIdHint?: string | null): boolean => {
+    const latest = useAppStore.getState();
+    const activeRoot = latest.project?.rootPath ?? null;
+    const pending = consumePendingWorktreeHomeSend(activeRoot);
+    if (!pending || !activeRoot) return false;
+    const activeBinding = latest.projectBinding;
+    if (activeBinding && (activeBinding.kind !== "local" || !arePathsEqual(activeBinding.rootPath, activeRoot))) {
+      return false;
+    }
+    const activeBindingKey = activeBinding?.key ?? null;
+    const explicitLaneId = laneIdHint?.trim() || null;
+    const launch = explicitLaneId ? { ...pending.launch, laneMode: null } : pending.launch;
+    if (!openHomeWorkDraft(explicitLaneId ?? "", null)) return false;
+    queueHomePromptHandoff({
+      text: pending.text,
+      modelId: pending.modelId,
+      launch,
+      laneId: explicitLaneId,
+      attachments: pending.attachments,
+      target: { kind: "project", rootPath: activeRoot, bindingKey: activeBindingKey },
+    });
+    pending.onConsumed?.();
+    navigate("/work");
+    return true;
+  }, [navigate]);
 
   const openAsLane = useCallback(async () => {
     if (!inspection || !parent || !inspection.worktreeRoot) return;
@@ -64,6 +97,8 @@ export function WorktreeOpenDialog() {
           setBusy(null);
           setError(null);
           dismiss();
+          const laneId = new URLSearchParams(path.split("?")[1] ?? "").get("laneId");
+          if (resumePendingHomeSend(laneId)) return;
           navigate(path);
         },
       });
@@ -71,7 +106,7 @@ export function WorktreeOpenDialog() {
       setError(parseCodedErrorMessage(err).message);
       setBusy(null);
     }
-  }, [dismiss, inspection, navigate, parent, switchProjectToPath]);
+  }, [dismiss, inspection, navigate, parent, resumePendingHomeSend, switchProjectToPath]);
 
   const openStandalone = useCallback(async () => {
     if (!inspection?.worktreeRoot) return;
@@ -83,11 +118,12 @@ export function WorktreeOpenDialog() {
       });
       setBusy(null);
       dismiss();
+      resumePendingHomeSend(null);
     } catch (err) {
       setError(parseCodedErrorMessage(err).message);
       setBusy(null);
     }
-  }, [dismiss, inspection, switchProjectToPath]);
+  }, [dismiss, inspection, resumePendingHomeSend, switchProjectToPath]);
 
   const openExternalDocs = useCallback(() => {
     void window.ade.app.openExternal(DOCS_URL);

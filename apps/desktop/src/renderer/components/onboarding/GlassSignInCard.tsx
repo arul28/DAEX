@@ -52,7 +52,7 @@ function LegalAgreementLine() {
 }
 
 /**
- * The launch gate's sign-in: a frosted card floating over the window mesh.
+ * The launch gate's sign-in card over the installer sky or a chosen scene.
  * Needs `launchGateGlass.css` and an `.ade-gate` ancestor for its tokens. The
  * sign-in state is the Account page's (`useSignInFlow`); only the drawing
  * differs. With `clerk` (ADE Web, and the page a desktop sign-in opens) the
@@ -74,7 +74,7 @@ export function GlassSignInCard({
   subtitle?: string;
   clerk?: ClerkSignInSetup;
   /**
-   * Show the "Invited by a friend?" box (`SignInInviteField`): the desktop gate
+   * Offer the optional invite field (`SignInInviteField`) on the desktop gate
    * and DAEX Web. Not the page a desktop sign-in opens in the browser: a code
    * held there would never reach the desktop that signs in.
    */
@@ -102,15 +102,15 @@ export function GlassSignInCard({
   const onClerkUnavailable = useCallback(() => setClerkUnavailable(true), []);
   const showClerk = Boolean(clerk) && configured && !clerkUnavailable && !unreadable;
   return (
-    <div className="ade-glass-card" data-testid="sign-in-glass-card">
+    <div className="ade-glass-card ade-sign-in-card" data-testid="sign-in-glass-card">
       <span className="ade-glass-mark">
-        <AdeWordmark alt={BRAND.NAME} draggable={false} />
+        <AdeWordmark alt="" draggable={false} />
       </span>
       <h1 className="ade-glass-title">
         {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
       </h1>
       <p className="ade-glass-sub">
-        {notice ?? subtitle ?? `Free account for every computer and phone you run ${BRAND.NAME} on — includes free cloud hours and free models.`}
+        {notice ?? subtitle ?? `One ${BRAND.NAME} account for all your devices. Free models and cloud hours included.`}
       </p>
 
       {!configured ? (
@@ -177,21 +177,22 @@ export function GlassSignInCard({
               disabled={!configured || otherDevice.starting}
               onClick={() => void otherDevice.begin()}
             >
-              Sign in with your phone or another device
+              Use a phone or another device
             </button>
           ) : null}
         </div>
       )}
 
-      {invite && configured && !unreadable && !otherDevice.prompt ? <SignInInviteField /> : null}
+      {/* Keep drafts and held codes visible during another-device sign-in. */}
+      {invite && configured && !unreadable ? <SignInInviteField /> : null}
 
       <LegalAgreementLine />
 
       {phase === "awaiting" ? (
-        <div className="ade-glass-awaiting">
+        <div className="ade-glass-awaiting" role="status">
           <span>
             <CircleNotch size={14} weight="bold" className="animate-spin" />
-            Finish signing in in your browser…
+            Continue in your browser…
           </span>
           <button type="button" onClick={cancel}>
             Cancel
