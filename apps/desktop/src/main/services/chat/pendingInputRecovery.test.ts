@@ -93,6 +93,11 @@ describe("pending input recovery", () => {
   });
 
   describe("pickedOptionsAllow", () => {
+    const binaryApproval = question({
+      kind: "approval",
+      questions: [],
+      options: undefined,
+    });
     const approval = question({
       kind: "approval",
       options: [
@@ -101,7 +106,10 @@ describe("pending input recovery", () => {
       ],
     });
 
-    it("refuses empty or missing answers instead of vacuously allowing", () => {
+    it("refuses empty or missing answers on optioned cards while allowing binary accept cards", () => {
+      expect(pickedOptionsAllow(binaryApproval, undefined)).toBe(true);
+      expect(pickedOptionsAllow(binaryApproval, {})).toBe(true);
+      expect(pickedOptionsAllow(binaryApproval, { choice: "deny" })).toBe(false);
       expect(pickedOptionsAllow(approval, undefined)).toBe(false);
       expect(pickedOptionsAllow(approval, null)).toBe(false);
       expect(pickedOptionsAllow(approval, {})).toBe(false);

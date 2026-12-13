@@ -49958,7 +49958,7 @@ export function createAgentChatService(args: {
             codexContainmentRoot(managed),
             planReadCwd,
             params.additionalPermissions,
-            null,
+            hasPolicySandboxRoot ? params.command : null,
             { allowNonFileSystem: !hasPolicySandboxRoot },
           )
         ) {

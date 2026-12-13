@@ -64,17 +64,52 @@ type TrackedFileDiff = {
   lastEmittedStatus: "running" | "completed" | "failed";
 };
 
-/** Bound retained per-tool output buffer so a noisy command cannot grow heap unboundedly. */
-const MAX_TRACKED_TOOL_OUTPUT_CHARS = 128 * 1024;
+/**
+ * OOM guard for retained per-tool output buffers. Live outputs up to 1 MiB are
+ * published verbatim; only runaway multi-megabyte streams collapse the middle
+ * while preserving both the opening and trailing text.
+ */
+const MAX_TRACKED_TOOL_OUTPUT_CHARS = 1024 * 1024;
+const MAX_TRACKED_TOOL_OUTPUT_HEAD_CHARS = 256 * 1024;
+const OUTPUT_TRUNCATION_MARKER = "\n… [output truncated] …\n";
+const MAX_TRACKED_TOOL_OUTPUT_TAIL_CHARS =
+  MAX_TRACKED_TOOL_OUTPUT_CHARS - MAX_TRACKED_TOOL_OUTPUT_HEAD_CHARS - OUTPUT_TRUNCATION_MARKER.length;
 /** Bound retained echoed remote user message ids across long cloud sessions. */
 const MAX_ECHOED_USER_MESSAGE_IDS = 2_000;
 /** Bound retained tool-call entries even if a misbehaving agent leaves calls unclosed. */
 const MAX_TRACKED_TOOL_CALLS = 500;
 
-function appendBoundedOutput(current: string, chunk: string): string {
-  const combined = current ? `${current}\n${chunk}` : chunk;
-  if (combined.length <= MAX_TRACKED_TOOL_OUTPUT_CHARS) return combined;
-  return combined.slice(combined.length - MAX_TRACKED_TOOL_OUTPUT_CHARS);
+function appendBoundedOutput(tracked: TrackedToolCall, chunk: string): void {
+  if (!tracked.outputTruncated) {
+    const combined = tracked.lastOutput ? `${tracked.lastOutput}\n${chunk}` : chunk;
+    if (combined.length <= MAX_TRACKED_TOOL_OUTPUT_CHARS) {
+      tracked.lastOutput = combined;
+      return;
+    }
+    tracked.outputTruncated = true;
+    tracked.outputHead = combined.slice(0, MAX_TRACKED_TOOL_OUTPUT_HEAD_CHARS);
+    tracked.outputTail = combined.slice(combined.length - MAX_TRACKED_TOOL_OUTPUT_TAIL_CHARS);
+    tracked.lastOutput = "";
+    return;
+  }
+  const combinedTail = tracked.outputTail ? `${tracked.outputTail}\n${chunk}` : chunk;
+  tracked.outputTail = combinedTail.length <= MAX_TRACKED_TOOL_OUTPUT_TAIL_CHARS
+    ? combinedTail
+    : combinedTail.slice(combinedTail.length - MAX_TRACKED_TOOL_OUTPUT_TAIL_CHARS);
+}
+
+function replaceBoundedOutput(tracked: TrackedToolCall, text: string): void {
+  tracked.outputTruncated = false;
+  tracked.outputHead = "";
+  tracked.outputTail = "";
+  tracked.lastOutput = "";
+  appendBoundedOutput(tracked, text);
+}
+
+function readTrackedOutput(tracked: TrackedToolCall): string {
+  return tracked.outputTruncated
+    ? `${tracked.outputHead}${OUTPUT_TRUNCATION_MARKER}${tracked.outputTail}`
+    : tracked.lastOutput;
 }
 
 type TrackedToolCall = {
@@ -95,8 +130,14 @@ type TrackedToolCall = {
   emittedArgsJson?: string;
   /** Working directory reported for an execute tool, when it reported one. */
   cwd: string;
-  /** Text collected from tool content, newest wins for terminal output. */
+  /** Text collected from tool content while under the OOM ceiling. */
   lastOutput: string;
+  /** Set once a runaway tool stream exceeded `MAX_TRACKED_TOOL_OUTPUT_CHARS`. */
+  outputTruncated: boolean;
+  /** Preserved opening text when `outputTruncated` is true. */
+  outputHead: string;
+  /** Preserved trailing text when `outputTruncated` is true. */
+  outputTail: string;
   /** Latest structured result, retained when a later update omits rawOutput. */
   rawOutput?: unknown;
   hasRawOutput: boolean;
@@ -440,7 +481,7 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
         const text = textOfContentBlock(item.content);
         const link = acpResourceLinkSourceRef(item.content);
         if (text.length && !link) {
-          tracked.lastOutput = appendBoundedOutput(tracked.lastOutput, text);
+          appendBoundedOutput(tracked, text);
         }
         if (link) {
           // Returned by a tool, not cited by the answer.
@@ -452,14 +493,14 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
       if (item.type === "terminal") {
         // The terminal id is only useful with the `terminal` client capability,
         // which ADE does not advertise. Record it so the row is not empty.
-        if (!tracked.lastOutput.length) tracked.lastOutput = `terminal ${item.terminalId}`;
+        if (!tracked.outputTruncated && !tracked.lastOutput.length) tracked.lastOutput = `terminal ${item.terminalId}`;
         continue;
       }
       if (item.type === "diff") {
         if (tracked.rowKind !== "file_change") {
           // A non-edit tool produced a diff. Keep the text so the tool result
           // row still shows what changed.
-          tracked.lastOutput = appendBoundedOutput("", buildUnifiedDiff(item.path, item.oldText ?? "", item.newText));
+          replaceBoundedOutput(tracked, buildUnifiedDiff(item.path, item.oldText ?? "", item.newText));
           continue;
         }
         let index = tracked.diffIndexByPath.get(item.path);
@@ -500,7 +541,7 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
       type: "command" as const,
       command: tracked.command ?? tracked.title,
       cwd: tracked.cwd,
-      output: tracked.lastOutput,
+      output: readTrackedOutput(tracked),
       itemId: toolCallId,
       status: toolStatusToAde(tracked.status),
       ...(exitCode !== null ? { exitCode } : {}),
@@ -576,7 +617,7 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
             withTurn({
               type: "tool_result" as const,
               tool: tracked.toolName,
-              result: rawOutput ?? tracked.lastOutput,
+              result: rawOutput ?? readTrackedOutput(tracked),
               itemId: toolCallId,
               status: "failed" as const,
             }),
@@ -600,7 +641,7 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
           withTurn({
             type: "tool_result" as const,
             tool: tracked.toolName,
-            result: rawOutput ?? tracked.lastOutput,
+            result: rawOutput ?? readTrackedOutput(tracked),
             ...(sources.length ? { sources } : {}),
             itemId: toolCallId,
             status: toolStatusToAde(tracked.status),
@@ -720,6 +761,9 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
           opened: false,
           cwd: "",
           lastOutput: "",
+          outputTruncated: false,
+          outputHead: "",
+          outputTail: "",
           rawOutput: update.rawOutput,
           hasRawOutput: Object.prototype.hasOwnProperty.call(update, "rawOutput"),
           diffIndexByPath: new Map(),
@@ -763,6 +807,9 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
             opened: false,
             cwd: "",
             lastOutput: "",
+            outputTruncated: false,
+            outputHead: "",
+            outputTail: "",
             rawOutput: update.rawOutput,
             hasRawOutput: Object.prototype.hasOwnProperty.call(update, "rawOutput"),
             diffIndexByPath: new Map(),

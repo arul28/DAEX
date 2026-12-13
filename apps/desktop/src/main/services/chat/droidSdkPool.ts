@@ -39,9 +39,18 @@ const DROID_RPC_TIMEOUT_MS: Partial<Record<DroidSdkWorkerRequest["type"], number
   fork_session: 30_000,
   kill_background: 15_000,
   steer: 15_000,
-  compact: 60_000,
-  rewind: 30_000,
+  compact: 180_000,
+  rewind: 60_000,
 };
+
+/**
+ * RPCs that mutate/replace the worker's live Droid session. If one times out,
+ * the worker may still complete the replacement in the background, so retiring
+ * the worker guarantees future turns respawn from the persisted session ID
+ * instead of diverging onto an unsaved replacement session.
+ */
+const SESSION_REPLACING_DROID_RPCS = new Set<DroidSdkWorkerRequest["type"]>(["compact", "rewind"]);
+const retiredPooled = new WeakSet<DroidSdkPooled>();
 
 export type DroidSdkBridge = {
   onEvent: ((event: unknown) => void) | null;
@@ -71,7 +80,7 @@ export type DroidSdkPooled = {
  * channel can close before the exit event, so `connected` is read too.
  */
 export function isDroidSdkPooledAlive(pooled: DroidSdkPooled): boolean {
-  return pooled.process.exitCode == null && !pooled.process.killed && pooled.process.connected !== false;
+  return !retiredPooled.has(pooled) && pooled.process.exitCode == null && !pooled.process.killed && pooled.process.connected !== false;
 }
 
 let droidSdkGenCounter = 0;
@@ -273,6 +282,9 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
             const timedOut = pending.get(requestId);
             if (!timedOut) return;
             pending.delete(requestId);
+            if (SESSION_REPLACING_DROID_RPCS.has(type)) {
+              pooled.dispose();
+            }
             timedOut.reject(new Error(`Droid SDK ${type} timed out after ${Math.round(timeoutMs / 1000)}s.`));
           }, timeoutMs);
           waiter.timer.unref?.();
@@ -302,6 +314,8 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
     cancel: () => pooled.request("cancel"),
     killWorker: (workerSessionId) => pooled.request("kill_worker", { workerSessionId }),
     dispose: () => {
+      retiredPooled.add(pooled);
+      cleanupPoolEntry(pooled);
       rejectPending(new Error("Droid SDK worker disposed."));
       sendWorkerMessage({ type: "dispose", requestId: randomUUID() } as DroidSdkWorkerRequest);
       setTimeout(() => {

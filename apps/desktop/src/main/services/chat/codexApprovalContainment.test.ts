@@ -133,6 +133,22 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat ../elsewhere/secret.txt")).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, `echo x >${path.join(OUTSIDE, "pwn")}`)).toBe(false);
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "cd .. && cd .. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "echo ok\ncd ../..\ncat secret")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "cd -P ../.. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "if cd ../..; then ls; fi")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "(cd app && ls) && cat ../elsewhere/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "pushd .. && ls")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "popd")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd src && cat index.ts")).toBe(true);
+
+    // Relative symlink pointing outside sandboxRoot must be refused.
+    const escapeLink = path.join(SANDBOX, "escape-link");
+    if (!fs.existsSync(escapeLink)) {
+      fs.symlinkSync(OUTSIDE, escapeLink, process.platform === "win32" ? "junction" : "dir");
+    }
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat escape-link/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat escape-link/*.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cd escape-link && ls")).toBe(false);
   });
 });
 

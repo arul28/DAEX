@@ -51,11 +51,15 @@ describe("Copilot hook turn state around an approved tool", () => {
     expect(state.phase).toBe("idle");
   });
 
-  it("clears a prior denied-approval hold when a new prompt starts", () => {
+  it("clears a prior denied-approval hold when a new prompt starts, without dropping an active hold on duplicate permissionRequest", () => {
     const state = createCliTurnState("copilot-hooks");
     runCopilotHooks(state, [["userPromptSubmitted", 0], ["permissionRequest", 100]]);
     reduceCliTurn(state, { kind: "working" }, "copilot-hooks", 200);
     state.approvedToolSince = 200;
+    // A parallel or reordered duplicate permissionRequest must not drop the active hold.
+    runCopilotHooks(state, [["permissionRequest", 250]]);
+    expect(state.approvedToolSince).toBe(200);
+    reduceCliTurn(state, { kind: "working" }, "copilot-hooks", 260);
     // Denied approval: agentStop held, no postToolUse ever arrives.
     runCopilotHooks(state, [["agentStop", 300]]);
     // Next user turn starts and finishes normally without being stuck on the old hold.

@@ -100,9 +100,11 @@ export function copilotHookTurnSignalFor(
   payload: Record<string, unknown>,
   now: number,
 ): CliTurnSignal | null {
-  if (event === "userPromptSubmitted" || event === "permissionRequest") {
-    // A new prompt or a new permission ask supersedes any earlier denied-approval
+  if (event === "userPromptSubmitted") {
+    // A new prompt starts a new turn and supersedes any earlier denied-approval
     // hold so stale `approvedToolSince` cannot stick later turns in "Working".
+    // Do NOT clear on `permissionRequest`: a parallel tool ask or a reordered
+    // duplicate post can arrive while an already-approved tool is still running.
     state.approvedToolSince = null;
     state.heldStopAt = null;
   }

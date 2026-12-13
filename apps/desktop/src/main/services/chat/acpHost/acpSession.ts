@@ -886,7 +886,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     entrySessionModels = response.models ?? null;
     initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
     initialModeId = response.modes?.currentModeId ?? null;
-    for (const notification of dialect.postSessionNewNotifications({ sessionId, permissionMode: args.permissionMode })) {
+    for (const notification of dialect.postSessionNewNotifications({ sessionId, permissionMode: args.permissionMode ?? undefined })) {
       connection.notify(notification.method, { sessionId, ...notification.params });
     }
   };

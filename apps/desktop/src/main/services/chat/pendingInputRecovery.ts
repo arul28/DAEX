@@ -84,9 +84,13 @@ export function pickedOptionsAllow(
   request: PendingInputRequest,
   answers: Readonly<Record<string, string | string[]>> | null | undefined,
 ): boolean {
-  const pickedValues = Object.values(answers ?? {}).flat();
-  if (pickedValues.length === 0) return false;
   const options = [...(request.options ?? []), ...(request.questions ?? []).flatMap((question) => question.options ?? [])];
+  const pickedValues = Object.values(answers ?? {}).flat();
+  if (pickedValues.length === 0) {
+    // Plain binary approval cards (no selectable options) carry the allow in `decision: "accept"`.
+    // Cards with explicit options must actually select an allow option rather than vacuously passing.
+    return options.length === 0;
+  }
   return pickedValues.every((picked) => {
     const option = options.find((candidate) => candidate.value === picked || candidate.label === picked);
     return /^(always )?(allow|accept|approve|proceed|yes)/i.test(option?.label ?? "");

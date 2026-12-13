@@ -216,6 +216,10 @@ export function codexPermissionsStayWithinRoot(
 
 const TRUSTED_SYSTEM_BIN_PREFIX = /^(\/(?:usr\/)?(?:local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](?:windows|program files(?: \(x86\))?)[\\/])/i;
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe"]);
+const COMMAND_PREFIX_KEYWORDS = new Set([
+  "if", "then", "elif", "else", "do", "while", "until", "!", "time", "command", "builtin", "exec", "nohup", "{", "}",
+]);
+const SEGMENT_SEPARATORS = new Set([";", "|", "&", ")"]);
 
 /** Split a shell command string into rough words while preserving quote concatenation. */
 function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpansion: boolean } {
@@ -259,11 +263,16 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
       inWord = true;
       continue;
     }
+    if (ch === "\n" || ch === "\r") {
+      flush();
+      words.push(";");
+      continue;
+    }
     if (/\s/.test(ch)) {
       flush();
       continue;
     }
-    if (ch === ";" || ch === "|" || ch === "&" || ch === ">" || ch === "<") {
+    if (ch === ";" || ch === "|" || ch === "&" || ch === ">" || ch === "<" || ch === "(" || ch === ")") {
       flush();
       words.push(ch);
       continue;
@@ -275,10 +284,71 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
   return { words, hasUnsafeExpansion };
 }
 
+function resolveContainedDirectory(root: string, currentCwd: string, target: string): string | null {
+  const trimmed = target.trim();
+  if (!trimmed.length) return null;
+  if (trimmed === "~" || /^~[^/\\]*([/\\]|$)/.test(trimmed)) return null;
+  const candidate = path.isAbsolute(trimmed) ? trimmed : path.join(currentCwd, trimmed);
+  try {
+    return resolvePathWithinRoot(
+      stripExtendedLengthPrefix(root),
+      stripExtendedLengthPrefix(candidate),
+      { allowMissing: true },
+    );
+  } catch {
+    return null;
+  }
+}
+
+function inspectCandidatePath(
+  root: string,
+  currentCwd: string,
+  candidate: string,
+  isHead: boolean,
+): boolean {
+  if (!candidate) return true;
+  if (/^https?:\/\//i.test(candidate)) return true;
+  if (/^file:\/\//i.test(candidate)) {
+    const rawPath = candidate.slice("file://".length);
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      // Fall through with raw path.
+    }
+    const normalizedFilePath = /^\/[A-Za-z]:[/\\]/.test(decoded) ? decoded.slice(1) : decoded;
+    return codexApprovalPathStaysWithinRoot(root, normalizedFilePath);
+  }
+  // Home directory shorthand (`~`, `~/...`, `~user/...`) always escapes a sandbox root.
+  if (candidate === "~" || /^~[^/\\]*([/\\]|$)/.test(candidate)) return false;
+  // Relative parent traversal (`..`, `../...`, `a/../../...`).
+  if (candidate === ".." || /(^|[/\\])\.\.([/\\]|$)/.test(candidate)) {
+    return codexPermissionPathStaysWithinRoot(root, currentCwd, candidate);
+  }
+  // Absolute POSIX or Windows paths.
+  const isAbsolutePath = candidate.startsWith("/") || /^[A-Za-z]:[/\\]/.test(candidate) || candidate.startsWith("\\\\");
+  if (isAbsolutePath) {
+    if (candidate === "/dev/null") return true;
+    if (isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate)) return true;
+    return codexApprovalPathStaysWithinRoot(root, candidate);
+  }
+  // Bare command names (e.g. `cat`, `git`, `npm`) resolve via PATH rather than cwd.
+  if (isHead && !candidate.includes("/") && !candidate.includes("\\")) return true;
+  // Relative operands (including symlinks such as `link/secret.txt` or `link/*.txt`).
+  const globIndex = candidate.search(/[*?[]/);
+  const relativeTarget = globIndex >= 0
+    ? candidate.slice(0, globIndex).replace(/[/\\]+$/, "")
+    : candidate;
+  if (!relativeTarget) return true;
+  if (process.platform === "win32" && /[<>:"|?*]/.test(relativeTarget)) return true;
+  return codexPermissionPathStaysWithinRoot(root, currentCwd, relativeTarget);
+}
+
 /**
  * Inspect a shell command string for obvious escapes outside `root`:
  * home-directory expansion (`~`), dynamic `$VAR`/`$(...)`/backtick expansion,
- * parent-traversal (`..`) climbing outside `root`, or absolute paths outside `root`.
+ * parent-traversal (`..`) climbing outside `root`, symlinks pointing outside
+ * `root`, or absolute paths outside `root`.
  */
 function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: string): boolean {
   const trimmed = command.trim();
@@ -286,59 +356,109 @@ function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: str
   const { words, hasUnsafeExpansion } = tokenizeCommandWords(trimmed);
   if (hasUnsafeExpansion) return false;
   let atCommandHead = true;
+  let afterDoubleDash = false;
   let currentCwd = cwd;
+  const cwdStack: string[] = [];
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i]!;
+    if (word === "(") {
+      cwdStack.push(currentCwd);
+      atCommandHead = true;
+      afterDoubleDash = false;
+      continue;
+    }
+    if (word === ")") {
+      currentCwd = cwdStack.pop() ?? cwd;
+      atCommandHead = true;
+      afterDoubleDash = false;
+      continue;
+    }
     if (word === ";" || word === "|" || word === "&") {
       atCommandHead = true;
+      afterDoubleDash = false;
       continue;
     }
     if (word === ">" || word === "<") continue;
+    if (atCommandHead && COMMAND_PREFIX_KEYWORDS.has(word)) {
+      continue;
+    }
+    // Inline env assignment (`FOO=bar cd ..`) keeps the next word as command head.
+    if (atCommandHead && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      const assignedValue = word.slice(word.indexOf("=") + 1);
+      if (!inspectCandidatePath(root, currentCwd, assignedValue, false)) return false;
+      continue;
+    }
     // Unwrap `bash -lc "<inner>"` / `/bin/zsh -lc "<inner>"` and inspect the inner script.
     if (atCommandHead) {
       const base = path.basename(word).toLowerCase();
       if (SHELL_WRAPPERS.has(base)) {
         const nextFlag = words[i + 1] ?? "";
         const script = words[i + 2];
-        if (/^-[a-z]*c$/i.test(nextFlag) && typeof script === "string" && i + 3 === words.length) {
-          return codexCommandTextStaysWithinRoot(root, currentCwd, script);
+        const trailing = words[i + 3];
+        if (
+          /^-[a-z]*c$/i.test(nextFlag)
+          && typeof script === "string"
+          && (trailing === undefined || SEGMENT_SEPARATORS.has(trailing))
+        ) {
+          if (!codexCommandTextStaysWithinRoot(root, currentCwd, script)) return false;
+          atCommandHead = false;
+          i += 2;
+          continue;
         }
       }
-      if (base === "cd") {
-        const next = words[i + 1];
-        // Bare `cd` (or `cd -`) jumps to $HOME / OLDPWD outside the sandbox.
-        if (!next || next === ";" || next === "|" || next === "&" || next === "-") return false;
-        if (next === "~" || /^~[^/\\]*([/\\]|$)/.test(next)) return false;
-        const resolvedNext = path.isAbsolute(next) ? next : path.resolve(currentCwd, next);
-        if (!codexApprovalPathStaysWithinRoot(root, resolvedNext)) return false;
+      if (base === "popd") return false;
+      if (base === "cd" || base === "pushd") {
+        let j = i + 1;
+        let stopOptions = false;
+        while (j < words.length) {
+          const arg = words[j]!;
+          if (SEGMENT_SEPARATORS.has(arg)) break;
+          if (!stopOptions && arg === "--") {
+            stopOptions = true;
+            j += 1;
+            continue;
+          }
+          if (!stopOptions && arg.startsWith("-")) {
+            const validFlag = base === "cd" ? /^-[LPe@]+$/.test(arg) : /^-n$/.test(arg);
+            if (!validFlag) return false;
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        const target = words[j];
+        // Bare `cd`/`pushd` (or `cd -`, or multi-arg `cd old new`) cannot be proven safe.
+        if (!target || SEGMENT_SEPARATORS.has(target)) return false;
+        const afterTarget = words[j + 1];
+        if (afterTarget !== undefined && !SEGMENT_SEPARATORS.has(afterTarget)) return false;
+        const resolvedNext = resolveContainedDirectory(root, currentCwd, target);
+        if (!resolvedNext) return false;
         currentCwd = resolvedNext;
         atCommandHead = false;
-        i += 1;
+        i = j;
         continue;
       }
     }
     const isHead = atCommandHead;
     atCommandHead = false;
+    if (!isHead && !afterDoubleDash && word === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
     // Strip leading `KEY=` or `--flag=` so paths in option values are inspected too.
     const eqIndex = word.indexOf("=");
+    if (!isHead && !afterDoubleDash && word.startsWith("-") && eqIndex < 0) {
+      // Short flags with attached path values (e.g. `-C../outside`, `-f/etc/passwd`).
+      const attached = word.replace(/^-[A-Za-z]+/, "");
+      if (attached.length > 0 && (attached.includes("/") || attached.includes("\\") || attached.startsWith("~") || attached.includes(".."))) {
+        if (!inspectCandidatePath(root, currentCwd, attached, false)) return false;
+      }
+      continue;
+    }
     const candidate = eqIndex > 0 && !word.startsWith("/") && !word.startsWith(".")
       ? word.slice(eqIndex + 1)
       : word;
-    if (!candidate) continue;
-    // Home directory shorthand (`~`, `~/...`, `~user/...`) always escapes a sandbox root.
-    if (candidate === "~" || /^~[^/\\]*([/\\]|$)/.test(candidate)) return false;
-    // Relative parent traversal (`..`, `../...`, `a/../../...`).
-    if (candidate === ".." || /(^|[/\\])\.\.([/\\]|$)/.test(candidate)) {
-      if (!codexPermissionPathStaysWithinRoot(root, currentCwd, candidate)) return false;
-      continue;
-    }
-    // Absolute POSIX or Windows paths.
-    const isAbsolutePath = candidate.startsWith("/") || /^[A-Za-z]:[/\\]/.test(candidate) || candidate.startsWith("\\\\");
-    if (isAbsolutePath) {
-      if (candidate === "/dev/null") continue;
-      if (isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate)) continue;
-      if (!codexApprovalPathStaysWithinRoot(root, candidate)) return false;
-    }
+    if (!inspectCandidatePath(root, currentCwd, candidate, isHead)) return false;
   }
   return true;
 }
