@@ -1,10 +1,7 @@
 import os from "node:os";
 
-import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { readDesktopUpdateInstallMode } from "../../../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { checkTrackSwitch } from "../../../../desktop/src/main/services/updates/trackSwitchGuard";
-import { isGateExemptVersion } from "../../../../desktop/src/shared/clientUpdateGate";
-import { normalizeAppPackageChannel } from "../../../../desktop/src/shared/packageChannel";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
@@ -30,7 +27,15 @@ import { fileStampAsync, readTextIfExists } from "../../lib/fileStampedMemo";
 import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
 import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/machineLayout";
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
-import { findDeniedUpdateVersion, resolveDesktopGlobalStatePath } from "./updatePolicyStore";
+import {
+  findDeniedUpdateVersion,
+  isBrainQuietAutoUpdateEligible,
+  isMachineHomeWithoutDesktopState,
+  resolveDesktopGlobalStatePath,
+} from "./updatePolicyStore";
+
+export { isBrainQuietAutoUpdateEligible };
+import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../../desktop/src/shared/types/core";
 import { readGlobalStateForUpdate, writeGlobalStateStrict } from "../../../../desktop/src/main/services/state/globalState";
 import { reconcileAutoUpdatePreferences } from "../../../../desktop/src/main/services/updates/autoUpdateDefaultOn";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack } from "./updateTrackStore";
@@ -236,28 +241,36 @@ const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boo
  * Async, stat-stamped reader for `autoUpdatePreferences.automaticInstall` in
  * desktop `ade-state.json`. Never blocks the Brain event loop with sync I/O
  * and avoids re-parsing JSON when the file's inode/mtime/size has not changed.
+ *
+ * A machine with no desktop data at all (a headless box) or no file yet has
+ * the product default, on (`DEFAULT_AUTO_UPDATE_PREFERENCES`); the quiet,
+ * halt, revocation and database checks still guard every install. A file that
+ * cannot be read or parsed stays off, and a saved `false` is the person's.
  */
 export async function readDesktopAutomaticInstallEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
   const statePath = resolveDesktopGlobalStatePath(env, platform);
-  if (!statePath) return false;
+  if (!statePath) {
+    return isMachineHomeWithoutDesktopState(env, platform) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+  }
   try {
     const stamp = await fileStampAsync(statePath);
     if (stamp === "missing") {
       automaticInstallStampCache.delete(statePath);
-      return false;
+      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     }
     const cached = automaticInstallStampCache.get(statePath);
     if (cached && cached.stamp === stamp) return cached.enabled;
     const raw = await readTextIfExists(statePath);
     if (raw === null) {
       automaticInstallStampCache.delete(statePath);
-      return false;
+      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     }
     const parsed = JSON.parse(raw) as { autoUpdatePreferences?: { automaticInstall?: unknown } };
-    const enabled = parsed?.autoUpdatePreferences?.automaticInstall === true;
+    const saved = parsed?.autoUpdatePreferences?.automaticInstall;
+    const enabled = typeof saved === "boolean" ? saved : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     automaticInstallStampCache.set(statePath, { stamp, enabled });
     return enabled;
   } catch {
@@ -265,35 +278,26 @@ export async function readDesktopAutomaticInstallEnabled(
   }
 }
 
-export type HeadlessAutoUpdatePreferenceOutcome = "no_state_file" | "unchanged" | "reconciled" | "failed";
-
 /**
  * The desktop's launch steps for the automatic-install preference
- * (`reconcileAutoUpdatePreferences`: the Go back pause ending, then the
- * one-time default-on migration), for a machine whose desktop does not run
- * (a headless Linux box, an SSH host, a Mac driven remotely). Without it, a
- * machine that saved the legacy `automaticInstall: false` and never opens the
- * desktop again kept it forever.
- *
- * The caller runs it only with the desktop closed, never on DAEX Cloud, dev
- * or manual-install builds. A read-modify-write that refuses an unreadable or
- * corrupt file (`readGlobalStateForUpdate`) and writes atomically, so it never
- * wipes or half-writes `ade-state.json`. Idempotent: a second run (here or in
- * the desktop) finds the flag and changes nothing, and a person's opt-out after
- * the flag is never touched. No desktop data folder: nothing to read or make.
+ * (`reconcileAutoUpdatePreferences`), for a machine whose desktop does not run:
+ * one that saved the legacy `automaticInstall: false` kept it forever. A strict
+ * read-modify-write: an unreadable or corrupt file is never rewritten. Sync file
+ * calls on one small file (the caller gates it). False when it should be tried
+ * again (a locked or unreadable file).
  */
 export function reconcileHeadlessAutoUpdatePreferences(args: {
   currentVersion: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   logger?: BrainQuietAutoUpdaterDeps["logger"];
-}): HeadlessAutoUpdatePreferenceOutcome {
+}): boolean {
   const statePath = resolveDesktopGlobalStatePath(args.env ?? process.env, args.platform ?? process.platform);
-  if (!statePath) return "no_state_file";
+  if (!statePath) return true;
   try {
     const live = readGlobalStateForUpdate(statePath);
     const result = reconcileAutoUpdatePreferences(live, args.currentVersion);
-    if (result.state === live) return "unchanged";
+    if (result.state === live) return true;
     writeGlobalStateStrict(statePath, result.state);
     if (result.wentBackCleared) {
       args.logger?.info("brainQuietAutoUpdate.went_back_cleared", { ...result.wentBackCleared, currentVersion: args.currentVersion });
@@ -301,25 +305,15 @@ export function reconcileHeadlessAutoUpdatePreferences(args: {
     if (result.defaultOnMigrated) {
       args.logger?.info("brainQuietAutoUpdate.default_on_migrated", { ...result.defaultOnMigrated });
     }
-    return "reconciled";
+    return true;
   } catch (error) {
     args.logger?.warn("brainQuietAutoUpdate.default_on_migration_failed", {
       error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
     });
-    return "failed";
+    return false;
   }
 }
 
-export function isBrainQuietAutoUpdateEligible(
-  currentVersion: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (!currentVersion.trim() || isGateExemptVersion(currentVersion)) return false;
-  if (isAdeCloudComputer(env)) return false;
-  if (normalizeAppPackageChannel(env.ADE_PACKAGE_CHANNEL) !== "stable") return false;
-  if (env.ADE_DISABLE_AUTO_UPDATE_APPLY === "1") return false;
-  return true;
-}
 
 export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): BrainQuietAutoUpdater {
   const env = deps.env ?? process.env;
@@ -654,11 +648,10 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "skipped", reason: "desktop_app_open" };
     }
 
-    // The desktop's own launch steps for the preference, once per Brain, while it is closed
-    // (checked just above: the desktop, which owns the file, is not running).
+    // The desktop's own launch steps for the preference, once per Brain (again after a failure), while it
+    // is closed (checked just above: the desktop, which owns the file, is not running).
     if (!preferencesReconciled) {
-      preferencesReconciled = true;
-      reconcileHeadlessAutoUpdatePreferences({ currentVersion: deps.currentVersion, env, platform, logger: deps.logger });
+      preferencesReconciled = reconcileHeadlessAutoUpdatePreferences({ currentVersion: deps.currentVersion, env, platform, logger: deps.logger });
     }
 
     await reconcileDetachedStatusOnce();

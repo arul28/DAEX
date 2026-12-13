@@ -1877,7 +1877,11 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
-    it("starts the asks a scout chat had queued when the brain stopped, though the stop ended its row", async () => {
+    it.each([
+      ["rested through the stop (its row ended)", "completed", false, true],
+      ["closed by the person", "disposed", false, false],
+      ["archived", "completed", true, false],
+    ] as const)("at start, a scout chat %s with a queued ask", async (_label, endStatus, archive, starts) => {
       const first = createService();
       const cto = await first.service.ensureIdentitySession({
         identityKey: "cto",
@@ -1885,8 +1889,9 @@ describe("createAgentChatService", () => {
         modelId: "claude-sonnet-4-6",
       }, { skipIntro: true });
       first.service.forceDisposeAll();
-      // The stop ended the row; the ask it had queued stays in the chat's state.
-      first.sessionService.end({ sessionId: cto.id, status: "completed" });
+      // The stop (or the person) ended the row; the ask it had queued stays in the chat's state.
+      first.sessionService.end({ sessionId: cto.id, status: endStatus });
+      if (archive) first.sessionService.archiveSession(cto.id);
       writePersistedChatState(cto.id, {
         ...readPersistedChatState(cto.id),
         pendingBotAsks: [{
@@ -1913,14 +1918,22 @@ describe("createAgentChatService", () => {
         },
       });
 
-      await vi.waitFor(() => {
-        expect(send).toHaveBeenCalledWith(expect.stringContaining("What shipped today?"));
-      }, { timeout: 10_000 });
-      await vi.waitFor(() => {
-        // The ask's turn ended, so its asker hears back for that request.
-        expect(onTurnSettled.mock.calls.map((call) => [call[0], call[3]])).toEqual([[cto.id, "req-after-restart"]]);
-      }, { timeout: 10_000 });
-      expect(readPersistedChatState(cto.id).pendingBotAsks).toBeUndefined();
+      if (starts) {
+        await vi.waitFor(() => {
+          expect(send).toHaveBeenCalledWith(expect.stringContaining("What shipped today?"));
+        }, { timeout: 10_000 });
+        await vi.waitFor(() => {
+          // The ask's turn ended, so its asker hears back for that request.
+          expect(onTurnSettled.mock.calls.map((call) => [call[0], call[3]])).toEqual([[cto.id, "req-after-restart"]]);
+        }, { timeout: 10_000 });
+        expect(readPersistedChatState(cto.id).pendingBotAsks).toBeUndefined();
+      } else {
+        await vi.waitFor(() => {
+          expect(second.logger.info).toHaveBeenCalledWith("agent_chat.bot_ask_restart_drain", { drained: 0, skipped: 1 });
+        }, { timeout: 10_000 });
+        expect(send).not.toHaveBeenCalled();
+        expect(readPersistedChatState(cto.id).pendingBotAsks).toHaveLength(1);
+      }
       second.service.forceDisposeAll();
     });
 

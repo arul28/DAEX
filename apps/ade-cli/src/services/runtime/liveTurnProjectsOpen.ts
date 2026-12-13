@@ -7,9 +7,7 @@
  *
  * A root is a registered project, or the bots scope's state folder: DAEX
  * Scouts hosted outside any project run there, and that folder is never in
- * the project registry (`botScope.ts`). Before 2026-12-12 the open skipped
- * every root the registry did not know, so a scout cut off mid-turn by an
- * update stayed idle while project chats continued.
+ * the project registry (`botScope.ts`), so it boots the bots scope instead.
  */
 import {
   noteLiveTurnProjectOpening,
@@ -41,15 +39,17 @@ export async function openLiveTurnScopesAfterStop(
   for (const root of roots) {
     if (openers.stopping()) break;
     const projectId = openers.projectIdAt(root);
-    const isBots = projectId === null && openers.botsScope?.isRoot(root) === true;
-    if (projectId === null && !isBots) {
+    const botsScope = openers.botsScope;
+    const open = projectId !== null
+      ? () => openers.openProject(projectId)
+      : botsScope?.isRoot(root) ? botsScope.open : null;
+    if (!open) {
       settleLiveTurnProjectAfterCrash(root);
       continue;
     }
     noteLiveTurnProjectOpening(root);
     try {
-      if (projectId !== null) await openers.openProject(projectId);
-      else await openers.botsScope!.open();
+      await open();
       opened += 1;
       settleLiveTurnProjectAfterCrash(root);
     } catch (error) {

@@ -15,6 +15,9 @@ import {
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { DEFAULT_ADE_RELEASE_REPO, releaseTagForVersion } from "../../lib/releaseAssets";
 import { isMachineAdeHome, resolveMachineAdeDir } from "../projects/machineLayout";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { isGateExemptVersion } from "../../../../desktop/src/shared/clientUpdateGate";
+import { normalizeAppPackageChannel } from "../../../../desktop/src/shared/packageChannel";
 
 /**
  * Machine-level update policy stored at `<ADE_HOME>/update-policy.json`
@@ -561,6 +564,34 @@ export function recordLastKnownGoodVersion(args: {
       now,
     );
   });
+}
+
+/** Builds and machines the closed-app Brain may install updates on (never DAEX Cloud, dev or a disabled apply). */
+export function isBrainQuietAutoUpdateEligible(
+  currentVersion: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!currentVersion.trim() || isGateExemptVersion(currentVersion)) return false;
+  if (isAdeCloudComputer(env)) return false;
+  if (normalizeAppPackageChannel(env.ADE_PACKAGE_CHANNEL) !== "stable") return false;
+  if (env.ADE_DISABLE_AUTO_UPDATE_APPLY === "1") return false;
+  return true;
+}
+
+/**
+ * True on the real machine home when no desktop app data folder exists (a
+ * headless box that never installed the desktop): there is no `ade-state.json`
+ * to read, so the machine has the product defaults. False for an isolated or
+ * test home, which never acts for the machine.
+ */
+export function isMachineHomeWithoutDesktopState(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (env.ADE_DESKTOP_USER_DATA_PATH?.trim()) return false;
+  if (env.VITEST || env.NODE_ENV === "test") return false;
+  if (!isMachineAdeHome(resolveMachineAdeDir(env))) return false;
+  return resolveDesktopGlobalStatePath(env, platform) === null;
 }
 
 /**

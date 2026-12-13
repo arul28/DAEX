@@ -42,38 +42,38 @@ export type AutoUpdateDefaultOnFacts = {
   onlyWhenIdle: boolean;
 };
 
-/** What step 2 decides, read from the state before it runs. */
-export function autoUpdateDefaultOnFacts(source: GlobalState, currentVersion: string): AutoUpdateDefaultOnFacts {
-  const wentBack = source.wentBackFrom;
-  const previous = source.autoUpdatePreferences?.automaticInstall;
-  return {
+/** Step 2, or null once the machine was migrated. */
+export function migrateAutoUpdateDefaultOn(
+  state: GlobalState,
+  currentVersion: string,
+): { state: GlobalState; facts: AutoUpdateDefaultOnFacts } | null {
+  if (state.autoUpdateDefaultOnMigratedV1) return null;
+  const wentBack = state.wentBackFrom;
+  const previous = state.autoUpdatePreferences?.automaticInstall;
+  const facts: AutoUpdateDefaultOnFacts = {
     previousAutomaticInstall: typeof previous === "boolean" ? previous : null,
     deferredForRollback: Boolean(
       wentBack
       && typeof wentBack.version === "string"
       && compareUpdateVersions(currentVersion, wentBack.version) <= 0,
     ),
-    onlyWhenIdle: typeof source.autoUpdatePreferences?.onlyWhenIdle === "boolean"
-      ? source.autoUpdatePreferences.onlyWhenIdle
+    onlyWhenIdle: typeof state.autoUpdatePreferences?.onlyWhenIdle === "boolean"
+      ? state.autoUpdatePreferences.onlyWhenIdle
       : DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle,
   };
-}
-
-/** Step 2 applied to `base`, with the decision `facts` (from the state before it ran). */
-export function withAutoUpdateDefaultOn(base: GlobalState, facts: AutoUpdateDefaultOnFacts, wentBack: GlobalState["wentBackFrom"]): GlobalState {
-  if (facts.deferredForRollback && wentBack) {
-    return {
-      ...base,
-      autoUpdateDefaultOnMigratedV1: true,
-      autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: facts.onlyWhenIdle },
-      wentBackFrom: { ...wentBack, pausedAutomaticInstall: true },
-    };
-  }
-  return {
-    ...base,
-    autoUpdateDefaultOnMigratedV1: true,
-    autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: facts.onlyWhenIdle },
-  };
+  const migrated: GlobalState = facts.deferredForRollback && wentBack
+    ? {
+        ...state,
+        autoUpdateDefaultOnMigratedV1: true,
+        autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: facts.onlyWhenIdle },
+        wentBackFrom: { ...wentBack, pausedAutomaticInstall: true },
+      }
+    : {
+        ...state,
+        autoUpdateDefaultOnMigratedV1: true,
+        autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: facts.onlyWhenIdle },
+      };
+  return { state: migrated, facts };
 }
 
 export type AutoUpdatePreferenceReconcile = {
@@ -85,15 +85,11 @@ export type AutoUpdatePreferenceReconcile = {
 /** Steps 1 and 2 on one state; `state` is unchanged (same object) when neither applies. */
 export function reconcileAutoUpdatePreferences(state: GlobalState, currentVersion: string): AutoUpdatePreferenceReconcile {
   const cleared = clearPassedWentBack(state, currentVersion);
-  let next = cleared?.state ?? state;
-  let defaultOnMigrated: AutoUpdateDefaultOnFacts | null = null;
-  if (!next.autoUpdateDefaultOnMigratedV1) {
-    defaultOnMigrated = autoUpdateDefaultOnFacts(next, currentVersion);
-    next = withAutoUpdateDefaultOn(next, defaultOnMigrated, next.wentBackFrom);
-  }
+  const afterStep1 = cleared?.state ?? state;
+  const migrated = migrateAutoUpdateDefaultOn(afterStep1, currentVersion);
   return {
-    state: next,
+    state: migrated?.state ?? afterStep1,
     wentBackCleared: cleared ? { leftVersion: cleared.leftVersion, resumed: cleared.resumed } : null,
-    defaultOnMigrated,
+    defaultOnMigrated: migrated?.facts ?? null,
   };
 }

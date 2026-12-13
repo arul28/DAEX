@@ -450,7 +450,9 @@ An ask passed from scout to scout more than 3 times is refused, and one scout
 takes at most 200 asks a day. Asks wait in the scout's chat (`pendingBotAsks`)
 and start one at a time. A chat that rested through a brain stop still takes
 them (the ask's send reopens it), and at start each chat that still owes an
-answer (`bot-asks.json`) drains its queue without waiting for a new ask.
+answer (`bot-asks.json`) drains its queue without waiting for a new ask, except
+one the person closed or archived. An ask never goes ahead of the continue of a
+turn a restart cut off, nor past a question card the restart left open.
 
 ### Handoff rows and who sent a message
 

@@ -811,7 +811,8 @@ builds (such as Linux `.deb`). The steps live in `autoUpdateDefaultOn.ts`, and t
 closed-app Brain runs the same ones once per start
 (`reconcileHeadlessAutoUpdatePreferences`) on a machine whose desktop never opens,
 only with the desktop closed and never on DAEX Cloud, dev or manual-install builds.
-A box with no desktop data folder has no `ade-state.json` and is left as is.
+A box with no desktop data folder (or no file yet) has the default, on; an
+unreadable or corrupt file counts as off.
 
 - With idle-only on, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity

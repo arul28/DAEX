@@ -6956,6 +6956,8 @@ type ManagedChatSession = {
   backgroundLossWakeState?: "scheduled" | "dispatched";
   /** This process already ran restart recovery for this chat; never twice. */
   restartRecoveryDone?: boolean;
+  /** A restart continue is being armed (`armRestartResume`): a queued scout ask waits for it. */
+  restartContinueArming?: boolean;
   /**
    * `idleSinceAt` as it was when restart recovery began. Recovery closes the
    * cut-off turn and marks the chat idle, which would otherwise read as "the
@@ -28840,6 +28842,7 @@ export function createAgentChatService(args: {
     };
     const sessionId = managed.session.id;
     let resumeWillRun = false;
+    managed.restartContinueArming = true;
     void (async () => {
       await scheduledWorkReady;
       if (!scheduledWorkScheduler) return;
@@ -28900,6 +28903,9 @@ export function createAgentChatService(args: {
         });
       }
     })().finally(() => {
+      managed.restartContinueArming = false;
+      // The gate re-checks: held while the continue is still due, and its turn drains them at its end.
+      redrainBotAsks(managed);
       // Recovery held back the parent's "stopped" report for a resume that
       // will not run (capped, archived, the arm failed): send it now, or the
       // parent waits on a child that is not coming back.
@@ -35925,8 +35931,11 @@ export function createAgentChatService(args: {
    */
   const endLoadedWait = (managed: ManagedChatSession, itemId?: string): void => {
     if (itemId && managed.awaitingInputAtLoadItemId && managed.awaitingInputAtLoadItemId !== itemId) return;
+    const wasWaiting = managed.awaitingInputAtLoad === true;
     managed.awaitingInputAtLoad = false;
     managed.awaitingInputAtLoadItemId = null;
+    // Scout asks held behind the card (a card closed with no turn drains nothing else).
+    if (wasWaiting) redrainBotAsks(managed);
   };
 
   const emitPendingInputResolved = (
@@ -90316,6 +90325,8 @@ export function createAgentChatService(args: {
       if (hold) for (const entry of plannedChats) noteChatContinueDropped(entry.sessionId, hold);
       else await continueChatsAfterPlannedStop(plannedChats);
     }
+    // The continues go first; the terminal reopens below need not hold the asks.
+    drainBotAsksAfterRestart();
     if (planned.length === 0 && crash.cutOff.length === 0) {
       pruneCrashState();
       return;
@@ -91791,6 +91802,22 @@ export function createAgentChatService(args: {
         }
   );
 
+  /** A gate on the asks lifted with no turn to drain them at its end: look again now. */
+  const redrainBotAsks = (managed: ManagedChatSession | null | undefined): void => {
+    if (!managed || managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) return;
+    setTimeout(() => drainBotAsks(managed), 0);
+  };
+
+  /**
+   * A restart continue for this chat is being armed, or armed and not fired
+   * yet. Only `scheduled`: once it fires its turn holds the chat, and a paused
+   * one must not hold the asks for good.
+   */
+  const restartContinueOwed = (managed: ManagedChatSession): boolean =>
+    managed.restartContinueArming === true
+    || (scheduledWorkScheduler?.list(managed.session.id) ?? [])
+      .some((schedule) => schedule.status === "scheduled" && isUpdateResumeScheduledWork(schedule));
+
   /**
    * Is the scout's chat free to start the next ask now? A chat that rested
    * through a brain stop loads ended (`closed`, status `ended`); the ask's
@@ -91802,6 +91829,10 @@ export function createAgentChatService(args: {
     !managed.deleted
     && (!managed.closed || managed.session.status === "ended")
     && managed.session.status !== "active"
+    // A turn a restart cut off continues first (its end drains the asks), and
+    // a person's question card left open by the restart is answered first.
+    && !restartContinueOwed(managed)
+    && managed.awaitingInputAtLoad !== true
     && !runtimeMidTurn(managed)
     && !hasLivePendingInput(managed)
     && !ctoThreadIsBusy(managed);
@@ -91904,7 +91935,9 @@ export function createAgentChatService(args: {
     }
     const waiting = pruneDeletedBotAskChildren(managed);
     const staleLimit = waiting.length > 0 ? BOT_ASK_WAITING_CHILDREN_MAX_MS : BOT_ASK_STALE_IN_FLIGHT_MS;
-    const remainingMs = Math.max(1_000, staleLimit - (Date.now() - managed.botAskInFlight.startedAtMs));
+    const leftMs = staleLimit - (Date.now() - managed.botAskInFlight.startedAtMs);
+    // Past the limit while the chat is still held (a turn, a card): look once a minute, not every second.
+    const remainingMs = leftMs > 0 ? Math.max(1_000, leftMs) : 60_000;
     const timer = setTimeout(() => {
       botAskDrainTimers.delete(sessionId);
       drainBotAsks(managed);
@@ -92189,29 +92222,44 @@ export function createAgentChatService(args: {
    * (`ensureIdentitySession`); starting it now would refuse and fail the ask.
    * One file read when no scout here owes anything.
    */
+  let botAsksDrainedAfterRestart = false;
   const drainBotAsksAfterRestart = (): void => {
-    if (serviceDisposed) return;
-    const sessionIds = getBotAskRelay()?.pendingSessionIds() ?? [];
+    if (serviceDisposed || botAsksDrainedAfterRestart) return;
+    botAsksDrainedAfterRestart = true;
+    let sessionIds: string[] = [];
+    try {
+      sessionIds = getBotAskRelay()?.pendingSessionIds() ?? [];
+    } catch (error) {
+      logger.warn("agent_chat.bot_ask_restart_drain_failed", { error: getErrorMessage(error) });
+    }
     if (sessionIds.length === 0) return;
     let drained = 0;
     let skipped = 0;
     for (const sessionId of sessionIds) {
       if (serviceDisposed) return;
-      const row = sessionService.get(sessionId);
-      const persisted = row ? readPersistedState(sessionId) : null;
-      if (
-        !row
-        || persisted?.identityKey !== "cto"
-        || !chatAutoAdoptable(sessionId, persisted, { quiet: true })
-        || scoutChatNotHostedHere(sessionId)
-      ) {
+      try {
+        const row = sessionService.get(sessionId);
+        const persisted = row ? readPersistedState(sessionId) : null;
+        if (
+          !row
+          // Closed or archived by the person: nothing restarts it unattended (a new ask still may).
+          || row.status === "disposed"
+          || row.archivedAt
+          || persisted?.identityKey !== "cto"
+          || !chatAutoAdoptable(sessionId, persisted, { quiet: true })
+          || scoutChatNotHostedHere(sessionId)
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const managed = ensureManagedSession(sessionId);
+        if (managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) continue;
+        drainBotAsks(managed);
+        drained += 1;
+      } catch (error) {
         skipped += 1;
-        continue;
+        logger.warn("agent_chat.bot_ask_restart_drain_failed", { sessionId, error: getErrorMessage(error) });
       }
-      const managed = ensureManagedSession(sessionId);
-      if (managed.deleted || (!managed.pendingBotAsks?.length && !managed.botAskInFlight)) continue;
-      drainBotAsks(managed);
-      drained += 1;
     }
     logger.info("agent_chat.bot_ask_restart_drain", { drained, skipped });
   };
@@ -104148,6 +104196,11 @@ ${schedule.prompt}`
         return;
       }
       durableScheduleUiStatusById.set(schedule.id, status);
+      // A restart continue that ends without a turn (paused, cancelled, not
+      // delivered) no longer holds the scout's asks (`restartContinueOwed`).
+      if (isUpdateResumeScheduledWork(schedule) && status !== "scheduled" && status !== "fired") {
+        redrainBotAsks(managedSessions.get(schedule.sessionId));
+      }
       // Pausing this chat's scheduled work pauses its auto-resume row too, and
       // the state clients render has to follow the row rather than keep
       // counting down to a fire time that will not happen. The coordinator owns
@@ -104225,12 +104278,11 @@ ${schedule.prompt}`
     }
   });
   // After the scheduler starts: a mid-turn CLI's reopen is a scheduled row.
+  // It also drains the scout asks a stopped brain queued, once its planned-stop continues are armed;
+  // here too for a reopen that returned or failed before that step (once either way).
   void reopenCliSessionsAfterRestart().catch((error: unknown) => {
     logger.warn("agent_chat.cli_reopen_failed", { error: error instanceof Error ? error.message : String(error) });
-  });
-  void scheduledWorkReady.then(() => drainBotAsksAfterRestart()).catch((error: unknown) => {
-    logger.warn("agent_chat.bot_ask_restart_drain_failed", { error: getErrorMessage(error) });
-  });
+  }).then(() => drainBotAsksAfterRestart());
 
   /**
    * Scheduled sends. There is no schedule file: the drafts table is the only

@@ -27,7 +27,7 @@ import {
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
-import { autoUpdateDefaultOnFacts, clearPassedWentBack, withAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
+import { clearPassedWentBack, migrateAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
 import {
   classifyUpdateError,
   downloadedUpdateArchivePresent,
@@ -1247,12 +1247,10 @@ export function createAutoUpdateService({
   // passes `wentBackFrom.version`), enables `automaticInstall` for machines
   // still on the legacy default, and preserves any subsequent user opt-out
   // permanently across restarts and future updates.
-  if (!initialState.state.autoUpdateDefaultOnMigratedV1) {
-    // The same decision the closed-app Brain makes on a machine whose desktop never opens (`autoUpdateDefaultOn.ts`).
-    const activeWentBack = initialState.state.wentBackFrom;
-    const migration = autoUpdateDefaultOnFacts(initialState.state, currentVersion);
-    const buildMigratedState = (base: GlobalState): GlobalState => withAutoUpdateDefaultOn(base, migration, activeWentBack);
-    initialState.state = buildMigratedState(initialState.state);
+  // The same step the closed-app Brain runs on a machine whose desktop never opens (`autoUpdateDefaultOn.ts`).
+  const migration = migrateAutoUpdateDefaultOn(initialState.state, currentVersion);
+  if (migration) {
+    initialState.state = migration.state;
     try {
       // Read-modify-write via `readGlobalStateForUpdate` so a transiently
       // locked or corrupt state file throws instead of being wiped by `{}`.
@@ -1264,13 +1262,10 @@ export function createAutoUpdateService({
           ...(liveState.autoUpdatePreferences ? { autoUpdatePreferences: liveState.autoUpdatePreferences } : {}),
         };
       } else {
-        const persistedState = buildMigratedState({
-          ...liveState,
-          ...initialState.state,
-        });
+        const persistedState: GlobalState = { ...liveState, ...initialState.state };
         writeGlobalStateStrict(globalStatePath, persistedState);
         initialState.state = persistedState;
-        logger.info("autoUpdate.default_on_migrated", { ...migration, manualInstallOnly });
+        logger.info("autoUpdate.default_on_migrated", { ...migration.facts, manualInstallOnly });
       }
     } catch (error) {
       logger.warn("autoUpdate.default_on_migration_failed", {
