@@ -14689,16 +14689,21 @@ final class SyncService: ObservableObject {
     }
   }
 
-  /// Whether the focused computer takes Workstream Group edits and dissolves
-  /// (a group header's "…"). Older desktop builds omit the actions; the UI
-  /// then hides the control instead of offering one that always fails. A
-  /// row's own menu asks the chat's computer (`supportsChatRemoteAction`).
-  var supportsWorkGroupEditing: Bool {
-    supportsRemoteAction("session.updateWorkGroup")
+  /// Whether every computer holding one of these chats takes Workstream
+  /// Group edits (a group header's "…"), asked of each chat's own computer as
+  /// the row menu is. Older desktop builds omit the actions; the UI then hides
+  /// the control instead of offering one that fails on some members.
+  func supportsWorkGroupEditing(memberSessionIds: [String]) -> Bool {
+    supportsWorkGroupAction("session.updateWorkGroup", memberSessionIds: memberSessionIds)
   }
 
-  var supportsWorkGroupDissolve: Bool {
-    supportsRemoteAction("session.dissolveWorkGroup")
+  func supportsWorkGroupDissolve(memberSessionIds: [String]) -> Bool {
+    supportsWorkGroupAction("session.dissolveWorkGroup", memberSessionIds: memberSessionIds)
+  }
+
+  private func supportsWorkGroupAction(_ action: String, memberSessionIds: [String]) -> Bool {
+    !memberSessionIds.isEmpty
+      && memberSessionIds.allSatisfy { supportsChatRemoteAction(action, sessionId: $0) }
   }
 
   /// Put chats in a Workstream Group, or take them out with `nil`.
@@ -14751,11 +14756,11 @@ final class SyncService: ObservableObject {
     groupIds: [String],
     memberSessionIds: [String]
   ) async throws {
-    guard supportsRemoteAction("session.updateWorkGroup") else {
-      throw sessionLifecycleUnsupportedError("workstream group editing")
-    }
     let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
     guard !memberIds.isEmpty else { return }
+    guard supportsWorkGroupEditing(memberSessionIds: memberIds) else {
+      throw sessionLifecycleUnsupportedError("workstream group editing")
+    }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
     let baseline = try database.updateSessionWorkGroupMeta(
       sessionIds: memberIds,
@@ -14789,11 +14794,11 @@ final class SyncService: ObservableObject {
     groupIds: [String],
     memberSessionIds: [String]
   ) async throws {
-    guard supportsRemoteAction("session.dissolveWorkGroup") else {
-      throw sessionLifecycleUnsupportedError("workstream groups")
-    }
     let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
     guard !memberIds.isEmpty else { return }
+    guard supportsWorkGroupDissolve(memberSessionIds: memberIds) else {
+      throw sessionLifecycleUnsupportedError("workstream groups")
+    }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
     let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])

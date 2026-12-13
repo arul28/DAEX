@@ -3212,8 +3212,8 @@ struct WorkRootListScreen: View, Equatable {
       WorkStreamGroupSectionHeader(
         bucket: bucket,
         collapsed: collapsed,
-        canEdit: syncService.supportsWorkGroupEditing,
-        canDissolve: syncService.supportsWorkGroupDissolve,
+        canEdit: syncService.supportsWorkGroupEditing(memberSessionIds: bucket.allMemberIds),
+        canDissolve: syncService.supportsWorkGroupDissolve(memberSessionIds: bucket.allMemberIds),
         onToggle: { toggleWorkStreamGroupCollapsed(bucket) },
         onEdit: { workGroupEditorTarget = bucket.editorTarget },
         onDissolve: { workGroupDissolveTarget = bucket.dissolveTarget },

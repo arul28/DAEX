@@ -182,18 +182,22 @@ extension LanesTabView {
           pinnedLaneIds: pinnedLaneIds
         )
       }
+    // The same PR per lane the rows show, GitHub-only PRs included, so a
+    // lane's group never contradicts its row.
+    let prTags = lanePrTagByLaneId(
+      snapshots: laneSnapshots,
+      pullRequests: pullRequests,
+      githubPrs: syncService.laneGithubPrItems
+    )
     let grouping = buildLaneStateGrouping(
       snapshots: (showsFocusedMachineLanes ? filtered : []) + remoteFilteredForGrouping,
-      pullRequests: pullRequests
+      pullRequests: pullRequests,
+      prTagsByLaneId: prTags
     )
     let next = LaneListPresentation(
       filteredSnapshots: filtered,
       orderedSnapshots: laneListDisplayOrder(filtered),
-      lanePrTagsByLaneId: lanePrTagByLaneId(
-        snapshots: laneSnapshots,
-        pullRequests: pullRequests,
-        githubPrs: syncService.laneGithubPrItems
-      ),
+      lanePrTagsByLaneId: prTags,
       quickFilterCounts: counts,
       stateGrouping: grouping
     )

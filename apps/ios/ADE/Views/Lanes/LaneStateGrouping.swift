@@ -119,9 +119,14 @@ let laneStateStaleAfter: TimeInterval = 14 * 24 * 60 * 60
 /// above every group). Mirrors desktop's `classifyLaneState` with the data the
 /// phone actually carries: runtime buckets and chat counts, local git status,
 /// and the lane's PRs.
+/// `prTag` is the PR the lane's row shows (`selectLaneTabPrTag`, which also
+/// reads PRs found straight on GitHub); when present it decides Done and
+/// whether an open PR keeps the lane from Stale, so the group never disagrees
+/// with the row.
 func classifyLaneState(
   snapshot: LaneListSnapshot,
   pullRequests: [PullRequestListItem] = [],
+  prTag: LanePrTag? = nil,
   now: Date = Date()
 ) -> LaneStateGroupId? {
   let lane = snapshot.lane
@@ -140,7 +145,8 @@ func classifyLaneState(
 
   // Desktop's `pickPrimaryPr(prs)?.state === "merged"`: an open PR outranks an
   // older merged one, so a lane with new work in review is not Done.
-  let merged = pickPrimaryPr(prs)?.state == "merged"
+  let merged = (prTag?.state ?? pickPrimaryPr(prs)?.state) == "merged"
+  let tagIsOpen = prTag.map { $0.state == "open" || $0.state == "draft" } ?? false
   if lane.status.behind > 0 {
     // Rebasing finished work is never the next step, as on desktop: a merged
     // lane stays Done even when it also looks behind.
@@ -151,7 +157,7 @@ func classifyLaneState(
   // Stale needs the last commit time. The phone's lane cache has no column
   // for it, so a lane read back from the cache knows only when it was made,
   // and an old lane with fresh commits would read as Stale. Unknown is Quiet.
-  if openPrs.isEmpty, lane.lastCommitAt != nil,
+  if openPrs.isEmpty, !tagIsOpen, lane.lastCommitAt != nil,
      !laneActivityWithin(snapshot, window: laneStateStaleAfter, now: now) {
     return .stale
   }
@@ -213,12 +219,18 @@ func currentBranchPullRequests(
 func buildLaneStateGrouping(
   snapshots: [LaneListSnapshot],
   pullRequests: [PullRequestListItem] = [],
+  prTagsByLaneId: [String: LanePrTag] = [:],
   now: Date = Date()
 ) -> LaneStateGroupingResult {
   var primary: [LaneListSnapshot] = []
   var byGroup: [LaneStateGroupId: [LaneListSnapshot]] = [:]
   for snapshot in snapshots {
-    if let state = classifyLaneState(snapshot: snapshot, pullRequests: pullRequests, now: now) {
+    if let state = classifyLaneState(
+      snapshot: snapshot,
+      pullRequests: pullRequests,
+      prTag: prTagsByLaneId[snapshot.lane.id],
+      now: now
+    ) {
       byGroup[state, default: []].append(snapshot)
     } else {
       primary.append(snapshot)
