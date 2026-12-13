@@ -51064,9 +51064,20 @@ async function main(): Promise<void> {
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
+        // The brain's code frames (`function:line`) are for its crash report, not for a person reading `--text`.
+        const textOutput = (() => {
+          try {
+            return parseCliArgs(process.argv.slice(2)).options.text;
+          } catch {
+            return false;
+          }
+        })();
+        const details = textOutput && isRecord(error.details) && "frames" in error.details
+          ? Object.fromEntries(Object.entries(error.details).filter(([key]) => key !== "frames"))
+          : error.details;
         await writeProcessOutput(
           error.detailsOnStdout ? process.stdout : process.stderr,
-          `${JSON.stringify(error.details, null, 2)}\n`,
+          `${JSON.stringify(details, null, 2)}\n`,
         );
       }
       process.exitCode = 1;
