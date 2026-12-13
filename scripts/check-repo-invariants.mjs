@@ -631,7 +631,7 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
         const text = fs.readFileSync(abs, "utf8");
         // Preserve offsets for diagnostics when joining shell continuations.
         const commands = text.replace(/\\\r?\n/g, (match) => " ".repeat(match.length));
-        for (const match of commands.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)["']?cloud\b|\bapple\s+a11y-settings\b[^`\n]*?--(?:no-)?bold-text\b/g)) {
+        for (const match of commands.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)["']?cloud\b|\bapple\s+a11y-settings\b[^`\n]*?(?:--(?:no-)?(?:bold-text|reduce-motion)|--display-size)\b/g)) {
           errors.push(`${rel}:${text.slice(0, match.index).split(/\r?\n/).length}: unsupported Cloud iPhone command ${match[0]}.`);
         }
         CMD_RE.lastIndex = 0;

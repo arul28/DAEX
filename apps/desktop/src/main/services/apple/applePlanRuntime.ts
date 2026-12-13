@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { isForeignUncPath } from "../shared/utils";
 import {
   isApplePlanPrefSlot,
   isAppleSpendConsentResource,
@@ -283,12 +286,71 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     };
   };
 
+  const projectKeysCache = new Map<string, { atMs: number; gitFingerprint: string; keys: string[] }>();
+  const PROJECT_KEYS_TTL_MS = 30_000;
+  const gitIdentityFingerprint = (projectRoot: string): string => {
+    const statTag = (candidate: string): string => {
+      try {
+        const st = fs.lstatSync(candidate, { bigint: true });
+        return `${st.ino}:${st.mtimeNs}:${st.size}`;
+      } catch {
+        return "0";
+      }
+    };
+    const dotGit = path.join(projectRoot, ".git");
+    try {
+      const st = fs.lstatSync(dotGit, { bigint: true });
+      if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/im.exec(raw);
+        if (!match?.[1]) return `F:${st.ino}:${st.mtimeNs}:${st.size}`;
+        const adminDir = path.resolve(projectRoot, match[1].trim());
+        if (isForeignUncPath(projectRoot, adminDir)) return `F:${st.ino}:${st.mtimeNs}:${st.size}`;
+        let commonDir = path.dirname(path.dirname(adminDir));
+        try {
+          const common = fs.readFileSync(path.join(adminDir, "commondir"), "utf8").trim();
+          if (common) {
+            const candidate = path.resolve(adminDir, common);
+            if (!isForeignUncPath(projectRoot, candidate)) commonDir = candidate;
+          }
+        } catch {
+          // fallback to parent of worktrees/
+        }
+        return `W:${st.ino}:${st.mtimeNs}|${statTag(path.join(adminDir, "HEAD"))}|${statTag(path.join(commonDir, "config"))}`;
+      }
+      if (st.isDirectory()) {
+        return `D:${st.ino}:${st.mtimeNs}|${statTag(path.join(dotGit, "HEAD"))}|${statTag(path.join(dotGit, "config"))}`;
+      }
+      return `O:${st.ino}:${st.mtimeNs}`;
+    } catch {
+      return `N:${statTag(projectRoot)}`;
+    }
+  };
+  const cachedProjectKeys = async (projectRoot: string): Promise<string[]> => {
+    const nowMs = Date.now();
+    const gitFingerprint = gitIdentityFingerprint(projectRoot);
+    const cached = projectKeysCache.get(projectRoot);
+    if (cached && cached.gitFingerprint === gitFingerprint && nowMs - cached.atMs <= PROJECT_KEYS_TTL_MS) {
+      return [...cached.keys];
+    }
+    const keys = await resolveProjectKeysForRoot(projectRoot);
+    // Never cache empty/failed git probes so transient errors recover immediately on the next call.
+    if (keys.length > 0) {
+      projectKeysCache.set(projectRoot, { atMs: nowMs, gitFingerprint, keys });
+      if (projectKeysCache.size > 16) {
+        const oldest = projectKeysCache.keys().next().value;
+        if (oldest !== undefined) projectKeysCache.delete(oldest);
+      }
+    }
+    return [...keys];
+  };
+
   const probeAsc = async ({ projectRoot }: { projectRoot: string | null }): Promise<RawAscFact> => {
     const status = host.getAppStoreConnectStatus?.() ?? null;
     if (!status) return { connected: false };
     const bindings = new Map(Object.entries(status.projectTeams ?? {}).map(([key, team]) =>
       [normalizeAppStoreConnectProjectKey(key), team.trim().toLowerCase()]));
-    const keys = bindings.size && projectRoot ? await resolveProjectKeysForRoot(projectRoot) : [];
+    const keys = bindings.size && projectRoot ? await cachedProjectKeys(projectRoot) : [];
     keys.push(host.projectId);
     if (host.projectRoot) keys.push(`local:${host.projectRoot}`, host.projectRoot);
     const boundTeamId = keys.map((key) => bindings.get(normalizeAppStoreConnectProjectKey(key))).find(Boolean) ?? null;

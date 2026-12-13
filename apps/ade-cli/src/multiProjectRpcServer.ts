@@ -3551,31 +3551,62 @@ export function createMultiProjectRpcRequestHandler(
     }
   };
 
+  let cachedStaticRuntimeInfo: {
+    atMs: number;
+    envKey: string;
+    value: {
+      buildHash: string | null;
+      defaultRole: ReturnType<typeof normalizeAdeRuntimeRole>;
+      packageChannel: string | null;
+      projectRoot: string | null;
+      cliEntryPath: string | null;
+      desktopAppVersion: string | null;
+      installMode: ReturnType<typeof readDesktopUpdateInstallMode>;
+    };
+  } | null = null;
+  const RUNTIME_ENV_INFO_CACHE_MS = 2_000;
   const resolveRuntimeEnvInfo = () => {
-    const projectRoot = trimmedEnvOrNull("ADE_PROJECT_ROOT");
-    const packageChannel = trimmedEnvOrNull("ADE_PACKAGE_CHANNEL");
-    const desktopAppVersion = readInstalledDesktopAppVersion();
+    const rawBuildHash = trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH");
+    const rawRole = process.env.ADE_DEFAULT_ROLE ?? "";
+    const rawChannel = trimmedEnvOrNull("ADE_PACKAGE_CHANNEL");
+    const rawProjectRoot = trimmedEnvOrNull("ADE_PROJECT_ROOT");
+    const envKey = `${rawBuildHash ?? ""}\0${rawRole}\0${rawChannel ?? ""}\0${rawProjectRoot ?? ""}`;
+    const nowMs = Date.now();
+    let staticInfo = cachedStaticRuntimeInfo && cachedStaticRuntimeInfo.envKey === envKey && nowMs - cachedStaticRuntimeInfo.atMs < RUNTIME_ENV_INFO_CACHE_MS
+      ? cachedStaticRuntimeInfo.value
+      : null;
+    if (!staticInfo) {
+      staticInfo = {
+        buildHash: rawBuildHash ?? computeRuntimeBuildHash(),
+        defaultRole: normalizeAdeRuntimeRole(process.env.ADE_DEFAULT_ROLE),
+        packageChannel: rawChannel,
+        projectRoot: rawProjectRoot ? path.resolve(rawProjectRoot) : null,
+        // What this brain runs (its SEA `ade`, or the cli.cjs it was started
+        // with), so an `ade` from another install can tell this brain is not its
+        // own and leave it alone (lib/brainVersionSkew.ts).
+        cliEntryPath: resolveCurrentCliEntry(),
+        // The installed desktop app's version, beside this brain's own: after
+        // `ade brain update` they differ, and another device must not read the
+        // brain's version as the app's. Null on a machine with no app.
+        desktopAppVersion: readInstalledDesktopAppVersion(),
+        installMode: readDesktopUpdateInstallMode(),
+      };
+      cachedStaticRuntimeInfo = { atMs: nowMs, envKey, value: staticInfo };
+    }
+    // Mutable update facts are always read live (already async-cached internally) so `ade/initialize` and `ping` never disagree.
+    const automaticInstall = readMachineAutomaticInstall();
     return {
-      buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
-      defaultRole: normalizeAdeRuntimeRole(process.env.ADE_DEFAULT_ROLE),
-      packageChannel,
-      projectRoot: projectRoot ? path.resolve(projectRoot) : null,
-      // What this brain runs (its SEA `ade`, or the cli.cjs it was started
-      // with), so an `ade` from another install can tell this brain is not its
-      // own and leave it alone (lib/brainVersionSkew.ts).
-      cliEntryPath: resolveCurrentCliEntry(),
-      // The installed desktop app's version, beside this brain's own: after
-      // `ade brain update` they differ, and another device must not read the
-      // brain's version as the app's. Null on a machine with no app.
-      desktopAppVersion,
+      buildHash: staticInfo.buildHash,
+      defaultRole: staticInfo.defaultRole,
+      packageChannel: staticInfo.packageChannel,
+      projectRoot: staticInfo.projectRoot,
+      cliEntryPath: staticInfo.cliEntryPath,
+      desktopAppVersion: staticInfo.desktopAppVersion,
       // What kept the last update from installing, for the Machines card on
       // other computers; null when nothing did, or that version is in since.
-      lastUpdateBlock: readMachineUpdateBlock(() => desktopAppVersion),
-      ...(() => {
-        const automaticInstall = readMachineAutomaticInstall();
-        return typeof automaticInstall === "boolean" ? { automaticInstall } : {};
-      })(),
-      ...readDesktopUpdateInstallMode(),
+      lastUpdateBlock: readMachineUpdateBlock(() => staticInfo.desktopAppVersion),
+      ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      ...staticInfo.installMode,
     };
   };
 
