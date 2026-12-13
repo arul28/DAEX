@@ -725,6 +725,15 @@ work; this section is the wire contract it reads.
   Electron's event loop was wedged), the brain fails fast with a clear restart
   message, logs `brain.desktop_bridge_unresponsive` (warn), and captures a
   scrubbed Sentry warning (`desktop_bridge_unresponsive_on_remote_update`).
+- **Closed app opened by the brain**: with the app closed, the brain opens it
+  (`openApp`; macOS `open -g -a`, Windows `cmd /c start`, Linux the AppImage)
+  and waits up to 60 s for it on the bridge. The brain is the app binary run
+  as Node, and macOS `open` passes the caller's environment to the app, so
+  every launch goes through `guiAppLaunchEnv` (`shared/hostRuntimeEnv.ts`):
+  without it the app inherits `ELECTRON_RUN_AS_NODE=1`, starts as plain Node
+  and exits without a window. The CLI's own app launches (`daex desktop open`,
+  `daex setup`, `daex open daex://…`) and the brain's computer-use `open -a`
+  use the same helper.
 - **Quit deadline** during handoff: a soft mark at 10 s, 15 s after Squirrel
   signals staging complete, and a hard bound of 5 min on macOS (60 s
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls

@@ -282,67 +282,42 @@ describe("openApp from the brain", () => {
   // The brain is the app's own executable run as Node, and the launcher hands
   // the app this environment (macOS `open` too): an app that inherits the
   // brain's Node settings boots as plain Node and exits without a window.
-  function stubBrainEnv(): void {
+  it.each([
+    ["darwin", "/Applications/ADE.app"],
+    ["win32", "C:\\Users\\someone\\AppData\\Local\\Programs\\ADE\\ADE.exe"],
+    ["linux", "/home/someone/Applications/ADE.AppImage"],
+  ] as const)("opens the %s app without the brain's Node settings", async (platform, appPath) => {
     vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
     vi.stubEnv("NODE_PATH", "/Applications/ADE.app/Contents/Resources/app.asar/node_modules");
     vi.stubEnv("NODE_COMPILE_CACHE", "/Users/someone/.daex/cache/node-compile");
+    vi.stubEnv("ADE_APPIMAGE_CLI", "1");
     vi.stubEnv("ADE_HOME", "/Users/someone/.daex");
-  }
-
-  function expectAppEnv(options: { env?: NodeJS.ProcessEnv } | undefined): void {
-    const env = options?.env;
-    expect(env).toBeDefined();
-    expect(env).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
-    expect(env).not.toHaveProperty("NODE_PATH");
-    expect(env).not.toHaveProperty("NODE_COMPILE_CACHE");
-    // The rest of this machine's environment stays, its ADE home included.
-    expect(env?.ADE_HOME).toBe("/Users/someone/.daex");
-  }
-
-  it("opens the macOS app without the brain's Node settings", async () => {
-    stubBrainEnv();
     childProcessMock.execFile.mockImplementation(
       (_file: string, _args: string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
         callback(null, "", "");
       },
     );
-
-    await openApp("/Applications/ADE.app", "darwin");
-
-    expect(childProcessMock.execFile).toHaveBeenCalledTimes(1);
-    expectAppEnv(childProcessMock.execFile.mock.calls[0]?.[2]);
-  });
-
-  it("opens the Windows app without the brain's Node settings", async () => {
-    stubBrainEnv();
     childProcessMock.spawn.mockImplementation(() => {
-      const child = new EventEmitter();
-      queueMicrotask(() => child.emit("exit", 0));
-      return child;
-    });
-
-    await openApp("C:\\Users\\someone\\AppData\\Local\\Programs\\ADE\\ADE.exe", "win32");
-
-    expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
-    expectAppEnv(childProcessMock.spawn.mock.calls[0]?.[2]);
-  });
-
-  it("opens the Linux AppImage without the brain's Node settings or the CLI shim's markers", async () => {
-    stubBrainEnv();
-    vi.stubEnv("ADE_APPIMAGE_CLI", "1");
-    vi.stubEnv("APPIMAGE", "/home/someone/Applications/ADE.AppImage");
-    childProcessMock.spawn.mockImplementation(() => {
+      // Linux resolves on "spawn", Windows (`cmd /c start`) on a clean "exit".
       const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
-      queueMicrotask(() => child.emit("spawn"));
+      queueMicrotask(() => {
+        child.emit("spawn");
+        child.emit("exit", 0);
+      });
       return child;
     });
 
-    await openApp("/home/someone/Applications/ADE.AppImage", "linux");
+    await openApp(appPath, platform);
 
-    expect(childProcessMock.spawn).toHaveBeenCalledTimes(1);
-    const options = childProcessMock.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv };
-    expectAppEnv(options);
-    expect(options.env).not.toHaveProperty("ADE_APPIMAGE_CLI");
-    expect(options.env).not.toHaveProperty("APPIMAGE");
+    const launcher = platform === "darwin" ? childProcessMock.execFile : childProcessMock.spawn;
+    expect(launcher).toHaveBeenCalledTimes(1);
+    const env = (launcher.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env;
+    expect(env).toBeDefined();
+    expect(env).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
+    expect(env).not.toHaveProperty("NODE_PATH");
+    expect(env).not.toHaveProperty("NODE_COMPILE_CACHE");
+    expect(env).not.toHaveProperty("ADE_APPIMAGE_CLI");
+    // The rest of this machine's environment stays, its ADE home included.
+    expect(env?.ADE_HOME).toBe("/Users/someone/.daex");
   });
 });

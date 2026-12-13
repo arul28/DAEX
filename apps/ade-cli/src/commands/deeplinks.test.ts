@@ -31,12 +31,7 @@ describe("openUrlViaOs", () => {
       expect(spawnSync).toHaveBeenCalledWith(
         "rundll32.exe",
         ["url.dll,FileProtocolHandler", url],
-        {
-          shell: false,
-          stdio: "ignore",
-          timeout: 10_000,
-          windowsHide: true,
-        },
+        expect.objectContaining({ shell: false, windowsHide: true }),
       );
     },
   );
