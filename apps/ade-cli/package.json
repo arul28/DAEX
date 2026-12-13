@@ -47,7 +47,7 @@
     "jose": "^6.2.3",
     "node-cron": "^3.0.3",
     "node-pty": "^1.1.0",
-    "string-width": "^4.2.3",
+    "string-width": "^9.0.0",
     "tldts": "^7.5.1",
     "ws": "^8.20.0",
     "yaml": "^2.8.2",
