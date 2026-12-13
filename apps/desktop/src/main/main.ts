@@ -447,7 +447,6 @@ import {
   registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
-import { readLocalAccountMachineKey } from "../../../ade-cli/src/services/account/accountMachineSignOut";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -4916,13 +4915,10 @@ app.whenReady().then(async () => {
     }
   };
   const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
-    // The directory machine key (`sync-cloud-relay.json`), which Traffic Cop
-    // checks against `machines.machine_key`. Never the push-relay key: that
-    // one is unknown to the directory, so `/updates/health` answered 403.
-    const ctx = await resolveSharedTrafficCopContext({
-      secretsDir: machineAdeLayout.secretsDir,
-      readMachineKey: (dir) => readLocalAccountMachineKey(dir),
-    });
+    // Its default reader sends the directory machine key (`sync-cloud-relay.json`),
+    // which Traffic Cop checks against `machines.machine_key`. Never the
+    // push-relay key: the directory does not know it, so `/updates/health` answered 403.
+    const ctx = await resolveSharedTrafficCopContext({ secretsDir: machineAdeLayout.secretsDir });
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;

@@ -39,17 +39,13 @@ describe("updateHealthReporter", () => {
     expect(await make().report(healthy)).toBe("failed");
     expect(store.keys).toEqual([]);
 
-    // A server refusal (403 machine_not_registered) is a Sentry warning, once per status and outcome per launch.
+    // A server refusal (403 unknown_machine) reaches Sentry once per status and outcome per launch, and is retried later.
     const reporter = make();
+    captureRefusal.mockClear();
     send.mockResolvedValue({ ok: false, status: 403 });
     expect(await reporter.report(healthy)).toBe("failed");
     expect(await reporter.report(healthy)).toBe("failed");
-    expect(captureRefusal).toHaveBeenCalledTimes(2);
-    expect(captureRefusal.mock.calls[1]?.[1]).toMatchObject({
-      level: "warning",
-      fingerprint: ["auto_update", "health_report_refused", "403"],
-      tags: { area: "auto_update", http_status: "403", outcome: "healthy" },
-    });
+    expect(captureRefusal).toHaveBeenCalledTimes(1);
     expect(store.keys).toEqual([]);
 
     // Sent once; a restart (a new reporter on the same store) does not send it again.

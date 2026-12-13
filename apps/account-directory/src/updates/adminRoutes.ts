@@ -29,7 +29,7 @@ import {
   unpinRingRelease,
   type PinPlatformInput,
 } from "./rolloutRings";
-import { setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
+import { emitLayerOfferChanges, setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
 import {
   getRolloutPolicy,
   listRolloutPolicies,
@@ -143,27 +143,6 @@ function parsePinPlatformInput(entry: unknown): PinPlatformInput {
 /** An omitted platform means every pin of the ring; any other non-string is refused, never widened. */
 function layerOfferPlatformValid(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
-}
-
-/** One control event per changed ring pin: an offer set (keyed by its version) or cleared. */
-function emitLayerOfferChanges(
-  options: UpdatesAdminOptions,
-  action: "layer_offer_set" | "layer_offer_cleared",
-  key: { appId: string; track: UpdateTrack; ringName: string },
-  changed: readonly LayerOfferChange[],
-  now: number,
-): void {
-  const { appId, track, ringName } = key;
-  for (const change of changed) {
-    options.onControlEvent?.(
-      null,
-      { action, track, ring: ringName, platform: change.platform },
-      action === "layer_offer_set"
-        ? `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`
-        : `${appId}:${track}:${ringName}:${change.platform}`,
-      now,
-    );
-  }
 }
 
 type PostAdminContext = {

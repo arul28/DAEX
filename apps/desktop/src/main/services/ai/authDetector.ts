@@ -1285,7 +1285,7 @@ export async function verifyProviderApiKey(
         return {
           provider: normalizedProvider,
           ok: false,
-          message: `API key is valid, but ${BRAND.NAME} could not verify GPT-5 access with a cheap test model. Check model availability for this account.`,
+          message: `API key is valid, but ${BRAND.NAME} could not verify model access with a test model. Check model availability for this account.`,
           endpoint: listRequest.url,
           statusCode: listResponse.status,
           verifiedAt,

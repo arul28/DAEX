@@ -28,6 +28,7 @@ import {
   type RolloutPolicy,
   type VersionHealthSummary,
 } from "./healthReports";
+import { emitLayerOfferChanges } from "./ringLayerOffers";
 import { listUpdateRings, promoteRing, type RingSummary } from "./rolloutRings";
 import {
   ALL_PLATFORMS,
@@ -519,6 +520,16 @@ async function evaluateStage(
     null,
     { action: "auto_promoted", track, ring: toRing },
     `${appId}:${track}:${fromRing}->${toRing}:${promoted.targetVersion}`,
+    now,
+  );
+  // Like a manual promotion: each pin that took the source's fast-layer offer.
+  emitLayerOfferChanges(
+    args.hooks,
+    "layer_offer_set",
+    { appId, track, ringName: toRing },
+    promoted.promoted
+      .filter((pin) => pin.hasLayerOffer)
+      .map((pin) => ({ appId, track, ringName: toRing, platform: pin.platform, version: pin.layerOfferVersion })),
     now,
   );
   return result;

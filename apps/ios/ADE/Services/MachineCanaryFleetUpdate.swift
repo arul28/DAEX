@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // Canary-first "Update all" from the phone: the desktop's
@@ -5,8 +6,9 @@ import Foundation
 // the rest wait until it is back and healthy on its target version, so a
 // release that breaks a machine breaks one, not every computer at once.
 //
-// Pure orchestration: the update call, the wait and the cancel check are
-// handed in by `MachineUpdateStore`, so the rules here are tested alone.
+// The rules are pure: the update call, the wait and the cancel check are
+// handed in by `MachineUpdateStore`, so they are tested alone. The live wait
+// (`MachineCanaryWaiter`) and the store's rollout state types live here too.
 
 /// How the canary looks to the phone right now.
 struct MachineCanaryView: Equatable {
@@ -96,7 +98,7 @@ func judgeMachineCanary(
 /// How a rollout ended. `sent`: every machine sent an update, by fleet key.
 /// `untouched`: machines never sent anything because the canary did not come
 /// back healthy, or the rest was cancelled.
-struct MachineCanaryFleetResult: Equatable {
+struct MachineCanaryFleetResult {
   enum Outcome: String {
     case single
     case completed
@@ -113,14 +115,6 @@ struct MachineCanaryFleetResult: Equatable {
 
   /// The canary stopped the rollout; the person decides what next.
   var stoppedByCanary: Bool { outcome == .canaryFailed || outcome == .canaryTimeout }
-
-  static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.outcome == rhs.outcome
-      && lhs.canary?.id == rhs.canary?.id
-      && lhs.sent == rhs.sent
-      && lhs.untouched.map(\.id) == rhs.untouched.map(\.id)
-      && lhs.reason == rhs.reason
-  }
 }
 
 struct MachineCanaryFleetDeps {
@@ -192,5 +186,198 @@ func runMachineCanaryFleetUpdate(
     return MachineCanaryFleetResult(outcome: .canaryFailed, canary: canary, sent: sent, untouched: rest, reason: reason)
   case let .timeout(reason):
     return MachineCanaryFleetResult(outcome: .canaryTimeout, canary: canary, sent: sent, untouched: rest, reason: reason)
+  }
+}
+
+// MARK: - Store state and the live wait
+
+/// A machine held until a canary is back healthy: which canary.
+struct MachineCanaryWaitingOn: Equatable {
+  let canaryId: String
+  let canaryName: String
+  /// The canary came back healthy and this machine's send is starting: too late to cancel.
+  var released = false
+}
+
+/// A machine's place in a canary-first rollout: the canary (sending, or
+/// verifying its health), or waiting on one. Never both.
+enum MachineCanaryRole: Equatable {
+  case canary(verifying: Bool)
+  case waiting(MachineCanaryWaitingOn)
+}
+
+/// What a canary-first rollout says on a machine's row: the canary's step, or
+/// the canary it waits for (with Cancel).
+struct MachineCanaryLine: Equatable {
+  let text: String
+  /// The row's trailing control: short, so the machine's own name keeps its room.
+  let shortText: String
+  let waitingFor: MachineCanaryWaitingOn?
+}
+
+/// A rollout the canary stopped: the rest is untouched and the person decides
+/// what next (Try again, or Update remaining anyway).
+struct MachineCanaryStopped: Identifiable {
+  let id = UUID()
+  /// The surface that asked, so only that one presents the alert.
+  let origin: String
+  let result: MachineCanaryFleetResult
+
+  var canaryName: String { result.canary?.target.name ?? "The first computer" }
+
+  var title: String {
+    result.outcome == .canaryTimeout
+      ? "Stopped: \(canaryName) didn’t come back in time"
+      : "Stopped after \(canaryName) failed to update"
+  }
+
+  var message: String {
+    let count = result.untouched.count
+    let left = "\(count) other \(count == 1 ? "computer was" : "computers were") left untouched."
+    guard let reason = nonEmptyTrimmed(result.reason) else { return left }
+    return "\(left) \(reason)"
+  }
+}
+
+/// Reported to Sentry when a canary stops a rollout; grouped by outcome only,
+/// never a machine, a version or the reason text.
+enum MachineCanaryStopError: Error {
+  case canaryFailed
+  case canaryTimeout
+}
+
+/// One rollout's cancel switch: the machines still waiting on its canary are
+/// not sent anything. The canary's own update, already sent, carries on.
+@MainActor
+final class MachineCanaryRollout {
+  private(set) var cancelled = false
+  /// Ends the canary wait now, when one is running.
+  var onCancel: (() -> Void)?
+
+  func cancel() {
+    cancelled = true
+    let end = onCancel
+    onCancel = nil
+    end?()
+  }
+}
+
+/// Waits on the canary's own state changes, not a poll: one debounced
+/// subscription to the phone's live machine state, one timer for the timeout,
+/// and at most one more for the moment a brain that came back on the old
+/// version has stayed up long enough to call the install failed. Every
+/// subscription and timer is gone when it settles.
+@MainActor
+final class MachineCanaryWaiter {
+  private let attempt: MachineUpdateAttempt
+  private let targetVersion: String
+  private let timeoutReason: String
+  private let readView: () -> MachineCanaryView?
+  private var continuation: CheckedContinuation<MachineCanaryVerdict, Never>?
+  private var subscription: AnyCancellable?
+  private var timeoutTask: Task<Void, Never>?
+  private var settleTask: Task<Void, Never>?
+
+  init(
+    attempt: MachineUpdateAttempt,
+    targetVersion: String,
+    timeoutReason: String,
+    readView: @escaping () -> MachineCanaryView?,
+    continuation: CheckedContinuation<MachineCanaryVerdict, Never>
+  ) {
+    self.attempt = attempt
+    self.targetVersion = targetVersion
+    self.timeoutReason = timeoutReason
+    self.readView = readView
+    self.continuation = continuation
+  }
+
+  func start(changes: AnyPublisher<Void, Never>, timeout: TimeInterval) {
+    subscription = changes.sink { [weak self] in self?.evaluate() }
+    timeoutTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+      guard !Task.isCancelled, let self else { return }
+      // One last look: a change that landed with the timer still counts.
+      switch self.judge() {
+      case .healthy: self.finish(.healthy)
+      case let .failed(reason): self.finish(.failed(reason))
+      case .pending: self.finish(.timeout(self.timeoutReason))
+      }
+    }
+    evaluate()
+  }
+
+  private func judge() -> MachineCanaryJudgement {
+    judgeMachineCanary(attempt: attempt, targetVersion: targetVersion, view: readView(), now: Date())
+  }
+
+  private func evaluate() {
+    guard continuation != nil else { return }
+    switch judge() {
+    case .healthy: finish(.healthy)
+    case let .failed(reason): finish(.failed(reason))
+    case .pending: scheduleSettleLook()
+    }
+  }
+
+  /// Came back on the old version: look again when the settle window ends.
+  private func scheduleSettleLook() {
+    settleTask?.cancel()
+    settleTask = nil
+    guard let view = readView(), view.live,
+          let startedAt = view.facts?.brainStartedAt, startedAt > attempt.startedAt else { return }
+    let due = max(0, startedAt.addingTimeInterval(machineUpdateOldBrainSettle).timeIntervalSinceNow) + 0.25
+    settleTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(due * 1_000_000_000))
+      guard !Task.isCancelled else { return }
+      self?.evaluate()
+    }
+  }
+
+  func finish(_ verdict: MachineCanaryVerdict) {
+    guard let continuation else { return }
+    self.continuation = nil
+    subscription?.cancel()
+    timeoutTask?.cancel()
+    settleTask?.cancel()
+    continuation.resume(returning: verdict)
+  }
+}
+
+/// The phone's live view of its machines for the canary wait: the focused
+/// machine's main link, else the machine's roster connection. Holds both weakly.
+@MainActor
+struct MachineCanaryLiveState {
+  weak var syncService: SyncService?
+  weak var fleet: MachineFleet?
+
+  func view(for key: String) -> MachineCanaryView? {
+    guard let syncService else { return nil }
+    if key == syncService.focusedMachineKey {
+      return MachineCanaryView(
+        live: syncService.connectionState == .connected,
+        version: syncService.hostAppVersionByMachineKey[key],
+        facts: syncService.hostUpdateFactsByMachineKey[key]
+      )
+    }
+    guard let machine = fleet?.machine(for: key) else { return nil }
+    return MachineCanaryView(
+      live: machine.state == .live,
+      version: machine.appVersion ?? syncService.hostAppVersionByMachineKey[key],
+      facts: machine.updateFacts ?? syncService.hostUpdateFactsByMachineKey[key]
+    )
+  }
+
+  /// Any change to the phone's live machine state, at most a few times a second.
+  var changes: AnyPublisher<Void, Never> {
+    var sources: [AnyPublisher<Void, Never>] = []
+    if let syncService { sources.append(syncService.objectWillChange.map { _ in () }.eraseToAnyPublisher()) }
+    if let fleet { sources.append(fleet.objectWillChange.map { _ in () }.eraseToAnyPublisher()) }
+    // Throttled, not debounced: steady sync traffic must not starve the check.
+    // `objectWillChange` fires before the change lands, so read on the next turn.
+    return Publishers.MergeMany(sources)
+      .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
+      .receive(on: DispatchQueue.main)
+      .eraseToAnyPublisher()
   }
 }

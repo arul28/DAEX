@@ -27,9 +27,15 @@ final class MachineCanaryFleetUpdateTests: XCTestCase {
       : .failed("The update didn’t start.", now: now)
   }
 
+  private struct PhaseStep: Equatable {
+    let phase: MachineCanaryPhase
+    let canary: String
+    let waiting: [String]
+  }
+
   private final class Recorder {
     var sent: [String] = []
-    var phases: [String] = []
+    var phases: [PhaseStep] = []
   }
 
   private func run(
@@ -47,7 +53,7 @@ final class MachineCanaryFleetUpdateTests: XCTestCase {
       waitForHealthy: { _, _ in verdict },
       isCancelled: { cancelled },
       onPhase: { phase, canary, waiting in
-        recorder.phases.append("\(phase):\(canary.id):\(waiting.map(\.id).joined(separator: ","))")
+        recorder.phases.append(PhaseStep(phase: phase, canary: canary.id, waiting: waiting.map(\.id)))
       }
     ))
     return (result, recorder)
@@ -77,7 +83,8 @@ final class MachineCanaryFleetUpdateTests: XCTestCase {
     XCTAssertEqual(result.outcome, .completed)
     XCTAssertEqual(recorder.sent.first, "k2")
     XCTAssertEqual(Set(recorder.sent), ["k1", "k2", "k3"])
-    XCTAssertEqual(recorder.phases, ["updating:k2:k1,k3", "verifying:k2:k1,k3", "done(released: true):k2:k1,k3"])
+    XCTAssertEqual(recorder.phases.map(\.phase), [.updating, .verifying, .done(released: true)])
+    XCTAssertTrue(recorder.phases.allSatisfy { $0.canary == "k2" && $0.waiting == ["k1", "k3"] })
     XCTAssertTrue(result.untouched.isEmpty)
   }
 
@@ -96,7 +103,7 @@ final class MachineCanaryFleetUpdateTests: XCTestCase {
       XCTAssertEqual(result.untouched.map(\.id), ["k2", "k3"], name)
       XCTAssertEqual(result.reason, reason, name)
       XCTAssertEqual(result.stoppedByCanary, outcome == .canaryFailed || outcome == .canaryTimeout, name)
-      XCTAssertEqual(recorder.phases.last, "done(released: false):k1:k2,k3", name)
+      XCTAssertEqual(recorder.phases.last, PhaseStep(phase: .done(released: false), canary: "k1", waiting: ["k2", "k3"]), name)
     }
   }
 

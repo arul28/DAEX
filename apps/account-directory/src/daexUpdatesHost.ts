@@ -11,7 +11,7 @@ import * as Sentry from "@sentry/cloudflare";
 
 import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
-import { reportCloudFailure } from "./cloud/store";
+import { admitThrottledReport, logCloud, reportCloudFailure } from "./cloud/store";
 import { readPublicLatestReleases } from "./latestReleases";
 import type { UpdateFailureReport, UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
@@ -55,22 +55,21 @@ export async function daexMachineRegistered(db: D1Database, userId: string, mach
   return row != null;
 }
 
-/** One Sentry event per fingerprint per hour per isolate; the Worker's event budget bounds the rest. */
-const UPDATE_FAILURE_REPORT_INTERVAL_MS = 60 * 60_000;
-const lastUpdateFailureReport = new Map<string, number>();
-
 /**
  * A machine newly failing an update, as a Sentry warning grouped by ring,
  * platform, update kind and reason: a friend's broken fast layer or rollback
  * is one issue the owner sees, with the ring in its tags. Closed fields only;
  * the account and machine stay in D1 (`update_health_reports`, hashed).
  */
-export function reportDaexUpdateFailure(report: UpdateFailureReport, now = Date.now()): void {
+export function reportDaexUpdateFailure(report: UpdateFailureReport): void {
   const reason = report.failureReason ?? "other";
   const fingerprint = ["updates", "health_failure", report.ringName, report.platform, report.updateKind, reason];
-  const key = fingerprint.join(":");
-  if (now - (lastUpdateFailureReport.get(key) ?? 0) < UPDATE_FAILURE_REPORT_INTERVAL_MS) return;
-  lastUpdateFailureReport.set(key, now);
+  logCloud("updates.health_failure", {
+    ring: report.ringName, platform: report.platform, track: report.track, version: report.version,
+    updateKind: report.updateKind, outcome: report.outcome, reason, inAudience: report.inAudience,
+  });
+  // Once per fingerprint an hour per isolate; the Worker's event budget bounds the rest.
+  if (!admitThrottledReport(fingerprint.join(":"))) return;
   Sentry.captureMessage(`updates.health_failure: ${report.outcome} on ${report.ringName}`, {
     level: "warning",
     fingerprint,

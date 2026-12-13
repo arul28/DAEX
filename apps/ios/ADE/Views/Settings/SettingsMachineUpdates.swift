@@ -205,10 +205,12 @@ struct MachineCanaryLineView: View {
   var body: some View {
     HStack(spacing: 8) {
       ProgressView().controlSize(.small)
-      Text(line.text)
+      Text(compact ? line.shortText : line.text)
         .font(.system(size: compact ? 12 : 13))
         .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(1)
+        .fixedSize(horizontal: compact, vertical: false)
+        .accessibilityLabel(line.text)
       if !compact { Spacer(minLength: 0) }
       if let waiting = line.waitingFor {
         Button("Cancel") { store.cancelCanaryRollout(canaryId: waiting.canaryId) }

@@ -799,8 +799,9 @@ async function handleHealthReportRequest(
       try {
         const { appId: _appId, ...fields } = input;
         options.onUpdateFailureReported?.({ ...fields, ringName, inAudience });
-      } catch {
+      } catch (error) {
         // Reporting never costs the check-in or the brake.
+        console.warn("updates.failure_report_hook_failed", error instanceof Error ? error.name : "error");
       }
       try {
         await evaluateAutoBrake(env.DB, {
