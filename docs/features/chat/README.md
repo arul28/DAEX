@@ -1252,9 +1252,9 @@ Codex takes approval/sandbox changes at thread or turn start. Switching a live
 session to Full Auto also resolves pending requests confined to the lane.
 When Codex names a file request's changes, Full Auto checks every path from
 the matching thread, turn and item, both ends of a move included. A grant root
-is binding, and a list this build cannot read whole still needs approval. In
-modes that ask, “Allow for this chat” covers the requested root or the same
-set of files.
+is binding, and a list this build cannot read whole still needs approval and is
+never remembered as a chat-wide grant. In modes that ask, “Allow for this
+chat” covers the requested root or the same set of files.
 
 ### Steer queue
 

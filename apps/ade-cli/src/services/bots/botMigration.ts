@@ -35,6 +35,7 @@ import {
   ctoBotIdFor,
   ctoBotScopeFor,
   ctoHomeRecordToBotHome,
+  isSameProject,
   legacyAvatarToBotLook,
   normalizeBotName,
 } from "../../../../desktop/src/shared/botRegistry";
@@ -116,8 +117,21 @@ export async function writeProjectCtoRows(args: {
   const repoId = args.registry.list().find((bot) => addressIds.has(bot.id))?.id ?? args.registry.canonicalId(ownId);
   const localId = localScope ? ctoBotIdFor(localScope) : null;
   const localTombstone = localId ? args.registry.read().deleted.find((entry) => entry.id === localId) : undefined;
+  // A folder that was linked to one repository and then pointed at another
+  // still has the local id, so a delete filed there names its old repository.
+  // Carry it only while its note is the folder's own or names this project.
+  const tombstoneNote = localTombstone?.project ?? null;
+  const tombstoneIsThisProject = localTombstone !== undefined && (
+    !tombstoneNote
+    || (!tombstoneNote.origin && !tombstoneNote.addresses?.length)
+    || isSameProject(tombstoneNote, {
+      origin: args.project.origin,
+      name: args.project.displayName,
+      localDeviceId: args.project.deviceId,
+    })
+  );
   const repoLive = args.registry.get(repoId);
-  if (localTombstone) {
+  if (localTombstone && tombstoneIsThisProject) {
     // The folder's CTO was deleted before it had a remote. The repository's
     // address names the same CTO, so the delete covers it: carry the tombstone
     // over so a duplicate an older build made goes too. A repository CTO made

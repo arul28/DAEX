@@ -139,6 +139,23 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     expect(registry.get(ID) === null).toBe(expected === "deleted");
   });
 
+  it("does not carry a delete made for a different repository", async () => {
+    const { settings, registry } = accountRows();
+    // This repository's CTO was made earlier, from its own checkout.
+    await writeProjectCtoRows({ registry, project, identity, now: () => new Date("2026-12-01") });
+    // This folder's CTO was later linked to another repository, then deleted.
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity, now: () => new Date("2026-12-02") });
+    settings.set("all", botSettingKey("project", localId), {
+      origin: "https://github.com/acme/old", name: "app", addresses: ["repo:github.com/acme/old"],
+    });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" } }]);
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toMatchObject({ outcome: "present", botId: ID });
+    expect(registry.get(ID)?.id).toBe(ID);
+    expect(registry.isDeleted(ID)).toBe(false);
+  });
+
   it("is never written by a computer that hasn't read the account, where it looks missing", async () => {
     const { settings, registry } = accountRows();
     settings.sync = async () => "unavailable";

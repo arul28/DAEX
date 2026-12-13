@@ -918,6 +918,52 @@ describe("createAgentChatService", () => {
       expect(summary?.codexSandbox).toBe("danger-full-access");
     });
 
+    it("does not remember an incomplete file set as a chat-wide grant", async () => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => {
+        if (mode === "edit") {
+          return { approvalPolicy: "untrusted", sandbox: "workspace-write" };
+        }
+        if (mode === "full-auto") {
+          return { approvalPolicy: "never", sandbox: "danger-full-access" };
+        }
+        return { approvalPolicy: "on-request", sandbox: "read-only" };
+      });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        permissionMode: "edit",
+      });
+
+      await service.sendMessage({
+        sessionId: session.id,
+        text: "Make the change.",
+      }, { awaitDispatch: true });
+
+      await vi.waitFor(() => {
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
+      });
+
+      const edit = { path: path.join(tmpRoot, "app.ts"), kind: { type: "update", move_path: null } };
+      const incomplete = [edit, { kind: { type: "delete" } }];
+      requestFileChange("file-partial-1", incomplete);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-partial-1"
+      )).toBe(true));
+      await service.respondToInput({ sessionId: session.id, itemId: "file-partial-1", decision: "accept_for_session" });
+      requestFileChange("file-partial-2", incomplete);
+      // The files this build could read are not a set the person approved:
+      // the next request may hold one this one could not read.
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-partial-2"
+      )).toBe(true));
+      expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-partial-2")).toBeUndefined();
+    });
+
     it("keeps escaped Codex command and file-change approvals manual in full-auto", async () => {
       vi.mocked(mapPermissionToCodex).mockImplementation((mode) => {
         if (mode === "full-auto") {
