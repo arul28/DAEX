@@ -41,7 +41,7 @@ import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
 /**
  * The iPhone Duo's own surface: folding and reading its pose, the panel a
  * screenshot should capture, Apple's 3D model and agent skill from the local
- * Xcode, the App Store Duo set, and the broker that hands `ade apple render`
+ * Xcode, the App Store Duo set, and the broker that hands `daex apple render`
  * to an open Apple pane. Everything else about the device is the simulator
  * service's; this module gets what it needs from it as deps.
  */
@@ -105,7 +105,7 @@ const DUO_POSTURE_RETRY_MS = 250;
 /** iOS animates into the new panel's layout after it switches. */
 const LAYOUT_SETTLE_MS = 1_200;
 /**
- * How long `ade apple render` waits for a window to take the request. A live
+ * How long `daex apple render` waits for a window to take the request. A live
  * pane acks at once; a window's render host waits 1.5 s for panes first, and a
  * window on another machine hears the request over its event pump.
  */
@@ -603,7 +603,7 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
   };
 
   /**
-   * `ade apple render`: renders need a 3D view, so the request goes to every
+   * `daex apple render`: renders need a 3D view, so the request goes to every
    * desktop window with the project open (here, or pinned to this machine).
    * A live Apple pane for the lane acks at once; failing that, a window's
    * off-screen render host acks after giving panes first claim. Whoever acks

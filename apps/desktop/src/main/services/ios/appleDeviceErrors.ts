@@ -97,10 +97,10 @@ export class AppleDeviceNotLaneOwnedError extends Error {
   constructor(readonly simulator: { udid: string; name: string }, readonly reason: AppleDeviceNotLaneOwnedReason) {
     // A second model (an iPad beside an iPhone Duo) is an extra device of the
     // lane's own, not somebody else's simulator.
-    const EXTRA = " For another model alongside it, `ade apple device-create --extra --device-type <model>` makes the lane an extra device to drive with --device.";
-    const OWN_DEVICE = `Use this lane's own device: \`ade apple device-create\` makes one.${EXTRA}`;
-    const ATTACH_FIRST = "If the user named it, attach it first with `ade apple device-attach --simulator <udid>`; "
-      + `otherwise use this lane's own device (\`ade apple device-create\` makes one).${EXTRA}`;
+    const EXTRA = " For another model alongside it, `daex apple device-create --extra --device-type <model>` makes the lane an extra device to drive with --device.";
+    const OWN_DEVICE = `Use this lane's own device: \`daex apple device-create\` makes one.${EXTRA}`;
+    const ATTACH_FIRST = "If the user named it, attach it first with `daex apple device-attach --simulator <udid>`; "
+      + `otherwise use this lane's own device (\`daex apple device-create\` makes one).${EXTRA}`;
     const explain: Record<AppleDeviceNotLaneOwnedReason["kind"], [string, string]> = {
       "other-lane": [`belongs to lane ${reason.kind === "other-lane" ? reason.laneLabel : ""}`, OWN_DEVICE],
       "other-project": [`is a ${BRAND.NAME} device that a lane of another ${BRAND.NAME} project is using`, OWN_DEVICE],
@@ -128,12 +128,12 @@ export class AppleLaneDeviceReleasedError extends Error {
   constructor(readonly release: AppleLaneDeviceRelease, nowMs: number) {
     const minutes = Math.max(0, Math.round((nowMs - Date.parse(release.releasedAt)) / 60_000));
     const when = minutes < 1 ? "less than a minute ago" : `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-    const who = release.by === "agent" ? "by an agent (`ade apple device-detach`)" : "from the Apple Development pane or the tools card";
+    const who = release.by === "agent" ? "by an agent (`daex apple device-detach`)" : "from the Apple Development pane or the tools card";
     super(
       `${APPLE_LANE_DEVICE_RELEASED_CODE}: this lane gave up its device ${release.name} (${release.udid}) ${when}, ${who}, `
         + `and it is still installed. ${BRAND.NAME} does not make a new device in its place. `
-        + `Run \`ade apple device-attach --simulator ${release.udid}\` to take it back, `
-        + "or `ade apple device-create` for a new, empty device.",
+        + `Run \`daex apple device-attach --simulator ${release.udid}\` to take it back, `
+        + "or `daex apple device-create` for a new, empty device.",
     );
     this.name = "AppleLaneDeviceReleasedError";
   }

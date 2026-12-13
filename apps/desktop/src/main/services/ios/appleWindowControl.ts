@@ -18,7 +18,7 @@ import { APPLE_HELPER_UNAVAILABLE_CODE, SimHelperError, type SimHelperTransport 
 import { BRAND } from "../../../shared/brand";
 
 /**
- * `ade apple window`: an iPad's front window, read and laid out the way a
+ * `daex apple window`: an iPad's front window, read and laid out the way a
  * person does it (the top strip to move it, the corner grabber to size it,
  * the green Zoom button's menu for the tiled layouts). Every gesture runs in
  * the Apple service's control queue, through its helper, in screen points.
@@ -378,7 +378,7 @@ export function createAppleWindowControl(deps: AppleWindowControlDeps) {
     : "no window");
 
   /**
-   * Lay out the front app's window on an iPad (`ade apple window`). Every
+   * Lay out the front app's window on an iPad (`daex apple window`). Every
    * action ends with a read of the frame; `applied` says whether it landed.
    */
   const windowLayout = async (
@@ -409,7 +409,7 @@ export function createAppleWindowControl(deps: AppleWindowControlDeps) {
     if (start.lost) {
       throw new AdeExpectedError(
         `${APPLE_WINDOWING_UNAVAILABLE_CODE}: ${start.appName ?? "The app"} is in a window ${BRAND.NAME} cannot find: the helper could not place it, and its resize grabber and window controls did not answer (the window may hang off the screen's right or bottom edge). `
-          + "Drag it back on screen, or bring it back with ade apple relaunch, then try again.",
+          + "Drag it back on screen, or bring it back with daex apple relaunch, then try again.",
         "user",
       );
     }
@@ -421,7 +421,7 @@ export function createAppleWindowControl(deps: AppleWindowControlDeps) {
       throw new AdeExpectedError(
         `${APPLE_WINDOWING_UNAVAILABLE_CODE}: the app in front is not in a resizable window, so there is nothing to lay out. `
           + "Window layouts need an iPad in windowed mode (iPadOS 26+): in the simulator's Settings › Multitasking & Gestures, choose Windowed Apps. "
-          + "An iPhone has no windows. Bring the app to the front first (ade apple relaunch --bundle-id <id>).",
+          + "An iPhone has no windows. Bring the app to the front first (daex apple relaunch --bundle-id <id>).",
         "user",
       );
     }

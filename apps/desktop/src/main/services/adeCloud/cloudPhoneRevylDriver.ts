@@ -492,7 +492,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         if (screen.elements.length || read >= LAUNCH_SETTLE_READS) return screenText(screen);
       } catch (error) {
         if (error instanceof CloudPhoneGoneError) return "The cloud iPhone stopped right after the launch.";
-        return `The screen couldn't be read just now (${error instanceof Error ? withoutPhoneProviderNames(error.message) : "no answer"}). Run ade apple snapshot to look again.`;
+        return `The screen couldn't be read just now (${error instanceof Error ? withoutPhoneProviderNames(error.message) : "no answer"}). Run daex apple snapshot to look again.`;
       }
     }
   }
@@ -791,7 +791,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         case "text_size": {
           // An iPhone takes a content size code alone (Revyl: "Each platform refuses the other's form"); the Mac's
-          // names (`simctl ui content_size`, as `ade apple content-size` documents) map onto them.
+          // names (`simctl ui content_size`, as `daex apple content-size` documents) map onto them.
           const size = (value ?? "").toLowerCase();
           const code = CONTENT_SIZE_CODES[size] ?? (Object.values(CONTENT_SIZE_CODES).includes(size) ? size : null);
           if (!code) return textAnswer("text_size on this cloud iPhone is a content size code: xs, s, m, l (the default), xl, xxl, xxxl, ax-m, ax-l, ax-xl, ax-xxl or ax-xxxl (or the Mac's names, such as accessibility-large). No code is exactly 200%: ax-l is about 194% for body text, ax-xl about 235%.", true);

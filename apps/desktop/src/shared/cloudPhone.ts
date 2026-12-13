@@ -230,3 +230,8 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
   /** Active daily Cloud iPhone spend cap in minutes/day (UTC) for this project/lane, when configured. */
   dailyCapMinutes?: number | null;
 };
+
+/** A cloud build's configuration: any the project defines (Debug, Release, its own), as a plain name a build command can carry. */
+export const CLOUD_BUILD_CONFIGURATION = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
+/** An Xcode version a cloud build may ask for (`27.2`). */
+export const CLOUD_XCODE_VERSION = /^\d{2}\.\d$/;

@@ -1090,7 +1090,25 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         probeAsc: async () => ({ connected: true, boundTeamId: "TEAM123456" }),
       });
       await expect(laneResolver.plan({ intent: "preview", laneId: "unknown" })).rejects.toThrow();
-      await expect(laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: appDir })).rejects.toThrow();
+      // A cwd outside the lane the caller may not name plans the lane, and says so.
+      const notLane = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: appDir });
+      expect(notLane.target.projectRoot).toBe(fs.realpathSync(laneWorktree));
+      expect(notLane.why).toMatch(/Planned this lane's folder/);
+      // The person's own app folder outside the project: refused to a caller from
+      // another computer, planned for one on this computer (`outsideFolders`),
+      // from --project-root or from the folder itself, with steps that name it.
+      const ownApp = makeTempDir("apple-plan-own-app-");
+      fs.writeFileSync(path.join(ownApp, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      await expect(laneResolver.plan({ intent: "preview", laneId: "lane-wt", projectRoot: ownApp }))
+        .rejects.toThrow(/outside this lane's folder/);
+      const own = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", projectRoot: ownApp, outsideFolders: true });
+      expect(own.target.projectRoot).toBe(fs.realpathSync(ownApp));
+      expect(own.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--project-root", fs.realpathSync(ownApp), "--install"]));
+      const ownCwd = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: ownApp, outsideFolders: true });
+      expect(ownCwd.target.projectRoot).toBe(fs.realpathSync(ownApp));
+      // The primary checkout belongs to other chats: refused even then.
+      await expect(laneResolver.plan({ intent: "preview", laneId: "lane-wt", projectRoot: appDir, outsideFolders: true }))
+        .rejects.toThrow(/inside this DAEX project/);
       const nested = path.join(laneWorktree, "nested");
       fs.mkdirSync(nested);
       fs.writeFileSync(path.join(nested, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
@@ -1105,7 +1123,8 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(peerArgs).toContain("nested");
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
-      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--text"]);
+      // No node_modules yet (a fresh app): the step installs first instead of failing deps_missing.
+      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--install", "--text"]);
 
       const laneShip = await laneResolver.plan({ intent: "ship", laneId: "lane-wt" });
       expect(laneShip.options[0]?.steps[0]?.argv).toEqual([

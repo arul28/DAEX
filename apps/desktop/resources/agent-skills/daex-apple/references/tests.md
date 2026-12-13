@@ -4,9 +4,14 @@
 testing off and DerivedData in the lane's cache
 (`.ade/cache/ios-simulator/DerivedData`), which DAEX deletes with the lane. One
 test run goes at a time on the Mac (`APPLE_TEST_RUN_BUSY`: wait, then run
-again). A failing test comes back as `passed: false` with the failures and the
-log path; it is not an error. `--text` prints the counts (XCTest and Swift
+again). A failing test comes back as `passed: false` with the failures, the
+log path and `reason` (xcodebuild's own error, such as a `--only` target that
+"isn't a member of the specified test plan or scheme"), and the command exits
+1. A run where no test ran (an `--only` that matched nothing) is a failure
+too, never "passed". `--text` prints the counts (XCTest and Swift
 Testing together), each failing test with its file, line and message, then
 xcodebuild's own failure lines, the log and the result bundle; `--json` has
 the same as `failures: [{test, file, line, message}]`. An XCTest name there
-(`ADETests/SyncTests/testX`) is what `--only` takes.
+(`ADETests/SyncTests/testX`) is what `--only` takes: `Target/Class/test`, or
+`Target/Class` and `Target` for wider filters. The first part is the test
+target, not a suite name.

@@ -634,8 +634,8 @@ export function createAppleRuntimeManager(deps: AppleRuntimeManagerDeps) {
       const names = group.deviceTypes.slice(0, 3).map((type) => type.name).join(", ")
         + (group.deviceTypes.length > 3 ? ` and ${group.deviceTypes.length - 3} more` : "");
       const command = group.installVersion && appleRuntimeScore(group.installVersion) !== score
-        ? `ade apple runtimes install --version ${group.installVersion}`
-        : "ade apple runtimes install (no --version: Xcode fetches what its SDK needs)";
+        ? `daex apple runtimes install --version ${group.installVersion}`
+        : "daex apple runtimes install (no --version: Xcode fetches what its SDK needs)";
       return `${names} need ${group.name}: run \`${command}\``;
     });
     throw new AppleRuntimeAlreadyInstalledError(`iOS ${same.version} is already installed, and ${runsText}. ${steps.join(". ")}.`);

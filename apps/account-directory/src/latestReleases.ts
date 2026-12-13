@@ -57,6 +57,11 @@ const reader = createLatestByTrackReader({
   minIntervalMs: READ_INTERVAL_MS,
 });
 
+/** The newest public build of each track, from the same 10-minute cached GitHub read (`daexUpdatesHost.ts`). */
+export function readPublicLatestReleases(): Promise<LatestReleasesResponse> {
+  return reader.refresh();
+}
+
 export function isLatestReleasesRequest(url: URL): boolean {
   return url.pathname.replace(/\/+$/, "") === LATEST_RELEASES_PATH;
 }
