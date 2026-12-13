@@ -268,9 +268,9 @@ async function loadShellFromSelf(): Promise<string | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SELF_FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${origin}/index.html`, {
-      // Cache the SPA shell for 60s edge-to-edge — index.html changes only
-      // on deploy.
+    const res = await fetch(`${origin}/spa.html`, {
+      // Cache the empty SPA shell for 60s edge-to-edge — spa.html changes only
+      // on deploy, and avoids inheriting the prerendered homepage markup/canonical.
       headers: { "cache-control": "max-age=60" },
       signal: controller.signal,
     });

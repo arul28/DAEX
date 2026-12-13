@@ -15,6 +15,17 @@
     <loc>https://daex.dev/privacy</loc>
   </url>
   <url>
+    <loc>https://daex.dev/security</loc>
+  </url>
+  <url>
     <loc>https://daex.dev/terms</loc>
   </url>
+  <url><loc>https://daex.dev/cloud</loc></url>
+  <url><loc>https://daex.dev/ios-apps</loc></url>
+  <url><loc>https://daex.dev/models</loc></url>
+  <url><loc>https://daex.dev/desktop</loc></url>
+  <url><loc>https://daex.dev/scouts</loc></url>
+  <url><loc>https://daex.dev/testing</loc></url>
+  <url><loc>https://daex.dev/web</loc></url>
+  <url><loc>https://daex.dev/prs</loc></url>
 </urlset>

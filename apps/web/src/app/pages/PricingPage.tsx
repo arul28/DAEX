@@ -1,961 +1,551 @@
-import { useRef, useState, type ComponentType, type ReactNode } from "react";
-import { ArrowDown, Bot, Check, ChevronDown, Clock, Gift, Recycle, X } from "lucide-react";
-
-import { AdsControl } from "../../components/cloud/AdsControl";
-import { CloudLockup } from "../../components/cloud/CloudMark";
-import { ComingSoon } from "../../components/cloud/ComingSoon";
-import { SizesStrip } from "../../components/cloud/CloudIphone";
-import { PlanAllowance, freeSmallNote } from "../../components/cloud/PlanAllowance";
-import { PlanButton } from "../../components/cloud/PlanButton";
-import { Moon, NightSky, PlanTower } from "../../components/cloud/NightCity";
-import { InstallBlock } from "../../components/home/Hero";
-import { Page } from "../../components/Page";
-import { RIVALS } from "../../lib/cloudCompetitors";
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowRight, BookOpen, Laptop, Layers, Plus, Smartphone } from "lucide-react";
+import { LINKS } from "../../lib/links";
+import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { cn } from "../../lib/cn";
 import {
   ADS_FREE_PLAN_SENTENCE,
-  CLOUD_SMALL_FAIR_USE_SENTENCE,
-  CREDIT_SCALE,
-  FINDER_DAYS_A_MONTH,
   FREE_PLAN,
   FREE_RULES,
-  HOURLY_SIZES,
-  PHONE_CREDITS_PER_MINUTE,
-  INVITE_RULES,
-  MOST_COMPUTERS,
   PAID_IDLE_DAYS,
   PRICING_PLANS,
-  PRICING_SIZES,
   SMALL_SIZE,
-  UNIT,
   cloudComputersPhrase,
-  formatCents,
   formatCount,
-  formatUsd,
-  hoursOnSize,
-  hoursOnSizesLine,
-  listNames,
   type PricingPlan,
-  type PricingSize,
 } from "../../lib/cloudPricing";
-import { MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
-import { captureMarketingFeature } from "../../lib/marketingAnalyticsBrowser";
-import { PLAN_CTAS } from "../../lib/planLinks";
-import { useDocumentTitle } from "../../lib/useDocumentTitle";
-import { adPriceOf, adPriceRuleSentence, creditUnitSentence, finderMonthFor, pricingViewFor, usePricingView, type Machine, type PricingView } from "../../lib/pricingView";
-import { useSiteOffer, useSiteOfferSettled } from "../../lib/siteOffer";
+import { type LivePricing, type Machine, type PricingView } from "../../lib/pricingView";
+import { PLAN_CTAS, planHref } from "../../lib/planLinks";
+import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
+import { Container, Sheet } from "../../components/dx/Section";
+import { CloudSignupButton, DownloadButton, OpenWebButton } from "../../components/dx/ctas";
+import { AppleMark, LinuxMark, WindowsMark } from "../../components/home/marks";
+import { Scout } from "../../components/dx/Scout";
+import { CreditRuler, PLAN_SCOUTS, useRateComparison } from "../../components/dx/CreditRuler";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
-/** Each plan's tower over its card: more floors and more lights for a bigger plan. */
-const PLAN_TOWERS: Record<PricingPlan["id"], { floors: number; lit: number; seed: number }> = {
-  free: { floors: 3, lit: 0.25, seed: 3 },
-  plus: { floors: 5, lit: 0.35, seed: 8 },
-  pro: { floors: 8, lit: 0.45, seed: 13 },
-  max: { floors: 11, lit: 0.55, seed: 21 },
-};
+export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
 
-const PAID_PLANS = PRICING_PLANS.filter((plan) => plan.extraHourCents != null);
-const CHEAPEST_PAID = [...PAID_PLANS].sort((a, b) => a.priceUsd - b.priceUsd)[0];
-const OUTSIDE_AGENT_PLANS = PRICING_PLANS.filter((plan) => plan.outsideAgents);
-const NO_OUTSIDE_AGENT_PLANS = PRICING_PLANS.filter((plan) => !plan.outsideAgents);
-/** The extra unit's prices, one entry when every paid plan charges the same. */
-const EXTRA_PRICES = [...new Set(PAID_PLANS.map((plan) => plan.extraHourCents ?? 0))];
-/** The ADE Cloud iPhone joins the rate table once it is on the site. */
+const byId = (view: PricingView, id: Machine["id"]) => view.machines.find((machine) => machine.id === id);
+const byKind = (view: PricingView, kind: Machine["kind"]) => view.machines.find((machine) => machine.kind === kind);
 
-const days = (count: number): string => `${count} ${count === 1 ? "day" : "days"}`;
-
-/** "2¢ on every paid plan", or "2¢ on Plus, 1.5¢ on Pro and 1.2¢ on Max" while they differ. */
-function extraPriceList(): string {
-  if (EXTRA_PRICES.length === 1) return `${formatCents(EXTRA_PRICES[0]!)} on every paid plan`;
-  return listNames(PAID_PLANS.map((plan) => `${formatCents(plan.extraHourCents ?? 0)} on ${plan.name}`));
+/** "50 hrs Medium Linux or 100 min Cloud iPhone or Mac", for a plan's stored hours on one view. */
+function creditTime(view: PricingView, hours: number): { hrs: number; phoneMins: number; macMins: number | null } {
+  const medium = byId(view, "medium");
+  const phone = byKind(view, "iphone");
+  const mac = byKind(view, "mac");
+  return {
+    hrs: medium ? view.timeOn(hours, medium) : 0,
+    phoneMins: phone ? view.timeOn(hours, phone) : 0,
+    macMins: mac ? view.timeOn(hours, mac) : null,
+  };
 }
 
-/** "Free has 2 cloud computers, Plus 3, Pro 10 and Max 20". */
-const COMPUTER_LIMITS_LINE = listNames(
-  PRICING_PLANS.map((plan, index) => (index === 0 ? `${plan.name} has ${cloudComputersPhrase(plan.computerLimit)}` : `${plan.name} ${formatCount(plan.computerLimit)}`)),
-);
-
-const serifHeading = "font-display text-white";
-const wrap = "mx-auto max-w-[1180px] px-5 sm:px-8";
-const sectionGap = "pt-[clamp(64px,7vw,96px)]";
-const panel = "rounded-[24px] border border-white/[0.08] bg-[#100e22]";
-
 /**
- * `/pricing`: ADE Cloud's plans under the night sky of the home page. The
- * plans come first, as four towers of a small skyline; then the unit (hours,
- * or credits) explained once with its rates, a plan finder for the unsure,
- * the details, what is coming, and questions. Plans are bought through ADE's
- * web app: a paid plan's button signs in there and goes to checkout. Free
- * starts in the app. Every number and unit word comes from
- * `lib/cloudPricing.ts`, which reads the plan facts the server bills with.
+ * `/pricing`: free on your own computers, then DAEX Cloud's four plans, one
+ * rate table, how credits work, and the questions people ask. Every number
+ * is the account server's own (`cloudPricing.ts`, `pricingView.ts`); only
+ * the ad prices wait for the visitor's country.
  */
 export function PricingPage() {
-  useDocumentTitle(`${BRAND.CLOUD_NAME} Pricing`);
-  // The prices wait for the server's answer (at most a short hold, `siteOffer.ts`), so they never change under the reader.
-  const settled = useSiteOfferSettled();
-  const view = usePricingView();
+  useDocumentTitle(PRICING_TITLE);
+  const comparison = useRateComparison(MARKETING_SCREENS.PRICING);
+  const { pricing, view, toggle } = comparison;
   return (
-    <Page>
-      <div
-        className="overflow-x-clip text-white"
-        style={{ background: "linear-gradient(180deg, var(--color-night) 0%, #1b1440 24%, #120e2b 46%, #0c0a1a 72%, #0a0a0f 100%)", visibility: settled ? undefined : "hidden" }}
-      >
-        <PricingHero />
-        <RateSection />
-        <PlanFinder />
-        <DetailsSection />
-        <section aria-labelledby="soon-title" className={cn(wrap, sectionGap)}>
-          <SectionTitle id="soon-title" title="Coming soon" />
-          <ComingSoon className="mt-8" hide={view.mac ? ["mac"] : undefined} />
-        </section>
-        <FaqSection />
-        <section className={cn(wrap, "pb-[clamp(72px,8vw,112px)] pt-[clamp(56px,6vw,88px)] text-center")}>
-          <h2 className={serifHeading} style={{ fontSize: "clamp(36px, 4.6vw, 60px)", lineHeight: 1.02 }}>
-            The {BRAND.NAME} app is free today.
-          </h2>
-          <p className="mx-auto mt-4 max-w-[32rem] text-[15px] leading-[1.6] text-white/55">
-            Run your agents on your own computers, and add {BRAND.CLOUD_NAME} when you want it.
-          </p>
-          <InstallBlock position={MARKETING_CTA_POSITIONS.PRICING_PAGE} />
-        </section>
-      </div>
-    </Page>
-  );
-}
-
-function PricingHero() {
-  const view = usePricingView();
-  return (
-    <section aria-labelledby="plans-title" id="plans" className="relative overflow-hidden">
-      <NightSky seed={21} />
-      <Moon className="right-[8%] top-[clamp(36px,6vw,80px)] h-[clamp(40px,4.4vw,64px)] w-[clamp(40px,4.4vw,64px)]" />
-      <div className={cn(wrap, "relative pb-4 pt-[clamp(36px,4.4vw,64px)]")}>
-        <div className="text-center">
-          <div className="flex items-center justify-center gap-3">
-            <CloudLockup className="text-[16px] text-white" markClassName="h-6" />
-          </div>
-          <h1
-            id="plans-title"
-            className={cn(serifHeading, "mt-5 text-balance")}
-            style={{ fontSize: "clamp(40px, 5.6vw, 84px)", lineHeight: 0.98, letterSpacing: "-0.04em" }}
-          >
-            Unlimited cloud computers.
+    <div className="overflow-x-clip pb-[clamp(14px,1.8vw,28px)]">
+      <header className="pricing-intro dx-dark relative overflow-clip bg-[#07061a] text-white">
+        <div className="price-sky" />
+        {/* Short, so all four plan cards, their buttons and the shared note fit above the fold at 900 px. */}
+        <Container className="relative pb-[clamp(92px,8vw,112px)] pt-[calc(var(--dx-nav-h)+clamp(12px,1.6vw,22px))] text-center">
+          <h1 className="dx-glide mx-auto text-[clamp(32px,4.3vw,58px)] font-semibold leading-[1.02] tracking-[-0.04em]">
+            <span className="block [text-wrap:balance]">Free on your own computers.</span>
+            <span className="block text-[color:var(--dx-lilac)] [text-wrap:balance]">Simple pricing for Cloud.</span>
           </h1>
-          <p className="mx-auto mt-5 max-w-[44rem] text-[clamp(16px,1.3vw,19px)] leading-[1.6] text-white/65">
-            {UNIT.offerRest}
+          <p className="dx-lead dx-balance mx-auto mt-3.5 max-w-[60ch] text-white/75 max-sm:text-[15.5px] max-sm:leading-[1.4]">
+            Pick a monthly credit pool for Linux, Mac and iPhone.
           </p>
-          <a
-            href="#rates"
-            className="focus-ring mt-3 inline-flex items-center gap-1.5 rounded text-[15px] text-white/75 underline decoration-white/25 underline-offset-4 hover:text-white"
-          >
-            {UNIT.rateTitle} <ArrowDown className="h-4 w-4" />
-          </a>
-        </div>
+          <div className="mt-4 flex min-h-[52px] justify-center">{toggle}</div>
+        </Container>
+      </header>
 
-        {view.ads ? <AdsControl view={view} screen={MARKETING_SCREENS.PRICING} className="mt-9" /> : null}
-
-        <div className={cn(view.ads ? "mt-[120px]" : "mt-[136px]", "grid gap-x-4 gap-y-[150px] sm:grid-cols-2 xl:grid-cols-4")}>
-          {PRICING_PLANS.map((plan) => (
-            <PlanCard key={plan.id} plan={plan} view={view} />
-          ))}
-        </div>
-
-        <SharedPoolBar view={view} />
-
-        <p className="mx-auto mt-5 max-w-[48rem] text-center text-[13.5px] leading-[1.6] text-white/45">
-          {view.v3 ? (
-            <>
-              Prices in US dollars. {CLOUD_SMALL_FAIR_USE_SENTENCE}{view.ads ? ` ${adPriceRuleSentence(view.ads)}` : null}
-            </>
-          ) : (
-            <>
-              Prices in US dollars. {CLOUD_SMALL_FAIR_USE_SENTENCE} On Free, Small stays free while you open a {BRAND.CLOUD_NAME} chat or terminal from the US at least once a week.
-            </>
-          )}
-        </p>
-      </div>
-    </section>
-  );
-}
-
-/** One-line concrete mix-and-match example under the four cards so "shared credit pool" clicks immediately without adding bulk. */
-function SharedPoolBar({ view }: { view: PricingView }) {
-  const total = view.v3 ? view.credits(FREE_PLAN.hours) : FREE_PLAN.hours;
-  const apple = view.machines.find((machine) => machine.kind === "iphone") ?? view.machines.find((machine) => machine.kind === "mac");
-  const medium = view.machines.find((machine) => machine.id === "medium");
-  const mediumSize = HOURLY_SIZES.find((size) => size.id === "medium") ?? HOURLY_SIZES[0]!;
-  const appleRate = view.v3 ? (apple?.price.now ?? 5) : PHONE_CREDITS_PER_MINUTE;
-  // Split Free's monthly pool roughly 50/50 into a realistic Mac/iOS Sim + Medium Linux mix.
-  const appleMinutes = Math.floor((total * 0.5) / appleRate / 10) * 10;
-  const remaining = Math.max(0, total - appleMinutes * appleRate);
-  const mediumHours = view.v3 ? Math.floor(remaining / (medium?.price.now ?? 10)) : (hoursOnSize(remaining, mediumSize) ?? 0);
-  const smallIncluded = !view.v3 || view.freeSmallFree || view.withAds;
-  const appleLabel = view.mac ? "Mac / iOS Sim" : "iOS Sim";
-
-  return (
-    <p className="mx-auto mt-6 max-w-[54rem] rounded-2xl border border-white/[0.08] bg-white/[0.03] px-4 py-2.5 text-center text-[13.5px] leading-[1.55] text-white/65">
-      <span className="font-medium text-white">One shared pool — mix freely.</span>{" "}
-      For example, Free's {formatCount(total)} {UNIT.many} can cover{" "}
-      <span className="text-white/90">{formatCount(appleMinutes)} min of {appleLabel}</span> +{" "}
-      <span className="text-white/90">{formatCount(mediumHours)} h of Medium Linux</span>
-      {smallIncluded ? ", plus unlimited Small Linux." : "."}
-    </p>
-  );
-}
-
-/** A plan card's look for its accent: Free in lamp gold, the cheapest paid plan in violet, the rest quiet. */
-const PLAN_CARD_TONES: Record<"lamp" | "violet" | "quiet", string> = {
-  lamp: "border-[color:var(--color-lamp)]/45 bg-[linear-gradient(180deg,rgba(255,210,122,0.14),rgba(21,17,47,0.92)_45%)] shadow-[0_30px_80px_-30px_rgba(255,210,122,0.45)]",
-  violet: "border-[color:var(--color-violet-bright)]/45 bg-[linear-gradient(180deg,rgba(167,139,250,0.18),rgba(21,17,47,0.92)_45%)] shadow-[0_30px_80px_-30px_rgba(139,92,246,0.6)]",
-  quiet: "border-white/[0.09] bg-[#15112f]/90",
-};
-
-/** One plan: its price, its month of hours (or credits), then the same rows in the same order on every card, so the four read across. */
-function PlanCard({ plan, view }: { plan: PricingPlan; view: PricingView }) {
-  const tower = PLAN_TOWERS[plan.id];
-  const free = plan.priceUsd === 0;
-  const cheapest = plan.id === CHEAPEST_PAID?.id;
-  const lit = free || cheapest;
-  const tone = free ? "lamp" : cheapest ? "violet" : "quiet";
-  return (
-    <div className={cn("relative flex flex-col rounded-[24px] border p-5", PLAN_CARD_TONES[tone])}>
-      <PlanTower floors={tower.floors} litShare={tower.lit} seed={tower.seed} className="absolute bottom-full right-7 opacity-95" />
-      <h2 className="text-[17px] font-semibold text-white">{plan.name}</h2>
-      <p className="mt-3 flex items-baseline gap-1.5">
-        <span
-          className={cn("font-display leading-none", lit ? "text-[color:var(--color-lamp)]" : "text-white")}
-          style={{ fontSize: "clamp(44px, 4.4vw, 56px)" }}
-        >
-          ${plan.priceUsd}
-        </span>
-        <span className="text-[13.5px] text-white/45">a month</span>
-      </p>
-      <PlanAllowance plan={plan} free={free} view={view} />
-      <dl className="mt-4 flex flex-1 flex-col border-t border-white/[0.08] pt-2 text-[13.5px]">
-        <PlanRow label="Cloud computers at once" value={formatCount(plan.computerLimit)} />
-        <PlanRow label={UNIT.extraTitle} value={plan.extraHourCents == null ? "None" : (view.extraPrice(plan) ?? `${formatCents(plan.extraHourCents)} each`)} muted={plan.extraHourCents == null} />
-      </dl>
-      <PlanButton
-        cta={PLAN_CTAS[plan.id].cta}
-        position={MARKETING_CTA_POSITIONS.PRICING_PAGE}
-        plan={plan.id}
-        tone={tone}
-        className="mt-4 w-full"
-      >
-        {PLAN_CTAS[plan.id].label}
-      </PlanButton>
-      {/* Every card keeps these lines' room, so the four cards end level. */}
-      <div aria-hidden={!free} className={cn("mt-2.5 text-center text-[12px] leading-[1.45]", !free && "invisible")}>
-        <p className="text-[color:var(--color-lamp)]">No credit card needed</p>
-        <p className="mx-auto mt-0.5 text-white/50">
-          {view.v3 ? freeSmallNote(view) : <>Unlimited Small with ads in the US.</>}
-        </p>
-      </div>
-    </div>
-  );
-}
-
-/** One row of a plan card: a label and its value on one line, divided from the next. */
-function PlanRow({ label, value, muted }: { label: string; value: string; muted?: boolean }) {
-  return (
-    <div className="flex items-baseline justify-between gap-2 border-b border-white/[0.06] py-2 last:border-b-0">
-      <dt className="text-white/55">{label}</dt>
-      <dd className={cn("shrink-0 text-right font-semibold", muted ? "text-white/45" : "text-white")}>{value}</dd>
-    </div>
-  );
-}
-
-/**
- * The unit, explained once: what each size uses an hour awake, and the
- * iPhone a minute once it is on the site. The plan cards already say how
- * far each plan's credits go.
- */
-function RateSection() {
-  const view = usePricingView();
-  return (
-    <section aria-labelledby="rates-title" id="rates" className={cn(wrap, sectionGap, "scroll-mt-16")}>
-      <SectionTitle id="rates-title" title={UNIT.rateTitle}>
-        {view.v3
-          ? `Bigger computers${view.mac ? ", the Mac" : ""} and the iPhone use ${UNIT.many} only while they run. Your ${UNIT.many} start over each month.${view.withAds ? " With ads on, each costs " + view.ads!.discountPct + "% less." : ""}`
-          : <>Bigger computers and the iPhone use {UNIT.many} only while they run. Your {UNIT.many} start over each month.</>}
-      </SectionTitle>
-      <SizesStrip className="mt-8" view={view} />
-    </section>
-  );
-}
-
-/** Every hour of the month, round-the-clock. */
-const MAX_HOURS_A_MONTH = 24 * FINDER_DAYS_A_MONTH;
-const HOURS_STEP = 10;
-
-/**
- * "Not sure which plan?": computers, hours a month each and size make a month
- * of the plan's unit (none on Small), and the plan that has the computers and
- * runs it. Only the first change is reported, never the numbers.
- */
-function PlanFinder() {
-  const [computers, setComputers] = useState(2);
-  const [hoursEach, setHoursEach] = useState(120);
-  const [sizeId, setSizeId] = useState<PricingSize["id"]>(SMALL_SIZE.id);
-  const [phoneMinutes, setPhoneMinutes] = useState(0);
-  const [macMinutes, setMacMinutes] = useState(0);
-  const reported = useRef(false);
-  const view = usePricingView();
-  const offer = useSiteOffer();
-
-  const size = PRICING_SIZES.find((entry) => entry.id === sizeId) ?? SMALL_SIZE;
-  const phone = view.machines.find((machine) => machine.id === "iphone")!;
-  const mac = view.machines.find((machine) => machine.id === "mac");
-  const ask = { computers, hoursEach, size, phoneMinutes, macMinutes };
-  const { suggestion, shownNeeded } = finderMonthFor(view, ask);
-  const rivals = rivalBills(computers * hoursEach, size);
-  const best = suggestion?.pick;
-  const other = suggestion?.other ?? null;
-  const usesUnits = shownNeeded > 0;
-  const count = (stored: number) => view.creditsLabel(view.credits(stored));
-  // With ads on, the same month at no-ads prices: what the page shows on "No ads" (Free's Small included).
-  const noAds = view.withAds ? finderMonthFor(pricingViewFor(offer, false), ask) : null;
-  const noAdsPick = noAds?.suggestion?.pick ?? null;
-  const noAdsDiffers = noAds != null && best != null && (noAds.shownNeeded !== shownNeeded || noAdsPick?.plan.id !== best.plan.id);
-  const extraCost = (plan: PricingPlan) => (view.v3 ? `${view.extraPrice(plan)}` : `${formatCents(plan.extraHourCents ?? 0)} each`);
-
-  const change = (apply: () => void) => {
-    apply();
-    if (!reported.current) {
-      reported.current = true;
-      captureMarketingFeature(MARKETING_FEATURES.USE_PLAN_FINDER, MARKETING_SCREENS.PRICING);
-    }
-  };
-
-  return (
-    <section aria-labelledby="finder-title" className={cn(wrap, sectionGap)}>
-      <SectionTitle id="finder-title" title="Not sure which plan?">
-        Tell us how your agents work.
-      </SectionTitle>
-
-      <div className="mt-8 grid gap-8 rounded-[28px] border border-white/[0.08] bg-white/[0.025] p-5 sm:p-9 lg:grid-cols-[1.1fr_1fr] lg:gap-12">
-        <div className="flex flex-col gap-8">
-          <Slider
-            id="finder-computers"
-            label="Cloud computers at once"
-            value={computers}
-            min={1}
-            max={MOST_COMPUTERS}
-            display={String(computers)}
-            onChange={(value) => change(() => setComputers(value))}
-          />
-          <Slider
-            id="finder-hours"
-            label="Hours a month, each computer"
-            value={hoursEach}
-            min={HOURS_STEP}
-            max={Math.floor(MAX_HOURS_A_MONTH / HOURS_STEP) * HOURS_STEP}
-            step={HOURS_STEP}
-            display={`${formatCount(hoursEach)} h`}
-            onChange={(value) => change(() => setHoursEach(value))}
-          />
-          <fieldset>
-            <legend className="text-[15px] font-medium text-white/85">Size</legend>
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              {PRICING_SIZES.map((entry) => {
-                const active = entry.id === sizeId;
-                return (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => change(() => setSizeId(entry.id))}
-                    className={cn(
-                      "focus-ring rounded-2xl border px-3 py-2.5 text-left transition-colors",
-                      active
-                        ? "border-[color:var(--color-lamp)]/60 bg-[rgba(255,210,122,0.1)] text-white"
-                        : "border-white/[0.1] text-white/70 hover:border-white/25 hover:text-white",
-                    )}
-                  >
-                    <span className="block text-[14px] font-semibold">{entry.machine}</span>
-                    <span className="block text-[12px] leading-[1.4] text-white/45">{entry.use}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </fieldset>
-          {mac ? (
-            <Slider
-              id="finder-mac"
-              label="Mac minutes a month"
-              value={macMinutes}
-              min={0}
-              max={minutesMax(mac)}
-              step={PHONE_MINUTES_STEP}
-              display={`${formatCount(macMinutes)} min`}
-              onChange={(value) => change(() => setMacMinutes(value))}
+      <section aria-labelledby="plans" className="dx-sheet dx-sheet-paper relative z-10 -mt-[clamp(78px,7.5vw,100px)]">
+        <h2 id="plans" className="sr-only">
+          Plans
+        </h2>
+        <Container className="pt-[clamp(18px,2vw,26px)]">
+          <div className="plan-grid grid grid-cols-[minmax(0,1fr)] gap-4 sm:max-[1099px]:grid-cols-2 min-[1100px]:grid-cols-4">
+            {PRICING_PLANS.map((plan) => (
+              <PlanCard key={plan.id} plan={plan} view={view} />
+            ))}
+          </div>
+          <p className="dx-balance mt-4 text-center text-[14px] text-[#3b335c]">
+            Each estimate uses the entire monthly pool.{" "}
+            {view.withAds
+              ? "Ad prices apply during eligible use. Automations and CLI sessions use standard rates."
+              : "Standard rates, with no ads."}
+          </p>
+          {/* Your own computers: free, with no plan at all. */}
+          <div className="dx-glide relative mt-4 flex flex-col gap-5 overflow-hidden rounded-[22px] bg-[linear-gradient(120deg,#2a1d5c_0%,#1a1238_55%,#120d26_100%)] p-5 text-white shadow-[0_30px_60px_-34px_rgba(43,27,98,0.8)] sm:p-6 md:flex-row md:items-center md:justify-between">
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-0 [background-image:radial-gradient(rgba(201,184,255,0.18)_1px,transparent_1.4px)] [background-size:20px_20px] [mask-image:linear-gradient(90deg,transparent,black_60%)]"
             />
-          ) : null}
-                      <Slider
-              id="finder-phone"
-              label="iOS Simulator minutes a month"
-              value={phoneMinutes}
-              min={0}
-              max={view.v3 ? minutesMax(phone) : PHONE_MINUTES_MAX}
-              step={PHONE_MINUTES_STEP}
-              display={`${formatCount(phoneMinutes)} min`}
-              onChange={(value) => change(() => setPhoneMinutes(value))}
-            />
-        </div>
-
-        <div className="flex flex-col justify-between rounded-[22px] bg-[#13112a] p-5 sm:p-8" aria-live="polite">
-          <div>
-            <p className="text-[14px] text-white/55">
-              {usesUnits ? (
-                <>
-                  About <span className="font-semibold text-white">{view.creditsLabel(shownNeeded)}</span> of your plan a month
-                </>
-              ) : (
-                <>
-                  <span className="font-semibold text-white">No {UNIT.many}:</span>{" "}
-                  {!view.v3 || view.freeSmallFree ? `${size.machine}es never use them` : view.withAds ? `${size.machine}es are free with ads on` : `${size.machine}es are free on paid plans`}
-                </>
-              )}
-            </p>
-            {best ? (
-              <>
-                <p className={cn(serifHeading, "mt-3")} style={{ fontSize: "clamp(40px, 4.4vw, 60px)", lineHeight: 1 }}>
-                  {best.plan.name}{" "}
-                  <span className="text-[color:var(--color-lamp)]">{formatUsd(best.costUsd)}</span>
-                  <span className="ml-2 font-sans text-[15px] tracking-normal text-white/45">a month</span>
-                </p>
-                <p className="mt-4 text-[15px] leading-[1.6] text-white/65">
-                  {!usesUnits
-                    ? `${best.plan.name} has ${cloudComputersPhrase(best.plan.computerLimit)}, and ${size.machine}es ${!view.v3 || view.freeSmallFree ? "never use" : best.plan.priceUsd > 0 ? "on it never use" : "with ads on never use"} your ${UNIT.many}.`
-                    : best.extraHours > 0
-                      ? `${best.plan.name} has ${cloudComputersPhrase(best.plan.computerLimit)} and ${count(best.plan.hours)}. The other ${count(best.extraHours)} cost ${extraCost(best.plan)}, with ${UNIT.extra} turned on.`
-                      : best.plan.priceUsd === 0
-                        ? `That fits in the free ${count(best.plan.hours)}, on ${cloudComputersPhrase(best.plan.computerLimit)}.`
-                        : `${best.plan.name} has ${cloudComputersPhrase(best.plan.computerLimit)} and ${count(best.plan.hours)}, ${view.credits(best.spareHours) > 0 ? `so ${count(best.spareHours)} ${view.credits(best.spareHours) === 1 ? "is" : "are"} left over` : "just enough"}.`}
-                </p>
-                {noAds && noAdsDiffers ? (
-                  <p className="mt-2 text-[13px] leading-[1.55] text-white/45">
-                    That is with ads on. With no ads, the same month needs{" "}
-                    {!noAdsPick
-                      ? view.creditsLabel(noAds.shownNeeded)
-                      : noAdsPick.plan.id === best!.plan.id
-                        ? `${view.creditsLabel(noAds.shownNeeded)} on ${noAdsPick.plan.name}${formatUsd(noAdsPick.costUsd) !== formatUsd(best!.costUsd) ? `, about ${formatUsd(noAdsPick.costUsd)} with ${UNIT.extra}` : ""}`
-                        : `${noAds.shownNeeded > 0 ? `${view.creditsLabel(noAds.shownNeeded)}, so ` : ""}${noAdsPick.plan.name} at ${formatUsd(noAdsPick.costUsd)}`}
-                    .
-                  </p>
-                ) : null}
-                {other ? (
-                  <p className="mt-2 text-[14px] leading-[1.6] text-white/45">
-                    {other.extraHours > 0
-                      ? `${other.plan.name} with ${UNIT.extra} would be about ${formatUsd(other.costUsd)}.`
-                      : `Or ${other.plan.name} at ${formatUsd(other.costUsd)}, with no ${UNIT.extra}.`}
-                  </p>
-                ) : null}
-                {rivals.length > 0 ? (
-                  <div className="mt-6 border-t border-white/[0.08] pt-4">
-                    <p className="text-[13px] text-white/50">The same {formatCount(computers * hoursEach)} hours on other agent apps</p>
-                    <ul className="mt-2 flex flex-col gap-1.5">
-                      {rivals.map((rival) => (
-                        <li key={rival.id} className="flex items-center gap-2.5 text-[14px]">
-                          <img src={rival.logo} alt="" aria-hidden className="h-5 w-5 rounded-[5px] bg-white/[0.06] object-contain" />
-                          <span className="flex-1 text-white/70">{rival.name}</span>
-                          <span className="tabular-nums text-white/85">{rival.label}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-              </>
-            ) : (
-              <p className="mt-3 text-[15px] leading-[1.6] text-white/70">
-                With the Mac, that is more than {cloudComputersPhrase(MOST_COMPUTERS)}, the most a plan has.
-              </p>
-            )}
-          </div>
-          {best ? (
-            <PlanButton
-              cta={PLAN_CTAS[best.plan.id].cta}
-              position={MARKETING_CTA_POSITIONS.PLAN_FINDER}
-              plan={best.plan.id}
-              tone="lamp"
-              className="mt-8 w-full"
-            >
-              {PLAN_CTAS[best.plan.id].label}
-            </PlanButton>
-          ) : null}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-/** The iOS Simulator slider's range: a month of the biggest plan's credits, in steps a thumb can land on. */
-const PHONE_MINUTES_STEP = 25;
-const BIGGEST_PLAN_HOURS = Math.max(...PRICING_PLANS.map((plan) => plan.hours));
-/** A minute machine's slider range at its full price, so it stays put when the ads control moves. */
-const minutesMax = (machine: Machine): number => {
-  const fullStored = (machine.price.struck ?? machine.price.now) / CREDIT_SCALE;
-  return Math.floor(BIGGEST_PLAN_HOURS / fullStored / PHONE_MINUTES_STEP) * PHONE_MINUTES_STEP;
-};
-
-const PHONE_MINUTES_MAX = Math.floor(Math.max(...PRICING_PLANS.map((plan) => plan.hours)) / PHONE_CREDITS_PER_MINUTE / PHONE_MINUTES_STEP) * PHONE_MINUTES_STEP;
-
-/**
- * What the same hours cost on the agent apps that publish a monthly price, cheapest first. Their
- * computers are 2–4 CPUs, so they stand in only for Small and Medium; a plan too small for the
- * hours shows "No plan this big".
- */
-function rivalBills(hours: number, size: PricingSize): Array<{ id: string; name: string; logo: string; label: string }> {
-  if (size.full) return [];
-  return RIVALS.flatMap((rival) => {
-    if (!rival.monthlyUsd) return [];
-    const usd = rival.monthlyUsd(hours);
-    return [{ id: rival.id, name: rival.name, logo: rival.logo, usd: usd ?? Number.POSITIVE_INFINITY, label: usd == null ? "No plan this big" : `${rival.estimate ? "≈" : ""}${formatUsd(usd)}` }];
-  })
-    .sort((a, b) => a.usd - b.usd)
-    .map(({ usd: _usd, ...rest }) => rest);
-}
-
-function Slider({
-  id,
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  display,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  display: string;
-  onChange: (value: number) => void;
-}) {
-  const fill = `${((value - min) / (max - min)) * 100}%`;
-  return (
-    <div>
-      <div className="flex items-baseline justify-between gap-3">
-        <label htmlFor={id} className="text-[15px] font-medium text-white/85">
-          {label}
-        </label>
-        <span className="whitespace-nowrap font-display text-[30px] leading-none text-white tabular-nums">{display}</span>
-      </div>
-      <input
-        id={id}
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className="ade-range mt-3"
-        style={{ ["--fill" as string]: fill }}
-      />
-    </div>
-  );
-}
-
-function SectionTitle({ id, title, children }: { id: string; title: string; children?: ReactNode }) {
-  return (
-    <>
-      <h2 id={id} className={serifHeading} style={{ fontSize: "clamp(30px, 3.4vw, 44px)", lineHeight: 1.06 }}>
-        {title}
-      </h2>
-      {children ? <p className="mt-3 max-w-[40rem] text-[16px] leading-[1.6] text-white/55">{children}</p> : null}
-    </>
-  );
-}
-
-type Accent = { color: string; glow: string };
-const AMBER: Accent = { color: "#ffd27a", glow: "rgba(255,210,122,0.14)" };
-const SKY: Accent = { color: "#7dd3fc", glow: "rgba(56,189,248,0.14)" };
-const MINT: Accent = { color: "#6ee7b7", glow: "rgba(52,211,153,0.13)" };
-const VIOLET: Accent = { color: "#c4b5fd", glow: "rgba(167,139,250,0.15)" };
-
-/** The rules most people never need: going past a plan, the free plan, outside agents, then what happens to unused computers. */
-function DetailsSection() {
-  return (
-    <section aria-labelledby="details-title" className={cn(wrap, sectionGap)}>
-      <SectionTitle id="details-title" title="The details" />
-      <div className="mt-8 flex flex-col gap-4">
-        <div className="grid gap-4 lg:grid-cols-3">
-          <ExtraCard />
-          <FreePlanCard />
-          <OutsideAgentsCard />
-        </div>
-        <CleanupPanel />
-      </div>
-    </section>
-  );
-}
-
-/** A details card: an accent-coloured icon and title, and a soft glow of the same colour. */
-function DetailCard({ accent, icon: Icon, title, note, children, className }: { accent: Accent; icon: ComponentType<{ className?: string }>; title: string; note?: string; children: ReactNode; className?: string }) {
-  return (
-    <div className={cn("relative overflow-hidden p-5 sm:p-7", panel, className)}>
-      <div aria-hidden className="pointer-events-none absolute inset-0" style={{ background: `radial-gradient(90% 70% at 100% 0%, ${accent.glow}, transparent 65%)` }} />
-      <div className="relative">
-        <div className="flex items-center gap-3">
-          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border border-white/10 bg-white/[0.04]" style={{ color: accent.color }}>
-            <Icon className="h-[18px] w-[18px]" />
-          </span>
-          <div className="min-w-0">
-            <h3 className="text-[17px] font-semibold text-white">{title}</h3>
-            {note ? <p className="text-[13.5px] leading-[1.45] text-white/50">{note}</p> : null}
-          </div>
-        </div>
-        <div className="mt-6">{children}</div>
-      </div>
-    </div>
-  );
-}
-
-function CheckList({ accent, items }: { accent: Accent; items: string[] }) {
-  return (
-    <ul className="flex flex-col gap-3 text-[14px] leading-relaxed text-white/70">
-      {items.map((line) => (
-        <li key={line} className="flex items-start gap-2.5">
-          <Check className="mt-0.5 h-4 w-4 shrink-0" style={{ color: accent.color }} />
-          {line}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** Past the plan: paid plans buy more of the unit after use; Free stops instead. */
-function ExtraCard() {
-  const view = usePricingView();
-  const most = Math.max(...PAID_PLANS.map((plan) => plan.extraHourCents ?? 0));
-  const onePrice = EXTRA_PRICES.length === 1 ? EXTRA_PRICES[0]! : null;
-  return (
-    <DetailCard accent={AMBER} icon={Clock} title={UNIT.extraTitle} note={`Paid plans can go past their ${UNIT.many}, if you turn it on.`}>
-      {view.v3 && onePrice != null ? (
-        <>
-          <p className="flex flex-wrap items-baseline gap-x-2">
-            <span className="font-display text-[56px] leading-none" style={{ color: AMBER.color }}>
-              {formatUsd((onePrice * (1000 / CREDIT_SCALE)) / 100)}
-            </span>
-            <span className="text-[15px] text-white/55">for each 1,000 {UNIT.many} once your plan's run out</span>
-          </p>
-          <div className="mt-6">
-            <CheckList accent={AMBER} items={[`On ${listNames(PAID_PLANS.map((plan) => plan.name))}`, "Billed after use", `Turn it on in ${BRAND.CLOUD_NAME} settings`]} />
-          </div>
-        </>
-      ) : onePrice != null ? (
-        <>
-          <p className="flex flex-wrap items-baseline gap-x-2">
-            <span className="font-display text-[56px] leading-none" style={{ color: AMBER.color }}>
-              {formatCents(onePrice)}
-            </span>
-            <span className="text-[15px] text-white/55">for each {UNIT.one} once your plan's run out</span>
-          </p>
-          <div className="mt-6">
-            <CheckList accent={AMBER} items={[`On ${listNames(PAID_PLANS.map((plan) => plan.name))}`, "Billed after use", `Turn it on in ${BRAND.CLOUD_NAME} settings`]} />
-          </div>
-        </>
-      ) : (
-        <ul className="flex flex-col gap-4">
-          {PAID_PLANS.map((plan) => (
-            <li key={plan.id}>
-              <div className="flex items-baseline justify-between">
-                <span className="text-[15px] text-white/75">{plan.name}</span>
-                <span className="text-[14px] text-white/50">
-                  <span className="font-display text-[24px] text-white">{formatCents(plan.extraHourCents ?? 0)}</span> a credit
+            <div className="relative flex items-center gap-4">
+              <span className="grid h-12 w-12 shrink-0 place-items-center rounded-[14px] bg-[color:var(--dx-violet)] text-white shadow-[0_12px_26px_-12px_rgba(109,74,255,0.9)]">
+                <Laptop className="h-5 w-5" />
+              </span>
+              <span>
+                <span className="dx-balance block text-[20px] font-semibold tracking-[-0.025em]">
+                  <span className="text-[color:var(--dx-lilac)]">$0 forever</span> on your own computers
                 </span>
+                <span className="block text-[14.5px] text-white/75">
+                  Use every agent on desktop, web and iPhone. No plan needed.
+                </span>
+              </span>
+            </div>
+            <div className="relative flex shrink-0 flex-wrap items-center gap-4">
+              <span
+                aria-label="Works on Mac, Windows, Linux and iPhone"
+                role="img"
+                className="hidden items-center gap-3 border-r border-white/15 pr-4 text-white/75 lg:flex"
+              >
+                <AppleMark className="h-[18px] w-[18px]" />
+                <WindowsMark className="h-4 w-4" />
+                <LinuxMark className="h-[18px] w-[18px]" />
+                <Smartphone className="h-[18px] w-[18px]" />
+              </span>
+              <DownloadButton position={MARKETING_CTA_POSITIONS.PRICING_PAGE} className="relative max-sm:w-full" />
+            </div>
+          </div>
+
+          {/* Crisp 1-line "What you pay for" bar — zero word soup */}
+          <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">
+            {[
+              { stat: "$0 / seat", note: "Unlimited local Macs, PCs, Linux & iPhones." },
+              { stat: "0% markup", note: "Bring your own AI plans or use Free Models." },
+              { stat: "Billed awake", note: "Sleeping boxes cost 0. Linux, Mac & iPhone free to start." },
+            ].map((item) => (
+              <div
+                key={item.stat}
+                className="dx-glide flex items-baseline gap-3 rounded-[16px] bg-white px-4 py-3.5 ring-1 ring-[#14111f]/[0.07]"
+              >
+                <span className="shrink-0 text-[18px] font-bold tracking-[-0.03em] text-[color:var(--dx-violet-ink)] tabular-nums">
+                  {item.stat}
+                </span>
+                <span className="text-[13.5px] leading-snug text-[color:var(--dx-ink-2)]">{item.note}</span>
               </div>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                <div className="h-full rounded-full" style={{ width: `${((plan.extraHourCents ?? 0) / most) * 100}%`, background: AMBER.color }} />
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="mt-5 text-[13.5px] leading-[1.5] text-white/45">
-        {view.v3 ? (
-          view.ads
-            ? `On Free, work that uses ${UNIT.many} pauses until next month instead. Small stays free with ads on.`
-            : view.freeSmallFree
-              ? `On Free, work that uses ${UNIT.many} pauses until next month instead. Small stays free.`
-              : `On Free, work that uses ${UNIT.many}, Small included, pauses until next month instead.`
-        ) : (
-          <>On Free, {UNIT.spenders} pause until next month instead. Small computers keep working in the US with sponsored cards and a {BRAND.CLOUD_NAME} chat there each week.</>
+            ))}
+          </div>
+        </Container>
+        <RateTable view={view} />
+      </section>
+
+      <CreditRuler comparison={comparison} />
+      <Faq pricing={pricing} />
+
+      <Sheet tone="char">
+        <div aria-hidden className="dx-sheet-bg">
+          <img
+            src="/images/redesign/mist-dark.webp"
+            alt=""
+            loading="lazy"
+            className="absolute inset-x-0 bottom-0 h-full w-full object-cover opacity-70"
+          />
+          <div className="absolute inset-0 bg-[radial-gradient(50%_40%_at_50%_30%,rgba(124,92,255,0.3),transparent_70%)]" />
+        </div>
+        <Container className="dx-glide relative flex flex-col items-center pb-[clamp(24px,3vw,36px)] pt-[clamp(44px,4.5vw,64px)] text-center">
+          <h2 className="mx-auto text-[clamp(34px,4.3vw,64px)] font-semibold leading-[1] tracking-[-0.04em]">
+            <span className="block">Start free.</span>
+            <span className="dx-accent block">Add the cloud when you want it.</span>
+          </h2>
+          <div className="mt-6 flex w-full max-w-[380px] flex-col gap-3 sm:w-auto sm:max-w-none sm:flex-row sm:justify-center">
+            <CloudSignupButton position={MARKETING_CTA_POSITIONS.PRICING_PAGE} className="max-sm:w-full" />
+            <OpenWebButton position={MARKETING_CTA_POSITIONS.PRICING_PAGE} tone="glass" className="dx-glass-strong max-sm:w-full" />
+          </div>
+          <div className="h-12" />
+        </Container>
+      </Sheet>
+    </div>
+  );
+}
+
+/** Each plan's band: clear left-to-right visual progression from Free to Max. */
+const PLAN_BANDS: Record<string, string> = {
+  free: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(45,212,191,0.28),transparent_60%),linear-gradient(150deg,#232f46_0%,#15182b_100%)]",
+  plus: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(251,146,60,0.34),transparent_60%),linear-gradient(150deg,#4a3a9e_0%,#2b2161_100%)]",
+  pro: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(96,165,250,0.4),transparent_60%),linear-gradient(150deg,#7c5cff_0%,#5b37f0_55%,#c2449f_120%)]",
+  max: "bg-[radial-gradient(95%_125%_at_100%_0%,rgba(252,211,77,0.38),transparent_58%),radial-gradient(80%_100%_at_0%_100%,rgba(124,92,255,0.34),transparent_62%),linear-gradient(150deg,#2c205c_0%,#140f33_100%)]",
+};
+
+/**
+ * One line of a plan. Phones set the three side by side under the price; wider screens stack them, and
+ * the cards share their rows (a subgrid), so each line and the button sit at the same height on all four.
+ */
+function PlanStat({
+  icon,
+  value,
+  label,
+  first,
+  chipClass,
+}: {
+  icon: ReactNode;
+  value: ReactNode;
+  label: ReactNode;
+  first?: boolean;
+  chipClass?: string;
+}) {
+  return (
+    <li className={cn("flex min-w-0 items-center gap-3 sm:px-5", first ? "sm:pt-5" : "sm:pt-3.5")}>
+      <span
+        className={cn(
+          "grid h-9 w-9 shrink-0 place-items-center rounded-[11px] sm:h-10 sm:w-10 sm:rounded-[12px]",
+          chipClass ?? "bg-[#e8e1ff] text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/15",
         )}
-      </p>
-    </DetailCard>
+      >
+        {icon}
+      </span>
+      <span className="block min-w-0">
+        <span className="block whitespace-nowrap text-[16px] font-semibold leading-tight tracking-[-0.03em] tabular-nums text-[color:var(--dx-ink)] sm:text-[18px] xl:text-[19px]">
+          {value}
+        </span>
+        <span className="dx-balance block text-[13px] leading-snug text-[color:var(--dx-ink-3)]">{label}</span>
+      </span>
+    </li>
   );
 }
 
-function FreePlanCard() {
-  const view = usePricingView();
-  if (view.v3) return <FreePlanCardV3 view={view} />;
-  const rules = [
-    `A GitHub account at least ${days(FREE_RULES.githubMinAgeDays)} old`,
-    "Newer account? Add a card to start now. It is not charged.",
-    "One free plan for each GitHub account, and for each computer you use it from",
-    `Invite a friend: you both get ${formatCount(INVITE_RULES.rewardHours)} ${UNIT.extra} that never expire, for up to ${INVITE_RULES.rewardLimit} friends`,
-  ];
+function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }) {
+  const credits = full.credits(plan.hours);
+  const { hrs, macMins, phoneMins } = creditTime(full, plan.hours);
+  const free = plan.priceUsd === 0;
+  const cta = PLAN_CTAS[plan.id];
+  const featured = plan.id === "pro";
+  const maxTier = plan.id === "max";
   return (
-    <DetailCard accent={MINT} icon={Gift} title="The free plan" note="You never pay to start.">
-      <p className="font-display text-[34px] leading-[1.05]" style={{ color: MINT.color }}>
-        Unlimited Small
-      </p>
-      <p className="mt-1 text-[14px] text-white/50">
-        {cloudComputersPhrase(FREE_PLAN.computerLimit)} · {UNIT.count(FREE_PLAN.hours)} a month for {UNIT.spenders}
-      </p>
-      <div className="mt-5">
-        <CheckList accent={MINT} items={rules} />
-      </div>
-    </DetailCard>
-  );
-}
-
-/** The free plan's card under Pricing v3: Small is free with ads where there are ads; elsewhere the month's credits lead. */
-function FreePlanCardV3({ view }: { view: PricingView }) {
-  const freeCredits = view.creditsLabel(view.credits(FREE_PLAN.hours));
-  const smallRate = `${formatCount(view.freeSmall.struck ?? view.freeSmall.now)} ${UNIT.many} an hour`;
-  const rules = [
-    `A GitHub account at least ${days(FREE_RULES.githubMinAgeDays)} old`,
-    "Newer account? Add a card to start now. It is not charged.",
-    "One free plan for each GitHub account, and for each computer you use it from",
-    `Invite a friend: you both get ${formatCount(view.inviteCredits)} ${UNIT.extra} that never expire, for up to ${INVITE_RULES.rewardLimit} friends`,
-  ];
-  return (
-    <DetailCard accent={MINT} icon={Gift} title="The free plan" note="You never pay to start.">
-      <p className="font-display text-[34px] leading-[1.05]" style={{ color: MINT.color }}>
-        {view.ads ? "Unlimited Small with ads" : view.freeSmallFree ? "Unlimited Small" : `${freeCredits} a month`}
-      </p>
-      <p className="mt-1 text-[14px] text-white/50">
-        {view.ads || view.freeSmallFree
-          ? `${cloudComputersPhrase(FREE_PLAN.computerLimit)} · ${freeCredits} a month for ${view.spenders}`
-          : `${cloudComputersPhrase(FREE_PLAN.computerLimit)} · for every size${view.mac ? ", the Mac" : ""} and the iPhone · Small uses ${smallRate} on Free`}
-      </p>
-      <div className="mt-5">
-        <CheckList accent={MINT} items={rules} />
-      </div>
-    </DetailCard>
-  );
-}
-
-/** Which plans let an agent outside ADE (through ADE MCP) start ADE Cloud work. */
-function OutsideAgentsCard() {
-  return (
-    <DetailCard accent={SKY} icon={Bot} title="Outside agents" note={`Agents outside ${BRAND.NAME}, through ${BRAND.NAME} MCP.`}>
-      <p className="text-[15px] leading-[1.6] text-white/70">
-        A bot or another app's agent can start work on {BRAND.CLOUD_NAME} on {listNames(OUTSIDE_AGENT_PLANS.map((plan) => plan.name))}.
-      </p>
-      <ul className="mt-6 grid grid-cols-2 gap-3 text-[14px] text-white/75">
-        {PRICING_PLANS.map((plan) => (
-          <li key={plan.id} className="flex items-center gap-2.5">
-            {plan.outsideAgents ? <Check className="h-4 w-4 shrink-0" style={{ color: SKY.color }} /> : <X className="h-4 w-4 shrink-0 text-white/35" />}
-            <span className={plan.outsideAgents ? undefined : "text-white/45"}>{plan.name}</span>
-          </li>
-        ))}
-      </ul>
-      {NO_OUTSIDE_AGENT_PLANS.length > 0 ? (
-        <p className="mt-5 text-[13.5px] leading-[1.5] text-white/45">
-          Agents inside {BRAND.NAME}, automations and webhooks use {BRAND.CLOUD_NAME} on {listNames(NO_OUTSIDE_AGENT_PLANS.map((plan) => plan.name))} too.
+    <article
+      className={cn(
+        "dx-glide relative flex flex-col overflow-hidden rounded-[24px] bg-white dx-lift sm:row-span-5 sm:grid sm:grid-rows-subgrid sm:gap-y-0",
+        featured
+          ? "shadow-[0_0_0_2px_rgba(109,74,255,0.9),0_40px_80px_-34px_rgba(109,74,255,0.7)]"
+          : maxTier
+            ? "shadow-[0_0_0_1px_rgba(109,74,255,0.28),0_28px_56px_-32px_rgba(43,27,98,0.48)]"
+            : "shadow-[0_1px_2px_rgba(20,17,31,0.06),0_28px_56px_-32px_rgba(20,17,31,0.4)]",
+      )}
+    >
+      <header
+        className={cn(
+          "relative flex items-center justify-between gap-3 overflow-hidden px-5 pb-4 pt-4 text-white sm:block sm:px-5 sm:pb-4 sm:pt-5 xl:px-6",
+          PLAN_BANDS[plan.id] ?? PLAN_BANDS.free,
+        )}
+      >
+        {PLAN_SCOUTS[plan.id] && (
+          <img
+            src={PLAN_SCOUTS[plan.id]}
+            alt=""
+            aria-hidden
+            width={192}
+            height={192}
+            loading="lazy"
+            decoding="async"
+            className="pointer-events-none absolute right-2 top-3 hidden h-[76px] w-[76px] drop-shadow-[0_12px_18px_rgba(6,3,20,0.45)] sm:block xl:right-2.5 xl:h-[86px] xl:w-[86px]"
+          />
+        )}
+        <div className="relative flex min-w-0 items-center gap-2.5 sm:block">
+          {PLAN_SCOUTS[plan.id] && (
+            <img
+              src={PLAN_SCOUTS[plan.id]}
+              alt=""
+              aria-hidden
+              width={192}
+              height={192}
+              loading="lazy"
+              decoding="async"
+              className="h-11 w-11 shrink-0 drop-shadow-[0_8px_14px_rgba(6,3,20,0.45)] sm:hidden"
+            />
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-[18px] font-semibold tracking-[-0.02em]">{plan.name}</h3>
+              {featured && (
+                <span className="rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-semibold tracking-[0.01em] text-white ring-1 ring-white/25 backdrop-blur-sm">
+                  Most popular
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 whitespace-nowrap text-[13px] text-white/80 sm:hidden">
+              <span className="font-semibold tabular-nums text-white">{formatCount(credits)}</span> credits/mo
+            </p>
+          </div>
+        </div>
+        <p className="relative flex shrink-0 items-baseline gap-1 whitespace-nowrap sm:mt-3 sm:gap-1.5">
+          <span className="text-[38px] font-semibold leading-none tracking-[-0.04em] tabular-nums sm:text-[46px] xl:text-[50px]">
+            ${plan.priceUsd}
+          </span>
+          <span className="text-[13.5px] text-white/80 sm:text-[13.5px]">
+            <span className="sm:hidden">/ mo</span>
+            <span className="hidden sm:inline">/ month</span>
+          </span>
         </p>
-      ) : null}
-    </DetailCard>
+        <p className="relative mt-1.5 hidden text-[14px] text-white/85 sm:block">
+          <span className="font-semibold tabular-nums text-white">{formatCount(credits)}</span> credits a month
+        </p>
+      </header>
+
+      <ul className="flex flex-col gap-2.5 px-5 pt-4 sm:contents">
+        <PlanStat
+          first
+          icon={<LinuxMark className="h-[17px] w-[17px]" />}
+          value={
+            <span key={`hrs-${full.withAds ? "ads" : "full"}`} className={cn("dx-rate-pop inline-block rounded-md px-1 -mx-1", full.withAds && "bg-[#ede7ff] text-[color:var(--dx-violet-ink)]")}>
+              Up to {formatCount(hrs)} hrs
+            </span>
+          }
+          label="Medium Linux"
+          chipClass="bg-[#ede8ff] text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/15"
+        />
+        <PlanStat
+          icon={<AppleMark className="h-4 w-4" />}
+          value={
+            <span key={`min-${full.withAds ? "ads" : "full"}`} className={cn("dx-rate-pop inline-block rounded-md px-1 -mx-1", full.withAds && "bg-[#ede7ff] text-[color:var(--dx-violet-ink)]")}>
+              Up to {formatCount(phoneMins)} min
+            </span>
+          }
+          label={
+            macMins === phoneMins
+              ? "Cloud Mac or iPhone"
+              : macMins === null
+                ? "Cloud iPhone"
+                : "Cloud iPhone or " + formatCount(macMins) + " min on Mac"
+          }
+          chipClass="bg-[#17142a] text-white"
+        />
+        <PlanStat
+          icon={<Layers className="h-[17px] w-[17px]" />}
+          value={cloudComputersPhrase(plan.computerLimit)}
+          label={
+            free ? (
+              full.freeSmall.now === 0 ? (
+                <span key="sm-free" className="dx-rate-pop inline-block rounded bg-[#dcfce7] px-1.5 py-0.5 font-semibold text-[#15803d]">
+                  Free Small Linux
+                </span>
+              ) : (
+                <span key="sm-paid" className="dx-rate-pop inline-block">
+                  Small Linux · {full.freeSmall.now} credits/hr
+                </span>
+              )
+            ) : (
+              "Unlimited Small Linux"
+            )
+          }
+          chipClass="bg-[#e3f2ff] text-[#1559b8] ring-1 ring-[#1668f2]/15"
+        />
+      </ul>
+
+      <div className="flex flex-col justify-end px-5 pb-5 pt-5 sm:px-5 sm:pb-5 sm:pt-5">
+        <a
+          href={planHref(plan.id)}
+          target="_blank"
+          rel="noreferrer"
+          data-ade-analytics-cta={cta.cta}
+          data-ade-analytics-position={MARKETING_CTA_POSITIONS.PRICING_PAGE}
+          className={cn("dx-btn w-full", featured ? "dx-btn-violet" : "dx-btn-line")}
+        >
+          {cta.label}
+        </a>
+        <p className="dx-balance mt-2.5 text-center text-[13px] leading-snug text-[color:var(--dx-ink-3)] sm:min-h-[2.8em]">
+          {free
+            ? `Unlock with a GitHub account ${FREE_RULES.githubMinAgeDays}+\u00A0days old, or a card (not charged).`
+            : `Extra credits: ${full.extraPrice(plan) ?? ""}`}
+        </p>
+      </div>
+    </article>
   );
 }
 
-function CleanupPanel() {
-  const steps = [
+function rate(machine: Machine | undefined): string {
+  if (!machine) return "—";
+  return machine.price.now === 0 ? "Free" : `${formatCount(machine.price.now)} / ${machine.per === "hour" ? "hr" : "min"}`;
+}
+
+/** A machine's mark in the rate table: Linux, the Mac, the iPhone. Linux deepens with its size, so the rows read as a ladder. */
+const LINUX_TINT: Record<string, string> = {
+  small: "bg-white text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/25 shadow-[0_1px_2px_rgba(20,17,31,0.06)]",
+  medium: "bg-[#d6c9ff] text-[color:var(--dx-violet-ink)]",
+  large: "bg-[color:var(--dx-violet)] text-white",
+  xlarge: "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
+};
+
+function MachineMark({ kind, size, className }: { kind: Machine["kind"]; size?: string; className?: string }) {
+  const tile = cn("grid h-9 w-9 shrink-0 place-items-center rounded-[11px]", className);
+  if (kind === "mac")
+    return (
+      <span className={cn(tile, "bg-[color:var(--dx-ink)] text-white")}>
+        <AppleMark className="h-4 w-4 -translate-y-px" />
+      </span>
+    );
+  if (kind === "iphone")
+    return (
+      <span className={cn(tile, "bg-[linear-gradient(160deg,#5fd3ff,#1668f2)] text-white")}>
+        <Smartphone className="h-4 w-4" />
+      </span>
+    );
+  return (
+    <span className={cn(tile, LINUX_TINT[size ?? "small"] ?? LINUX_TINT.small)}>
+      <LinuxMark className="h-[17px] w-[17px]" />
+    </span>
+  );
+}
+
+/** Specs on one line: "4 CPUs, 8 GB, Docker and Android" reads as "4 CPUs · 8 GB · Docker, Android". */
+const shortSpecs = (specs: string) => specs.replace(/, /g, " · ").replace(" and ", ", ");
+
+function RateTable({ view }: { view: PricingView }) {
+  return (
+    <Container className="split chapter">
+      <div className="story">
+        <h2 className="dx-h2 dx-glide">Machine rates</h2>
+        <p>
+          Use credits by the hour on Linux or by the minute on {view.mac ? "Mac and iPhone" : "iPhone"}. Small Linux is free on every
+          paid plan.
+        </p>
+        <small>Your own computers are always free. They never show ads.</small>
+      </div>
+      <table className="rate-table">
+        <thead>
+          <tr>
+            <th>Machine</th>
+            <th>Specs</th>
+            <th>Credits · {view.withAds ? "with ads" : "no ads"}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <MachineMark kind="linux" size="small" className="mr-2 inline-grid! align-middle" />
+              Small Linux
+            </td>
+            <td>{shortSpecs(SMALL_SIZE.specs)}</td>
+            <td>{view.freeSmall.now ? view.freeSmall.now + " / hr on Free" : "Free"}</td>
+          </tr>
+          {view.machines.map((machine) => (
+            <tr key={machine.id}>
+              <td>
+                <MachineMark kind={machine.kind} size={machine.id} className="mr-2 inline-grid! align-middle" />
+                {machine.kind === "linux" ? machine.name.replace(" box", "") : machine.kind === "mac" ? "Cloud Mac" : "Cloud iPhone"}
+              </td>
+              <td>{shortSpecs(machine.specs)}</td>
+              <td>{rate(machine)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Container>
+  );
+}
+
+function Faq({ pricing }: { pricing: LivePricing }) {
+  const { full, withAds } = pricing;
+  const paid = PRICING_PLANS.find((plan) => plan.priceUsd > 0) ?? FREE_PLAN;
+  const questions: Array<{ q: string; a: ReactNode }> = [
     {
-      title: "It sits unused",
-      body: `For ${days(FREE_PLAN.idleDays)} on Free, or ${days(PAID_IDLE_DAYS)} on a paid plan.`,
+      q: "Is the desktop app free forever?",
+      a: (
+        <>
+          Yes. {BRAND.NAME} on your own Mac, Windows, Linux and iPhone is <span className="dx-free">free</span>, with every agent and
+          every computer you connect. You pay your AI providers as you do today — or use Free Models.
+        </>
+      ),
     },
-    { title: "You get an email", body: "It comes before anything is deleted, and lists what will not be kept." },
     {
-      title: "Your work is pushed",
-      body: `${BRAND.NAME} commits the work and pushes it to the task's branch on GitHub. Files git ignores, like .env, are not pushed.`,
+      q: `Who gets the Free plan of ${BRAND.CLOUD_NAME}?`,
+      a: `Anyone with a GitHub account at least ${FREE_RULES.githubMinAgeDays} days old, or anyone who adds a card (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month and ${cloudComputersPhrase(FREE_PLAN.computerLimit)}.`,
     },
-    { title: "The computer goes", body: "The task and its chats stay. Your next message makes a new computer from the branch." },
+    {
+      q: "Where are ads and Free Models available?",
+      a: (
+        <>
+          The ad price runs in the US, Canada, the UK and Australia
+          {withAds?.ads ? `, where ${BRAND.CLOUD_NAME} costs ${withAds.ads.discountPct}% less with ads on` : ""}.{" "}
+          {ADS_FREE_PLAN_SENTENCE} Free Models (DeepSeek and GLM, with no AI account or key) are available in the US and Canada for now.
+        </>
+      ),
+    },
+    {
+      q: "What happens at 0 credits?",
+      a: `On Free, work that uses credits pauses until your credits reset next month — nothing is charged. On paid plans, Small Linux never uses credits, and you can turn on extra credits (${full.extraPrice(paid) ?? "at the plan's rate"}).`,
+    },
+    {
+      q: "What happens to machines I stop using?",
+      a: `${BRAND.NAME} cleans up a cloud computer no one has used for ${FREE_PLAN.idleDays} days on Free, or ${PAID_IDLE_DAYS} days on a paid plan.`,
+    },
+    {
+      q: "Can I change or cancel my plan?",
+      a: `Yes, at any time, in ${BRAND.CLOUD_NAME} settings in the desktop app, on the web or on your iPhone.`,
+    },
   ];
   return (
-    <DetailCard accent={VIOLET} icon={Recycle} title="Unused computers" note={`${BRAND.NAME} deletes computers nobody uses. This is what happens first.`}>
-      <ol className="relative grid gap-8 sm:grid-cols-2 lg:grid-cols-4 lg:gap-6">
-        <span aria-hidden className="absolute left-4 right-4 top-4 hidden h-px lg:block" style={{ background: `linear-gradient(90deg, ${VIOLET.color}, transparent)` }} />
-        {steps.map((step, index) => (
-          <li key={step.title} className="relative">
-            <span
-              className="relative grid h-8 w-8 place-items-center rounded-full border text-[14px] font-semibold"
-              style={{ color: VIOLET.color, borderColor: `${VIOLET.color}66`, background: "#17132e" }}
+    <section className="dx-sheet dx-sheet-paper relative" aria-labelledby="faq">
+      <div aria-hidden className="dx-sheet-bg">
+        <div className="absolute -left-[8%] top-0 h-[520px] w-[50%] rounded-full bg-[radial-gradient(closest-side,rgba(124,92,255,0.14),transparent)]" />
+        <div className="absolute inset-y-0 left-0 w-[45%] [background-image:radial-gradient(rgba(109,74,255,0.14)_1px,transparent_1.4px)] [background-size:22px_22px] [mask-image:radial-gradient(70%_60%_at_20%_30%,black,transparent)]" />
+      </div>
+      <Container className="relative grid gap-8 py-[clamp(64px,7.5vw,104px)] lg:grid-cols-[260px_minmax(0,1fr)] lg:gap-14">
+        {/* The heading stays in view beside the questions, with a scout to keep it company. */}
+        <div className="lg:sticky lg:top-[calc(var(--dx-nav-h)+40px)] lg:self-start">
+          <div className="flex items-center gap-5 lg:flex-col lg:items-start">
+            <div>
+              <h2 id="faq" className="dx-h2">
+                Questions
+              </h2>
+              <p className="mt-2 hidden text-[15px] leading-snug text-[color:var(--dx-ink-2)] lg:block">
+                Plans, credits, and free local use.
+              </p>
+            </div>
+            <FaqScout />
+            <a
+              href={LINKS.docs}
+              className="dx-action group hidden min-h-[44px] items-center gap-2 rounded-full bg-white px-4 text-[15px] font-semibold text-[color:var(--dx-violet-ink)] shadow-[var(--dx-shadow)] ring-1 ring-[color:var(--dx-hair)] lg:inline-flex"
             >
-              {index + 1}
-            </span>
-            <h4 className="mt-4 text-[16px] font-semibold text-white">{step.title}</h4>
-            <p className="mt-2 text-[14px] leading-relaxed text-white/55">{step.body}</p>
-          </li>
-        ))}
-      </ol>
-    </DetailCard>
-  );
-}
-
-function FaqSection() {
-  const view = usePricingView();
-  if (view.v3) return <FaqSectionV3 view={view} />;
-  return (
-    <section aria-labelledby="faq-title" className={cn(wrap, "pb-10", sectionGap)}>
-      <div className="max-w-[880px]">
-        <SectionTitle id="faq-title" title="Questions" />
-        <div className="mt-6 divide-y divide-white/[0.08] border-y border-white/[0.08]">
-          <FaqItem question="How do I pick a plan?">
-            Press its button: {BRAND.NAME}'s web app signs you in and takes you to checkout. Or pick one in the {BRAND.NAME} app, in
-            Settings under {BRAND.CLOUD_NAME}. Free needs no credit card.
-          </FaqItem>
-          <FaqItem question="Are Small computers really unlimited?">
-            Yes. {UNIT.smallUnlimited} Each one counts toward your plan's cloud computers, and it sleeps when work
-            stops. {CLOUD_SMALL_FAIR_USE_SENTENCE}
-          </FaqItem>
-          <FaqItem question="What is a credit?">
-            {UNIT.unitSentence} Free's {UNIT.count(FREE_PLAN.hours)} last {hoursOnSizesLine(FREE_PLAN.hours, ", ")}.
-            A computer that is asleep uses no {UNIT.many}, and your {UNIT.many} start over each month.
-          </FaqItem>
-          <FaqItem question={`What happens when my ${UNIT.many} run out?`}>
-            On Free, your {listNames(HOURLY_SIZES.map((size) => size.label))} computers and the {BRAND.CLOUD_NAME} iPhone stop
-            until next month, or until you pick a paid plan; {SMALL_SIZE.label} computers keep working
-             in the US with sponsored cards and a {BRAND.CLOUD_NAME} chat there each week. On a paid plan, turn on {UNIT.extra} in Settings and
-            your agents keep working: each extra {UNIT.one} costs {extraPriceList()}, billed after use. With {UNIT.extra}{" "}
-            off, work on the bigger sizes stops at your plan's {UNIT.many}.
-          </FaqItem>
-          <FaqItem question="Can I change plans or cancel?">
-            Yes, any time in Settings › {BRAND.CLOUD_NAME}. A bigger plan starts right away, and you pay the difference for the
-            rest of the month. A smaller plan, or cancelling, starts when your month ends. If you have more cloud
-            computers than the new plan allows, {BRAND.NAME} asks which to keep, and pushes the others' work to their branches
-            before it frees them.
-          </FaqItem>
-          <FaqItem question="How many cloud computers can I have?">
-            {COMPUTER_LIMITS_LINE}, asleep or not. At the limit, free up a computer from another lane (the lane and its
-            chats stay, and it gets a new computer the next time you send a message there), delete a lane, or move to a
-            bigger plan.
-          </FaqItem>
-          <FaqItem question={`Can agents outside ${BRAND.NAME} use ${BRAND.CLOUD_NAME}?`}>
-            On {listNames(OUTSIDE_AGENT_PLANS.map((plan) => plan.name))}, yes: an agent connected through {BRAND.NAME} MCP can
-            start work on {BRAND.CLOUD_NAME}.
-            {NO_OUTSIDE_AGENT_PLANS.length > 0 ? ` On ${listNames(NO_OUTSIDE_AGENT_PLANS.map((plan) => plan.name))}, it can't.` : ""}
-          </FaqItem>
-          <FaqItem question="What happens to computers I don't use?">
-            After {days(FREE_PLAN.idleDays)} unused on Free, or {days(PAID_IDLE_DAYS)} on a paid plan, {BRAND.NAME} deletes the
-            computer. You get an email first. Before it deletes anything, {BRAND.NAME} commits the work and pushes it to the
-            task's branch. Files git ignores, such as .env or a local database, are never pushed, so they are not kept;
-            the email lists them. The task and its chats stay, and your next message makes a new computer from the
-            branch.
-          </FaqItem>
-          <FaqItem question="Does the Free plan show ads?">
-            {ADS_FREE_PLAN_SENTENCE} A sponsored card is labeled "Sponsored". An agent may also recommend a sponsored
-            tool when you need one; nothing is installed unless you ask. {BRAND.NAME} asks you once before the first sponsored
-            card, and you can change your answer in Settings › {BRAND.CLOUD_NAME}.
-          </FaqItem>
-          <FaqItem question={`Do I need ${BRAND.CLOUD_NAME} to use ${BRAND.NAME}?`}>
-            No. The {BRAND.NAME} app costs nothing and runs your agents on your own computers. {BRAND.CLOUD_NAME} adds computers in the
-            cloud when you want agents to keep working with your laptop closed.
-          </FaqItem>
+              <BookOpen className="h-4 w-4" /> Read the docs{" "}
+              <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+            </a>
+          </div>
         </div>
-      </div>
+        <div>
+          <div className="divide-y divide-[color:var(--dx-hair-2)] border-y border-[color:var(--dx-hair-2)]">
+            {questions.map((item) => (
+              <details key={item.q} open={item === questions[0]} className="dx-faq group transition-colors">
+                <summary className="flex cursor-pointer items-center justify-between gap-6 px-4 py-5 text-[17px] font-semibold tracking-[-0.015em] transition-colors hover:text-[color:var(--dx-ink-2)]">
+                  {item.q}
+                  <span className="dx-faq-icon grid h-8 w-8 shrink-0 place-items-center rounded-full bg-white text-[color:var(--dx-violet-ink)] shadow-[0_1px_2px_rgba(20,17,31,0.08)] ring-1 ring-[color:var(--dx-hair-2)] transition-[transform,background-color] duration-300 sm:group-hover:bg-[color:var(--dx-violet-soft)]">
+                    <Plus className="h-4 w-4" aria-hidden />
+                  </span>
+                </summary>
+                <p className="px-4 pb-6 pr-14 text-[15.5px] leading-relaxed text-[color:var(--dx-ink-2)] dx-balance">{item.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </Container>
     </section>
   );
 }
 
-/** The questions under Pricing v3. Where the visitor's country has no ads, nothing here mentions ads. */
-function FaqSectionV3({ view }: { view: PricingView }) {
-  const ads = view.ads;
-  const medium = view.machines.find((machine) => machine.id === "medium")!;
-  const smallRate = `${formatCount(view.freeSmall.struck ?? view.freeSmall.now)} ${UNIT.many} an hour`;
-  // A Medium-hour at the full price and at the ad price, in shown credits; Free's month in hours of each.
-  const mediumFull = medium.price.struck ?? medium.price.now;
-  const mediumAd = ads ? adPriceOf(mediumFull, ads.discountPct) : null;
-  const freeCredits = view.credits(FREE_PLAN.hours);
-  const onePrice = EXTRA_PRICES.length === 1 ? PAID_PLANS[0] : null;
-  const extraPrice = onePrice ? `${view.extraPrice(onePrice)} on every paid plan` : listNames(PAID_PLANS.map((plan) => `${view.extraPrice(plan)} on ${plan.name}`));
+/** The owl from the app's scouts, idling beside the questions. */
+function FaqScout() {
+  const [play, setPlay] = useState(false);
+  const [big, setBig] = useState(true);
+  useEffect(() => {
+    setPlay(!window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    setBig(window.matchMedia("(min-width: 1024px)").matches);
+  }, []);
   return (
-    <section aria-labelledby="faq-title" className={cn(wrap, "pb-10", sectionGap)}>
-      <div className="max-w-[880px]">
-        <SectionTitle id="faq-title" title="Questions" />
-        <div className="mt-6 divide-y divide-white/[0.08] border-y border-white/[0.08]">
-          <FaqItem question="How do I pick a plan?">
-            Press its button: {BRAND.NAME}'s web app signs you in and takes you to checkout. Or pick one in the {BRAND.NAME} app, in
-            Settings under {BRAND.CLOUD_NAME}. Free needs no credit card.
-          </FaqItem>
-          {ads ? (
-            <FaqItem question="What do ads change?">
-              Only the price. With ads on, a chat that uses {BRAND.CLOUD_NAME} shows an ad under each reply, and {BRAND.CLOUD_NAME} costs{" "}
-              {ads.discountPct}% less: a Medium computer uses {formatCount(mediumAd ?? mediumFull)} {UNIT.many} an hour instead of{" "}
-              {formatCount(mediumFull)}, so your {UNIT.many} last longer. On Free, Small is free with ads on. Your plan's price and its{" "}
-              {UNIT.many} stay the same. {adPriceRuleSentence(ads)} Chats that do not use {BRAND.CLOUD_NAME} never show ads.{" "}
-              {BRAND.NAME} tells you before the first ad, and you turn ads on or off at any time in Settings › {BRAND.CLOUD_NAME}; with
-              ads off, the full price starts at once.
-            </FaqItem>
-          ) : null}
-          <FaqItem question="Are Small computers really unlimited?">
-            {view.freeSmallFree
-              ? `Yes: they never use your ${UNIT.many}, on any plan.`
-              : ads
-              ? `On every paid plan, yes: they never use your ${UNIT.many}. On Free they are free with ads on, and use ${smallRate} with no ads.`
-              : `On every paid plan, yes: they never use your ${UNIT.many}. On Free, Small uses ${smallRate}.`}{" "}
-            Each one counts toward your plan's cloud computers, and it sleeps when work stops. {CLOUD_SMALL_FAIR_USE_SENTENCE}
-          </FaqItem>
-          <FaqItem question="What is a credit?">
-            {creditUnitSentence(view)} Free's {view.creditsLabel(freeCredits)} last
-            {mediumAd
-              ? ` up to ${formatCount(Math.floor(freeCredits / mediumAd))} hours on a Medium with ads, ${formatCount(Math.floor(freeCredits / mediumFull))} with no ads`
-              : ` up to ${formatCount(Math.floor(freeCredits / mediumFull))} hours on a Medium`}
-            .
-            A computer that is asleep uses no {UNIT.many}, and your {UNIT.many} start over each month.
-          </FaqItem>
-          <FaqItem question={`What happens when my ${UNIT.many} run out?`}>
-            On Free, work that uses {UNIT.many} stops until next month, or until you pick a paid plan
-            {ads ? `; Small stays free with ads on` : view.freeSmallFree ? "; Small stays free" : ""}. On a paid plan, turn on {UNIT.extra} in Settings and your agents keep working:
-            extra {UNIT.many} cost {extraPrice}, billed after use. With {UNIT.extra} off, work on the bigger sizes stops at your plan's {UNIT.many}.
-          </FaqItem>
-          <FaqItem question="Can I change plans or cancel?">
-            Yes, any time in Settings › {BRAND.CLOUD_NAME}. A bigger plan starts right away, and you pay the difference for the
-            rest of the month. A smaller plan, or cancelling, starts when your month ends. If you have more cloud
-            computers than the new plan allows, {BRAND.NAME} asks which to keep, and pushes the others' work to their branches
-            before it frees them.
-          </FaqItem>
-          <FaqItem question="How many cloud computers can I have?">
-            {COMPUTER_LIMITS_LINE}, asleep or not{view.mac ? ", and a Mac counts as one" : ""}. At the limit, free up a computer from another lane (the lane and its
-            chats stay, and it gets a new computer the next time you send a message there), delete a lane, or move to a
-            bigger plan.
-          </FaqItem>
-          <FaqItem question={`Can agents outside ${BRAND.NAME} use ${BRAND.CLOUD_NAME}?`}>
-            On {listNames(OUTSIDE_AGENT_PLANS.map((plan) => plan.name))}, yes: an agent connected through {BRAND.NAME} MCP can
-            start work on {BRAND.CLOUD_NAME}.
-            {NO_OUTSIDE_AGENT_PLANS.length > 0 ? ` On ${listNames(NO_OUTSIDE_AGENT_PLANS.map((plan) => plan.name))}, it can't.` : ""}
-          </FaqItem>
-          <FaqItem question="What happens to computers I don't use?">
-            After {days(FREE_PLAN.idleDays)} unused on Free, or {days(PAID_IDLE_DAYS)} on a paid plan, {BRAND.NAME} deletes the
-            computer. You get an email first. Before it deletes anything, {BRAND.NAME} commits the work and pushes it to the
-            task's branch. Files git ignores, such as .env or a local database, are never pushed, so they are not kept;
-            the email lists them. The task and its chats stay, and your next message makes a new computer from the
-            branch.
-          </FaqItem>
-          <FaqItem question={`Do I need ${BRAND.CLOUD_NAME} to use ${BRAND.NAME}?`}>
-            No. The {BRAND.NAME} app costs nothing and runs your agents on your own computers. {BRAND.CLOUD_NAME} adds computers in the
-            cloud when you want agents to keep working with your laptop closed.
-          </FaqItem>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function FaqItem({ question, children }: { question: string; children: ReactNode }) {
-  return (
-    <details className="group">
-      <summary className="focus-ring flex cursor-pointer list-none items-center justify-between gap-4 rounded-md py-5 text-left text-[16px] font-medium text-white [&::-webkit-details-marker]:hidden">
-        {question}
-        <ChevronDown className="h-4 w-4 shrink-0 text-white/40 transition-transform duration-200 group-open:rotate-180" />
-      </summary>
-      <p className="pb-6 pr-8 text-[15px] leading-[1.7] text-white/60">{children}</p>
-    </details>
+    <span className="relative -ml-2 grid place-items-center">
+      <span
+        aria-hidden
+        className="absolute inset-[-16%] rounded-full bg-[radial-gradient(closest-side,rgba(124,92,255,0.16),transparent)]"
+      />
+      <Scout animal="owl" size={big ? 148 : 72} play={play} state="idle" className="relative" />
+    </span>
   );
 }

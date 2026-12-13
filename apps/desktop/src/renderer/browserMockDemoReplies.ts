@@ -324,7 +324,7 @@ function mentionScript(sessionId: string, turnId: string, tasks: MentionTask[], 
     steps.push({ waitMs: sub.native ? 900 : 500, event: { type: "subagent_result", taskId: sub.taskId, agentId: sub.agentId, provider: sub.provider, agentType: sub.native ? "general-purpose" : sub.provider, parentToolUseId: null, status: "completed", summary: sub.report, turnId } });
   }
   const count = ["", "One", "Both", "All three", "All four"][subs.length] ?? `All ${subs.length}`;
-  steps.push(...say(turnId, "m2", `${count} reported back.\n\n` + subs.map((sub) => `- **${sub.task}:** ${sub.recap}`).join("\n") + "\n\nReady to open the PR when you are."));
+  steps.push(...say(turnId, "m2", `${count} reported back.\n\n` + subs.map((sub) => `- **${sub.task}:** ${sub.recap}`).join("\n") + "\n\nPR #1301 is open for review."));
   steps.push(...finish(turnId, [
     { path: "src/cart/cart.ts", additions: 18, deletions: 9, status: "M" },
     { path: "src/cart/cart.test.ts", additions: 164, deletions: 0, status: "A" },
