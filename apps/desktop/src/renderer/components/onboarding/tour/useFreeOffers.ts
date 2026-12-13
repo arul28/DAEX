@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { useMemo } from "react";
 import { cloudCatalogOf, cloudFreePlanRefusedText, formatCloudFreeGithubDay, type CloudAccountState } from "../../../../shared/adeCloud";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -8,7 +9,7 @@ import type { NoticeAction } from "../../ui/notice";
 import {
   cloudFreeCreditsHoldActions,
   cloudFreeGithubHoldDetail,
-  connectGithubForCloud,
+  connectGithubForCreditsTitle,
   freePlanGithubHold,
   useCloudFreeUnlock,
   type CloudFreeGithubHoldFacts,
@@ -40,7 +41,7 @@ export type FreeOffers = {
 /** The lock's sentence, worded as what the person gets. */
 function holdLine(hold: CloudFreeGithubHoldFacts, credits: string | null, plusIncludedMilli: number | undefined): string {
   const what = credits ?? "your free credits";
-  if (hold.reason === "no_github") return `Connect GitHub to use ${credits ? `your ${credits}` : what}.`;
+  if (hold.reason === "no_github") return `${connectGithubForCreditsTitle(credits)}.`;
   if (hold.reason === "too_new" && hold.oldEnoughAt != null) {
     const day = formatCloudFreeGithubDay(hold.oldEnoughAt);
     return hold.canUnlockWithCard

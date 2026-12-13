@@ -3,7 +3,7 @@ import {
   normalizeCredentialKey,
   type SyncCredentialStore,
 } from "./credentialStore";
-import { updateCredentialKeySync } from "./updateCredentialKey";
+import { updateCredentialKeySync } from "../../../../desktop/src/shared/updateCredentialKey";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 
 /**

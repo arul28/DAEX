@@ -1,9 +1,9 @@
-import { GearSix, Gift, GithubLogo } from "@phosphor-icons/react";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { GearSix, Gift } from "@phosphor-icons/react";
 import {
   cloudAccountComputers,
   cloudCatalogOf,
   cloudEarnedHoursOf,
-  cloudFreePlanOf,
   cloudHoursLeftMilli,
   cloudPlanLabelOf,
   cloudReferralOf,
@@ -16,13 +16,15 @@ import { openInviteDialog } from "../../lib/invitePill";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import {
-  NO_GITHUB_DETAIL,
-  cloudFreeGithubHeroLine,
-  connectGithubForCloud,
-  connectGithubForCreditsTitle,
+  CloudFreeGithubHold,
+  cloudFreeCreditsHoldActions,
+  cloudFreeGithubHoldTitle,
   freePlanGithubHold,
+  useCloudFreeUnlock,
   type CloudFreeGithubHoldFacts,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { refreshCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT, usageLeftLevel, usageLeftLevelColor } from "./usageDesign";
 import { BRAND } from "../../../shared/brand";
@@ -70,13 +72,6 @@ function heldWithNothing(state: CloudAccountState): CloudFreeGithubHoldFacts | n
   return hold && hoursOf(state).totalMilli <= 0 ? hold : null;
 }
 
-/** The held meter's one line: "Connect GitHub to use your 500 free credits", or when they start. */
-function heldTitle(hold: CloudFreeGithubHoldFacts, state: CloudAccountState): string {
-  if (hold.reason === "no_github") return connectGithubForCreditsTitle(hold.freeCredits);
-  const github = cloudFreePlanOf(state).github;
-  return (github ? cloudFreeGithubHeroLine(github) : null) ?? `${BRAND.CLOUD_NAME} free credits`;
-}
-
 function hoursLeftPct(state: CloudAccountState): number {
   const { leftMilli, totalMilli } = hoursOf(state);
   return totalMilli > 0 ? (leftMilli / totalMilli) * 100 : 0;
@@ -85,7 +80,7 @@ function hoursLeftPct(state: CloudAccountState): number {
 /** "ADE Cloud 43.8 of 100 credits left" for the control's title. */
 export function headerCloudTitle(state: CloudAccountState): string {
   const held = heldWithNothing(state);
-  if (held) return `${BRAND.CLOUD_NAME}: ${heldTitle(held, state)}`;
+  if (held) return `${BRAND.CLOUD_NAME}: ${cloudFreeGithubHoldTitle(held, "credits")}`;
   const { leftMilli, totalMilli } = hoursOf(state);
   const words = cloudUnitWords(state);
   return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left`;
@@ -217,30 +212,33 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
 
 /**
  * The deck while a GitHub rule holds the free credits and there are none to
- * show: what unlocks them, with the one click when that is connecting GitHub
- * (GitHub opens in the browser; the popover closes so the person can go).
+ * show: the hold, drawn as everywhere else (`CloudFreeGithubHold`), with its
+ * one click. Connecting opens GitHub in the browser, so the popover closes.
  */
 function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHoldFacts; state: CloudAccountState; onNavigate: () => void }) {
-  const noGithub = hold.reason === "no_github";
+  const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { connecting } = useGithubAccountApp();
   return (
-    <div className="usage-cloud-held" data-testid="header-cloud-held" data-hold={hold.reason}>
-      <div className="usage-cloud-held-title">{heldTitle(hold, state)}</div>
-      {noGithub ? <div className={cn("text-muted-fg", USAGE_TEXT.micro)}>{NO_GITHUB_DETAIL}</div> : null}
-      {noGithub ? (
-        <button
-          type="button"
-          className="kit-btn kit-btn-primary usage-cloud-held-action"
-          data-size="sm"
-          data-testid="header-cloud-connect-github"
-          onClick={() => {
+    <div data-testid="header-cloud-held" data-hold={hold.reason}>
+      <CloudFreeGithubHold
+        hold={hold}
+        purpose="credits"
+        plusIncludedMilli={state.catalog?.plans?.plus?.includedMilli ?? null}
+        actions={cloudFreeCreditsHoldActions(hold, {
+          addCard: () => void addCard(),
+          cardBusy: busy,
+          connectGithub: () => {
             onNavigate();
             connectGithubForCloud("header_meter");
-          }}
-        >
-          <GithubLogo size={13} weight="fill" aria-hidden />
-          Connect GitHub
-        </button>
-      ) : null}
+          },
+          connecting,
+          seePlans: () => {
+            onNavigate();
+            navigateToAppTarget({ kind: "settings", tab: "ade-cloud" });
+          },
+          checkAgain: refreshCloudAccount,
+        })}
+      />
     </div>
   );
 }

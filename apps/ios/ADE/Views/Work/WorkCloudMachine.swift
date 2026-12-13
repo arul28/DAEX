@@ -277,7 +277,7 @@ struct CloudLaneStateLines: View {
           pick: { store.pickNewComputerSize(machineKey: key, sizeId: $0) },
           laneSizeId: deleted.laneSizeId,
           words: CloudBalanceWords(store.account),
-          leftMilli: store.account?.hoursLeftMilli
+          leftMilli: store.account?.displayHoursLeftMilli
         )
       },
       keeping: keeping || deletingHeld,

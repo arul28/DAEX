@@ -44,6 +44,12 @@ export type GithubAppEnv = CallerTokenEnv & ClerkAccountEnv & {
   GITHUB_APP_TOKEN_KEY?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
+  /**
+   * The origin of the App's FIRST callback URL, where GitHub's install page
+   * returns (it takes no `redirect_uri`). Install & Authorize is offered only
+   * on that Worker; unset, every connect is the sign-in alone.
+   */
+  GITHUB_APP_INSTALL_CALLBACK_ORIGIN?: string;
   /** Server-side product analytics (`cloud/analytics.ts`); nothing is sent without a token. */
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;

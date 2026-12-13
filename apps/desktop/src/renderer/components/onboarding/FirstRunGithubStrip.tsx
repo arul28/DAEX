@@ -1,14 +1,13 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle, GithubLogo } from "@phosphor-icons/react";
 import type { GitHubStatus } from "../../../shared/types";
-import { BRAND } from "../../../shared/brand";
 import { extractError } from "../../lib/format";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { isImeComposing } from "../../lib/imeComposition";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { githubReachable } from "../../lib/useLocalGithubReachable";
 import { captureGithubConnectFallback } from "../../onboarding/onboardingAnalytics";
-import { connectGithubForCloud } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import "./firstRunGithub.css";
 
 type Mode = "idle" | "gh" | "pat";
@@ -47,7 +46,7 @@ export function FirstRunGithubStrip() {
     void readStatus();
   }, [readStatus]);
 
-  const connecting = account.phase.kind === "starting" || account.phase.kind === "waiting";
+  const connecting = account.connecting;
   const reachable = githubReachable(status) || account.connected;
 
   useEffect(() => {
@@ -116,50 +115,52 @@ export function FirstRunGithubStrip() {
         </span>
         <button
           type="button"
-          className="ade-fr-github-connect"
+          className="ade-glass-primary ade-fr-github-connect"
           disabled={connecting}
           onClick={() => connectGithubForCloud("first_run")}
         >
           {connecting ? "Finish on GitHub…" : "Connect GitHub"}
         </button>
       </div>
-      <div className="ade-fr-github-other">
-        <button
-          type="button"
-          className="ade-fr-text-btn"
-          aria-pressed={mode === "gh"}
-          onClick={() => {
-            setNote(null);
-            setMode(mode === "gh" ? "idle" : "gh");
-            if (mode !== "gh") captureGithubConnectFallback("gh_cli", "first_run");
-          }}
-        >
-          Sign in with gh CLI
-        </button>
-        <button
-          type="button"
-          className="ade-fr-text-btn"
-          aria-pressed={mode === "pat"}
-          onClick={() => {
-            setNote(null);
-            setMode(mode === "pat" ? "idle" : "pat");
-            if (mode !== "pat") captureGithubConnectFallback("pat", "first_run");
-          }}
-        >
-          Paste a token
-        </button>
-      </div>
-      {mode === "gh" ? (
-        <div className="ade-fr-github-panel">
-          <span>
-            Run <code>gh auth login</code> in a terminal. {BRAND.NAME} uses that login.
-          </span>
-          <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
-            Check again
+      {/* The other ways in, or the one picked, in one row: the card never grows past the window. */}
+      {mode === "idle" ? (
+        <div className="ade-fr-github-other">
+          <button
+            type="button"
+            className="ade-fr-text-btn"
+            onClick={() => {
+              setNote(null);
+              setMode("gh");
+              captureGithubConnectFallback("gh_cli", "first_run");
+            }}
+          >
+            Sign in with gh CLI
+          </button>
+          <button
+            type="button"
+            className="ade-fr-text-btn"
+            onClick={() => {
+              setNote(null);
+              setMode("pat");
+              captureGithubConnectFallback("pat", "first_run");
+            }}
+          >
+            Paste a token
           </button>
         </div>
-      ) : null}
-      {mode === "pat" ? (
+      ) : mode === "gh" ? (
+        <div className="ade-fr-github-panel">
+          <span>
+            Run <code>gh auth login</code> in a terminal, then
+          </span>
+          <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
+            check again
+          </button>
+          <button type="button" className="ade-fr-text-btn" onClick={() => setMode("idle")}>
+            Back
+          </button>
+        </div>
+      ) : (
         <form
           className="ade-fr-github-panel"
           onSubmit={(event) => {
@@ -174,6 +175,7 @@ export function FirstRunGithubStrip() {
             aria-label="GitHub token"
             autoComplete="off"
             spellCheck={false}
+            autoFocus
             value={token}
             disabled={saving}
             onChange={(event) => setToken(event.target.value)}
@@ -184,8 +186,11 @@ export function FirstRunGithubStrip() {
           <button type="submit" className="ade-fr-text-btn" disabled={saving}>
             {saving ? "Checking…" : "Save"}
           </button>
+          <button type="button" className="ade-fr-text-btn" onClick={() => setMode("idle")}>
+            Back
+          </button>
         </form>
-      ) : null}
+      )}
       {note ? <p className="ade-fr-github-note" role="status">{note}</p> : null}
     </section>
   );

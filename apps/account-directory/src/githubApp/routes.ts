@@ -15,7 +15,7 @@ import {
   GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN,
   GITHUB_APP_SIGN_IN_TTL_MS,
   GITHUB_APP_TOKEN_LIMIT_PER_HOUR,
-  githubAppInstallPath,
+  isGithubAppSetupAction,
   type GithubAppAdoptResponse,
   type GithubAppClientKind,
   type GithubAppClientReturnStatus,
@@ -40,7 +40,7 @@ import {
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
 import { captureGithubAppConnect, type GithubAppConnectEvent } from "../cloud/analytics";
-import { GITHUB_APP_SLUG } from "../../../desktop/src/shared/github/githubAppIdentity";
+import { GITHUB_APP_INSTALL_PATH } from "../../../desktop/src/shared/github/githubAppIdentity";
 import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
 import { confirmPage, connectedPage, failurePage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
 import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Base64Url, sha256Hex, signInAad, signInTokensAad, unseal } from "./seal";
@@ -285,15 +285,20 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
     if (parsed === false) return badRequest("The return address must be a page of the DAEX web app.");
     returnTo = parsed;
   }
-  const requested = body.mode === undefined || body.mode === null || body.mode === "auto"
-    ? "auto"
-    : body.mode === "install" || body.mode === "authorize" ? body.mode : null;
+  // No mode: a client from before the install flow, which keeps the sign-in it always had.
+  const requested = body.mode === undefined || body.mode === null
+    ? "authorize"
+    : body.mode === "auto" || body.mode === "install" || body.mode === "authorize" ? body.mode : null;
   if (!requested) return badRequest("The mode must be auto, install or authorize.");
   const wait = await overLimit(rt.db, userId, "sign_in", GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN, 10 * 60_000, now);
   if (wait) return rateLimited(wait);
-  const connectMode: GithubAppConnectMode = requested === "install"
-    ? "install_and_auth"
-    : requested === "authorize" ? "oauth_reauth" : await autoConnectMode(rt, userId, now);
+  // GitHub sends its install page back to the App's FIRST callback URL, not to
+  // a `redirect_uri`: only the Worker that is that URL can take it. Anywhere
+  // else (a dev Worker sharing the App, another hostname) only signs in.
+  const installCallback = installCallbackHere(env, request);
+  const connectMode: GithubAppConnectMode = !installCallback || requested === "authorize"
+    ? "oauth_reauth"
+    : requested === "install" ? "install_and_auth" : await autoConnectMode(rt, userId, now);
 
   const id = `gs_${randomHex(16)}`;
   const state = randomBase64Url(32);
@@ -311,7 +316,7 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
     // One GitHub screen: pick repositories, install and authorize. GitHub
     // sends the person to the App's callback URL with `code`,
     // `installation_id`, `setup_action` and this `state`. No PKCE here.
-    authorize = new URL(`${rt.config.webBase}${githubAppInstallPath(GITHUB_APP_SLUG)}`);
+    authorize = new URL(`${rt.config.webBase}${GITHUB_APP_INSTALL_PATH}`);
     authorize.searchParams.set("state", state);
   } else {
     authorize = new URL(`${rt.config.webBase}/login/oauth/authorize`);
@@ -339,10 +344,24 @@ async function autoConnectMode(rt: GithubAppRuntime, userId: string, now: number
   const grant = await loadGrant(rt.db, userId);
   if (!grant) return "install_and_auth";
   if (grant.state !== "active") return "oauth_reauth";
-  const outcome = await serveToken(rt, userId, { rejectedSha256: null }, now).catch(() => null);
+  const outcome = await serveToken(rt, userId, { rejectedSha256: null }, now).catch((error: unknown) => {
+    logGithubApp({ event: "github_app.auto_mode_unknown", userId, reason: error instanceof Error ? error.name : "unknown" });
+    return null;
+  });
   if (outcome?.kind !== "token") return "oauth_reauth";
   const installs = await countUserInstallations(rt.config, outcome.token.accessToken);
   return installs.ok && installs.count === 0 ? "install_and_auth" : "oauth_reauth";
+}
+
+/** Whether this Worker is the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`), where GitHub's install page returns. */
+function installCallbackHere(env: GithubAppEnv, request: Request): boolean {
+  const configured = env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN?.trim();
+  if (!configured) return false;
+  try {
+    return new URL(configured).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
 }
 
 /** `returned` and `connected` for a sign-in row: closed values only (`cloud/analytics.ts`). */
@@ -362,9 +381,7 @@ function captureConnectStep(
   }, row.id, Date.now());
 }
 
-const SETUP_ACTIONS = new Set<GithubAppSetupAction>(["install", "update", "request"]);
-const parseSetupAction = (raw: string | null): GithubAppSetupAction | null =>
-  raw && SETUP_ACTIONS.has(raw as GithubAppSetupAction) ? raw as GithubAppSetupAction : null;
+const parseSetupAction = (raw: string | null): GithubAppSetupAction | null => (isGithubAppSetupAction(raw) ? raw : null);
 
 type SignInRow = {
   id: string;

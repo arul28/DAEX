@@ -1,10 +1,12 @@
+import { isGithubAppSetupAction, type GithubAppSetupAction } from "../../../../../account-directory/src/githubApp/contract";
 import { createLinkStash } from "./linkStash";
 
 /**
  * Pure URL & short-TTL localStorage helpers for tracking GitHub App OAuth
  * cloud-launch intent and return parameters (`?githubSignIn=<id>&status=...`).
  *
- * Kept dependency-free (only `./linkStash`) so `WebClientBoot.tsx` can read
+ * Kept nearly dependency-free (`./linkStash` and the GitHub App contract's
+ * pure guards) so `WebClientBoot.tsx` can read
  * and strip OAuth return parameters before sign-in without pulling app state
  * or account-cache registries into the pre-sign-in entry bundle.
  */
@@ -23,10 +25,9 @@ export const GITHUB_SIGN_IN_SETUP_PARAM = "setup";
 const SIGN_IN_ID_PATTERN = /^gs_[0-9a-f]{32}$/;
 /** `requested`: an organization's owners must approve the install first; nothing connected. */
 const RETURN_STATUSES = ["ok", "denied", "error", "expired", "requested"] as const;
-const SETUP_ACTIONS = ["install", "update", "request"] as const;
 
 export type GithubOAuthReturnStatus = (typeof RETURN_STATUSES)[number];
-export type GithubOAuthSetupAction = (typeof SETUP_ACTIONS)[number];
+export type GithubOAuthSetupAction = GithubAppSetupAction;
 
 export type GithubOAuthReturn = {
   signInId: string;
@@ -43,9 +44,7 @@ function isReturnStatus(value: unknown): value is GithubOAuthReturnStatus {
   return (RETURN_STATUSES as readonly unknown[]).includes(value);
 }
 
-function setupActionOf(value: unknown): GithubOAuthSetupAction | null {
-  return (SETUP_ACTIONS as readonly unknown[]).includes(value) ? value as GithubOAuthSetupAction : null;
-}
+const setupActionOf = (value: unknown): GithubOAuthSetupAction | null => (isGithubAppSetupAction(value) ? value : null);
 
 function singleParam(params: URLSearchParams, name: string): string | null {
   const values = params.getAll(name);

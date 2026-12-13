@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, CheckCircle, Cloud, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep } from "./SetupSteps";
@@ -6,7 +7,7 @@ import { setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudR
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
 import { useLocalGithubReachable } from "../../lib/useLocalGithubReachable";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { connectGithubForCloud, freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { useAccountCloudLaunches } from "../../state/accountCloudLaunches";
@@ -110,9 +111,8 @@ export function GetStartedCard({
   const repos = useAccountGithubRepositories(githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
-  // Read, and the sign-in sees none: GitHub's install page picks them (a skipped pick leaves 0).
-  const reposEmpty = repos.fetchedAt != null && !repos.loading && !repos.error && repos.repositories.length === 0;
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const reposEmpty = repos.empty;
+  const connecting = github.connecting;
 
   const addRepo = async (repo: { fullName: string; htmlUrl: string | null; owner: string; name: string }) => {
     if (typeof window.ade?.project?.accountAdd !== "function") {
@@ -235,8 +235,7 @@ export function GithubCloudReadyCard({
   const repos = useAccountGithubRepositories(ready && githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
-  // GitHub connected but its sign-in sees no repository (none picked on GitHub's page): never an empty "pick one" card.
-  const reposEmpty = repos.fetchedAt != null && !repos.loading && !repos.error && repos.repositories.length === 0;
+  const reposEmpty = repos.empty;
 
   // Only show once GitHub is connected and a fresh cloud account confirms no policy hold blocks free credits.
   if (!ready || !githubDone || !account || hold != null) return null;

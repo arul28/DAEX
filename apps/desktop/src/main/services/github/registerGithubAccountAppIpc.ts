@@ -10,7 +10,7 @@ import type {
 import { createAccountAppTokenClient, type AccountAppTokenClient } from "../../../shared/github/accountAppTokenClient";
 import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { GITHUB_ACCOUNT_APP_TOKEN_KEY } from "../../../shared/github/accountAppTokenClient";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../../../ade-cli/src/services/credentials/updateCredentialKey";
+import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import { isTrustedAdeRendererSender } from "../ipc/trustedRendererSender";
 import { openExternalUrl } from "../shared/externalLinks";
 import { captureGithubAppConnectionAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
@@ -106,7 +106,7 @@ export function registerGithubAccountAppIpc(args: {
   });
 
   handle(IPC.githubStartAccountAppSignIn, async (input?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
-    const mode = input?.mode === "install" || input?.mode === "authorize" ? input.mode : undefined;
+    const mode = input?.mode === "auto" || input?.mode === "install" || input?.mode === "authorize" ? input.mode : undefined;
     const answer = await client.startSignIn({ mode });
     if (!answer.ok) {
       args.logger.info("github.account_app_sign_in_not_started", { error: answer.error });

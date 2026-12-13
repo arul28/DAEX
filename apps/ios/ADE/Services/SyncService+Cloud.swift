@@ -410,6 +410,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   struct EarnedHours: Decodable, Equatable {
     let leftMilli: Int
+    let usedThisPeriodMilli: Int?
   }
 
   struct FreePlan: Decodable, Equatable {

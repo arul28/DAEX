@@ -12,8 +12,9 @@ import {
   takeGithubReturn,
   type GithubOAuthReturn,
 } from "../../lib/githubCloudReturn";
-import { finishGithubConnect } from "../../lib/useGithubAccountApp";
-import { settleFreePlanGithubHold } from "../../onboarding/onboardingAnalytics";
+import { finishGithubConnect, showOrgApprovalToast } from "../../lib/useGithubAccountApp";
+import { offerSignInAfterUnfinishedInstall } from "../../lib/githubConnect";
+import { settleGithubConnect } from "../../onboarding/onboardingAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 /** What the web app says when Stripe sends the person back (the account server's own page says the same). */
@@ -45,6 +46,7 @@ export function WebCloudPlanLink({ accountClient }: { accountClient: BrowserAcco
     if (link) void finishCloudLink(link, createWebCloudBilling(accountClient), accountClient);
     const githubReturn = takeGithubReturn();
     if (githubReturn) void finishGithubReturn(githubReturn);
+    else void offerSignInAfterUnfinishedInstall();
   }, [accountClient]);
   return null;
 }
@@ -60,18 +62,18 @@ async function finishGithubReturn(returned: GithubOAuthReturn): Promise<void> {
   clearGithubCloudConnectIntent();
   const setupAction = returned.setupAction ?? null;
   if (returned.status === "ok") {
-    const settled = settleFreePlanGithubHold("returned", null, returned.signInId, { setupAction });
+    const settled = settleGithubConnect({ signInId: returned.signInId, returnStatus: "ok", setupAction });
     await finishGithubConnect({ settled, setupAction, cloudIntent });
     return;
   }
-  const reason = returned.status === "error" ? "refused" : returned.status;
-  settleFreePlanGithubHold("failed", reason, returned.signInId, { setupAction });
+  settleGithubConnect({
+    signInId: returned.signInId,
+    returnStatus: returned.status,
+    failure: returned.status === "error" ? "refused" : returned.status,
+    setupAction,
+  });
   if (returned.status === "requested") {
-    showToast({
-      title: "Request sent to your organization",
-      message: `Its owners need to approve ${BRAND.NAME} for GitHub. The repositories show up here once they do.`,
-      durationMs: READABLE_TOAST_DURATION_MS,
-    });
+    showOrgApprovalToast();
     return;
   }
   if (returned.status === "denied") {

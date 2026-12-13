@@ -1,3 +1,4 @@
+import { GITHUB_CONNECT_FUNNEL_KEYS, GITHUB_CONNECT_FUNNEL_VALUES } from "../../../shared/githubConnectFunnel";
 import {
   CHAT_PANE_BUCKETS,
   HEAP_MB_BUCKETS,
@@ -742,7 +743,7 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     // Closed fast-path launch telemetry on `new_lane_launch` / `cloud_lane_launch`.
     "hot_spare", "background_setup", "cloud_snapshot",
     // The GitHub connect funnel (`free_plan_github_connect`): closed values only.
-    "entry_surface", "connect_mode", "setup_action", "return_status", "repos_visible_count_bucket",
+    ...GITHUB_CONNECT_FUNNEL_KEYS,
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -882,14 +883,7 @@ export const PROVIDER_VALUES: ReadonlySet<string> = new Set([
 
 const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   // The GitHub connect funnel (`free_plan_github_connect`, `github_connect_fallback_used`).
-  entry_surface: new Set([
-    "header_meter", "home_composer", "new_chat", "onboarding", "free_models", "cloud_dashboard",
-    "ios", "home_card", "settings", "repo_picker", "first_run", "tool_gate",
-  ]),
-  connect_mode: new Set(["install_and_auth", "oauth_reauth"]),
-  setup_action: new Set(["install", "update", "request", "none"]),
-  return_status: new Set(["ok", "denied", "error", "expired", "requested"]),
-  repos_visible_count_bucket: new Set(["0", "1_5", "6_plus"]),
+  ...Object.fromEntries(Object.entries(GITHUB_CONNECT_FUNNEL_VALUES).map(([key, values]) => [key, new Set(values)])),
   screen: new Set([
     "project", "hub", "lanes", "files", "work", "prs", "history", "automations",
     "cto", "settings", "chats", "attention", "onboarding", "other", "terminal_control", "drawer_lanes", "drawer_chats",

@@ -10,6 +10,20 @@ enum RemoteProjectChoiceIcon {
   case asset(String)
 }
 
+private struct EmptyGitHubRepositories: View {
+  let search: String
+
+  var body: some View {
+    if search.isEmpty {
+      InlineProjectNotice(message: "No repositories on that GitHub sign-in.", tone: .muted)
+      Link("Choose repos on GitHub", destination: adeGitHubAppInstallURL)
+        .buttonStyle(ProjectSecondaryButtonStyle())
+    } else {
+      InlineProjectNotice(message: "No repository matches \"\(search)\".", tone: .muted)
+    }
+  }
+}
+
 /// The repositories one computer can list through its GitHub sign-in. A pick
 /// adds the repository to the ADE account; copies come after.
 struct ProjectGitHubRepoPicker: View {
@@ -30,7 +44,7 @@ struct ProjectGitHubRepoPicker: View {
 
   @State private var repos: [MobileGitHubRepoSummary] = []
   @State private var search = ""
-  @State private var loading = false
+  @State private var loading = true
   @State private var errorMessage: String?
   @State private var pickedId: String?
 
@@ -57,6 +71,7 @@ struct ProjectGitHubRepoPicker: View {
             }
           }
         )
+        GitHubSignInInsteadButton { onAccountConnected?() }
       }
       if loading && repos.isEmpty {
         ProgressView("Loading repositories…")
@@ -67,7 +82,7 @@ struct ProjectGitHubRepoPicker: View {
         InlineProjectNotice(message: errorMessage, tone: .danger)
       }
       if !loading && errorMessage == nil && repos.isEmpty {
-        InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+        EmptyGitHubRepositories(search: search)
       }
       ADESettingsRows {
         ForEach(repos) { repo in
@@ -175,7 +190,7 @@ struct ProjectAccountGitHubRepoPicker: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
         } else if shown.isEmpty {
-          InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+          EmptyGitHubRepositories(search: search)
         }
         ADESettingsRows {
           ForEach(shown) { repo in

@@ -157,6 +157,7 @@ describe("GitHub App sign-in", () => {
       GITHUB_APP_TOKEN_KEY: Buffer.alloc(32, 7).toString("base64"),
       GITHUB_WEB_BASE_URL: WEB,
       GITHUB_API_BASE_URL: API,
+      GITHUB_APP_INSTALL_CALLBACK_ORIGIN: BASE,
     } as unknown as GithubAppEnv;
   });
 
@@ -380,7 +381,7 @@ describe("GitHub App sign-in", () => {
     };
 
     it("a first connect opens the install page with only the state, and exchanges its code with no PKCE verifier or redirect", async () => {
-      const started = await start({ client: "desktop" });
+      const started = await start({ client: "desktop", mode: "auto" });
       expect(started.connectMode).toBe("install_and_auth");
       expect(`${started.url.origin}${started.url.pathname}`).toBe(`${WEB}/apps/daex-for-github/installations/new`);
       expect([...started.url.searchParams.keys()]).toEqual(["state"]);
@@ -416,7 +417,17 @@ describe("GitHub App sign-in", () => {
     ])("auto: %s", async (_label, installs, mode) => {
       await connect();
       github.setInstallations(installs);
-      expect((await start({ client: "desktop" })).connectMode).toBe(mode);
+      expect((await start({ client: "desktop", mode: "auto" })).connectMode).toBe(mode);
+    });
+
+    it("a client from before the install flow (no mode), or a Worker that isn't the App's first callback, only signs in", async () => {
+      expect((await start({ client: "desktop" })).connectMode).toBe("oauth_reauth");
+      env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = "https://elsewhere.test";
+      for (const mode of ["auto", "install"]) {
+        const started = await start({ client: "desktop", mode });
+        expect(started.connectMode).toBe("oauth_reauth");
+        expect(started.url.pathname).toBe("/login/oauth/authorize");
+      }
     });
 
     it("refuses an unknown mode before a sign-in row is made", async () => {
@@ -426,7 +437,7 @@ describe("GitHub App sign-in", () => {
     });
 
     it("an organization approval request with no code connects nothing and tells the phone and the web", async () => {
-      const phone = await start({ client: "ios" });
+      const phone = await start({ client: "ios", mode: "auto" });
       const back = await callback({ setup_action: "request", state: phone.url.searchParams.get("state") ?? "" });
       expect(back.status).toBe(302);
       expect(back.headers.get("location")).toBe(`ade://github/connected?signIn=${phone.signInId}&status=requested&setup=request`);
@@ -436,7 +447,7 @@ describe("GitHub App sign-in", () => {
       expect(await read.json()).toMatchObject({ status: "failed", resultCode: "requested", setupAction: "request" });
 
       env.WEB_CLIENT_ORIGIN = "https://app.daex.test";
-      const web = await start({ client: "web", returnTo: "https://app.daex.test/?status=stale&setup=stale" });
+      const web = await start({ client: "web", mode: "auto", returnTo: "https://app.daex.test/?status=stale&setup=stale" });
       const webBack = await callback({ setup_action: "request", state: web.url.searchParams.get("state") ?? "" });
       const location = new URL(webBack.headers.get("location") ?? "");
       expect(location.origin).toBe("https://app.daex.test");
@@ -446,7 +457,7 @@ describe("GitHub App sign-in", () => {
     });
 
     it("a confirmed install returns the phone with ok and GitHub's setup action", async () => {
-      const phone = await start({ client: "ios" });
+      const phone = await start({ client: "ios", mode: "auto" });
       const page = await callback({ code: "install-code", installation_id: "7", setup_action: "install", state: phone.url.searchParams.get("state") ?? "" });
       const html = await page.text();
       const confirm = html.match(/name="confirm" value="([^"]*)"/)?.[1] ?? "";
@@ -472,7 +483,7 @@ describe("GitHub App sign-in", () => {
     });
 
     it("the install state is single-use like the sign-in's", async () => {
-      const started = await start({ client: "desktop" });
+      const started = await start({ client: "desktop", mode: "auto" });
       const state = started.url.searchParams.get("state") ?? "";
       await callback({ code: "install-code", setup_action: "install", state });
       const again = await callback({ code: "install-code-2", setup_action: "install", state });

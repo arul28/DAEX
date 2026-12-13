@@ -310,8 +310,8 @@ final class CloudPaneStore: ObservableObject {
   var tiers: [CloudPhoneTier] { cloudPhoneTiers(account?.catalog) }
   /// The account's unit (`CloudBalanceWords`).
   var words: CloudBalanceWords { CloudBalanceWords(account) }
-  /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read.
-  var hoursLeftMilli: Int? { account?.hoursLeftMilli }
+  /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read or during a GitHub hold.
+  var hoursLeftMilli: Int? { account?.displayHoursLeftMilli }
 
   /// The phone may change things on this machine (a controlling device).
   var canWrite: Bool { syncService.canInvokeRemoteAction("cloud.write") }

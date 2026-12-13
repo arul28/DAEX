@@ -2,6 +2,7 @@
 // Git types
 // ---------------------------------------------------------------------------
 
+import type { GithubAppConnectMode, GithubAppSetupAction } from "../../../../account-directory/src/githubApp/contract";
 import type { GitHubServiceHealth } from "../githubServiceHealth";
 import { BRAND } from "../brand";
 import type { LaneType } from "./lanes";
@@ -615,12 +616,12 @@ export type GitHubAccountAppAccountStatus = {
  * and authorizes it; `oauth_reauth` is the sign-in alone (the App is already
  * installed). The account server picks for `mode: "auto"`.
  */
-export type GitHubAccountAppConnectMode = "install_and_auth" | "oauth_reauth";
+export type GitHubAccountAppConnectMode = GithubAppConnectMode;
 /** GitHub's `setup_action` after its install page; `request`: an organization's owners must approve. */
-export type GitHubAccountAppSetupAction = "install" | "update" | "request";
+export type GitHubAccountAppSetupAction = GithubAppSetupAction;
 
 export type GitHubAccountAppSignInStartArgs = {
-  /** `install`: GitHub's Install & Authorize page. `authorize`: sign in only. Left out: the server picks. */
+  /** `install`: GitHub's Install & Authorize page. `authorize`: sign in only. `auto`: the server picks. Left out: sign in only (an older client's flow). */
   mode?: "auto" | "install" | "authorize";
 };
 

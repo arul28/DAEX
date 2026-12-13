@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
@@ -39,7 +40,7 @@ import type { CloudMachinesState } from "../../remoteTargets/useCloudMachines";
 import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/MachineActionsMenu";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner, type NoticeAction } from "../../ui/notice";
-import { cloudFreeGithubHeroLine, connectGithubForCloud } from "./CloudFreeGithubNotice";
+import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
 import { usageLeftLevel } from "../../usage/usageDesign";
 import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
@@ -541,16 +542,21 @@ function CloudHero({
             {/* The plan's lit windows, as art: the computers' count lives in the lanes card's head. */}
             <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
-          <div className="adecd-bar" role="img" aria-label={barAria}>
-            {barParts.map((part) => (
-              <span key={part.key} data-part={part.key} style={{ flexGrow: part.milli / barTotal }} />
-            ))}
-          </div>
-          <ul className="adecd-legend" aria-hidden="true">
-            {parts.map((part) => (
-              <li key={part.key} data-part={part.key}><i />{part.label} <b className="kit-num">{words.num(part.shownMilli)}</b></li>
-            ))}
-          </ul>
+          {/* No GitHub yet: nothing is used or left, so no bar or "Left 0" legend under the free credits. */}
+          {noGithub ? null : (
+            <>
+              <div className="adecd-bar" role="img" aria-label={barAria}>
+                {barParts.map((part) => (
+                  <span key={part.key} data-part={part.key} style={{ flexGrow: part.milli / barTotal }} />
+                ))}
+              </div>
+              <ul className="adecd-legend" aria-hidden="true">
+                {parts.map((part) => (
+                  <li key={part.key} data-part={part.key}><i />{part.label} <b className="kit-num">{words.num(part.shownMilli)}</b></li>
+                ))}
+              </ul>
+            </>
+          )}
           <ul className="adecd-hours-notes">
             {blockedSentence ? <li data-tone="warn">{blockedSentence}</li> : null}
             {githubLine && noGithub ? (

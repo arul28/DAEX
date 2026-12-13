@@ -37,61 +37,43 @@
   text-overflow: ellipsis;
 }
 
-.ade-fr-github-connect {
+/* The gate's own primary (`.ade-glass-primary`), sized for a row. */
+.ade-fr-github-connect.ade-glass-primary {
   flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
+  width: auto;
   height: 32px;
   padding: 0 14px;
-  border: 0;
   border-radius: 9px;
-  background: linear-gradient(175deg, #7958ff, var(--gate-violet) 50%, #5937e3);
-  color: white;
-  font-family: var(--font-sans);
   font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  -webkit-app-region: no-drag;
-}
-
-.ade-fr-github-connect:disabled {
-  opacity: 0.7;
-  cursor: default;
-}
-
-.ade-fr-github-connect:focus-visible {
-  outline: 2px solid var(--gate-accent-text);
-  outline-offset: 2px;
 }
 
 /* The other ways in line up under the text, past the glyph. */
+/* Under the title's text: the glyph (46 px) and its gap (12 px). A text
+   button's own padding (6 px) is pulled back so its words line up too. */
 .ade-fr-github-other,
 .ade-fr-github-panel,
 .ade-fr-github-note {
-  margin-left: 52px;
+  margin-left: 58px;
 }
 
-.ade-fr-github-other {
+.ade-fr-github-other,
+.ade-fr-github-panel {
   display: flex;
+  align-items: center;
   gap: 2px;
+  min-width: 0;
+  height: 28px;
   margin-top: -2px;
-}
-
-.ade-fr-github-other .ade-fr-text-btn {
-  padding-inline: 6px;
+  font-size: 11.5px;
+  color: var(--gate-text-2);
 }
 
 .ade-fr-github-other .ade-fr-text-btn:first-child {
   margin-left: -6px;
 }
 
-.ade-fr-github-panel {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--gate-text-2);
+.ade-fr-github-panel > span {
+  margin-right: 2px;
 }
 
 .ade-fr-github-panel code {
@@ -103,7 +85,8 @@
 .ade-fr-github-token {
   flex: 1 1 auto;
   min-width: 0;
-  height: 28px;
+  height: 26px;
+  margin-right: 4px;
   padding: 0 9px;
   border: 1px solid var(--gate-rule);
   border-radius: 8px;
@@ -124,6 +107,14 @@
   margin-bottom: 0;
   font-size: 11.5px;
   color: var(--gate-text-2);
+}
+
+@media (max-height: 760px) {
+  .ade-fr-github-other,
+  .ade-fr-github-panel,
+  .ade-fr-github-note {
+    margin-left: 52px;
+  }
 }
 
 @media (max-width: 560px) {

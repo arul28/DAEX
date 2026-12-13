@@ -29,6 +29,7 @@
  * `utm_campaign`) and the first touch's `utm_source` / `utm_medium` /
  * `utm_campaign` are kept the same way, first one wins, as slugs only.
  */
+import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
 import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
@@ -752,15 +753,12 @@ export function captureWebPreConnectFeature(input: {
   ).catch(() => undefined);
 }
 
-/** Only the GitHub connect funnel's closed keys, each a short slug, cross from the web client. */
-const WEB_GITHUB_CONNECT_KEYS = new Set(["entry_surface", "connect_mode", "setup_action", "return_status", "repos_visible_count_bucket"]);
-const WEB_GITHUB_CONNECT_VALUE = /^[a-z0-9_]{1,24}$/;
-
+/** Only the GitHub connect funnel's closed keys and values (`githubConnectFunnel.ts`) cross from the web client. */
 function webGithubConnectProps(extra: Record<string, string> | undefined): Record<string, string> {
   if (!extra) return {};
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(extra)) {
-    if (WEB_GITHUB_CONNECT_KEYS.has(key) && typeof value === "string" && WEB_GITHUB_CONNECT_VALUE.test(value)) out[key] = value;
+    if (GITHUB_CONNECT_FUNNEL_VALUES[key]?.includes(value)) out[key] = value;
   }
   return out;
 }

@@ -36,14 +36,10 @@ import {
   restartGithubAccountAppSignInAsAuthorize,
   refreshGithubAccountApp,
   signOutGithubAccountApp,
-  startGithubAccountAppSignIn,
   useGithubAccountApp,
   type GithubAccountAppSignInPhase,
 } from "../../lib/useGithubAccountApp";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
-import { cloudAccountNow } from "../../state/cloudAccountStore";
-import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
-import { markFreePlanGithubHoldStarted } from "../../onboarding/onboardingAnalytics";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -82,6 +78,7 @@ export function GitHubAppInstallPanel({
   onAccountAppChanged,
 }: GitHubAppInstallPanelProps) {
   const compact = variant === "onboarding";
+  const pinKey = pin?.key ?? null;
   const [status, setStatus] = useState<GitHubAppInstallationStatus | null>(null);
   // Shared with the Settings connection ladder, so disconnecting here updates
   // the badge there instead of leaving it reporting a removed authorization.
@@ -191,7 +188,9 @@ export function GitHubAppInstallPanel({
         }
       }
     }
-  }, [pin, refreshAppAuth]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey, refreshAppAuth]);
 
   const startAppAuthorization = useCallback(async () => {
     autoRenewCountRef.current = 0;
@@ -210,7 +209,9 @@ export function GitHubAppInstallPanel({
     } finally {
       setAuthLoading(false);
     }
-  }, [pin]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey]);
 
   const disconnectAppAuthorization = useCallback(async () => {
     if (!window.ade?.github?.clearAppUserAuth) return;
@@ -227,7 +228,9 @@ export function GitHubAppInstallPanel({
       setDisconnecting(false);
       setDisconnectArmed(false);
     }
-  }, [pin, setAppAuth]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey, setAppAuth]);
 
   const disconnectAppAuthorizationRef = useRef<(() => Promise<void>) | null>(null);
   disconnectAppAuthorizationRef.current = disconnectAppAuthorization;
@@ -372,16 +375,14 @@ export function GitHubAppInstallPanel({
     onAccountAppChanged?.();
     void loadStatus(true, { retryAfterAuthorization: true });
     if (pin) void window.ade?.prs?.reconcileNow?.(pin).catch(() => {});
-  }, [loadStatus, onAccountAppChanged, pin]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadStatus, onAccountAppChanged, pinKey]);
 
   const startAccountSignIn = useCallback(() => {
     setDeviceMessage(null);
     setDeviceError(null);
-    if (freePlanGithubHold(cloudAccountNow())?.reason === "no_github") {
-      markGithubCloudConnectIntent();
-    }
-    markFreePlanGithubHoldStarted("settings");
-    void startGithubAccountAppSignIn(accountSignInDone);
+    connectGithubForCloud("settings", accountSignInDone);
   }, [accountSignInDone]);
   const signInInstead = useCallback(() => {
     void restartGithubAccountAppSignInAsAuthorize(accountSignInDone);

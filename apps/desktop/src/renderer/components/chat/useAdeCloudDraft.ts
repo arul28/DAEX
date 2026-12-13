@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import {
@@ -33,7 +34,6 @@ import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRou
 import { isAutoCreateLaneOptionId } from "../terminals/LaneCombobox";
 import { AUTO_CREATE_DRAFT_LANE_OPTION as AUTO_CREATE_LANE_OPTION, type RoutedDraftLane } from "./useDraftMachineRouting";
 import {
-  connectGithubForCloud,
   connectGithubForCreditsTitle,
   freePlanGithubHold,
   type CloudFreeGithubHoldFacts,

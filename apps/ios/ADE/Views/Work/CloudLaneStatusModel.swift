@@ -278,9 +278,8 @@ func cloudLaneStatusModel(
   }
 
   let credits: CloudLaneStatusFact? = account.flatMap { account in
-    guard !account.needsGitHubForFreeCredits else { return nil }
-    let left = account.hoursLeftMilli
-    let included = max(1, account.hours.includedMilli)
+    guard let left = account.displayHoursLeftMilli else { return nil }
+    let included = max(1, account.totalHoursMilli)
     return CloudLaneStatusFact(
       key: "credits",
       label: "Credits left",

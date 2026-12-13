@@ -1,5 +1,6 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
 import type { CloudPlanId, CloudTierId } from "./contract";
+import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { logCloud, type CloudEnv } from "./store";
 
 /**
@@ -272,10 +273,10 @@ export type GithubAppConnectStep = "started" | "returned" | "connected";
 
 export type GithubAppConnectEvent = {
   step: GithubAppConnectStep;
-  client: "desktop" | "web" | "ios" | "cli";
-  connectMode: "install_and_auth" | "oauth_reauth";
-  status?: "ok" | "denied" | "error" | "expired" | "requested";
-  setupAction?: "install" | "update" | "request" | null;
+  client: GithubAppClientKind;
+  connectMode: GithubAppConnectMode;
+  status?: GithubAppClientReturnStatus;
+  setupAction?: GithubAppSetupAction | null;
 };
 
 /** One `ade_github_app_connect` per account, step and sign-in (`signInId`, hashed into the uuid, never sent). */

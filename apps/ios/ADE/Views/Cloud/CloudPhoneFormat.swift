@@ -641,18 +641,15 @@ struct CloudBalanceWords: Equatable {
   /// scale. 1 (the old unit) until the server sends one. Read from the
   /// account, never a constant of the app.
   let scale: Int
-  let showsBalance: Bool
 
   /// The words before the account is read: one credit a minute on the iPhone.
   static let credits = CloudBalanceWords(phoneMilliPerMinute: 1000)
 
   init(phoneMilliPerMinute: Int, scale: Int = 1) {
-    showsBalance = true
     self.phoneMilliPerMinute = phoneMilliPerMinute
     self.scale = max(1, scale)
   }
   init(_ account: CloudPhoneAccount?) {
-    showsBalance = account?.needsGitHubForFreeCredits != true
     let perMinute = account?.credits?.phoneMilliPerMinute ?? 0
     phoneMilliPerMinute = perMinute > 0 ? perMinute : CloudBalanceWords.credits.phoneMilliPerMinute
     scale = max(1, account?.pricing?.creditScale ?? account?.catalog?.creditScale ?? 1)
@@ -743,7 +740,7 @@ struct CloudBalanceWords: Equatable {
   /// How long the credits left last at a size (`cloudTierHoursOnText`): "418
   /// credits last about 418 h on Medium."; nil on a size that uses none.
   func hoursOn(_ tier: CloudPhoneTier, leftMilli: Int) -> String? {
-    guard showsBalance, tier.usesHours else { return nil }
+    guard tier.usesHours else { return nil }
     let left = amount(leftMilli)
     return "\(left) \(left.hasSuffix(" credit") ? "lasts" : "last") about \(tier.hoursLeftLabel(leftMilli)) on \(tier.label)."
   }
@@ -1055,6 +1052,14 @@ func cloudCapitalized(_ phrase: String) -> String {
 
 extension CloudPhoneAccount {
   var needsGitHubForFreeCredits: Bool { freeRulesApply && freePlan?.github?.state == "no_github" }
+
+  /// The period total stays constant as invite credits are spent.
+  var totalHoursMilli: Int {
+    max(0, hours.includedMilli) + max(0, earnedHours?.leftMilli ?? 0) + max(0, earnedHours?.usedThisPeriodMilli ?? 0)
+  }
+
+  var hidesHeldBalance: Bool { needsGitHubForFreeCredits && totalHoursMilli == 0 }
+  var displayHoursLeftMilli: Int? { hidesHeldBalance ? nil : hoursLeftMilli }
 
   /// The credits the person can spend, the plan's and invites', as every "hours left" and "minutes left" counts them (desktop `cloudHoursLeftMilli`).
   var hoursLeftMilli: Int { hours.leftMilli + max(0, earnedHours?.leftMilli ?? 0) }

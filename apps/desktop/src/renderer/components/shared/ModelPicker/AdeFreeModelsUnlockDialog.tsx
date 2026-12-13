@@ -3,12 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CreditCard, GithubLogo, LockSimple } from "@phosphor-icons/react";
 import type { CloudFreeModelsState } from "../../../../shared/adeCloud";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
-import {
-  CloudFreeGithubHold,
-  connectGithubForCloud,
-  freeModelsLockHold,
-  useCloudFreeUnlock,
-} from "../../settings/cloudDashboard/CloudFreeGithubNotice";
+import { CloudFreeGithubHold, freeModelsLockHold, useCloudFreeUnlock } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { Banner } from "../../ui/notice";
 import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
 
@@ -36,8 +33,10 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   const account = useCloudAccount(true);
   const freeModels = account?.freeModels ?? null;
   const lock = freeModels?.locked ?? null;
-  /** What the sheet waits on in the browser: GitHub's page or the card page. */
-  const [waiting, setWaiting] = useState<"github" | "card" | null>(null);
+  /** Waiting on the card page in the browser. */
+  const [waiting, setWaiting] = useState(false);
+  /** Waiting on GitHub: the account's sign-in says so, so a failed or cancelled one ends the wait too. */
+  const githubWaiting = useGithubAccountApp().connecting;
   const doneRef = useRef(false);
   const finish = useCallback((state: CloudFreeModelsState | null) => {
     if (doneRef.current) return;
@@ -57,11 +56,11 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
 
   // Waiting on the browser: the window coming back is the likely moment, and a light poll covers the rest.
   useEffect(() => {
-    if (!waiting && lock?.reason !== "checking") return undefined;
+    if (!waiting && !githubWaiting && lock?.reason !== "checking") return undefined;
     const onFocus = () => refreshCloudAccount();
     window.addEventListener("focus", onFocus);
     let timer: number | null = null;
-    if (waiting) {
+    if (waiting || githubWaiting) {
       const startedAt = Date.now();
       timer = window.setInterval(() => {
         if (Date.now() - startedAt > WAIT_POLL_FOR_MS) {
@@ -76,20 +75,17 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       window.removeEventListener("focus", onFocus);
       if (timer != null) window.clearInterval(timer);
     };
-  }, [lock?.reason, waiting]);
+  }, [githubWaiting, lock?.reason, waiting]);
 
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "free-models", toast: false });
   const startCard = () => {
     void addCard().then((outcome) => {
-      if (outcome === "opened") setWaiting("card");
+      if (outcome === "opened") setWaiting(true);
     });
   };
-  const connectGithub = () => {
-    // In place: GitHub's page opens, the sheet stays, and the connect's own
-    // account read unlocks the models and picks the one asked for.
-    setWaiting("github");
-    connectGithubForCloud("free_models");
-  };
+  // In place: GitHub's page opens, the sheet stays, and the connect's own
+  // account read unlocks the models and picks the one asked for.
+  const connectGithub = () => connectGithubForCloud("free_models");
 
   const hold = lock ? freeModelsLockHold(lock) : null;
   const checking = hold?.reason === "checking";
@@ -98,15 +94,22 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   let actions: DialogAction[];
   if (!hold) {
     actions = [notNow];
-  } else if (waiting === "card") {
+  } else if (githubWaiting) {
     actions = [
-      { label: "Open the card page again", variant: "link", busy, onClick: startCard },
+      {
+        label: "Open GitHub again",
+        variant: "link",
+        onClick: () => {
+          cancelGithubAccountAppSignIn();
+          connectGithub();
+        },
+      },
       checkAgain,
       notNow,
     ];
-  } else if (waiting === "github") {
+  } else if (waiting) {
     actions = [
-      { label: "Open GitHub again", variant: "link", onClick: () => connectGithubForCloud("free_models") },
+      { label: "Open the card page again", variant: "link", busy, onClick: startCard },
       checkAgain,
       notNow,
     ];
@@ -143,7 +146,7 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       <div className="min-h-[76px]" aria-live="polite">
         {!hold ? (
           <Banner layout="inline" announce={false} model={{ id: "ade-free-models-unlock-reading", tone: "info", busy: true, title: "Checking your account…", report: false }} />
-        ) : waiting === "github" ? (
+        ) : githubWaiting ? (
           <Banner
             layout="inline"
             announce={false}

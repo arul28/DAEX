@@ -354,12 +354,6 @@
     "apps/desktop/src/main/services/git/git.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/github/githubAccountAppCredential.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/github/githubAppUserAuthService.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/github/githubGhAccountSync.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
@@ -378,9 +372,6 @@
     },
     "apps/desktop/src/main/services/github/githubShellShim.ts": {
       "ade-ui/no-cross-app-relative-import": 2
-    },
-    "apps/desktop/src/main/services/github/registerGithubAccountAppIpc.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/home/homeMachine.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -769,7 +760,7 @@
       "ade-ui/no-raw-z-index": 1
     },
     "apps/desktop/src/renderer/components/chat/ChatTerminalDrawer.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 4
+      "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/chat/ChatWorkLogBlock.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
@@ -781,7 +772,7 @@
       "ade-ui/no-raw-lane-name": 1
     },
     "apps/desktop/src/renderer/components/chat/McpAppFrame.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
+      "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/chat/ProjectSecretCard.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
@@ -791,9 +782,6 @@
     },
     "apps/desktop/src/renderer/components/chat/SceneFrame.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/chat/chatWorkspacePaths.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/chat/cto/CtoSpawnRows.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
@@ -823,14 +811,8 @@
       "ade-ui/no-fixed-overlay": 1,
       "ade-ui/no-raw-z-index": 1
     },
-    "apps/desktop/src/renderer/components/github/GitHubAppInstallPanel.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
-    },
-    "apps/desktop/src/renderer/components/history/CommitDetailPanel.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
-    },
     "apps/desktop/src/renderer/components/history/CommitHistoryView.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
+      "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/history/CommitToolbarControls.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
@@ -846,7 +828,7 @@
       "ade-ui/no-raw-lane-name": 1
     },
     "apps/desktop/src/renderer/components/lanes/CommitTimeline.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
+      "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/lanes/LaneBranchDrift.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
@@ -858,7 +840,7 @@
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/lanes/LaneGitActionsPane.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 6
+      "ade-ui/no-pin-object-effect-dep": 5
     },
     "apps/desktop/src/renderer/components/lanes/ManageLaneDialog.tsx": {
       "ade-ui/no-raw-lane-name": 1
@@ -916,28 +898,16 @@
     "apps/desktop/src/renderer/components/settings/AiFeaturesSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 3
     },
-    "apps/desktop/src/renderer/components/settings/BrowserLinksSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/settings/GitHubSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/settings/LinearAgentSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/settings/LinearSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 8
+      "ade-ui/no-pin-object-effect-dep": 7
     },
     "apps/desktop/src/renderer/components/settings/NewLaneSettingsSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/settings/OAuthConnectModal.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
-    },
     "apps/desktop/src/renderer/components/settings/PiProvidersPanel.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
-    },
-    "apps/desktop/src/renderer/components/settings/ProjectSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/settings/ProvidersSection.tsx": {
@@ -964,9 +934,6 @@
     "apps/desktop/src/renderer/components/settings/lanes/useLaneReclaim.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/settings/providers/CliSignInSheet.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/settings/providers/accounts/ProviderAccountsPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4
     },
@@ -983,7 +950,7 @@
       "ade-ui/no-pin-object-effect-dep": 3
     },
     "apps/desktop/src/renderer/components/settings/providers/keys/useApiCredentials.ts": {
-      "ade-ui/no-pin-object-effect-dep": 3
+      "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/settings/providers/opencode/OpenCodeAccounts.tsx": {
       "ade-ui/no-pin-object-effect-dep": 3

@@ -1544,10 +1544,20 @@ Which GitHub page a connect opens (`connectMode`):
   and the confirm page stay the same.
 - `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE S256),
   when the account's grant already reaches an installation.
-- The body's `mode` picks one: `install`, `authorize`, or `auto` (the
-  default): install unless the active grant reaches an installation
-  (`GET /user/installations`); a grant that needs signing in again only
-  signs in.
+- The body's `mode` picks one: `install`, `authorize`, or `auto` (what
+  current clients send): install unless the active grant reaches an
+  installation (`GET /user/installations`); a grant that needs signing in
+  again only signs in. No `mode` (a client from before the install flow) is
+  `authorize`, so an older app keeps the sign-in it always had.
+- GitHub's install page returns to the App's **first** callback URL, not to a
+  `redirect_uri`, so only that Worker may offer it: the var
+  `GITHUB_APP_INSTALL_CALLBACK_ORIGIN` (production: `https://account.ade-app.dev`)
+  names it, and anywhere else (a dev Worker sharing the App) every mode signs
+  in only. Change it with the App's callback URLs. GitHub shows an account
+  that already has the App its installation settings, not a way back, so
+  clients offer "Already installed? Sign in instead" (`mode: authorize`)
+  while they wait; turning on the App's "Redirect on update" also brings
+  that person back.
 - GitHub's `setup_action` comes back on the callback: `install`, `update`, or
   `request` (an organization's owners must approve). A `request` with no code
   connects nothing: the sign-in ends `failed` with `resultCode: "requested"`

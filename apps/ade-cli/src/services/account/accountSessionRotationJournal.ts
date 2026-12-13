@@ -21,7 +21,7 @@ import type { SyncCredentialStore } from "../credentials/credentialStore";
 import {
   supportsAtomicCredentialUpdate,
   updateCredentialKeySync,
-} from "../credentials/updateCredentialKey";
+} from "../../../../desktop/src/shared/updateCredentialKey";
 import type {
   AccountSessionMutationAction,
   AccountSessionMutationSource,

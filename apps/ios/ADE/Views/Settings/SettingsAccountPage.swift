@@ -526,10 +526,13 @@ struct SettingsAccountPage: View {
   private func githubConnectRow(title: String, hint: String?, symbol: String, tint: ADESettingsTint) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       ADESettingsRow(title, hint: hint, symbol: symbol, tint: tint)
-      githubConnectButton
-        // Under the text, past the 28 pt icon tile and its 12 pt gap.
-        .padding(.leading, ADEKit.inset + 40)
-        .padding(.bottom, 12)
+      VStack(alignment: .leading, spacing: 2) {
+        githubConnectButton
+        GitHubSignInInsteadButton()
+      }
+      // Under the text, past the 28 pt icon tile and its 12 pt gap.
+      .padding(.leading, ADEKit.inset + 40)
+      .padding(.bottom, 12)
     }
   }
 

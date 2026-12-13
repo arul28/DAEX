@@ -1073,6 +1073,9 @@ struct WorkFreeModelsLockSheet: View {
           WorkSponsoredCTA(title: "OK", primary: lock.reason != CloudFreeModelsLock.noGithub) { onDone() }
             .accessibilityIdentifier("Work.FreeModelsLock.OK")
         }
+        if lock.reason == CloudFreeModelsLock.noGithub {
+          GitHubSignInInsteadButton()
+        }
       }
       .padding(20)
       .frame(maxWidth: .infinity, alignment: .leading)

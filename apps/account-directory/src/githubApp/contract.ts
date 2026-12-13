@@ -83,13 +83,16 @@ export const GITHUB_APP_REVOKE_URL = "https://github.com/settings/apps/authoriza
  * - `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE), for an
  *   account whose grant already reaches an installation.
  */
-export type GithubAppConnectMode = "install_and_auth" | "oauth_reauth";
+export const GITHUB_APP_CONNECT_MODES = ["install_and_auth", "oauth_reauth"] as const;
+export type GithubAppConnectMode = (typeof GITHUB_APP_CONNECT_MODES)[number];
+export const isGithubAppConnectMode = (value: unknown): value is GithubAppConnectMode =>
+  (GITHUB_APP_CONNECT_MODES as readonly unknown[]).includes(value);
 
 /** GitHub's `setup_action` on the way back from its install page. `request`: an organization's owners must approve the install. */
-export type GithubAppSetupAction = "install" | "update" | "request";
-
-/** The App's install page on GitHub, under GitHub's web origin (the account server's `GITHUB_WEB_BASE_URL` in tests). */
-export const githubAppInstallPath = (slug: string): string => `/apps/${encodeURIComponent(slug)}/installations/new`;
+export const GITHUB_APP_SETUP_ACTIONS = ["install", "update", "request"] as const;
+export type GithubAppSetupAction = (typeof GITHUB_APP_SETUP_ACTIONS)[number];
+export const isGithubAppSetupAction = (value: unknown): value is GithubAppSetupAction =>
+  (GITHUB_APP_SETUP_ACTIONS as readonly unknown[]).includes(value);
 
 export type GithubAppSignInStartRequest = {
   client: GithubAppClientKind;
@@ -97,8 +100,11 @@ export type GithubAppSignInStartRequest = {
   returnTo?: string;
   /**
    * `install`: GitHub's Install & Authorize page. `authorize`: the sign-in
-   * only. Left out or `auto`: the server installs unless the account's grant
-   * already reaches an installation of the App.
+   * only. `auto`: the server installs unless the account's grant already
+   * reaches an installation of the App. Left out: `authorize`, what a client
+   * from before the install flow always got. Install needs this Worker to be
+   * the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`);
+   * elsewhere every mode signs in only.
    */
   mode?: "auto" | "install" | "authorize";
 };

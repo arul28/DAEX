@@ -1,8 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, type CSSProperties } from "react";
 import { CreditCard, GithubLogo } from "@phosphor-icons/react";
 import {
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
-  cloudCatalogOf,
+  cloudFreeCreditsPhrase,
   cloudFreeGithubSentence,
   cloudFreePlanOf,
   formatCloudFreeGithubDay,
@@ -10,42 +10,17 @@ import {
   type CloudFreeModelsLock,
   type CloudFreePlanGithub,
 } from "../../../../shared/adeCloud";
-import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { ipcErrorMessage } from "../../../lib/format";
-import { navigateToAppTarget } from "../../../lib/openExternal";
 import { refreshCloudAccount } from "../../../state/cloudAccountStore";
-import { clearGithubCloudConnectIntent, markGithubCloudConnectIntent } from "../../../lib/githubCloudReturn";
-import { startGithubAccountAppSignIn } from "../../../lib/useGithubAccountApp";
 import { showToast } from "../../app/toast/toastStore";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
-import {
-  markFreePlanGithubHoldStarted,
-  type GithubConnectEntrySurface,
-  type GithubConnectMode,
-} from "../../../onboarding/onboardingAnalytics";
-
-/**
- * "500 free credits": the free plan's credits from the server's catalog, in
- * the account's own credit words. Null when the catalog names no amount. A
- * free account held for GitHub has 0 of 0 credits until it connects, so
- * every surface says what connecting unlocks instead of showing that zero.
- */
-export function freeCreditsPhrase(account: CloudAccountState | null | undefined): string | null {
-  const milli = cloudCatalogOf(account).plans.free?.includedMilli;
-  if (typeof milli !== "number" || !Number.isFinite(milli) || milli <= 0) return null;
-  const words = cloudUnitWords(account ?? null);
-  return `${words.num(milli)} free ${words.noun}`;
-}
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 
 /** "Connect GitHub to use your 500 free credits": the one line every no-GitHub surface shows. */
 export function connectGithubForCreditsTitle(freeCredits: string | null | undefined): string {
   return `Connect GitHub to use your ${freeCredits ?? "free credits"}`;
-}
-
-/** Whether a free account's credits are held only because no GitHub is connected (its meter reads 0 of 0 then). */
-export function isNoGithubHold(account: CloudAccountState | null | undefined): boolean {
-  return freePlanGithubHold(account)?.reason === "no_github";
 }
 
 /** The hero's one short line while the GitHub rules hold the free hours; the plan card's notice says why and what to do. */
@@ -79,8 +54,8 @@ export type CloudFreeGithubHoldFacts = {
   canUnlockWithCard: boolean;
   /** The server's sentence; null from an older server (the shared wording fills in). */
   sentence: string | null;
-  /** "500 free credits" from the catalog (`freeCreditsPhrase`); null for Free Models or with no amount. */
-  freeCredits?: string | null;
+  /** "500 free credits" from the catalog (`cloudFreeCreditsPhrase`); null for Free Models or with no amount. */
+  freeCredits: string | null;
 };
 
 /** What the hold keeps: the free plan's credits (Settings, ADE Cloud) or ADE Free Models (the model picker). */
@@ -97,7 +72,7 @@ export function freePlanGithubHold(account: CloudAccountState | null | undefined
     githubLogin: github.githubLogin,
     canUnlockWithCard: github.canUnlockWithCard,
     sentence: github.sentence,
-    freeCredits: freeCreditsPhrase(account),
+    freeCredits: cloudFreeCreditsPhrase(account),
   };
 }
 
@@ -109,6 +84,7 @@ export function freeModelsLockHold(lock: CloudFreeModelsLock): CloudFreeGithubHo
     githubLogin: lock.githubLogin ?? null,
     canUnlockWithCard: lock.reason !== "checking" && lock.canUnlockWithCard,
     sentence: lock.sentence || null,
+    freeCredits: null,
   };
 }
 
@@ -167,6 +143,7 @@ export function CloudFreeGithubHold({
   actions,
   busy = false,
   testId,
+  style,
 }: {
   hold: CloudFreeGithubHoldFacts;
   purpose: CloudFreeGithubHoldPurpose;
@@ -174,6 +151,7 @@ export function CloudFreeGithubHold({
   actions?: NoticeAction[];
   busy?: boolean;
   testId?: string;
+  style?: CSSProperties;
 }) {
   // Only a GitHub account whose free plan is someone else's warns; connecting GitHub, a new account or a check that runs again reads calm.
   const tone = hold.reason === "used" && purpose === "credits" ? "warning" : "info";
@@ -181,6 +159,7 @@ export function CloudFreeGithubHold({
     <Banner
       layout="inline"
       testId={testId}
+      style={style}
       model={{
         id: `cloud-free-github-${purpose}-${hold.reason}`,
         tone,
@@ -193,48 +172,6 @@ export function CloudFreeGithubHold({
       }}
     />
   );
-}
-
-/** Opens GitHub's settings from anywhere (a sheet opened outside the router too). */
-export function openGithubSettings(): void {
-  navigateToAppTarget({ kind: "settings", entryId: "integrations.github", machineId: null });
-}
-
-/**
- * "Connect GitHub", from anywhere: GitHub's one-screen Install & Authorize
- * (the account server picks the sign-in alone when the App is already
- * installed), on Desktop in the system browser and on the web in this tab,
- * returning to where the person was. No detour through Settings: a typed
- * draft stays put, and the return refreshes the credits and the
- * repositories (`finishGithubConnect`). `entry` says where the click came
- * from, for the funnel. Settings › GitHub opens only when this DAEX can't
- * start the sign-in at all (an older account server).
- */
-export function connectGithubForCloud(entry: GithubConnectEntrySurface, options: { mode?: "auto" | "install" | "authorize" } = {}): void {
-  const forced: GithubConnectMode | undefined = options.mode === "install" ? "install_and_auth" : options.mode === "authorize" ? "oauth_reauth" : undefined;
-  markGithubCloudConnectIntent();
-  markFreePlanGithubHoldStarted(entry, forced);
-  if (typeof window.ade?.github?.startAccountAppSignIn !== "function") {
-    openGithubSettings();
-    return;
-  }
-  void startGithubAccountAppSignIn(() => {
-    refreshCloudAccount();
-  }, { mode: options.mode }).then((outcome) => {
-    if (outcome === "in_progress") {
-      showToast({ title: "Finish on GitHub", message: "A GitHub tab is already open for this. Finish there, or cancel it and try again." });
-      return;
-    }
-    if (outcome === "failed") {
-      clearGithubCloudConnectIntent();
-      showToast({
-        tone: "error",
-        title: "Couldn't open GitHub",
-        message: "Check your connection and try again.",
-        actions: [{ label: "Other ways to connect", variant: "secondary", onClick: openGithubSettings }],
-      });
-    }
-  });
 }
 
 export type CloudFreeUnlockOutcome = "unlocked" | "opened" | "failed";
@@ -292,22 +229,25 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
   addCard: () => void;
   cardBusy: boolean;
   connectGithub: () => void;
+  /** A connect is open on GitHub: the button says where to finish. */
+  connecting?: boolean;
   seePlans: () => void;
   checkAgain: () => void;
 }): NoticeAction[] {
   const actions: NoticeAction[] = [];
-  if (hold.canUnlockWithCard) {
-    actions.push({ label: "Add a card (no charge)", variant: "primary", icon: <CreditCard />, busy: handlers.cardBusy, onClick: handlers.addCard });
-  }
-  if (hold.reason === "no_github") {
-    // Connecting is the step that unlocks the credits; a card is the other way, after it.
-    actions.unshift({
-      label: "Connect GitHub",
+  // Connecting GitHub is the step that unlocks the credits; a card is the other way, after it.
+  const connect = hold.reason === "no_github";
+  if (connect) {
+    actions.push({
+      label: handlers.connecting ? "Finish on GitHub…" : "Connect GitHub",
       variant: "primary",
       icon: <GithubLogo />,
+      busy: handlers.connecting,
       onClick: handlers.connectGithub,
     });
-    if (actions[1]) actions[1] = { ...actions[1], variant: "secondary" };
+  }
+  if (hold.canUnlockWithCard) {
+    actions.push({ label: "Add a card (no charge)", variant: connect ? "secondary" : "primary", icon: <CreditCard />, busy: handlers.cardBusy, onClick: handlers.addCard });
   }
   if (hold.reason === "used") actions.push({ label: "See plans", variant: "secondary", onClick: handlers.seePlans });
   if (hold.reason === "checking") actions.push({ label: "Check again", variant: "secondary", onClick: handlers.checkAgain });
@@ -321,6 +261,7 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
  */
 export function CloudFreeGithubNotice({ account, onChanged }: { account: CloudAccountState; onChanged: () => void }) {
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits", onUnlocked: onChanged });
+  const { connecting } = useGithubAccountApp();
   const hold = freePlanGithubHold(account);
   if (!hold) return null;
   const toPlans = () => document.getElementById("cloud-plan")?.scrollIntoView({ block: "start" });
@@ -328,11 +269,14 @@ export function CloudFreeGithubNotice({ account, onChanged }: { account: CloudAc
     <CloudFreeGithubHold
       hold={hold}
       purpose="credits"
+      // Clear of the plan cards under it.
+      style={{ marginBottom: 12 }}
       plusIncludedMilli={account.catalog?.plans?.plus?.includedMilli}
       actions={cloudFreeCreditsHoldActions(hold, {
         addCard: () => void addCard(),
         cardBusy: busy,
         connectGithub: () => connectGithubForCloud("cloud_dashboard"),
+        connecting,
         seePlans: toPlans,
         checkAgain: onChanged,
       })}

@@ -566,6 +566,13 @@ function periodBounds(now: number): { start: number; end: number } {
 
 /** Set once the `?mockGithubConnect=` preview's sign-in finishes: the GitHub hold lifts, as the server's settle does. */
 let mockGithubConnected = false;
+let onMockGithubConnected: (() => void) | null = null;
+
+/** The `?mockGithubConnect=` preview's sign-in finished (`browserMockGithubConnect.ts`). */
+export function markBrowserMockGithubConnected(): void {
+  mockGithubConnected = true;
+  onMockGithubConnected?.();
+}
 
 function account(fix: Fixture, machines: CloudLaneMachine[], now: number): CloudAccountState {
   const plan = CATALOG.plans[fix.planId]!;
@@ -760,9 +767,10 @@ export function applyBrowserMockCloud(ade: any): void {
   });
   if (macParam === "1") machines.push(...mockMacMachines(now));
   let state = account(fix, machines, now);
-  (window as unknown as { __mockCloudGithubConnected?: () => void }).__mockCloudGithubConnected = () => {
-    mockGithubConnected = true;
-    state = withCredits(account(fix, machines, Date.now()));
+  onMockGithubConnected = () => {
+    // The account's own read lifts the GitHub hold; Free Models it held unlock with it.
+    const next = withCredits(account(fix, machines, Date.now()));
+    state = { ...state, freePlan: next.freePlan, hours: next.hours, ...(state.freeModels ? { freeModels: { ...state.freeModels, locked: undefined } } : {}) };
     for (const listener of statusListeners) listener();
   };
   if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };

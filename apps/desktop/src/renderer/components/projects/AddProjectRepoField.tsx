@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
@@ -5,7 +6,6 @@ import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateC
 import { extractError, relativeWhen } from "../../lib/format";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
 import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { connectGithubForCloud } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
@@ -111,7 +111,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     const needle = search.trim().toLowerCase();
     return needle ? repos.repositories.filter((repo) => repo.fullName.toLowerCase().includes(needle)) : repos.repositories;
   }, [repos.repositories, search]);
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const connecting = github.connecting;
   const signInFailed = github.phase.kind === "failed"
     ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
     : null;

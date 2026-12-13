@@ -14,6 +14,8 @@
  * `&mockGithubLocal=gh` makes this computer's own GitHub status say a `gh`
  * login reaches GitHub (no "Connect GitHub" for repositories then).
  */
+import { markBrowserMockGithubConnected } from "./browserMockCloud";
+
 const param = (name: string): string | null => {
   try {
     return new URLSearchParams(window.location.search).get(name);
@@ -96,7 +98,7 @@ export function applyBrowserMockGithubConnect(ade: any): void {
         return { ok: true, status: "failed", resultCode: "requested", githubLogin: null, setupAction: "request", connectMode };
       }
       connected = true;
-      (window as unknown as { __mockCloudGithubConnected?: () => void }).__mockCloudGithubConnected?.();
+      markBrowserMockGithubConnected();
       return { ok: true, status: "done", resultCode: "ok", githubLogin: "octo", setupAction, connectMode };
     },
     signOutAccountApp: async () => {

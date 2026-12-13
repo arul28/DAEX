@@ -683,10 +683,34 @@ type HomeComposerDraftStore = {
   syncOwner: (userId: string | null) => void;
 };
 
+/** The Home draft kept across a same-tab redirect (the web's GitHub connect): this tab only, minutes only, its account only. */
+const REDIRECT_DRAFT_KEY = "ade.home.composerDraft.redirect.v1";
+const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
+
+type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; at: number };
+
+/** Takes the draft a redirect kept for `userId` (once), or null. */
+function takeRedirectDraft(userId: string | null): RedirectDraft | null {
+  try {
+    const raw = window.sessionStorage.getItem(REDIRECT_DRAFT_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+    const parsed = JSON.parse(raw) as Partial<RedirectDraft> | null;
+    if (!parsed || !userId || parsed.userId !== userId || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
+    if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
+    return { userId, draft: parsed.draft, attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [], at: parsed.at };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Keeps an unsent Home prompt and attached files alive if Home temporarily
  * unmounts (e.g., creating or cloning a project via the picker), while still
  * clearing automatically when the signed-in account changes or signs out.
+ * A same-tab redirect (the web's GitHub connect) keeps it through the reload
+ * (`keepHomeComposerDraftForRedirect`); the first owner read after the reload
+ * takes it back for the same account only.
  */
 export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) => ({
   ownerUserId: null,
@@ -698,7 +722,22 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   })),
   syncOwner: (userId) => set((state) => {
     if (state.ownerUserId === userId) return state;
-    if (state.ownerUserId === null) return { ownerUserId: userId };
+    if (state.ownerUserId === null) {
+      const kept = state.draft || state.attachments.length ? null : takeRedirectDraft(userId);
+      return kept ? { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments } : { ownerUserId: userId };
+    }
     return { ownerUserId: userId, draft: "", attachments: [] };
   }),
 }));
+
+/** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
+export function keepHomeComposerDraftForRedirect(): void {
+  const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();
+  if (!ownerUserId || (!draft.trim() && attachments.length === 0)) return;
+  try {
+    const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, at: Date.now() };
+    window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify(kept));
+  } catch {
+    // No session storage: the draft can't outlive the redirect.
+  }
+}

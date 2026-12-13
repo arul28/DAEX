@@ -1200,6 +1200,19 @@ export function formatCloudGb(gb: number): string {
   return `${gb >= 100 ? Math.round(gb) : Math.round(gb * 10) / 10} GB`;
 }
 
+/**
+ * "500 free credits": the free plan's credits from the server's catalog, in
+ * the account's own credit words. Null when the catalog names no amount. A
+ * free account held for GitHub has 0 of 0 credits until it connects, so a
+ * surface says what connecting unlocks instead of showing that zero.
+ */
+export function cloudFreeCreditsPhrase(account: CloudAccountState | null | undefined): string | null {
+  const milli = cloudCatalogOf(account).plans.free?.includedMilli;
+  if (typeof milli !== "number" || !Number.isFinite(milli) || milli <= 0) return null;
+  const words = cloudUnitWords(account ?? null);
+  return `${words.num(milli)} free ${words.noun}`;
+}
+
 /** Whether the account gets the free plan's hours. An older server gives every account the free plan: `unclaimed`. */
 export function cloudFreePlanOf(account: Pick<CloudAccountState, "freePlan"> | null | undefined): CloudFreePlan {
   const state = account?.freePlan?.state;

@@ -18,4 +18,7 @@ export const GITHUB_APP_LEGACY_SLUGS: readonly string[] = ["ade-for-github"];
 /** Every slug the app has had, current first. */
 export const GITHUB_APP_SLUGS: readonly string[] = [GITHUB_APP_SLUG, ...GITHUB_APP_LEGACY_SLUGS];
 
-export const GITHUB_APP_INSTALL_URL = `https://github.com/apps/${GITHUB_APP_SLUG}/installations/new`;
+/** The install page's path under GitHub's web origin (the account server puts its own GitHub base in front). */
+export const GITHUB_APP_INSTALL_PATH = `/apps/${GITHUB_APP_SLUG}/installations/new`;
+
+export const GITHUB_APP_INSTALL_URL = `https://github.com${GITHUB_APP_INSTALL_PATH}`;

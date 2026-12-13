@@ -269,6 +269,7 @@ struct CloudHero: View {
       }
       .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
       .disabled(github.connecting)
+      GitHubSignInInsteadButton(forCloudLaunch: true) { await store.refresh() }
       if let problem = github.problem {
         Text(problem).font(.footnote).foregroundStyle(CloudBrandColor.skyText2)
       }
@@ -281,8 +282,13 @@ struct CloudHero: View {
       let words = CloudBalanceWords(account)
       VStack(alignment: .leading, spacing: 16) {
         header(account)
-        if account.needsGitHubForFreeCredits {
+        if account.needsGitHubForFreeCredits, account.hours.includedMilli <= 0 {
           connectGitHub(account, words: words)
+          if let left = account.displayHoursLeftMilli {
+            Text("\(words.amount(left)) left from invites")
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(CloudBrandColor.skyText)
+          }
         } else {
           balance(account, words: words)
           // No disk: each size has its own disk maximum, and only one
@@ -1021,7 +1027,7 @@ struct CloudSizesCard: View {
   /// The phone's own read carries `pricing` (both prices) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
-  private var leftMilli: Int { account.hoursLeftMilli }
+  private var leftMilli: Int? { account.displayHoursLeftMilli }
   private var words: CloudBalanceWords { CloudBalanceWords(account) }
 
   var body: some View {
@@ -1073,7 +1079,7 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      if words.showsBalance {
+      if let leftMilli {
         VStack(alignment: .trailing, spacing: 0) {
           Text(CloudMacWords.timeAt(offer, leftMilli: leftMilli, ad: adWords))
             .font(.system(size: adWords != nil ? 24 : 20, weight: .semibold))
@@ -1104,7 +1110,6 @@ struct CloudSizesCard: View {
   private func phoneRow(_ adWords: CloudAdPriceWords, pair: CloudRatePair) -> some View {
     let ads = adWords.pricing.showsTwoPrices && adWords.pricing.ads.on
     let rateNow = adWords.pricing.phone.map { Double($0.rateMilli) } ?? (ads ? pair.adMilli : pair.fullMilli)
-    let minutes = rateNow > 0 ? Int((Double(leftMilli) / rateNow).rounded(.down)) : nil
     return HStack(alignment: .center, spacing: 12) {
       Image(systemName: "iphone")
         .font(.system(size: 13, weight: .medium))
@@ -1127,7 +1132,8 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      if words.showsBalance {
+      if let leftMilli {
+        let minutes = rateNow > 0 ? Int((Double(leftMilli) / rateNow).rounded(.down)) : nil
         VStack(alignment: .trailing, spacing: 0) {
           Text(minutes.map { "\($0.formatted(.number.locale(Locale(identifier: "en_US")))) min" } ?? "Unlimited")
             .font(.system(size: minutes == nil ? 18 : 24, weight: .semibold))
@@ -1178,7 +1184,7 @@ struct CloudSizesCard: View {
       Spacer(minLength: 8)
       // What the credits left buy at the price paid now (the ad price while ads are on).
       let now = tier.atPriceNow(cloudPricing())
-      if words.showsBalance {
+      if let leftMilli {
         VStack(alignment: .trailing, spacing: 0) {
           Text(now.hoursLeftLabel(leftMilli))
             .font(.system(size: now.usesHours ? 24 : 18, weight: .semibold))
@@ -1196,7 +1202,7 @@ struct CloudSizesCard: View {
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityHint("\(tier.runs). \(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: words.showsBalance ? leftMilli : nil, words: words)).")
+    .accessibilityHint("\(tier.runs). \(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: leftMilli, words: words)).")
   }
 }
 
