@@ -43,9 +43,12 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     await registry.write([{ part: "project", botId: localId, value: { ...note, mainAt: "2026-12-01T00:00:00.000Z" } }]);
     if (duplicate) {
       await writeProjectCtoRows({
-        registry, project: { ...project, deviceId: "device-b" }, identity: () => null, now: () => new Date("2026-12-02"),
+        registry, project: { ...project, deviceId: "device-b" }, identity: () => null,
+        thisMachine: { deviceId: "device-b", name: () => "Laptop" }, now: () => new Date("2026-12-02"),
       });
       expect(registry.list()).toHaveLength(2);
+      // The duplicate's open claimed its home in the repository's scope.
+      expect(settings.get("repo:github.com/acme/app", CTO_HOME_SETTING_KEY)).toMatchObject({ deviceId: "device-b" });
     }
 
     for (const checkout of [project, { ...project, deviceId: "device-b", projectId: "clone" }]) {
@@ -61,6 +64,8 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     // folder's own id names, so routing follows the new machine.
     const keys: RepositoryKeys = { own: "repo:github.com/acme/app", write: "repo:github.com/acme/app", read: ["repo:github.com/acme/app"], unproven: [], aliasesKnown: true };
     const laptop = { version: 1 as const, deviceId: "device-b", name: "Laptop", hostname: null, chosenAt: "2026-12-05T00:00:00.000Z" };
+    // The link rewrote the repository's old home record to the CTO that stayed.
+    expect(settings.get(keys.write, CTO_HOME_SETTING_KEY)).toMatchObject({ deviceId: project.deviceId });
     settings.set(keys.write, CTO_HOME_SETTING_KEY, laptop);
     settleCtoHome(settings, keys);
     expect(registry.get(localId)?.home).toMatchObject({ kind: "machine", deviceId: "device-b", name: "Laptop" });

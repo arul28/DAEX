@@ -242,6 +242,11 @@ export async function writeProjectCtoRows(args: {
         },
       });
     }
+  } else if (linkLocal && local?.home) {
+    // The link adds the repository address to this CTO. Write the home that
+    // stays with it again so the home mirror replaces a duplicate's
+    // `cto.homeMachine` in the repository scope, which the account copy reads.
+    writes.push({ part: "home", botId, value: local.home });
   }
   if (!writes.length) return { outcome: "present", botId };
   try {

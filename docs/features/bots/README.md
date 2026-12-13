@@ -68,11 +68,13 @@ claimed by itself never beats it. A delete covers every address.
 looks up the local CTO by device and project ID. It adds the repository
 address to that CTO's project note, so the same address map also handles a
 duplicate created by an older build, and it keeps the local ID for the home
-and main-selection rows. A delete made before the link carries to the
-repository address; a CTO the person made after that delete stays. Once the
-registry links the two IDs, the brain retags that checkout's Skills on the
-shared shelf. It keeps the latest shelf text even when the project folder
-contains an older copy.
+and main-selection rows. That home is written into the repository's scope too,
+so the account copy and routing follow the same machine. A delete made before
+the link carries to the repository address; a CTO the person made after that
+delete stays. Once the registry links the two IDs, the brain retags that
+checkout's Skills on the shared shelf, retrying a retag that met a concurrent
+edit from the live text. It keeps the latest shelf text even when the project
+folder contains an older copy.
 
 **Read the account before you write a missing row.** A new computer starts with
 an empty copy of the account, where every row looks missing, and a write there

@@ -489,8 +489,16 @@ export function migrateProjectSkills(args: {
   if (args.localScope?.startsWith("local:") && args.projectScope?.startsWith("repo:")) {
     for (const skill of args.shelf.listAll()) {
       if (skill.projectScope !== args.localScope || skill.projectOrigin) continue;
-      const result = args.shelf.write({ ...skill, ...tag }, skill.revision ?? null);
-      if (result !== "saved") args.logger?.warn("bots.skill_retag_skipped", { result });
+      let result = args.shelf.write({ ...skill, ...tag }, skill.revision ?? null);
+      if (result !== "saved") {
+        // The shelf may have moved under the memo. Retry once from the live
+        // entry (its own text and revision), never the text read a moment ago.
+        const fresh = args.shelf.read(skill.name);
+        if (fresh && fresh.projectScope === args.localScope && !fresh.projectOrigin) {
+          result = args.shelf.write({ ...fresh, ...tag }, fresh.revision ?? null);
+        }
+        if (result !== "saved") args.logger?.warn("bots.skill_retag_skipped", { name: skill.name, result });
+      }
     }
   }
   let recordChanged = false;
