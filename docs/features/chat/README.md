@@ -2350,6 +2350,10 @@ knowing:
   or Codex chat between accounts (owner-only; refused mid-turn).
 - `ade.agentChat.modelCatalog({ mode?, refreshProvider? }, pin?)` answers for the
   machine that served it; composers pass their machine's pin.
+  Opening the OpenAI list rechecks stale Codex models on that machine. Refresh
+  asks again immediately. When Codex reports a revoked or expired sign-in,
+  its bundled list cannot establish which models the account can use. Sign
+  back in to Codex on the affected computer and refresh the list.
 - `ade.agentChat.saveTempAttachment` (base64, 10 MB) /
   `copyTempAttachment` (local copy, 50 MB) /
   `ade.remoteRuntime.uploadChatAttachment` (streamed upload).

@@ -43,7 +43,7 @@ export type ProviderLoginRunnerDeps = {
   getInstance: (id: string) => ProviderInstance | null;
   loginCommand: (id: string) => ProviderInstanceLoginCommand;
   /** Re-read the account's saved login and registry after the CLI exits. */
-  verify: (instance: ProviderInstance) => Promise<ProviderInstance | null>;
+  verify: (instance: ProviderInstance, exitCode: number) => Promise<ProviderInstance | null>;
 };
 
 type LoginRecord = {
@@ -108,7 +108,7 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
     record.status.checkingCode = false;
     try {
       const instance = deps.getInstance(record.status.instanceId);
-      const verified = instance ? await deps.verify(instance) : null;
+      const verified = instance ? await deps.verify(instance, exitCode) : null;
       // A cancel, the timeout, or a new start may have ended it meanwhile.
       if (record.status.state !== "verifying") return;
       // Signing in again: only the CLI's clean exit is a new login. A failed

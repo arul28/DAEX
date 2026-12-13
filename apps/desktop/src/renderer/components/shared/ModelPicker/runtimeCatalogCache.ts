@@ -8,6 +8,7 @@ import type { ModelDescriptor, ProviderFamily } from "../../../../shared/modelRe
 import type { RuntimeCatalogModelDescriptor } from "./modelCatalog";
 
 const REFRESH_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, AgentChatModelCatalogRefreshProvider>> = {
+  openai: "codex",
   opencode: "opencode",
   ollama: "ollama",
   lmstudio: "lmstudio",
@@ -355,7 +356,7 @@ function shouldMarkRefreshProviderFresh(
   provider: AgentChatModelCatalogRefreshProvider,
   cursorFlavor?: "sdk" | "cli",
 ): boolean {
-  if (provider !== "cursor" && provider !== "copilot") return true;
+  if (provider !== "cursor" && provider !== "copilot" && provider !== "codex") return true;
   return catalogContainsRefreshProvider(catalog, provider, cursorFlavor);
 }
 
@@ -400,7 +401,7 @@ export function runtimeCatalogProviderIsFresh(
       return Boolean(at && Date.now() - at <= ttl);
     });
   }
-  if (provider === "copilot" && (!scope.catalog || !catalogContainsRefreshProvider(scope.catalog, "copilot"))) {
+  if ((provider === "copilot" || provider === "codex") && (!scope.catalog || !catalogContainsRefreshProvider(scope.catalog, provider))) {
     return false;
   }
   const refreshedAt = scope.providerRefreshedAt.get(provider);
