@@ -120,6 +120,10 @@ export type AppleDeviceRemoteService = {
   recordStart(args: { laneId?: string | null; chatSessionId?: string | null; label?: string | null }): Promise<unknown>;
   recordStop(args: { laneId?: string | null; chatSessionId?: string | null; keep?: boolean }): Promise<unknown>;
   recordList(args: { laneId?: string | null }): Promise<unknown>;
+  /** The lane's running Metro servers (no link). Absent from runtimes that predate the phone request. */
+  expoPreviewStatus?(args: { laneId?: string | null }): Promise<{ servers: Array<{ projectDir: string; startedAt: string }> }>;
+  /** Publishes the lane's running preview for the person's phone; the result never carries the link. */
+  expoSendToPhone?(args: { laneId: string }): Promise<unknown>;
 } & Record<string, unknown>;
 
 /** The slice of `appleStreamRelay` these commands need. */
@@ -229,9 +233,15 @@ export type AppleStatusPayload = {
    * installed-simulator list, which the phone would pay for on cellular and
    * never read.
    */
-  /** Printable, secret-free Expo preview availability on this lane (actual URLs come from controller-only `apple.previewLink`). */
+  /**
+   * Printable, secret-free Expo preview availability on this lane (actual URLs
+   * come from controller-only `apple.previewLink`). `active`: the phone link is
+   * published. `running`: a preview runs here, so the phone can ask for its
+   * link (`apple.sendPreviewToPhone`) — older phones read only `active`.
+   */
   expoPreview?: {
     active: boolean;
+    running?: boolean;
     sdkMajor: number | null;
     projectName: string | null;
     compatibleWithAppStoreExpoGo: boolean | null;
@@ -286,7 +296,12 @@ export function appleDeviceFamily(name: string | null): "iphone" | "ipad" | "wat
  * carries tool availability, preview capability, and a device list that a
  * viewer has no use for, and the phone parses this on a cellular link.
  */
-export function buildAppleStatusPayload(laneId: string, status: unknown): AppleStatusPayload {
+export function buildAppleStatusPayload(
+  laneId: string,
+  status: unknown,
+  /** The folder of the lane's newest running Expo preview, when one runs. */
+  runningExpoProjectDir: string | null = null,
+): AppleStatusPayload {
   const source = isRecord(status) ? status : {};
   const activeDevice = isRecord(source.activeDevice) ? source.activeDevice : null;
   const laneDevice = isRecord(source.laneDevice) ? source.laneDevice : null;
@@ -348,9 +363,37 @@ export function buildAppleStatusPayload(laneId: string, status: unknown): AppleS
     owner: ownerSessionId
       ? { chatSessionId: ownerSessionId, chatTitle: null }
       : null,
-    expoPreview: getSharedExpoMetroTunnelHost().getLanePreviewStatus(laneId),
+    expoPreview: expoPreviewAvailability(laneId, runningExpoProjectDir),
     appDropShare: getSharedExpoMetroTunnelHost().getLaneAppDropShareStatus(laneId),
   };
+}
+
+/**
+ * The phone link when it is published; else, with a preview running, enough
+ * for the phone to offer "Open on this iPhone" (the SDK fit is checked when the
+ * person asks, so a poll never reads package.json or the network).
+ */
+function expoPreviewAvailability(laneId: string, runningProjectDir: string | null): AppleStatusPayload["expoPreview"] {
+  const published = getSharedExpoMetroTunnelHost().getLanePreviewStatus(laneId);
+  if (published) return { ...published, running: true };
+  if (!runningProjectDir) return null;
+  const projectName = runningProjectDir.split(/[\\/]/).filter(Boolean).pop() ?? null;
+  return { active: false, running: true, sdkMajor: null, projectName, compatibleWithAppStoreExpoGo: null, mismatchReason: null };
+}
+
+/** The folder of the lane's most recently started Metro; null when none runs or the runtime cannot say. */
+async function runningExpoProjectDir(service: AppleDeviceRemoteService, laneId: string): Promise<string | null> {
+  if (typeof service.expoPreviewStatus !== "function") return null;
+  try {
+    const { servers } = await service.expoPreviewStatus({ laneId });
+    let newest: { projectDir: string; startedAt: string } | null = null;
+    for (const server of servers) {
+      if (!newest || server.startedAt > newest.startedAt) newest = server;
+    }
+    return newest?.projectDir ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -402,6 +445,7 @@ const APPLE_UNGUARDED_METHODS: ReadonlySet<string> = new Set([
   "listDevices",
   "listPhysicalDevices",
   "expoCheckPhysicalCompat",
+  "expoPreviewStatus",
   "shareCrashes",
   "listLaunchTargets",
   "getStreamStatus",
@@ -508,8 +552,8 @@ export function createAppleRemoteCommandHandlers(deps: {
       policy: { viewerAllowed: true },
       handler: async (payload) => {
         const laneId = laneOf(payload, "apple.status");
-        const raw = await service.getStatus({ laneId });
-        const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw));
+        const [raw, expoProjectDir] = await Promise.all([service.getStatus({ laneId }), runningExpoProjectDir(service, laneId)]);
+        const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw, expoProjectDir));
         return payload.full === true ? { ...status, raw } : status;
       },
     },
@@ -521,6 +565,23 @@ export function createAppleRemoteCommandHandlers(deps: {
       handler: async (payload) => {
         const laneId = laneOf(payload, "apple.previewLink");
         return getSharedExpoMetroTunnelHost().getLanePreviewLinks(laneId);
+      },
+    },
+    {
+      // The person tapped "Open on this iPhone": publish the lane's running
+      // preview for their phone. Controller-only and never queued (a tap
+      // replayed later would publish a link nobody is waiting for). No device
+      // lock: it touches no simulator, so an agent driving one does not block
+      // it. The result never carries the link; the phone fetches it through
+      // `apple.previewLink` as it opens Expo Go.
+      action: "apple.sendPreviewToPhone" as SyncRemoteCommandAction,
+      policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+      handler: async (payload) => {
+        const laneId = laneOf(payload, "apple.sendPreviewToPhone");
+        if (typeof service.expoSendToPhone !== "function") {
+          throw new Error("Opening a preview on your phone needs a newer version on the computer.");
+        }
+        return service.expoSendToPhone({ laneId });
       },
     },
     {
@@ -774,6 +835,7 @@ export function createAppleRemoteCommandHandlers(deps: {
 export const APPLE_REMOTE_COMMAND_ACTIONS = [
   "apple.status",
   "apple.previewLink",
+  "apple.sendPreviewToPhone",
   "apple.streamTicket",
   "apple.input",
   "apple.invoke",

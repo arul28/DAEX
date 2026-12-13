@@ -1145,7 +1145,7 @@ export function resolveMobilePlan(input: {
         options.push({
           id: "expo-go-phone",
           label: "Open in Expo Go · $0",
-          subtitle: "Publish a temporary Metro relay and tap Open in Expo Go in DAEX Mobile.",
+          subtitle: "Publish a temporary Metro relay and tap Open on this iPhone in DAEX Mobile.",
           cost: free, recommended: true, publishes: true,
           requires: ["App Store Expo Go, DAEX Mobile and Relay enabled"],
           caveats: ["Keep Metro running. Anyone with the relay link can reach this preview. Keep the link private."],

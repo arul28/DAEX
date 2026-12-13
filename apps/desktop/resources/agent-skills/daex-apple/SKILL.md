@@ -102,7 +102,9 @@ when available or add a native test target first.
   `--on <UDID> --no-save` to choose exactly that phone once. Use Xcode
   development signing.
 - `daex expo preview --phone` publishes a temporary Metro relay. With Relay
-  enabled, tap **Open in Expo Go** in DAEX Mobile. Check `daex apple expo-compat`
+  enabled, tap **Open on this iPhone** in DAEX Mobile. A plain running preview
+  shows that button too; the phone asks for the link when tapped (desktop:
+  **Send to my iPhone** in the Apple pane). Check `daex apple expo-compat`
   first. If the App Store SDK differs, use a dev build, AppDrop or the
   `expo-upgrade` skill. Simulator Expo Go can use archived builds.
 - **AppDrop ($0)** works away from a Mac too. Run `daex apple share --dry-run`

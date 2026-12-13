@@ -376,6 +376,8 @@ export const APPLE_USER_ONLY_ACTIONS = [
   "clearPlanPreference",
   "setSpendConsent",
   "clearSpendConsent",
+  /* Publishes the lane's running Expo preview for the person's phone (desktop "Send to my iPhone"). */
+  "expoSendToPhone",
 ] as const;
 
 /** The live recording, as `getStatus` reports it. */
@@ -621,6 +623,21 @@ export type AppleExpoPreviewResult = {
   /** Why the route came out as it did, in plain words. */
   reasons: string[];
   timingsMs: Record<string, number>;
+};
+
+/**
+ * `expoSendToPhone`: the lane's running preview, asked for on the person's
+ * phone. Never carries the link; DAEX Mobile fetches it when the person opens it.
+ */
+export type AppleExpoSendToPhoneResult = {
+  ready: boolean;
+  /** Why it was not sent; null when `ready`. */
+  reason: "not-running" | "needs-dev-build" | "unavailable" | "stopped" | null;
+  /** One plain sentence for the person; null when `ready`. */
+  message: string | null;
+  projectName: string | null;
+  sdkMajor: number | null;
+  compatibleWithAppStoreExpoGo: boolean | null;
 };
 
 export type AppleExpoPreviewStatusArgs = {

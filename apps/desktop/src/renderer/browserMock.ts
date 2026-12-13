@@ -11936,6 +11936,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       xcodeRunFirstLaunch: resolvedArg(null as any),
       derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args) as any,
       derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args) as any,
+      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview.
+      expoPreviewStatus: resolvedArg({
+        servers: [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
+      } as any),
+      expoSendToPhone: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        return { ready: true, reason: null, message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true } as any;
+      },
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
