@@ -605,10 +605,15 @@ directory (`POST /usage-research/daily`; contract
   provider's limits page. Remote readings show `On <machine>` rather than a
   warning "Not signed in" tag. An unauthed extra provider with no readings
   stays in the popover as a dimmed "Sign-in needed" tile (and raises the chip's
-  warning dot) for 7 days after its last good reading (`SIGNED_OUT_GRACE_MS`),
-  so a login that cannot renew does not silently vanish; older sign-outs are
-  hidden, and the top bar never draws a ring without a reading. The iPhone
-  limits sections (`adeUsageQuotaProviders`) apply the same grace.
+  warning dot) for 7 days after its last reading left the screen
+  (`SIGNED_OUT_GRACE_MS`, from the later of `lastSuccessAt` and
+  `lastReadingAt`, which the service stamps on every poll that still has a
+  fresh or carried reading), so a login that cannot renew does not silently
+  vanish once a month-long carried window resets; older sign-outs are hidden,
+  and the top bar never draws a ring without a reading. Those two stamps
+  survive a restart for 8 days even when the snapshot cache is too old to load
+  (`readStaleProviderStamps`). The iPhone limits sections
+  (`adeUsageQuotaProviders`) apply the same grace.
 - **One login is one row**: two config homes on one email collapse to the owner
   (`sameLoginOwner`); copies add no quota (`countProviderLogins`). Accounts are
   named by `providerAccountName` and selected by email (`--instance <email>`).

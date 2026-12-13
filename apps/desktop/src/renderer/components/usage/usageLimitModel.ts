@@ -420,17 +420,20 @@ export type LiveQuotaVisibility = {
 };
 
 /**
- * How long a signed-out extra provider stays in the popover after its last good
- * reading, as a dimmed "sign-in expired" card. A login that cannot renew (an
- * OpenCode console token with no refresh token) would otherwise vanish the
- * moment its carried windows reset, with no hint why. A sign-out older than
- * this is the stale case the hide below exists for.
+ * How long a signed-out extra provider stays in the popover after its last
+ * reading left the screen, as a dimmed "Sign-in needed" card. A login that
+ * cannot renew (an OpenCode console token with no refresh token) would
+ * otherwise vanish the moment its carried windows reset — up to a month after
+ * the last good poll — with no hint why. A sign-out older than this is the
+ * stale case the hide below exists for.
  */
 const SIGNED_OUT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function signedOutRecently(status: UsageProviderStatus, nowMs: number): boolean {
-  const lastSuccessMs = status.lastSuccessAt ? Date.parse(status.lastSuccessAt) : Number.NaN;
-  return Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs <= SIGNED_OUT_GRACE_MS;
+  const lastShownMs = Math.max(
+    ...[status.lastSuccessAt, status.lastReadingAt].map((iso) => (iso ? Date.parse(iso) : Number.NaN)).filter(Number.isFinite),
+  );
+  return Number.isFinite(lastShownMs) && nowMs - lastShownMs <= SIGNED_OUT_GRACE_MS;
 }
 
 function extraQuotaVisible(

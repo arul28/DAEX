@@ -106,7 +106,7 @@ private let adeUsageSignedOutGraceProviders: Set<String> = ["cursor", "copilot",
 
 /// Claude and Codex always show (they are the two ADE drives); anything else
 /// the host reports is appended rather than dropped. A provider whose sign-in
-/// just expired (unauthed, last good reading within the grace) keeps its
+/// just expired (unauthed, last reading shown within the grace) keeps its
 /// section so its "session expired" notice shows instead of the provider
 /// silently vanishing once its last window resets.
 func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot, now: Date = Date()) -> [String] {
@@ -116,8 +116,8 @@ func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot, now: Date = Da
   }
   for (provider, status) in (snapshot.providerStatus ?? [:]).sorted(by: { $0.key < $1.key })
   where !ordered.contains(provider) && status.state == "unauthed" && adeUsageSignedOutGraceProviders.contains(provider) {
-    guard let lastSuccess = adeUsageParseISODate(status.lastSuccessAt),
-          now.timeIntervalSince(lastSuccess) <= adeUsageSignedOutGrace else { continue }
+    let lastShown = [status.lastSuccessAt, status.lastReadingAt].compactMap(adeUsageParseISODate).max()
+    guard let lastShown, now.timeIntervalSince(lastShown) <= adeUsageSignedOutGrace else { continue }
     ordered.append(provider)
   }
   return ordered
