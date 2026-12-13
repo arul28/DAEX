@@ -1018,11 +1018,32 @@ final class AccountService: ObservableObject {
 
   // MARK: - Lifecycle
 
+  /// Active initial bootstrap task so concurrent callers (for example a cold
+  /// silent push racing the root view's `.task`) await restoration completion
+  /// instead of returning immediately while `phase` is still `.loading`.
+  private var bootstrapTask: Task<Void, Never>?
+
   /// Configure ClerkKit once, restore any cached session, and begin observing
   /// auth events. Idempotent — safe to call from `.task` on every appearance.
   func bootstrap() async {
+    if let bootstrapTask {
+      await bootstrapTask.value
+      return
+    }
     guard !didConfigure else { return }
     didConfigure = true
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.performBootstrap()
+    }
+    bootstrapTask = task
+    await task.value
+    if bootstrapTask == task {
+      bootstrapTask = nil
+    }
+  }
+
+  private func performBootstrap() async {
 #if DEBUG
     // `-adeLiveAccountFixture <state>`: the full app (live pairing and sync)
     // over a fixture account, so a paired dev test machine can be checked

@@ -28,6 +28,8 @@ final class AccountLinearCache {
   private var answers: [String: (at: Date, data: [String: Any])] = [:]
   private var inFlight: [String: Task<[String: Any], Error>] = [:]
 
+  var currentGeneration: UInt64 { generation }
+
   func reset() {
     generation &+= 1
     answers = [:]

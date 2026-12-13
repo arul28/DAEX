@@ -231,9 +231,9 @@ final class ChatThreadRegistry {
       for engine in engines {
         await engine.persistTask.value
       }
-      let activeLogKeys = Set(
-        (self?.models.keys.filter { $0.machineKey == machineKey } ?? []).map(\.logKey)
-      )
+      let activeLogKeys: Set<ChatLogKey> = self.map { registry in
+        Set(registry.models.keys.filter { $0.machineKey == machineKey }.map(\.logKey))
+      } ?? []
       await store.purgeMachine(machineKey, keeping: activeLogKeys)
     }
   }
@@ -251,7 +251,9 @@ final class ChatThreadRegistry {
       for engine in engines {
         await engine.persistTask.value
       }
-      let activeLogKeys = Set((self?.models.keys ?? []).map(\.logKey))
+      let activeLogKeys: Set<ChatLogKey> = self.map { registry in
+        Set(registry.models.keys.map(\.logKey))
+      } ?? []
       await store.purgeAll(keeping: activeLogKeys)
     }
   }

@@ -141,6 +141,7 @@ final class LaneMoveRuns: ObservableObject {
   private weak var sync: SyncService?
   private var timers: [String: Task<Void, Never>] = [:]
   private var resumed = false
+  private var resetGeneration = 0
   #if DEBUG
   /// Fixture runs: nothing is read, retried or deleted.
   private var fixture = false
@@ -184,6 +185,7 @@ final class LaneMoveRuns: ObservableObject {
   /// Sign-out / account switch: cancel timers and drop persisted move runs so
   /// they never resume polling or deleting across account boundaries.
   func reset() {
+    resetGeneration &+= 1
     for task in timers.values { task.cancel() }
     timers.removeAll()
     runs = []
@@ -271,9 +273,11 @@ final class LaneMoveRuns: ObservableObject {
     #if DEBUG
     if fixture { return id }
     #endif
+    let startedGeneration = resetGeneration
     switch run.kind {
     case .live:
       let record = try await sync.retryLaneMoveBatch(route: run.route, batchId: run.id)
+      guard resetGeneration == startedGeneration else { return record.batchId }
       replace(id, with: LaneMoveRun(
         id: record.batchId, kind: .live, laneId: run.laneId, laneName: run.laneName, targetName: run.targetName,
         route: run.route, computer: run.computer, phase: .moving, error: nil, startedAt: Date(), batch: record
@@ -282,6 +286,7 @@ final class LaneMoveRuns: ObservableObject {
     case .restore:
       // An earlier try may have deleted the asleep computer already: the brain goes on with its kept lane.
       let record = try await sync.restoreKeptLane(route: run.route, laneId: laneMovePlainLaneId(run.laneId), fromComputer: run.fromComputer)
+      guard resetGeneration == startedGeneration else { return record.restoreId }
       replace(id, with: LaneMoveRun(
         id: record.restoreId, kind: .restore, laneId: run.laneId, laneName: run.laneName, targetName: run.targetName,
         route: run.route, computer: nil, phase: .moving, error: nil, startedAt: Date(), fromComputer: run.fromComputer,

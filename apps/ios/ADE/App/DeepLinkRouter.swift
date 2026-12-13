@@ -728,7 +728,20 @@ final class DeepLinkRouter {
     }
     if case .malformed = accountProject { return landOnBrokenLink() }
     let targetMachineKey = ownership.owner?.accountMachineKey ?? scope.accountMachineKey
+    let accountProjectIsRemoved: Bool = {
+      guard case .id(let id) = accountProject else { return false }
+      let store = AccountProjectStore.shared
+      guard AccountService.shared.phase == .signedIn, store.governsHub, store.hasList else { return false }
+      return resolveAccountProjectLink(
+        id: id,
+        owner: ownership.owner,
+        machineHint: scope.accountMachineKey,
+        state: store.listState,
+        startOnOrder: { SyncService.shared?.startOnCandidates(for: $0) ?? [] }
+      ) == .removed
+    }()
     if ownership != .malformed,
+       !accountProjectIsRemoved,
        let machineKey = targetMachineKey,
        let sync = SyncService.shared,
        sync.fleetChatTarget(for: WorkSessionNavigationRequest(

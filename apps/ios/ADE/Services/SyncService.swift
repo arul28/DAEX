@@ -13227,7 +13227,10 @@ final class SyncService: ObservableObject {
     defer { Task { await refreshLinearWorkspaceTeamKeys() } }
     // No computer answers for the project: the account server reads Linear.
     if linearReadsThroughAccount {
-      linearConnectionStatus = await accountLinearConnectionStatus()
+      let startedGeneration = AccountLinearCache.shared.currentGeneration
+      let status = await accountLinearConnectionStatus()
+      guard AccountLinearCache.shared.currentGeneration == startedGeneration else { return }
+      linearConnectionStatus = status
       return
     }
     guard activeProjectId != nil else {
@@ -14900,7 +14903,7 @@ final class SyncService: ObservableObject {
     intent: PendingSessionSettleIntent
   ) async throws {
     guard let trimmed = normalizedLifecycleSessionId(sessionId) else { return }
-    guard supportsRemoteAction(action) else { throw sessionLifecycleUnsupportedError(action) }
+    guard supportsChatRemoteAction(action, sessionId: trimmed) else { throw sessionLifecycleUnsupportedError(action) }
     let token = beginPendingSessionSettle(intent, for: trimmed)
     let queuedCommandId = try await sendSessionLifecycleCommand(
       sessionId: trimmed,
@@ -14948,7 +14951,7 @@ final class SyncService: ObservableObject {
     wokeReason: String?? = nil
   ) async throws {
     guard let trimmed = normalizedLifecycleSessionId(sessionId) else { return }
-    guard supportsRemoteAction(action) else { throw sessionLifecycleUnsupportedError(action) }
+    guard supportsChatRemoteAction(action, sessionId: trimmed) else { throw sessionLifecycleUnsupportedError(action) }
 
     // Deliberately the RAW row, not `localSession(id:)`: this is the snapshot the
     // rollback restores, so it must be what the database actually holds rather

@@ -777,7 +777,11 @@ final class MachineConnection {
       }
     } onCancel: {
       Task { @MainActor [weak self] in
-        self?.resolve(requestId: requestId, result: .failure(CancellationError()))
+        guard let self, let pendingRequest = self.pending[requestId] else { return }
+        if let lateWrite = pendingRequest.lateWrite {
+          self.recordLateWriteWaiter(requestId: requestId, waiter: lateWrite)
+        }
+        self.resolve(requestId: requestId, result: .failure(CancellationError()))
       }
     }
   }

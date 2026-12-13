@@ -481,16 +481,19 @@ final class GitHubAccountConnection: ObservableObject {
         tokenTask = nil
         tokenTaskRejectedSha256 = nil
       }
-      guard userId == initiatingUserId, grantGeneration == initiatingGeneration else {
+      guard userId == initiatingUserId else {
         return .failure(userId == nil ? .signedOut : .accountChanged)
       }
       // If a concurrent refresh did not report `rejected` and returned the same
       // rejected token, loop to either coalesce onto another caller's rejection
-      // task or start a single shared rejection request.
+      // task or start a single shared rejection request (same grant generation).
       if let rejected,
          existingRejectedSha != rejectedSha,
          case .success(let returned) = result,
          returned == rejected {
+        guard grantGeneration == initiatingGeneration else {
+          return .failure(.accountChanged)
+        }
         continue
       }
       return result
