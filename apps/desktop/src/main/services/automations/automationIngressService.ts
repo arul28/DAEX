@@ -34,6 +34,7 @@ import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { afterWakeSettles } from "../power/wakeSettle";
 
 /** GitHub's own webhook payload limit; the hosted relay enforces the same 25 MB. */
 const MAX_GITHUB_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
@@ -1192,6 +1193,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       scheduleRelayPollRetry();
       return;
     }
+    // The events that queued while the machine slept drain after its wake
+    // settles (`wakeSettle.ts`): the windows and phones reconnecting go first.
+    await run.wait(afterWakeSettles("github_relay"));
     const config = buildGithubRelayConfig();
     const useLegacyProjectRoute = shouldUseLegacyGitHubRelayProjectRoute(config);
     const accountAccessToken = args.getAccountAccessToken

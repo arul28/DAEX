@@ -942,6 +942,7 @@ import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../.
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
 import { boundServiceOutputLogs } from "./services/runtime/runtimeLogMaintenance";
@@ -34012,6 +34013,8 @@ async function runServe(
   let stopBrainLoopWatchdog: (() => void) | null = null;
   let brainStallProfiler: BrainStallProfiler | null = null;
   let stopBrainHeartbeat: (() => void) | null = null;
+  let stopWakeMemoryReadIn: (() => void) | null = null;
+  let stopMachineWakeWatch: (() => void) | null = null;
   let stopBrainFreshnessMonitor: (() => void) | null = null;
   let stopBrainQuietAutoUpdater: (() => void) | null = null;
   // Built much later than the watchdog that feeds it: the memory mitigation may
@@ -34359,7 +34362,36 @@ async function runServe(
   }
   // Only the machine brain publishes the machine heartbeat; see the helper.
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(rawSocketPath, machineRuntimeNames);
+  /**
+   * A sign that this machine just woke, from whichever source saw it; signs of
+   * the same wake count once. Catch-up work waits for the wake to settle
+   * (`wakeSettle.ts`), and on a DAEX Cloud computer the idle release holds
+   * (`brainIdleMemory.ts`): right after a wake the links from before the
+   * sleep close, which would otherwise read as "nobody is connected" and start
+   * a full collection in the middle of the rush.
+   */
+  const onMachineWake = (source: string): void => {
+    noteMachineWake(source);
+    if (!isAdeCloudComputer()) return;
+    void import("./services/runtime/brainIdleMemory").then(
+      (idle) => idle.holdIdleReleaseAfterWake(),
+      (error) => headlessProjectLogger.warn("brain.wake_idle_hold_failed", { error: error instanceof Error ? error.message : String(error) }),
+    );
+  };
   if (servesMachineEndpoint) {
+    setWakeSettleLogger(headlessProjectLogger);
+    // The brain's one wake monitor: within a second on a DAEX Cloud computer
+    // (`ADE_SUSPEND_GAP_TICK_MS=1000`), and at once when the desktop announces a resume.
+    const { borrowSharedMachinePowerSource } = await import("./services/power/sharedMachinePowerMonitor");
+    stopMachineWakeWatch = borrowSharedMachinePowerSource().subscribe((event) => {
+      if (event.kind === "resume") onMachineWake("power_monitor");
+    });
+    // A DAEX Cloud computer's memory comes back slowly after a wake: another
+    // thread reads it back in so the main thread is not left touching it page by page (`wakeMemoryReadIn.ts`).
+    if (isAdeCloudComputer() && !isAdeCloudMac()) {
+      const { startWakeMemoryReadIn } = await import("./services/runtime/wakeMemoryReadIn");
+      stopWakeMemoryReadIn = startWakeMemoryReadIn({ logger: headlessProjectLogger });
+    }
     stopBrainHeartbeat = startBrainHeartbeat({
       runtimeDir: layout.runtimeDir,
       warn: (event, meta) => headlessProjectLogger.warn(event, meta),
@@ -34709,7 +34741,6 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
-  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -35398,7 +35429,7 @@ async function runServe(
         },
         // Right after a wake, the links from before the sleep close and memory comes back slowly:
         // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
-        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
+        onWakeSign: () => onMachineWake("cloud_keep_awake"),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
@@ -39931,6 +39962,8 @@ async function runServe(
     stopBrainQuietAutoUpdater?.();
     brainMemoryRestartGuard?.stop();
     stopBrainHeartbeat?.();
+    stopWakeMemoryReadIn?.();
+    stopMachineWakeWatch?.();
     stopBrainLoopWatchdog?.();
     brainStallProfiler?.dispose();
   }

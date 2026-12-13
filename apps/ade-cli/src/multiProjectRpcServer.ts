@@ -245,6 +245,7 @@ import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
   handler: JsonRpcHandler & { dispose?: () => void };
@@ -938,7 +939,9 @@ export async function rearmMachineTimersAfterWake(args: BootedRuntimeSources & {
       warn("automations", error);
     }
     try {
-      // A PR may have changed while the computer slept: read every watched one now.
+      // A PR may have changed while the computer slept: read every watched one
+      // once the wake settles (`wakeSettle.ts`), after the people reconnecting.
+      if (runtime.prWatchService?.evaluate) await afterWakeSettles("pr_watch");
       await runtime.prWatchService?.evaluate?.({ force: true });
     } catch (error) {
       warn("pr_watch", error);

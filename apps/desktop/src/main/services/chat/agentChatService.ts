@@ -690,6 +690,7 @@ import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_CREATE_MESSAGE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
+  adeFreeModelsConsentPresentation,
   adeFreeModelsRefusalOfError,
   chatReportsToParent,
   isAdeFreeModelId,
@@ -39218,7 +39219,12 @@ export function createAgentChatService(args: {
     message: string;
     /** The account server's refusal code of an ADE Free Model (`free_models_*`), for the renderer to read. */
     detail?: string;
-    errorInfo: { category: "auth" | "rate_limit" | "network" | "unknown"; provider?: string; model?: string };
+    errorInfo: {
+      category: "auth" | "rate_limit" | "network" | "unknown";
+      provider?: string;
+      model?: string;
+      presentation?: ChatErrorPresentation;
+    };
   } => {
     const readStatusCode = (value: unknown, seen = new Set<unknown>()): number | null => {
       if (!value || typeof value !== "object" || seen.has(value)) return null;
@@ -39284,10 +39290,14 @@ export function createAgentChatService(args: {
     // account run again.
     const freeModelsRefusal = adeFreeModelsRefusalOfError(error);
     if (freeModelsRefusal) {
+      // A consent refusal names the setting that ends it, not "Retry" (the iPhone's card reads this).
+      const presentation = freeModelsRefusal.code === "free_models_consent"
+        ? adeFreeModelsConsentPresentation(freeModelsRefusal.message)
+        : null;
       return {
         message: freeModelsRefusal.message,
         detail: freeModelsRefusal.code,
-        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName },
+        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
       };
     }
 

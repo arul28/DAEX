@@ -1,6 +1,7 @@
 import v8 from "node:v8";
 import vm from "node:vm";
 import type { AdeRuntime } from "../../bootstrap";
+import { CALM_LOOP_SHARE, loopBusyShareSince, loopMark } from "../../../../desktop/src/main/services/power/wakeSettle";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { brainLogPath } from "../projects/machineLayout";
 import { createBrainLogger } from "./brainLogger";
@@ -88,6 +89,16 @@ const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
  */
 const WAKE_HOLD_MS = 2 * 60_000;
 
+/**
+ * Stage 2 ends in a full collection that holds the main thread: about 0.5 s
+ * on an idle 4-core DAEX Cloud computer, and 2.2 s measured in the minute
+ * after a wake, when the links from before the sleep close (so the brain
+ * reads "nobody is connected") while every overdue timer, the reconnecting
+ * clients and the queued webhooks all run at once. It waits until the main
+ * thread was calm (`CALM_LOOP_SHARE`) over a wait of exactly this long.
+ */
+const LOOP_PROBE_MS = 3_000;
+
 let desktopClients = 0;
 let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -97,6 +108,8 @@ let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
+/** Unattended agents went since the last Stage 2: their teardown left garbage, so the next one skips the ten-minute wait. */
+let agentsReleasedSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
 
 /**
@@ -223,6 +236,7 @@ export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQ
     lastIdleReleaseAtMs = now;
     desktopQuitReleasedAtMs = now;
     desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
     releasedMemory = true;
   }
@@ -281,9 +295,12 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (released > 0) {
       machineLogger()?.info("brain.unattended_agents_released", { released, kept });
       // Provider teardown frees runtime closures/buffers after Stage 2 may
-      // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
-      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
-        releaseIdleMemory(runtimes);
+      // already have run at t=3s: Stage 2 again, with all its holds (no chat
+      // running, no sync device, the wake hold, a calm main thread).
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") {
+        agentsReleasedSinceIdleRelease = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        scheduleIdleRelease(LOOP_PROBE_MS);
       }
     }
     // Look again while a project can still run a chat: the pass above also
@@ -310,6 +327,7 @@ function scheduleHistoryRelease(delayMs: number): void {
 }
 
 function scheduleIdleRelease(delayMs: number): void {
+  const loopAtArm = loopMark();
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
@@ -326,7 +344,7 @@ function scheduleIdleRelease(delayMs: number): void {
       releaseHistory(latestSources);
     }
     const sinceLastMs = Date.now() - lastIdleReleaseAtMs;
-    if (!desktopLeftSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
+    if (!desktopLeftSinceIdleRelease && !agentsReleasedSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
       scheduleIdleRelease(MIN_IDLE_RELEASE_INTERVAL_MS - sinceLastMs);
       return;
     }
@@ -335,8 +353,19 @@ function scheduleIdleRelease(delayMs: number): void {
       scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
       return;
     }
+    // Judge the main thread over one probe-long wait only: a longer one says
+    // nothing about the last seconds, and a shorter one too little.
+    if (delayMs !== LOOP_PROBE_MS) {
+      scheduleIdleRelease(LOOP_PROBE_MS);
+      return;
+    }
+    if (loopBusyShareSince(loopAtArm, LOOP_PROBE_MS / 2) >= CALM_LOOP_SHARE) {
+      scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
+      return;
+    }
     lastIdleReleaseAtMs = Date.now();
     desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
   }, delayMs);
   idleTimer.unref?.();
