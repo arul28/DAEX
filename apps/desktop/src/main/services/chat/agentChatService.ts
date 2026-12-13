@@ -91842,19 +91842,31 @@ export function createAgentChatService(args: {
     }, 0);
   };
 
+  /** How long a fired continue whose turn has not started (a Cloud sign-in wait) holds the asks. */
+  const RESTART_CONTINUE_DELIVERY_HOLD_MS = 2 * 60_000;
+
   /**
-   * A restart continue for this chat is being armed, armed, or fired by this
-   * brain and still being delivered (a Cloud sign-in wait) before its turn
-   * starts. Its turn then holds the chat, and its end (or a pause, cancel or
-   * refusal: `onTransition`) drains the asks. A fired row from an earlier
-   * process is the scheduler's to settle at start, so it never holds them.
+   * Until when a restart continue holds this chat's asks: being armed or
+   * armed (no end: its fire, pause, cancel or refusal re-drains, `onTransition`),
+   * or fired by this brain and still being delivered before its turn starts
+   * (at most `RESTART_CONTINUE_DELIVERY_HOLD_MS`: a dispatch that fails before
+   * a turn leaves the row fired). Its turn then holds the chat and its end
+   * drains the asks. Null: no hold. A fired row from an earlier process is the
+   * scheduler's to settle at start, so it never holds them.
    */
-  const restartContinueOwed = (managed: ManagedChatSession): boolean =>
-    managed.restartContinueArming === true
-    || (scheduledWorkScheduler?.list(managed.session.id) ?? []).some((schedule) =>
-      isUpdateResumeScheduledWork(schedule)
-      && (schedule.status === "scheduled"
-        || (schedule.status === "fired" && !schedule.activeTurnId && (schedule.lastFiredAt ?? 0) >= serviceStartedAtMs)));
+  const restartContinueHoldUntil = (managed: ManagedChatSession, nowMs = Date.now()): number | null => {
+    if (managed.restartContinueArming === true) return Number.POSITIVE_INFINITY;
+    let until: number | null = null;
+    for (const schedule of scheduledWorkScheduler?.list(managed.session.id) ?? []) {
+      if (!isUpdateResumeScheduledWork(schedule)) continue;
+      if (schedule.status === "scheduled") return Number.POSITIVE_INFINITY;
+      const firedAt = schedule.lastFiredAt ?? 0;
+      if (schedule.status !== "fired" || schedule.activeTurnId || firedAt < serviceStartedAtMs) continue;
+      const end = firedAt + RESTART_CONTINUE_DELIVERY_HOLD_MS;
+      if (end > nowMs) until = Math.max(until ?? 0, end);
+    }
+    return until;
+  };
 
   /**
    * Is the scout's chat free to start the next ask now? A chat that rested
@@ -91869,7 +91881,7 @@ export function createAgentChatService(args: {
     && managed.session.status !== "active"
     // A turn a restart cut off continues first (its end drains the asks), and
     // a person's question card left open by the restart is answered first.
-    && !restartContinueOwed(managed)
+    && restartContinueHoldUntil(managed) === null
     && managed.awaitingInputAtLoad !== true
     && !runtimeMidTurn(managed)
     && !hasLivePendingInput(managed)
@@ -92010,6 +92022,17 @@ export function createAgentChatService(args: {
     const next = managed.pendingBotAsks?.[0];
     if (!next) return;
     if (!botAskCanStart(managed)) {
+      // Held only by a continue still being delivered: look again when that hold ends.
+      const holdUntil = restartContinueHoldUntil(managed);
+      if (holdUntil !== null && Number.isFinite(holdUntil) && managed.session.status !== "active") {
+        const timer = setTimeout(() => {
+          botAskDrainTimers.delete(sessionId);
+          drainBotAsks(managed);
+        }, Math.max(1_000, holdUntil - Date.now() + 100));
+        timer.unref?.();
+        botAskDrainTimers.set(sessionId, timer);
+        return;
+      }
       // The idle mark can land a moment before the runtime lets go of the
       // turn; look again shortly, then leave it to the next turn end.
       if (attempt < 20 && managed.session.status !== "active") {
@@ -104235,7 +104258,7 @@ ${schedule.prompt}`
       }
       durableScheduleUiStatusById.set(schedule.id, status);
       // A restart continue that ends without a turn (paused, cancelled, not
-      // delivered) no longer holds the scout's asks (`restartContinueOwed`).
+      // delivered) no longer holds the scout's asks (`restartContinueHoldUntil`).
       if (isUpdateResumeScheduledWork(schedule) && status !== "scheduled" && status !== "fired") {
         redrainBotAsks(managedSessions.get(schedule.sessionId));
       }
