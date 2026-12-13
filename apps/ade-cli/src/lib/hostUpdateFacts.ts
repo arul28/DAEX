@@ -198,9 +198,25 @@ export function primeMachineAutomaticInstall(warn?: Warn): void {
   if (automaticInstallReader) return;
   // A headless box with no desktop data: the product default, as the quiet
   // updater reads it, and only where that updater may install at all.
-  automaticInstallReader = isMachineHomeWithoutDesktopState(process.env, process.platform)
-    ? { read: () => isBrainQuietAutoUpdateEligible(VERSION) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall }
-    : createAutomaticInstallReader(resolveDesktopGlobalStatePath(process.env, process.platform), warn);
+  // A desktop installed later makes the folder: looked for at most every
+  // `REFRESH_INTERVAL_MS`, then its saved choice is read from then on.
+  if (!isMachineHomeWithoutDesktopState(process.env, process.platform)) {
+    automaticInstallReader = createAutomaticInstallReader(resolveDesktopGlobalStatePath(process.env, process.platform), warn);
+    return;
+  }
+  let checkedAt = Date.now();
+  let fileReader: ReturnType<typeof createAutomaticInstallReader> | null = null;
+  automaticInstallReader = {
+    read(nowMs = Date.now()) {
+      if (!fileReader && nowMs - checkedAt >= REFRESH_INTERVAL_MS) {
+        checkedAt = nowMs;
+        const statePath = resolveDesktopGlobalStatePath(process.env, process.platform);
+        if (statePath) fileReader = createAutomaticInstallReader(statePath, warn);
+      }
+      if (fileReader) return fileReader.read(nowMs);
+      return isBrainQuietAutoUpdateEligible(VERSION) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+    },
+  };
 }
 
 /**
