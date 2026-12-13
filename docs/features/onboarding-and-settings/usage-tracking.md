@@ -607,7 +607,8 @@ directory (`POST /usage-research/daily`; contract
   stays in the popover as a dimmed "Sign-in needed" tile (and raises the chip's
   warning dot) for 7 days after its last good reading (`SIGNED_OUT_GRACE_MS`),
   so a login that cannot renew does not silently vanish; older sign-outs are
-  hidden, and the top bar never draws a ring without a reading.
+  hidden, and the top bar never draws a ring without a reading. The iPhone
+  limits sections (`adeUsageQuotaProviders`) apply the same grace.
 - **One login is one row**: two config homes on one email collapse to the owner
   (`sameLoginOwner`); copies add no quota (`countProviderLogins`). Accounts are
   named by `providerAccountName` and selected by email (`--instance <email>`).

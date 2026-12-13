@@ -97,12 +97,28 @@ struct WorkUsageQuotaCompact: View {
   }
 }
 
+/// How long a signed-out provider keeps its section after its last good
+/// reading, and which providers get that grace. Mirrors desktop
+/// `SIGNED_OUT_GRACE_MS` and its extra providers (`usageLimitModel.ts`);
+/// Antigravity shows its read-elsewhere line there instead.
+private let adeUsageSignedOutGrace: TimeInterval = 7 * 24 * 60 * 60
+private let adeUsageSignedOutGraceProviders: Set<String> = ["cursor", "copilot", "grok", "opencode"]
+
 /// Claude and Codex always show (they are the two ADE drives); anything else
-/// the host reports is appended rather than dropped.
-func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot) -> [String] {
+/// the host reports is appended rather than dropped. A provider whose sign-in
+/// just expired (unauthed, last good reading within the grace) keeps its
+/// section so its "session expired" notice shows instead of the provider
+/// silently vanishing once its last window resets.
+func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot, now: Date = Date()) -> [String] {
   var ordered = ["claude", "codex"]
   for window in snapshot.windows where !ordered.contains(window.provider) {
     ordered.append(window.provider)
+  }
+  for (provider, status) in (snapshot.providerStatus ?? [:]).sorted(by: { $0.key < $1.key })
+  where !ordered.contains(provider) && status.state == "unauthed" && adeUsageSignedOutGraceProviders.contains(provider) {
+    guard let lastSuccess = adeUsageParseISODate(status.lastSuccessAt),
+          now.timeIntervalSince(lastSuccess) <= adeUsageSignedOutGrace else { continue }
+    ordered.append(provider)
   }
   return ordered
 }
