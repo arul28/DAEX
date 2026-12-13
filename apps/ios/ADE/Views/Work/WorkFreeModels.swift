@@ -882,6 +882,7 @@ struct WorkFreeModelsConsentSheet: View {
           fact("eye", CloudFreeModelsState.sheetLead)
           fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetReceives)
           fact("globe.americas", CloudFreeModelsState.sheetRegion)
+          fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
         if let error {
           Text(error)
@@ -928,6 +929,8 @@ struct WorkFreeModelsConsentSheet: View {
     Task { @MainActor in
       error = await onAgree()
       busy = false
+      // Saved: Apple's question follows the line that explains it (once; nothing if already answered).
+      if error == nil { _ = await CloudSponsoredTracking.askOnce() }
     }
   }
 
@@ -1122,36 +1125,86 @@ struct WorkFreeModelsLockSheet: View {
 }
 
 /// One calm line above the prompt box of a chat that runs an ADE Free Model:
-/// the account is locked (its next request is refused) or throttled for
-/// using them with no card on screen. Nothing otherwise.
+/// the account is locked (its next request is refused), throttled for using
+/// them with no card on screen, or this iPhone hasn't allowed tracking (the
+/// server runs no call for a chat this app watches without it). Nothing otherwise.
 struct WorkFreeModelsChatNotice: View {
   let state: CloudFreeModelsState
+  let chatId: String
+  @Environment(\.scenePhase) private var scenePhase
+  /// Apple's answer: read when the notice appears and whenever the app comes back (from Settings, say).
+  @State private var tracking: String?
 
-  private var line: (symbol: String, text: String)? {
-    if let lock = state.locked { return ("lock.fill", lock.chatLine) }
-    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine) }
-    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine) }
+  private enum Action { case allowTracking, openSettings }
+
+  private var line: (symbol: String, text: String, action: Action?)? {
+    if let lock = state.locked { return ("lock.fill", lock.chatLine, nil) }
+    // Tracking only matters once the person said yes to these models: before that the sheet asks.
+    if state.consent == CloudSponsoredState.granted {
+      if tracking == "not_determined" { return ("hand.raised", CloudFreeModelsState.trackingAskLine, .allowTracking) }
+      if let tracking, tracking != "authorized" { return ("hand.raised.slash", CloudFreeModelsState.trackingOffLine, .openSettings) }
+    }
+    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
+    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil) }
     return nil
   }
 
   var body: some View {
-    if let line {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: line.symbol)
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .accessibilityHidden(true)
-        Text(line.text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
+    Group {
+      if let line {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: line.symbol)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+          Text(line.text)
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if let action = line.action {
+            Spacer(minLength: 4)
+            Button(action == .allowTracking ? "Allow" : "Settings") { run(action) }
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(ADEColor.accent)
+              .buttonStyle(.plain)
+              .accessibilityIdentifier("Work.FreeModels.ChatNotice.Tracking")
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 6)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("Work.FreeModels.ChatNotice")
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, 6)
-      .padding(.bottom, 8)
-      .accessibilityElement(children: .combine)
-      .accessibilityIdentifier("Work.FreeModels.ChatNotice")
     }
+    .onAppear { refreshTracking() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active { refreshTracking() }
+    }
+  }
+
+  private func run(_ action: Action) {
+    switch action {
+    case .allowTracking:
+      Task { @MainActor in
+        _ = await CloudSponsoredTracking.askOnce()
+        refreshTracking()
+      }
+    case .openSettings:
+      if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    }
+  }
+
+  /// A changed answer goes to the server at once (`noteFreeModelsSeen` resends on a
+  /// change), so the chat's next call is judged by it, not by the old one.
+  private func refreshTracking() {
+    let now = CloudSponsoredTracking.status
+    guard now != tracking else { return }
+    let first = tracking == nil
+    tracking = now
+    // The first read is what the chat's own report already sends; only a change is news.
+    guard !first else { return }
+    Task { @MainActor in await CloudSponsoredStore.shared.noteFreeModelsSeen(chatId: chatId) }
   }
 }
 

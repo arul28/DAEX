@@ -1,3 +1,4 @@
+import { performance as nodePerformance, type EventLoopUtilization } from "node:perf_hooks";
 import v8 from "node:v8";
 import vm from "node:vm";
 import type { AdeRuntime } from "../../bootstrap";
@@ -87,6 +88,17 @@ const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
  * agents) waits this long after a wake.
  */
 const WAKE_HOLD_MS = 2 * 60_000;
+
+/**
+ * Stage 2 ends in a full collection that holds the main thread: about 0.5 s
+ * on an idle 4-core DAEX Cloud computer, and 2.2 s measured in the minute
+ * after a wake, when the links from before the sleep close (so the brain
+ * reads "nobody is connected") while every overdue timer, the reconnecting
+ * clients and the queued webhooks all run at once. It waits until the main
+ * thread was busy less than this share of the last {@link LOOP_PROBE_MS}.
+ */
+const BUSY_LOOP_UTILIZATION = 0.5;
+const LOOP_PROBE_MS = 3_000;
 
 let desktopClients = 0;
 let remoteClients = 0;
@@ -310,6 +322,7 @@ function scheduleHistoryRelease(delayMs: number): void {
 }
 
 function scheduleIdleRelease(delayMs: number): void {
+  const loopAtArm = nodePerformance.eventLoopUtilization();
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
@@ -335,11 +348,33 @@ function scheduleIdleRelease(delayMs: number): void {
       scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
       return;
     }
+    // A long wait says nothing about the last seconds: look at a short one first.
+    if (delayMs > LOOP_PROBE_MS) {
+      scheduleIdleRelease(LOOP_PROBE_MS);
+      return;
+    }
+    if (loopBusyShareSince(loopAtArm) >= BUSY_LOOP_UTILIZATION) {
+      scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
+      return;
+    }
     lastIdleReleaseAtMs = Date.now();
     desktopLeftSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
   }, delayMs);
   idleTimer.unref?.();
+}
+
+/**
+ * The main thread's busy share since `since`. A window too short to judge
+ * (under half a probe of real time) says nothing, and reads as 0.
+ */
+function loopBusyShareSince(since: EventLoopUtilization): number {
+  try {
+    const window = nodePerformance.eventLoopUtilization(since);
+    return window.idle + window.active >= LOOP_PROBE_MS / 2 ? window.utilization : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function safeList(sources: IdleMemorySources): AdeRuntime[] {

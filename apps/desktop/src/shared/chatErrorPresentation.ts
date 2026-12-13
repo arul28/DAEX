@@ -449,9 +449,25 @@ export function presentChatFailure(args: {
     body: qwenSandbox
       ?? stderr.headline
       ?? (hostBody && isFriendlyHostCopy(hostBody) ? hostBody : copy.fallbackBody),
-    nextAction: copy.nextAction,
+    nextAction: freeModelsConsentNextAction(message, detail, errorCode) ?? copy.nextAction,
     ...(technical ? { technicalDetail: technical } : {}),
   };
+}
+
+/**
+ * A Free Models consent refusal (`free_models_consent` from the account
+ * server) repeats on every retry until the person changes a setting, so the
+ * card names that setting instead of "Retry".
+ */
+function freeModelsConsentNextAction(
+  message: string | undefined,
+  detail: string | undefined,
+  errorCode: string | undefined,
+): string | null {
+  if (detail !== "free_models_consent" && errorCode !== "free_models_consent") return null;
+  return /tracking/i.test(message ?? "")
+    ? `Allow tracking for ${BRAND.NAME} in iOS Settings, or switch model.`
+    : `Turn ${BRAND.NAME} Free Models on again, or switch model.`;
 }
 
 function isFriendlyHostCopy(text: string): boolean {

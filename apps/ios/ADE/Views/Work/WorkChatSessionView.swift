@@ -3174,7 +3174,7 @@ struct WorkChatSessionView: View {
           )
           // An ADE Free Models chat whose account is locked or throttled: one calm line.
           if let freeModels = sponsoredChatFreeModels {
-            WorkFreeModelsChatNotice(state: freeModels)
+            WorkFreeModelsChatNotice(state: freeModels, chatId: session.id)
           }
           if let upgrade = shownModelUpgradeOffer {
             // A tab on the prompt box, inset from its sides.

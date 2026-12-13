@@ -191,6 +191,12 @@ struct CloudFreeModelsState: Decodable, Equatable {
   static let sheetLead = "These models are free because each chat that uses one shows ads."
   static let sheetReceives = "Gravity, our ad partner, receives everything these chats send the model (your messages, the agent's replies, and the files and tool output it reads), your IP address and a hashed copy of your account email, and keeps a license to what is sent. Other model providers may run these chats too."
   static let sheetRegion = "Available in the US and Canada only."
+  /// The iPhone's own line, outside the terms: Gravity takes no call without the
+  /// hashed email, and Apple lets this app send it only with tracking allowed.
+  static let sheetIPhoneTracking = "On iPhone, Apple asks next whether \(Brand.name) may track. These models need that allowed while you watch a chat here; with it off, switch to another model."
+  /// One line above the prompt box of a Free Models chat this iPhone can't run.
+  static let trackingAskLine = "\(Brand.name) Free Models need tracking allowed on this iPhone while you watch this chat."
+  static let trackingOffLine = "Tracking is off for \(Brand.name) on this iPhone, so \(Brand.name) Free Models can't run while you watch here. Allow it in Settings, or switch model."
   /// The version of the terms the sheet's text above states, sent with every
   /// answer a sheet saves. Its own number, not the server's newest: bump it
   /// only with a change to that text the server's terms version matches.
@@ -1333,9 +1339,8 @@ final class CloudSponsoredStore: ObservableObject {
       lastSeenTracking[key] = nil
       return
     }
-    // These models need the hashed email the tracking answer allows on the iPhone, before
-    // the first reply: ask Apple's question here once, not only at the first ad.
-    _ = await CloudSponsoredTracking.askOnce()
+    // The answer as it stands: Apple's question is asked only after its reason is on
+    // screen (the consent sheet's Agree, the chat notice's Allow), never unexplained here.
     let device = CloudSponsoredDevice.current
     lastSeenTracking[key] = device.tracking
     do {

@@ -561,6 +561,17 @@ brain publishes once; headless brains infer suspend from a late 15 s tick
 (`suspendGapDetector.ts`). Clients age the announcement
 (`resolveMachinePresence`, 10-minute window).
 
+After a wake, catch-up work nobody waits on goes after the people
+reconnecting (`wakeSettle.ts`): the GitHub relay drain, the wake's PR watch
+re-read and the timed default-branch pull call `afterWakeSettles` first. A
+wake is seen by the brain heartbeat's suspend gap, the DAEX Cloud
+keep-awake's wake sign, or at a call when the wall clock ran a minute past
+the monotonic clock. The held jobs wait until the wake has lasted 15 s and
+the main thread was busy less than half of the last second, then go one per
+calm second; past 90 s they go one per second regardless.
+`power.wake_settle_started` / `power.wake_settle_ended` (held jobs, longest
+wait) log each wake.
+
 A 401 forces one token refresh and one retry; only a repeated 401/403 is
 `auth_expired`. Rename is `PATCH /account/machines/:machineKey` with
 `customName` (80 chars); display is `customName`, then hostname.

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { normalizeBranchName } from "../shared/utils";
+import { afterWakeSettles } from "../power/wakeSettle";
 
 /**
  * Auto-pull the default (primary) branch so a clean checkout stays current
@@ -333,7 +334,8 @@ export function createDefaultBranchAutoPullService(
     if (disposed) return;
     timer = setTimer(() => {
       timer = null;
-      void runOnce().finally(() => {
+      // A timed pass right after a wake waits for it to settle (`wakeSettle.ts`).
+      void afterWakeSettles("default_branch_pull").then(runOnce).finally(() => {
         if (started && !disposed) schedule(intervalMs);
       });
     }, delayMs);
