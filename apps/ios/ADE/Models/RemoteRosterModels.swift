@@ -207,7 +207,9 @@ extension RemoteRosterChat {
       merged.attentionRequestedAt = local.attentionRequestedAt
       merged.attentionMessage = local.attentionMessage
       merged.lastTurnFailedAt = local.lastTurnFailedAt
-      merged.workGroup = local.workGroup ?? workGroup
+      // Like `settledAt`: a fresher local row that left its group is nil on
+      // purpose, so the remote group must not come back through `??`.
+      merged.workGroup = local.workGroup
       merged.exitCode = local.exitCode
       merged.lifecycleUpdatedAt = local.lifecycleUpdatedAt ?? localLifecycle.timestamp
     }

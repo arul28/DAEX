@@ -14689,13 +14689,10 @@ final class SyncService: ObservableObject {
     }
   }
 
-  /// Whether the host advertises the Workstream Group actions. Older desktop
-  /// builds omit them; the UI then hides group editing instead of offering a
-  /// control that always fails.
-  var supportsWorkGroupActions: Bool {
-    supportsRemoteAction("session.setWorkGroup")
-  }
-
+  /// Whether the focused computer takes Workstream Group edits and dissolves
+  /// (a group header's "…"). Older desktop builds omit the actions; the UI
+  /// then hides the control instead of offering one that always fails. A
+  /// row's own menu asks the chat's computer (`supportsChatRemoteAction`).
   var supportsWorkGroupEditing: Bool {
     supportsRemoteAction("session.updateWorkGroup")
   }
@@ -14708,15 +14705,14 @@ final class SyncService: ObservableObject {
   ///
   /// The group is chat-carried metadata (`terminal_sessions.work_group_json`),
   /// so every id moves through the same host command desktop's drag-and-drop
-  /// uses. Rows are written locally first for instant feedback and restored if
-  /// the machine refuses the change.
-  @discardableResult
-  func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws -> [String] {
+  /// uses. Rows are written locally first for instant feedback; the rows of a
+  /// computer that refuses the change are restored.
+  func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws {
     let uniqueIds = Array(Set(sessionIds
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }))
-    guard !uniqueIds.isEmpty else { return [] }
-    guard supportsRemoteAction("session.setWorkGroup") else {
+    guard !uniqueIds.isEmpty else { return }
+    guard uniqueIds.allSatisfy({ supportsChatRemoteAction("session.setWorkGroup", sessionId: $0) }) else {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
     let baseline = uniqueIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
@@ -14724,8 +14720,10 @@ final class SyncService: ObservableObject {
     }
     try database.setSessionWorkGroup(sessionIds: uniqueIds, group: group)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-    do {
-      for (scope, ids) in workGroupScopesBySessionIds(uniqueIds) {
+    var failedIds: [String] = []
+    var firstError: Error?
+    for (scope, ids) in workGroupScopesBySessionIds(uniqueIds) {
+      do {
         _ = try await sendCommand(
           action: "session.setWorkGroup",
           args: [
@@ -14735,16 +14733,16 @@ final class SyncService: ObservableObject {
           targetProjectId: scope.projectId,
           targetProjectRootPath: scope.rootPath
         )
+      } catch {
+        failedIds += ids
+        if firstError == nil { firstError = error }
       }
-      return uniqueIds
-    } catch {
-      restoreWorkGroupBaseline(baseline)
-      throw error
     }
+    try settleWorkGroupWrite(baseline: baseline, failedIds: failedIds, firstError: firstError)
   }
 
-  /// Rename a group or change its glyph / colour on every member row. The id
-  /// stays the group's identity; only the display fields move.
+  /// Rename a group or change its glyph / colour on every member row. Each row
+  /// keeps its own id; only the display fields move.
   ///
   /// `groupIds` are every raw id merged into the group (one per machine that
   /// made it), and each is sent so every copy is renamed.
@@ -14759,25 +14757,29 @@ final class SyncService: ObservableObject {
     let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
     guard !memberIds.isEmpty else { return }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
-    let baseline = try database.updateSessionWorkGroupMeta(groupIds: rawGroupIds, group: group)
+    let baseline = try database.updateSessionWorkGroupMeta(
+      sessionIds: memberIds,
+      groupIds: rawGroupIds,
+      group: group
+    )
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-    do {
-      try await fanOutWorkGroupCommand(
-        action: "session.updateWorkGroup",
-        rawGroupIds: rawGroupIds,
-        memberIds: memberIds
-      ) { groupId in
-        [
-          "groupId": groupId,
-          "name": group.name,
-          "icon": group.icon ?? NSNull(),
-          "color": group.color ?? NSNull(),
-        ]
-      }
-    } catch {
-      restoreWorkGroupBaseline(baseline.mapValues { Optional($0) })
-      throw error
+    let (failedIds, firstError) = await fanOutWorkGroupCommand(
+      action: "session.updateWorkGroup",
+      rawGroupIds: rawGroupIds,
+      memberIds: memberIds
+    ) { groupId in
+      [
+        "groupId": groupId,
+        "name": group.name,
+        "icon": group.icon ?? NSNull(),
+        "color": group.color ?? NSNull(),
+      ]
     }
+    try settleWorkGroupWrite(
+      baseline: baseline.mapValues { Optional($0) },
+      failedIds: failedIds,
+      firstError: firstError
+    )
   }
 
   /// Dissolve a group: every chat keeps its row and history, and becomes
@@ -14793,36 +14795,36 @@ final class SyncService: ObservableObject {
     let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
     guard !memberIds.isEmpty else { return }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
-    let baseline = memberIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
-      result[id] = database.fetchSession(id: id)?.workGroup
-    }
-    try database.dissolveSessionWorkGroup(groupId: group.id, sessionIds: memberIds)
+    let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-    do {
-      try await fanOutWorkGroupCommand(
-        action: "session.dissolveWorkGroup",
-        rawGroupIds: rawGroupIds,
-        memberIds: memberIds
-      ) { groupId in ["groupId": groupId] }
-    } catch {
-      restoreWorkGroupBaseline(baseline)
-      throw error
-    }
+    let (failedIds, firstError) = await fanOutWorkGroupCommand(
+      action: "session.dissolveWorkGroup",
+      rawGroupIds: rawGroupIds,
+      memberIds: memberIds
+    ) { groupId in ["groupId": groupId] }
+    try settleWorkGroupWrite(
+      baseline: baseline.mapValues { Optional($0) },
+      failedIds: failedIds,
+      firstError: firstError
+    )
   }
 
   /// Send one group command for every raw id to every computer holding a
   /// member. A merged group can carry another machine's id: a raw id that one
   /// computer does not hold must not undo the ids that did apply there, so a
-  /// computer only fails when none of its ids applied.
+  /// computer fails only when none of its ids applied. Returns the members on
+  /// computers that failed, and the first error.
   private func fanOutWorkGroupCommand(
     action: String,
     rawGroupIds: [String],
     memberIds: [String],
     args: (String) -> [String: Any]
-  ) async throws {
-    for (scope, _) in workGroupScopesBySessionIds(memberIds) {
+  ) async -> (failedIds: [String], firstError: Error?) {
+    var failedIds: [String] = []
+    var firstError: Error?
+    for (scope, ids) in workGroupScopesBySessionIds(memberIds) {
       var applied = false
-      var firstError: Error?
+      var scopeError: Error?
       for groupId in rawGroupIds {
         do {
           _ = try await sendCommand(
@@ -14833,16 +14835,33 @@ final class SyncService: ObservableObject {
           )
           applied = true
         } catch {
-          if firstError == nil { firstError = error }
+          // Logged even when another raw id applies on this computer: a host
+          // answers `updated: 0` for an id it does not hold, so a throw is real.
+          syncConnectLog.error(
+            "work group command failed action=\(action, privacy: .public) group=\(groupId, privacy: .public) error=\(String(describing: error), privacy: .public)"
+          )
+          if scopeError == nil { scopeError = error }
         }
       }
-      if !applied, let firstError { throw firstError }
+      if !applied, let scopeError {
+        failedIds += ids
+        if firstError == nil { firstError = scopeError }
+      }
     }
+    return (failedIds, firstError)
   }
 
-  /// Put each row's group back as it was before an optimistic write.
-  private func restoreWorkGroupBaseline(_ baseline: [String: SessionWorkGroup?]) {
-    for (id, previous) in baseline {
+  /// Finish an optimistic group write: the rows of each computer that refused
+  /// go back to how they were, the rows a computer accepted stay, and the
+  /// first refusal is rethrown so the person hears about it.
+  private func settleWorkGroupWrite(
+    baseline: [String: SessionWorkGroup?],
+    failedIds: [String],
+    firstError: Error?
+  ) throws {
+    guard let firstError else { return }
+    for id in failedIds {
+      guard let previous = baseline[id] else { continue }
       do {
         try database.setSessionWorkGroup(sessionIds: [id], group: previous)
       } catch {
@@ -14852,6 +14871,7 @@ final class SyncService: ObservableObject {
       }
     }
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    throw firstError
   }
 
   /// Group ids by the machine + project that owns them, so one action call

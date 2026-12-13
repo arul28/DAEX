@@ -81,9 +81,18 @@ func normalizeWorkGroupName(_ raw: String?) -> String? {
 
 /// Desktop caps a name at 80 UTF-16 units (`slice(0, 80)`), not 80
 /// characters: an emoji counts as two, so the same name keeps the same id.
+/// Cuts at the last whole character that fits, never through an emoji.
 func clampWorkGroupName(_ name: String) -> String {
   guard name.utf16.count > workGroupMaxNameLength else { return name }
-  return String(decoding: name.utf16.prefix(workGroupMaxNameLength), as: UTF16.self)
+  var units = 0
+  var end = name.startIndex
+  for index in name.indices {
+    let width = name[index].utf16.count
+    if units + width > workGroupMaxNameLength { break }
+    units += width
+    end = name.index(after: index)
+  }
+  return String(name[..<end])
 }
 
 func normalizeWorkGroupIcon(_ raw: String?) -> String? {

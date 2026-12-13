@@ -3478,6 +3478,13 @@ struct WorkChatSessionView: View {
   /// which the header's inset is part of) and under the composer, and gets the
   /// covered bands back as content insets measured from the real chrome — so
   /// the first and last messages can still scroll fully clear.
+  /// The thread's width. A Work chat uses the whole column on every device;
+  /// the CTO chat (the one carrying `ctoLive`) keeps its reading width, as the
+  /// CTO's other pages do.
+  private var chatColumnMaxWidth: CGFloat {
+    ctoLive == nil ? .infinity : workChatReadableWidth
+  }
+
   @ViewBuilder
   private var chatColumn: some View {
     ZStack(alignment: .bottom) {
@@ -3508,7 +3515,8 @@ struct WorkChatSessionView: View {
           }
           .ignoresSafeArea()
         }
-        // The whole column on every device (see `workChatReadableWidth`).
+        // The Work chat takes the whole column; the CTO keeps a reading width.
+        .frame(maxWidth: chatColumnMaxWidth)
         .frame(maxWidth: .infinity)
         // The proxy reports the layout frame; the bands the transcript was
         // allowed to grow into (header + status bar above, home indicator or
@@ -3530,6 +3538,7 @@ struct WorkChatSessionView: View {
         }
 
       bottomChrome
+        .frame(maxWidth: chatColumnMaxWidth)
         .onGeometryChange(for: CGFloat.self) { proxy in
           proxy.frame(in: .named(workChatColumnCoordinateSpace)).minY
         } action: { minY in
@@ -3551,7 +3560,7 @@ struct WorkChatSessionView: View {
         )
         // The thread's own leading edge.
         .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: chatColumnMaxWidth, alignment: .leading)
         .padding(.top, max(0, transcriptHeaderInset - transcriptSafeInsets.top - 2))
       }
     }

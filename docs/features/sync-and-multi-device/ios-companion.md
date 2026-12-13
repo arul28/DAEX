@@ -803,14 +803,16 @@ device. Sections receive plain snapshots from
 The list groups by State by default, like the desktop sidebar
 (`LaneStateGrouping.swift` mirrors `buildLaneSidebarLayout`): the primary lane's
 main checkout is pinned above the groups, then Needs you, Active, Behind, Done,
-Stale and Quiet. Needs you is a waiting chat, merge conflicts, or a PR with
+Stale and Quiet. Needs you is a waiting chat or an open PR with merge conflicts,
 failing checks or changes requested; Active is a running chat or a commit (or
 the lane's creation) in the last two hours; Behind is a lane behind its base;
 Done is a lane whose primary PR (an open PR outranks a merged one) is merged;
-Stale is no open PR and no activity for fourteen days; Quiet is the rest. Done,
-Stale and Quiet start folded. The "…" on Done, Stale and Behind opens the batch
-manage sheet for the group, where archive and delete ask first. The filter chip
-switches between State and the flat List.
+Stale is no open PR and no commit for fourteen days (a lane read back from the
+phone's cache, which has no commit time, is never Stale); Quiet is the rest.
+Done, Stale and Quiet start folded. The "…" on Done, Stale and Behind opens the
+batch manage sheet for the group's lanes on this computer, where archive and
+delete ask first. The filter
+chip switches between State and the flat List.
 Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 
 List rows have render signatures. Detail is full-screen with collapsible

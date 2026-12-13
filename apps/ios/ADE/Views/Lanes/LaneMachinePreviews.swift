@@ -164,6 +164,7 @@ struct LanesStatePreviewHost: View {
           collapsedMarkers.insert(marker)
         }
       },
+      manageableCount: bucket.displayCount,
       onManage: {}
     )
     .textCase(nil)

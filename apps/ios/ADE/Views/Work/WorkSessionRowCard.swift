@@ -898,6 +898,11 @@ struct WorkSessionRow: View, Equatable {
     }
   }
 
+  /// The card's own horizontal padding. Section headers, lane cluster
+  /// headings and group trailing counts read it too, so a header's text and
+  /// its rows' text share one left edge and one right edge.
+  static func cardHorizontalPadding(wide: Bool) -> CGFloat { wide ? 10 : 4 }
+
   /// Interaction owns the surface. Background, border and shadow are reserved
   /// for selection and press; state never spends them — and at rest there is
   /// no surface at all: rows sit flush on the page, separated by the list's
@@ -908,11 +913,6 @@ struct WorkSessionRow: View, Equatable {
   /// maps Claude to amber — so every Claude row was already amber, and the amber
   /// "Needs you" badge that is supposed to mean *your move* stopped registering.
   /// Status now lives in exactly one place: the right-anchored slot on line 1.
-  /// The card's own horizontal padding. Section headers, lane cluster
-  /// headings and group trailing counts read it too, so a header's text and
-  /// its rows' text share one left edge and one right edge.
-  static func cardHorizontalPadding(wide: Bool) -> CGFloat { wide ? 10 : 4 }
-
   private func sessionCardSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     content()
       .padding(.horizontal, Self.cardHorizontalPadding(wide: duoRow))

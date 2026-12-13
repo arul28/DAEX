@@ -2380,22 +2380,21 @@ final class DatabaseService {
     }
   }
 
-  /// Optimistic local rename / icon / colour change for every row carrying the
-  /// group under one of its raw ids (a merged group can hold one per machine).
-  /// Returns each touched row's group as it was, for the caller's rollback.
+  /// Optimistic local rename / icon / colour change for the group's member
+  /// rows that carry one of its raw ids (a merged group can hold one per
+  /// machine). Scoped to the members because group ids come from names: the
+  /// same id can exist in another project on this phone. Returns each touched
+  /// row's group as it was, for the caller's rollback.
   @discardableResult
   func updateSessionWorkGroupMeta(
+    sessionIds: [String],
     groupIds: [String],
     group: SessionWorkGroup
   ) throws -> [String: SessionWorkGroup] {
     let rawIds = Set(groupIds.filter { !$0.isEmpty })
     var previous: [String: SessionWorkGroup] = [:]
     try withLock {
-      let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
-        (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
-      }
-      for (id, raw) in rows {
-        guard let existing = SessionWorkGroupCoding.decode(raw), rawIds.contains(existing.id) else { continue }
+      for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
         // Each row keeps its own id, as the host's `updateWorkGroup` does: a
         // merged group's copies stay distinct, only the display fields move.
         var renamed = existing
@@ -2416,26 +2415,35 @@ final class DatabaseService {
     return previous
   }
 
-  /// Optimistic local dissolve: every row in this group loses its membership.
-  /// Rows are named by the group's raw id and by the explicit session list, so
-  /// a bucket that merged same-named groups from two machines clears both.
-  func dissolveSessionWorkGroup(groupId: String, sessionIds: [String] = []) throws {
+  /// Optimistic local dissolve: the member rows lose their group. Returns each
+  /// cleared row's group as it was, for the caller's rollback.
+  @discardableResult
+  func dissolveSessionWorkGroup(sessionIds: [String]) throws -> [String: SessionWorkGroup] {
+    var previous: [String: SessionWorkGroup] = [:]
     try withLock {
-      var targetIds = Set(sessionIds.filter { !$0.isEmpty })
-      let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
-        (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
-      }
-      for (id, raw) in rows {
-        guard let existing = SessionWorkGroupCoding.decode(raw) else { continue }
-        if existing.id == groupId { targetIds.insert(id) }
-      }
-      guard !targetIds.isEmpty else { return }
-      for id in targetIds {
+      for (id, existing) in workGroupRowsLocked(sessionIds) {
         _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
           try self.bindText(id, to: statement, index: 1)
         }
+        previous[id] = existing
       }
-      notifyDidChange(touchedTables: ["terminal_sessions"])
+      if !previous.isEmpty {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+    return previous
+  }
+
+  /// The named rows that carry a readable group.
+  private func workGroupRowsLocked(_ sessionIds: [String]) -> [(id: String, group: SessionWorkGroup)] {
+    let wanted = Set(sessionIds.filter { !$0.isEmpty })
+    guard !wanted.isEmpty else { return [] }
+    let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
+      (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
+    }
+    return rows.compactMap { id, raw in
+      guard wanted.contains(id), let group = SessionWorkGroupCoding.decode(raw) else { return nil }
+      return (id, group)
     }
   }
 
@@ -2768,9 +2776,11 @@ final class DatabaseService {
              null, null, null, null, 0, null, null, null,
     \(dismissedSessionSelect)
     \(crossLaneSessionSelect)
+             , pr_status.status_json
         from pull_requests pr
         left join lanes l on l.id = pr.lane_id and l.project_id = pr.project_id
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
+        left join pull_request_snapshots pr_status on pr_status.pr_id = pr.id
     """
     let filteredSQL: String
     if laneId == nil {
@@ -2853,9 +2863,16 @@ final class DatabaseService {
         checksMissingRequired: decodeJson(stringValue(statement, index: 21), as: [String].self),
         chatSessionIds: newlineSeparatedIds(statement, index: 22),
         dismissedChatSessionIds: newlineSeparatedIds(statement, index: 31),
-        crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32)
+        crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32),
+        // From the cached status snapshot; nil until the PR's status loads.
+        mergeConflicts: decodeJson(stringValue(statement, index: 33), as: PullRequestConflictProbe.self)?.mergeConflicts
       )
     }
+  }
+
+  /// The one field the PR list reads out of a cached `PrStatus` snapshot.
+  private struct PullRequestConflictProbe: Decodable {
+    var mergeConflicts: Bool?
   }
 
   func fetchPullRequestSnapshot(prId: String) -> PullRequestSnapshot? {

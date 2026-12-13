@@ -148,20 +148,25 @@ func classifyLaneState(
   }
   if merged { return .done }
 
-  if openPrs.isEmpty, !laneActivityWithin(snapshot, window: laneStateStaleAfter, now: now) {
+  // Stale needs the last commit time. The phone's lane cache has no column
+  // for it, so a lane read back from the cache knows only when it was made,
+  // and an old lane with fresh commits would read as Stale. Unknown is Quiet.
+  if openPrs.isEmpty, lane.lastCommitAt != nil,
+     !laneActivityWithin(snapshot, window: laneStateStaleAfter, now: now) {
     return .stale
   }
   return .quiet
 }
 
-/// A chat waiting, merge conflicts, failing checks or changes requested.
+/// Desktop's `laneNeedsYouReason`: a chat waiting, or an open PR with merge
+/// conflicts, failing checks or changes requested.
 func laneNeedsYou(
   snapshot: LaneListSnapshot,
   openPrs: [PullRequestListItem]
 ) -> Bool {
   snapshot.runtime.awaitingInputCount > 0
     || snapshot.runtime.bucket == "awaiting-input"
-    || snapshot.conflictStatus?.status == "conflict-active"
+    || openPrs.contains { $0.mergeConflicts == true }
     || openPrs.contains { $0.checksStatus == "failing" }
     || openPrs.contains { $0.reviewStatus == "changes_requested" }
 }
@@ -237,7 +242,10 @@ struct LaneStateGroupSectionHeader: View {
   let collapsed: Bool
   let canRunLiveActions: Bool
   let onToggle: () -> Void
-  /// Opens the batch manage sheet for the group's lanes.
+  /// How many of the group's lanes this computer can manage; lanes of other
+  /// computers are listed but not batch-managed from here.
+  var manageableCount: Int = 0
+  /// Opens the batch manage sheet for the group's local lanes.
   let onManage: () -> Void
 
   var body: some View {
@@ -270,10 +278,19 @@ struct LaneStateGroupSectionHeader: View {
       .accessibilityLabel("\(bucket.id.title), \(bucket.displayCount) lane\(bucket.displayCount == 1 ? "" : "s")")
       .accessibilityHint(collapsed ? "Double tap to expand." : "Double tap to collapse.")
 
-      if let bulkActionTitle = bucket.id.bulkActionTitle {
+      if let bulkActionTitle = bucket.id.bulkActionTitle, manageableCount > 0 {
         ADEMenu {
           Button(action: onManage) {
-            Label(bulkActionTitle, systemImage: "slider.horizontal.3")
+            Label {
+              Text(bulkActionTitle)
+              // Say so when some lanes live on another computer: the sheet
+              // only holds this one's.
+              if manageableCount < bucket.displayCount {
+                Text("\(manageableCount) of \(bucket.displayCount) are on this computer")
+              }
+            } icon: {
+              Image(systemName: "slider.horizontal.3")
+            }
           }
           .disabled(!canRunLiveActions)
         } label: {

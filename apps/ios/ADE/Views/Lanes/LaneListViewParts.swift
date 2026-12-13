@@ -644,7 +644,10 @@ extension LanesTabView {
       // there are no archived matches.
       .laneStateRow(fillsList: quickFilter != .archived)
     } else {
-      if laneGroupBy == .state, !laneListPresentation.stateGrouping.groups.isEmpty {
+      // Archived lanes are a flat list: state groups would fold them out of
+      // sight and offer to archive what already is.
+      if laneGroupBy == .state, quickFilter != .archived,
+         !laneListPresentation.stateGrouping.groups.isEmpty {
         stateGroupedLaneSections(chips: chips)
       } else {
         let firstLocalId = showsFocusedMachineLanes ? orderedSnapshots.first?.id : nil
@@ -703,13 +706,17 @@ extension LanesTabView {
     laneStateGroupMarkers = markers
   }
 
+  /// The group's lanes on this computer: the batch sheet manages only these.
+  func laneStateGroupLocalIds(_ bucket: LaneStateGroupBucket) -> [String] {
+    let local = Set(laneSnapshots.map(\.lane.id))
+    return bucket.snapshots.map(\.lane.id).filter(local.contains)
+  }
+
   /// Open the batch manage sheet for a whole state group. Archive and delete
   /// run there, behind its confirmations, as desktop's `openBatchManage` does.
   @MainActor
   func manageLaneStateGroup(_ bucket: LaneStateGroupBucket) {
-    let localIds = bucket.snapshots.map(\.lane.id).filter { laneId in
-      laneSnapshots.contains { $0.lane.id == laneId }
-    }
+    let localIds = laneStateGroupLocalIds(bucket)
     guard !localIds.isEmpty else { return }
     batchManageLaneIds = localIds
     batchManagePresented = true
@@ -759,6 +766,7 @@ extension LanesTabView {
               toggleLaneStateGroup(bucket.id)
             }
           },
+          manageableCount: laneStateGroupLocalIds(bucket).count,
           onManage: { manageLaneStateGroup(bucket) }
         )
         .textCase(nil)

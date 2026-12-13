@@ -1052,14 +1052,12 @@ struct WorkRootListScreen: View, Equatable {
 
   /// The row menu's group callbacks, typed once here so the row initializer
   /// (already at the type-checker's limit) only carries two plain values.
-  var workGroupAssignHandler: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? {
-    guard syncService.supportsWorkGroupActions else { return nil }
-    return { session, group in assignWorkGroup(session, group: group) }
+  var workGroupAssignHandler: (TerminalSessionSummary, SessionWorkGroup?) -> Void {
+    { session, group in assignWorkGroup(session, group: group) }
   }
 
-  var workGroupCreateHandler: ((TerminalSessionSummary) -> Void)? {
-    guard syncService.supportsWorkGroupActions else { return nil }
-    return { session in
+  var workGroupCreateHandler: (TerminalSessionSummary) -> Void {
+    { session in
       workGroupEditorTarget = .create(
         sessionIds: [session.id],
         suggestedName: session.title
@@ -3380,6 +3378,11 @@ struct WorkRootListScreen: View, Equatable {
     boardCard: Bool = false,
     mutedSessionIds: Set<String>? = nil
   ) -> WorkSessionListRow {
+    // Typed locals keep the row initializer (at the type-checker's limit)
+    // free of conditional closure expressions.
+    let groupActionsAvailable = syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
+    let assignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
+    let createWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
     return WorkSessionListRow(
       session: session,
       lane: laneById[session.laneId],
@@ -3443,8 +3446,9 @@ struct WorkRootListScreen: View, Equatable {
       tagAvailable: syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id),
       onSetTag: beginSetTag,
       workGroups: workStreamGroupsForAssignment,
-      onAssignWorkGroup: workGroupAssignHandler,
-      onCreateWorkGroup: workGroupCreateHandler,
+      // Per chat, like the items above: the chat's own computer takes the command.
+      onAssignWorkGroup: assignWorkGroup,
+      onCreateWorkGroup: createWorkGroup,
       restartAvailable: syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id),
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       localHandoffAvailable: syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id),

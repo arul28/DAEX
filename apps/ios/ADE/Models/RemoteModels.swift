@@ -8882,6 +8882,9 @@ struct PullRequestListItem: Codable, Identifiable, Equatable {
   /// `PrSummary.crossLaneChatSessionIds`: a stack coordinator's link does not
   /// take the PR away from the chats on its own lane.
   var crossLaneChatSessionIds: [String]? = nil
+  /// GitHub reports merge conflicts (desktop `PrSummary.mergeConflicts`).
+  /// Nil when unknown: the list row has no status snapshot yet.
+  var mergeConflicts: Bool? = nil
 }
 
 struct PullRequestDraftSuggestion: Codable, Equatable {
