@@ -112,11 +112,19 @@ export function DxNav() {
     const onDown = (event: PointerEvent) => {
       if (mega && megaRef.current && !megaRef.current.contains(event.target as Node)) setMega(false);
     };
+    const mq = window.matchMedia("(min-width: 960px)");
+    const onBreakpoint = (event: MediaQueryListEvent | MediaQueryList) => {
+      if (event.matches) setMenu(false);
+      else setMega(false);
+    };
+    onBreakpoint(mq);
+    mq.addEventListener("change", onBreakpoint);
     window.addEventListener("keydown", onKey);
     window.addEventListener("pointerdown", onDown);
     const previous = document.body.style.overflow;
-    if (menu) document.body.style.overflow = "hidden";
+    if (menu && !mq.matches) document.body.style.overflow = "hidden";
     return () => {
+      mq.removeEventListener("change", onBreakpoint);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointerdown", onDown);
       document.body.style.overflow = previous;
@@ -132,6 +140,7 @@ export function DxNav() {
     setMega(true);
   };
   const closeSoon = () => {
+    if (closeTimer.current) window.clearTimeout(closeTimer.current);
     closeTimer.current = window.setTimeout(() => setMega(false), 140);
   };
   const download = () => (phone ? openPhone(phone) : openInstall(platform));
