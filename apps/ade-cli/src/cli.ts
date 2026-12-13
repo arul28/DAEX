@@ -50266,7 +50266,7 @@ function refuseOtherMacForAppFolder(
   const added = machineOf(chosen.parsed.command);
   if (!added || machineOf(typed.command) || added.toLowerCase() === "cloud") return chosen;
   const sub = (typed.command[1] ?? "").toLowerCase();
-  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" || CALLER_APP_FOLDER_VERBS.has(sub);
+  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" ? sub === "preview" : CALLER_APP_FOLDER_VERBS.has(sub);
   if (!verbReadsFolder) return chosen;
   const named = readValue([...typed.command], ["--project-root", "--root"]);
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();

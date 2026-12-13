@@ -474,7 +474,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       // previews and install links run in a lane, so a laneless plan offered
       // none of them. The app's own picker keeps its project-wide scope.
       if (!args.laneId?.trim() && record.agentCaller === true && host.resolvePrimaryLaneId) {
-        const primary = await host.resolvePrimaryLaneId().catch(() => null);
+        const primary = await host.resolvePrimaryLaneId();
         if (primary) args.laneId = primary;
       }
       if (intent === "share" && record.dryRun === true) {
