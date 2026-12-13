@@ -288,7 +288,10 @@ export function readUserBrowser(parsed: ParsedOutput): { browserName: string | n
   return { browserName, hostLabel: hostLabel ? clip(hostLabel, 40) : null };
 }
 
-const APPLE_DEVICE_PATTERN = /\b(iPhone|iPad|Apple Watch|Apple TV|Apple Vision Pro)\b((?:[ ](?!(?:iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)\b)[A-Za-z0-9-]+){0,4})/;
+// The words after "iPhone" count only when they read as a model ("17 Pro
+// Max", "mini", "SE", "Duo"): prose such as "the iPhone that can shake is in
+// use" must not become a device named "iPhone that can shake is".
+const APPLE_DEVICE_PATTERN = /\b(iPhone|iPad|Apple Watch|Apple TV|Apple Vision Pro)\b((?:[ ](?!(?:iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)\b)(?:\d[A-Za-z0-9-]*|[A-Z][A-Za-z0-9-]*|mini|e)\b(?![\w-])){0,4})/;
 const APPLE_OS_PATTERN = /\b(iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)[ -](\d+(?:[.-]\d+)?)/;
 
 /**

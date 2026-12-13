@@ -1,3 +1,4 @@
+import { placeholderIconPng } from "./placeholderIcon";
 import type { ProjectTemplateFile, ProjectTemplateNames } from "./types";
 import { markdownHeading } from "./projectTemplateNames";
 
@@ -130,13 +131,18 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
           version: "1.0.0",
           orientation: "portrait",
           userInterfaceStyle: "light",
+          // A placeholder icon and the encryption answer, so a new app passes
+          // the release check before anyone designs an icon.
+          icon: "./assets/icon.png",
           ios: {
             supportsTablet: true,
             bundleIdentifier: names.bundleIdentifier,
+            infoPlist: { ITSAppUsesNonExemptEncryption: false },
           },
         },
       }),
     },
+    { path: "assets/icon.png", contents: placeholderIconPng() },
     { path: "tsconfig.json", contents: json({ extends: "expo/tsconfig.base", compilerOptions: { strict: true } }) },
     { path: "index.ts", contents: INDEX_TS },
     { path: "App.tsx", contents: APP_TSX },

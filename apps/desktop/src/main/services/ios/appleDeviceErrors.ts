@@ -20,8 +20,13 @@ export class AppleNoInstalledSimulatorsError extends Error {
   readonly code = APPLE_NO_INSTALLED_SIMULATORS_CODE;
   readonly adeExpected = "environment" as const;
 
-  constructor() {
-    super(`${APPLE_NO_INSTALLED_SIMULATORS_CODE}: no iOS Simulator runtime is installed, and ${BRAND.NAME} never downloads one. Install one from Xcode ▸ Settings ▸ Components, then ask again.`);
+  constructor(platform: NodeJS.Platform = process.platform) {
+    // Off a Mac there is no Xcode to install a runtime into: name the routes
+    // that work from here instead, none of which spends anything by itself.
+    super(platform === "darwin"
+      ? `${APPLE_NO_INSTALLED_SIMULATORS_CODE}: no iOS Simulator runtime is installed, and ${BRAND.NAME} never downloads one. Install one from Xcode ▸ Settings ▸ Components, then ask again.`
+      : `${APPLE_NO_INSTALLED_SIMULATORS_CODE}: This ${platform === "win32" ? "PC" : "computer"} can't run the iPhone Simulator. Nothing was started or spent. `
+        + `Run ${BRAND.CLI} apple plan preview --ask to choose another Mac on your ${BRAND.NAME} network, your own iPhone, or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`);
     this.name = "AppleNoInstalledSimulatorsError";
   }
 }

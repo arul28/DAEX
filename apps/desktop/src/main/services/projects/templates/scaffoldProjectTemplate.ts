@@ -65,7 +65,7 @@ export async function scaffoldProjectTemplate(input: ScaffoldProjectTemplateInpu
     const destination = path.join(targetDir, ...file.path.split("/"));
     await fs.promises.mkdir(path.dirname(destination), { recursive: true });
     try {
-      await fs.promises.writeFile(destination, file.contents, { encoding: "utf8", flag: "wx" });
+      await fs.promises.writeFile(destination, file.contents, typeof file.contents === "string" ? { encoding: "utf8", flag: "wx" } : { flag: "wx" });
       written.push(file.path);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;

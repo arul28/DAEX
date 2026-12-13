@@ -41,6 +41,8 @@ import {
   stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { BRAND } from "../../../shared/brand";
+import { formatCloudDate } from "../../../shared/adeCloud";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 
 /*
  * The ADE Cloud iPhone in the tools pane (`ios@cloud`).
@@ -239,6 +241,10 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const minutes = status?.minutes ?? null;
   return {
     status,
+    /** When the billing period ends and the credits refill (ms), when known. */
+    periodEnd: account?.billing?.periodEnd ?? null,
+    /** Extra credits are on: the iPhone may still start with the included credits used up. */
+    extraOn: Boolean(account?.extraHours?.enabled),
     refresh,
     phone,
     stranded,
@@ -301,18 +307,26 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
   if (failure) return <AppleDeviceStatusStrip error={failure} onDismiss={dismiss} />;
   if (status?.access === "on" && off) {
     const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason, phone)}` : "";
-    // Start stays even with the credits used up: extra credits may allow it,
-    // and when they don't the server's refusal shows here. The iPhone draws
-    // from the account's credits, one balance.
+    // With the credits used up, Start could only fail: the strip says when
+    // they come back and offers the way to add more instead.
+    if (minutes && minutes.left <= 0 && !control.extraOn) {
+      const refill = control.periodEnd ? `They refill on ${formatCloudDate(control.periodEnd)}` : "They refill with your next billing period";
+      const cost = price ? price.text : `${words.count(words.phoneMilliPerMinute / 1000)} a minute`;
+      return (
+        <AppleDeviceNoticeStrip
+          sentence={`Your ${BRAND.CLOUD_NAME} credits are used up. ${refill}, or add more now. The iPhone costs ${cost} while it runs.${why}`}
+          actionLabel="Add credits"
+          onAction={openCloudPlanSettings}
+        />
+      );
+    }
     return (
       <AppleDeviceNoticeStrip
-        sentence={price
-          ? minutes && minutes.left <= 0
-            ? `Your ${BRAND.CLOUD_NAME} credits are used up. The iPhone: ${price.text}.${why}`
-            : `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
-          : minutes && minutes.left <= 0
-            ? `Your ${BRAND.CLOUD_NAME} credits are used up, and the iPhone uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute.${why}`
-            : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
+        sentence={minutes && minutes.left <= 0
+          ? `Your included ${BRAND.CLOUD_NAME} credits are used up, so extra credits pay for the iPhone${price ? `: ${price.text}` : ""}.${why}`
+          : price
+          ? `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
+          : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
         actionLabel={busy === "start" ? "Starting" : "Start"}
         busy={busy === "start"}
         onAction={() => void run("start")}
@@ -400,7 +414,7 @@ function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): R
     return (
       <PaneMessage
         title={`${BRAND.CLOUD_NAME} iPhone`}
-        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Agents start it with daex apple launch, which builds this lane's app on it.`}
+        description={`${minutesLine ? `${minutesLine} this period. ` : ""}Ask your agent to preview your app here.`}
       />
     );
   }

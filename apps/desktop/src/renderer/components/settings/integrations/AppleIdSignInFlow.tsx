@@ -370,7 +370,9 @@ export function AppleIdSignInFlow({
 
   const shownError = localError || snapshot?.error || (phase === "error" ? "Sign-in failed. Try again." : null);
   const expired = /expir|session (?:not found|ended)|sign in again/i.test(shownError ?? "");
-  const suggestP8 = phase === "error" || !!snapshot?.suggestManualP8;
+  // The service knows when a .p8 key would not help (a wrong password, a
+  // locked account): then no key option is offered.
+  const suggestP8 = snapshot?.suggestManualP8 === false ? false : phase === "error" || !!snapshot?.suggestManualP8;
   const team = snapshot?.teams?.find((option) => option.publicProviderId === selectedTeam);
   const teamName = snapshot?.teamName || team?.name;
   useEffect(() => {
@@ -564,11 +566,11 @@ export function AppleIdSignInFlow({
         {team && (
           <>
             <p className="ade-asc-step-sub">
-              Allow DAEX to create an <strong>Admin API key</strong> for <strong>{team.name}</strong> if needed? {revocation}
+              DAEX uses an Admin key to upload your builds and send them to testers for <strong>{team.name}</strong>. It stays encrypted in your DAEX vault. {revocation}
             </p>
             <button type="button" className="ade-asc-primary" disabled={submitting || disabled || expired}
               onClick={() => void pickTeam(team.publicProviderId)}>
-              {submitting ? "Checking keys…" : "Allow Admin access"}
+              {submitting ? "Checking keys…" : "Allow DAEX to create an Admin key"}
             </button>
           </>
         )}

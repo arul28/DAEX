@@ -13,7 +13,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Deterministic capability & decision resolver for Apple/mobile work.
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
-  physical iPhone availability, and spend consent. Plan runs here and lists
+  and physical iPhone availability. Plan runs here and lists
   remote targets. Put --machine on the action. --here selects this Mac once.
 
     $ daex apple plan preview --ask --text
@@ -27,8 +27,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
                            outside the project (never another lane or DAEX project). Its steps name it too.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
-    --timeout-ms <ms>      How long --ask waits for the person's pick.
+    --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
     --json | --text        One or the other, not both.
+
+  No answer within the wait prints "No answer yet" and exits 3: nothing ran
+  and the card stays open for 30 minutes. Run the same command again to read
+  the person's answer. Every option that spends credits asks each time.
 
   Run from an app folder outside the lane, the plan uses that folder; from a
   folder it may not use, it plans the lane and says which folder it used.
