@@ -350,9 +350,24 @@ function windowsWordNamesUnresolvablePlace(candidate: string): boolean {
   return WINDOWS_DRIVE_IN_WORD.test(candidate) || POWERSHELL_PROVIDER_PATH.test(candidate);
 }
 
-function resolveContainedDirectory(root: string, currentCwd: string, target: string): string | null {
+/**
+ * A POSIX shell on Windows (Git Bash, MSYS, Cygwin) maps `/` to its own
+ * install root and `/c/...` to a drive, not to the current drive's root that
+ * Node resolves `/x` to, so a `/`-rooted word there cannot be placed.
+ */
+function posixShellRootIsUnknown(candidate: string, dialect: ShellDialect): boolean {
+  return process.platform === "win32" && dialect === "posix" && candidate.startsWith("/");
+}
+
+function resolveContainedDirectory(
+  root: string,
+  currentCwd: string,
+  target: string,
+  dialect: ShellDialect,
+): string | null {
   const trimmed = target.trim();
   if (!trimmed.length) return null;
+  if (posixShellRootIsUnknown(trimmed, dialect)) return null;
   if (trimmed === "~" || /^~[^/\\]*([/\\]|$)/.test(trimmed)) return null;
   if (process.platform === "win32" && !isRootedCommandPath(trimmed) && windowsWordNamesUnresolvablePlace(trimmed)) {
     return null;
@@ -374,6 +389,7 @@ function inspectCandidatePath(
   currentCwd: string,
   candidate: string,
   isHead: boolean,
+  dialect: ShellDialect,
 ): boolean {
   if (!candidate) return true;
   if (/^https?:\/\//i.test(candidate)) return true;
@@ -391,6 +407,8 @@ function inspectCandidatePath(
   // Home directory shorthand (`~`, `~/...`, `~user/...`) always escapes a sandbox root.
   if (candidate === "~" || /^~[^/\\]*([/\\]|$)/.test(candidate)) return false;
   const isRooted = isRootedCommandPath(candidate);
+  const trustedHead = isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate);
+  if (isRooted && candidate !== "/dev/null" && !trustedHead && posixShellRootIsUnknown(candidate, dialect)) return false;
   if (process.platform === "win32") {
     if (!isRooted && windowsWordNamesUnresolvablePlace(candidate)) return false;
     if (isRooted) {
@@ -408,7 +426,7 @@ function inspectCandidatePath(
   // Absolute POSIX or Windows paths.
   if (isRooted) {
     if (candidate === "/dev/null") return true;
-    if (isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate)) return true;
+    if (trustedHead) return true;
     return codexApprovalPathStaysWithinRoot(root, candidate);
   }
   // Bare command names (e.g. `cat`, `git`, `npm`) resolve via PATH rather than cwd.
@@ -421,6 +439,13 @@ function inspectCandidatePath(
   if (!relativeTarget) return true;
   if (process.platform === "win32" && /[<>:"|?*]/.test(relativeTarget)) return true;
   return codexPermissionPathStaysWithinRoot(root, currentCwd, relativeTarget);
+}
+
+/** Whether an attached flag value looks enough like a path to inspect. */
+function flagValueMayNamePath(value: string): boolean {
+  return value.length > 0
+    && (value.includes("/") || value.includes("\\") || value.startsWith("~") || value.includes("..")
+      || /[A-Za-z]:/.test(value));
 }
 
 /**
@@ -511,7 +536,7 @@ function commandTextStaysWithinRootInDialect(
   let cwds = [cwd];
   const cwdStack: string[][] = [];
   const fromEveryCwd = (candidate: string, isHead: boolean) =>
-    cwds.every((dir) => inspectCandidatePath(root, dir, candidate, isHead));
+    cwds.every((dir) => inspectCandidatePath(root, dir, candidate, isHead, dialect));
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i]!;
     if (word === "(") {
@@ -602,7 +627,7 @@ function commandTextStaysWithinRootInDialect(
         if (afterTarget !== undefined && !SEGMENT_SEPARATORS.has(afterTarget)) return false;
         const nextCwds = [...cwds];
         for (const dir of cwds) {
-          const resolvedNext = resolveContainedDirectory(root, dir, target);
+          const resolvedNext = resolveContainedDirectory(root, dir, target, dialect);
           if (!resolvedNext) return false;
           if (!nextCwds.includes(resolvedNext)) nextCwds.push(resolvedNext);
         }
@@ -622,14 +647,13 @@ function commandTextStaysWithinRootInDialect(
     const eqIndex = word.indexOf("=");
     if (!isHead && !afterDoubleDash && word.startsWith("-") && eqIndex < 0) {
       // Short flags with attached path values (`-C../outside`, `-f/etc/passwd`,
-      // PowerShell's `-Path:..\..\x`).
-      const attached = word.replace(/^-[A-Za-z]+:?/, "");
-      if (
-        attached.length > 0
-        && (attached.includes("/") || attached.includes("\\") || attached.startsWith("~") || attached.includes("..")
-          || /[A-Za-z]:/.test(attached))
-      ) {
-        if (!fromEveryCwd(attached, false)) return false;
+      // PowerShell's `-Path:..\..\x`). Where the flag ends is not knowable
+      // (`-fC:\x` is `-f` + `C:\x`), so every split after the first letter is read.
+      const flagLetters = /^-([A-Za-z]+)/.exec(word)?.[1].length ?? 0;
+      for (let k = 1; k <= Math.max(flagLetters, 1); k += 1) {
+        const value = word.slice(1 + k).replace(/^:/, "");
+        if (!flagValueMayNamePath(value)) continue;
+        if (!fromEveryCwd(value, false)) return false;
       }
       continue;
     }

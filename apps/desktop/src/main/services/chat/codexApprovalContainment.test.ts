@@ -189,6 +189,8 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
       `Get-Content HKCU:\\Software`,
       `powershell.exe -NoProfile -Command "Get-Content ${pwn}"`,
       `powershell.exe -EncodedCommand ZQBjAGgAbwA=`,
+      `tar -xf${pwn}`,
+      `bash -lc "cat /tmp/x"`,
     ];
     for (const command of refused) {
       expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, command), command).toBe(false);
