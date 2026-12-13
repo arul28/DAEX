@@ -498,10 +498,13 @@ first on-screen row in place while scrolled up; leaving a chat saves the first
 visible row and offset; older history loads near the top (local chats
 background-fill after 1.5 s; remote chats only on demand).
 
-A height change above the reader keeps their place, except in the reply
-they are inside (the last row, or one filling half the viewport or more):
-that reply grows below them, so they stay put. Every scroll the list writes
-goes through `writeListScrollTop`, which records where the pane landed, so its
+When a row resizes, the reader's place is held by an element at the top of
+the view, taken when scrolling settles (`captureReaderAnchor`): the view moves
+by exactly how far it moved, so growth above it (an image loading) keeps the
+reader in place and growth below it (streamed text) moves nothing. Without a
+valid anchor, a straddling row that is the last row or fills half the view or
+more grows below the reader, and other rows push the view. Every scroll the
+list writes goes through `writeListScrollTop`, which records where the pane landed, so its
 scroll event is never read as the reader's. A detached list re-pins only when
 the reader heads down (wheel, key, touch, middle-click autoscroll, the motion
 they started, or a held press; `shouldStickToBottomAfterScroll`). Any other

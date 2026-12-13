@@ -7575,6 +7575,8 @@ function AgentChatMessageListMain({
   backfillArmStateRef.current = { armed: backfillArmed, key: backfillSessionKey };
   /** A press on the list is held (a scrollbar drag, among others). */
   const readerPointerHeldRef = useRef(false);
+  /** A middle-click armed autoscroll; see `handlePointerDown`. */
+  const readerAutoscrollArmedRef = useRef(false);
   /** When the reader last scrolled (`performance.now()`); backfill waits for a quiet spell. */
   const lastReaderScrollAtRef = useRef(Number.NEGATIVE_INFINITY);
   /** A finger is on the list: a touch scroll can pause without lifting. */
@@ -9596,6 +9598,53 @@ function AgentChatMessageListMain({
     for (let index = 0; index < groupedRowKeys.length; index += 1) byKey.set(groupedRowKeys[index]!, index);
     return byKey;
   }, [groupedRowKeys]);
+  /**
+   * What the reader is looking at: an element at the top of the view, held
+   * with its offset in the content when scrolling settles. A row resizing
+   * moves the view by exactly how far that element moved, so growth above
+   * it (an image loading) keeps the reader in place and growth below it
+   * (streamed text) moves nothing. Valid only for the rows it was taken over
+   * and near where it was taken.
+   */
+  const readerAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number; keys: readonly string[] } | null>(null);
+  const captureReaderAnchor = useCallback(() => {
+    readerAnchorRef.current = null;
+    const pane = scrollRef.current;
+    if (!pane || stickToBottomRef.current || isInParkedSurface(pane)) return;
+    const box = pane.getBoundingClientRect();
+    const column = contentWrapperRef.current?.getBoundingClientRect();
+    const x = column ? column.left + column.width / 2 : box.left + box.width / 2;
+    // The first element under the view's top smaller than the view: a block
+    // the reader is on, not the row or column that holds it.
+    for (const dy of [4, 40, 96, 180]) {
+      const hit = document.elementFromPoint(x, box.top + dy);
+      if (!hit || !pane.contains(hit) || !hit.closest("[data-chat-row-key]")) continue;
+      const rect = hit.getBoundingClientRect();
+      if (rect.height <= 0 || rect.height >= box.height) continue;
+      readerAnchorRef.current = {
+        el: hit,
+        offset: rect.top - box.top + pane.scrollTop,
+        scrollTop: pane.scrollTop,
+        keys: groupedRowKeysRef.current,
+      };
+      return;
+    }
+  }, []);
+  /** How far the reader's anchor moved in the content since it was taken, or null when it no longer applies. */
+  const takeReaderAnchorShift = useCallback((pane: HTMLElement): number | null => {
+    const anchor = readerAnchorRef.current;
+    if (
+      !anchor
+      || !anchor.el.isConnected
+      || anchor.keys !== groupedRowKeysRef.current
+      || Math.abs(pane.scrollTop - anchor.scrollTop) > pane.clientHeight / 2
+    ) return null;
+    const offset = anchor.el.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    const shift = offset - anchor.offset;
+    anchor.offset = offset;
+    return shift;
+  }, []);
+
   const handleMeasure = useCallback((key: string, height: number) => {
     const index = rowIndexByKey.get(key);
     if (index === undefined) return;
@@ -9606,7 +9655,10 @@ function AgentChatMessageListMain({
       measuredHeightsVersionRef.current += 1;
       const scrollEl = scrollRef.current;
       if (scrollEl && shouldVirtualize && !stickToBottomRef.current) {
-        const adjustedScrollTop = reconcileMeasuredScrollTop({
+        const anchorShift = takeReaderAnchorShift(scrollEl);
+        const adjustedScrollTop = anchorShift !== null
+          ? Math.max(0, scrollEl.scrollTop + anchorShift)
+          : reconcileMeasuredScrollTop({
           index,
           previousHeight,
           nextHeight: height,
@@ -9617,8 +9669,9 @@ function AgentChatMessageListMain({
           rowGap: timelineRowGapPx,
           firstMeasure: prev === undefined,
         });
-        if (adjustedScrollTop !== scrollEl.scrollTop) {
+        if (movedByAPixel(scrollEl.scrollTop, adjustedScrollTop)) {
           setScrollTop(writeListScrollTop(scrollEl, adjustedScrollTop));
+          if (readerAnchorRef.current) readerAnchorRef.current.scrollTop = scrollEl.scrollTop;
         }
       }
       // Debounce measurement tick updates to batch rapid height changes
@@ -9643,7 +9696,7 @@ function AgentChatMessageListMain({
         if (isFollowingBottom) scrollToBottomSoon(2);
       }, isFollowingBottom ? 16 : 80);
     }
-  }, [rowIndexByKey, heightForKey, rowHeight, scrollToBottomSoon, shouldVirtualize, timelineRowGapPx, writeListScrollTop]);
+  }, [rowIndexByKey, heightForKey, rowHeight, scrollToBottomSoon, shouldVirtualize, takeReaderAnchorShift, timelineRowGapPx, writeListScrollTop]);
 
   // Compute the visible window of rows when virtualization is active.
   // measurementTick forces recomputation when row heights are measured so
@@ -10153,7 +10206,8 @@ function AgentChatMessageListMain({
     const nowMs = performance.now();
     const repinHeld = scrollUpAt != null && nowMs - scrollUpAt < USER_SCROLL_UP_REPIN_HOLD_MS;
     const scrollDownAt = readerScrollDownAtRef.current;
-    const downIntentLive = scrollDownAt != null && nowMs - scrollDownAt < READER_SCROLL_DOWN_INTENT_MS;
+    const downIntentLive = (scrollDownAt != null && nowMs - scrollDownAt < READER_SCROLL_DOWN_INTENT_MS)
+      || (readerAutoscrollArmedRef.current && scrolledDown);
     // A press on the pane (a selection drag) moves it with no wheel, key or
     // touch to say which way.
     const readerHeadingDown = readerPointerHeldRef.current || downIntentLive;
@@ -10243,6 +10297,7 @@ function AgentChatMessageListMain({
       scrollSettleTimerRef.current = null;
       const settledScrollTop = lastScrollTopRef.current;
       setScrollTop(settledScrollTop);
+      captureReaderAnchor();
       // Refine scroll memory with an exact DOM read once scrolling settles.
       const settledMemoryKey = resolvedScrollMemoryKeyRef.current;
       const el = scrollRef.current;
@@ -10278,7 +10333,7 @@ function AgentChatMessageListMain({
     // A scrollbar drag upward (wheel, keys and touch arm through the scroll direction).
     if (readerPointerHeldRef.current && target.scrollTop < previousScrollTop - 0.5) armOlderHistoryBackfill();
     maybeRequestOlderHistory(target.scrollTop, "reader");
-  }, [armOlderHistoryBackfill, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
+  }, [armOlderHistoryBackfill, captureReaderAnchor, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
 
   /** The reader scrolled up (true) or down (false): starts or ends the re-pin hold. */
   const noteReaderScrollDirection = useCallback((up: boolean) => {
@@ -10316,9 +10371,17 @@ function AgentChatMessageListMain({
     noteReaderScrollIntent();
     readerPointerHeldRef.current = true;
     // A middle-click can start autoscroll, which moves the pane after the
-    // button is up. Its motion keeps the intent alive while it moves down;
-    // with no motion (a middle-click on a link) it lapses on its own.
-    if (event.button === 1) readerScrollDownAtRef.current = performance.now();
+    // button is up, until the next press, key or wheel. While it is armed, a
+    // scroll down is the reader's.
+    if (event.button === 1 && !readerAutoscrollArmedRef.current) {
+      readerAutoscrollArmedRef.current = true;
+      const disarm = (next: Event) => {
+        if (next === event.nativeEvent) return;
+        readerAutoscrollArmedRef.current = false;
+        for (const type of ["pointerdown", "keydown", "wheel"] as const) window.removeEventListener(type, disarm, true);
+      };
+      for (const type of ["pointerdown", "keydown", "wheel"] as const) window.addEventListener(type, disarm, true);
+    }
     const release = () => {
       readerPointerHeldRef.current = false;
       window.removeEventListener("pointerup", release, true);
