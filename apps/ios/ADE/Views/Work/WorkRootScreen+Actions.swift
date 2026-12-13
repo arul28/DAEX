@@ -24,6 +24,68 @@ private struct WorkPersistedProjectionLoad {
 }
 
 extension WorkRootListScreen {
+  /// Put one chat in a Workstream Group, or take it out with `nil`. Optimistic
+  /// locally, then the host command; a failure restores the row and says why.
+  @MainActor
+  func assignWorkGroup(_ session: TerminalSessionSummary, group: SessionWorkGroup?) {
+    Task {
+      do {
+        try await syncService.setSessionWorkGroup([session.id], group: group)
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Save the create/edit sheet: a new group joins every chat the sheet was
+  /// opened for; an edit renames or recolours the group on every member row.
+  @MainActor
+  func saveWorkGroupEditor(_ target: WorkStreamGroupEditorTarget, group: SessionWorkGroup) {
+    Task {
+      do {
+        switch target {
+        case .create(let sessionIds, _):
+          try await syncService.setSessionWorkGroup(sessionIds, group: group)
+        case .edit(_, let sessionIds, let groupIds):
+          try await syncService.updateWorkGroup(
+            group,
+            groupIds: groupIds,
+            memberSessionIds: sessionIds
+          )
+        }
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Ungroup every member. Chats and their history stay; only the heading goes.
+  @MainActor
+  func dissolveWorkGroup(_ target: WorkStreamGroupDissolveTarget) {
+    Task {
+      do {
+        try await syncService.dissolveWorkGroup(
+          target.group,
+          groupIds: target.groupIds,
+          memberSessionIds: target.sessionIds
+        )
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
   @MainActor
   func scheduleSessionPresentationRebuild() {
     sessionPresentationRebuildTask?.cancel()
@@ -1259,6 +1321,20 @@ extension WorkRootListScreen {
       )
       scrollTarget = shelf.id
       // A short wait for the opened shelves' rows to lay out before the scroll.
+      try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled else { return }
+      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+    } else if !sessionPresentation.sessionGroups.contains(where: { $0.id == sectionId }),
+              let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
+                bucket.members.contains { $0.laneId == request.laneId }
+              })
+    {
+      // Every row of the lane moved into a Workstream Group: open that group
+      // (and its quiet tails, which may hold the lane's rows) and land on it.
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
+        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
+      )
+      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
       try? await Task.sleep(for: .milliseconds(100))
       guard !Task.isCancelled else { return }
       guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }

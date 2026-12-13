@@ -122,6 +122,11 @@ struct LanesTabView: View, Equatable {
   @State var addLaneSheetPresented = false
   @State var openLaneIds: [String] = []
   @AppStorage("ade.lanes.pinnedIds") private var pinnedLaneIdsStorage: String = ""
+  /// How the list is cut (desktop's Group by State / List).
+  @AppStorage("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
+  /// State-group collapse markers. Groups that start folded record an explicit
+  /// open (`open:<id>`); groups that start open record an explicit close.
+  @AppStorage("ade.lanes.collapsedStateGroups") var laneStateGroupMarkersStorage = ""
   @State var primaryBranches: [GitBranchSummary] = []
   @State var primaryBranchLaneId: String?
   @State var primaryBranchError: String?
@@ -151,6 +156,19 @@ struct LanesTabView: View, Equatable {
     }
     nonmutating set {
       pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
+    }
+  }
+
+  var laneGroupBy: LaneListGroupBy {
+    LaneListGroupBy(rawValue: laneGroupByRaw) ?? .state
+  }
+
+  var laneStateGroupMarkers: Set<String> {
+    get {
+      Set(laneStateGroupMarkersStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+    nonmutating set {
+      laneStateGroupMarkersStorage = newValue.sorted().joined(separator: ",")
     }
   }
 
@@ -303,6 +321,18 @@ struct LanesTabView: View, Equatable {
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }
+    // A lane leaves Active (or turns Stale) when its window ends, with no new
+    // data to say so: regroup at that moment. Replaced whenever the grouping
+    // changes, and cancelled while the tab is off screen.
+    .task(id: laneListPresentation.stateGrouping.nextBoundary) {
+      guard let boundary = laneListPresentation.stateGrouping.nextBoundary else { return }
+      let wait = boundary.timeIntervalSinceNow + 1
+      if wait > 0 {
+        try? await Task.sleep(for: .seconds(wait))
+      }
+      guard !Task.isCancelled else { return }
+      refreshLaneListPresentation()
+    }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
     .onChange(of: syncService.rosterRevision) { _, _ in
       let next = laneSnapshotsByHubRule(
