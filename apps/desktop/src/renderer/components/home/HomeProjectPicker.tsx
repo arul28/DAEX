@@ -149,7 +149,7 @@ function InlineGithubRepoPicker({
   const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
 
   return (
-    <div className="flex flex-col gap-1.5 p-1" data-testid="home-project-picker-github">
+    <div className="flex min-h-0 flex-1 flex-col gap-1.5 p-1" data-testid="home-project-picker-github">
       <div className="flex items-center gap-1.5 px-1 pt-0.5">
         <button
           type="button"
@@ -210,7 +210,7 @@ function InlineGithubRepoPicker({
         </button>
       ) : null}
       {github.connected ? (
-        <div className="max-h-[200px] overflow-y-auto">
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {repos.loading && filteredRepos.length === 0 ? (
             <div className="flex items-center gap-2 px-2 py-2 text-[11.5px] text-muted-fg">
               <CircleNotch size={12} className="animate-spin" />
@@ -432,8 +432,9 @@ export function HomeProjectPicker({
           align="start"
           sideOffset={6}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "w-[340px] max-w-[calc(100vw-24px)] p-1 font-sans text-fg/85")}
-          style={{ zIndex: Z_LAYERS.popover }}
+          className={cn(POPOVER_SURFACE_CLASS, "flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden p-1 font-sans text-fg/85")}
+          // Fit the space the window has; only the project list scrolls.
+          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(520px, var(--radix-popover-content-available-height))" }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (!openingDialog.current) onClosed?.();
@@ -449,9 +450,9 @@ export function HomeProjectPicker({
               }}
             />
           ) : (
-            <div className="flex flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
+            <div className="flex min-h-0 flex-1 flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
               {showSearch ? (
-                <div className="relative mb-1 border-b border-fg/[0.06] px-1 pb-1">
+                <div className="relative mb-1 shrink-0 border-b border-fg/[0.06] px-1 pb-1">
                   <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-[calc(50%-2px)] -translate-y-1/2 text-muted-fg/60" aria-hidden />
                   <input
                     type="text"
@@ -464,7 +465,7 @@ export function HomeProjectPicker({
                 </div>
               ) : null}
 
-              <div className="max-h-[280px] overflow-y-auto">
+              <div className={cn(MENU_SCROLL_CLASS, "min-h-[72px] flex-1 overflow-y-auto")}>
                 {machineItems.length > 0 ? (
                   <div className="py-0.5">
                     <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div>
@@ -484,11 +485,11 @@ export function HomeProjectPicker({
                 ) : null}
               </div>
 
-              {totalProjects > 0 ? <div className="my-1 h-px bg-fg/[0.07]" /> : (
+              {totalProjects > 0 ? <div className="my-1 h-px shrink-0 bg-fg/[0.07]" /> : (
                 <div className={MENU_LABEL_CLASS}>{webMode ? "Start with a repository" : "Start a project"}</div>
               )}
 
-              <div className="flex flex-col py-0.5">
+              <div className="flex shrink-0 flex-col py-0.5">
                 <div className="flex flex-col">
                   {!webMode ? (
                     <>
