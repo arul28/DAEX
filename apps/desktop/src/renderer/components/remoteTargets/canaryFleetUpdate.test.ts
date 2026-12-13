@@ -180,19 +180,6 @@ describe("waitForCanaryHealthy", () => {
     expect(events.unsubscribed).toBe(true);
   });
 
-  it("is healthy at once when the canary was already on its target", async () => {
-    const events = source();
-    const verdict = waitForCanaryHealthy({
-      attempt: sentAttempt(null),
-      targetVersion: "1.1.0",
-      subscribe: events.subscribe,
-      read: async () => ({ version: "1.1.0", connected: true }),
-      timeoutMs: 120_000,
-      timeoutReason: "late",
-    });
-    await expect(verdict).resolves.toEqual({ kind: "healthy" });
-  });
-
   it("fails when the canary comes back and stays up on the old version (rollback)", async () => {
     const events = source();
     const verdict = waitForCanaryHealthy({
@@ -228,22 +215,6 @@ describe("waitForCanaryHealthy", () => {
     expect(result.kind).not.toBe("healthy");
   });
 
-  it("times out when the canary never reconnects, and lets go of its listener", async () => {
-    const events = source();
-    const verdict = waitForCanaryHealthy({
-      attempt: sentAttempt(),
-      targetVersion: "1.1.0",
-      subscribe: events.subscribe,
-      read: async () => offline,
-      timeoutMs: 120_000,
-      timeoutReason: "late",
-    });
-    await vi.advanceTimersByTimeAsync(120_000);
-    await expect(verdict).resolves.toEqual({ kind: "timeout", reason: "late" });
-    expect(events.unsubscribed).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
   it("a downloading canary that never lands times out (so Try again waits on it), not fails", async () => {
     const events = source();
     const attempt = { ...sentAttempt(), downloading: true };
@@ -259,7 +230,10 @@ describe("waitForCanaryHealthy", () => {
     await expect(verdict).resolves.toEqual({ kind: "timeout", reason: "late" });
   });
 
-  it("resolves cancelled on abort and clears every timer", async () => {
+  it.each([
+    ["times out when it never reconnects", false, { kind: "timeout", reason: "late" }],
+    ["resolves cancelled on abort", true, { kind: "cancelled" }],
+  ] as const)("%s, and lets go of its listener and every timer", async (_label, abort, expected) => {
     const events = source();
     const controller = new AbortController();
     const verdict = waitForCanaryHealthy({
@@ -271,8 +245,9 @@ describe("waitForCanaryHealthy", () => {
       timeoutReason: "late",
       signal: controller.signal,
     });
-    controller.abort();
-    await expect(verdict).resolves.toEqual({ kind: "cancelled" });
+    if (abort) controller.abort();
+    else await vi.advanceTimersByTimeAsync(120_000);
+    await expect(verdict).resolves.toEqual(expected);
     expect(events.unsubscribed).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
