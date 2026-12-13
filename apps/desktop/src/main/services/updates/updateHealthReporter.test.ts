@@ -21,8 +21,9 @@ describe("updateHealthReporter", () => {
   it("sends each (version, outcome) once across restarts, and skips signed-out or failed sends without marking them", async () => {
     const store = memoryStore();
     const send = vi.fn<Parameters<typeof reportTrafficCopUpdateHealth>, ReturnType<typeof reportTrafficCopUpdateHealth>>();
+    const captureRefusal = vi.fn();
     let auth: { accessToken: string | null; machineKey: string | null } | null = null;
-    const make = () => createUpdateHealthReporter({ store, getBaseUrl: () => "https://account.example", getAuth: async () => auth, send });
+    const make = () => createUpdateHealthReporter({ store, getBaseUrl: () => "https://account.example", getAuth: async () => auth, send, captureRefusal });
 
     // Signed out: nothing sent, nothing remembered.
     expect(await make().report(healthy)).toBe("skipped");
@@ -38,13 +39,22 @@ describe("updateHealthReporter", () => {
     expect(await make().report(healthy)).toBe("failed");
     expect(store.keys).toEqual([]);
 
+    // A server refusal (403 unknown_machine) reaches Sentry once per status and outcome per launch, and is retried later.
+    const reporter = make();
+    captureRefusal.mockClear();
+    send.mockResolvedValue({ ok: false, status: 403 });
+    expect(await reporter.report(healthy)).toBe("failed");
+    expect(await reporter.report(healthy)).toBe("failed");
+    expect(captureRefusal).toHaveBeenCalledTimes(1);
+    expect(store.keys).toEqual([]);
+
     // Sent once; a restart (a new reporter on the same store) does not send it again.
     send.mockResolvedValue({ ok: true, status: 200 });
     expect(await make().report(healthy)).toBe("sent");
     expect(await make().report(healthy)).toBe("duplicate");
     expect(await make().report({ ...healthy, version: "v1.2.170-beta.1" })).toBe("duplicate");
-    expect(send).toHaveBeenCalledTimes(3);
-    expect(send.mock.calls[2]?.[0]).toMatchObject({ accessToken: "token", machineKey: "machine-key" });
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(send.mock.calls[4]?.[0]).toMatchObject({ accessToken: "token", machineKey: "machine-key" });
 
     // A different outcome for the same version is its own send.
     expect(await make().report({ ...healthy, outcome: "rolled_back", failureReason: "crash_loop" })).toBe("sent");

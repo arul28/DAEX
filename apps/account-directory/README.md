@@ -442,7 +442,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
 | `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
 | `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for `founder` only) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Into `default` an offer is refused. |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -494,8 +494,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `default` (that ring follows GitHub). Into `default` it copies only the
     platforms `default` already pins; into another ring the source must pin
     every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
-    (refusing if the source pin or a halt changed since the checks), which
-    drops layer offers, so `default` never gets one. The healthy count is
+    (refusing if the source pin or a halt changed since the checks). A target
+    pin marked `auto_layer_offer` takes the source pin's layer offer (checked
+    inside the write, keeping the mark); every other pin's offer is cleared,
+    and `default` never gets an offer or a mark. The healthy count is
     across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,

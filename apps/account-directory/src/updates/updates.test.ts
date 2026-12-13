@@ -576,6 +576,69 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
   });
 
+  it("promote-ring carries founder's layer offer onto friends only when friends opts in, and never onto default", async () => {
+    const h = makeHarness();
+    const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `${base(version)}layer-release.json`,
+      signatureUrl: `${base(version)}layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: "1.2.170-beta.1" },
+      kind: "renderer_only",
+    });
+    const pinWithOffer = (ringName: string, version: string, seq: number) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName,
+      targetVersion: version,
+      platforms: ["darwin", "win32", "linux-x64"].map((platform) => ({ platform, manifestYml: `version: ${version}\npath: ${base(version)}DAEX.bin\n` })),
+      layerOffer: offer(version, seq),
+    });
+    // linux-x64 never has layers in practice; it rides here to prove the carry is per pin, not per platform list.
+    const promote = (fromRing: string, toRing: string, extra: Record<string, unknown> = {}) =>
+      h.admin("POST", "/updates/admin/promote-ring", { track: "beta", fromRing, toRing, ...extra });
+    const rows = (ringName: string) => Object.fromEntries(h.rows(
+      "select platform, target_version, auto_layer_offer, json_extract(layer_offer_json, '$.version') as offer from update_rings where track = 'beta' and ring_name = ? order by platform",
+      ringName,
+    ).map((row) => [row.platform, row]));
+
+    expect((await pinWithOffer("founder", "1.2.171-beta.1", 1002171001)).status).toBe(200);
+
+    // Not opted in: friends gets the full update only, as before.
+    expect((await promote("founder", "friends")).status).toBe(200);
+    expect(rows("friends").darwin).toMatchObject({ target_version: "1.2.171-beta.1", offer: null, auto_layer_offer: 0 });
+
+    // --include-layers --auto: friends takes the offer on its pins and keeps the mark for later promotions.
+    const setup = await promote("founder", "friends", { includeLayerOffers: true, autoLayerOffer: true, platforms: ["darwin", "win32"] });
+    expect(setup.status).toBe(200);
+    expect(((await setup.json()) as { promoted: Array<{ platform: string; hasLayerOffer: boolean; autoLayerOffer: boolean }> }).promoted)
+      .toEqual([
+        expect.objectContaining({ platform: "darwin", hasLayerOffer: true, autoLayerOffer: true }),
+        expect.objectContaining({ platform: "win32", hasLayerOffer: true, autoLayerOffer: true }),
+      ]);
+
+    // The next release: a plain promotion carries the newer offer onto the marked pins only.
+    expect((await pinWithOffer("founder", "1.2.172-beta.1", 1002172001)).status).toBe(200);
+    expect((await promote("founder", "friends")).status).toBe(200);
+    expect(rows("friends")).toMatchObject({
+      darwin: { target_version: "1.2.172-beta.1", offer: "1.2.172-beta.1", auto_layer_offer: 1 },
+      win32: { target_version: "1.2.172-beta.1", offer: "1.2.172-beta.1", auto_layer_offer: 1 },
+      "linux-x64": { target_version: "1.2.172-beta.1", offer: null, auto_layer_offer: 0 },
+    });
+    // A friend's Mac is offered the fast layer.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    const managed = (await (await h.authed(FRIEND, "GET", "/updates/manifest?track=beta&platform=darwin")).json()) as { layerOffer: { version: string } | null };
+    expect(managed.layerOffer?.version).toBe("1.2.172-beta.1");
+
+    // friends -> default never copies an offer or a mark, and asking for one is refused.
+    expect((await promote("friends", "default", { includeLayerOffers: true })).status).toBe(400);
+    expect((await promote("friends", "default")).status).toBe(200);
+    expect(h.rows("select target_version, json_extract(layer_offer_json, '$.version') as offer, auto_layer_offer from update_rings where track = 'beta' and ring_name = 'default'")
+      .map((row) => [row.target_version, row.offer, row.auto_layer_offer]))
+      .toEqual([["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+  });
+
   it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {
     const h = makeHarness();
     const offer = (version: string, seq: number) => ({

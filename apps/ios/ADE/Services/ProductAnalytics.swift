@@ -106,6 +106,16 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   /// out), forgotten (hidden, still signed in) or shown again. Carries an
   /// `ADEAnalyticsMachineAction`; outcome `completed` or `failure`.
   case machines
+  /// A canary-first "Update all" of two or more computers from the phone
+  /// ended: action `canary_fleet_update`, outcome from
+  /// `ADEAnalyticsCanaryFleetOutcome` (the desktop's words).
+  case updates
+}
+
+/// How a canary-first "Update all" ended. Never a machine, a version or the reason.
+enum ADEAnalyticsCanaryFleetOutcome {
+  static let action = "canary_fleet_update"
+  static let allowed: Set<String> = ["completed", "canary_failed", "canary_timeout", "cancelled"]
 }
 
 /// What the person did to an account machine (`feature: machines`). Never a
@@ -690,6 +700,15 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
         }
         return ["feature": ADEAnalyticsFeature.machines.rawValue, "action": action, "outcome": outcome]
       }
+      // A canary-first Update all: its one action and closed outcomes.
+      if properties["feature"] as? String == ADEAnalyticsFeature.updates.rawValue {
+        guard properties["action"] as? String == ADEAnalyticsCanaryFleetOutcome.action,
+              let outcome = properties["outcome"] as? String,
+              ADEAnalyticsCanaryFleetOutcome.allowed.contains(outcome) else {
+          return nil
+        }
+        return ["feature": ADEAnalyticsFeature.updates.rawValue, "action": ADEAnalyticsCanaryFleetOutcome.action, "outcome": outcome]
+      }
       guard let feature = enumString("feature", as: ADEAnalyticsFeature.self),
             let outcome = enumString("outcome", as: ADEAnalyticsOutcome.self) else {
         return nil
@@ -1200,6 +1219,16 @@ final class ProductAnalytics {
       .featureUsed,
       properties: ["feature": ADEAnalyticsFeature.machines.rawValue, "action": action.rawValue, "outcome": outcome.rawValue],
       foregroundDeduplicationKey: "machines:\(action.rawValue):\(outcome.rawValue)"
+    )
+  }
+
+  /// How a canary-first "Update all" ended (`feature: updates`), once per
+  /// outcome a session. An outcome outside the closed list is dropped.
+  func captureCanaryFleetUpdate(outcome: String) {
+    capture(
+      .featureUsed,
+      properties: ["feature": ADEAnalyticsFeature.updates.rawValue, "action": ADEAnalyticsCanaryFleetOutcome.action, "outcome": outcome],
+      foregroundDeduplicationKey: "updates:\(ADEAnalyticsCanaryFleetOutcome.action):\(outcome)"
     )
   }
 

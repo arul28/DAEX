@@ -4915,10 +4915,10 @@ app.whenReady().then(async () => {
     }
   };
   const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
-    const ctx = await resolveSharedTrafficCopContext({
-      secretsDir: machineAdeLayout.secretsDir,
-      readMachineKey: () => readNotificationMachineKey(),
-    });
+    // Its default reader sends the directory machine key (`sync-cloud-relay.json`),
+    // which Traffic Cop checks against `machines.machine_key`. Never the
+    // push-relay key: the directory does not know it, so `/updates/health` answered 403.
+    const ctx = await resolveSharedTrafficCopContext({ secretsDir: machineAdeLayout.secretsDir });
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;

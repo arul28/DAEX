@@ -326,6 +326,12 @@ them in PostHog and update this list in the same branch.
   the machine list; it stays signed in) or `shown_again`, outcome `completed`
   or `failure`, once per action and outcome a session. Earlier builds sent
   nothing for machine actions.
+- **iPhone canary-first Update all** is counted from the first iOS build after
+  2026-12-13: `ade_mobile_feature_used` with `feature: updates`, `action:
+  canary_fleet_update` and outcome `completed`, `canary_failed`,
+  `canary_timeout` or `cancelled` (the desktop's `canary_fleet_update` words),
+  once per outcome a session. Earlier iPhone builds sent every machine at once
+  and nothing for it.
 - **Linux installs on 2026-11-08 to 2026-11-10 are mostly not people.**
   Linux machines on builds 1.2.198 and 1.2.130-beta.1 to beta.4 sent
   `ade_app_installed` with no `environment` and no `is_internal`, so the

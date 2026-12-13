@@ -29,7 +29,7 @@ import {
   unpinRingRelease,
   type PinPlatformInput,
 } from "./rolloutRings";
-import { setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
+import { emitLayerOfferChanges, setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
 import {
   getRolloutPolicy,
   listRolloutPolicies,
@@ -145,27 +145,6 @@ function layerOfferPlatformValid(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
-/** One control event per changed ring pin: an offer set (keyed by its version) or cleared. */
-function emitLayerOfferChanges(
-  options: UpdatesAdminOptions,
-  action: "layer_offer_set" | "layer_offer_cleared",
-  key: { appId: string; track: UpdateTrack; ringName: string },
-  changed: readonly LayerOfferChange[],
-  now: number,
-): void {
-  const { appId, track, ringName } = key;
-  for (const change of changed) {
-    options.onControlEvent?.(
-      null,
-      { action, track, ring: ringName, platform: change.platform },
-      action === "layer_offer_set"
-        ? `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`
-        : `${appId}:${track}:${ringName}:${change.platform}`,
-      now,
-    );
-  }
-}
-
 type PostAdminContext = {
   env: UpdatesAdminEnv;
   appId: string;
@@ -267,11 +246,30 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       }
       platforms = body.platforms;
     }
-    const result = await promoteRing(env.DB, { appId, track, fromRing, toRing, platforms, now });
+    if (body.includeLayerOffers !== undefined && typeof body.includeLayerOffers !== "boolean") {
+      return fail("bad_request", "includeLayerOffers must be a boolean.", 400);
+    }
+    if (body.autoLayerOffer !== undefined && typeof body.autoLayerOffer !== "boolean") {
+      return fail("bad_request", "autoLayerOffer must be a boolean.", 400);
+    }
+    const result = await promoteRing(env.DB, {
+      appId,
+      track,
+      fromRing,
+      toRing,
+      platforms,
+      now,
+      includeLayerOffers: body.includeLayerOffers === true,
+      autoLayerOffer: body.autoLayerOffer === true,
+    });
     if (!result.ok) {
       return fail(result.code, result.message, result.code === "source_ring_empty" ? 404 : 409);
     }
     options.onControlEvent?.(null, { action: "ring_promoted", track, ring: toRing }, `${appId}:${track}:${fromRing}->${toRing}:${result.targetVersion}`, now);
+    const carried = result.promoted
+      .filter((pin) => pin.hasLayerOffer)
+      .map((pin) => ({ appId, track, ringName: toRing, platform: pin.platform, version: pin.layerOfferVersion }));
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName: toRing }, carried, now);
     return json({ ok: true, targetVersion: result.targetVersion, promoted: result.promoted });
   },
 

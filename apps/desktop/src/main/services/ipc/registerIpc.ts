@@ -15809,10 +15809,7 @@ export function registerIpc({
   };
 
   const resolveAccountTrackContext = async () => {
-    const resolved = await resolveSharedTrafficCopContext({
-      secretsDir: resolveMachineAdeLayout().secretsDir,
-      readMachineKey: (dir) => readLocalAccountMachineKey(dir),
-    });
+    const resolved = await resolveSharedTrafficCopContext({ secretsDir: resolveMachineAdeLayout().secretsDir });
     return resolved.baseUrl && resolved.auth
       ? { baseUrl: resolved.baseUrl, auth: resolved.auth }
       : null;
