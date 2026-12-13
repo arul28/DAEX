@@ -24,6 +24,15 @@ export const MARKETING_SCREENS = {
   PRIVACY: "privacy",
   SECURITY: "security",
   TERMS: "terms",
+  /** The product pages the header's Product menu opens. */
+  PRODUCT_DESKTOP: "product_desktop",
+  PRODUCT_WEB: "product_web",
+  PRODUCT_CLOUD: "product_cloud",
+  PRODUCT_IOS_APPS: "product_ios_apps",
+  PRODUCT_MODELS: "product_models",
+  PRODUCT_SCOUTS: "product_scouts",
+  PRODUCT_TESTING: "product_testing",
+  PRODUCT_PRS: "product_prs",
   NOT_FOUND: "not_found",
 } as const;
 
@@ -133,6 +142,14 @@ export const MARKETING_CTA_LABELS = {
   CHOOSE_PLAN_PLUS: "choose_plan_plus",
   CHOOSE_PLAN_PRO: "choose_plan_pro",
   CHOOSE_PLAN_MAX: "choose_plan_max",
+  // The home hero on a phone, which cannot run the desktop app: keep the
+  // download link for a computer (copy it, or email it to yourself).
+  COPY_DESKTOP_LINK: "copy_desktop_link",
+  EMAIL_DESKTOP_LINK: "email_desktop_link",
+  // The hero's "New: iOS apps with no Mac" pill.
+  IOS_SPOTLIGHT: "ios_spotlight",
+  // A link to `/pricing` that is a call to action (the home page's last band).
+  VIEW_PRICING: "view_pricing",
 } as const;
 
 export type MarketingCtaLabel = (typeof MARKETING_CTA_LABELS)[keyof typeof MARKETING_CTA_LABELS];
@@ -152,6 +169,10 @@ export const MARKETING_CTA_POSITIONS = {
   HOME_CLOUD: "home_cloud",
   // `/pricing`'s plan finder: the button under the plan it suggests.
   PLAN_FINDER: "plan_finder",
+  // The home page's last band ("Free on your machines. Free in the cloud.").
+  HOME_FINAL: "home_final",
+  // A product page (/cloud, /scouts, ...): its header and its last band. The page view names the page.
+  PRODUCT_PAGE: "product_page",
 } as const;
 
 export type MarketingCtaPosition =
@@ -207,6 +228,14 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/security": MARKETING_SCREENS.SECURITY,
   "/terms": MARKETING_SCREENS.TERMS,
   "/_og": null,
+  "/desktop": MARKETING_SCREENS.PRODUCT_DESKTOP,
+  "/web": MARKETING_SCREENS.PRODUCT_WEB,
+  "/cloud": MARKETING_SCREENS.PRODUCT_CLOUD,
+  "/ios-apps": MARKETING_SCREENS.PRODUCT_IOS_APPS,
+  "/models": MARKETING_SCREENS.PRODUCT_MODELS,
+  "/scouts": MARKETING_SCREENS.PRODUCT_SCOUTS,
+  "/testing": MARKETING_SCREENS.PRODUCT_TESTING,
+  "/prs": MARKETING_SCREENS.PRODUCT_PRS,
 });
 
 const ALLOWED_FEATURES = new Set<string>(Object.values(MARKETING_FEATURES));
