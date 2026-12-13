@@ -1,3 +1,7 @@
+import type { FastTier } from "../../shared/modelRegistry";
+import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
+import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
+import type { NativeControlState } from "./draftLaunchJobs";
 import { arePathsEqual } from "./pathUtils";
 
 /**
@@ -25,10 +29,24 @@ export type HomePromptHandoffTarget =
       kind: "personal";
     };
 
+export type HomePromptLaunch = ModelPickerSelection & {
+  pick: QuickPromptProjectPick | null;
+  laneMode: "new-lane" | "primary" | null;
+  reasoningEffort: string | null;
+  fastTier: FastTier | null;
+  // Preserve provider-specific modes that cannot round-trip through a generic tier.
+  permissionMode: {
+    provider: string;
+    value: string;
+    controls: Partial<NativeControlState>;
+  } | null;
+};
+
 export type HomePromptHandoff = {
   id: string;
   text: string;
   modelId: string | null;
+  launch?: HomePromptLaunch;
   files: readonly File[];
   target: HomePromptHandoffTarget;
   createdAt: number;
@@ -46,6 +64,7 @@ function pruneExpired(): void {
 export function queueHomePromptHandoff(input: {
   text: string;
   modelId: string | null;
+  launch?: HomePromptLaunch;
   files?: readonly File[];
   target: HomePromptHandoffTarget;
 }): HomePromptHandoff {
@@ -54,10 +73,12 @@ export function queueHomePromptHandoff(input: {
     id: `home-handoff-${Date.now().toString(36)}-${handoffSeq}`,
     text: input.text,
     modelId: input.modelId,
+    launch: input.launch ?? (input.files ? worktreeLaunches.get(input.files) : undefined),
     files: input.files ? [...input.files] : [],
     target: input.target,
     createdAt: Date.now(),
   };
+  if (input.files) worktreeLaunches.delete(input.files);
   pendingHandoff = entry;
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
@@ -137,14 +158,19 @@ export type PendingWorktreeHomeSend = {
   worktreeRoot: string | null;
   text: string;
   modelId: string | null;
+  launch?: HomePromptLaunch;
   files: readonly File[];
   onConsumed?: () => void;
 };
 
+// WorktreeOpenDialog forwards the original file list (even for a text-only
+// send). Associate its launch only with that specific deferred submission.
+const worktreeLaunches = new WeakMap<readonly File[], HomePromptLaunch>();
+
 let pendingWorktreeHomeSend: PendingWorktreeHomeSend | null = null;
 
 export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null): void {
-  pendingWorktreeHomeSend = entry;
+  pendingWorktreeHomeSend = entry ? { ...entry, files: [...entry.files] } : null;
 }
 
 export function consumePendingWorktreeHomeSend(activeRootPath: string | null): PendingWorktreeHomeSend | null {
@@ -153,5 +179,7 @@ export function consumePendingWorktreeHomeSend(activeRootPath: string | null): P
   if (!pending || !activeRootPath) return null;
   const matchesParent = Boolean(pending.parentRoot && arePathsEqual(activeRootPath, pending.parentRoot));
   const matchesWorktree = Boolean(pending.worktreeRoot && arePathsEqual(activeRootPath, pending.worktreeRoot));
-  return matchesParent || matchesWorktree ? pending : null;
+  if (!matchesParent && !matchesWorktree) return null;
+  if (pending.launch) worktreeLaunches.set(pending.files, pending.launch);
+  return pending;
 }

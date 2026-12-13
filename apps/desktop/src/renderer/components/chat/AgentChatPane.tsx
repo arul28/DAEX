@@ -24296,35 +24296,13 @@ export function AgentChatPane({
   // Above the early return below: a hook must run on every render.
   const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
   const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
-  const homeHandoffWork = hasComposerSurface && isWorkDraftComposer && selectedSessionId == null;
-  // When a Home handoff targets this tab's bound machine, align the Work draft's
-  // execution machine to it before claiming (so a previously chosen "Start on"
-  // remote copy cannot hijack a send targeted at this computer, or vice versa).
-  useEffect(() => {
-    if (!homeHandoffWork || !projectBinding || adeCloudMode || !draftMachineSelectionReconciled) return;
-    const pending = peekHomePromptHandoff();
-    if (!pending) return;
-    const targetsTabBinding = matchesHomePromptProjectTarget(pending.target, {
-      rootPath: projectRoot,
-      bindingKey: projectBinding.key,
-      accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
-    });
-    if (targetsTabBinding && draftExecutionBinding?.key !== projectBinding.key) {
-      handleDraftShelfMachineChange(boundLaneMachineId);
-    }
-  }, [
-    adeCloudMode,
-    boundLaneMachineId,
-    draftExecutionBinding?.key,
-    draftMachineSelectionReconciled,
-    handleDraftShelfMachineChange,
-    homeHandoffWork,
-    projectBinding,
-    projectRoot,
-  ]);
-  const homeHandoffExecutionBinding = homeHandoffWork
-    ? (adeCloudMode && isAdeCloudBinding(projectBinding) ? projectBinding : draftExecutionBinding)
+  const homeHandoffWork = isWorkDraftComposer && selectedSessionId == null && workDraftKind === "chat";
+  const homeHandoffExecutionBinding = homeHandoffWork && !adeCloudMode
+    ? draftExecutionBinding
     : projectBinding;
+  const homePrimaryLane = useMemo(() => homeHandoffWork && !adeCloudMode
+    ? findPrimaryDraftLane(draftShelfLanes.filter((lane) => lane.laneType == null || lane.laneType === "primary"))
+    : null, [homeHandoffWork, adeCloudMode, draftShelfLanes]);
   const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
   const homeHandoffReady = hasComposerSurface
     && preferencesReady
@@ -24373,11 +24351,80 @@ export function AgentChatPane({
     attachmentTransferPending: draftAttachmentTransferPending,
     getDraftText: () => draftStore.get(),
     getSubmitVersion: () => homeHandoffSubmitSeqRef.current,
-    applyModel: (nextModelId) => {
-      if (!nextModelId || nextModelId === modelId) return true;
+    prepareDestination: () => {
+      const handoff = peekHomePromptHandoff();
+      if (!handoff) return false;
+      if (!homeHandoffWork) return homeHandoffPersonal && handoff.target.kind === "personal";
+      // A parked tab's remembered "Run on" may name the right copy. Only the
+      // targeted tab can reconcile its machine and lane or claim this draft.
+      if (!draftMachineSelectionReconciled || !matchesHomePromptProjectTarget(handoff.target, {
+        rootPath: projectRoot,
+        bindingKey: projectBinding?.key,
+        accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+      })) return false;
+      const cloud = isAdeCloudBinding(projectBinding);
+      if ((cloud && !adeCloud.available) || (!cloud && adeCloudStartOnDraft)) return false;
+      if (cloud !== adeCloudMode || cursorCloudMode || devinCloudMode
+        || (!cloud && selectedDraftMachineId !== boundLaneMachineId)) {
+        handleDraftShelfMachineChange(cloud ? ADE_CLOUD_MACHINE_ID : boundLaneMachineId);
+        return false;
+      }
+      if (!homeHandoffReady) return false;
+      const mode = handoff.launch?.laneMode;
+      if (!mode) return true;
+      // Resolve Primary on this machine only. Moving lanes can remount the
+      // composer, so leave the prompt queued until the new draft hydrates.
+      const next = mode === "primary" ? homePrimaryLane?.id : AUTO_CREATE_LANE_OPTION.id;
+      if (!next) return !draftLaneCatalogLoading;
+      if (draftNewLaneConfig) clearNewLaneConfig();
+      if (adeCloudMode ? adeCloudLaneId !== null : draftShelfLaneValue !== next) {
+        handleShelfLaneChange(next);
+        return false;
+      }
+      return !draftNewLaneConfig;
+    },
+    applyLaunch: ({ modelId: next, launch }) => {
+      const laneReady = launch?.laneMode !== "primary" || homePrimaryLane != null;
+      if (!laneReady) {
+        setError({ message: "Primary is unavailable on this computer. Choose a lane to send.", kind: "status" });
+      }
+      if (!next) return laneReady;
       const pick = latestPickHandlersRef.current.picker;
-      if (pick) return pick(nextModelId);
-      return personModelChangeRef.current?.(nextModelId) ?? false;
+      const applied = pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
+      if (applied !== true) return false;
+      if (!launch) return true;
+      const permission = launch.permissionMode;
+      if (permission) {
+        const provider = launch.presetId
+          ? resolveHarnessLaunchTarget(launch.presetId, harnessPresets, modelCatalogScopeKey)?.harness
+          : resolveChatRuntimeProvider(resolveScopedModelDescriptor(next, modelCatalogScopeKey));
+        if (permission.provider !== provider || permissionModeLocked || permissionModeLockReason) return false;
+        const family = permissionLadderFamilyForProvider(provider);
+        if (family) visitedLadderFamiliesRef.current.add(family);
+        void updateNativeControls(permission.controls);
+      }
+      handleReasoningEffortChange(launch.reasoningEffort);
+      if (launch.fastMode && fastModeAllowedForComposer && modelSupportsFastMode(resolveScopedModelDescriptor(next, modelCatalogScopeKey))) {
+        setFastModeState(true, launch.fastTier);
+      }
+      return laneReady;
+    },
+    launchMatches: ({ modelId: requested, launch }) => {
+      if (requested && modelId !== requested) return false;
+      if (!launch) return true;
+      if (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode)) return false;
+      if (launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
+      if (launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
+      if (!requested) return true;
+      if (launch.permissionMode && launch.permissionMode.provider !== sessionProvider) return false;
+      if ((launch.presetId ?? null) !== (draftHarnessPresetId ?? null)) return false;
+      if ((launch.credentialId ?? null) !== (draftCredentialId ?? null)) return false;
+      const controls = launch.permissionMode?.controls ?? {};
+      return (Object.keys(controls) as Array<keyof NativeControlState>).every(
+        (key) => nativeControlsRef.current[key] === controls[key],
+      ) && effectiveReasoningEffort === launch.reasoningEffort
+        && fastMode === launch.fastMode
+        && (launch.fastTier !== "ultrafast" || fastTier === "ultrafast");
     },
     applyDraft: (text) => {
       // Isolate the Home payload from any previously restored Work draft so

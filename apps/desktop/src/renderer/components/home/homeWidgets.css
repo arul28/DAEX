@@ -878,6 +878,7 @@
   box-sizing: border-box;
 }
 .ade-home-mode-art[data-mode="chat"] {
+  background: radial-gradient(ellipse at 50% 46%, #6d4aff33, transparent 72%), color-mix(in srgb, var(--color-bg) 68%, transparent);
   justify-content: center;
   align-items: center;
   gap: 6px;
@@ -935,13 +936,24 @@
   color: var(--color-accent);
 }
 
+.ade-home-mode-art-prompt { position: relative; }
+.ade-home-mode-art-dock {
+  position: absolute;
+  inset: auto auto 2px 3px;
+  width: 9px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  box-shadow: 12px 0, 24px 0;
+  opacity: .52;
+}
 .ade-home-mode-art-prompt::after {
   content: "";
   display: block;
   height: 6px;
   width: 6px;
   margin: 3px 3px 0 auto;
-  border-radius: 50%;
+  border-radius: 2px;
   background: currentColor;
   opacity: .65;
 }

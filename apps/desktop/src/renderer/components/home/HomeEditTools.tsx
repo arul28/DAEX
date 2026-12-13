@@ -236,7 +236,11 @@ const HOME_MODE_OPTIONS: ReadonlyArray<{ id: HomeMode; label: string; icon: Icon
 
 /** Small wireframe preview of each Home mode, matching NewChatPageSettings.tsx. */
 function HomeModeArt({ mode }: { mode: HomeMode }) {
-  const prompt = <span className="ade-home-mode-art-prompt" />;
+  const prompt = (
+    <span className="ade-home-mode-art-prompt">
+      <span className="ade-home-mode-art-dock" />
+    </span>
+  );
   const cards = (
     <span className="ade-home-mode-art-cards">
       <span className="ade-home-mode-art-card" data-tall="" />

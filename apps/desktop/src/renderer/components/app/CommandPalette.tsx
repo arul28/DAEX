@@ -2359,6 +2359,7 @@ export function CommandPalette({
                   positionClass,
                   widthClass,
                   (isAddFlow || isBrowsing) && "ade-project-panel",
+                  isAddFlow && "ade-project-flow",
                   "max-w-[96%]",
                   resultHeightClass,
                   "overflow-hidden rounded-2xl",
@@ -2432,7 +2433,7 @@ export function CommandPalette({
 
                 {isAddFlow ? (
                   <div
-                    className="ade-project-heading relative grid items-center gap-2 px-4 py-3"
+                    className="ade-project-heading relative grid gap-2 px-4 py-3"
                   >
                     {showAddFlowBack ? (
                       <button
@@ -2441,7 +2442,7 @@ export function CommandPalette({
                           setActionOutcome(null);
                           setMode("project-add");
                         }}
-                        className="inline-flex h-8 justify-self-start items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-xs font-medium text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
+                        className="inline-flex h-8 justify-self-start items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-xs font-medium text-[var(--color-secondary-fg)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
                         aria-label="Back to chooser"
                       >
                         <ArrowLeft size={14} weight="regular" />
@@ -2450,13 +2451,28 @@ export function CommandPalette({
                     ) : (
                       <span className="inline-flex h-8 w-8" aria-hidden />
                     )}
-                    <h2 className="truncate text-center text-[15px] font-semibold tracking-tight text-fg">
-                      {addFlowTitle}
-                    </h2>
+                    <div key={mode} className="ade-project-title">
+                      {mode !== "project-success" ? (
+                        <span className="ade-project-folder" aria-hidden>
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            {mode === "project-remote" ? (
+                              <path d="M4 5h16v11H4zM12 16v4m-4 0h8" />
+                            ) : mode === "project-clone" ? (
+                              <path d="M12 4v12m-5-5 5 5 5-5M5 20h14" />
+                            ) : mode === "project-create" ? (
+                              <path fill="currentColor" stroke="none" d="M10 3C11 10 12 12 19 13C12 14 11 16 10 23C9 16 8 14 1 13C8 12 9 10 10 3ZM19 0Q19.5 4.5 24 5Q19.5 5.5 19 10Q18.5 5.5 14 5Q18.5 4.5 19 0Z" />
+                            ) : (
+                              <path d="M12 5v14M5 12h14" />
+                            )}
+                          </svg>
+                        </span>
+                      ) : null}
+                      <h2 className="max-w-full truncate text-fg" title={addFlowTitle}>{addFlowTitle}</h2>
+                    </div>
                     <Dialog.Close asChild>
                       <button
                         type="button"
-                        className="inline-flex h-8 w-8 justify-self-end items-center justify-center rounded-md border border-transparent text-[var(--color-muted-fg)] transition-colors hover:border-[var(--color-border)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
+                        className="inline-flex h-8 w-8 justify-self-end items-center justify-center rounded-md border border-transparent text-[var(--color-secondary-fg)] hover:bg-[var(--color-muted)] hover:text-[var(--color-fg)]"
                         aria-label="Close"
                       >
                         <X size={14} weight="bold" />

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   ArrowLeft,
@@ -18,6 +18,7 @@ import {
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
+import { isImeComposing } from "../../lib/imeComposition";
 import { extractError } from "../../lib/format";
 import { getProjectIconFromCache, setProjectIconCache } from "../../lib/projectIconCache";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
@@ -34,6 +35,7 @@ import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_C
 import { Z_LAYERS } from "../ui/zLayers";
 import {
   homePickerPlaceholder,
+  homePickLabel,
   type HomePickerProjectItem,
   type HomePickerSelection,
   type HomeProjectPickerGroups,
@@ -42,11 +44,11 @@ import {
 function ProjectGlyph({
   iconDataUrl,
   rootPath,
-  isCloud = false,
+  name,
 }: {
   iconDataUrl: string | null;
   rootPath: string | null;
-  isCloud?: boolean;
+  name: string;
 }) {
   const [icon, setIcon] = useState<string | null>(() => (rootPath ? getProjectIconFromCache(rootPath)?.dataUrl ?? null : null));
   useEffect(() => {
@@ -63,17 +65,34 @@ function ProjectGlyph({
     };
   }, [iconDataUrl, rootPath]);
   const src = iconDataUrl ?? icon;
+  const initials = name.trim().split(/[\s._/-]+/u).slice(0, 2).map((part) => Array.from(part)[0]).join("").toUpperCase();
+  let hue = 0;
+  for (const char of name) hue = (hue * 31 + char.charCodeAt(0)) % 360;
   return (
-    <span aria-hidden className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-      {src ? (
-        <img src={src} alt="" draggable={false} className="h-[15px] w-[15px] rounded-[3px] object-contain" />
-      ) : isCloud ? (
-        <CloudMark size={13} brand />
-      ) : (
-        <Folder size={14} className="text-muted-fg" />
-      )}
+    <span aria-hidden className="ade-home-project-glyph" style={{ "--project-hue": hue } as CSSProperties}>
+      {src ? <img src={src} alt="" draggable={false} /> : initials || <Folder size={14} />}
     </span>
   );
+}
+
+// Keep the current result in the native tab order. Enter/Space activate a
+// focused button, and Escape is handled by the enclosing Radix popover.
+function navigateProjects(event: KeyboardEvent<HTMLDivElement>) {
+  if (isImeComposing(event)) return;
+  const input = event.currentTarget.querySelector("input");
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+  if (!buttons.length) return;
+  const index = buttons.findIndex((button) => button === event.target);
+  if (event.key === "Enter" && event.target === input) {
+    event.preventDefault();
+    buttons.find((button) => button.hasAttribute("data-project-result"))?.click();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const next = index + (event.key === "ArrowDown" ? 1 : -1);
+  if (next === -1 && input) input.focus();
+  else buttons[next < 0 ? buttons.length - 1 : next % buttons.length]?.focus();
 }
 
 function InlineGithubRepoPicker({
@@ -264,6 +283,7 @@ export function HomeProjectPicker({
   onAddedAccountProject,
   onProjectAction,
   onClosed,
+  disabled,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -276,6 +296,7 @@ export function HomeProjectPicker({
   onAddedAccountProject: (project: AccountProjectView) => void;
   onProjectAction: (intent: HomeProjectAction) => void;
   onClosed?: () => void;
+  disabled?: boolean;
 }) {
   const [filter, setFilter] = useState("");
   const [addingRepo, setAddingRepo] = useState(false);
@@ -289,7 +310,7 @@ export function HomeProjectPicker({
   }, [open]);
 
   const totalProjects = groups.allProjectItems.length;
-  const showSearch = totalProjects > 6;
+  const showSearch = totalProjects > 0;
   const needle = filter.trim().toLowerCase();
 
   const matchesFilter = useCallback(
@@ -297,7 +318,8 @@ export function HomeProjectPicker({
       !needle
       || item.displayName.toLowerCase().includes(needle)
       || (item.repository?.toLowerCase().includes(needle) ?? false)
-      || (item.place?.toLowerCase().includes(needle) ?? false),
+      || item.row.rp.rootPath.toLowerCase().includes(needle)
+      || item.picks.some((pick) => homePickLabel(pick).toLowerCase().includes(needle)),
     [needle],
   );
 
@@ -356,17 +378,50 @@ export function HomeProjectPicker({
     <ProjectGlyph
       iconDataUrl={selected.row.iconDataUrl}
       rootPath={selected.isLocal ? selected.row.rp.rootPath : null}
-      isCloud={selected.group === "cloud"}
+      name={selected.displayName}
     />
   );
 
-  const triggerPlace = selected?.kind === "project" && selected.place ? selected.place : null;
+  const projectRow = (item: HomePickerProjectItem) => {
+    const isSelected = item.id === selected?.id;
+    const cloud = item.group === "cloud";
+    const detail = item.repository || item.row.rp.rootPath;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        data-project-result=""
+        disabled={!item.online}
+        aria-pressed={isSelected}
+        title={detail}
+        className="ade-home-project-row"
+        onClick={() => {
+          onSelect(item);
+          onOpenChange(false);
+        }}
+      >
+        <ProjectGlyph name={item.displayName} iconDataUrl={item.row.iconDataUrl}
+          rootPath={item.isLocal ? item.row.rp.rootPath : null} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+          <span className="truncate font-semibold">{item.displayName}</span>
+          {detail && <span className="truncate text-[11px] text-muted-fg">{detail}</span>}
+        </span>
+        <span className="ade-home-place" data-cloud={cloud || undefined}>
+          {cloud ? <CloudMark size={13} brand bold /> : item.online && <span className="ade-home-online" />}
+          <span className="truncate">{item.online ? item.place : "Offline"}</span>
+          {item.picks.length > 1 && <span>+{item.picks.length - 1}</span>}
+        </span>
+        {isSelected && <Check size={14} weight="bold" className="shrink-0 text-accent" aria-hidden />}
+      </button>
+    );
+  };
 
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
       <Popover.Trigger asChild>
         <button
           type="button"
+          disabled={disabled}
           data-testid="home-project-picker-trigger"
           aria-label={`Project: ${triggerLabel}`}
           className={cn(
@@ -380,11 +435,6 @@ export function HomeProjectPicker({
         >
           {triggerGlyph}
           <span className="min-w-0 truncate">{triggerLabel}</span>
-          {triggerPlace ? (
-            <span className="hidden max-w-[84px] shrink-0 truncate text-[10px] font-normal text-muted-fg/70 sm:inline">
-              · {triggerPlace}
-            </span>
-          ) : null}
           <CaretDown size={9} weight="bold" className={cn("shrink-0 opacity-60 transition-transform duration-150", open && "rotate-180")} aria-hidden />
         </button>
       </Popover.Trigger>
@@ -394,7 +444,7 @@ export function HomeProjectPicker({
           align="start"
           sideOffset={8}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "ade-home-picker w-[344px] max-w-[calc(100vw-24px)] p-1.5 font-sans text-fg/85")}
+          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "ade-home-picker w-[390px] max-w-[calc(100vw-24px)] p-1.5 font-sans text-fg/85")}
           style={{ zIndex: Z_LAYERS.popover }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
@@ -411,9 +461,9 @@ export function HomeProjectPicker({
               }}
             />
           ) : (
-            <div className="flex flex-col" data-testid="home-project-picker-menu">
+            <div className="flex flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
               {showSearch ? (
-                <div className="relative px-1 pb-1 pt-0.5">
+                <div className="relative m-1 mb-1.5">
                   <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-fg/60" aria-hidden />
                   <input
                     type="text"
@@ -421,7 +471,7 @@ export function HomeProjectPicker({
                     onChange={(event) => setFilter(event.target.value)}
                     placeholder="Filter projects…"
                     aria-label="Filter projects"
-                    className="h-7 w-full rounded-md border border-fg/[0.08] bg-fg/[0.04] pl-7 pr-2 text-[11.5px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/50"
+                    className="h-9 w-full rounded-lg border border-fg/[0.09] bg-fg/[0.04] pl-8 pr-2 text-[12px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/50"
                   />
                 </div>
               ) : null}
@@ -430,65 +480,14 @@ export function HomeProjectPicker({
                 {machineItems.length > 0 ? (
                   <div className="py-0.5">
                     <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div>
-                    {machineItems.map((item) => {
-                      const isSelected = selected?.id === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          aria-pressed={isSelected}
-                          className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                          onClick={() => {
-                            onSelect(item);
-                            onOpenChange(false);
-                          }}
-                        >
-                          <ProjectGlyph
-                            iconDataUrl={item.row.iconDataUrl}
-                            rootPath={item.isLocal ? item.row.rp.rootPath : null}
-                          />
-                          <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-                          {item.place ? (
-                            <span className="inline-flex max-w-[125px] shrink-0 items-center gap-1.5 truncate text-[10.5px] text-muted-fg">
-                              <span
-                                aria-hidden
-                                className={cn("h-1.5 w-1.5 shrink-0 rounded-full", item.online ? "bg-emerald-400" : "bg-muted-fg/40")}
-                              />
-                              <span className="truncate">{item.place}</span>
-                            </span>
-                          ) : null}
-                          {isSelected ? <Check size={12} weight="bold" className="shrink-0 text-accent" aria-hidden /> : null}
-                        </button>
-                      );
-                    })}
+                    {machineItems.map(projectRow)}
                   </div>
                 ) : null}
 
                 {cloudItems.length > 0 ? (
                   <div className="py-0.5">
                     <div className={MENU_LABEL_CLASS}>{BRAND.CLOUD_NAME}</div>
-                    {cloudItems.map((item) => {
-                      const isSelected = selected?.id === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          aria-pressed={isSelected}
-                          className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                          onClick={() => {
-                            onSelect(item);
-                            onOpenChange(false);
-                          }}
-                        >
-                          <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={null} isCloud />
-                          <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-                          {item.repository && item.repository !== item.displayName ? (
-                            <span className="max-w-[125px] shrink-0 truncate text-[10.5px] text-muted-fg">{item.repository}</span>
-                          ) : null}
-                          {isSelected ? <Check size={12} weight="bold" className="shrink-0 text-accent" aria-hidden /> : null}
-                        </button>
-                      );
-                    })}
+                    {cloudItems.map(projectRow)}
                   </div>
                 ) : null}
 
@@ -497,7 +496,9 @@ export function HomeProjectPicker({
                 ) : null}
               </div>
 
-              {totalProjects > 0 ? <div className="my-1 h-px bg-fg/[0.07]" /> : null}
+              {totalProjects > 0 ? <div className="my-1 h-px bg-fg/[0.07]" /> : (
+                <div className={MENU_LABEL_CLASS}>{webMode ? "Start with a repository" : "Start a project"}</div>
+              )}
 
               <div className="flex flex-col py-0.5">
                 <div className="ade-home-picker-actions">
@@ -510,7 +511,7 @@ export function HomeProjectPicker({
                         onClick={() => void handleOpenLocalFolder()}
                       >
                         <FolderOpen size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
-                        <span className="min-w-0 flex-1 truncate text-left">Open local folder…</span>
+                        <span className="min-w-0 flex-1 truncate text-left">Open local folder</span>
                       </button>
                       <button
                         type="button"
@@ -518,7 +519,7 @@ export function HomeProjectPicker({
                         onClick={() => openProjectDialog("project-create")}
                       >
                         <FolderPlus size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
-                        <span className="truncate">New project…</span>
+                        <span className="truncate">New project</span>
                       </button>
                     </>
                   ) : null}
@@ -529,7 +530,7 @@ export function HomeProjectPicker({
                     onClick={() => setAddingRepo(true)}
                   >
                     <GithubLogo size={16} weight="fill" className="shrink-0 text-muted-fg" aria-hidden />
-                    <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo…</span>
+                    <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo</span>
                   </button>
                   {!webMode ? (
                     <button
@@ -538,7 +539,7 @@ export function HomeProjectPicker({
                       onClick={() => openProjectDialog("project-clone")}
                     >
                       <GitBranch size={16} weight="bold" className="shrink-0 text-muted-fg" aria-hidden />
-                      <span className="truncate">Clone repo…</span>
+                      <span className="truncate">Clone repo</span>
                     </button>
                   ) : null}
                 </div>

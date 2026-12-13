@@ -52,7 +52,7 @@ function LegalAgreementLine() {
 }
 
 /**
- * The launch gate's sign-in: a frosted card floating over the window mesh.
+ * The launch gate's sign-in card over the installer sky or a chosen scene.
  * Needs `launchGateGlass.css` and an `.ade-gate` ancestor for its tokens. The
  * sign-in state is the Account page's (`useSignInFlow`); only the drawing
  * differs. With `clerk` (ADE Web, and the page a desktop sign-in opens) the
@@ -74,7 +74,7 @@ export function GlassSignInCard({
   subtitle?: string;
   clerk?: ClerkSignInSetup;
   /**
-   * Show the "Invited by a friend?" box (`SignInInviteField`): the desktop gate
+   * Offer the optional invite field (`SignInInviteField`) on the desktop gate
    * and DAEX Web. Not the page a desktop sign-in opens in the browser: a code
    * held there would never reach the desktop that signs in.
    */
@@ -102,9 +102,9 @@ export function GlassSignInCard({
   const onClerkUnavailable = useCallback(() => setClerkUnavailable(true), []);
   const showClerk = Boolean(clerk) && configured && !clerkUnavailable && !unreadable;
   return (
-    <div className="ade-glass-card" data-testid="sign-in-glass-card">
+    <div className="ade-glass-card ade-sign-in-card" data-testid="sign-in-glass-card">
       <span className="ade-glass-mark">
-        <AdeWordmark alt={BRAND.NAME} draggable={false} />
+        <AdeWordmark alt="" draggable={false} />
       </span>
       <h1 className="ade-glass-title">
         {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
@@ -183,7 +183,8 @@ export function GlassSignInCard({
         </div>
       )}
 
-      {invite && configured && !unreadable && !otherDevice.prompt ? <SignInInviteField /> : null}
+      {/* Keep drafts and held codes visible during another-device sign-in. */}
+      {invite && configured && !unreadable ? <SignInInviteField /> : null}
 
       <LegalAgreementLine />
 

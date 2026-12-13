@@ -123,8 +123,11 @@ writes a deterministic, single-leaf `.DS_Store` in Node without launching Finder
 The 720 × 456 window uses 116-point icons centered at (176, 196) and (544, 196).
 
 The two exports in `apps/desktop/build/`, `dmg-background.png` and
-`dmg-background@2x.png`, pair the onboarding `dusk.svg` sky with a drag arrow.
-Keep the arrow aligned with the icon centers when refreshing both resolutions.
+`dmg-background@2x.png`, share the painted sky and mist in
+`apps/desktop/src/renderer/components/onboarding/twilight.webp`. The artwork
+combines `art/sky.webp` and `mist-dark.webp` from `apps/web/public/images/redesign/`
+before packaging. Center-crop the composite to 720 × 456 and 1440 × 912,
+keeping the drag arrow centered between the icons at y = 196 points.
 `tiffutil -cathidpicheck` combines them into the hidden `.background/dusk.tiff`.
 The Finder alias targets that path on the DAEX volume.
 

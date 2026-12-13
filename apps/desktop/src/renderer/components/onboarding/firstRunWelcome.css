@@ -17,7 +17,7 @@
 
 .ade-fr-headline em {
   font-style: italic;
-  color: color-mix(in srgb, var(--color-accent) 72%, var(--color-fg));
+  color: var(--gate-accent-text);
 }
 
 /* The landing page's "everywhere", held still: a gradient across the word, no shimmer. */
@@ -25,10 +25,9 @@
   font-style: italic;
   background: linear-gradient(
     92deg,
-    color-mix(in srgb, var(--color-accent) 85%, #ff9ff3) 0%,
-    var(--color-accent) 38%,
-    color-mix(in srgb, var(--color-accent) 40%, #48dbfb) 72%,
-    color-mix(in srgb, var(--color-accent) 30%, #1dd1a1) 100%
+    var(--gate-accent-text),
+    color-mix(in srgb, var(--gate-accent-text) 65%, var(--color-fg)),
+    var(--gate-accent-text)
   );
   -webkit-background-clip: text;
   background-clip: text;

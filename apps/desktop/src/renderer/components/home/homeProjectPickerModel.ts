@@ -1,8 +1,9 @@
 import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
+import type { OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { arePathsEqual } from "../../lib/pathUtils";
-import { ACCOUNT_MACHINE_TARGET_PREFIX, ACCOUNT_NO_COPY_TARGET_ID } from "../app/projectTabGrouping";
+import { ACCOUNT_MACHINE_TARGET_PREFIX, ACCOUNT_NO_COPY_TARGET_ID, localBindingFromRecent, remoteBindingFromRecent } from "../app/projectTabGrouping";
 import type { HomeProjectList, HomeProjectRow } from "../projects/homeProjectRows";
 
 /**
@@ -13,6 +14,14 @@ import type { HomeProjectList, HomeProjectRow } from "../projects/homeProjectRow
  * Web share one source of truth.
  */
 
+export type HomeExecutionPick = QuickPromptProjectPick & {
+  binding: OpenProjectBinding;
+  /** An available Web machine may still have to connect before it can answer status. */
+  needsConnection?: boolean;
+};
+
+type WebMachineLookup = (targetId: string) => { online: boolean; liveTargetId?: string | null };
+
 export type HomePickerProjectItem = {
   kind: "project";
   id: string;
@@ -20,8 +29,8 @@ export type HomePickerProjectItem = {
   row: HomeProjectRow;
   displayName: string;
   repository: string | null;
-  picks: QuickPromptProjectPick[];
-  /** Machine name for remote copies, or DAEX Cloud for cloud-only projects; null for this computer. */
+  picks: HomeExecutionPick[];
+  /** The preferred destination shown alongside this project. */
   place: string | null;
   /** True for this computer, an online remote machine, or DAEX Cloud. */
   online: boolean;
@@ -52,67 +61,64 @@ export type HomeProjectPickerGroups = {
   allProjectItems: HomePickerProjectItem[];
 };
 
-/**
- * Picks that open a Home project row, best first: its own local/remote copy,
- * then (for an account project with a git origin) the repository on DAEX Cloud.
- */
-export function homeProjectPicksFor(row: HomeProjectRow): QuickPromptProjectPick[] {
-  const { rp } = row;
-  if (rp.kind !== "remote" || !rp.remote) return [{ kind: "local", rootPath: rp.rootPath }];
-  const picks: QuickPromptProjectPick[] = [];
-  if (
-    !rp.remote.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
-    && rp.remote.targetId !== ACCOUNT_NO_COPY_TARGET_ID
-  ) {
-    picks.push({ kind: "remote", targetId: rp.remote.targetId, projectId: rp.remote.projectId });
+/** Prefer the row's primary checkout, but keep every addressable copy.
+ * Web can dial an account machine by key before it has a live target id. */
+export function homeProjectPicksFor(
+  row: HomeProjectRow,
+  webMode = false,
+  webMachine?: WebMachineLookup,
+): HomeExecutionPick[] {
+  const picks = new Map<string, HomeExecutionPick>();
+  const addCopy = (rp: RecentProjectSummary, reachable: boolean) => {
+    if (rp.exists === false) return;
+    if (rp.kind !== "remote") {
+      const binding = localBindingFromRecent(rp);
+      picks.set(binding.key, { kind: "local", rootPath: rp.rootPath, binding });
+      return;
+    }
+    if (!rp.remote) return;
+    const { targetId, projectId } = rp.remote;
+    if (targetId === ACCOUNT_NO_COPY_TARGET_ID || (!webMode && targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX))) return;
+    const machine = webMode ? webMachine?.(targetId) : null;
+    if (!(machine?.online ?? reachable)) return;
+    const binding = remoteBindingFromRecent(machine?.liveTargetId
+      ? { ...rp, remote: { ...rp.remote, targetId: machine.liveTargetId } }
+      : rp);
+    if (binding) {
+      picks.set(binding.key, { kind: "remote", targetId, projectId, binding, needsConnection: webMode && !machine?.liveTargetId });
+    }
+  };
+  addCopy(row.rp, row.group.primary.reachable);
+  for (const location of row.group.locations) {
+    if (location !== row.group.primary) addCopy(location.summary, location.reachable);
   }
-  const gitOriginUrl = rp.gitOriginUrl ?? rp.remote.gitOriginUrl ?? null;
+  const gitOriginUrl = row.rp.gitOriginUrl ?? row.rp.remote?.gitOriginUrl;
   if (row.kind === "account" && gitOriginUrl) {
-    picks.push({
-      kind: "cloud",
-      binding: adeCloudBinding({
-        accountProjectId: row.key,
-        displayName: row.group.displayName,
-        gitOriginUrl,
-        iconDataUrl: row.iconDataUrl,
-      }),
+    const binding = adeCloudBinding({
+      accountProjectId: row.key,
+      displayName: row.group.displayName,
+      gitOriginUrl,
+      iconDataUrl: row.iconDataUrl,
     });
+    picks.set(binding.key, { kind: "cloud", binding });
   }
-  return picks;
+  return [...picks.values()];
 }
 
-function isReachableMachineRow(row: HomeProjectRow): { isMachine: boolean; isLocal: boolean; place: string | null; online: boolean } {
-  const { rp, group } = row;
-  if (rp.kind !== "remote" || !rp.remote) {
-    return { isMachine: rp.exists !== false, isLocal: true, place: null, online: rp.exists !== false };
-  }
-  const targetId = rp.remote.targetId;
-  if (targetId === ACCOUNT_NO_COPY_TARGET_ID) {
-    return { isMachine: false, isLocal: false, place: BRAND.CLOUD_NAME, online: true };
-  }
-  const primary = group.primary;
-  const reachable = primary.reachable;
-  if (reachable) {
-    return {
-      isMachine: true,
-      isLocal: false,
-      place: rp.remote.runtimeName || null,
-      online: true,
-    };
-  }
-  // An account project whose copies are all offline opens on DAEX Cloud when it has a git origin.
-  const gitOriginUrl = rp.gitOriginUrl ?? rp.remote.gitOriginUrl ?? null;
-  if (row.kind === "account" && gitOriginUrl) {
-    return { isMachine: false, isLocal: false, place: BRAND.CLOUD_NAME, online: true };
-  }
-  // Any other saved remote machine folder without a Cloud repository stays in
-  // the machine section (marked offline) instead of being misclassified as Cloud.
-  return { isMachine: true, isLocal: false, place: rp.remote.runtimeName || null, online: false };
+export function homePickLabel(pick: HomeExecutionPick): string {
+  if (pick.kind === "cloud") return BRAND.CLOUD_NAME;
+  return pick.binding.kind === "remote" ? pick.binding.runtimeName : "This computer";
+}
+
+export function homePickKey(pick: HomeExecutionPick): string {
+  // Reconnecting a web machine can change its live binding, but not its account key.
+  return pick.kind === "remote" ? JSON.stringify([pick.targetId, pick.projectId]) : pick.binding.key;
 }
 
 export function buildHomeProjectPickerGroups(args: {
   list: HomeProjectList;
   webMode: boolean;
+  webMachine?: WebMachineLookup;
 }): HomeProjectPickerGroups {
   const { list } = args;
   const rows: HomeProjectRow[] = [
@@ -128,25 +134,21 @@ export function buildHomeProjectPickerGroups(args: {
     if (seen.has(id)) continue;
     seen.add(id);
 
-    const picks = homeProjectPicksFor(row);
-    const gitOriginUrl = row.rp.gitOriginUrl ?? row.rp.remote?.gitOriginUrl ?? null;
-    // Skip local rows that no longer exist on disk and have no cloud fallback.
-    if (row.rp.kind !== "remote" && row.rp.exists === false) continue;
-    // Skip rows with no way to open (neither local, reachable remote, nor cloud).
-    if (picks.length === 0 && !(row.kind === "account" && gitOriginUrl)) continue;
-
-    const classification = isReachableMachineRow(row);
+    const picks = homeProjectPicksFor(row, args.webMode, args.webMachine);
+    const first = picks[0];
+    // Keep saved offline computers discoverable, never offer them as live targets.
+    if (!first && (!row.rp.remote || row.rp.remote.targetId === ACCOUNT_NO_COPY_TARGET_ID)) continue;
     const item: HomePickerProjectItem = {
       kind: "project",
       id,
-      group: classification.isMachine ? "machines" : "cloud",
+      group: first?.kind === "cloud" ? "cloud" : "machines",
       row,
       displayName: row.group.displayName,
       repository: row.repository,
       picks,
-      place: classification.place,
-      online: classification.online,
-      isLocal: classification.isLocal,
+      place: first ? homePickLabel(first) : row.rp.remote?.runtimeName ?? null,
+      online: Boolean(first),
+      isLocal: first?.kind === "local",
     };
 
     if (item.group === "machines") machineItems.push(item);

@@ -1,25 +1,9 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { CaretDown, CaretUp, CircleNotch, GithubLogo, LockSimple } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { extractError, relativeWhen } from "../../lib/format";
-import { COLORS, LABEL_STYLE, MONO_FONT, SANS_FONT, fgTint, outlineButton } from "../lanes/laneDesignTokens";
+import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
-
-export const inputStyle: CSSProperties = {
-  height: 38,
-  padding: "0 12px",
-  fontSize: 12,
-  fontFamily: MONO_FONT,
-  color: COLORS.textPrimary,
-  background: fgTint(4),
-  border: `1px solid ${COLORS.border}`,
-  borderRadius: 8,
-  minWidth: 0,
-  width: "100%",
-  boxSizing: "border-box",
-};
-
-export const sectionLabelStyle: CSSProperties = { ...LABEL_STYLE, fontSize: 12.5, fontWeight: 600, color: COLORS.textPrimary };
 
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
 function withRepoListDeadline(promise: Promise<ListMyGitHubReposResult>): Promise<ListMyGitHubReposResult> {
@@ -56,33 +40,37 @@ export function RepoField({
   const [listOpen, setListOpen] = useState(false);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      <label htmlFor="add-project-repository" style={sectionLabelStyle}>Repository</label>
+      <label htmlFor="add-project-repository" className="ade-project-label">Repository</label>
       <div style={{ display: "flex", gap: 8 }}>
-        <input
-          id="add-project-repository"
-          autoFocus
-          type="text"
-          value={value}
-          placeholder="owner/repo or GitHub URL"
-          spellCheck={false}
-          aria-invalid={value.trim().length > 0 && !valid}
-          onChange={(event) => onChange(event.target.value)}
-          style={inputStyle}
-        />
+        <div className="ade-project-input-wrap">
+          {valid ? <CheckCircle className="ade-project-ok" size={17} weight="fill" aria-hidden /> : <GitBranch size={17} aria-hidden />}
+          <input
+            id="add-project-repository"
+            className="ade-project-input font-mono"
+            autoFocus
+            type="text"
+            value={value}
+            placeholder="owner/repo or GitHub URL"
+            spellCheck={false}
+            aria-invalid={value.trim().length > 0 && !valid}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        </div>
         <button
           type="button"
-          style={outlineButton({ height: 38, flexShrink: 0 })}
+          className="kit-btn ade-project-browse"
           aria-label={listOpen ? "Hide your repositories" : "Show your repositories"}
           aria-expanded={listOpen}
           onClick={() => setListOpen((open) => !open)}
         >
-          <GithubLogo size={16} weight="fill" aria-hidden />
+          <span className="ade-project-well"><GithubLogo size={17} weight="fill" aria-hidden /></span>
           <span className="hidden sm:inline">Browse GitHub</span>
           {listOpen ? <CaretUp size={12} weight="bold" /> : <CaretDown size={12} weight="bold" />}
         </button>
       </div>
       {value.trim().length > 0 && !valid ? (
-        <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.danger }}>
+        <span className="ade-project-error">
+          <WarningCircle size={14} weight="fill" aria-hidden />
           Use owner/repo or a full GitHub URL.
         </span>
       ) : null}
@@ -146,34 +134,31 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
   }
 
   return (
-    <div
-      className="ade-project-repos"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        border: `1px solid ${COLORS.border}`,
-        borderRadius: 10,
-        overflow: "hidden",
-      }}
-    >
-      <input
-        type="text"
-        value={search}
-        onChange={(event) => setSearch(event.target.value)}
-        placeholder="Filter your repositories…"
-        aria-label="Filter your repositories"
-        style={{ ...inputStyle, border: "none", borderBottom: `1px solid ${COLORS.border}`, borderRadius: 0, fontFamily: SANS_FONT }}
-      />
-      <div role="listbox" aria-label="Your repositories" style={{ maxHeight: 220, overflowY: "auto" }}>
+    <div className="ade-project-repos">
+      <div className="ade-project-input-wrap">
+        <MagnifyingGlass size={15} aria-hidden />
+        <input
+          className="ade-project-input"
+          type="text"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Filter your repositories…"
+          aria-label="Filter your repositories"
+        />
+      </div>
+      <div role="listbox" aria-label="Your repositories" aria-busy={loading} style={{ maxHeight: 220, overflowY: "auto" }}>
         {loading && repos.length === 0 ? (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px", fontSize: 12, color: COLORS.textMuted }}>
-            <CircleNotch size={12} weight="bold" className="animate-spin" />
+          <div className="ade-project-list-note" role="status">
+            <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
             Loading your repositories…
           </div>
         ) : error ? (
-          <div style={{ padding: "12px", fontSize: 12, color: COLORS.danger }}>{error}</div>
+          <div className="ade-project-list-note ade-project-error" role="alert">
+            <WarningCircle size={16} weight="fill" aria-hidden />{error}
+          </div>
         ) : repos.length === 0 ? (
-          <div style={{ padding: "12px", fontSize: 12, color: COLORS.textMuted }}>
+          <div className="ade-project-list-note" role="status">
+            <GithubLogo size={17} weight="fill" aria-hidden />
             {debounced ? "No repositories match." : "No repositories found."}
           </div>
         ) : (

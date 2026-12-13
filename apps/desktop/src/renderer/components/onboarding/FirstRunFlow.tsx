@@ -425,11 +425,16 @@ export function FirstRunProjects({
 
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
-      <header className="ade-fr-head">
-        <h1 className="ade-fr-title">Choose your projects</h1>
-        <p className="ade-fr-sub">
-          Add projects from {machineName || "this computer"}. Recent chats are optional.
-        </p>
+      <header className="ade-fr-head ade-fr-project-head">
+        <span className="ade-glass-mark">
+          <AdeWordmark draggable={false} />
+        </span>
+        <div>
+          <h1 className="ade-fr-title">Choose your projects</h1>
+          <p className="ade-fr-sub">
+            Add projects from {machineName || "this computer"}. Recent chats are optional.
+          </p>
+        </div>
       </header>
 
       <section className="ade-fr-list" aria-label="Projects found on this computer">

@@ -25,16 +25,16 @@
   border-radius: 8px;
   background: #ffffff;
   cursor: zoom-in;
-  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 160ms ease;
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
   -webkit-app-region: no-drag;
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-fr-qr:hover { transform: scale(1.04); }
   html:not([data-motion="reduced"]) .ade-fr-qr:active { scale: .96; }
 }
 
 .ade-fr-qr:hover {
-  transform: scale(1.04);
   box-shadow: 0 6px 18px -8px rgba(0, 0, 0, 0.45);
 }
 
@@ -115,7 +115,6 @@
   background: transparent;
   color: var(--gate-text-2);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .ade-fr-qr-close:hover {
@@ -124,7 +123,7 @@
 }
 
 .ade-fr-qr-close:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--color-accent) 80%, transparent);
+  outline: 2px solid var(--gate-accent-text);
   outline-offset: 1px;
 }
 
@@ -136,8 +135,8 @@
   width: 48px;
   height: 48px;
   border-radius: 10px;
-  background: var(--gate-chip-fill);
-  color: var(--gate-text-2);
+  background: color-mix(in srgb, var(--gate-violet) 13%, transparent);
+  color: var(--gate-accent-text);
 }
 
 .ade-fr-device-text {
@@ -163,7 +162,7 @@
 }
 
 .ade-fr-qr:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--color-accent) 80%, transparent);
+  outline: 2px solid var(--gate-accent-text);
   outline-offset: -2px;
 }
 

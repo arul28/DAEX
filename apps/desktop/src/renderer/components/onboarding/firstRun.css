@@ -15,12 +15,12 @@
 .ade-fr-welcome,
 .ade-fr-projects {
   /* .ade-fr-agents reuses the projects card's frame. */
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 74%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 66%, #130d32 14%);
 }
 
 [data-theme="light"] .ade-fr-welcome,
 [data-theme="light"] .ade-fr-projects {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 78%, transparent);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 85%, transparent);
 }
 
 .ade-glass-primary.ade-fr-cta {
@@ -173,8 +173,7 @@
 }
 
 @keyframes ade-fr-skeleton {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
+  50% { opacity: .45; }
 }
 
 .ade-fr-head > .ade-fr-title:first-child { margin: 0; }

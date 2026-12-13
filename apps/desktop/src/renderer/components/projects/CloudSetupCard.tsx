@@ -30,6 +30,7 @@ import { humanizeProvider } from "../usage/usageProviderNames";
 import { BRAND } from "../../../shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../../shared/chatLaunch";
 import { confirmDialog } from "../ui/dialog";
+import "./projectFlow.css";
 
 /**
  * The launch's stage ids (`CloudLaunchStage.id`) by the step they show on.
@@ -518,9 +519,9 @@ export function CloudSetupCard({
   const cardName = launchCardName(entry);
 
   return (
-    <section className="kit-card w-full" aria-label={`Getting ${BRAND.CLOUD_NAME} ready`} data-testid="ade-cloud-setup-card">
+    <section className="kit-card ade-project-cloud w-full" aria-label={`Getting ${BRAND.CLOUD_NAME} ready`} data-testid="ade-cloud-setup-card">
       <header className="kit-card-head">
-        <CloudLogo size={15} />
+        <span className="ade-project-well"><CloudLogo size={14} /></span>
         <span className="min-w-0">{CARD_TITLE[phase]}</span>
         {cardName ? (
           <span className="min-w-0 truncate font-normal" style={{ color: "var(--kit-text-3)" }} title={cardName}>{cardName}</span>

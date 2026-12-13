@@ -168,7 +168,7 @@ export function CloneToMachineDialog({
       size="sm"
       panelClassName="ade-project-panel"
       material="none"
-      icon={<FolderSimplePlus size={18} weight="duotone" />}
+      icon={<FolderSimplePlus size={20} weight="duotone" className="ade-project-symbol" />}
       actions={[
         { label: cloning ? "Cloning…" : failed ? "Retry" : confirmLabel, onClick: start, busy: cloning, disabled: cloning || !folder },
         { label: "Cancel", onClick: onCancel, disabled: cloning },
@@ -191,10 +191,10 @@ export function CloneToMachineDialog({
                   setPicked(row.folder);
                 }}
               >
-                {selected ? <CheckCircle size={14} weight="fill" style={{ color: "var(--color-accent)" }} aria-hidden /> : <Circle size={14} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
+                {selected ? <CheckCircle size={16} weight="fill" className="ade-project-symbol" aria-hidden /> : <Circle size={16} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
                 <FolderSimple size={15} weight="duotone" aria-hidden style={{ color: "var(--kit-text-3)" }} />
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate" title={row.folder}>{row.folder}</span>
+                  <span className="truncate font-mono" title={row.folder}>{row.folder}</span>
                   <span className="text-[10.5px]" style={{ color: "var(--kit-text-3)" }}>{row.why}</span>
                 </span>
               </button>
@@ -208,13 +208,13 @@ export function CloneToMachineDialog({
             disabled={cloning}
             onClick={() => setOtherOpen(true)}
           >
-            {otherOpen ? <CheckCircle size={14} weight="fill" style={{ color: "var(--color-accent)" }} aria-hidden /> : <Circle size={14} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
+            {otherOpen ? <CheckCircle size={16} weight="fill" className="ade-project-symbol" aria-hidden /> : <Circle size={16} aria-hidden style={{ color: "var(--kit-text-3)" }} />}
             <FolderSimplePlus size={15} weight="duotone" aria-hidden style={{ color: "var(--kit-text-3)" }} />
             <span>Other folder…</span>
           </button>
           {otherOpen ? (
             <input
-              className="kit-input mx-3 mt-1"
+              className="kit-input mx-3 mt-1 font-mono"
               data-size="sm"
               autoFocus
               spellCheck={false}
@@ -226,8 +226,9 @@ export function CloneToMachineDialog({
           ) : null}
         </div>
         {folder ? (
-          <p className="m-0 truncate text-[11.5px]" style={{ color: "var(--kit-text-2)" }} title={joinMachinePath(folder, repoName)}>
-            Clones to <span className="font-mono">{joinMachinePath(folder, repoName)}</span>
+          <p className="ade-project-preview" title={joinMachinePath(folder, repoName)}>
+            <FolderSimplePlus size={15} weight="duotone" aria-hidden />
+            <span className="shrink-0">Clones to</span><span className="truncate font-mono">{joinMachinePath(folder, repoName)}</span>
           </p>
         ) : null}
         {failed ? (

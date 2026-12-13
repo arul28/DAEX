@@ -4,8 +4,6 @@ import {
   COLORS,
   MONO_FONT,
   SANS_FONT,
-  outlineButton,
-  primaryButton,
 } from "../lanes/laneDesignTokens";
 
 export type ProjectActionSuccessProps = {
@@ -36,22 +34,8 @@ export function ProjectActionSuccess({
         textAlign: "center",
       }}
     >
-      <div
-        className="ade-project-success"
-        aria-hidden="true"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          width: 64,
-          height: 64,
-          borderRadius: 999,
-          background: "color-mix(in srgb, var(--color-success) 14%, transparent)",
-          color: COLORS.success,
-          boxShadow: "0 0 0 1px color-mix(in srgb, var(--color-success) 32%, transparent)",
-        }}
-      >
-        <CheckCircle size={36} weight="fill" />
+      <div className="ade-project-success" aria-hidden="true">
+        <CheckCircle size={40} weight="fill" />
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
@@ -61,7 +45,7 @@ export function ProjectActionSuccess({
             overflowWrap: "anywhere",
             fontSize: 18,
             fontWeight: 600,
-            letterSpacing: "-0.02em",
+            letterSpacing: "-0.025em",
             color: COLORS.textPrimary,
           }}
         >
@@ -70,7 +54,7 @@ export function ProjectActionSuccess({
         <div
           style={{
             fontFamily: MONO_FONT,
-            fontSize: 11,
+            fontSize: 12,
             color: COLORS.textMuted,
             wordBreak: "break-all",
             maxWidth: 480,
@@ -97,12 +81,12 @@ export function ProjectActionSuccess({
       </div>
 
       <div className="ade-project-actions">
-        <button type="button" style={outlineButton()} onClick={onStay}>
+        <button type="button" className="kit-btn" onClick={onStay}>
           Stay here
         </button>
         <button
           type="button"
-          style={primaryButton()}
+          className="kit-btn ade-project-primary"
           onClick={onOpen}
           autoFocus
         >

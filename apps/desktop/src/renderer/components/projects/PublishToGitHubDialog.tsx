@@ -288,7 +288,7 @@ export function PublishToGitHubDialog({
         onOpenChange={(next) => (next ? onOpenChange(true) : handleDone())}
         title="Published to GitHub"
         description={pushed ? "The repository is live and this project pushes to it." : "The repository is ready. Nothing was pushed yet."}
-        icon={<CheckCircle size={16} weight="fill" />}
+        icon={<CheckCircle size={20} weight="fill" className="ade-project-ok" />}
         tone="success"
         size="md"
         focusKey="success"
@@ -376,7 +376,7 @@ export function PublishToGitHubDialog({
         onOpenChange={onOpenChange}
         title="Connect GitHub"
         description="Use a GitHub account with permission to create repositories."
-        icon={<GithubLogo size={16} weight="fill" />}
+        icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
         size="md"
         focusKey="connect"
         initialFocusRef={storeUnreadable ? undefined : tokenRef}
@@ -447,7 +447,7 @@ export function PublishToGitHubDialog({
       onOpenChange={onOpenChange}
       title="Publish to GitHub"
       description="Create a repository and push this project to it."
-      icon={<GithubLogo size={16} weight="fill" />}
+      icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
       size="md"
       focusKey="form"
       initialFocusRef={nameRef}
@@ -562,8 +562,8 @@ export function PublishToGitHubDialog({
                   }}
                   disabled={pending}
                 >
-                  <Icon size={16} weight={selected ? "fill" : "regular"} />
-                  <span>
+                  <span className="ade-project-well"><Icon size={17} weight={selected ? "fill" : "regular"} aria-hidden /></span>
+                  <span className="ade-gh-publish-copy">
                     <b>{option.label}</b>
                     <small>{option.detail}</small>
                   </span>

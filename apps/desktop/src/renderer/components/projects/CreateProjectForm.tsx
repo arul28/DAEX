@@ -4,9 +4,8 @@ import React, {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
 } from "react";
-import { CircleNotch, FolderOpen, Warning } from "@phosphor-icons/react";
+import { CircleNotch, Desktop, FolderOpen, FolderPlus, Warning } from "@phosphor-icons/react";
 import type {
   CreateProjectInput,
   CreateProjectResult,
@@ -15,15 +14,7 @@ import type {
 } from "../../../shared/types";
 import { extractError } from "../../lib/format";
 import { abbreviateHome, arePathsEqual, joinParentAndName } from "../../lib/pathUtils";
-import {
-  COLORS,
-  LABEL_STYLE,
-  MONO_FONT,
-  SANS_FONT,
-  outlineButton,
-  primaryButton,
-  fgTint,
-} from "../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { isImeComposing } from "../../lib/imeComposition";
 import "./projectFlow.css";
 import { Banner } from "../ui/notice";
@@ -66,20 +57,6 @@ function validateName(rawName: string): NameValidation {
     return { ok: false, reason: "Name cannot contain / or \\" };
   return { ok: true };
 }
-
-const inputStyle: CSSProperties = {
-  height: 40,
-  padding: "0 12px",
-  fontSize: 14,
-  fontFamily: SANS_FONT,
-  color: COLORS.textPrimary,
-  background: fgTint(4),
-  border: `1px solid ${COLORS.border}`,
-  borderRadius: 10,
-  minWidth: 0,
-  width: "100%",
-  boxSizing: "border-box",
-};
 
 export function CreateProjectForm({
   onCancel,
@@ -239,7 +216,7 @@ export function CreateProjectForm({
               void handleSubmit();
             }
           }}
-          style={inputStyle}
+          className="ade-project-input"
           disabled={pending}
           aria-label="Project name"
           aria-invalid={showNameError && !validation.ok}
@@ -252,7 +229,7 @@ export function CreateProjectForm({
       {unavailableReason ? (
         <InlineHint tone="danger">{unavailableReason}</InlineHint>
       ) : machineName ? (
-        <InlineHint tone="muted">Creating on {machineName}</InlineHint>
+        <InlineHint tone="muted"><Desktop size={15} weight="duotone" aria-hidden />Creating on {machineName}</InlineHint>
       ) : null}
 
       <Field label="Parent folder">
@@ -263,25 +240,13 @@ export function CreateProjectForm({
             onChange={(event) => setParentDir(event.target.value)}
             placeholder={parentDirLoading ? "Loading…" : "Parent folder"}
             aria-label="Parent folder"
-            style={{
-              ...inputStyle,
-              flex: 1,
-              fontFamily: MONO_FONT,
-              fontSize: 12,
-              color: parentDir ? COLORS.textPrimary : COLORS.textMuted,
-            }}
+            className="ade-project-input min-w-0 flex-1 font-mono"
             disabled={pending || parentDirLoading}
           />
           {pickDirectory ? (
             <button
               type="button"
-              style={{
-                ...outlineButton({ minWidth: 108, height: 40 }),
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 6,
-              }}
+              className="kit-btn ade-project-browse"
               disabled={pickerPending || pending}
               onClick={() => {
                 void handleChooseParent();
@@ -290,7 +255,7 @@ export function CreateProjectForm({
               {pickerPending ? (
                 <CircleNotch size={13} weight="bold" className="animate-spin" />
               ) : (
-                <FolderOpen size={16} weight="duotone" />
+                <span className="ade-project-well" data-tone="folder"><FolderOpen size={17} weight="duotone" aria-hidden /></span>
               )}
               Browse
             </button>
@@ -299,9 +264,14 @@ export function CreateProjectForm({
         {pathExists ? (
           <InlineHint tone="danger">A folder already exists at that path.</InlineHint>
         ) : (
-          <span className="min-h-4 truncate font-mono text-xs text-muted-fg" title={previewPath}>
-            {previewPath && validation.ok ? abbreviateHome(previewPath) : null}
-          </span>
+          <div className="ade-project-preview">
+            <FolderPlus size={15} weight="duotone" aria-hidden />
+            {previewPath && validation.ok ? (
+              <span className="truncate font-mono" title={previewPath}>{abbreviateHome(previewPath)}</span>
+            ) : (
+              <span>A new folder will use your project name.</span>
+            )}
+          </div>
         )}
       </Field>
 
@@ -320,7 +290,7 @@ export function CreateProjectForm({
       <div className="ade-project-actions">
         <button
           type="button"
-          style={outlineButton()}
+          className="kit-btn"
           onClick={onCancel}
           disabled={pending}
         >
@@ -328,11 +298,7 @@ export function CreateProjectForm({
         </button>
         <button
           type="button"
-          style={primaryButton({
-            opacity: canSubmit ? 1 : 0.55,
-            cursor: canSubmit ? "pointer" : "not-allowed",
-            minWidth: 108,
-          })}
+          className="kit-btn ade-project-primary"
           onClick={() => {
             void handleSubmit();
           }}
@@ -361,16 +327,7 @@ function Field({
 }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <span
-        style={{
-          ...LABEL_STYLE,
-          fontSize: 12.5,
-          fontWeight: 600,
-          color: COLORS.textPrimary,
-        }}
-      >
-        {label}
-      </span>
+      <span className="ade-project-label">{label}</span>
       {children}
     </div>
   );

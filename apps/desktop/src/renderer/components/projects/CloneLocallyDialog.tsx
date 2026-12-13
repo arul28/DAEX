@@ -45,7 +45,7 @@ export function CloneLocallyDialog({
       bodyStyle={{ paddingBottom: 20 }}
       panelClassName="ade-project-panel"
       material="none"
-      icon={<CopySimple size={18} weight="duotone" />}
+      icon={<CopySimple size={20} weight="duotone" className="ade-project-symbol" />}
       tone="accent"
       stopClickPropagation
     >
