@@ -9,10 +9,16 @@ import { updateTrackOfVersion } from "../../../shared/updateTrack";
 import { rendererRuntimeTarget } from "../../lib/platform";
 import { checkboxConfirmDialog, confirmDialog, type ConfirmDialogChoices } from "../ui/dialog/confirm";
 import {
+  cancelCanaryRollout,
   listOutdatedConnectedMachines,
+  machineUpdatesNow,
   readMachinesUpdateImpact,
   runMachineUpdates,
+  subscribeMachineUpdates,
+  updateRemainingMachines,
 } from "../remoteTargets/machineUpdates";
+import { askAfterCanaryStopped } from "../remoteTargets/CanaryStoppedDialog";
+import type { MachineUpdateAttempt } from "../remoteTargets/machineUpdateStatus";
 import {
   counted,
   hasNoActiveWork,
@@ -42,29 +48,71 @@ type MachineToUpdate = MachineWithImpact & MachineUpdateTarget;
 let installInFlight: Promise<boolean> | null = null;
 
 /**
- * Other machines go first, because this computer's relaunch ends the run.
- * Resolves false when one did not take the update and the person chose not to
- * restart here either.
+ * The updating toast follows the canary: "Updating <canary> first", then
+ * "Checking <canary> is healthy", with Cancel for the machines still waiting
+ * (the canary's own update carries on). Returns the unsubscribe.
  */
-async function updateOtherMachinesFirst(
-  machines: readonly MachineToUpdate[],
+function followCanaryInToast(machines: readonly MachineToUpdate[]): () => void {
+  const names = new Map(machines.map((machine) => [machine.id, machine.name]));
+  let shown = "";
+  let cancelled = false;
+  const render = () => {
+    const { canaryPhases, waitingOn } = machineUpdatesNow();
+    const canaryId = Object.keys(canaryPhases).find((id) => names.has(id));
+    const phase = canaryId ? canaryPhases[canaryId] : undefined;
+    const waiting = machines.filter((machine) => canaryId && waitingOn[machine.id]?.canaryId === canaryId).length;
+    const key = `${canaryId ?? ""}:${phase ?? ""}:${waiting}:${cancelled}`;
+    if (key === shown) return;
+    shown = key;
+    if (!canaryId || !phase) {
+      showToast({
+        id: UPDATING_MACHINES_TOAST_ID,
+        title: `Updating ${machines.map((machine) => machine.name).join(", ")}`,
+        message: "This computer restarts once they have started.",
+        tone: "info",
+        durationMs: 0,
+      });
+      return;
+    }
+    const canaryName = names.get(canaryId) ?? "the first computer";
+    showToast({
+      id: UPDATING_MACHINES_TOAST_ID,
+      title: phase === "updating" ? `Updating ${canaryName} first` : `Checking ${canaryName} is healthy…`,
+      message: cancelled
+        ? "The rest won't be updated, and this computer won't restart."
+        : waiting > 0
+          ? `${counted(waiting, "other computer waits", "other computers wait")} for it, then this computer restarts.`
+          : "This computer restarts once it is back.",
+      tone: "info",
+      durationMs: 0,
+      ...(waiting > 0 && !cancelled
+        ? {
+            actions: [{
+              label: "Cancel the rest",
+              keepOpen: true,
+              onClick: () => {
+                cancelled = true;
+                cancelCanaryRollout(canaryId);
+                render();
+              },
+            }],
+          }
+        : {}),
+    });
+  };
+  render();
+  const unsubscribe = subscribeMachineUpdates(render);
+  return () => {
+    unsubscribe();
+    dismissToast(UPDATING_MACHINES_TOAST_ID);
+  };
+}
+
+/** "<machine> did not update": restart here anyway? */
+async function confirmRestartAfterFailures(
+  failed: ReadonlyArray<{ machine: MachineToUpdate; attempt: MachineUpdateAttempt }>,
   action: UpdateRestartAction,
 ): Promise<boolean> {
-  showToast({
-    id: UPDATING_MACHINES_TOAST_ID,
-    title: `Updating ${machines.map((machine) => machine.name).join(", ")}`,
-    message: "This computer restarts once they have started.",
-    tone: "info",
-    durationMs: 0,
-  });
-  let results: Awaited<ReturnType<typeof runMachineUpdates<MachineToUpdate>>>;
-  try {
-    results = await runMachineUpdates(machines);
-  } finally {
-    dismissToast(UPDATING_MACHINES_TOAST_ID);
-  }
-  const failed = results.filter((result) => !result.attempt.ok);
-  if (failed.length === 0) return true;
   return await confirmDialog({
     title: failed.length === 1
       ? `${failed[0]!.machine.name} did not update`
@@ -82,6 +130,52 @@ async function updateOtherMachinesFirst(
     cancelLabel: "Not now",
     returnKeyHint: true,
   });
+}
+
+/**
+ * Other machines go first, because this computer's relaunch ends the run.
+ * Two or more go canary-first: if the first one does not come back healthy,
+ * the rest are left alone and this computer does not restart unless the
+ * person says so in the dialog that follows. Resolves false when this
+ * computer should not restart.
+ */
+async function updateOtherMachinesFirst(
+  machines: readonly MachineToUpdate[],
+  action: UpdateRestartAction,
+): Promise<boolean> {
+  let chosen = machines;
+  for (;;) {
+    const stopFollowing = followCanaryInToast(chosen);
+    let result: Awaited<ReturnType<typeof runMachineUpdates<MachineToUpdate>>>;
+    try {
+      result = await runMachineUpdates(chosen);
+    } finally {
+      stopFollowing();
+    }
+    // Cancelled while the canary ran: the person stopped the rollout, so this
+    // computer does not restart under them either.
+    if (result.outcome === "cancelled") return false;
+    if ((result.outcome === "canary_failed" || result.outcome === "canary_timeout") && result.canary) {
+      const choice = await askAfterCanaryStopped({
+        canaryName: result.canary.name,
+        untouchedCount: result.untouched.length,
+        reason: result.reason,
+        timedOut: result.outcome === "canary_timeout",
+        restartLabel: "Restart this computer only",
+      });
+      if (choice === "retry") {
+        chosen = [result.canary, ...result.untouched];
+        continue;
+      }
+      if (choice === "restart_only") return true;
+      if (choice !== "remaining") return false;
+      const rest = await updateRemainingMachines(result.untouched);
+      const failed = rest.filter((entry) => !entry.attempt.ok);
+      return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
+    }
+    const failed = result.results.filter((entry) => !entry.attempt.ok);
+    return failed.length === 0 || await confirmRestartAfterFailures(failed, action);
+  }
 }
 
 /**

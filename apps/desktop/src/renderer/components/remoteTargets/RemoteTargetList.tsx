@@ -72,7 +72,7 @@ import {
 } from "../../../shared/machinePresence";
 import { SavedMachineRow } from "./SavedMachineRow";
 import { MachinesBehindBanner } from "./MachinesBehindBanner";
-import { isMachineUpdateBusy, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
+import { cancelCanaryRollout, isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
 import { DiscoveredMachineRow } from "./DiscoveredMachineRow";
 import { AccountMachineRow } from "./AccountMachineRow";
 import { useOptionalWebWorkspace } from "../../webclient/workspace/WebWorkspaceContext";
@@ -1356,6 +1356,7 @@ export function RemoteTargetList({
         sending: machineUpdates.updatingIds.has(row.target.id),
         status: updateStatus,
       });
+      const canary = machineCanaryLine(machineUpdates, row.target.id);
       return (
         <SavedMachineRow
           key={row.id}
@@ -1405,6 +1406,17 @@ export function RemoteTargetList({
           }
           manualDownloadUrl={machineUpdateIsManual(row.status ?? {}, updateAttempt) ? row.status?.downloadUrl ?? updateAttempt?.downloadUrl ?? null : undefined}
           updatePhase={updatePhase}
+          canaryLine={canary
+            ? {
+                text: canary.text,
+                ...(canary.role === "waiting"
+                  ? {
+                      onCancel: () => cancelCanaryRollout(canary.canaryId),
+                      cancelLabel: `Don't update the computers waiting for ${canary.canaryName}`,
+                    }
+                  : {}),
+              }
+            : null}
           power={pairAgainMachine?.power ?? null}
           updating={machineUpdates.updatingIds.has(row.target.id) || updateStatus?.inFlight === true}
           checkingUpdate={machineUpdates.checkingIds.has(row.target.id)}

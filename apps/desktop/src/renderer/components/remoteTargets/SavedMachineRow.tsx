@@ -184,6 +184,11 @@ type SavedMachineRowProps = {
   /** The machine's account directory row: its sleep and any update it announced. */
   accountMachine?: AdeAccountMachine | null;
   onUpdateAndRestart?: (targetVersion: string | null) => void;
+  /**
+   * Canary-first "Update all": this machine is the canary (its step), or waits
+   * for one (with Cancel for every machine still waiting).
+   */
+  canaryLine?: { text: string; onCancel?: () => void; cancelLabel?: string } | null;
   hostKeyTrust: RemoteRuntimeSshHostKeyTrustStatus | null;
   trustingHostKey: boolean;
   onConnect: (targetId: string) => void;
@@ -257,6 +262,7 @@ export function SavedMachineRow({
   updateAttempt = null,
   accountMachine = null,
   onUpdateAndRestart,
+  canaryLine = null,
   hostKeyTrust,
   trustingHostKey,
   onConnect,
@@ -405,7 +411,9 @@ export function SavedMachineRow({
   const routeLabel = activeRoute?.kind ? ROUTE_KIND_LABELS[activeRoute.kind] ?? null : null;
   const latency = typeof activeRoute?.latencyMs === "number" ? `${Math.round(activeRoute.latencyMs)} ms` : null;
   const manualUpdates = row.connected && (status?.automaticInstall === false || manualDownloadUrl !== undefined);
-  const detailLine = updatePhase === "checking"
+  const detailLine = canaryLine
+    ? canaryLine.text
+    : updatePhase === "checking"
     ? "Checking what's running there…"
     : updatePhase === "sending"
       ? "Sending the update…"
@@ -491,11 +499,22 @@ export function SavedMachineRow({
                   tone={showFinalUpdateStatus && updateStatus?.ok && !behind ? "success" : "muted"}
                 />
               ) : null}
-              <span role={updatePhase ? "status" : undefined} style={subTextStyle}>{detailLine}</span>
+              <span role={updatePhase || canaryLine ? "status" : undefined} style={subTextStyle}>{detailLine}</span>
             </div>
           </div>
           <div className="ade-cx-row-actions" style={{ alignItems: "center", gap: 2 }}>
-            {behind && onUpdateAndRestart && !updatePhase ? (
+            {canaryLine?.onCancel ? (
+              <button
+                type="button"
+                aria-label={canaryLine.cancelLabel}
+                title={canaryLine.cancelLabel}
+                onClick={canaryLine.onCancel}
+                style={{ ...outlineButton({ height: 28, padding: "0 11px", fontSize: 11.5 }), marginRight: 4 }}
+              >
+                Cancel
+              </button>
+            ) : null}
+            {behind && onUpdateAndRestart && !updatePhase && !canaryLine ? (
               <button
                 type="button"
                 disabled={busy || updating || checkingUpdate || (manualDownloadUrl !== undefined && !manualDownloadUrl)}
