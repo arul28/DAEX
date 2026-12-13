@@ -38,6 +38,7 @@ import type {
   AppleInstallAppArgs,
   AppleExpoPreviewStatusArgs,
   AppleExpoSendToPhoneResult,
+  AppleExpoPreviewServer,
   AppleExpoSkillsArgs,
   AppleScaffoldStarterArgs,
   AppleInstallAppResult,
@@ -162,6 +163,7 @@ import {
   APPLE_NAMED_KEY_USAGES,
   appleKeyUsage,
   isAdeOwnedLaneDevice,
+  expoPreviewId,
   APPLE_LONG_PRESS_DEFAULT_MS,
   APPLE_LONG_PRESS_MAX_MS,
   APPLE_LONG_PRESS_MIN_MS,
@@ -510,21 +512,59 @@ function newestExpoServer<T extends { startedAt: string }>(servers: readonly T[]
   return newest;
 }
 
-const PHONE_UNREACHABLE_MESSAGE = `This computer can't reach your phone right now. Check that you're signed in to ${BRAND.NAME} here, then try again.`;
+const PHONE_SEND_MESSAGES: Record<"not-running" | "unavailable" | "stopped", string> = {
+  "not-running": "No app preview is running for this lane. Start one on your computer first.",
+  unavailable: `This computer can't reach your phone right now. Check that you're signed in to ${BRAND.NAME} here, then try again.`,
+  stopped: "The preview changed before it reached your phone. Check it and try again.",
+};
+
+type PhonePreviewFacts = ReturnType<typeof phonePreviewFacts>;
+
+function phoneSendRefusal(
+  reason: NonNullable<AppleExpoSendToPhoneResult["reason"]>,
+  previewId: string | null,
+  facts?: PhonePreviewFacts,
+): AppleExpoSendToPhoneResult {
+  const sdk = facts?.sdkMajor ? ` (SDK ${facts.sdkMajor})` : "";
+  return {
+    ready: false,
+    reason,
+    previewId,
+    message: reason === "needs-dev-build"
+      ? `This project${sdk} is incompatible with the App Store version of Expo Go. Use a development build.`
+      : PHONE_SEND_MESSAGES[reason],
+    projectName: facts?.projectName ?? null,
+    sdkMajor: facts?.sdkMajor ?? null,
+    compatibleWithAppStoreExpoGo: facts?.compatibleWithAppStoreExpoGo ?? null,
+  };
+}
+
+function phoneSendReady(previewId: string, facts: PhonePreviewFacts): AppleExpoSendToPhoneResult {
+  return {
+    ready: true,
+    reason: null,
+    previewId,
+    message: null,
+    projectName: facts.projectName,
+    sdkMajor: facts.sdkMajor,
+    compatibleWithAppStoreExpoGo: facts.compatibleWithAppStoreExpoGo,
+  };
+}
 
 /**
- * A published phone preview for the caller. The link carries its own bearer
- * token: the person gets it (desktop, or DAEX Mobile's controller-only
- * `apple.previewLink`); an agent's transcript gets only that the preview is
- * ready and whether App Store Expo Go can open it.
+ * A published phone preview, as any caller's result says it: ready, and
+ * whether App Store Expo Go can open it. The link carries its own bearer token
+ * and only DAEX Mobile's controller-only `apple.previewLink` returns it.
  */
-function withPhoneLinks(tunnel: { url: string; expUrl: string }, facts: ReturnType<typeof phonePreviewFacts>, agentCaller: boolean) {
+function withPhoneLinks(facts: ReturnType<typeof phonePreviewFacts>) {
   const phonePreview = {
     ready: true as const,
     ...facts,
     openOn: `${BRAND.NAME} on your iPhone: open this lane's mobile tools and tap Open on this iPhone. The link stops working after 4 hours or when the preview stops.`,
   };
-  return agentCaller ? { phonePreview } : { tunnelUrl: tunnel.url, expUrl: tunnel.expUrl, phonePreview };
+  // No caller gets the link: automations and terminals pass no agent marker,
+  // and their results land in run history. DAEX Mobile fetches it itself.
+  return { phonePreview };
 }
 
 /**
@@ -9056,6 +9096,56 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /** Lanes whose Expo relay link this project's service opened (closed on dispose, never another project's). */
   const ownedExpoTunnelLanes = new Set<string>();
+  /** In-flight `expoSendToPhone` publishes, by lane and preview. */
+  const expoPhoneSends = new Map<string, Promise<AppleExpoSendToPhoneResult>>();
+
+  /**
+   * Publishes one running preview for the person's phone. Checks Expo Go fit
+   * before and after (the tunnel's own check can be the conclusive one), keeps
+   * a live link for the same Metro, and gives up when a stop or a restart
+   * lands while it works. Never starts a Metro; never returns the link.
+   */
+  const publishPreviewToPhone = async (laneKey: string, server: AppleExpoPreviewServer): Promise<AppleExpoSendToPhoneResult> => {
+    const previewId = expoPreviewId(server);
+    const bridge = args.expoTunnelBridge;
+    if (!bridge) return phoneSendRefusal("unavailable", previewId);
+    const tunnelGen = expoTunnelGeneration(laneKey);
+    const compat = await checkExpoGoPhysicalCompatibility({
+      projectDir: server.projectDir,
+      forceNeedsDevBuild: server.supportsExpoGo === false,
+    }).catch(() => null);
+    const facts = phonePreviewFacts(compat, server.projectDir, null);
+    // Still the newest Metro of the lane, and no stop since: else this request is stale.
+    const current = (): boolean => {
+      if (expoTunnelGeneration(laneKey) !== tunnelGen) return false;
+      const newest = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);
+      return newest !== null && expoPreviewId(newest) === previewId;
+    };
+    if (!current()) return phoneSendRefusal("stopped", previewId, facts);
+    if (facts.compatibleWithAppStoreExpoGo === false) return phoneSendRefusal("needs-dev-build", previewId, facts);
+    const live = bridge.getLaneTunnelTarget?.(laneKey) ?? null;
+    if (live && live.port === server.port && live.metroPid === server.pid && ownedExpoTunnelLanes.has(laneKey)) {
+      return phoneSendReady(previewId, facts);
+    }
+    let opened: { phonePreview?: PhonePreviewFacts };
+    try {
+      opened = await api.expoTunnelStart({ laneId: laneKey, port: server.port, requireRunning: true });
+    } catch (error) {
+      args.logger.warn("apple.expo_send_to_phone_failed", { laneId: laneKey, error: error instanceof Error ? error.message : String(error) });
+      // The relay's own wording names internals; the person gets one plain sentence.
+      return phoneSendRefusal(current() ? "unavailable" : "stopped", previewId, facts);
+    }
+    const finalFacts = opened.phonePreview ?? facts;
+    if (finalFacts.compatibleWithAppStoreExpoGo === false || !current()) {
+      // Published for a Metro that turned out unfit or stale: take it down again.
+      if (bridge.closeLaneIfPid) bridge.closeLaneIfPid(laneKey, server.pid);
+      if (!bridge.getLaneTunnelTarget?.(laneKey)) ownedExpoTunnelLanes.delete(laneKey);
+      return finalFacts.compatibleWithAppStoreExpoGo === false
+        ? phoneSendRefusal("needs-dev-build", previewId, finalFacts)
+        : phoneSendRefusal("stopped", previewId, finalFacts);
+    }
+    return phoneSendReady(previewId, finalFacts);
+  };
   /** `daex apple share`: the lane's AppDrop link (build, publish, dry run, revoke, crashes). */
   const appDrop = createAppDropShareService({
     projectRoot: args.projectRoot,
@@ -9244,7 +9334,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const tunnel = args.expoTunnelBridge.openTunnel({ laneId: laneKey, port: expectedPort, metroPid: expectedPid, ...facts });
       if (!tunnel) return notPublished(`${BRAND.NAME}'s relay is unavailable; sign in and turn on Relay to open this preview on a phone.`);
       ownedExpoTunnelLanes.add(laneKey);
-      return { ...result, ...withPhoneLinks(tunnel, facts, previewArgs.agentCaller === true), physicalCompat: compat };
+      return { ...result, ...withPhoneLinks(facts), physicalCompat: compat };
     },
     expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
     expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => {
@@ -9262,8 +9352,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           ownedExpoTunnelLanes.delete(laneKey);
         }
       } else if (stopArgs?.laneId && ownedExpoTunnelLanes.has(stopArgs.laneId)) {
-        args.expoTunnelBridge?.closeLane(stopArgs.laneId);
-        ownedExpoTunnelLanes.delete(stopArgs.laneId);
+        // Only the stopped Metros' link: a preview started while this stop
+        // waited keeps the link it published meanwhile.
+        const bridge = args.expoTunnelBridge;
+        if (bridge?.closeLaneIfPid && stopped.stopped.length > 0) {
+          for (const server of stopped.stopped) bridge.closeLaneIfPid(stopArgs.laneId, server.pid);
+          if (!bridge.getLaneTunnelTarget?.(stopArgs.laneId)) ownedExpoTunnelLanes.delete(stopArgs.laneId);
+        } else {
+          bridge?.closeLane(stopArgs.laneId);
+          ownedExpoTunnelLanes.delete(stopArgs.laneId);
+        }
       } else {
         for (const server of stopped.stopped) {
           if (server.laneId) bumpExpoTunnelGeneration(server.laneId);
@@ -9367,7 +9465,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       const matchedServer = matched;
       let compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null;
-      let opened: NonNullable<ReturnType<NonNullable<typeof args.expoTunnelBridge>["openTunnel"]>>;
       try {
         compat = await checkExpoGoPhysicalCompatibility({
           projectDir: matched.projectDir,
@@ -9391,7 +9488,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         if (!tunnel) {
           throw new Error(`Relay endpoint is unavailable; sign in to ${BRAND.NAME} and enable Relay to open remote Expo Go preview.`);
         }
-        opened = tunnel;
       } catch (error) {
         // A Metro this call started, alone on the lane, stops with the failed
         // tunnel; a server that was already running is left as it was.
@@ -9403,8 +9499,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw error;
       }
       ownedExpoTunnelLanes.add(laneKey);
-      const links = withPhoneLinks(opened, phonePreviewFacts(compat, matched.projectDir, null), tunnelArgs?.agentCaller === true);
-      return { ...(tunnelArgs?.agentCaller ? {} : opened), laneId: laneKey, port: matched.port, ...links, physicalCompat: compat };
+      const links = withPhoneLinks(phonePreviewFacts(compat, matched.projectDir, null));
+      return { laneId: laneKey, port: matched.port, ...links, physicalCompat: compat };
     },
     /**
      * The person asked for the lane's running preview on their phone (DAEX
@@ -9413,60 +9509,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      * result never carries the link: the phone fetches that through the
      * controller-only `apple.previewLink` when the person opens it.
      */
-    expoSendToPhone: async (sendArgs?: { laneId?: string | null }): Promise<AppleExpoSendToPhoneResult> => {
+    expoSendToPhone: async (sendArgs?: { laneId?: string | null; previewId?: string | null }): Promise<AppleExpoSendToPhoneResult> => {
       const laneKey = sendArgs?.laneId?.trim();
       if (!laneKey) throw new Error("Choose a lane.");
-      const notSent = (
-        reason: NonNullable<AppleExpoSendToPhoneResult["reason"]>,
-        message: string,
-        facts?: ReturnType<typeof phonePreviewFacts>,
-      ): AppleExpoSendToPhoneResult => ({
-        ready: false,
-        reason,
-        message,
-        projectName: facts?.projectName ?? null,
-        sdkMajor: facts?.sdkMajor ?? null,
-        compatibleWithAppStoreExpoGo: facts?.compatibleWithAppStoreExpoGo ?? null,
-      });
       const server = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);
-      if (!server) return notSent("not-running", "No app preview is running for this lane. Start one on your computer first.");
-      if (!args.expoTunnelBridge) return notSent("unavailable", PHONE_UNREACHABLE_MESSAGE);
-      const tunnelGen = expoTunnelGeneration(laneKey);
-      const compat = await checkExpoGoPhysicalCompatibility({ projectDir: server.projectDir }).catch(() => null);
-      const facts = phonePreviewFacts(compat, server.projectDir, null);
-      if (facts.compatibleWithAppStoreExpoGo === false) {
-        const sdk = facts.sdkMajor ? ` (SDK ${facts.sdkMajor})` : "";
-        return notSent("needs-dev-build", `This project${sdk} is incompatible with the App Store version of Expo Go. Use a development build.`, facts);
+      const previewId = server ? expoPreviewId(server) : null;
+      const askedFor = sendArgs?.previewId?.trim() || null;
+      // The person asked about the preview they saw. A restart since then is a
+      // different app, possibly: they look again rather than get it unasked.
+      if (!server || (askedFor && askedFor !== previewId)) {
+        return phoneSendRefusal(server ? "stopped" : "not-running", previewId);
       }
-      const serverAlive = (): boolean => expoPreviewService?.status({ laneId: laneKey }).servers.some(
-        (candidate) => candidate.port === server.port && candidate.pid === server.pid,
-      ) ?? false;
-      const stopped = () => notSent("stopped", "The preview stopped before it reached your phone. Start it again and retry.", facts);
-      // A stop, or a restart onto another Metro, while the check ran wins.
-      if (expoTunnelGeneration(laneKey) !== tunnelGen || !serverAlive()) return stopped();
-      // Already on the phone for this exact Metro: keep the link, so an Expo Go
-      // that has it open keeps working (a new link would cut it off).
-      const live = args.expoTunnelBridge.getLaneTunnelTarget?.(laneKey) ?? null;
-      const sameMetro = live !== null && live.port === server.port && live.metroPid === server.pid && ownedExpoTunnelLanes.has(laneKey);
-      if (!sameMetro) {
-        try {
-          await api.expoTunnelStart({ laneId: laneKey, port: server.port, requireRunning: true });
-        } catch (error) {
-          args.logger.warn("apple.expo_send_to_phone_failed", { laneId: laneKey, error: error instanceof Error ? error.message : String(error) });
-          // The relay's own wording names internals; the person gets one plain sentence.
-          return serverAlive() && expoTunnelGeneration(laneKey) === tunnelGen
-            ? notSent("unavailable", PHONE_UNREACHABLE_MESSAGE, facts)
-            : stopped();
-        }
-      }
-      return {
-        ready: true,
-        reason: null,
-        message: null,
-        projectName: facts.projectName,
-        sdkMajor: facts.sdkMajor,
-        compatibleWithAppStoreExpoGo: facts.compatibleWithAppStoreExpoGo,
-      };
+      // Two taps (phone and desktop, or a double tap) share one publish, so
+      // neither gets a link the other just replaced.
+      const key = `${laneKey}\u0000${previewId}`;
+      const pending = expoPhoneSends.get(key);
+      if (pending) return pending;
+      const send = publishPreviewToPhone(laneKey, server).finally(() => {
+        if (expoPhoneSends.get(key) === send) expoPhoneSends.delete(key);
+      });
+      expoPhoneSends.set(key, send);
+      return send;
     },
     expoTunnelStop: async (tunnelArgs?: { laneId?: string | null }) => {
       const laneKey = tunnelArgs?.laneId?.trim();

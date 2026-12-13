@@ -637,7 +637,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       const server = metro.get(key);
       const entry = metroLanes.get(key);
       if (!server || !entry) return [];
-      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt }];
+      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo }];
     });
   }
 

@@ -19,8 +19,8 @@ describe("apple.sendPreviewToPhone", () => {
       getControlOwner: () => "agent-chat",
       getClaimedDevice: () => null,
       // A Windows host's Metro, started for the lane with no phone link.
-      expoPreviewStatus: async () => ({ servers: [{ projectDir: "C:\\work\\daily-planner", startedAt: "2026-12-12T10:00:00.000Z" }] }),
-      expoSendToPhone: async (args: { laneId: string }) => {
+      expoPreviewStatus: async () => ({ servers: [{ projectDir: "C:\\work\\daily-planner", startedAt: "2026-12-12T10:00:00.000Z", pid: 4242, port: 8081 }] }),
+      expoSendToPhone: async (args: { laneId: string; previewId: string | null }) => {
         requests.push(args);
         host.openTunnel({ laneId: args.laneId, port: 8081, metroPid: 4242 });
         return { ready: true, reason: null, message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true };
@@ -36,14 +36,15 @@ describe("apple.sendPreviewToPhone", () => {
     expect(before.expoPreview).toEqual({
       active: false,
       running: true,
+      previewId: "4242-8081",
       sdkMajor: null,
       projectName: "daily-planner",
       compatibleWithAppStoreExpoGo: null,
       mismatchReason: null,
     });
 
-    const sent = await entry("apple.sendPreviewToPhone").handler({ laneId: "lane-w", chatSessionId: null });
-    expect(requests).toEqual([{ laneId: "lane-w" }]);
+    const sent = await entry("apple.sendPreviewToPhone").handler({ laneId: "lane-w", previewId: "4242-8081", chatSessionId: null });
+    expect(requests).toEqual([{ laneId: "lane-w", previewId: "4242-8081" }]);
 
     const links = (await entry("apple.previewLink").handler({ laneId: "lane-w" })) as { expUrl: string };
     expect(links.expUrl).toMatch(/^exps:\/\/relay\.example\.test\/e\//);

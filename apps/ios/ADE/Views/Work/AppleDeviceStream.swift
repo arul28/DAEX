@@ -43,6 +43,9 @@ struct AppleDeviceStatusExpoPreview: Codable, Equatable {
   /// A preview runs on the lane's computer, so the phone can ask for its link
   /// (`apple.sendPreviewToPhone`). Absent from older hosts.
   var running: Bool?
+  /// The running preview, named back when the phone asks for it, so a
+  /// restart in between is never published unasked.
+  var previewId: String?
   var sdkMajor: Int?
   var projectName: String?
   var compatibleWithAppStoreExpoGo: Bool?
@@ -63,6 +66,8 @@ struct ApplePreviewSendResult: Codable, Equatable {
   var ready: Bool
   /// `not-running` | `needs-dev-build` | `unavailable` | `stopped`; nil when ready.
   var reason: String?
+  /// The preview this answer is about.
+  var previewId: String?
   /// One plain sentence for the person; nil when ready.
   var message: String?
   var projectName: String?

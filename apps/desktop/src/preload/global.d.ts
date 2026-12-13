@@ -3934,7 +3934,7 @@ declare global {
         ) => Promise<{ servers: AppleExpoPreviewServer[] }>;
         /** Person-only: publish the lane's running preview for the person's phone. Never returns the link. */
         expoSendToPhone: (
-          args: { laneId: string },
+          args: { laneId: string; previewId?: string | null },
           pin?: OpenProjectBinding | null,
         ) => Promise<AppleExpoSendToPhoneResult>;
         frame: (

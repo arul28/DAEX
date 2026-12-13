@@ -103,8 +103,8 @@ when available or add a native test target first.
   development signing.
 - `daex expo preview --phone` publishes a temporary Metro relay. With Relay
   enabled, tap **Open on this iPhone** in DAEX Mobile. A plain running preview
-  shows that button too; the phone asks for the link when tapped (desktop:
-  **Send to my iPhone** in the Apple pane). Check `daex apple expo-compat`
+  on a Mac shows that button too; the phone asks for the link when tapped
+  (desktop: **Send to my iPhone** in the iOS tool). Check `daex apple expo-compat`
   first. If the App Store SDK differs, use a dev build, AppDrop or the
   `expo-upgrade` skill. Simulator Expo Go can use archived builds.
 - **AppDrop ($0)** works away from a Mac too. Run `daex apple share --dry-run`

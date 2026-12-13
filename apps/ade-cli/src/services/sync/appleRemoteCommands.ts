@@ -1,5 +1,5 @@
 import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../../desktop/src/shared/types/sync";
-import { isAppleLaneDeviceOrigin, type AppleLaneDeviceOrigin } from "../../../../desktop/src/shared/types/iosSimulator";
+import { expoPreviewId, isAppleLaneDeviceOrigin, type AppleLaneDeviceOrigin } from "../../../../desktop/src/shared/types/iosSimulator";
 import { isAllowedAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
@@ -121,10 +121,12 @@ export type AppleDeviceRemoteService = {
   recordStop(args: { laneId?: string | null; chatSessionId?: string | null; keep?: boolean }): Promise<unknown>;
   recordList(args: { laneId?: string | null }): Promise<unknown>;
   /** The lane's running Metro servers (no link). Absent from runtimes that predate the phone request. */
-  expoPreviewStatus?(args: { laneId?: string | null }): Promise<{ servers: Array<{ projectDir: string; startedAt: string }> }>;
+  expoPreviewStatus?(args: { laneId?: string | null }): Promise<{ servers: RunningExpoServer[] }>;
   /** Publishes the lane's running preview for the person's phone; the result never carries the link. */
-  expoSendToPhone?(args: { laneId: string }): Promise<unknown>;
+  expoSendToPhone?(args: { laneId: string; previewId?: string | null }): Promise<unknown>;
 } & Record<string, unknown>;
+
+type RunningExpoServer = { projectDir: string; startedAt: string; pid: number; port: number };
 
 /** The slice of `appleStreamRelay` these commands need. */
 export type AppleStreamTicketIssuer = {
@@ -242,6 +244,8 @@ export type AppleStatusPayload = {
   expoPreview?: {
     active: boolean;
     running?: boolean;
+    /** The running preview (`expoPreviewId`), which the phone names when it asks for it. */
+    previewId?: string | null;
     sdkMajor: number | null;
     projectName: string | null;
     compatibleWithAppStoreExpoGo: boolean | null;
@@ -299,8 +303,8 @@ export function appleDeviceFamily(name: string | null): "iphone" | "ipad" | "wat
 export function buildAppleStatusPayload(
   laneId: string,
   status: unknown,
-  /** The folder of the lane's newest running Expo preview, when one runs. */
-  runningExpoProjectDir: string | null = null,
+  /** The lane's newest running Expo preview, when one runs. */
+  runningExpo: RunningExpoServer | null = null,
 ): AppleStatusPayload {
   const source = isRecord(status) ? status : {};
   const activeDevice = isRecord(source.activeDevice) ? source.activeDevice : null;
@@ -363,7 +367,7 @@ export function buildAppleStatusPayload(
     owner: ownerSessionId
       ? { chatSessionId: ownerSessionId, chatTitle: null }
       : null,
-    expoPreview: expoPreviewAvailability(laneId, runningExpoProjectDir),
+    expoPreview: expoPreviewAvailability(laneId, runningExpo),
     appDropShare: getSharedExpoMetroTunnelHost().getLaneAppDropShareStatus(laneId),
   };
 }
@@ -373,24 +377,25 @@ export function buildAppleStatusPayload(
  * for the phone to offer "Open on this iPhone" (the SDK fit is checked when the
  * person asks, so a poll never reads package.json or the network).
  */
-function expoPreviewAvailability(laneId: string, runningProjectDir: string | null): AppleStatusPayload["expoPreview"] {
+function expoPreviewAvailability(laneId: string, running: RunningExpoServer | null): AppleStatusPayload["expoPreview"] {
+  const previewId = running ? expoPreviewId(running) : null;
   const published = getSharedExpoMetroTunnelHost().getLanePreviewStatus(laneId);
-  if (published) return { ...published, running: true };
-  if (!runningProjectDir) return null;
-  const projectName = runningProjectDir.split(/[\\/]/).filter(Boolean).pop() ?? null;
-  return { active: false, running: true, sdkMajor: null, projectName, compatibleWithAppStoreExpoGo: null, mismatchReason: null };
+  if (published) return { ...published, running: running !== null, previewId };
+  if (!running) return null;
+  const projectName = running.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null;
+  return { active: false, running: true, previewId, sdkMajor: null, projectName, compatibleWithAppStoreExpoGo: null, mismatchReason: null };
 }
 
-/** The folder of the lane's most recently started Metro; null when none runs or the runtime cannot say. */
-async function runningExpoProjectDir(service: AppleDeviceRemoteService, laneId: string): Promise<string | null> {
+/** The lane's most recently started Metro; null when none runs or the runtime cannot say. */
+async function newestRunningExpo(service: AppleDeviceRemoteService, laneId: string): Promise<RunningExpoServer | null> {
   if (typeof service.expoPreviewStatus !== "function") return null;
   try {
     const { servers } = await service.expoPreviewStatus({ laneId });
-    let newest: { projectDir: string; startedAt: string } | null = null;
+    let newest: RunningExpoServer | null = null;
     for (const server of servers) {
       if (!newest || server.startedAt > newest.startedAt) newest = server;
     }
-    return newest?.projectDir ?? null;
+    return newest;
   } catch {
     return null;
   }
@@ -552,8 +557,8 @@ export function createAppleRemoteCommandHandlers(deps: {
       policy: { viewerAllowed: true },
       handler: async (payload) => {
         const laneId = laneOf(payload, "apple.status");
-        const [raw, expoProjectDir] = await Promise.all([service.getStatus({ laneId }), runningExpoProjectDir(service, laneId)]);
-        const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw, expoProjectDir));
+        const [raw, runningExpo] = await Promise.all([service.getStatus({ laneId }), newestRunningExpo(service, laneId)]);
+        const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw, runningExpo));
         return payload.full === true ? { ...status, raw } : status;
       },
     },
@@ -581,7 +586,7 @@ export function createAppleRemoteCommandHandlers(deps: {
         if (typeof service.expoSendToPhone !== "function") {
           throw new Error("Opening a preview on your phone needs a newer version on the computer.");
         }
-        return service.expoSendToPhone({ laneId });
+        return service.expoSendToPhone({ laneId, previewId: asString(payload.previewId) });
       },
     },
     {

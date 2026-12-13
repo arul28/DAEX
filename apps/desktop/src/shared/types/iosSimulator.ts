@@ -590,7 +590,14 @@ export type AppleExpoPreviewServer = {
   /** `http://127.0.0.1:<port>` */
   url: string;
   startedAt: string;
+  /** Metro lists Expo Go among its runtimes; false means only a development build can open it. */
+  supportsExpoGo?: boolean;
 };
+
+/** One running preview, as the phone and the desktop name it when asking for it (not secret). */
+export function expoPreviewId(server: { pid: number; port: number }): string {
+  return `${server.pid}-${server.port}`;
+}
 
 export type AppleExpoPreviewResult = {
   route: AppleExpoPreviewRoute;
@@ -633,6 +640,8 @@ export type AppleExpoSendToPhoneResult = {
   ready: boolean;
   /** Why it was not sent; null when `ready`. */
   reason: "not-running" | "needs-dev-build" | "unavailable" | "stopped" | null;
+  /** The preview this answer is about (`expoPreviewId`); null when none runs. */
+  previewId: string | null;
   /** One plain sentence for the person; null when `ready`. */
   message: string | null;
   projectName: string | null;

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { DeviceMobile } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
+import { expoPreviewId, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { BRAND } from "../../../shared/brand";
 import { Button } from "../ui/Button";
+import { useDeviceMachinePin } from "./useDeviceMachinePin";
 
 const POLL_MS = 5_000;
 
@@ -55,7 +56,7 @@ export function AppleExpoPhoneBar({
           (best, server) => (!best || server.startedAt > best.startedAt ? server : best),
           null,
         );
-        const key = newest ? `${newest.pid}:${newest.port}` : null;
+        const key = newest ? expoPreviewId(newest) : null;
         if (key !== previewKeyRef.current) {
           previewKeyRef.current = key;
           setSend({ kind: "idle" });
@@ -82,7 +83,7 @@ export function AppleExpoPhoneBar({
     const key = previewKeyRef.current;
     let result: AppleExpoSendToPhoneResult;
     try {
-      result = await window.ade.iosSimulator.expoSendToPhone({ laneId }, pinRef.current);
+      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: key }, pinRef.current);
     } catch {
       if (previewKeyRef.current === key) setSend({ kind: "refused", message: "Couldn't send it. Try again." });
       return;
@@ -96,7 +97,7 @@ export function AppleExpoPhoneBar({
     ? `Ready on your iPhone. Open ${BRAND.NAME} there and tap Open on this iPhone.`
     : send.kind === "refused"
       ? send.message
-      : `${name} is running. Open it on your iPhone.`;
+      : `${name} is running. Send it to your iPhone for 4 hours.`;
 
   return (
     <div
@@ -117,4 +118,16 @@ export function AppleExpoPhoneBar({
       </Button>
     </div>
   );
+}
+
+/**
+ * The same bar where there is no simulator pane to hold it: a Windows or Linux
+ * lane's iOS tool, where Metro still runs. Null with no machine to ask.
+ */
+export function LaneExpoPhoneBar({ laneId, runtimePin }: { laneId: string | null; runtimePin: OpenProjectBinding | null }) {
+  const pin = useDeviceMachinePin(runtimePin);
+  const pinRef = useRef<OpenProjectBinding | null>(pin);
+  pinRef.current = pin;
+  if (!pin || !laneId) return null;
+  return <AppleExpoPhoneBar laneId={laneId} pinRef={pinRef as MutableRefObject<OpenProjectBinding>} pinKey={pin.key} hidden={false} />;
 }

@@ -11942,7 +11942,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       } as any),
       expoSendToPhone: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
-        return { ready: true, reason: null, message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true } as any;
+        return { ready: true, reason: null, previewId: "4242-8081", message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true } as any;
       },
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),

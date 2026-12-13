@@ -536,7 +536,7 @@ struct WorkIosDeviceToolTabView: View {
   /// refused request folded in.
   private var shownExpoPreview: AppleDeviceStatusExpoPreview? {
     guard hasActiveExpoPreview || hasRunningExpoPreview, var preview = appleStatus?.expoPreview else { return nil }
-    if let refusal = expoNeedsDevBuild {
+    if let refusal = expoNeedsDevBuild, refusal.previewId == preview.previewId {
       preview.compatibleWithAppStoreExpoGo = false
       preview.sdkMajor = refusal.sdkMajor ?? preview.sdkMajor
       preview.projectName = refusal.projectName ?? preview.projectName
@@ -560,7 +560,7 @@ struct WorkIosDeviceToolTabView: View {
       do {
         // No link yet: ask the computer to publish the running preview first.
         if kind == .expoGo, !hasActiveExpoPreview {
-          let sent = try await syncService.sendApplePreviewToPhone(laneId: targetLane)
+          let sent = try await syncService.sendApplePreviewToPhone(laneId: targetLane, previewId: appleStatus?.expoPreview?.previewId)
           guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
           guard sent.ready else {
             if sent.reason == "needs-dev-build" {
@@ -858,9 +858,8 @@ struct WorkIosDeviceToolTabView: View {
         let next = try await syncService.fetchAppleDeviceStatus(laneId: targetLane)
         guard !Task.isCancelled, !isCloudSelected, appleStatusLaneId == targetLane else { return }
         appleStatus = next
-        // A stopped preview, or a different app, gets a fresh check on the next tap.
-        if let refusal = expoNeedsDevBuild,
-           next.expoPreview?.running != true || next.expoPreview?.projectName != refusal.projectName {
+        // A stopped or restarted preview gets a fresh check on the next tap.
+        if let refusal = expoNeedsDevBuild, next.expoPreview?.previewId != refusal.previewId {
           expoNeedsDevBuild = nil
         }
         loading = false
@@ -936,6 +935,12 @@ private struct WorkIosPhonePreviewActionsBar: View {
           .buttonStyle(ADEKitButtonStyle(tone: .accent, wide: true, adaptive: true))
           .disabled(opening.contains(.expoGo))
           .accessibilityHint("Opens this app preview in Expo Go")
+          if expoPreview.active != true {
+            Text("Your phone gets a private link that works for 4 hours.")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           if offerExpoGo, let store = URL(string: "https://apps.apple.com/app/id982107779") {
             Text("Expo Go couldn’t open this preview.").font(.subheadline)
             Link("Get Expo Go", destination: store)

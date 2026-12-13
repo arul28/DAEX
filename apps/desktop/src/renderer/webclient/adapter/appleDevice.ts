@@ -173,7 +173,7 @@ export function createAppleDeviceNamespace(
     // agent holding the lane's device must not block the person's request.
     expoSendToPhone: (async (args?: unknown) => call(
       "apple.sendPreviewToPhone",
-      { laneId: laneOf(args) },
+      { laneId: laneOf(args), previewId: (args as { previewId?: unknown } | undefined)?.previewId ?? null },
       unavailable(NO_HOST),
       false,
     )) as never,

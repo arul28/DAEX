@@ -73,10 +73,10 @@ Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.
-While any preview runs, the person can publish the link themselves: **Open on
-this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop Apple pane.
-You never get that link. Leave a plain preview running instead of adding `--phone`
-when the person only might want it on their phone.
+While a preview runs, the person can publish the link themselves: **Open on
+this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
+You never get that link. On a Mac, leave a plain preview running instead of
+adding `--phone` when the person only might want it on their phone.
 
 ## Preview on the DAEX Cloud iPhone or another Mac
 

@@ -94,7 +94,7 @@ extension SyncService {
   /// The person tapped "Open on this iPhone": the lane's machine publishes its
   /// running preview for this phone. The answer says only whether it is ready;
   /// the link comes from `fetchApplePreviewLinks` as Expo Go opens.
-  func sendApplePreviewToPhone(laneId: String) async throws -> ApplePreviewSendResult {
+  func sendApplePreviewToPhone(laneId: String, previewId: String?) async throws -> ApplePreviewSendResult {
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard supportsApplePreviewSend(laneId: trimmed) else {
       throw appleUnsupportedError("Opening this preview on your phone needs a newer \(Brand.name) on the computer.")
@@ -102,7 +102,7 @@ extension SyncService {
     return try decode(
       try await sendCommand(
         action: "apple.sendPreviewToPhone",
-        args: ["laneId": trimmed],
+        args: ["laneId": trimmed, "previewId": previewId ?? NSNull()],
         disconnectOnTimeout: false,
         // The computer checks the app's Expo version (a network read when its
         // cache is stale) before it publishes, so this outlasts a status poll.
