@@ -241,7 +241,10 @@ function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpa
       else current += ch;
       continue;
     }
-    if (ch === "\\" && i + 1 < command.length) {
+    // A POSIX shell escape. On Windows (PowerShell, cmd) `\` separates path
+    // segments: eating it turned `C:\outside\x` into a relative word and let
+    // an escape through.
+    if (ch === "\\" && i + 1 < command.length && process.platform !== "win32") {
       inWord = true;
       current += command[i + 1]!;
       i += 1;
