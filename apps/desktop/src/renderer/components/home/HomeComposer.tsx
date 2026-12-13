@@ -279,6 +279,10 @@ export default function HomeComposer({
   const controlsTouchedRef = useRef(false);
   const sendInFlightRef = useRef(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  // Copying files to the destination is part of the send: the box and the
+  // destination stay locked until it ends, so the send matches what is shown.
+  const [copyingFiles, setCopyingFiles] = useState(false);
+  const locked = submitting || copyingFiles;
   const fastAllowed = useFastModeEnabled();
   const harnessPresets = useRootAppStore((state) => state.harnessPresets);
   const { recents, recordRecent } = useModelRecents();
@@ -425,7 +429,7 @@ export default function HomeComposer({
     : null;
 
   const triggerSend = async () => {
-    if (sendInFlightRef.current || submitting) return;
+    if (sendInFlightRef.current || locked) return;
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
     // No destination yet: open the picker and keep the draft.
@@ -447,6 +451,7 @@ export default function HomeComposer({
           && machineIdForBinding(attachmentMachine(attachment.path)) !== destinationMachine
         ));
         if (elsewhere.length > 0) {
+          setCopyingFiles(true);
           try {
             const copies = await Promise.all(elsewhere.map(async (attachment) => {
               const [copy] = await copyDraftAttachmentsToMachine({
@@ -462,6 +467,8 @@ export default function HomeComposer({
           } catch (error) {
             setCopyError(`Couldn't copy the files to ${homePickLabel(pick!)}: ${error instanceof Error ? error.message : String(error)}. Attach them again.`);
             return;
+          } finally {
+            setCopyingFiles(false);
           }
         }
       }
@@ -563,7 +570,10 @@ export default function HomeComposer({
             turnActive={false}
             sendOnEnter={sendOnEnter}
             busy={false}
-            inputLockMessage={submitting ? "Opening your chat…" : null}
+            inputLockMessage={copyingFiles ? "Copying files…" : submitting ? "Opening your chat…" : null}
+            modelSelectionLocked={locked}
+            effortSelectionLocked={locked}
+            permissionModeLocked={locked}
             aboveComposerSlot={copyError ? (
               <p role="alert" className="px-1 pb-1 text-left text-[12px] text-red-300">{copyError}</p>
             ) : null}
@@ -628,7 +638,7 @@ export default function HomeComposer({
             onOpenChange={setProjectMenuOpen}
             groups={groups}
             selected={selected}
-            disabled={submitting}
+            disabled={locked}
             onSelect={(target) => {
               setMachine(null);
               setPrimary(false);
@@ -647,7 +657,7 @@ export default function HomeComposer({
                 machines={machineOptions}
                 selectedMachineId={homePickKey(pick)}
                 onChange={(key) => setMachine({ project: selected.id, key })}
-                disabled={submitting}
+                disabled={locked}
                 side="bottom"
                 menuLabel="Run on"
                 showWhenSingle
@@ -655,7 +665,7 @@ export default function HomeComposer({
               <LanePicker
                 value={laneMode}
                 cloud={isCloudTarget}
-                disabled={submitting}
+                disabled={locked}
                 onChange={(next) => setPrimary(next === "primary")}
               />
             </>
