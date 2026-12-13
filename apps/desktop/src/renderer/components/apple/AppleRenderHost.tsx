@@ -15,7 +15,7 @@ import { BRAND } from "../../../shared/brand";
 const AppleRenderHostJob = React.lazy(() => import("./AppleRenderHostJob"));
 
 /**
- * `ade apple render` with no Apple pane open.
+ * `daex apple render` with no Apple pane open.
  *
  * A render needs a 3D view with the device's live screen on it, and before
  * this only a mounted pane had one, so an agent's render failed unless a

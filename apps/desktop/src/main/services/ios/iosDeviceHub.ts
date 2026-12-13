@@ -416,7 +416,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         matchCount: match.matchCount,
         message: `${describeElement(match.element)} is in an iPadOS window that could not be placed on the screen, so its frame `
           + "is relative to that window and a tap there would land elsewhere. Nothing was sent. Run the command again "
-          + "(a window still opening is placed on the next read), or `ade apple window --fill`.",
+          + "(a window still opening is placed on the next read), or `daex apple window --fill`.",
         waitedMs: null,
         effect: NOTHING_SENT_EFFECT,
       };
@@ -433,7 +433,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       matchCount: match.matchCount,
       message: `${JSON.stringify(match.element.label ?? "That element")} is not in the accessibility tree: ${BRAND.NAME} inferred it${where} `
         + "as a slice of the Tab Bar, so its place is a guess. Nothing was sent."
-        + (point ? ` If the tab is drawn there, run: ade apple tap ${point.x} ${point.y}` : ""),
+        + (point ? ` If the tab is drawn there, run: daex apple tap ${point.x} ${point.y}` : ""),
       waitedMs: null,
       effect: NOTHING_SENT_EFFECT,
     };
@@ -623,7 +623,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       });
       recordAction(
         `Opened ${device.name}.`,
-        `ade ios-sim open-device --device ${device.udid}`,
+        `daex ios-sim open-device --device ${device.udid}`,
         device.udid,
       );
       deps.emit({ type: "device-session-started", deviceSession });
@@ -710,7 +710,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.setAppearance(udid, args.appearance);
       recordAction(
         `Set appearance to ${args.appearance}.`,
-        `ade ios-sim appearance ${args.appearance} --device ${udid}`,
+        `daex ios-sim appearance ${args.appearance} --device ${udid}`,
         udid,
       );
       void announceSettings(udid);
@@ -722,7 +722,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.setContentSize(udid, args.contentSize);
       recordAction(
         `Set text size to ${args.contentSize}.`,
-        `ade ios-sim content-size ${args.contentSize} --device ${udid}`,
+        `daex ios-sim content-size ${args.contentSize} --device ${udid}`,
         udid,
       );
       void announceSettings(udid);
@@ -734,7 +734,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.setAccessibilityOption(udid, args.option, args.enabled);
       recordAction(
         `${args.enabled ? "Enabled" : "Disabled"} ${args.option}.`,
-        `ade ios-sim accessibility ${args.option} ${args.enabled ? "on" : "off"} --device ${udid}`,
+        `daex ios-sim accessibility ${args.option} ${args.enabled ? "on" : "off"} --device ${udid}`,
         udid,
       );
       void announceSettings(udid);
@@ -747,7 +747,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       lastLocationByDevice.set(udid, { latitude: args.latitude, longitude: args.longitude });
       recordAction(
         `Set location to ${args.latitude}, ${args.longitude}.`,
-        `ade ios-sim location ${args.latitude} ${args.longitude} --device ${udid}`,
+        `daex ios-sim location ${args.latitude} ${args.longitude} --device ${udid}`,
         udid,
       );
       void announceSettings(udid);
@@ -758,7 +758,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const udid = await deps.resolveControlDeviceUdid(args.deviceUdid);
       await tools.clearLocation(udid);
       lastLocationByDevice.delete(udid);
-      recordAction("Cleared the simulated location.", `ade ios-sim location --clear --device ${udid}`, udid);
+      recordAction("Cleared the simulated location.", `daex ios-sim location --clear --device ${udid}`, udid);
       void announceSettings(udid);
       return readSettings(udid);
     },
@@ -780,7 +780,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         bundleId
           ? `${args.action} ${args.service} for ${bundleId}.`
           : `${args.action} ${args.service}.`,
-        `ade ios-sim permission ${args.action} ${args.service}`
+        `daex ios-sim permission ${args.action} ${args.service}`
           + (bundleId ? ` --bundle-id ${bundleId}` : "")
           + ` --device ${udid}`,
         udid,
@@ -793,7 +793,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.sendPush({ ...args, deviceUdid: udid });
       recordAction(
         `Sent a push notification to ${args.bundleId}.`,
-        `ade ios-sim push --bundle-id ${args.bundleId} --device ${udid}`,
+        `daex ios-sim push --bundle-id ${args.bundleId} --device ${udid}`,
         udid,
       );
       return { ok: true };
@@ -802,7 +802,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     async openUrl(args: IosSimulatorOpenUrlArgs): Promise<{ ok: true }> {
       const udid = await deps.resolveControlDeviceUdid(args.deviceUdid);
       await tools.openUrl(udid, args.url);
-      recordAction(`Opened ${args.url}.`, `ade ios-sim open-url ${args.url} --device ${udid}`, udid);
+      recordAction(`Opened ${args.url}.`, `daex ios-sim open-url ${args.url} --device ${udid}`, udid);
       return { ok: true };
     },
 
@@ -830,7 +830,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         `Relaunched ${args.bundleId}.`,
         // The arguments are not recorded: one can carry a token, and the
         // action log ends up in proof bundles.
-        `ade ios-sim relaunch --bundle-id ${args.bundleId} --device ${udid}${launchArguments.length ? ` -- <${launchArguments.length} launch arguments>` : ""}`,
+        `daex ios-sim relaunch --bundle-id ${args.bundleId} --device ${udid}${launchArguments.length ? ` -- <${launchArguments.length} launch arguments>` : ""}`,
         udid,
       );
       return tools.getAppState(udid, args.bundleId);
@@ -841,7 +841,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.terminateApp(udid, args.bundleId);
       recordAction(
         `Terminated ${args.bundleId}.`,
-        `ade ios-sim terminate --bundle-id ${args.bundleId} --device ${udid}`,
+        `daex ios-sim terminate --bundle-id ${args.bundleId} --device ${udid}`,
         udid,
       );
       return { ok: true };
@@ -863,7 +863,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       await tools.uninstallApp(udid, args.bundleId);
       recordAction(
         `Uninstalled ${args.bundleId}.`,
-        `ade ios-sim uninstall --bundle-id ${args.bundleId} --device ${udid}`,
+        `daex ios-sim uninstall --bundle-id ${args.bundleId} --device ${udid}`,
         udid,
       );
       return { ok: true };
@@ -873,7 +873,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const udid = await deps.resolveControlDeviceUdid(args.deviceUdid);
       await tools.setStatusBar({ ...args, deviceUdid: udid });
       statusBarOverridden.add(udid);
-      recordAction("Set a status bar override.", `ade ios-sim status-bar --device ${udid}`, udid);
+      recordAction("Set a status bar override.", `daex ios-sim status-bar --device ${udid}`, udid);
       return { ok: true };
     },
 
@@ -881,7 +881,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const udid = await deps.resolveControlDeviceUdid(args.deviceUdid);
       await tools.clearStatusBar(udid);
       statusBarOverridden.delete(udid);
-      recordAction("Cleared the status bar override.", `ade ios-sim status-bar --clear --device ${udid}`, udid);
+      recordAction("Cleared the status bar override.", `daex ios-sim status-bar --clear --device ${udid}`, udid);
       return { ok: true };
     },
 
@@ -1020,7 +1020,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       }
       recordAction(
         `${holdMs !== null ? `Long-pressed (${Math.round(holdMs)} ms)` : "Tapped"} ${describeElement(match.element)}.`,
-        `ade ios-sim tap-element ${describeQuery(args.query)}${holdMs !== null ? ` --hold-ms ${Math.round(holdMs)}` : ""}`,
+        `daex ios-sim tap-element ${describeQuery(args.query)}${holdMs !== null ? ` --hold-ms ${Math.round(holdMs)}` : ""}`,
         snapshot.deviceUdid,
       );
       return {
@@ -1060,7 +1060,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const check = await checkTyped(match.element, args.text, snapshot.deviceUdid);
       recordAction(
         `Typed into ${describeElement(match.element)} (${check.typed}).`,
-        `ade ios-sim fill-element ${describeQuery(args.query)}`,
+        `daex ios-sim fill-element ${describeQuery(args.query)}`,
         snapshot.deviceUdid,
       );
       return {
@@ -1164,7 +1164,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const dir = requested
         ? path.resolve(buildRoot, requested)
         : path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "proof", `ios-sim-${stamp}`);
-      // `outDir` reaches here from an agent's tool call and from `ade ios-sim
+      // `outDir` reaches here from an agent's tool call and from `daex ios-sim
       // proof-bundle --out`, exactly as `screenshot --out` does, so it gets the
       // same containment rule: an absolute path or a `../..` tail would
       // otherwise let a capture write anywhere the ADE process can. Containment
@@ -1261,7 +1261,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         hostname: os.hostname(),
       }, null, 2));
 
-      recordAction("Captured a proof bundle.", `ade ios-sim proof-bundle --out ${dir}`);
+      recordAction("Captured a proof bundle.", `daex ios-sim proof-bundle --out ${dir}`);
       return {
         dir,
         screenshotPath: shot.filePath,

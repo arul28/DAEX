@@ -435,6 +435,14 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+- `canary_fleet_update` (`mode: "manual"`, `renderer_route`): `completed`,
+  `canary_failed`, `canary_timeout` or `cancelled` when a canary-first
+  "Update all" (two or more other machines, from Settings or this computer's
+  install dialog) ends, one-hour dedupe per outcome. A stopped rollout
+  (`canary_failed` / `canary_timeout`) also sends one scrubbed Sentry warning
+  fingerprinted `machine-updates / canary-stopped / <outcome>`, with the
+  outcome and the untouched-machine count as tags; never a machine name,
+  version, path or reason.
 - `brain_kickstart_restart` (`mode: "automatic"`, `desktop`): `completed`
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
@@ -520,8 +528,14 @@ account (so retries dedupe):
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
   `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
   one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
-  it moved a pin. One event per action, key and minute; never versions in free
-  text, URLs, emails or notes.
+  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  auto_brake`) when the Traffic Cop auto-brake revokes a version on one
+  platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
+  staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event
+  per action, key and minute; never versions in free text, URLs, emails or
+  notes. The auto-brake is also a Sentry warning
+  (`updates.auto_brake_triggered`: track, platform, version, failing and total
+  machine and account counts) and auto-promotion a log line (`updates.auto_promoted`).
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).

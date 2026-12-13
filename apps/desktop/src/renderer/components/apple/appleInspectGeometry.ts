@@ -257,7 +257,7 @@ function shellQuote(value: string): string {
 }
 
 /**
- * Strongest `ade apple tap-element` query for this element.
+ * Strongest `daex apple tap-element` query for this element.
  *
  * Default shape is `--ref <tier><value>`. When the tier is `pos:` (or a better
  * query exists — identifier, then label), the command uses `--identifier` /

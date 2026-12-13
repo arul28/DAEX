@@ -114,26 +114,42 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     failed: Number(match[3]),
   }));
   if (!lines.length) return null;
-  // The line printed after the run-wide suite's own "passed/failed at" line,
-  // else the largest.
-  const runIndex = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].pop()?.index;
-  const line = (runIndex !== undefined ? lines.find((entry) => entry.index > runIndex) : undefined)
-    ?? lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
+  // The line printed after each run-wide suite's own "passed/failed at" line,
+  // added up over the run's test bundles (each prints its own), else the
+  // largest. The last one alone read a passing run whose last bundle was
+  // empty as "no test ran".
+  const runIndexes = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].map((match) => match.index ?? 0);
+  const runLines = runIndexes
+    .map((runIndex, at) => lines.find((entry) => entry.index > runIndex && (at + 1 >= runIndexes.length || entry.index < runIndexes[at + 1]!)))
+    .filter((entry): entry is (typeof lines)[number] => Boolean(entry));
   // "M failures" counts failed assertions: one test with two failing asserts
   // adds two. Take off each failed case's assertions past its first. A failure
-  // with no case line or no assertion line (a crash) keeps its count.
-  const assertionsByCase = new Map<string, number>();
-  for (const match of output.matchAll(/: error: (-\[[^\]]+\]) :/g)) {
-    assertionsByCase.set(match[1]!, (assertionsByCase.get(match[1]!) ?? 0) + 1);
-  }
-  const failedCases = new Set([...output.matchAll(/Test Case '([^']+)' failed \(/g)].map((match) => match[1]!));
-  let repeatedAssertions = 0;
-  for (const testCase of failedCases) repeatedAssertions += Math.max(0, (assertionsByCase.get(testCase) ?? 1) - 1);
-  return {
-    executed: line.executed,
-    failed: Math.max(failedCases.size, line.failed - repeatedAssertions),
-    skipped: line.skipped,
+  // with no case line or no assertion line (a crash) keeps its count. Done per
+  // bundle (the log up to its run line): one test failing in two bundles is
+  // two failures, not one.
+  const failedIn = (segment: string, reported: number): number => {
+    const assertionsByCase = new Map<string, number>();
+    for (const match of segment.matchAll(/: error: (-\[[^\]]+\]) :/g)) {
+      assertionsByCase.set(match[1]!, (assertionsByCase.get(match[1]!) ?? 0) + 1);
+    }
+    const failedCases = new Set([...segment.matchAll(/Test Case '([^']+)' failed \(/g)].map((match) => match[1]!));
+    let repeatedAssertions = 0;
+    for (const testCase of failedCases) repeatedAssertions += Math.max(0, (assertionsByCase.get(testCase) ?? 1) - 1);
+    return Math.max(failedCases.size, reported - repeatedAssertions);
   };
+  if (!runLines.length) {
+    const largest = lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
+    return { executed: largest.executed, failed: failedIn(output, largest.failed), skipped: largest.skipped };
+  }
+  let from = 0;
+  const total = { executed: 0, failed: 0, skipped: 0 };
+  for (const entry of runLines) {
+    total.executed += entry.executed;
+    total.skipped += entry.skipped;
+    total.failed += failedIn(output.slice(from, entry.index), entry.failed);
+    from = entry.index + 1;
+  }
+  return total;
 }
 
 const MAX_FAILURES = 200;
@@ -229,6 +245,53 @@ function swiftTestingTotal(output: string): { executed: number; failed: number; 
   };
 }
 
+/**
+ * Why a run did not pass, or null when it did. A zero exit with no test run
+ * is a failure too: `-only-testing` that names nothing in the scheme runs
+ * zero tests on some Xcode versions and exits 0, which read as "Tests passed".
+ * `--only` takes `Target/Class/test` (`MyAppTests/LoginTests/testValid`), the
+ * form the failure list prints.
+ */
+export function testRunFailureReason(output: string, run: {
+  exitCode: number | null;
+  timedOut: boolean;
+  timeoutMs: number;
+  testsExecuted: number | null;
+  testsFailed: number | null;
+  buildOnly: boolean;
+  onlyTesting: readonly string[];
+}): string | null {
+  if (run.timedOut) return `xcodebuild timed out after ${Math.round(run.timeoutMs / 60_000)} min.`;
+  const only = run.onlyTesting.map((id) => id.trim()).filter(Boolean);
+  const onlyHint = only.length
+    ? ` --only ${only.join(",")} matched no test in the scheme; it takes Target/Class/test (for example MyAppTests/LoginTests/testValid).`
+    : "";
+  if (run.exitCode !== 0) {
+    if ((run.testsFailed ?? 0) > 0) return `${run.testsFailed} test${run.testsFailed === 1 ? "" : "s"} failed.`;
+    // xcodebuild's own `xcodebuild: error: …` first (a bad scheme or
+    // -only-testing target), then a compiler or linker `error:`.
+    const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const own = lines.find((line) => /^xcodebuild: error:/i.test(line));
+    const compile = lines.find((line) => /(?:^|\s|:)error: /.test(line) && !/^Test Case/.test(line));
+    const line = own ?? compile ?? null;
+    if (line) return line.replace(/^xcodebuild: error:\s*/i, "");
+    if ((run.testsExecuted ?? 0) > 0) return "The test run failed after its tests ran; the log has the details.";
+    return `xcodebuild exited ${run.exitCode ?? "without a code"} before any test ran; the log has the details.${onlyHint}`;
+  }
+  // A run that said it ran zero fails. Unknown totals (no summary line) pass
+  // only when nothing was filtered: an `--only` run with no evidence that a
+  // test ran is not a pass, and neither is a log that could not be read.
+  if (!run.buildOnly && run.testsExecuted === 0) {
+    return `No test ran.${onlyHint || " The scheme has no test target that runs on this device."}`;
+  }
+  if (!run.buildOnly && run.testsExecuted === null && (!output.trim() || only.length)) {
+    return !output.trim()
+      ? "The test log could not be read, so nothing confirms a test ran."
+      : `xcodebuild printed no test totals, so nothing confirms --only ${only.join(",")} ran a test.`;
+  }
+  return null;
+}
+
 /** Keep the newest `keep` entries of a cache directory, delete the rest. Best effort. */
 async function pruneCacheEntries(directory: string, keep: number): Promise<void> {
   const entries = await fs.promises.readdir(directory).catch(() => [] as string[]);
@@ -312,8 +375,19 @@ export async function runXcodebuildTests(input: {
     }
   }
   const output = await fs.promises.readFile(logPath, "utf8").catch(() => "");
+  const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs });
+  const reason = testRunFailureReason(output, {
+    exitCode,
+    timedOut,
+    timeoutMs,
+    testsExecuted: summary.testsExecuted,
+    testsFailed: summary.testsFailed,
+    buildOnly: input.testArgs.buildOnly === true,
+    onlyTesting: input.testArgs.onlyTesting ?? [],
+  });
   return {
-    passed: exitCode === 0 && !timedOut,
+    passed: reason === null,
+    reason,
     exitCode,
     timedOut,
     deviceUdid: input.device.udid,
@@ -323,7 +397,7 @@ export async function runXcodebuildTests(input: {
     derivedDataPath: input.derivedDataPath,
     resultBundlePath: fs.existsSync(resultBundlePath) ? resultBundlePath : null,
     logPath,
-    ...summarizeXcodebuildTestLog(output, { timedOut, timeoutMs }),
+    ...summary,
     durationMs: Date.now() - startedAt,
   };
 }

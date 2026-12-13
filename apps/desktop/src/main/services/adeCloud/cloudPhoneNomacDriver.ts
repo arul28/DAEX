@@ -242,7 +242,7 @@ function readOf(answer: NomacAnswer): CloudPhoneRead {
 
 /**
  * NoMac's hints name its own tools ("use ui_look with screenshot"), which an
- * agent here cannot call: each becomes the `ade apple` command that does it.
+ * agent here cannot call: each becomes the `daex apple` command that does it.
  * Most specific first.
  */
 const NOMAC_TOOL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -1186,7 +1186,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return answer;
       }
       // This phone's launch of an installed app takes launch arguments and no env values: said, never dropped quietly.
-      // Its build sets them, and every later launch of the app keeps them (`ade apple launch --env`).
+      // Its build sets them, and every later launch of the app keeps them (`daex apple launch --env`).
       if (input.env) {
         return textAnswer(`This cloud iPhone sets env values with a build: ${BRAND.CLI} apple launch --env KEY=VALUE builds and starts the app with them, and its later launches keep them. A launch of an installed app takes launch arguments (after --).`, true);
       }

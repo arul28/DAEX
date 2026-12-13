@@ -51,6 +51,14 @@ unanswered: ask the person in the chat before planning again.
 Use `--json` to inspect `target.appRoot`, `facts` and each option’s `steps`.
 Use `--path apps/mobile` to select one app or `--project-root <dir>` to discover
 apps below a folder. Check the returned root, especially in a chat lane.
+The person's own app folder outside the project (`/tmp/x/my-app`,
+`$env:TEMP\my-app`) works: run the plan from that folder, or pass
+`--project-root <its absolute path>`; its steps carry the same
+`--project-root`. Such a plan offers only this Mac's simulator (preview,
+test, launch); sharing, a phone, a release or another machine need the
+folder opened as its own project (`daex projects add <folder>`). Another lane's worktree, the primary checkout and another
+DAEX project are refused in one line that names your lane's folder. `--json`
+and `--text` are one or the other.
 Run the chosen argv in order, replacing argv[0] (`daex`) with
 `"$DAEX_CLI_PATH"`. Keep its lane, workspace and machine flags. Planning runs
 here. A one-time destination needs no `devices use`, which changes later calls.
@@ -93,7 +101,8 @@ on a Mac or the Cloud iPhone).
   when already installed; use `apple apps --text` only when choosing among
   multiple targets.
 - **Tests:** `"$DAEX_CLI_PATH" apple test --scheme <scheme> --text` (add
-  `--only Suite/Test` to filter; see `references/tests.md`). A passing unit test
+  `--only Target/Class/test` to filter, e.g. `MyAppTests/LoginTests/testValid`;
+  see `references/tests.md`). A failed run, or one where no test ran, exits 1. A passing unit test
   never substitutes for simulator visual proof when visual proof was requested.
 - **One device per lane:** `"$DAEX_CLI_PATH" apple start --text` creates or
   boots the lane's own simulator without asking. Never create simulators with
@@ -180,6 +189,7 @@ Mac simulator examples
 ```bash
 "$DAEX_CLI_PATH" apple screenshot --out shot.png --text       # files proof + prints cite:
 "$DAEX_CLI_PATH" apple screenshot --no-proof --out /abs/tmp.png --text  # scratch only
+"$DAEX_CLI_PATH" proof attach /abs/tmp.png --caption "Home" --text      # file that scratch shot as proof
 "$DAEX_CLI_PATH" apple frame --out shot.png --text            # fast decoded frame while streaming
 "$DAEX_CLI_PATH" apple proof --caption "Home screen" --text
 "$DAEX_CLI_PATH" apple record-start --overlays on --label "flow" --text

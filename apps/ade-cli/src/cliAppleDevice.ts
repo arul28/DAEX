@@ -157,17 +157,24 @@ export function formatApplePhysicalDevicesText(value: unknown): string {
       : "No paired physical iPhones found. Connect an iPhone via USB (or pair over Wi-Fi in Xcode), unlock it, and tap 'Trust This Computer'.";
   }
   const lines = [`Physical Apple devices (${devices.length}):`];
-  for (const d of devices) {
-    const udid = String(d.udid ?? "");
-    const star = preferredUdid && udid.toLowerCase() === preferredUdid.toLowerCase() ? " (default)" : "";
-    const conn = d.connectionType === "localNetwork" ? "Wi-Fi" : d.connectionType === "wired" ? "USB" : "unknown";
-    const osText = d.osVersion ? `${String(d.platform ?? "iOS")} ${String(d.osVersion)}` : String(d.platform ?? "iOS");
-    const status = typeof d.readinessMessage === "string" && d.readinessMessage
-      ? ` — ${d.readinessMessage}`
-      : ` — ${String(d.readiness ?? "ready")}`;
-    lines.push(`  • ${String(d.name ?? udid)}${star} [${udid}] (${osText}, ${conn})${status}`);
-  }
+  for (const d of devices) lines.push(physicalDeviceLine(d, preferredUdid));
   return lines.join("\n");
+}
+
+/**
+ * One phone, as `apple devices --physical` and `apple run` both list it: its
+ * link and whether it can take a build now. `apple run` printed "(USB)" for a
+ * phone that list called not reachable.
+ */
+function physicalDeviceLine(d: Record<string, unknown>, preferredUdid: string | null): string {
+  const udid = String(d.udid ?? "");
+  const star = preferredUdid && udid.toLowerCase() === preferredUdid.toLowerCase() ? " (default)" : "";
+  const conn = d.connectionType === "localNetwork" ? "Wi-Fi" : d.connectionType === "wired" ? "USB" : "unknown";
+  const osText = d.osVersion ? `${String(d.platform ?? "iOS")} ${String(d.osVersion)}` : String(d.platform ?? "iOS");
+  const status = typeof d.readinessMessage === "string" && d.readinessMessage
+    ? ` — ${d.readinessMessage}`
+    : ` — ${String(d.readiness ?? "ready")}`;
+  return `  • ${String(d.name ?? udid)}${star} [${udid}] (${osText}, ${conn})${status}`;
 }
 
 export function formatApplePhysicalRunText(value: unknown): string {
@@ -181,9 +188,7 @@ export function formatApplePhysicalRunText(value: unknown): string {
   const candidates = Array.isArray(rec.candidates) ? rec.candidates.map(asRecord).filter((c): c is Record<string, unknown> => Boolean(c)) : [];
   if (candidates.length > 0) {
     lines.push("Attached / paired iPhones:");
-    for (const c of candidates) {
-      lines.push(`  • ${String(c.name ?? c.udid)} [${String(c.udid ?? "")}] (${c.connectionType === "localNetwork" ? "Wi-Fi" : "USB"})`);
-    }
+    for (const c of candidates) lines.push(physicalDeviceLine(c, null));
   }
   return lines.join("\n") || JSON.stringify(value, null, 2);
 }

@@ -34,6 +34,14 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - The starter sets `ios.bundleIdentifier` (`com.example.<name>`;
   `--bundle-id-prefix` changes the prefix). Existing files stay as they are.
 - New Project in the DAEX app stays an empty folder. Make the app from chat.
+- A starter outside the project (`/tmp/x/my-app`) previews on your lane's
+  simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
+  A fresh starter has no `node_modules`, so the first preview needs
+  `--install` (the plan adds it). A folder outside the lane runs only on this
+  Mac's simulator; to share it, release it or use another machine, open it as
+  its own project (`daex projects add <folder>`).
+- `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
+  `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 
 ## Run it: Expo Go with Fast Refresh
 

@@ -1804,6 +1804,8 @@ Expo: preview on the lane's simulator (also: daex expo preview)
 
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
+    --project-root <dir>   An app folder of the person's own outside the project (an agent on this
+                           computer; never another lane or DAEX project). Runs on the lane's simulator.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.
@@ -1811,7 +1813,10 @@ Expo: preview on the lane's simulator (also: daex expo preview)
     --open-drawer          Show the device to the user.
     --force                Take the simulator over from another chat.
 
-  Errors name their code: not_expo, several_expo_apps, deps_missing,
+  An unknown flag or a stray word stops the command (exit 2) with a
+  did-you-mean; nothing runs.
+
+  Errors name their code: not_expo, several_expo_apps, path_missing, deps_missing,
   expo_go_unavailable (Expo Go has no build for this SDK: use --build),
   needs_bundle_id (add expo.ios.bundleIdentifier to app.json), needs_cocoapods,
   build_failed (the answer names the full log).

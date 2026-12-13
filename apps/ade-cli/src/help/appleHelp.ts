@@ -23,14 +23,19 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
     --path <dir>           Target a specific app in the workspace.
-    --project-root <dir>   Discover apps in this folder.
+    --project-root <dir>   Discover apps in this folder: in the lane, or the person's own app folder
+                           outside the project (never another lane or DAEX project). Its steps name it too.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
     --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
+    --json | --text        One or the other, not both.
 
   No answer within the wait prints "No answer yet" and exits 3: nothing ran
   and the card stays open for 30 minutes. Run the same command again to read
   the person's answer. Every option that spends credits asks each time.
+
+  Run from an app folder outside the lane, the plan uses that folder; from a
+  folder it may not use, it plans the lane and says which folder it used.
 `,
   run: `${ADE_BANNER}
   Install a development build on your iPhone with Xcode and devicectl.
@@ -1018,7 +1023,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   project that keeps it), which ${BRAND.NAME}
   deletes with the lane. Parallel testing is off, and one test run goes at a
   time on this Mac (APPLE_TEST_RUN_BUSY). A failing test is a result, not an
-  error: the output says passed: false with the failures and the log path.
+  error: the output says passed: false with the failures, the log path and
+  the reason (xcodebuild's own error line), and the command exits 1. A run
+  where no test ran (an --only that matched nothing) fails the same way.
   Use this instead of running xcodebuild or "simctl create" by hand. Alias: tests.
 
   --text prints the counts (XCTest and Swift Testing added together), each
@@ -1036,7 +1043,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --scheme <name>               Scheme to test.
     --project, --workspace <path> .xcodeproj or .xcworkspace, relative to the build root.
     --test-plan <name>            Test plan.
-    --only, --only-testing <ids>  Comma-separated -only-testing identifiers.
+    --only, --only-testing <ids>  Comma-separated Target/Class/test identifiers (-only-testing).
     --skip, --skip-testing <ids>  Comma-separated -skip-testing identifiers.
     --build-only                  build-for-testing, no run.
     --timeout-ms <n>              Default 30 minutes, at most 2 hours.
@@ -1554,10 +1561,14 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
   uploads source and requires the default ASC key on a paid plan. Cloud
-  accepts no --dry-run or --export-only. On a Mac, --team selects an ASC
-  issuer. In cloud, --team is an alias for the Developer team ID.
-  --machine cloud takes only --path, --scheme, --configuration, --xcode,
-  --bundle-id, --team-id | --team, --build-number, --clean and --testflight.
+  accepts no --export-only. In cloud, --dry-run checks App Store Connect,
+  the team, the app, its bundle ID and the build number here, and builds and
+  sends nothing (a Mac dry run also reads the signing settings). On a Mac,
+  --team selects an ASC issuer. In cloud, --team is an alias for the
+  Developer team ID. --machine cloud takes only --path, --scheme,
+  --configuration, --xcode, --bundle-id, --team-id | --team, --build-number,
+  --clean, --dry-run and --testflight. Flags are checked before anything
+  else, on every OS.
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
@@ -1598,6 +1609,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
+    --project-root <dir>   An app folder of the person's own outside the project (an agent on this
+                           computer; never another lane or DAEX project). Runs on the lane's simulator.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.
@@ -1605,7 +1618,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --open-drawer          Show the device to the user.
     --force                Take the simulator over from another chat.
 
-  Errors name their code: not_expo, several_expo_apps, deps_missing,
+  An unknown flag or a stray word stops the command (exit 2) with a
+  did-you-mean; nothing runs.
+
+  Errors name their code: not_expo, several_expo_apps, path_missing, deps_missing,
   expo_go_unavailable (Expo Go has no build for this SDK: use --build),
   needs_bundle_id (add expo.ios.bundleIdentifier to app.json), needs_cocoapods,
   build_failed (the answer names the full log).
