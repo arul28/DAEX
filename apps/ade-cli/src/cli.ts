@@ -343,7 +343,7 @@ import {
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
-import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
+import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { findEnclosingDaexProject } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -19004,8 +19004,8 @@ function assertStrictAppleVerbArgs(
   args: readonly string[],
   spec: StrictFlagSpec,
   positional: "one" | "none",
-): void {
-  parseStrictFlags(command, args, spec, {
+): StrictFlagResult {
+  return parseStrictFlags(command, args, spec, {
     createUsageError: (message) => new CliUsageError(message),
     positional,
     helpTopic,
@@ -19215,7 +19215,10 @@ function buildIosSimulatorPlan(
   if (sub === "expo" || sub === "expo-preview") {
     // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install] [--phone]`:
     // the lane's Expo app on its simulator, in Expo Go when it can run there.
-    assertStrictAppleVerbArgs("expo preview", "expo", args, {
+    // The strict parse is the reading: a repeated flag or a second folder is
+    // never left over for a positional reader to take (`--port 1 --port 1`
+    // made the second `1` the app's folder).
+    const strict = assertStrictAppleVerbArgs("expo preview", "expo", args, {
       values: {
         ...GENERIC_OBJECT_ARG_FLAGS,
         "--path": "path", "--app-dir": "path", "--port": "port", "--device": "device", "--udid": "device",
@@ -19227,35 +19230,53 @@ function buildIosSimulatorPlan(
         "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
       },
     }, "one");
-    const expoGo = readFlag(args, ["--expo-go"]);
-    const build = readFlag(args, ["--build", "--dev-build"]);
+    if (strict.values.path && strict.positional) {
+      throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+    }
+    const appFolder = strict.values.path ?? strict.positional;
+    const expoGo = strict.flags.expoGo === true;
+    const build = strict.flags.build === true;
     if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
-    const phone = readFlag(args, ["--phone", "--physical", "--on-phone"]);
+    const phone = strict.flags.phone === true;
     if (phone && process.platform !== "darwin" && !targetMachine) {
-      if (build || readFlag(args, ["--install"])) {
+      if (build || strict.flags.install) {
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
       }
-      return buildIosSimulatorPlan(["expo-tunnel-start", ...(laneId ? ["--lane", laneId] : []), ...args], globalProjectRoot);
+      if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      return buildIosSimulatorPlan([
+        "expo-tunnel-start",
+        ...(laneId ? ["--lane", laneId] : []),
+        ...(appFolder ? ["--path", appFolder] : []),
+        ...(strict.values.port ? ["--port", strict.values.port] : []),
+        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+      ], globalProjectRoot);
     }
-    const port = readNumberOption(args, ["--port"]);
+    const port = strict.values.port ? Number(strict.values.port) : null;
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
     return {
       kind: "execute",
       label: "Expo preview",
       formatter: "expo-preview" as const,
+      // `--phone` asked for a phone link: one that was not published is a failure, not a quiet note.
+      ...(phone ? {
+        exitCodeFromResult: (result: unknown) => {
+          const value = unwrapActionEnvelope(result) as { phonePreview?: { ready?: unknown } } | null;
+          return value?.phonePreview?.ready === false ? 1 : 0;
+        },
+      } : {}),
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
       steps: [
         iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
-          deviceUdid: readIosSimulatorDevice(args),
+          deviceUdid: strict.values.device ?? null,
           ...rootArgs(),
           chatSessionId: claimArgs.chatSessionId,
           // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
-          path: (readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args))?.split(path.sep).join("/") ?? null,
+          path: appFolder?.split(path.sep).join("/") ?? null,
           mode: expoGo ? "expo-go" : build ? "build" : "auto",
           ...(port != null ? { port } : {}),
-          ...(readFlag(args, ["--install"]) ? { install: true } : {}),
-          ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
-          ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+          ...(strict.flags.install ? { install: true } : {}),
+          ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
+          ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
           ...(phone ? { physicalPreview: true } : {}),
         })),
@@ -19366,12 +19387,13 @@ function buildIosSimulatorPlan(
     const template = readValue(args, ["--template", "-t"]) ?? "swiftui";
     const name = readValue(args, ["--name"]);
     const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    // The root first: its value must never be read as the new folder.
+    const roots = rootArgs();
     const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
     // Relative to where the command runs, as any shell path is. Inside the
     // root the service resolves against (the one sent here, else the
     // workspace), it travels relative to that root, so on another machine
     // (`--machine`) it lands in that machine's copy, not at this path.
-    const roots = rootArgs();
     const absoluteTarget = path.resolve(targetDir);
     // With only a lane sent, its worktree is known here only from the workspace env.
     const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
@@ -20333,7 +20355,9 @@ function buildIosSimulatorPlan(
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
     const targetId = readValue(args, ["--target"]);
     const scheme = readValue(args, ["--scheme"]);
-    const projectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    // `/` on the wire, as for the starter: a Mac reads `apps\\ios\\X.xcodeproj` as one name.
+    const rawProjectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    const projectPath = rawProjectPath && !path.isAbsolute(rawProjectPath) ? rawProjectPath.split(path.sep).join("/") : rawProjectPath;
     const testPlan = readValue(args, ["--test-plan"]);
     const onlyTesting = readList(["--only", "--only-testing"]);
     const skipTesting = readList(["--skip", "--skip-testing"]);
@@ -20366,6 +20390,14 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "release") {
+    // A folder of this computer never reaches another Mac's release: it signed
+    // that Mac's copy of this checkout instead. Refused, not dropped.
+    if (targetMachine && args.some((token) => /^--(?:project-root|root)(?:=|$)/.test(token))) {
+      throw new CliUsageError(
+        `apple release --machine "${targetMachine}": --project-root names a folder on this computer, which the other Mac doesn't have. `
+          + "Run it from that folder's own project, or pass --path <app folder inside this project>.",
+      );
+    }
     // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
     const scopedRoot = rootArgs();
     // Flags first, on every OS: `--dryrun` or `--build-number` with no value is
@@ -49925,7 +49957,13 @@ async function runCli(
 ): Promise<{ output: string; exitCode: number }> {
   const typed = appleAppFolderRoot(parseCliArgs(argv));
   const showHere = deviceShowCommandHere(typed.command);
-  const planHere = isApplePlanCommand(typed.command);
+  // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
+  let planHere: boolean;
+  try {
+    planHere = isApplePlanCommand(typed.command);
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
   if (planHere && typed.options.outputConflict) {
     throw new CliUsageError(`apple plan: pass --json or --text, not both. Run \`${BRAND.CLI} help apple plan\` for its flags.`);
   }

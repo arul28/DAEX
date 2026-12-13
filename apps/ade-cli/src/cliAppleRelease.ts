@@ -5,6 +5,7 @@ import { APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE } from "../../desktop/src/main/serv
 import { normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/appStoreConnect";
 import { parseStrictFlags } from "./cliStrictFlags";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
+import { CLOUD_BUILD_CONFIGURATION, CLOUD_XCODE_VERSION } from "../../desktop/src/shared/cloudPhone";
 
 /**
  * CLI argument parsing, platform gating, and text formatting for
@@ -288,26 +289,40 @@ export function cloudReleaseDryRunResult(input: {
   bundleIdFlag: string | null;
   teamIdFlag: string | null;
   buildNumberFlag?: string | null;
+  configurationFlag?: string | null;
+  xcodeFlag?: string | null;
 }): Record<string, unknown> {
   const checks: CloudReleaseCheck[] = [];
   // The same rules the brain and the server apply to a real cloud release (`CLOUD_RELEASE_ARGS`).
   const rule = (field: keyof typeof CLOUD_RELEASE_ARGS, value: string | null): string | null =>
     value && !CLOUD_RELEASE_ARGS[field].pattern.test(value) ? CLOUD_RELEASE_ARGS[field].words : null;
   const app = input.app;
-  checks.push(app && app.stack !== "other"
-    ? { label: "App", status: "pass", detail: `${app.root ?? "?"} (${app.stack})` }
-    : { label: "App", status: "fail", detail: "No iOS or Expo app here. Pass --path <app folder>." });
+  checks.push(!app || app.stack === "other"
+    ? { label: "App", status: "fail", detail: "No iOS or Expo app here. Pass --path <app folder>." }
+    : app.stack === "monorepo-multi-target"
+      ? { label: "App", status: "fail", detail: `${app.root ?? "This folder"} holds several apps. Pass --path <app folder>.` }
+      : { label: "App", status: "pass", detail: `${app.root ?? "?"} (${app.stack})` });
   const bundleId = input.bundleIdFlag ?? app?.bundleIdentifier ?? null;
   const badBundleId = rule("bundleId", bundleId);
+  // The cloud build checks the app's own bundle ID against the one asked for.
+  const mismatched = input.bundleIdFlag && app?.bundleIdentifier && input.bundleIdFlag !== app.bundleIdentifier;
   checks.push(!bundleId
     ? { label: "Bundle ID", status: "fail", detail: "None found. Set ios.bundleIdentifier (Expo) or PRODUCT_BUNDLE_IDENTIFIER, or pass --bundle-id." }
     : badBundleId
       ? { label: "Bundle ID", status: "fail", detail: `${bundleId}: ${badBundleId}` }
-      : { label: "Bundle ID", status: "pass", detail: bundleId });
+      : mismatched
+        ? { label: "Bundle ID", status: "fail", detail: `The app's bundle ID is ${app!.bundleIdentifier}, not ${input.bundleIdFlag}.` }
+        : { label: "Bundle ID", status: "pass", detail: bundleId });
+  if (input.configurationFlag && !CLOUD_BUILD_CONFIGURATION.test(input.configurationFlag)) {
+    checks.push({ label: "Configuration", status: "fail", detail: `${input.configurationFlag}: a build configuration's name (Debug, Release, or the project's own): letters, digits, _ or -.` });
+  }
+  if (input.xcodeFlag && !CLOUD_XCODE_VERSION.test(input.xcodeFlag)) {
+    checks.push({ label: "Xcode", status: "fail", detail: `${input.xcodeFlag}: an Xcode version like 27.2.` });
+  }
   const buildNumber = input.buildNumberFlag ?? null;
   const badBuildNumber = rule("buildNumber", buildNumber);
   checks.push(!buildNumber
-    ? { label: "Build number", status: "skip", detail: "the project's own (pass --build-number to set it)" }
+    ? { label: "Build number", status: "skip", detail: "set by the cloud build (pass --build-number to choose it)" }
     : badBuildNumber
       ? { label: "Build number", status: "fail", detail: `${buildNumber}: ${badBuildNumber}` }
       : { label: "Build number", status: "pass", detail: buildNumber });
@@ -331,7 +346,7 @@ export function cloudReleaseDryRunResult(input: {
     appName: app?.root ? path.basename(app.root) : null,
     bundleId,
     checks,
-    warnings: ["Signing settings and the archive are checked only by a real build (or a Mac dry run: --machine \"<Mac>\")."],
+    warnings: ["Signing is checked only by a real build; a Mac dry run (--machine \"<Mac>\") also reads the project's signing settings."],
     nextSteps: ok
       ? [`${BRAND.CLI} apple release --machine cloud (builds, signs and uploads to App Store Connect)`]
       : ["Fix the failed checks above, then run the dry run again."],

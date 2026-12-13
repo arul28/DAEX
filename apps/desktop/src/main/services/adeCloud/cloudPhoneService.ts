@@ -64,8 +64,7 @@ import {
   cloudPhoneActionAbility,
   cloudPhoneControlAbility,
   isCloudPhoneDevice,
-  type CloudPhoneStatusView,
-} from "../../../shared/cloudPhone";
+  type CloudPhoneStatusView, CLOUD_BUILD_CONFIGURATION, CLOUD_XCODE_VERSION } from "../../../shared/cloudPhone";
 import type { ComputerUseArtifactIngestionRequest } from "../../../shared/types";
 import { readArtifactId } from "../ios/recording/simRecordingService";
 import { pngLooksBlank } from "./cloudPhoneBlankFrame";
@@ -179,7 +178,6 @@ const STOPPED_REASONS: ReadonlySet<string> = new Set(["stopped", "time_limit", "
 /** How many recent phones the brain remembers in each of its per-phone sets. */
 const RECENT_PHONES_LIMIT = 50;
 /** A build configuration's name as a build may carry it: no spaces or shell characters. */
-const CLOUD_BUILD_CONFIGURATION = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
 
 /** How long an agent's phone stays up after its turn ends with nobody at its controls (a chained turn keeps it). */
 const AGENT_TURN_END_STOP_MS = 30_000;
@@ -1830,7 +1828,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** An Xcode version to build with (`27.1`): the server says which it has. */
   const xcodeArg = (value: unknown): string | undefined => {
     const version = textArg(value, "xcode", 10);
-    if (version && !/^\d{2}\.\d$/.test(version)) throw new CloudPhoneError("xcode is a version like 27.2.", "bad_request");
+    if (version && !CLOUD_XCODE_VERSION.test(version)) throw new CloudPhoneError("xcode is a version like 27.2.", "bad_request");
     return version;
   };
 

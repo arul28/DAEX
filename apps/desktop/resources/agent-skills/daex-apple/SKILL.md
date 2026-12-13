@@ -44,7 +44,9 @@ apps below a folder. Check the returned root, especially in a chat lane.
 The person's own app folder outside the project (`/tmp/x/my-app`,
 `$env:TEMP\my-app`) works: run the plan from that folder, or pass
 `--project-root <its absolute path>`; its steps carry the same
-`--project-root`. Another lane's worktree, the primary checkout and another
+`--project-root`. Such a plan offers only this Mac's simulator (preview,
+test, launch); sharing, a phone, a release or another machine need the
+folder opened as its own project (`daex projects add <folder>`). Another lane's worktree, the primary checkout and another
 DAEX project are refused in one line that names your lane's folder. `--json`
 and `--text` are one or the other.
 Run the chosen argv in order, replacing argv[0] (`daex`) with

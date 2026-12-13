@@ -1547,7 +1547,16 @@ async function resolveOutsidePlanRoot(input: {
     const folder = await check(candidate, "read");
     if (!folder.repoTop || folder.repoTop === folder.path) return { path: folder.path, subpath: null };
     const top = await check(folder.repoTop, "write");
-    return { path: top.path, subpath: path.relative(top.path, folder.path).split(path.sep).join("/") };
+    let subpath = path.relative(top.path, folder.path).split(path.sep).join("/");
+    // A folder that holds apps (`apps/`) rather than being one: the one app inside it.
+    const here = await detectAppleAppFact({ rootPath: top.path, explicitSubpath: subpath, introspectDynamicConfig: input.introspectDynamicConfig }).catch(() => null);
+    if (here?.stack === "other") {
+      const inside = await detectAppleAppFact({ rootPath: folder.path, explicitSubpath: null, introspectDynamicConfig: input.introspectDynamicConfig }).catch(() => null);
+      if (inside?.root && inside.stack !== "other" && inside.stack !== "monorepo-multi-target") {
+        subpath = path.relative(top.path, inside.root).split(path.sep).join("/") || subpath;
+      }
+    }
+    return { path: top.path, subpath };
   };
   const explicit = input.projectRoot?.trim() || null;
   if (explicit) {
@@ -1589,33 +1598,53 @@ async function resolveOutsidePlanRoot(input: {
 }
 
 /**
- * The plan of a folder outside the lane: this Mac's steps name it with
- * `--project-root`. A step on another machine (a peer Mac, a cloud Mac, the
- * cloud iPhone) already names it as its `--workspace-root`, and that machine
- * gets its code through git, so it says what that needs. A release signs
- * only its lane's checkout and refuses the folder, so it says that too.
+ * The plan of a folder outside the lane: only this Mac's simulator routes
+ * (preview, test, launch), each naming the folder with `--project-root`.
+ *
+ * Every other route reads code from somewhere else and would run the wrong
+ * app: another machine (a peer Mac, a cloud Mac, the cloud iPhone) picks its
+ * project and code from this lane; AppDrop, a release and a run on the
+ * person's iPhone sign or share the lane's checkout. Those are left out, and
+ * with nothing left the plan blocks with the way to get them.
  */
 function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
-  const remoteCaveat = `Another machine gets ${root} through git: it must be a git checkout whose commit is pushed to origin.`;
-  const releaseCaveat = `A release signs this lane's checkout only, so it refuses ${root}: release that app from its own ${BRAND.NAME} project.`;
+  if (plan.mode === "block") return plan;
+  const thisMacOnly = (option: MobilePlanOption): boolean => option.steps.length > 0 && option.steps.every((step) => {
+    const [cli, family, verb] = step.argv;
+    if (cli !== "daex" || step.argv.includes("--machine") || step.argv.includes("--phone")) return false;
+    if (family === "expo") return verb === "preview";
+    return family === "apple" && (verb === "launch" || verb === "test");
+  });
+  const options = plan.options.filter(thisMacOnly).map((option) => ({
+    ...option,
+    steps: option.steps.map((step) => {
+      if (step.argv.includes("--project-root")) return step;
+      const at = step.argv.indexOf("--text");
+      const argv = [...step.argv];
+      argv.splice(at >= 0 ? at : argv.length, 0, "--project-root", root);
+      return { ...step, argv };
+    }),
+  }));
+  const elsewhere = `To share it, put it on a phone, release it or run it on another machine, open ${root} as its own ${BRAND.NAME} project (daex projects add ${root}) or move it into this lane.`;
+  if (options.length === 0) {
+    const message = `${root} is outside this lane, and a folder outside the lane runs only on this computer's own iOS simulator, which this ${plan.intent} plan has no route for here.`;
+    return {
+      ...plan, mode: "block", why: message, options: [], chosen: null, fallbackOptionId: "stop",
+      block: { code: "outside_folder_route", message, nextSteps: [elsewhere] },
+    };
+  }
+  const kept = new Set(options.map((option) => option.id));
+  // This Mac's simulator is free: one route left is the route; several are a choice.
+  const chosen = plan.chosen && kept.has(plan.chosen.optionId)
+    ? plan.chosen
+    : options.length === 1 ? { optionId: options[0]!.id, source: "auto" as const } : null;
   return {
     ...plan,
-    options: plan.options.map((option) => {
-      const remote = option.steps.some((step) => step.argv.includes("--machine"));
-      const releases = option.steps.some((step) => step.argv[1] === "apple" && step.argv[2] === "release");
-      return {
-        ...option,
-        caveats: [...option.caveats, ...(remote ? [remoteCaveat] : []), ...(releases && !remote ? [releaseCaveat] : [])],
-        steps: remote ? option.steps : option.steps.map((step) => {
-          const isAppleStep = step.argv[0] === "daex" && (step.argv[1] === "apple" || step.argv[1] === "expo");
-          if (!isAppleStep || step.argv.includes("--project-root")) return step;
-          const at = step.argv.indexOf("--text");
-          const argv = [...step.argv];
-          argv.splice(at >= 0 ? at : argv.length, 0, "--project-root", root);
-          return { ...step, argv };
-        }),
-      };
-    }),
+    options,
+    chosen,
+    fallbackOptionId: kept.has(plan.fallbackOptionId) ? plan.fallbackOptionId : "stop",
+    mode: chosen ? "auto" : "ask",
+    why: options.length < plan.options.length ? `${plan.why} ${elsewhere}`.trim() : plan.why,
   };
 }
 
@@ -1686,7 +1715,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ? null : appleWorkspacePath(workspace, rawArgs.cwd);
     const discoveryRoot = cwd ?? base;
     // A saved target app is a subfolder of the lane: never applied to a folder outside it.
-    const requested = rawArgs.path ?? outside.subpath ?? (rawArgs.projectRoot || outside.root || discoveryRoot !== effectiveRoot
+    // `--path` stays relative to the folder named (a repository subfolder planned from its top).
+    const requested = (rawArgs.path && outside.subpath ? path.posix.join(outside.subpath, rawArgs.path.replace(/\\/g, "/")) : null)
+      ?? rawArgs.path ?? outside.subpath ?? (rawArgs.projectRoot || outside.root || discoveryRoot !== effectiveRoot
       ? null : prefState.resolved.target_app?.value) ?? null;
     // A cwd is a discovery hint, not an explicit app. Scan its children
     // (e.g. apps/) and, from a source folder, find the nearest enclosing app.

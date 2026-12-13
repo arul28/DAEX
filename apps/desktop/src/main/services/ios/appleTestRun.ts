@@ -122,24 +122,34 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
   const runLines = runIndexes
     .map((runIndex, at) => lines.find((entry) => entry.index > runIndex && (at + 1 >= runIndexes.length || entry.index < runIndexes[at + 1]!)))
     .filter((entry): entry is (typeof lines)[number] => Boolean(entry));
-  const line = runLines.length
-    ? runLines.reduce((sum, entry) => ({ index: entry.index, executed: sum.executed + entry.executed, skipped: sum.skipped + entry.skipped, failed: sum.failed + entry.failed }))
-    : lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
   // "M failures" counts failed assertions: one test with two failing asserts
   // adds two. Take off each failed case's assertions past its first. A failure
-  // with no case line or no assertion line (a crash) keeps its count.
-  const assertionsByCase = new Map<string, number>();
-  for (const match of output.matchAll(/: error: (-\[[^\]]+\]) :/g)) {
-    assertionsByCase.set(match[1]!, (assertionsByCase.get(match[1]!) ?? 0) + 1);
-  }
-  const failedCases = new Set([...output.matchAll(/Test Case '([^']+)' failed \(/g)].map((match) => match[1]!));
-  let repeatedAssertions = 0;
-  for (const testCase of failedCases) repeatedAssertions += Math.max(0, (assertionsByCase.get(testCase) ?? 1) - 1);
-  return {
-    executed: line.executed,
-    failed: Math.max(failedCases.size, line.failed - repeatedAssertions),
-    skipped: line.skipped,
+  // with no case line or no assertion line (a crash) keeps its count. Done per
+  // bundle (the log up to its run line): one test failing in two bundles is
+  // two failures, not one.
+  const failedIn = (segment: string, reported: number): number => {
+    const assertionsByCase = new Map<string, number>();
+    for (const match of segment.matchAll(/: error: (-\[[^\]]+\]) :/g)) {
+      assertionsByCase.set(match[1]!, (assertionsByCase.get(match[1]!) ?? 0) + 1);
+    }
+    const failedCases = new Set([...segment.matchAll(/Test Case '([^']+)' failed \(/g)].map((match) => match[1]!));
+    let repeatedAssertions = 0;
+    for (const testCase of failedCases) repeatedAssertions += Math.max(0, (assertionsByCase.get(testCase) ?? 1) - 1);
+    return Math.max(failedCases.size, reported - repeatedAssertions);
   };
+  if (!runLines.length) {
+    const largest = lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
+    return { executed: largest.executed, failed: failedIn(output, largest.failed), skipped: largest.skipped };
+  }
+  let from = 0;
+  const total = { executed: 0, failed: 0, skipped: 0 };
+  for (const entry of runLines) {
+    total.executed += entry.executed;
+    total.skipped += entry.skipped;
+    total.failed += failedIn(output.slice(from, entry.index), entry.failed);
+    from = entry.index + 1;
+  }
+  return total;
 }
 
 const MAX_FAILURES = 200;
@@ -268,9 +278,16 @@ export function testRunFailureReason(output: string, run: {
     if ((run.testsExecuted ?? 0) > 0) return "The test run failed after its tests ran; the log has the details.";
     return `xcodebuild exited ${run.exitCode ?? "without a code"} before any test ran; the log has the details.${onlyHint}`;
   }
-  // Only a run that said it ran zero: unknown totals (no summary line) are not "none".
+  // A run that said it ran zero fails. Unknown totals (no summary line) pass
+  // only when nothing was filtered: an `--only` run with no evidence that a
+  // test ran is not a pass, and neither is a log that could not be read.
   if (!run.buildOnly && run.testsExecuted === 0) {
     return `No test ran.${onlyHint || " The scheme has no test target that runs on this device."}`;
+  }
+  if (!run.buildOnly && run.testsExecuted === null && (!output.trim() || only.length)) {
+    return !output.trim()
+      ? "The test log could not be read, so nothing confirms a test ran."
+      : `xcodebuild printed no test totals, so nothing confirms --only ${only.join(",")} ran a test.`;
   }
   return null;
 }

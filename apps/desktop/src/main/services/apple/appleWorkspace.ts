@@ -47,6 +47,9 @@ export async function applePlanWorkspace(
  */
 export type AppleGitRead = (cwd: string, gitArgs: string[]) => Promise<string | null | undefined>;
 
+/** Git in English, so its "not a git repository" reads the same on a localized install. */
+export const APPLE_GIT_ENV: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", LANGUAGE: "C" };
+
 /** Git's own "this folder is in no repository" (exit 128), as opposed to git failing to answer. */
 export function isNotAGitRepository(output: string): boolean {
   return /not a git repository/i.test(output);
@@ -94,7 +97,7 @@ export function findEnclosingDaexProject(dir: string): string | null {
 }
 
 const defaultGitRead: AppleGitRead = (cwd, gitArgs) => new Promise((resolve) => {
-  execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true }, (error, stdout, stderr) => {
+  execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true, env: APPLE_GIT_ENV }, (error, stdout, stderr) => {
     if (error) {
       resolve(isNotAGitRepository(`${String(stderr)} ${error.message}`) ? null : undefined);
       return;
@@ -141,7 +144,10 @@ export async function resolveAppleNamedFolder(input: {
   };
   // A network path is refused before any disk access: reading it can start an
   // SMB sign-in to another machine (`isForeignUncPath`).
-  if (/^[\\/]{2}/.test(requested)) refuse(`${requested} is a network path; copy the app to this computer's disk first.`);
+  // `\\?\C:\…` (Windows' long-path spelling of a local drive) is not one.
+  if (/^[\\/]{2}/.test(requested) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(requested)) {
+    refuse(`${requested} is a network path; copy the app to this computer's disk first.`);
+  }
   if (!path.isAbsolute(requested)) refuse(`${requested} is not an absolute folder path.`);
   let real: string;
   try {

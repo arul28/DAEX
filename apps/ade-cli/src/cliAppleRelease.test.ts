@@ -43,7 +43,10 @@ describe("cliAppleRelease routing and platform contracts", () => {
       "--export-only",
       "--dry-run",
     ]);
-    const plan = buildCliPlan(parsed.command, { ...parsed.options, machine: "Mac Studio" });
+    // A folder of this computer cannot reach a peer Mac's release (it signed that Mac's own copy instead): refused.
+    expect(() => buildCliPlan([...parsed.command], { ...parsed.options, machine: "Mac Studio" })).toThrow(/names a folder on this computer/);
+    const peer = parseCliArgs(["apple", "release", "--path", "apps/mobile", "--scheme", "Mobile", "--export-only", "--dry-run"]);
+    const plan = buildCliPlan(peer.command, { ...peer.options, machine: "Mac Studio" });
     expect(plan.kind).toBe("execute");
     if (plan.kind === "execute") {
       expect(plan.steps[0]?.params).toMatchObject({
@@ -52,7 +55,6 @@ describe("cliAppleRelease routing and platform contracts", () => {
           domain: "ios_simulator",
           action: "release",
           args: expect.objectContaining({
-            projectRoot: "/repo",
             path: "apps/mobile",
             scheme: "Mobile",
             exportOnly: true,

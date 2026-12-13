@@ -241,6 +241,9 @@ function expoPreviewCall(args: Args): Call {
   for (const option of ["--path", "--app-dir"] as const) {
     if (args.flags.has(option) && !flag(args, option)) throw new CliUsageError(`${option} needs an app folder.`);
   }
+  if ((flag(args, "--path") ?? flag(args, "--app-dir")) && args.words.length) {
+    throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
+  }
   return {
     action: "expoPreview",
     args: {
@@ -779,7 +782,7 @@ const SLOT_ACTIONS: ReadonlySet<string> = new Set([
 
 /** The flags each cloud `expo` verb takes: anything else is a usage error (exit 2) before a phone starts. */
 const CLOUD_EXPO_PREVIEW_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
-  values: { "--path": "path", "--app-dir": "path", "--port": "port", "--lane": "lane", "--slot": "slot", "--device": "device" },
+  values: { "--path": "path", "--app-dir": "path", "--port": "port", "--lane": "lane", "--slot": "slot" },
   // The phone and install flags are taken here and refused with their own reason by `expoPreviewCall`.
   booleans: {
     "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
@@ -982,6 +985,8 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
         bundleIdFlag: asString(call.args.bundleId),
         teamIdFlag: asString(call.args.team),
         buildNumberFlag: asString(call.args.buildNumber),
+        configurationFlag: asString(call.args.configuration),
+        xcodeFlag: asString(call.args.xcode),
       });
       return {
         output: options.text ? `${formatAppleReleaseText(result)}\n` : formatOutput(result, options, undefined),

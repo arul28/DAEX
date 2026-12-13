@@ -203,7 +203,7 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { appleWorkspacePath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { APPLE_GIT_ENV, appleWorkspacePath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -4266,7 +4266,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     mode,
     gitRead: async (cwd, gitArgs) => {
       try {
-        const { stdout } = await run("git", ["-C", cwd, ...gitArgs], { timeoutMs: 5_000 });
+        const { stdout } = await run("git", ["-C", cwd, ...gitArgs], { timeoutMs: 5_000, env: APPLE_GIT_ENV });
         const value = stdout.trim();
         if (!value) return null;
         const resolved = path.resolve(cwd, value);
@@ -4304,7 +4304,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!requested) return { projectRoot: null };
     // A chat on another computer or an outside AI app keeps the lane's worktree, as before.
     if (path.isAbsolute(requested) && callArgs.localCaller !== true) return { projectRoot: null };
-    const root = await agentCheckedRoot(callArgs, laneId);
+    // Write mode: a preview syncs Expo's skills into the folder and may install packages there.
+    const root = await agentCheckedRoot(callArgs, laneId, "write");
     if (!isPathInside(root, await resolveScopedRoot({ laneId }))) {
       // The app folder the preview runs in (and may install into), checked
       // too: an allowed folder can hold another project in a subfolder.
@@ -4318,11 +4319,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * The root an agent's device action builds or reads from (`launch
    * --project-root`, `test`, `expo preview`): a relative one inside the lane's
    * worktree; an absolute one only from an agent on this computer
-   * (`localCaller`) and only where `resolveAgentNamedRoot` allows it (write
-   * mode: a build writes its cache there). Before this, `launch` and `test`
-   * built whatever folder an agent named, the primary checkout included.
+   * (`localCaller`) and only where `resolveAgentNamedRoot` allows it. A build
+   * may name an app folder inside an unrelated repository (read mode: its
+   * cache is DAEX's own `.ade/cache`, as in a lane); a preview may not. Before
+   * this, `launch` and `test` built whatever folder an agent named, the
+   * primary checkout included.
    */
-  const agentCheckedRoot = async (callArgs: Record<string, unknown>, laneId: string): Promise<string> => {
+  const agentCheckedRoot = async (
+    callArgs: Record<string, unknown>,
+    laneId: string,
+    mode: "read" | "write" = "read",
+  ): Promise<string> => {
     const requested = String(callArgs.projectRoot ?? "").trim();
     const laneRoot = await resolveScopedRoot({ laneId });
     if (!path.isAbsolute(requested)) return appleWorkspacePath(laneRoot, requested);
@@ -4341,7 +4348,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         "user",
       );
     }
-    return (await resolveAgentNamedRoot(requested, laneId, "write")).path;
+    return (await resolveAgentNamedRoot(requested, laneId, mode)).path;
   };
 
   /**
@@ -9512,7 +9519,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       laneId?: string | null;
       agentCaller?: boolean;
     }) => {
-      const effectiveProjectRoot = runArgs?.agentCaller ? null : (runArgs?.projectRoot ?? null);
+      // An agent's root through the folder rule, never dropped for the lane's:
+      // that built and installed the lane's app in place of the one asked for.
+      const agentRoot = runArgs?.agentCaller && runArgs.laneId && runArgs.projectRoot?.trim()
+        ? await agentCheckedRoot(runArgs as Record<string, unknown>, runArgs.laneId)
+        : null;
+      const effectiveProjectRoot = runArgs?.agentCaller ? agentRoot : (runArgs?.projectRoot ?? null);
       const workspace = await resolveScopedRoot({ laneId: runArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
       const scopedRoot = runArgs?.path ? appleWorkspacePath(workspace, runArgs.path) : workspace;
       const safeAppPath = runArgs?.appPath?.trim()
@@ -9574,18 +9586,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // named outside that worktree is refused, never swapped for the lane's:
       // the lane's own app would be signed and uploaded in its place.
       if (releaseArgs.agentCaller && releaseArgs.laneId && typeof releaseArgs.projectRoot === "string" && releaseArgs.projectRoot.trim()) {
-        const laneRoot = await resolveScopedRoot({ laneId: releaseArgs.laneId });
+        const laneRoot = realpathOrSelf(await resolveScopedRoot({ laneId: releaseArgs.laneId }));
         const named = releaseArgs.projectRoot.trim();
-        const inside = path.isAbsolute(named)
-          ? isPathInside(fs.existsSync(named) ? fs.realpathSync.native(named) : path.resolve(named), fs.realpathSync.native(laneRoot))
-          : !path.relative(laneRoot, path.resolve(laneRoot, named)).startsWith("..");
-        if (!inside) {
+        const target = realpathOrSelf(path.isAbsolute(named) ? named : path.resolve(laneRoot, named));
+        if (!isPathInside(target, laneRoot)) {
           throw new AdeExpectedError(
             `apple release signs this lane's checkout (${laneRoot}); ${named} is outside it, so nothing was built or uploaded. `
               + `Release that app from its own ${BRAND.NAME} project, or move it into this lane.`,
             "user",
           );
         }
+        if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+          throw new AdeExpectedError(`There is no folder ${named} in this lane, so nothing was built or uploaded.`, "user");
+        }
+        // A folder inside the lane is the app to release: its --path, never dropped for the lane's root.
+        const sub = path.relative(laneRoot, target).split(path.sep).join("/");
+        if (sub) releaseArgs = { ...releaseArgs, path: releaseArgs.path ? path.posix.join(sub, releaseArgs.path.replace(/\\/g, "/")) : sub };
       }
       const effectiveArgs: AppleLocalReleaseArgs = releaseArgs.agentCaller && releaseArgs.laneId
         ? { ...releaseArgs, projectRoot: null }

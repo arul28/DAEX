@@ -144,8 +144,12 @@ and home never count as a project (a beta registered `/private/tmp` once).
 Only a person, or an agent the brain marks `localCaller` (not a chat on
 another machine, not an outside AI app through DAEX MCP), may name one; the
 brain sets the mark and strips any caller copy. A plan of such a folder
-puts `--project-root` on this Mac's steps and says another machine's steps
-run the lane's checkout. From a lane shell, a leading `daex --project-root
+offers only this Mac's simulator routes (preview, test, launch), each with
+`--project-root`; AppDrop, a phone, a release and another machine read the
+lane's checkout, so they are left out and the plan says to open the folder
+as its own project. `launch`, `test`, `run --on` and `expo preview` check an
+agent's root with the same rule; `release` refuses one outside the lane and
+takes one inside it as the app's `--path`. From a lane shell, a leading `daex --project-root
 <folder> apple|expo …` that is in no DAEX project becomes the command's own
 `--project-root` (the app), never a project to open, so nothing is
 registered. A
