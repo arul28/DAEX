@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { DeviceMobile } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import { expoPreviewId, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
+import { expoPreviewId, newestExpoServer, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { BRAND } from "../../../shared/brand";
 import { Button } from "../ui/Button";
 import { useDeviceMachinePin } from "./useDeviceMachinePin";
 
-const POLL_MS = 5_000;
+const POLL_MS = 10_000;
 
 type SendState =
   | { kind: "idle" }
@@ -52,10 +52,7 @@ export function AppleExpoPhoneBar({
       try {
         const { servers } = await window.ade.iosSimulator.expoPreviewStatus({ laneId }, pinRef.current);
         if (cancelled) return;
-        const newest = servers.reduce<(typeof servers)[number] | null>(
-          (best, server) => (!best || server.startedAt > best.startedAt ? server : best),
-          null,
-        );
+        const newest = newestExpoServer(servers);
         const key = newest ? expoPreviewId(newest) : null;
         if (key !== previewKeyRef.current) {
           previewKeyRef.current = key;

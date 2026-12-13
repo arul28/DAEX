@@ -1,5 +1,5 @@
 import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../../desktop/src/shared/types/sync";
-import { expoPreviewId, isAppleLaneDeviceOrigin, type AppleLaneDeviceOrigin } from "../../../../desktop/src/shared/types/iosSimulator";
+import { expoPreviewId, isAppleLaneDeviceOrigin, newestExpoServer, type AppleLaneDeviceOrigin } from "../../../../desktop/src/shared/types/iosSimulator";
 import { isAllowedAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
@@ -390,12 +390,7 @@ function expoPreviewAvailability(laneId: string, running: RunningExpoServer | nu
 async function newestRunningExpo(service: AppleDeviceRemoteService, laneId: string): Promise<RunningExpoServer | null> {
   if (typeof service.expoPreviewStatus !== "function") return null;
   try {
-    const { servers } = await service.expoPreviewStatus({ laneId });
-    let newest: RunningExpoServer | null = null;
-    for (const server of servers) {
-      if (!newest || server.startedAt > newest.startedAt) newest = server;
-    }
-    return newest;
+    return newestExpoServer((await service.expoPreviewStatus({ laneId })).servers);
   } catch {
     return null;
   }

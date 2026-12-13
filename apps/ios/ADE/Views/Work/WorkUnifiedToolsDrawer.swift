@@ -558,8 +558,10 @@ struct WorkIosDeviceToolTabView: View {
     Task { @MainActor in
       defer { if previewGeneration == generation { openingPreviewLink.remove(kind) } }
       do {
-        // No link yet: ask the computer to publish the running preview first.
-        if kind == .expoGo, !hasActiveExpoPreview {
+        // Ask the computer first whenever it can publish: it keeps a live link
+        // for the same preview, and renews one that ran out since the last poll.
+        if kind == .expoGo, appleStatus?.expoPreview?.running == true,
+           syncService.supportsApplePreviewSend(laneId: targetLane) {
           let sent = try await syncService.sendApplePreviewToPhone(laneId: targetLane, previewId: appleStatus?.expoPreview?.previewId)
           guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
           guard sent.ready else {

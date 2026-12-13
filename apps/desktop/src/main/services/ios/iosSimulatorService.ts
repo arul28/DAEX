@@ -164,6 +164,7 @@ import {
   appleKeyUsage,
   isAdeOwnedLaneDevice,
   expoPreviewId,
+  newestExpoServer,
   APPLE_LONG_PRESS_DEFAULT_MS,
   APPLE_LONG_PRESS_MAX_MS,
   APPLE_LONG_PRESS_MIN_MS,
@@ -199,6 +200,7 @@ import { readAppleDeviceMarker } from "./appleDeviceMarker";
 import { appleAppOnDevice, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import { runXcodebuildTests } from "./appleTestRun";
 import { createExpoPreviewService, type ExpoPreviewService } from "../expo/expoPreviewService";
+import { phoneSendReady, phoneSendRefusal, type PhonePreviewFacts } from "../expo/expoPhoneSend";
 import { runAppleLocalRelease } from "../apple/appleLocalRelease";
 import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
@@ -500,54 +502,6 @@ function phonePreviewFacts(
     sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
     compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
     mismatchReason: verified && !compat.compatible ? compat.reason : null,
-  };
-}
-
-/** The lane's most recently started Metro: the one a phone request means. */
-function newestExpoServer<T extends { startedAt: string }>(servers: readonly T[]): T | null {
-  let newest: T | null = null;
-  for (const server of servers) {
-    if (!newest || server.startedAt > newest.startedAt) newest = server;
-  }
-  return newest;
-}
-
-const PHONE_SEND_MESSAGES: Record<"not-running" | "unavailable" | "stopped", string> = {
-  "not-running": "No app preview is running for this lane. Start one on your computer first.",
-  unavailable: `This computer can't reach your phone right now. Check that you're signed in to ${BRAND.NAME} here, then try again.`,
-  stopped: "The preview changed before it reached your phone. Check it and try again.",
-};
-
-type PhonePreviewFacts = ReturnType<typeof phonePreviewFacts>;
-
-function phoneSendRefusal(
-  reason: NonNullable<AppleExpoSendToPhoneResult["reason"]>,
-  previewId: string | null,
-  facts?: PhonePreviewFacts,
-): AppleExpoSendToPhoneResult {
-  const sdk = facts?.sdkMajor ? ` (SDK ${facts.sdkMajor})` : "";
-  return {
-    ready: false,
-    reason,
-    previewId,
-    message: reason === "needs-dev-build"
-      ? `This project${sdk} is incompatible with the App Store version of Expo Go. Use a development build.`
-      : PHONE_SEND_MESSAGES[reason],
-    projectName: facts?.projectName ?? null,
-    sdkMajor: facts?.sdkMajor ?? null,
-    compatibleWithAppStoreExpoGo: facts?.compatibleWithAppStoreExpoGo ?? null,
-  };
-}
-
-function phoneSendReady(previewId: string, facts: PhonePreviewFacts): AppleExpoSendToPhoneResult {
-  return {
-    ready: true,
-    reason: null,
-    previewId,
-    message: null,
-    projectName: facts.projectName,
-    sdkMajor: facts.sdkMajor,
-    compatibleWithAppStoreExpoGo: facts.compatibleWithAppStoreExpoGo,
   };
 }
 
@@ -9139,6 +9093,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (finalFacts.compatibleWithAppStoreExpoGo === false || !current()) {
       // Published for a Metro that turned out unfit or stale: take it down again.
       if (bridge.closeLaneIfPid) bridge.closeLaneIfPid(laneKey, server.pid);
+      else bridge.closeLane(laneKey);
       if (!bridge.getLaneTunnelTarget?.(laneKey)) ownedExpoTunnelLanes.delete(laneKey);
       return finalFacts.compatibleWithAppStoreExpoGo === false
         ? phoneSendRefusal("needs-dev-build", previewId, finalFacts)

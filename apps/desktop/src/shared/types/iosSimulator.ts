@@ -599,6 +599,15 @@ export function expoPreviewId(server: { pid: number; port: number }): string {
   return `${server.pid}-${server.port}`;
 }
 
+/** The lane's most recently started Metro: the one a phone request means. */
+export function newestExpoServer<T extends { startedAt: string }>(servers: readonly T[]): T | null {
+  let newest: T | null = null;
+  for (const server of servers) {
+    if (!newest || server.startedAt > newest.startedAt) newest = server;
+  }
+  return newest;
+}
+
 export type AppleExpoPreviewResult = {
   route: AppleExpoPreviewRoute;
   projectDir: string;
