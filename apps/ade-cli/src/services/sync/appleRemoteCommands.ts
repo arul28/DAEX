@@ -379,8 +379,13 @@ export function buildAppleStatusPayload(
  */
 function expoPreviewAvailability(laneId: string, running: RunningExpoServer | null): AppleStatusPayload["expoPreview"] {
   const previewId = running ? expoPreviewId(running) : null;
-  const published = getSharedExpoMetroTunnelHost().getLanePreviewStatus(laneId);
-  if (published) return { ...published, running: running !== null, previewId };
+  const host = getSharedExpoMetroTunnelHost();
+  const published = host.getLanePreviewStatus(laneId);
+  // A link still live for an older Metro is not this preview's: the phone
+  // asks for the newest one rather than opening the old app.
+  const target = published && running ? host.getLaneTunnelTarget(laneId) : null;
+  const linkIsNewest = !running || (target !== null && target.port === running.port && (target.metroPid === null || target.metroPid === running.pid));
+  if (published && linkIsNewest) return { ...published, running: running !== null, previewId };
   if (!running) return null;
   const projectName = running.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null;
   return { active: false, running: true, previewId, sdkMajor: null, projectName, compatibleWithAppStoreExpoGo: null, mismatchReason: null };

@@ -9076,14 +9076,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       return newest !== null && expoPreviewId(newest) === previewId;
     };
     if (!current()) return phoneSendRefusal("stopped", previewId, facts);
-    if (facts.compatibleWithAppStoreExpoGo === false) return phoneSendRefusal("needs-dev-build", previewId, facts);
+    /** Takes down this Metro's link (only its own), when it must not stay on the phone. */
+    const closeLinkOf = (pid: number): void => {
+      if (bridge.closeLaneIfPid) bridge.closeLaneIfPid(laneKey, pid);
+      else if (bridge.getLaneTunnelTarget?.(laneKey)?.metroPid === pid) bridge.closeLane(laneKey);
+      if (!bridge.getLaneTunnelTarget?.(laneKey)) ownedExpoTunnelLanes.delete(laneKey);
+    };
+    if (facts.compatibleWithAppStoreExpoGo === false) {
+      // An earlier link to it (an agent's `--phone`) cannot open in Expo Go either.
+      closeLinkOf(server.pid);
+      return phoneSendRefusal("needs-dev-build", previewId, facts);
+    }
     const live = bridge.getLaneTunnelTarget?.(laneKey) ?? null;
     if (live && live.port === server.port && live.metroPid === server.pid && ownedExpoTunnelLanes.has(laneKey)) {
       return phoneSendReady(previewId, facts);
     }
     let opened: { phonePreview?: PhonePreviewFacts };
     try {
-      opened = await api.expoTunnelStart({ laneId: laneKey, port: server.port, requireRunning: true });
+      opened = await api.expoTunnelStart({ laneId: laneKey, port: server.port, metroPid: server.pid, requireRunning: true });
     } catch (error) {
       args.logger.warn("apple.expo_send_to_phone_failed", { laneId: laneKey, error: error instanceof Error ? error.message : String(error) });
       // The relay's own wording names internals; the person gets one plain sentence.
@@ -9092,9 +9102,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const finalFacts = opened.phonePreview ?? facts;
     if (finalFacts.compatibleWithAppStoreExpoGo === false || !current()) {
       // Published for a Metro that turned out unfit or stale: take it down again.
-      if (bridge.closeLaneIfPid) bridge.closeLaneIfPid(laneKey, server.pid);
-      else bridge.closeLane(laneKey);
-      if (!bridge.getLaneTunnelTarget?.(laneKey)) ownedExpoTunnelLanes.delete(laneKey);
+      closeLinkOf(server.pid);
       return finalFacts.compatibleWithAppStoreExpoGo === false
         ? phoneSendRefusal("needs-dev-build", previewId, finalFacts)
         : phoneSendRefusal("stopped", previewId, finalFacts);
@@ -9309,8 +9317,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       } else if (stopArgs?.laneId && ownedExpoTunnelLanes.has(stopArgs.laneId)) {
         // Only the stopped Metros' link: a preview started while this stop
         // waited keeps the link it published meanwhile.
+        // With nothing stopped there is no link of its own to close (an exited
+        // Metro's link already closed with it).
         const bridge = args.expoTunnelBridge;
-        if (bridge?.closeLaneIfPid && stopped.stopped.length > 0) {
+        if (bridge?.closeLaneIfPid) {
           for (const server of stopped.stopped) bridge.closeLaneIfPid(stopArgs.laneId, server.pid);
           if (!bridge.getLaneTunnelTarget?.(stopArgs.laneId)) ownedExpoTunnelLanes.delete(stopArgs.laneId);
         } else {
@@ -9339,7 +9349,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         projectDir,
       });
     },
-    expoTunnelStart: async (tunnelArgs?: { laneId?: string | null; port?: number; projectRoot?: string | null; path?: string | null; agentCaller?: boolean; requireRunning?: boolean }) => {
+    expoTunnelStart: async (tunnelArgs?: { laneId?: string | null; port?: number; projectRoot?: string | null; path?: string | null; agentCaller?: boolean; requireRunning?: boolean; metroPid?: number | null }) => {
       const laneKey = tunnelArgs?.laneId?.trim();
       if (!laneKey) {
         throw new Error("expoTunnelStart requires a laneId bound to an active Expo Metro server.");
@@ -9384,7 +9394,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       let startedHere = false;
       let matched: { projectDir: string; port: number; pid: number; supportsExpoGo?: boolean } | undefined =
         requestedPort !== null
-          ? matchingPathServers.find((server) => server.port === requestedPort)
+          ? matchingPathServers.find((server) => server.port === requestedPort
+            // A pinned Metro (a phone request): a replacement on the same port is not it.
+            && (typeof tunnelArgs?.metroPid !== "number" || server.pid === tunnelArgs.metroPid))
           : matchingPathServers.length === 1
             ? matchingPathServers[0]
             : undefined;

@@ -39,6 +39,8 @@ export function AppleExpoPhoneBar({
   const [send, setSend] = useState<SendState>({ kind: "idle" });
   /** The preview a result is about, so a restart onto another Metro clears it. */
   const previewKeyRef = useRef<string | null>(null);
+  /** The newest preview's id (`expoPreviewId`), sent back so a restart since is refused. */
+  const previewIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setRunning(false);
@@ -53,7 +55,9 @@ export function AppleExpoPhoneBar({
         const { servers } = await window.ade.iosSimulator.expoPreviewStatus({ laneId }, pinRef.current);
         if (cancelled) return;
         const newest = newestExpoServer(servers);
-        const key = newest ? expoPreviewId(newest) : null;
+        // The machine is part of the key: the same pid and port elsewhere is another preview.
+        const key = newest ? `${pinKey}|${expoPreviewId(newest)}` : null;
+        previewIdRef.current = newest ? expoPreviewId(newest) : null;
         if (key !== previewKeyRef.current) {
           previewKeyRef.current = key;
           setSend({ kind: "idle" });
@@ -80,7 +84,7 @@ export function AppleExpoPhoneBar({
     const key = previewKeyRef.current;
     let result: AppleExpoSendToPhoneResult;
     try {
-      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: key }, pinRef.current);
+      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: previewIdRef.current }, pinRef.current);
     } catch {
       if (previewKeyRef.current === key) setSend({ kind: "refused", message: "Couldn't send it. Try again." });
       return;
