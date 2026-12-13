@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
-  APPLE_PLAN_SPEND_CAP_QUESTION_ID,
+  APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
+  APPLE_PLAN_SPEND_CONFIRM_VALUE,
   type MobilePlanFacts,
 } from "../../../shared/applePlan";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
@@ -216,7 +217,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const app = path.join(root, "app");
     fs.mkdirSync(app);
     const resolver = createApplePlanResolver({
-      projectId: "xcodegen", projectRoot: root, prefs: createApplePlanPrefsStore({ db: null }),
+      projectId: "xcodegen", projectRoot: root, resolveLaneRoot: async () => root, prefs: createApplePlanPrefsStore({ db: null }),
       probeAsc: async () => baseFacts().asc,
       probeCloudIphone: async () => baseFacts().cloudIphone,
       probePhysicalIphones: async () => [{ udid: "p", name: "Phone", transport: "usb", paired: true, developerModeEnabled: true, osVersion: "18" }],
@@ -231,9 +232,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect((await test()).block?.code).toBe("no_xctest_target");
     fs.writeFileSync(path.join(app, "tests.yml"), "include: project.yml\ntargets: { Tests: { type: bundle.unit-test, platform: iOS } }");
     expect((await test()).options[0]?.steps[0]?.argv).toContain("test");
-    const phone = await resolver.plan({ intent: "my-iphone", path: "app" });
+    const phone = await resolver.plan({ intent: "my-iphone", path: "app", laneId: "l1" });
     expect(phone.options.some((option) => option.id.startsWith("physical-iphone:"))).toBe(false);
-    const share = await resolver.plan({ intent: "share", path: "app" });
+    // Without a lane an install link's steps could not run, so none is offered.
+    expect((await resolver.plan({ intent: "share", path: "app" })).options.some((option) => option.id === "appdrop")).toBe(false);
+    const share = await resolver.plan({ intent: "share", path: "app", laneId: "l1" });
     for (const plan of [phone, share]) {
       expect(plan.options.find((option) => option.id === "appdrop")?.steps[0]?.argv).toContain("--dry-run");
       expect(plan.fallbackOptionId).not.toBe("appdrop");
@@ -244,7 +247,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     fs.mkdirSync(ios);
     for (const name of ["project.yml", "tests.yml"]) fs.renameSync(path.join(app, name), path.join(ios, name));
     for (const intent of ["ship", "preview", "test", "share"] as const) {
-      const nested = await resolver.plan({ intent, path: "app" });
+      const nested = await resolver.plan({ intent, path: "app", ...(intent === "share" ? { laneId: "l1" } : {}) });
       expect(nested.target.appRoot).toBe(fs.realpathSync(ios));
       const id = intent === "ship" ? "release-cloud" : intent === "share" ? "appdrop" : "cloud-iphone";
       const argv = nested.options.find((option) => option.id === id)?.steps[0]?.argv;
@@ -344,7 +347,9 @@ describe("applePlanResolver topologies & safety contracts", () => {
       const unscoped = await resolver.plan({ intent });
       expect(unscoped.options.some((option) => option.id === "expo-go-phone")).toBe(false);
       const preview = await resolver.plan({ intent, laneId: "mine" });
-      expect(preview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--phone", "--lane", "mine", "--text"]);
+      expect(preview.options.find((o) => o.id === "expo-go-phone")?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--phone", "--lane", "mine", "--text"]);
+      // A friend has no DAEX Mobile: sharing leads with the install link.
+      if (intent === "share") expect(preview.options[0]?.id).toBe("appdrop");
       expect(preview.chosen?.optionId).not.toBe("expo-go-phone");
       appStoreSdk++;
       const mismatch = await resolver.plan({ intent, laneId: "mine", planId: preview.planId });
@@ -894,11 +899,25 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(expired.active).toBe(false);
       expect(expired.expired).toBe(true);
 
-      // End-to-end --ask flow: card is user-only, saves pref + spend consent on accept
+      // End-to-end --ask flow: the card is user-only; a credit pick needs its own payment answer
       const appDir = makeTempDir("apple-plan-ask-app-");
       fs.writeFileSync(path.join(appDir, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      const cloudFact = async (): Promise<RawCloudIphoneFact> => ({
+        available: true,
+        kindA: "ok",
+        kindB: "ok",
+        ratePerMin: 5,
+        rateLabel: "5 credits/min",
+        creditsLeft: 80,
+        planRulesId: "paid",
+        slotHolder: null,
+        humanHoldActive: false,
+        usedMinutesToday: 0,
+        reason: null,
+      });
 
       let seenMetadata: Record<string, unknown> | undefined;
+      let overrideSet = false;
       const resolver = createApplePlanResolver({
         projectId: "proj-2",
         projectRoot: appDir,
@@ -906,25 +925,19 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         prefs: store,
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
-        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
-          available: true,
-          kindA: "ok",
-          kindB: "ok",
-          ratePerMin: 5,
-          rateLabel: "5 credits/min",
-          creditsLeft: 80,
-          planRulesId: "paid",
-          slotHolder: null,
-          humanHoldActive: false,
-          usedMinutesToday: 0,
-          reason: null,
-        }),
+        probeCloudIphone: cloudFact,
+        setChatIosOverride: () => { overrideSet = true; },
         requestChatInput: async (req) => {
           seenMetadata = req.providerMetadata;
+          // Remembering alone never pays: without the payment answer the card stays open.
+          await expect(req.beforeAccept?.({
+            [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
+            [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["lane"],
+          })).rejects.toThrow(/Confirm the credit cost/);
           const answers = {
             [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
             [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["lane"],
-            [APPLE_PLAN_SPEND_CAP_QUESTION_ID]: ["45"],
+            [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: [APPLE_PLAN_SPEND_CONFIRM_VALUE],
           };
           await req.beforeAccept?.(answers);
           return { decision: "accept", answers, responseText: null };
@@ -946,70 +959,60 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         optionId: "cloud-iphone",
         source: "user-card",
         remembered: true,
-        spendConsentGranted: true,
+        creditsConfirmed: true,
       });
+      // A credit destination never becomes the chat's automatic device.
+      expect(overrideSet).toBe(false);
 
-      // Subsequent plan on same lane now auto-runs within the 45 min/day spend consent!
+      // The next plan preselects the saved cloud choice but asks before spending again.
       const followUp = await resolver.plan({
         intent: "preview",
         ask: false,
         laneId: "lane-2",
         chatSessionId: "chat-2",
       });
-      expect(followUp.mode).toBe("auto");
-      expect(followUp.chosen?.optionId).toBe("cloud-iphone");
-      expect(followUp.chosen?.source).toBe("saved-pref");
+      expect(followUp.mode).toBe("ask");
+      expect(followUp.chosen).toBeNull();
+      expect(followUp.options[0]?.id).toBe("cloud-iphone");
 
-      // "Just this once" MUST NOT grant 30-day spend consent or auto-approve the next call!
-      const onceResolver = createApplePlanResolver({
-        projectId: "proj-once",
+      // A card nobody answers within the wait is NOT a refusal: it stays open,
+      // and the same command run again returns the person's later answer.
+      let answerLater: ((value: { decision: string; answers: Record<string, string[]>; responseText: null }) => void) | null = null;
+      let cardsShown = 0;
+      let cardTimeout = 0;
+      const waitResolver = createApplePlanResolver({
+        projectId: "proj-wait",
         projectRoot: appDir,
         resolveLaneRoot: async () => appDir,
         prefs: store,
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
-        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
-          available: true,
-          kindA: "ok",
-          kindB: "ok",
-          ratePerMin: 5,
-          rateLabel: "5 credits/min",
-          creditsLeft: 80,
-          planRulesId: "paid",
-          slotHolder: null,
-          humanHoldActive: false,
-          usedMinutesToday: 0,
-          reason: null,
-        }),
+        probeCloudIphone: cloudFact,
         requestChatInput: async (req) => {
+          cardsShown += 1;
+          cardTimeout = req.timeoutMs ?? 0;
           const answers = {
             [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
             [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["once"],
-            [APPLE_PLAN_SPEND_CAP_QUESTION_ID]: ["60"],
+            [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: [APPLE_PLAN_SPEND_CONFIRM_VALUE],
           };
-          await req.beforeAccept?.(answers);
-          return { decision: "accept", answers, responseText: null };
+          return await new Promise((resolve) => {
+            answerLater = (value) => { void Promise.resolve(req.beforeAccept?.(answers)).then(() => resolve(value)); };
+          });
         },
       });
-      const onceResult = await onceResolver.plan({
-        intent: "preview",
-        ask: true,
-        laneId: "lane-once",
-        chatSessionId: "chat-once",
-      });
-      expect(onceResult.chosen).toEqual({
-        optionId: "cloud-iphone",
-        source: "user-card",
-        remembered: false,
-        spendConsentGranted: false,
-      });
-      const afterOnce = await onceResolver.plan({
-        intent: "preview",
-        ask: false,
-        laneId: "lane-once",
-        chatSessionId: "chat-once",
-      });
-      expect(afterOnce.mode).toBe("ask");
+      const waitArgs = { intent: "preview" as const, ask: true, laneId: "lane-wait", chatSessionId: "chat-wait", timeoutMs: 1_000 };
+      const noAnswer = await waitResolver.plan(waitArgs);
+      expect(noAnswer.answerWait?.state).toBe("waiting");
+      expect(noAnswer.chosen).toBeNull();
+      // The card outlives the CLI's one-second wait.
+      expect(cardTimeout).toBeGreaterThanOrEqual(30 * 60_000);
+      const rerun = waitResolver.plan(waitArgs);
+      answerLater!({ decision: "accept", answers: { [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"] }, responseText: null });
+      const later = await rerun;
+      expect(cardsShown).toBe(1);
+      expect(later.answerWait ?? null).toBeNull();
+      expect(later.chosen).toMatchObject({ optionId: "cloud-iphone", source: "user-card", remembered: false, creditsConfirmed: true });
 
       // Unknown daily usage fails closed (never bypasses daily cap)
       store.setSpendConsent(
@@ -1234,36 +1237,38 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         ),
       ).toBeNull();
 
-      // Open question card timeout is capped to the plan's 5-minute TTL so cards never outlive validUntil
-      let observedCardTimeoutMs: number | undefined;
+      // A card outlives the plan's 5-minute window, so a late answer is checked
+      // against fresh facts: the same choice must still be on offer, or it is refused.
+      let clock = Date.parse("2026-12-12T10:00:00.000Z");
+      let cloudAvailable = true;
+      let lateAnswers = 0;
       const ttlResolver = createApplePlanResolver({
         projectId: "proj-ttl",
         projectRoot: appDir,
         resolveLaneRoot: async () => appDir,
         prefs: store,
+        now: () => new Date(clock),
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
-        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
-          available: true,
-          kindA: "ok",
-          kindB: "ok",
-          ratePerMin: 5,
-          rateLabel: "5 credits/min",
-          creditsLeft: 80,
-          planRulesId: "paid",
-          slotHolder: null,
-          humanHoldActive: false,
-          usedMinutesToday: 0,
-          reason: null,
-        }),
+        probeCloudIphone: async () => ({ ...(await cloudFact()), available: cloudAvailable }),
         requestChatInput: async (req) => {
-          observedCardTimeoutMs = req.timeoutMs;
-          return { decision: "decline", answers: {}, responseText: null };
+          const answers = {
+            [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
+            [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: [APPLE_PLAN_SPEND_CONFIRM_VALUE],
+          };
+          clock += 10 * 60_000;
+          cloudAvailable = false;
+          await expect(req.beforeAccept?.(answers)).rejects.toThrow(/options have expired/);
+          cloudAvailable = true;
+          clock += 10 * 60_000;
+          await req.beforeAccept?.(answers);
+          lateAnswers += 1;
+          return { decision: "accept", answers, responseText: null };
         },
       });
-      await ttlResolver.plan({ intent: "preview", ask: true, chatSessionId: "chat-ttl" });
-      expect(observedCardTimeoutMs).toBeDefined();
-      expect(observedCardTimeoutMs!).toBeLessThanOrEqual(5 * 60_000);
+      const late = await ttlResolver.plan({ intent: "preview", ask: true, laneId: "lane-ttl", chatSessionId: "chat-ttl" });
+      expect(lateAnswers).toBe(1);
+      expect(late.chosen).toMatchObject({ optionId: "cloud-iphone", creditsConfirmed: true });
     } finally {
       db.close();
     }

@@ -525,7 +525,8 @@ private func cuResolveVerb(_ invocation: CUInvocation) -> (key: String, spec: CU
   return cuVerbs[first].map { (first, $0) }
 }
 
-private let cuAppleDevicePattern = #"\b(iPhone|iPad|Apple Watch|Apple TV|Apple Vision Pro)\b((?:[ ](?!(?:iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)\b)[A-Za-z0-9-]+){0,4})"#
+// Model words only ("17 Pro Max", "mini", "SE"): prose after "iPhone" is not a name.
+private let cuAppleDevicePattern = #"\b(iPhone|iPad|Apple Watch|Apple TV|Apple Vision Pro)\b((?:[ ](?!(?:iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)\b)(?:\d[A-Za-z0-9-]*|[A-Z][A-Za-z0-9-]*|mini|e)\b(?![\w-])){0,4})"#
 private let cuAppleOSPattern = #"\b(iOS|iPadOS|watchOS|tvOS|visionOS|xrOS)[ -](\d+(?:[.-]\d+)?)"#
 
 private func cuReadAppleDevice(_ invocation: CUInvocation, output: String) -> (name: String?, os: String?) {

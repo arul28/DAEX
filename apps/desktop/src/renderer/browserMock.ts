@@ -4224,10 +4224,74 @@ function browserMockPendingInputMode(): "slow" | "fail" | null {
 
 browserMockPendingInputMode();
 
+/**
+ * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=preview|ship` makes
+ * the blocking card the Apple plan card (`daex apple plan … --ask`), so its
+ * cloud-credit confirmation and two-team titles can be checked by eye.
+ */
+function browserMockApplePlanCardEvent(sessionId: string, at: string): any | null {
+  const variant = browserMockOverride("adeApplePlanCard", "ade.mock.applePlanCard");
+  if (variant !== "preview" && variant !== "ship") return null;
+  const option = (id: string, label: string, subtitle: string, credits: boolean, recommended = false) => ({
+    id, label, subtitle, costKind: credits ? "credits" : "free", costBadge: credits ? "5 credits/min" : "Free",
+    recommended, requiresSpendConsent: credits,
+  });
+  const card = variant === "ship"
+    ? {
+        v: 1, planId: "ap_mock_ship", intent: "ship", question: "Which team and Mac or cloud builder should upload this app?",
+        options: [
+          option("release-local-mac:team:A1", "Upload with Acme Studio on MacBook Air · Free", "Builds, signs and uploads to TestFlight with Acme Studio.", false, true),
+          option("release-local-mac:team:B2", "Upload with Side Project LLC on MacBook Air · Free", "Builds, signs and uploads to TestFlight with Side Project LLC.", false),
+        ],
+        canRemember: true, rememberScopeLabel: "Remember for this lane", defaultSpendCapMinutes: 60,
+      }
+    : {
+        v: 1, planId: "ap_mock_preview", intent: "preview", question: "Where should I run the iPhone Simulator?",
+        notice: "Studio Mac is offline.",
+        options: [
+          option("cloud-iphone", "DAEX Cloud iPhone · Uses credits", "Runs in the cloud · 5 credits/min", true, true),
+          option("peer-mac:mbp", "Sam's MacBook Pro · Free", "Online on your local network", false),
+        ],
+        canRemember: true, rememberScopeLabel: "Remember for this lane", defaultSpendCapMinutes: 60,
+      };
+  return {
+    sessionId,
+    timestamp: at,
+    sequence: 990_001,
+    event: {
+      type: "approval_request",
+      itemId: "mock-question-blocking",
+      description: card.question,
+      turnId: "mock-question-turn",
+      detail: {
+        request: {
+          requestId: "mock-question-blocking",
+          itemId: "mock-question-blocking",
+          source: "ade",
+          kind: "structured_question",
+          title: card.question,
+          description: card.question,
+          blocking: true,
+          allowsFreeform: false,
+          canProceedWithoutAnswer: false,
+          turnId: "mock-question-turn",
+          providerMetadata: { applePlanChoice: card },
+          questions: [{
+            id: "apple_plan_option", header: "Apple target", question: card.question, allowsFreeform: false,
+            options: card.options.map((o) => ({ label: o.label, value: o.id, description: o.subtitle })),
+          }],
+        },
+      },
+    },
+  };
+}
+
 function browserMockQuestionEvents(sessionId: string): any[] {
   const previewMode = browserMockPendingInputMode();
   if (sessionId !== BROWSER_MOCK_QUESTION_SESSION_ID && !previewMode) return [];
   const at = new Date(Date.now() - 60_000).toISOString();
+  const applePlanCard = browserMockApplePlanCardEvent(sessionId, at);
+  if (applePlanCard) return [applePlanCard];
   const events: any[] = [
     // The turn's own diff row. Scoped to the turn the transcript actually ends
     // on, so the preview shows the "N files changed" summary where a real one

@@ -9,8 +9,15 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. See **daex-apple** for simulator controls and
-proof. A JS test runner such as Jest or Vitest runs separately from XCTest.
+and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
+(exit 3) is not a refusal: the card stays open, so run the same command again
+to read the answer (see **daex-apple**). See **daex-apple** for simulator
+controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+
+For "send it to a friend", the install link (AppDrop) works for anyone with an
+iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
+previews and install links run in a lane. The starter has a placeholder icon
+and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
 
 ## Make a new app
 

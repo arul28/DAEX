@@ -15,7 +15,7 @@ import {
   type IntegrationConnectRequestCard,
 } from "../../../shared/integrationConnect";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
@@ -472,7 +472,8 @@ export function IntegrationConnectComposer({
 
   const shownError = files.fileError ?? oauth.error ?? device.error ?? error;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  // The person reads "Your agent", never which model provider runs it.
+  const asker = "Your agent";
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
   const waitingCode = device.state.phase === "waiting" ? device.state : null;
 
