@@ -73,5 +73,18 @@ describe("validateAttachmentSourcePath", () => {
     // local repo's `.daex/secrets` or `.ade/secrets` directory is blocked.
     expect(() => validateAttachmentSourcePath(projectSecret, { homeDir: home, projectRoot: null }))
       .toThrow(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE);
+
+    // Alpha home (`.daex-alpha`) and custom `ADE_HOME` secret stores are also blocked.
+    const alphaSecret = path.join(home, ".daex-alpha", "secrets", "token.json");
+    const customHome = path.join(home, "custom-ade-home");
+    const customSecret = path.join(customHome, "secrets", "vault.key");
+    for (const file of [alphaSecret, customSecret]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "secret");
+    }
+    expect(() => validateAttachmentSourcePath(alphaSecret, { homeDir: home }))
+      .toThrow(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE);
+    expect(() => validateAttachmentSourcePath(customSecret, { homeDir: home, env: { ADE_HOME: customHome } }))
+      .toThrow(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE);
   });
 });

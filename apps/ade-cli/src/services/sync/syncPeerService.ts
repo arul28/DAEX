@@ -84,7 +84,27 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   let heartbeatIntervalMs = DEFAULT_PEER_HEARTBEAT_INTERVAL_MS;
   let connectionDraft: SyncDesktopConnectionDraft | null = null;
   let latestBrainStatus: SyncBrainStatusPayload | null = null;
-  let outboundLocalDbVersion = args.db.sync.getDbVersion();
+  const OUTBOUND_LOCAL_DB_VERSION_KEY = "sync_peer_outbound_local_db_version";
+  const readPersistedOutboundLocalDbVersion = (): number | null => {
+    try {
+      const saved = args.db.getJson?.<{ version?: unknown }>(OUTBOUND_LOCAL_DB_VERSION_KEY);
+      const version = Number(saved?.version);
+      if (Number.isFinite(version) && version >= 0) {
+        return Math.min(Math.floor(version), args.db.sync.getDbVersion());
+      }
+    } catch {
+      // Fall back to current db_version when kv store is unavailable.
+    }
+    return null;
+  };
+  const persistOutboundLocalDbVersion = (version: number): void => {
+    try {
+      args.db.setJson?.(OUTBOUND_LOCAL_DB_VERSION_KEY, { version: Math.max(0, Math.floor(version)) });
+    } catch {
+      // Best-effort persistence; in-memory cursor stays accurate for this process.
+    }
+  };
+  let outboundLocalDbVersion = readPersistedOutboundLocalDbVersion() ?? args.db.sync.getDbVersion();
   let latestRemoteDbVersion = 0;
   // Required by `SYNC_CHANGESET_ACK_WINDOW_CAPABILITY`: after a batch fails to
   // apply, reject subsequent pipelined batches past this cursor until the host
@@ -569,6 +589,7 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         // host's remote db_version — keep the two clocks strictly separate so
         // outbound ACKs never corrupt `latestRemoteDbVersion`.
         outboundLocalDbVersion = Math.max(outboundLocalDbVersion, pendingOutboundChangeset.payload.toDbVersion);
+        persistOutboundLocalDbVersion(outboundLocalDbVersion);
         pendingOutboundChangeset = null;
         outboundChangesetRecoveryLevel = 0;
         outboundChangesetRecoveryNotBeforeMs = 0;
@@ -782,6 +803,7 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
       outboundChangesetRecoveryLevel = 0;
       outboundChangesetRecoveryNotBeforeMs = 0;
       outboundLocalDbVersion = args.db.sync.getDbVersion();
+      persistOutboundLocalDbVersion(outboundLocalDbVersion);
     },
 
     async executeRemoteCommand(action: SyncRemoteCommandAction | (string & {}), commandArgs: Record<string, unknown>): Promise<unknown> {

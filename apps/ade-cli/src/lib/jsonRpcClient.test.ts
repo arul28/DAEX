@@ -274,7 +274,7 @@ describe("JsonRpcClient", () => {
     }
   });
 
-  it("picks an earlier LF header boundary even when the body contains CRLF-CRLF", async () => {
+  it("picks an earlier LF header boundary even when later bytes contain literal CRLF-CRLF", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-jsonrpc-"));
     const socketPath = localTestSocketPath(tmpDir, "rpc.sock");
     let resolveServerSocket: (socket: net.Socket) => void = () => {};
@@ -286,11 +286,20 @@ describe("JsonRpcClient", () => {
     const client = await JsonRpcClient.connect(socketPath);
     const socket = await serverSocketReady;
     try {
-      const pending = client.request<{ text: string }>("echo", undefined, { timeoutMs: 2_000 });
-      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: "a\r\n\r\nb" } });
-      socket.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\n\n${body}`);
+      const pending1 = client.request<{ text: string }>("echo1", undefined, { timeoutMs: 2_000 });
+      const pending2 = client.request<{ text: string }>("echo2", undefined, { timeoutMs: 2_000 });
+      // Literal `\r\n\r\n` JSON whitespace inside an LF-framed frame, followed
+      // in the same write by a CRLF-framed second message: old code matched the
+      // later `\r\n\r\n` first and failed to parse `Content-Length`.
+      const body1 = `{"jsonrpc":"2.0",\r\n\r\n"id":1,"result":{"text":"first"}}`;
+      const body2 = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { text: "second" } });
+      socket.write(
+        `Content-Length: ${Buffer.byteLength(body1, "utf8")}\n\n${body1}`
+        + `Content-Length: ${Buffer.byteLength(body2, "utf8")}\r\n\r\n${body2}`,
+      );
 
-      await expect(pending).resolves.toEqual({ text: "a\r\n\r\nb" });
+      await expect(pending1).resolves.toEqual({ text: "first" });
+      await expect(pending2).resolves.toEqual({ text: "second" });
     } finally {
       client.close();
       socket.destroy();

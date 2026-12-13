@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePathWithinRoot } from "../shared/utils";
@@ -395,10 +396,26 @@ export function builtInBrowserUploadRoots(args: {
  *
  * Returns the resolved real paths, which are what CDP is handed.
  */
+function realpathOrSelf(candidate: string): string {
+  try {
+    return realpathSync.native(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
 function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readonly string[]): boolean {
+  const segments = resolvedPath.split(/[/\\]+/).filter(Boolean).map((segment) => segment.toLowerCase());
+  const adeDirLower = new Set(ADE_DIR_NAMES.map((name) => name.toLowerCase()));
+  for (let i = 0; i + 1 < segments.length; i += 1) {
+    if (adeDirLower.has(segments[i]!) && segments[i + 1] === "secrets") {
+      return true;
+    }
+  }
   for (const root of normalizedRoots) {
+    const canonicalRoot = realpathOrSelf(root);
     for (const adeDirName of ADE_DIR_NAMES) {
-      const secretsDir = path.join(root, adeDirName, "secrets");
+      const secretsDir = realpathOrSelf(path.join(canonicalRoot, adeDirName, "secrets"));
       if (isPathInside(resolvedPath, secretsDir)) return true;
     }
   }

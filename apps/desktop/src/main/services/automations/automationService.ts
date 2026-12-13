@@ -1234,8 +1234,9 @@ function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: s
     cursor.setSeconds(0, 0);
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
+  const maxDeadlineMs = from.getTime() + 366 * 24 * 60 * 60 * 1_000;
   const maxIterations = 60 * 24 * 366;
-  for (let i = 0; i < maxIterations; i += 1) {
+  for (let i = 0; i < maxIterations && cursor.getTime() <= maxDeadlineMs; i += 1) {
     let curMinute: number;
     let curHour: number;
     let curDay: number;
@@ -1255,13 +1256,27 @@ function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: s
       curMonth = cursor.getMonth() + 1;
       curWeekday = cursor.getDay();
     }
-    const minuteMatches =
-      parseCronPart(minute!, curMinute, 0, 59) &&
-      parseCronPart(hour!, curHour, 0, 23) &&
-      parseCronPart(dayOfMonth!, curDay, 1, 31) &&
+    const dayMatches =
       parseCronPart(month!, curMonth, 1, 12) &&
+      parseCronPart(dayOfMonth!, curDay, 1, 31) &&
       parseCronPart(dayOfWeek!, curWeekday, 0, 7);
-    if (minuteMatches) {
+    if (!dayMatches) {
+      // Coarse day jump: land at local 22:00 (safe across +1h DST spring-forward
+      // and fractional-hour offsets) so sparse yearly schedules finish in ~1k steps.
+      const jumpMinutes = curHour <= 21
+        ? (22 - curHour) * 60 - curMinute
+        : Math.max(1, 60 - curMinute);
+      cursor.setSeconds(0, 0);
+      cursor.setTime(cursor.getTime() + jumpMinutes * 60_000);
+      continue;
+    }
+    if (!parseCronPart(hour!, curHour, 0, 23)) {
+      const jumpMinutes = Math.max(1, 60 - curMinute);
+      cursor.setSeconds(0, 0);
+      cursor.setTime(cursor.getTime() + jumpMinutes * 60_000);
+      continue;
+    }
+    if (parseCronPart(minute!, curMinute, 0, 59)) {
       if (!hasSeconds) return cursor.toISOString();
       const startSec = cursor.getSeconds();
       for (let sec = startSec; sec <= 59; sec += 1) {

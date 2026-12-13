@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import {
+  ADE_ALPHA_HOME_NAME,
+  ADE_DIR_NAMES,
+  LEGACY_ADE_ALPHA_HOME_NAME,
+} from "../../../shared/adeDirNames";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 
@@ -30,17 +34,40 @@ function sensitiveAttachmentDenyRoots(options: {
   const platform = options.platform ?? process.platform;
   const roots: string[] = [];
 
-  if (home) {
-    // DAEX/ADE home secrets & account vault files
-    for (const dirName of ADE_DIR_NAMES) {
-      const adeHome = path.join(home, dirName);
-      roots.push(
-        path.join(adeHome, "secrets"),
-        path.join(adeHome, "account-settings.json"),
-        path.join(adeHome, "account-vault.json"),
-        path.join(adeHome, "vault.json"),
-      );
+  const homeDirNames = new Set<string>([
+    ...ADE_DIR_NAMES,
+    ADE_ALPHA_HOME_NAME,
+    LEGACY_ADE_ALPHA_HOME_NAME,
+  ]);
+  const channel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase();
+  if (channel && channel !== "beta" && /^[a-z0-9-]+$/.test(channel)) {
+    homeDirNames.add(`.daex-${channel}`);
+    homeDirNames.add(`.ade-${channel}`);
+  }
+
+  const adeHomes = new Set<string>();
+  for (const customHome of [env.ADE_HOME, env.DAEX_HOME]) {
+    const trimmedCustom = customHome?.trim();
+    if (trimmedCustom && path.isAbsolute(trimmedCustom)) {
+      adeHomes.add(path.resolve(trimmedCustom));
     }
+  }
+  if (home) {
+    for (const dirName of homeDirNames) {
+      adeHomes.add(path.join(home, dirName));
+    }
+  }
+  for (const adeHome of adeHomes) {
+    roots.push(
+      path.join(adeHome, "secrets"),
+      path.join(adeHome, "account-settings.json"),
+      path.join(adeHome, "account-settings-owner.json"),
+      path.join(adeHome, "account-vault.json"),
+      path.join(adeHome, "vault.json"),
+    );
+  }
+
+  if (home) {
     // OS / developer credential stores
     roots.push(
       path.join(home, ".ssh"),
@@ -123,7 +150,9 @@ export function validateAttachmentSourcePath(
     throw new AdeExpectedError(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE, "user");
   }
   const segments = canonical.split(/[/\\]+/).filter(Boolean).map((segment) => segment.toLowerCase());
-  const adeDirLower = new Set(ADE_DIR_NAMES.map((name) => name.toLowerCase()));
+  const adeDirLower = new Set(
+    [...ADE_DIR_NAMES, ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME].map((name) => name.toLowerCase()),
+  );
   for (let i = 0; i + 1 < segments.length; i += 1) {
     if (adeDirLower.has(segments[i]!) && segments[i + 1] === "secrets") {
       throw new AdeExpectedError(ATTACHMENT_SOURCE_PATH_DENIED_MESSAGE, "user");
