@@ -13,11 +13,15 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   /// same-named groups on two computers share.
   let canonicalKey: String
   let group: SessionWorkGroup
-  /// Every raw group id merged into this bucket (legacy cross-machine splits).
+  /// Every raw group id merged into this bucket (legacy cross-machine splits),
+  /// including ids only chats hidden by a filter carry.
   let groupIds: [String]
-  /// Every chat carrying the group, live or quiet. Edit, dissolve and the
-  /// lift out of the lane folders all act on this full set.
+  /// Every shown chat carrying the group, live or quiet: what the list lifts
+  /// out of the lane folders.
   let members: [TerminalSessionSummary]
+  /// Every chat carrying the group, shown or hidden by a filter. Edit and
+  /// dissolve act on this set, so a filter never leaves a member behind.
+  let allMemberIds: [String]
   /// The awake members, clustered by lane in first-seen order: a lane with one
   /// chat in the group is a plain row, a lane with several shares a recessed
   /// lane cluster (desktop's `laneClusters` in `renderWorkGroups`).
@@ -56,11 +60,33 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
+  /// The persisted collapse marker. A fully quiet group starts folded and
+  /// records only an explicit open; a live group records only an explicit close
+  /// (the lane folders' inverted-marker rule).
+  var collapseMarker: String {
+    isQuiet ? "work-group-open:\(canonicalKey)" : "work-group:\(canonicalKey)"
+  }
+
+  func isCollapsed(markers: Set<String>) -> Bool {
+    isQuiet ? !markers.contains(collapseMarker) : markers.contains(collapseMarker)
+  }
+
+  /// The editor and dissolve sheets act on every member and every merged raw
+  /// id, so a rename reaches each machine's copy of the group.
+  var editorTarget: WorkStreamGroupEditorTarget {
+    .edit(group: group, sessionIds: allMemberIds, groupIds: groupIds)
+  }
+
+  var dissolveTarget: WorkStreamGroupDissolveTarget {
+    WorkStreamGroupDissolveTarget(group: group, sessionIds: allMemberIds, groupIds: groupIds)
+  }
+
   static func == (lhs: WorkStreamGroupBucket, rhs: WorkStreamGroupBucket) -> Bool {
     lhs.canonicalKey == rhs.canonicalKey
       && lhs.group == rhs.group
       && lhs.groupIds == rhs.groupIds
       && lhs.members.map(\.id) == rhs.members.map(\.id)
+      && lhs.allMemberIds == rhs.allMemberIds
       && lhs.laneClusters == rhs.laneClusters
       && lhs.snoozedMembers.map(\.id) == rhs.snoozedMembers.map(\.id)
       && lhs.settledMembers.map(\.id) == rhs.settledMembers.map(\.id)
@@ -79,9 +105,6 @@ struct WorkStreamLaneCluster: Identifiable, Equatable {
   let sessions: [TerminalSessionSummary]
 
   var id: String { laneId }
-  /// A lane with one chat here renders as a plain row carrying its lane chip;
-  /// only a lane with several gets its own nested header.
-  var isNested: Bool { sessions.count > 1 }
 
   static func == (lhs: WorkStreamLaneCluster, rhs: WorkStreamLaneCluster) -> Bool {
     lhs.laneId == rhs.laneId && lhs.laneName == rhs.laneName
@@ -95,8 +118,12 @@ struct WorkStreamLaneCluster: Identifiable, Equatable {
 /// scale: merge same-named groups by canonical key, keep every member, roll up
 /// attention / working / failed counts, and sort by newest activity with fully
 /// quiet groups after the live ones.
+///
+/// `sessions` are the shown chats; `allSessions` (the unfiltered roster, when
+/// a filter is on) only widens who edit and dissolve reach.
 func buildWorkStreamGroupBuckets(
   sessions: [TerminalSessionSummary],
+  allSessions: [TerminalSessionSummary]? = nil,
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
   now: Date = Date()
@@ -112,7 +139,15 @@ func buildWorkStreamGroupBuckets(
     var workingCount = 0
     var failedCount = 0
     var latest: Date?
-    var sawLiveMember = false
+  }
+
+  // Every carrier of each group, shown or not, for edit and dissolve.
+  var allIdsByKey: [String: (sessionIds: [String], groupIds: Set<String>)] = [:]
+  for session in allSessions ?? sessions {
+    guard let group = session.workGroup else { continue }
+    let key = workGroupKey(group)
+    allIdsByKey[key, default: ([], [])].sessionIds.append(session.id)
+    allIdsByKey[key, default: ([], [])].groupIds.insert(group.id)
   }
 
   var byKey: [String: Builder] = [:]
@@ -120,14 +155,7 @@ func buildWorkStreamGroupBuckets(
     guard let group = session.workGroup else { continue }
     let key = workGroupKey(group)
     var builder = byKey[key] ?? Builder(group: group)
-    if builder.groupIds.isEmpty {
-      builder.group = group
-    } else if builder.group.icon == nil, group.icon != nil {
-      builder.group.icon = group.icon
-    }
-    if builder.group.color == nil, group.color != nil {
-      builder.group.color = group.color
-    }
+    builder.group = mergeWorkGroup(builder.group, group)
     builder.groupIds.insert(group.id)
     builder.members.append(session)
 
@@ -149,18 +177,11 @@ func buildWorkStreamGroupBuckets(
       builder.snoozed.append(session)
     case .settled:
       builder.settled.append(session)
-    case nil:
+    case nil where archived:
       // Archived rows are not awake either; they ride with the settled tail.
-      if archived {
-        builder.settled.append(session)
-      } else {
-        builder.live.append(session)
-      }
-    }
-    if quietShelf == nil {
-      builder.sawLiveMember = true
-    }
-    if !archived, quietShelf == nil {
+      builder.settled.append(session)
+    case nil:
+      builder.live.append(session)
       switch canonical.phase {
       case .needsYou:
         builder.needsYouCount += 1
@@ -188,11 +209,14 @@ func buildWorkStreamGroupBuckets(
 
   return byKey.values
     .map { builder in
-      WorkStreamGroupBucket(
-        canonicalKey: workGroupKey(builder.group),
+      let key = workGroupKey(builder.group)
+      let everyone = allIdsByKey[key]
+      return WorkStreamGroupBucket(
+        canonicalKey: key,
         group: builder.group,
-        groupIds: builder.groupIds.sorted(),
+        groupIds: builder.groupIds.union(everyone?.groupIds ?? []).sorted(),
         members: builder.members,
+        allMemberIds: everyone?.sessionIds ?? builder.members.map(\.id),
         laneClusters: workStreamLaneClusters(builder.live),
         snoozedMembers: builder.snoozed,
         settledMembers: builder.settled,
@@ -202,7 +226,7 @@ func buildWorkStreamGroupBuckets(
         latestActivityAt: builder.latest,
         // A group holding any awake chat stays upstairs: folding it would hide
         // work in flight. Fully quiet groups follow the live ones, folded.
-        isQuiet: !builder.sawLiveMember
+        isQuiet: builder.live.isEmpty
       )
     }
     .sorted { lhs, rhs in
@@ -243,9 +267,7 @@ enum WorkGroupAppearance {
     "cloud", "wrench", "sparkle", "compass", "bolt", "folder",
   ]
 
-  static let colorKeys = [
-    "indigo", "violet", "blue", "cyan", "emerald", "amber", "orange", "rose",
-  ]
+  static let colorKeys = workGroupColorKeys
 
   static let colorHex: [String: String] = [
     "indigo": "#6366f1",
@@ -258,8 +280,12 @@ enum WorkGroupAppearance {
     "rose": "#f43f5e",
   ]
 
+  /// What a new group starts with, as on desktop.
+  static let defaultIcon = "layers"
+  static let defaultColor = "indigo"
+
   static func symbol(for icon: String?) -> String {
-    switch normalizeWorkGroupIcon(icon) ?? "layers" {
+    switch normalizeWorkGroupIcon(icon) ?? defaultIcon {
     case "shield": return "shield.fill"
     case "flame": return "flame.fill"
     case "palette": return "paintpalette.fill"

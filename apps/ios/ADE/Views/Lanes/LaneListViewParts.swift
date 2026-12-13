@@ -688,17 +688,13 @@ extension LanesTabView {
     }
   }
 
-  /// A state group that starts folded records an explicit open; one that
-  /// starts open records an explicit close. Same inverted-marker shape as the
-  /// Work list's quiet shelves, so a group can re-quiet on its own.
   func laneStateGroupIsCollapsed(_ id: LaneStateGroupId) -> Bool {
-    let marker = id.startsCollapsed ? "open:\(id.rawValue)" : "closed:\(id.rawValue)"
-    return id.startsCollapsed ? !laneStateGroupMarkers.contains(marker) : laneStateGroupMarkers.contains(marker)
+    id.isCollapsed(markers: laneStateGroupMarkers)
   }
 
   func toggleLaneStateGroup(_ id: LaneStateGroupId) {
     var markers = laneStateGroupMarkers
-    let marker = id.startsCollapsed ? "open:\(id.rawValue)" : "closed:\(id.rawValue)"
+    let marker = id.collapseMarker
     if markers.contains(marker) {
       markers.remove(marker)
     } else {
@@ -707,33 +703,25 @@ extension LanesTabView {
     laneStateGroupMarkers = markers
   }
 
-  /// Archive every lane in a group, or open the existing batch sheet for the
-  /// ones that need a confirmation (delete) or a per-lane choice.
+  /// Open the batch manage sheet for a whole state group. Archive and delete
+  /// run there, behind its confirmations, as desktop's `openBatchManage` does.
   @MainActor
-  func handleLaneStateBulk(_ action: LaneStateBulkAction, bucket: LaneStateGroupBucket) {
+  func manageLaneStateGroup(_ bucket: LaneStateGroupBucket) {
     let localIds = bucket.snapshots.map(\.lane.id).filter { laneId in
       laneSnapshots.contains { $0.lane.id == laneId }
     }
     guard !localIds.isEmpty else { return }
-    switch action {
-    case .archive:
-      Task {
-        for laneId in localIds {
-          try? await syncService.archiveLane(laneId)
-        }
-        ADEHaptics.success()
-        await reloadAfterLaneAction(localIds.first ?? "", refreshRemote: true)
-      }
-    case .manage, .delete:
-      batchManageLaneIds = localIds
-      batchManagePresented = true
-    }
+    batchManageLaneIds = localIds
+    batchManagePresented = true
   }
 
   @ViewBuilder
   func stateGroupedLaneSections(chips: LaneMachineChips) -> some View {
     let grouping = laneListPresentation.stateGrouping
-    let firstLaneId = grouping.primary.first?.id ?? grouping.groups.first?.snapshots.first?.id
+    // The first row on screen carries the top wash: never one inside a folded
+    // group, which is not drawn.
+    let firstLaneId = grouping.primary.first?.id
+      ?? grouping.groups.first { !laneStateGroupIsCollapsed($0.id) }?.snapshots.first?.id
     if !grouping.primary.isEmpty {
       Section {
         ForEach(grouping.primary) { snapshot in
@@ -771,9 +759,7 @@ extension LanesTabView {
               toggleLaneStateGroup(bucket.id)
             }
           },
-          onAction: { action in
-            handleLaneStateBulk(action, bucket: bucket)
-          }
+          onManage: { manageLaneStateGroup(bucket) }
         )
         .textCase(nil)
         .listRowBackground(ADEColor.pageBackground)

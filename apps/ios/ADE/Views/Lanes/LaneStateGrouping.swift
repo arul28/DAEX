@@ -17,13 +17,6 @@ enum LaneListGroupBy: String, CaseIterable, Identifiable {
     case .list: return "List"
     }
   }
-
-  var symbol: String {
-    switch self {
-    case .state: return "square.stack.3d.up"
-    case .list: return "list.bullet"
-    }
-  }
 }
 
 /// The state buckets, in desktop's order
@@ -81,39 +74,26 @@ enum LaneStateGroupId: String, CaseIterable, Identifiable {
     }
   }
 
-  /// What the group header's "…" menu can do to the group as a whole. Archive
-  /// and delete open the existing batch manage sheet, so they run through the
-  /// same confirmations as a hand-picked batch.
-  var bulkActions: [LaneStateBulkAction] {
-    switch self {
-    case .done: return [.archive, .manage]
-    case .stale: return [.archive, .manage, .delete]
-    case .behind: return [.manage]
-    case .needsYou, .active, .quiet: return []
-    }
-  }
-}
-
-enum LaneStateBulkAction: String, Identifiable {
-  case archive
-  case manage
-  case delete
-
-  var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .archive: return "Archive all"
-    case .manage: return "Manage all…"
-    case .delete: return "Delete all…"
-    }
+  /// The persisted collapse marker. A group that starts folded records an
+  /// explicit open; one that starts open records an explicit close, so a
+  /// group can re-quiet on its own (the Work list's quiet-shelf rule).
+  var collapseMarker: String {
+    startsCollapsed ? "open:\(rawValue)" : "closed:\(rawValue)"
   }
 
-  var symbol: String {
+  func isCollapsed(markers: Set<String>) -> Bool {
+    startsCollapsed ? !markers.contains(collapseMarker) : markers.contains(collapseMarker)
+  }
+
+  /// The group header's "…" item, which opens the batch manage sheet for the
+  /// whole group. Archive and delete happen there, behind the same
+  /// confirmations as a hand-picked batch (desktop's `openBatchManage`). Nil
+  /// when the group offers no bulk action.
+  var bulkActionTitle: String? {
     switch self {
-    case .archive: return "archivebox"
-    case .manage: return "slider.horizontal.3"
-    case .delete: return "trash"
+    case .done, .stale: return "Archive or delete all…"
+    case .behind: return "Manage all…"
+    case .needsYou, .active, .quiet: return nil
     }
   }
 }
@@ -149,7 +129,7 @@ func classifyLaneState(
 
   let prs = currentBranchPullRequests(lane: lane, pullRequests: pullRequests)
   let openPrs = prs.filter { $0.state == "open" || $0.state == "draft" }
-  if laneNeedsYouReason(snapshot: snapshot, openPrs: openPrs) != nil {
+  if laneNeedsYou(snapshot: snapshot, openPrs: openPrs) {
     return .needsYou
   }
 
@@ -158,8 +138,10 @@ func classifyLaneState(
     return .active
   }
 
-  let merged = prs.contains { $0.state == "merged" }
-  if lane.status.behind > 0 || lane.status.remoteBehind > 0 {
+  // Desktop's `pickPrimaryPr(prs)?.state === "merged"`: an open PR outranks an
+  // older merged one, so a lane with new work in review is not Done.
+  let merged = pickPrimaryPr(prs)?.state == "merged"
+  if lane.status.behind > 0 {
     // Rebasing finished work is never the next step, as on desktop: a merged
     // lane stays Done even when it also looks behind.
     if !merged { return .behind }
@@ -172,23 +154,16 @@ func classifyLaneState(
   return .quiet
 }
 
-func laneNeedsYouReason(
+/// A chat waiting, merge conflicts, failing checks or changes requested.
+func laneNeedsYou(
   snapshot: LaneListSnapshot,
   openPrs: [PullRequestListItem]
-) -> String? {
-  if snapshot.runtime.awaitingInputCount > 0 || snapshot.runtime.bucket == "awaiting-input" {
-    return "A chat is waiting for you"
-  }
-  if snapshot.conflictStatus?.status == "conflict-active" {
-    return "Lane has merge conflicts"
-  }
-  if openPrs.contains(where: { $0.checksStatus == "failing" }) {
-    return "PR checks are failing"
-  }
-  if openPrs.contains(where: { $0.reviewStatus == "changes_requested" }) {
-    return "PR has changes requested"
-  }
-  return nil
+) -> Bool {
+  snapshot.runtime.awaitingInputCount > 0
+    || snapshot.runtime.bucket == "awaiting-input"
+    || snapshot.conflictStatus?.status == "conflict-active"
+    || openPrs.contains { $0.checksStatus == "failing" }
+    || openPrs.contains { $0.reviewStatus == "changes_requested" }
 }
 
 func laneActivityWithin(
@@ -202,7 +177,10 @@ func laneActivityWithin(
 
 func laneLatestActivityDate(_ snapshot: LaneListSnapshot) -> Date? {
   var latest: Date?
-  for raw in [snapshot.lane.lastCommitAt, snapshot.stateSnapshot?.updatedAt, snapshot.lane.createdAt] {
+  // Desktop's `laneActivityMs`: the last commit or when the lane was made.
+  // Not the state snapshot's `updatedAt`, which the host bumps whenever the
+  // lane falls behind, so every move on main would read as lane activity.
+  for raw in [snapshot.lane.lastCommitAt, snapshot.lane.createdAt] {
     guard let raw, let date = parseLaneTimestamp(raw) else { continue }
     if latest == nil || date > latest! { latest = date }
   }
@@ -259,7 +237,8 @@ struct LaneStateGroupSectionHeader: View {
   let collapsed: Bool
   let canRunLiveActions: Bool
   let onToggle: () -> Void
-  let onAction: (LaneStateBulkAction) -> Void
+  /// Opens the batch manage sheet for the group's lanes.
+  let onManage: () -> Void
 
   var body: some View {
     HStack(spacing: 6) {
@@ -278,12 +257,10 @@ struct LaneStateGroupSectionHeader: View {
             .foregroundStyle(bucket.id == .quiet ? ADEColor.textSecondary : ADEColor.textPrimary)
             .lineLimit(1)
           Spacer(minLength: 6)
+          // Plain muted digits, like the Work list's section counts.
           Text("\(bucket.displayCount)")
-            .font(.caption2.monospacedDigit().weight(.semibold))
+            .font(.caption2.monospacedDigit().weight(.medium))
             .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
             .accessibilityHidden(true)
         }
         .contentShape(Rectangle())
@@ -293,16 +270,12 @@ struct LaneStateGroupSectionHeader: View {
       .accessibilityLabel("\(bucket.id.title), \(bucket.displayCount) lane\(bucket.displayCount == 1 ? "" : "s")")
       .accessibilityHint(collapsed ? "Double tap to expand." : "Double tap to collapse.")
 
-      if !bucket.id.bulkActions.isEmpty {
+      if let bulkActionTitle = bucket.id.bulkActionTitle {
         ADEMenu {
-          ForEach(bucket.id.bulkActions) { action in
-            Button(role: action == .delete ? .destructive : nil) {
-              onAction(action)
-            } label: {
-              Label(action.title, systemImage: action.symbol)
-            }
-            .disabled(!canRunLiveActions && action == .archive)
+          Button(action: onManage) {
+            Label(bulkActionTitle, systemImage: "slider.horizontal.3")
           }
+          .disabled(!canRunLiveActions)
         } label: {
           Image(systemName: "ellipsis")
             .font(.system(size: 13, weight: .semibold))

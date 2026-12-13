@@ -1323,10 +1323,19 @@ private struct WorkStreamGroupsPreviewHost: View {
     )
   }
 
+  /// The phone's grouped-cell insets (the live screen's `workGroupedRowInsets`).
+  private let rowInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+
+  private func toggleCollapsed(_ marker: String) {
+    if collapsedSectionIds.contains(marker) {
+      collapsedSectionIds.remove(marker)
+    } else {
+      collapsedSectionIds.insert(marker)
+    }
+  }
+
   private func collapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
-    bucket.isQuiet
-      ? !collapsedSectionIds.contains("work-group-open:\(bucket.canonicalKey)")
-      : collapsedSectionIds.contains("work-group:\(bucket.canonicalKey)")
+    bucket.isCollapsed(markers: collapsedSectionIds)
   }
 
   private func row(
@@ -1371,49 +1380,6 @@ private struct WorkStreamGroupsPreviewHost: View {
     )
   }
 
-  @ViewBuilder
-  private func groupItem(
-    _ item: WorkStreamGroupItem,
-    bucket: WorkStreamGroupBucket,
-    railColor: Color,
-    isFirst: Bool,
-    isLast: Bool,
-    nextIsRow: Bool
-  ) -> some View {
-    switch item {
-    case .row(let session, let compact, let showsLane, let cluster):
-      row(
-        session,
-        compact: compact,
-        showsLaneIdentity: showsLane,
-        railColor: railColor,
-        isFirst: isFirst,
-        isLast: isLast,
-        showsDivider: nextIsRow && cluster != .last,
-        cluster: cluster
-      )
-    case .laneHeader(_, let name, let colorHex, let count):
-      WorkStreamLaneClusterHeader(
-        name: name,
-        color: LaneColorPalette.displayColor(forHex: colorHex),
-        count: count,
-        cardPadding: 4
-      )
-      .workStreamClusterSurface(.top)
-      .workLaneAccentRail(railColor, gutter: WorkRootListScreen.workLaneRailGutter, isFirst: isFirst)
-    case .tail(let kind, let count, let open):
-      WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
-        let marker = workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey)
-        if collapsedSectionIds.contains(marker) {
-          collapsedSectionIds.remove(marker)
-        } else {
-          collapsedSectionIds.insert(marker)
-        }
-      }
-      .workLaneAccentRail(railColor, gutter: WorkRootListScreen.workLaneRailGutter, isFirst: isFirst, isLast: isLast)
-    }
-  }
-
   var body: some View {
     NavigationStack {
       List {
@@ -1429,17 +1395,31 @@ private struct WorkStreamGroupsPreviewHost: View {
           Section {
             if !collapsed(bucket) {
               ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                groupItem(
-                  item,
-                  bucket: bucket,
+                WorkStreamGroupItemCell(
+                  item: item,
+                  groupKey: bucket.canonicalKey,
                   railColor: rail,
                   isFirst: index == 0,
                   isLast: index == items.count - 1,
-                  nextIsRow: index + 1 < items.count && items[index + 1].isRow
-                )
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
+                  nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+                  wide: false,
+                  rowInsets: rowInsets,
+                  onToggleMarker: toggleCollapsed
+                ) { session, layout in
+                  row(
+                    session,
+                    compact: layout.compact,
+                    showsLaneIdentity: layout.showsLane,
+                    railColor: rail,
+                    isFirst: layout.isFirst,
+                    isLast: layout.isLast,
+                    showsDivider: layout.showsDivider,
+                    cluster: layout.cluster
+                  )
+                  .listRowInsets(rowInsets)
+                  .listRowBackground(Color.clear)
+                  .listRowSeparator(.hidden)
+                }
               }
             }
           } header: {
@@ -1448,29 +1428,13 @@ private struct WorkStreamGroupsPreviewHost: View {
               collapsed: collapsed(bucket),
               canEdit: true,
               canDissolve: true,
-              onToggle: {
-                let marker = bucket.isQuiet
-                  ? "work-group-open:\(bucket.canonicalKey)"
-                  : "work-group:\(bucket.canonicalKey)"
-                if collapsedSectionIds.contains(marker) {
-                  collapsedSectionIds.remove(marker)
-                } else {
-                  collapsedSectionIds.insert(marker)
-                }
-              },
-              onEdit: {
-                editorTarget = .edit(
-                  group: bucket.group,
-                  memberCount: bucket.members.count,
-                  sessionIds: bucket.members.map(\.id),
-                  groupIds: bucket.groupIds
-                )
-              },
+              onToggle: { toggleCollapsed(bucket.collapseMarker) },
+              onEdit: { editorTarget = bucket.editorTarget },
               onDissolve: {}
             )
             .listRowBackground(ADEColor.pageBackground)
             .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowInsets(rowInsets)
           }
           .id(bucket.canonicalKey)
         }
@@ -1488,7 +1452,7 @@ private struct WorkStreamGroupsPreviewHost: View {
                   isFirst: session.id == rows.first?.id,
                   isLast: session.id == rows.last?.id
                 )
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                .listRowInsets(rowInsets)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
               }
@@ -1508,7 +1472,7 @@ private struct WorkStreamGroupsPreviewHost: View {
                     isFirst: session.id == rows.first?.id,
                     isLast: session.id == rows.last?.id
                   )
-                  .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                  .listRowInsets(rowInsets)
                   .listRowBackground(Color.clear)
                   .listRowSeparator(.hidden)
                 }
@@ -1517,17 +1481,11 @@ private struct WorkStreamGroupsPreviewHost: View {
               WorkSidebarSectionHeader(
                 group: group,
                 collapsed: collapsedSectionIds.contains(group.id),
-                onToggle: {
-                  if collapsedSectionIds.contains(group.id) {
-                    collapsedSectionIds.remove(group.id)
-                  } else {
-                    collapsedSectionIds.insert(group.id)
-                  }
-                }
+                onToggle: { toggleCollapsed(group.id) }
               )
               .listRowBackground(ADEColor.pageBackground)
               .listRowSeparator(.hidden)
-              .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+              .listRowInsets(rowInsets)
             }
             .id(group.id)
           }
@@ -1552,12 +1510,7 @@ private struct WorkStreamGroupsPreviewHost: View {
         if ProcessInfo.processInfo.arguments.contains("-adePreviewOpenGroupEditor"),
            editorTarget == nil,
            let bucket = presentation.workStreamGroups.first {
-          editorTarget = .edit(
-            group: bucket.group,
-            memberCount: bucket.members.count,
-            sessionIds: bucket.members.map(\.id),
-            groupIds: bucket.groupIds
-          )
+          editorTarget = bucket.editorTarget
         }
       }
       .sheet(item: $editorTarget) { target in

@@ -49,11 +49,10 @@ extension WorkRootListScreen {
         switch target {
         case .create(let sessionIds, _):
           try await syncService.setSessionWorkGroup(sessionIds, group: group)
-        case .edit(let previous, _, let sessionIds, let groupIds):
-          _ = try await syncService.updateWorkGroup(
+        case .edit(_, let sessionIds, let groupIds):
+          try await syncService.updateWorkGroup(
             group,
-            previousGroupId: previous.id,
-            previousGroupIds: groupIds,
+            groupIds: groupIds,
             memberSessionIds: sessionIds
           )
         }
@@ -72,7 +71,7 @@ extension WorkRootListScreen {
   func dissolveWorkGroup(_ target: WorkStreamGroupDissolveTarget) {
     Task {
       do {
-        _ = try await syncService.dissolveWorkGroup(
+        try await syncService.dissolveWorkGroup(
           target.group,
           groupIds: target.groupIds,
           memberSessionIds: target.sessionIds

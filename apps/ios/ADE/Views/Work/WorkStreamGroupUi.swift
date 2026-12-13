@@ -4,26 +4,26 @@ import SwiftUI
 /// carries the chats that will join; editing carries the group as it is now.
 enum WorkStreamGroupEditorTarget: Identifiable {
   case create(sessionIds: [String], suggestedName: String)
-  case edit(group: SessionWorkGroup, memberCount: Int, sessionIds: [String], groupIds: [String])
+  case edit(group: SessionWorkGroup, sessionIds: [String], groupIds: [String])
 
   var id: String {
     switch self {
     case .create(let ids, _): return "create:\(ids.joined(separator: ","))"
-    case .edit(let group, _, _, _): return "edit:\(group.id)"
+    case .edit(let group, _, _): return "edit:\(group.id)"
     }
   }
 
   var sessionIds: [String] {
     switch self {
     case .create(let ids, _): return ids
-    case .edit(_, _, let ids, _): return ids
+    case .edit(_, let ids, _): return ids
     }
   }
 
   var groupIds: [String] {
     switch self {
     case .create: return []
-    case .edit(_, _, _, let ids): return ids
+    case .edit(_, _, let ids): return ids
     }
   }
 }
@@ -50,8 +50,8 @@ struct WorkStreamGroupSectionHeader: View {
   let onToggle: () -> Void
   let onEdit: () -> Void
   let onDissolve: () -> Void
-  /// The Duo/iPad sessions column, whose row cards pad 10pt instead of 4pt;
-  /// the trailing cluster ends where the rows' status words end.
+  /// The Duo/iPad sessions column, whose row cards pad wider; the trailing
+  /// cluster ends where the rows' status words end.
   var wide = false
 
   private var accent: Color { WorkGroupAppearance.color(for: bucket.group.color) }
@@ -99,7 +99,7 @@ struct WorkStreamGroupSectionHeader: View {
       }
     }
     .padding(.leading, 4)
-    .padding(.trailing, wide ? 10 : 4)
+    .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: wide))
     .padding(.top, 4)
     .padding(.bottom, collapsed ? 4 : 8)
   }
@@ -186,13 +186,13 @@ struct WorkStreamGroupEditorSheet: View {
     self.onSave = onSave
     switch target {
     case .create(_, let suggestedName):
-      _name = State(initialValue: String(suggestedName.prefix(80)))
-      _icon = State(initialValue: "layers")
-      _color = State(initialValue: "indigo")
-    case .edit(let group, _, _, _):
+      _name = State(initialValue: clampWorkGroupName(suggestedName))
+      _icon = State(initialValue: WorkGroupAppearance.defaultIcon)
+      _color = State(initialValue: WorkGroupAppearance.defaultColor)
+    case .edit(let group, _, _):
       _name = State(initialValue: group.name)
-      _icon = State(initialValue: normalizeWorkGroupIcon(group.icon) ?? "layers")
-      _color = State(initialValue: normalizeWorkGroupColor(group.color) ?? "indigo")
+      _icon = State(initialValue: normalizeWorkGroupIcon(group.icon) ?? WorkGroupAppearance.defaultIcon)
+      _color = State(initialValue: normalizeWorkGroupColor(group.color) ?? WorkGroupAppearance.defaultColor)
     }
   }
 
@@ -213,7 +213,7 @@ struct WorkStreamGroupEditorSheet: View {
   }
 
   private var existingGroup: SessionWorkGroup? {
-    if case .edit(let group, _, _, _) = target { return group }
+    if case .edit(let group, _, _) = target { return group }
     return nil
   }
 
@@ -230,7 +230,8 @@ struct WorkStreamGroupEditorSheet: View {
           LaneFormSection(title: "Name") {
             LaneTextField("Group name", text: $name)
               .onChange(of: name) { _, next in
-                if next.count > 80 { name = String(next.prefix(80)) }
+                let clamped = clampWorkGroupName(next)
+                if clamped != next { name = clamped }
               }
           }
 
@@ -344,17 +345,11 @@ struct WorkStreamGroupEditorSheet: View {
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
       Spacer(minLength: 6)
-      if case .edit(_, let count, _, _) = target {
-        Text("\(count)")
-          .font(.caption2.monospacedDigit().weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 2.5)
-          .background(ADEColor.surfaceBackground.opacity(0.75), in: Capsule())
-          .overlay(
-            Capsule()
-              .strokeBorder(ADEColor.glassBorder, lineWidth: 0.5)
-          )
+      if case .edit(_, let ids, _) = target {
+        // Plain muted digits, like the real header's count.
+        Text("\(ids.count)")
+          .font(.caption2.monospacedDigit().weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
       }
     }
     .padding(14)
@@ -433,7 +428,7 @@ func buildWorkStreamGroupItems(
     let lane = lanesById[cluster.laneId]
     items.append(.laneHeader(
       laneId: cluster.laneId,
-      name: lane?.name ?? cluster.laneName,
+      name: lane?.displayName ?? cluster.laneName,
       colorHex: lane?.color,
       count: sessions.count
     ))
@@ -461,6 +456,81 @@ func buildWorkStreamGroupItems(
   }
   return items
 }
+/// How the caller should draw one session row of a group's body.
+struct WorkStreamGroupRowLayout {
+  let compact: Bool
+  let showsLane: Bool
+  /// Hairlines only between siblings: never under a cluster's last row (the
+  /// cluster's own edge ends it) or above a tail heading.
+  let showsDivider: Bool
+  let cluster: WorkStreamClusterPosition?
+  let isFirst: Bool
+  let isLast: Bool
+}
+
+/// One cell of an expanded Workstream Group, shared by the Work list and its
+/// preview so the two cannot drift. The caller draws session rows (it owns
+/// their actions); lane headings and the quiet tails are drawn here.
+struct WorkStreamGroupItemCell<Row: View>: View {
+  let item: WorkStreamGroupItem
+  let groupKey: String
+  let railColor: Color
+  let isFirst: Bool
+  let isLast: Bool
+  let nextIsRow: Bool
+  /// The Duo/iPad sessions column.
+  let wide: Bool
+  let rowInsets: EdgeInsets
+  /// Flip a persisted open marker (a quiet tail's).
+  let onToggleMarker: (String) -> Void
+  @ViewBuilder let row: (TerminalSessionSummary, WorkStreamGroupRowLayout) -> Row
+
+  var body: some View {
+    switch item {
+    case .row(let session, let compact, let showsLane, let cluster):
+      row(session, WorkStreamGroupRowLayout(
+        compact: compact,
+        showsLane: showsLane,
+        showsDivider: nextIsRow && cluster != .last,
+        cluster: cluster,
+        isFirst: isFirst,
+        isLast: isLast
+      ))
+    case .laneHeader(let laneId, let name, let colorHex, let count):
+      WorkStreamLaneClusterHeader(
+        name: name,
+        color: LaneColorPalette.displayColor(forHex: colorHex),
+        count: count,
+        cardPadding: WorkSessionRow.cardHorizontalPadding(wide: wide)
+      )
+      .workStreamClusterSurface(.top)
+      .workLaneAccentRail(
+        railColor,
+        gutter: WorkRootListScreen.workRailGutter(wide: wide, compact: false),
+        isFirst: isFirst
+      )
+      .id("work-group-lane:\(groupKey):\(laneId)")
+      .listRowInsets(rowInsets)
+      .listRowBackground(Color.clear)
+      .listRowSeparator(.hidden)
+    case .tail(let kind, let count, let open):
+      WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
+        onToggleMarker(workStreamTailOpenMarker(kind, groupKey: groupKey))
+      }
+      // Lines up with the compact rows it opens onto.
+      .workLaneAccentRail(
+        railColor,
+        gutter: WorkRootListScreen.workRailGutter(wide: wide, compact: true),
+        isFirst: isFirst,
+        isLast: isLast
+      )
+      .listRowInsets(rowInsets)
+      .listRowBackground(Color.clear)
+      .listRowSeparator(.hidden)
+    }
+  }
+}
+
 /// Horizontal inset of a lane cluster's contents from its recessed surface.
 let workStreamClusterInset: CGFloat = 6
 

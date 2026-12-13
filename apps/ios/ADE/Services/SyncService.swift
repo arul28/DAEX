@@ -14738,99 +14738,60 @@ final class SyncService: ObservableObject {
       }
       return uniqueIds
     } catch {
-      for (id, previous) in baseline {
-        try? database.setSessionWorkGroup(sessionIds: [id], group: previous)
-      }
-      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      restoreWorkGroupBaseline(baseline)
       throw error
     }
   }
 
-  /// Rename a group or change its glyph / colour on every member row.
+  /// Rename a group or change its glyph / colour on every member row. The id
+  /// stays the group's identity; only the display fields move.
   ///
-  /// The id stays the group's identity; only the display fields move.
-  @discardableResult
+  /// `groupIds` are every raw id merged into the group (one per machine that
+  /// made it), and each is sent so every copy is renamed.
   func updateWorkGroup(
     _ group: SessionWorkGroup,
-    previousGroupId: String,
-    previousGroupIds: [String] = [],
-    memberSessionIds: [String] = []
-  ) async throws -> Int {
+    groupIds: [String],
+    memberSessionIds: [String]
+  ) async throws {
     guard supportsRemoteAction("session.updateWorkGroup") else {
       throw sessionLifecycleUnsupportedError("workstream group editing")
     }
-    let derivedIds = memberSessionIds.isEmpty
-      ? workGroupMemberSessionIds(groupId: previousGroupId)
-      : memberSessionIds
-    let memberIds = Array(Set(derivedIds.filter { !$0.isEmpty }))
-    guard !memberIds.isEmpty else { return 0 }
-    let rawGroupIds = Array(Set(([previousGroupId] + previousGroupIds).filter { !$0.isEmpty }))
-    let previousGroup = collectWorkGroups(database.fetchSessions())
-      .first(where: { $0.id == previousGroupId })
-    try database.updateSessionWorkGroupMeta(
-      previousGroupId: previousGroupId,
-      previousGroupIds: previousGroupIds,
-      group: group
-    )
+    let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return }
+    let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let baseline = try database.updateSessionWorkGroupMeta(groupIds: rawGroupIds, group: group)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     do {
-      var updated = 0
-      for (scope, _) in workGroupScopesBySessionIds(memberIds) {
-        var scopeUpdated = 0
-        var firstError: Error?
-        for groupId in rawGroupIds {
-          do {
-            let result = try await sendCommand(
-              action: "session.updateWorkGroup",
-              args: [
-                "groupId": groupId,
-                "name": group.name,
-                "icon": group.icon ?? NSNull(),
-                "color": group.color ?? NSNull(),
-              ],
-              targetProjectId: scope.projectId,
-              targetProjectRootPath: scope.rootPath
-            )
-            scopeUpdated += (result as? [String: Any])?["updated"] as? Int ?? 1
-          } catch {
-            if firstError == nil { firstError = error }
-          }
-        }
-        // A merged group can carry another machine's id: one raw id that this
-        // machine does not hold must not undo the ids that did apply.
-        if scopeUpdated == 0, let firstError { throw firstError }
-        updated += scopeUpdated
+      try await fanOutWorkGroupCommand(
+        action: "session.updateWorkGroup",
+        rawGroupIds: rawGroupIds,
+        memberIds: memberIds
+      ) { groupId in
+        [
+          "groupId": groupId,
+          "name": group.name,
+          "icon": group.icon ?? NSNull(),
+          "color": group.color ?? NSNull(),
+        ]
       }
-      return updated
     } catch {
-      if let previousGroup {
-        try? database.updateSessionWorkGroupMeta(
-          previousGroupId: group.id,
-          previousGroupIds: previousGroupIds,
-          group: previousGroup
-        )
-      }
-      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      restoreWorkGroupBaseline(baseline.mapValues { Optional($0) })
       throw error
     }
   }
 
   /// Dissolve a group: every chat keeps its row and history, and becomes
   /// ungrouped. Mirrors desktop's "Ungroup threads".
-  @discardableResult
   func dissolveWorkGroup(
     _ group: SessionWorkGroup,
-    groupIds: [String] = [],
-    memberSessionIds: [String] = []
-  ) async throws -> Int {
+    groupIds: [String],
+    memberSessionIds: [String]
+  ) async throws {
     guard supportsRemoteAction("session.dissolveWorkGroup") else {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
-    let derivedIds = memberSessionIds.isEmpty
-      ? workGroupMemberSessionIds(groupId: group.id)
-      : memberSessionIds
-    let memberIds = Array(Set(derivedIds.filter { !$0.isEmpty }))
-    guard !memberIds.isEmpty else { return 0 }
+    let memberIds = Array(Set(memberSessionIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
     let baseline = memberIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
       result[id] = database.fetchSession(id: id)?.workGroup
@@ -14838,40 +14799,59 @@ final class SyncService: ObservableObject {
     try database.dissolveSessionWorkGroup(groupId: group.id, sessionIds: memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     do {
-      var updated = 0
-      for (scope, _) in workGroupScopesBySessionIds(memberIds) {
-        var scopeUpdated = 0
-        var firstError: Error?
-        for groupId in rawGroupIds {
-          do {
-            let result = try await sendCommand(
-              action: "session.dissolveWorkGroup",
-              args: ["groupId": groupId],
-              targetProjectId: scope.projectId,
-              targetProjectRootPath: scope.rootPath
-            )
-            scopeUpdated += (result as? [String: Any])?["updated"] as? Int ?? 1
-          } catch {
-            if firstError == nil { firstError = error }
-          }
-        }
-        if scopeUpdated == 0, let firstError { throw firstError }
-        updated += scopeUpdated
-      }
-      return updated
+      try await fanOutWorkGroupCommand(
+        action: "session.dissolveWorkGroup",
+        rawGroupIds: rawGroupIds,
+        memberIds: memberIds
+      ) { groupId in ["groupId": groupId] }
     } catch {
-      for (id, previous) in baseline {
-        try? database.setSessionWorkGroup(sessionIds: [id], group: previous)
-      }
-      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      restoreWorkGroupBaseline(baseline)
       throw error
     }
   }
 
-  private func workGroupMemberSessionIds(groupId: String) -> [String] {
-    database.fetchSessions()
-      .filter { $0.workGroup?.id == groupId }
-      .map(\.id)
+  /// Send one group command for every raw id to every computer holding a
+  /// member. A merged group can carry another machine's id: a raw id that one
+  /// computer does not hold must not undo the ids that did apply there, so a
+  /// computer only fails when none of its ids applied.
+  private func fanOutWorkGroupCommand(
+    action: String,
+    rawGroupIds: [String],
+    memberIds: [String],
+    args: (String) -> [String: Any]
+  ) async throws {
+    for (scope, _) in workGroupScopesBySessionIds(memberIds) {
+      var applied = false
+      var firstError: Error?
+      for groupId in rawGroupIds {
+        do {
+          _ = try await sendCommand(
+            action: action,
+            args: args(groupId),
+            targetProjectId: scope.projectId,
+            targetProjectRootPath: scope.rootPath
+          )
+          applied = true
+        } catch {
+          if firstError == nil { firstError = error }
+        }
+      }
+      if !applied, let firstError { throw firstError }
+    }
+  }
+
+  /// Put each row's group back as it was before an optimistic write.
+  private func restoreWorkGroupBaseline(_ baseline: [String: SessionWorkGroup?]) {
+    for (id, previous) in baseline {
+      do {
+        try database.setSessionWorkGroup(sessionIds: [id], group: previous)
+      } catch {
+        syncConnectLog.error(
+          "work group rollback failed session=\(id, privacy: .public) error=\(String(describing: error), privacy: .public)"
+        )
+      }
+    }
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
   }
 
   /// Group ids by the machine + project that owns them, so one action call

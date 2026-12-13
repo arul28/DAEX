@@ -2380,34 +2380,40 @@ final class DatabaseService {
     }
   }
 
-  /// Optimistic local rename / icon / colour change for every row carrying a
-  /// group. `group.id` is the new identity; rows whose stored id is the group's
-  /// previous id must move too, so `previousGroupId` names it.
+  /// Optimistic local rename / icon / colour change for every row carrying the
+  /// group under one of its raw ids (a merged group can hold one per machine).
+  /// Returns each touched row's group as it was, for the caller's rollback.
+  @discardableResult
   func updateSessionWorkGroupMeta(
-    previousGroupId: String,
-    previousGroupIds: [String] = [],
+    groupIds: [String],
     group: SessionWorkGroup
-  ) throws {
-    guard let json = SessionWorkGroupCoding.encode(group) else { return }
-    let rawIds = Set(([previousGroupId] + previousGroupIds).filter { !$0.isEmpty })
+  ) throws -> [String: SessionWorkGroup] {
+    let rawIds = Set(groupIds.filter { !$0.isEmpty })
+    var previous: [String: SessionWorkGroup] = [:]
     try withLock {
       let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
         (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
       }
-      var updated = false
       for (id, raw) in rows {
-        guard let existing = SessionWorkGroupCoding.decode(raw) else { continue }
-        guard rawIds.contains(existing.id) || workGroupKey(existing) == workGroupKey(group) else { continue }
+        guard let existing = SessionWorkGroupCoding.decode(raw), rawIds.contains(existing.id) else { continue }
+        // Each row keeps its own id, as the host's `updateWorkGroup` does: a
+        // merged group's copies stay distinct, only the display fields move.
+        var renamed = existing
+        renamed.name = group.name
+        renamed.icon = group.icon
+        renamed.color = group.color
+        guard let json = SessionWorkGroupCoding.encode(renamed) else { continue }
         _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
           try self.bindText(json, to: statement, index: 1)
           try self.bindText(id, to: statement, index: 2)
         }
-        updated = true
+        previous[id] = existing
       }
-      if updated {
+      if !previous.isEmpty {
         notifyDidChange(touchedTables: ["terminal_sessions"])
       }
     }
+    return previous
   }
 
   /// Optimistic local dissolve: every row in this group loses its membership.

@@ -785,7 +785,9 @@ device. Sections receive plain snapshots from
   (`buildWorkStreamGroupItems` in `WorkStreamGroupUi.swift`, matching desktop's
   `renderWorkGroups`). A row's long-press menu assigns, creates or removes a
   group (`session.setWorkGroup`, `session.updateWorkGroup`,
-  `session.dissolveWorkGroup`), written locally first for instant feedback.
+  `session.dissolveWorkGroup`), written locally first for instant feedback and
+  restored row by row if the computer refuses. Edit and dissolve reach every
+  member, including chats a filter hides.
 - **New session** (`WorkNewChatScreen`): Chat or CLI; the lane picker with an
   auto-create row; `WorkComposerPreferences` keeps model, access, effort and
   fast mode. CLI mode sends `work.startCliSession`; Codex gets the opening
@@ -801,12 +803,14 @@ device. Sections receive plain snapshots from
 The list groups by State by default, like the desktop sidebar
 (`LaneStateGrouping.swift` mirrors `buildLaneSidebarLayout`): the primary lane's
 main checkout is pinned above the groups, then Needs you, Active, Behind, Done,
-Stale and Quiet. Needs you is a waiting chat or a PR with failing checks or
-changes requested; Active is a running chat or activity in the last two hours;
-Behind is a lane behind its base; Done is a merged current-branch PR; Stale is
-no open PR and no activity for fourteen days; Quiet is the rest. Done, Stale and
-Quiet start folded. A group header's "…" menu archives its lanes or opens the
-batch manage sheet. The filter chip switches between State and the flat List.
+Stale and Quiet. Needs you is a waiting chat, merge conflicts, or a PR with
+failing checks or changes requested; Active is a running chat or a commit (or
+the lane's creation) in the last two hours; Behind is a lane behind its base;
+Done is a lane whose primary PR (an open PR outranks a merged one) is merged;
+Stale is no open PR and no activity for fourteen days; Quiet is the rest. Done,
+Stale and Quiet start folded. The "…" on Done, Stale and Behind opens the batch
+manage sheet for the group, where archive and delete ask first. The filter chip
+switches between State and the flat List.
 Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 
 List rows have render signatures. Detail is full-screen with collapsible

@@ -157,16 +157,14 @@ struct LanesStatePreviewHost: View {
       collapsed: collapsed,
       canRunLiveActions: true,
       onToggle: {
-        let marker = bucket.id.startsCollapsed
-          ? "open:\(bucket.id.rawValue)"
-          : "closed:\(bucket.id.rawValue)"
+        let marker = bucket.id.collapseMarker
         if collapsedMarkers.contains(marker) {
           collapsedMarkers.remove(marker)
         } else {
           collapsedMarkers.insert(marker)
         }
       },
-      onAction: { _ in }
+      onManage: {}
     )
     .textCase(nil)
     .listRowBackground(ADEColor.pageBackground)
@@ -186,9 +184,7 @@ struct LanesStatePreviewHost: View {
           }
         }
         ForEach(grouping.groups) { bucket in
-          let collapsed = bucket.id.startsCollapsed
-            ? !collapsedMarkers.contains("open:\(bucket.id.rawValue)")
-            : collapsedMarkers.contains("closed:\(bucket.id.rawValue)")
+          let collapsed = bucket.id.isCollapsed(markers: collapsedMarkers)
           Section {
             if !collapsed {
               ForEach(bucket.snapshots) { snapshot in
@@ -213,16 +209,6 @@ struct LanesStatePreviewHost: View {
             .font(.system(size: 22, weight: .heavy, design: .rounded))
             .foregroundStyle(ADEColor.textPrimary)
           Spacer()
-          HStack(spacing: 6) {
-            Image(systemName: "square.stack.3d.up")
-              .font(.system(size: 11, weight: .semibold))
-            Text("Group by State")
-              .font(.caption.weight(.semibold))
-          }
-          .foregroundStyle(ADEColor.accent)
-          .padding(.horizontal, 10)
-          .frame(height: 28)
-          .background(ADEColor.accent.opacity(0.12), in: Capsule())
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)

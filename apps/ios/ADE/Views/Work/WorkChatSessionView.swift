@@ -3508,8 +3508,7 @@ struct WorkChatSessionView: View {
           }
           .ignoresSafeArea()
         }
-        // A readable line length on a wide window (an iPad without a second
-        // column, CTO): the thread and its composer stay one centred column.
+        // The whole column on every device (see `workChatReadableWidth`).
         .frame(maxWidth: .infinity)
         // The proxy reports the layout frame; the bands the transcript was
         // allowed to grow into (header + status bar above, home indicator or

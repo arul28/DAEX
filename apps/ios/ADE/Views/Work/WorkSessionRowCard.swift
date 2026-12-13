@@ -908,9 +908,14 @@ struct WorkSessionRow: View, Equatable {
   /// maps Claude to amber — so every Claude row was already amber, and the amber
   /// "Needs you" badge that is supposed to mean *your move* stopped registering.
   /// Status now lives in exactly one place: the right-anchored slot on line 1.
+  /// The card's own horizontal padding. Section headers, lane cluster
+  /// headings and group trailing counts read it too, so a header's text and
+  /// its rows' text share one left edge and one right edge.
+  static func cardHorizontalPadding(wide: Bool) -> CGFloat { wide ? 10 : 4 }
+
   private func sessionCardSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     content()
-      .padding(.horizontal, duoRow ? 10 : 4)
+      .padding(.horizontal, Self.cardHorizontalPadding(wide: duoRow))
       .padding(.vertical, duoRow ? 11 : 10)
       .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .background(surfaceFill, in: RoundedRectangle(cornerRadius: duoRow ? 14 : 12, style: .continuous))

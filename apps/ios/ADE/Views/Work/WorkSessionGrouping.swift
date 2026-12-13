@@ -439,6 +439,7 @@ func buildWorkRootSessionPresentation(
   let workStreamGroups = organization == .byLane
     ? buildWorkStreamGroupBuckets(
       sessions: displaySessions,
+      allSessions: mergedSessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
       now: now

@@ -1070,16 +1070,8 @@ struct WorkRootListScreen: View, Equatable {
   /// The chats the editor sheet should preview: for a create, the chats that
   /// will join; for an edit, the group's current members.
   func workGroupMemberLabels(_ target: WorkStreamGroupEditorTarget) -> [String] {
-    switch target {
-    case .create(let sessionIds, _):
-      let ids = Set(sessionIds)
-      return sessionPresentation.mergedSessions.filter { ids.contains($0.id) }.map(\.title)
-    case .edit(_, _, let sessionIds, _):
-      let ids = Set(sessionIds)
-      return sessionPresentation.mergedSessions
-        .filter { ids.contains($0.id) }
-        .map(\.title)
-    }
+    let ids = Set(target.sessionIds)
+    return sessionPresentation.mergedSessions.filter { ids.contains($0.id) }.map(\.title)
   }
 
   var workFiltersSection: some View {
@@ -2970,18 +2962,12 @@ struct WorkRootListScreen: View, Equatable {
   /// quiet groups start folded, and only an explicit open is recorded. A group
   /// with live work follows the lane rule (open unless explicitly closed).
   private func workStreamGroupIsCollapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
-    bucket.isQuiet
-      ? !collapsedSectionIds.contains("work-group-open:\(bucket.canonicalKey)")
-      : collapsedSectionIds.contains("work-group:\(bucket.canonicalKey)")
+    bucket.isCollapsed(markers: collapsedSectionIds)
   }
 
   private func toggleWorkStreamGroupCollapsed(_ bucket: WorkStreamGroupBucket) {
     withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-      toggleCollapsed(
-        bucket.isQuiet
-          ? "work-group-open:\(bucket.canonicalKey)"
-          : "work-group:\(bucket.canonicalKey)"
-      )
+      toggleCollapsed(bucket.collapseMarker)
     }
   }
 
@@ -3013,8 +2999,13 @@ struct WorkRootListScreen: View, Equatable {
       : EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
   }
 
+  /// A compact row keeps the phone gutter in a wide column: its card pads 4pt.
+  static func workRailGutter(wide: Bool, compact: Bool) -> CGFloat {
+    wide && !compact ? workLaneWideRailGutter : workLaneRailGutter
+  }
+
   private func workEffectiveRailGutter(compact: Bool) -> CGFloat {
-    duoLayout.isWide && !compact ? Self.workLaneWideRailGutter : Self.workLaneRailGutter
+    Self.workRailGutter(wide: duoLayout.isWide, compact: compact)
   }
 
   /// Horizontal center of the section header's disclosure chevron (4pt leading
@@ -3191,14 +3182,32 @@ struct WorkRootListScreen: View, Equatable {
       if !collapsed {
         let items = workStreamGroupItems(bucket)
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-          workStreamGroupItemView(
-            item,
-            bucket: bucket,
+          WorkStreamGroupItemCell(
+            item: item,
+            groupKey: bucket.canonicalKey,
             railColor: railColor,
             isFirst: index == 0,
             isLast: index == items.count - 1,
-            nextIsRow: index + 1 < items.count && items[index + 1].isRow
-          )
+            nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+            wide: duoLayout.isWide,
+            rowInsets: workGroupedRowInsets,
+            onToggleMarker: { marker in
+              withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+                toggleCollapsed(marker)
+              }
+            }
+          ) { session, layout in
+            workSessionRows(
+              session,
+              compact: layout.compact,
+              showsLaneIdentity: layout.showsLane,
+              railColor: railColor,
+              isFirstInGroup: layout.isFirst,
+              showsDivider: layout.showsDivider,
+              clusterPosition: layout.cluster,
+              isLastInGroup: layout.isLast
+            )
+          }
         }
       }
     } header: {
@@ -3208,21 +3217,8 @@ struct WorkRootListScreen: View, Equatable {
         canEdit: syncService.supportsWorkGroupEditing,
         canDissolve: syncService.supportsWorkGroupDissolve,
         onToggle: { toggleWorkStreamGroupCollapsed(bucket) },
-        onEdit: {
-          workGroupEditorTarget = .edit(
-            group: bucket.group,
-            memberCount: bucket.members.count,
-            sessionIds: bucket.members.map(\.id),
-            groupIds: bucket.groupIds
-          )
-        },
-        onDissolve: {
-          workGroupDissolveTarget = WorkStreamGroupDissolveTarget(
-            group: bucket.group,
-            sessionIds: bucket.members.map(\.id),
-            groupIds: bucket.groupIds
-          )
-        },
+        onEdit: { workGroupEditorTarget = bucket.editorTarget },
+        onDissolve: { workGroupDissolveTarget = bucket.dissolveTarget },
         wide: duoLayout.isWide
       )
       .listRowBackground(ADEColor.pageBackground)
@@ -3239,65 +3235,6 @@ struct WorkRootListScreen: View, Equatable {
       openMarkers: collapsedSectionIds,
       lanesById: laneById
     )
-  }
-
-  @ViewBuilder
-  private func workStreamGroupItemView(
-    _ item: WorkStreamGroupItem,
-    bucket: WorkStreamGroupBucket,
-    railColor: Color,
-    isFirst: Bool,
-    isLast: Bool,
-    nextIsRow: Bool
-  ) -> some View {
-    switch item {
-    case .row(let session, let compact, let showsLane, let cluster):
-      workSessionRows(
-        session,
-        compact: compact,
-        showsLaneIdentity: showsLane,
-        railColor: railColor,
-        isFirstInGroup: isFirst,
-        // Hairlines only between siblings: never under a cluster's last row
-        // (the cluster's own edge ends it) or above a tail heading.
-        showsDivider: nextIsRow && cluster != .last,
-        clusterPosition: cluster,
-        isLastInGroup: isLast
-      )
-    case .laneHeader(let laneId, let name, let colorHex, let count):
-      WorkStreamLaneClusterHeader(
-        name: name,
-        color: LaneColorPalette.displayColor(forHex: colorHex),
-        count: count,
-        cardPadding: duoLayout.isWide ? 10 : 4
-      )
-      .workStreamClusterSurface(.top)
-      .workLaneAccentRail(
-        railColor,
-        gutter: workEffectiveRailGutter(compact: false),
-        isFirst: isFirst,
-        isLast: false
-      )
-      .id("work-group-lane:\(bucket.canonicalKey):\(laneId)")
-      .listRowInsets(workGroupedRowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
-    case .tail(let kind, let count, let open):
-      WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
-        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-          toggleCollapsed(workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey))
-        }
-      }
-      .workLaneAccentRail(
-        railColor,
-        gutter: Self.workLaneRailGutter,
-        isFirst: isFirst,
-        isLast: isLast
-      )
-      .listRowInsets(workGroupedRowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
-    }
   }
 
   @ViewBuilder
@@ -3605,7 +3542,7 @@ extension View {
   }
 
   /// Indents a session cell into a lane or Workstream Group section and draws
-  /// the group's accent as a 1.5pt vertical rail centered at x = 9pt (directly
+  /// the group's accent as a 1pt vertical rail centered at x = 9pt (directly
   /// under the section header's 10pt disclosure chevron at x = 4..14).
   ///
   /// Deliberately padding + overlay rather than wrapping the row in an `HStack`
@@ -3625,10 +3562,10 @@ extension View {
     isLast: Bool = false
   ) -> some View {
     if let color {
-      // One point, and it starts flush with the first row's top: it reads as
-      // the header's chevron continuing down the group, not as a border drawn
-      // beside it. A 1.5pt rail inset from the header read as a second, heavier
-      // element competing with the chevron above it.
+      // One point, starting a point below the first row's top: it reads as the
+      // header's chevron continuing down the group, not as a border drawn
+      // beside it. A heavier rail inset from the header competed with the
+      // chevron above it.
       let railWidth: CGFloat = 1
       padding(.leading, gutter)
         .overlay(alignment: .leading) {

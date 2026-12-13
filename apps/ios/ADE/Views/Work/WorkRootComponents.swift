@@ -496,9 +496,8 @@ struct WorkSidebarSectionHeader: View {
       }
     }
     .padding(.leading, 4)
-    // The trailing count ends where the rows' status words end: the wide
-    // column's row card pads 10pt, a phone row 4pt.
-    .padding(.trailing, minimal ? 10 : 4)
+    // The trailing count ends where the rows' status words end.
+    .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: minimal))
     .padding(.vertical, isQuietRow ? 3 : 8)
     .opacity(isQuietRow ? 0.72 : 1)
     .adeContextMenu {

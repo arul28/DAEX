@@ -12,15 +12,13 @@ struct SessionWorkGroup: Codable, Equatable, Hashable, Identifiable {
   var icon: String? = nil
   var color: String? = nil
 
-  /// Nil for a value a newer host sends that this build cannot read: the row
-  /// still belongs to a group, it just falls back to its id for identity.
+  /// Icon and colour are normalized; a value this build cannot read becomes
+  /// nil, and the group still renders with the default glyph and accent.
   init(id: String, name: String, icon: String? = nil, color: String? = nil) {
     self.id = id
     self.name = name
-    let normalizedIcon = normalizeWorkGroupIcon(icon)
-    let normalizedColor = normalizeWorkGroupColor(color)
-    self.icon = normalizedIcon
-    self.color = normalizedColor
+    self.icon = normalizeWorkGroupIcon(icon)
+    self.color = normalizeWorkGroupColor(color)
   }
 
   init(from decoder: Decoder) throws {
@@ -50,7 +48,10 @@ struct SessionWorkGroup: Codable, Equatable, Hashable, Identifiable {
 }
 
 private let workGroupIdPattern = try! NSRegularExpression(pattern: "^[a-zA-Z0-9_-]{1,64}$")
-private let workGroupMaxNameLength = 80
+let workGroupMaxNameLength = 80
+
+/// Desktop's named colours (`WORK_GROUP_COLOR_KEYS` in `shared/workGroups.ts`).
+let workGroupColorKeys = ["indigo", "violet", "blue", "cyan", "emerald", "amber", "orange", "rose"]
 
 func normalizeWorkGroupId(_ raw: String?) -> String? {
   guard let raw else { return nil }
@@ -75,7 +76,14 @@ func normalizeWorkGroupName(_ raw: String?) -> String? {
     .split(whereSeparator: \.isWhitespace)
     .joined(separator: " ")
   guard !cleaned.isEmpty else { return nil }
-  return String(cleaned.prefix(workGroupMaxNameLength))
+  return clampWorkGroupName(cleaned)
+}
+
+/// Desktop caps a name at 80 UTF-16 units (`slice(0, 80)`), not 80
+/// characters: an emoji counts as two, so the same name keeps the same id.
+func clampWorkGroupName(_ name: String) -> String {
+  guard name.utf16.count > workGroupMaxNameLength else { return name }
+  return String(decoding: name.utf16.prefix(workGroupMaxNameLength), as: UTF16.self)
 }
 
 func normalizeWorkGroupIcon(_ raw: String?) -> String? {
@@ -90,7 +98,7 @@ func normalizeWorkGroupColor(_ raw: String?) -> String? {
   guard let raw else { return nil }
   let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   guard !trimmed.isEmpty else { return nil }
-  if ["indigo", "violet", "blue", "cyan", "emerald", "amber", "orange", "rose"].contains(trimmed) {
+  if workGroupColorKeys.contains(trimmed) {
     return trimmed
   }
   let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
@@ -130,23 +138,25 @@ func collectWorkGroups(_ sessions: [TerminalSessionSummary]) -> [SessionWorkGrou
   for session in sessions {
     guard let group = session.workGroup else { continue }
     let key = workGroupKey(group)
-    guard var existing = byKey[key] else {
-      byKey[key] = group
-      continue
-    }
-    // Prefer the deterministic id when one side has it: both machines then end
-    // up naming the same group row.
-    let deterministicId = createSessionWorkGroupId(existing.name)
-    if existing.id != deterministicId, group.id == deterministicId {
-      existing.id = group.id
-    }
-    existing.icon = existing.icon ?? group.icon
-    existing.color = existing.color ?? group.color
-    byKey[key] = existing
+    byKey[key] = byKey[key].map { mergeWorkGroup($0, group) } ?? group
   }
   return byKey.values.sorted {
     $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
   }
+}
+
+/// Fold one more copy of a group (same canonical key) into the one in hand.
+/// The deterministic id wins when either side has it, so both machines end up
+/// naming the same group row; a missing icon or colour is filled from the copy.
+func mergeWorkGroup(_ existing: SessionWorkGroup, _ incoming: SessionWorkGroup) -> SessionWorkGroup {
+  var merged = existing
+  let deterministicId = createSessionWorkGroupId(existing.name)
+  if existing.id != deterministicId, incoming.id == deterministicId {
+    merged.id = incoming.id
+  }
+  merged.icon = existing.icon ?? incoming.icon
+  merged.color = existing.color ?? incoming.color
+  return merged
 }
 
 /// Deterministic id for a name (`grp_<slug>_<hash12>`), mirroring desktop's
@@ -166,9 +176,11 @@ func createSessionWorkGroupId(_ name: String) -> String {
       slug.append("-")
       lastWasDash = true
     }
-    if slug.count >= 36 { break }
   }
+  // Desktop's order: trim the dashes, then cut to 36, so a cut slug can end
+  // in a dash there and must here too.
   while slug.hasSuffix("-") { slug.removeLast() }
+  slug = String(slug.prefix(36))
   if slug.isEmpty { slug = "group" }
   let hash = workGroupFNV1aHash(normalized)
   return String("grp_\(slug)_\(hash)".prefix(64))

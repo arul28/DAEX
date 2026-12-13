@@ -160,8 +160,7 @@ struct LanesTabView: View, Equatable {
   }
 
   var laneGroupBy: LaneListGroupBy {
-    get { LaneListGroupBy(rawValue: laneGroupByRaw) ?? .state }
-    nonmutating set { laneGroupByRaw = newValue.rawValue }
+    LaneListGroupBy(rawValue: laneGroupByRaw) ?? .state
   }
 
   var laneStateGroupMarkers: Set<String> {
