@@ -6,6 +6,7 @@ import type { AccountProjectView } from "../../../shared/accountProject";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
+import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import {
   cloudChatFreeDefaultModelId,
   FREE_MODEL_FALLBACK_DEFAULT_ID,
@@ -13,7 +14,7 @@ import {
   pickFreeDefaultModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
-import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus } from "../../../shared/types";
+import type { AgentChatFileRef, AgentChatLaunchDefaults, AgentChatLocalFileRef, AiSettingsStatus } from "../../../shared/types";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
@@ -34,15 +35,19 @@ import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/cha
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
+import { attachmentMachine } from "../chat/draftAttachmentSources";
+import { copyDraftAttachmentsToMachine, isPortableDraftAttachment } from "../chat/draftAttachmentTransfer";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { settingsRouteFor } from "../settings/settingsManifest";
-import { resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
+import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
+import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/ReasoningEffortPicker";
+import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
 import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicker/useProviderAuthStatus";
 import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
@@ -273,6 +278,7 @@ export default function HomeComposer({
   const [controls, setControls] = useState<NativeControlState>(defaultNativeControls);
   const controlsTouchedRef = useRef(false);
   const sendInFlightRef = useRef(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const fastAllowed = useFastModeEnabled();
   const harnessPresets = useRootAppStore((state) => state.harnessPresets);
   const { recents, recordRecent } = useModelRecents();
@@ -316,6 +322,7 @@ export default function HomeComposer({
   useEffect(() => {
     setModelChoice(null);
     setEffortChoice(null);
+    setCopyError(null);
   }, [destinationScopeKey]);
 
   useEffect(() => {
@@ -369,8 +376,26 @@ export default function HomeComposer({
     [modelChoice?.options.presetId, harnessPresets, destinationScopeKey],
   );
   const provider = preset?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "opencode");
+  // The level the effort control shows, resolved as Work resolves it, so the
+  // launch Work checks before sending is the same one Home sent.
+  const reasoningDescriptor = resolveScopedModelDescriptor(
+    preset ? reasoningModelIdForLaunchTarget(preset) : effectiveModelId,
+    destinationScopeKey,
+  );
+  const reasoningTiers = useMemo(
+    () => harnessEffortTiers(preset?.harness, preset?.reasoningTiers?.length
+      ? preset.reasoningTiers
+      : reasoningDescriptor?.reasoningTiers ?? []) ?? [],
+    [preset?.harness, preset?.reasoningTiers, reasoningDescriptor?.reasoningTiers],
+  );
+  const { getReasoningForFamily } = useReasoningByFamily();
   const seededEffort = launchDefaults && launchDefaults.modelId === effectiveModelId ? launchDefaults.reasoningEffort : null;
-  const reasoningEffort = effortChoice?.modelId === effectiveModelId ? effortChoice.effort : seededEffort;
+  const reasoningEffort = resolveDisplayedReasoningEffort({
+    tiers: reasoningTiers,
+    explicitEffort: effortChoice?.modelId === effectiveModelId ? effortChoice.effort : seededEffort,
+    rememberedForFamily: reasoningDescriptor ? getReasoningForFamily(reasoningDescriptor.family) ?? null : null,
+    modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
+  });
   const fastMode = fastAllowed && Boolean(modelChoice?.options.fastMode);
   const laneMode = !selected || personal ? null : primary && !isCloudTarget ? "primary" : "new-lane";
 
@@ -410,6 +435,37 @@ export default function HomeComposer({
     }
     sendInFlightRef.current = true;
     try {
+      // A file saved on another computer (picked before the destination
+      // changed) is copied to the destination first, as a Work draft does on
+      // a machine switch. Work then finds every path on its own computer.
+      let sentAttachments: readonly AgentChatFileRef[] = attachments;
+      if (destinationBinding) {
+        const destinationMachine = machineIdForBinding(destinationBinding);
+        const elsewhere = attachments.filter((attachment): attachment is AgentChatLocalFileRef => (
+          attachment.type !== "image-url"
+          && !isPortableDraftAttachment(attachment)
+          && machineIdForBinding(attachmentMachine(attachment.path)) !== destinationMachine
+        ));
+        if (elsewhere.length > 0) {
+          try {
+            const copies = await Promise.all(elsewhere.map(async (attachment) => {
+              const [copy] = await copyDraftAttachmentsToMachine({
+                attachments: [attachment],
+                sourceBinding: attachmentMachine(attachment.path),
+                targetBinding: destinationBinding,
+              });
+              return [attachment.path, copy] as const;
+            }));
+            const moved = new Map(copies);
+            sentAttachments = attachments.map((attachment) => moved.get(attachment.path) ?? attachment);
+            setAttachments([...sentAttachments]);
+          } catch (error) {
+            setCopyError(`Couldn't copy the files to ${homePickLabel(pick!)}: ${error instanceof Error ? error.message : String(error)}. Attach them again.`);
+            return;
+          }
+        }
+      }
+      setCopyError(null);
       const remoteOrCloud = destinationBinding?.kind === "remote";
       // A computer or Cloud whose catalog Home has not read picks its own default.
       const submittedModelId = modelChoice?.id
@@ -417,7 +473,7 @@ export default function HomeComposer({
       const ok = await onSubmit({
         text,
         modelId: submittedModelId,
-        attachments,
+        attachments: sentAttachments,
         target: selected,
         launch: {
           ...(modelChoice?.options ?? { fastMode: false }),
@@ -508,6 +564,9 @@ export default function HomeComposer({
             sendOnEnter={sendOnEnter}
             busy={false}
             inputLockMessage={submitting ? "Opening your chat…" : null}
+            aboveComposerSlot={copyError ? (
+              <p role="alert" className="px-1 pb-1 text-left text-[12px] text-red-300">{copyError}</p>
+            ) : null}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}
             claudePermissionMode={controls.claudePermissionMode}
