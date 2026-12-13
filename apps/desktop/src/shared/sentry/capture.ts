@@ -125,6 +125,28 @@ export function resolveSentryMachineId(): string | null {
   }
 }
 
+let resolveUpdateRing: (() => string | null | undefined) | null = null;
+const UPDATE_RING_TAG = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/**
+ * Where updater events (`tags.area: "auto_update"`) get their `ring` tag: the
+ * rollout ring Traffic Cop last named for this account (`founder`, `friends`,
+ * `default`), so a friend's update failure groups by ring. Read at send time;
+ * an event that sets `ring` itself keeps its own. Must not do I/O.
+ */
+export function setSentryUpdateRingResolver(resolver: (() => string | null | undefined) | null): void {
+  resolveUpdateRing = resolver;
+}
+
+function currentUpdateRing(): string | null {
+  try {
+    const ring = resolveUpdateRing?.() ?? null;
+    return typeof ring === "string" && UPDATE_RING_TAG.test(ring) ? ring : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The user `beforeSend` puts on an event; for events that skip it (User Feedback). */
 export function resolveSentryUserId(): string | null {
   try {
@@ -146,6 +168,10 @@ export function captureError(error: unknown, context?: CaptureContext): string |
   api.withScope((scope) => {
     for (const [key, tag] of Object.entries(context?.tags ?? {})) {
       if (tag !== undefined && tag !== null) scope.setTag(key, String(tag));
+    }
+    if (context?.tags?.area === "auto_update" && context.tags.ring == null) {
+      const ring = currentUpdateRing();
+      if (ring) scope.setTag("ring", ring);
     }
     if (context?.extra) scope.setExtras(context.extra);
     if (context?.fingerprint?.length) scope.setFingerprint(context.fingerprint);

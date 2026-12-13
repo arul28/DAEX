@@ -300,7 +300,8 @@ const WINDOWS_HOME_NAMES = [".daex", ".ade", ".daex-alpha", ".ade-alpha"] as con
 type WindowsHomeName = (typeof WINDOWS_HOME_NAMES)[number];
 const WINDOWS_HOME_KINDS = ["dir", "link", "file", "missing"] as const;
 type WindowsHomeKind = (typeof WINDOWS_HOME_KINDS)[number];
-type WindowsHome = { kind: WindowsHomeKind; holdsState: boolean };
+/** `hasProjects`: the folder holds `projects.json` (absent from an older probe). */
+type WindowsHome = { kind: WindowsHomeKind; holdsState: boolean; hasProjects?: boolean };
 type WindowsHomes = Partial<Record<WindowsHomeName, WindowsHome>>;
 
 function isWindowsHomeKind(value: unknown): value is WindowsHomeKind {
@@ -319,8 +320,9 @@ foreach ($name in @('.daex', '.ade', '.daex-alpha', '.ade-alpha')) {
   $homePath = Join-Path $userProfile $name
   $item = Get-Item -LiteralPath $homePath -Force -ErrorAction SilentlyContinue
   $kind = if (-not $item) { 'missing' } elseif ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($item.PSIsContainer) { 'dir' } else { 'file' }
-  $holdsState = ($kind -eq 'dir') -and ((Test-Path -LiteralPath (Join-Path $homePath 'projects.json')) -or (Test-Path -LiteralPath (Join-Path $homePath 'secrets')))
-  $homeKinds[$name] = [ordered]@{ kind = $kind; holdsState = [bool]$holdsState }
+  $hasProjects = ($kind -eq 'dir') -and (Test-Path -LiteralPath (Join-Path $homePath 'projects.json'))
+  $holdsState = $hasProjects -or (($kind -eq 'dir') -and (Test-Path -LiteralPath (Join-Path $homePath 'secrets')))
+  $homeKinds[$name] = [ordered]@{ kind = $kind; holdsState = [bool]$holdsState; hasProjects = [bool]$hasProjects }
 }
 [ordered]@{
   platform = 'win32'
@@ -444,7 +446,9 @@ function parseWindowsHomeKinds(raw: unknown): WindowsHomes | null {
   const homes: WindowsHomes = {};
   for (const name of WINDOWS_HOME_NAMES) {
     const entry = raw[name];
-    if (isRecord(entry) && isWindowsHomeKind(entry.kind)) homes[name] = { kind: entry.kind, holdsState: entry.holdsState === true };
+    if (isRecord(entry) && isWindowsHomeKind(entry.kind)) {
+      homes[name] = { kind: entry.kind, holdsState: entry.holdsState === true, hasProjects: entry.hasProjects === true };
+    }
   }
   return homes;
 }
@@ -456,7 +460,8 @@ function parseWindowsHomeKinds(raw: unknown): WindowsHomes | null {
  * `.daex`, and Windows refuses to create folders through a junction over SSH
  * ("untrusted mount point"), so the bootstrap must name the real folder.
  * - `.daex` is used when it is a real folder, unless only a real `.ade` holds
- *   the machine's state (a `.daex` some build made empty).
+ *   the machine's state (a `.daex` some build made empty) or only it holds the
+ *   project list (`chooseMachineHomeDirName`).
  * - `.ade` is used when it is the only real folder.
  * - Otherwise `.daex`: a new host, or a link that leads nowhere.
  * With no probe result, the old name stays (a host the probe could not read).
@@ -470,7 +475,9 @@ function chooseWindowsRemoteHomeName(channel: RemoteRuntimeChannel, homes: Windo
   const legacyHome = homes[legacy];
   const legacyIsRealFolder = legacyHome?.kind === "dir";
   if (currentHome?.kind === "dir") {
-    return legacyIsRealFolder && !currentHome.holdsState && legacyHome.holdsState ? legacy : current;
+    const legacyHoldsMore = (!currentHome.holdsState && legacyHome?.holdsState === true)
+      || (!currentHome.hasProjects && legacyHome?.hasProjects === true);
+    return legacyIsRealFolder && legacyHoldsMore ? legacy : current;
   }
   return legacyIsRealFolder ? legacy : current;
 }

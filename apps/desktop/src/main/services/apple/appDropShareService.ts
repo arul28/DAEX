@@ -6,7 +6,7 @@ import { markExpected } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
 import { resolvePathWithinRoot } from "../shared/utils";
 import { createAppDropShareProvider, type AppDropVaultStore } from "./appDropShareProvider";
-import { appleWorkspacePath } from "./appleWorkspace";
+import { appleWorkspacePath, entersDaexData } from "./appleWorkspace";
 import { buildAppDropScopeKeys, resolveAppDropProjectIdentity } from "./appDropVault";
 import { buildUnsignedIpa, planUnsignedIpaBuild, type CloudUnsignedIpaFn } from "./unsignedIpaBuilder";
 
@@ -28,6 +28,8 @@ export type ShareTargetArgs = {
   manageKey?: string | null;
   forceNewLink?: boolean;
   agentCaller?: boolean;
+  /** Set by the brain for an agent on this computer: it may name the person's own app folder outside its lane. */
+  localCaller?: boolean;
 };
 
 export type ShareAppArgs = ShareTargetArgs & {
@@ -43,12 +45,23 @@ export type ShareAppArgs = ShareTargetArgs & {
 export type AppDropShareServiceDeps = {
   projectRoot: string;
   logger: Pick<Logger, "warn">;
-  /** The build root: for an agent, its `projectRoot` resolved inside its lane's worktree; for a person, as given. */
-  resolveRoot: (scope: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean }) => Promise<string>;
+  /**
+   * The build root: for an agent, its `projectRoot` inside its lane's worktree,
+   * or (an agent on this computer) the person's own app folder outside it as
+   * `resolveAppleNamedFolder` allows; for a person, as given.
+   */
+  resolveRoot: (scope: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean }) => Promise<string>;
+  /**
+   * The resolved root is the person's own app folder, outside the lane and
+   * this project: its link is saved under that folder, never the lane's (two
+   * apps with one bundle ID would update each other's link), and the lane's
+   * badge is left alone.
+   */
+  isStandaloneRoot?: (root: string, laneId: string | null) => boolean | Promise<boolean>;
   vault?: AppDropVaultStore | null;
   deviceVault?: AppDropVaultStore | null;
   getAccountId?: () => string | null;
-  cloudUnsignedIpa?: ((args: Parameters<CloudUnsignedIpaFn>[0] & { laneId?: string | null; chatSessionId?: string | null }) => ReturnType<CloudUnsignedIpaFn>) | null;
+  cloudUnsignedIpa?: ((args: Parameters<CloudUnsignedIpaFn>[0] & { laneId?: string | null; chatSessionId?: string | null; standaloneRoot?: string | null }) => ReturnType<CloudUnsignedIpaFn>) | null;
   /** One closed product fact per outcome (`APPLE_DEVICE_ANALYTICS_OUTCOMES`); deduplicated by the caller. */
   captureAnalytics?: (outcome: "appdrop_shared" | "appdrop_revoked") => void;
   /** DAEX Mobile's per-lane AppDrop badge. */
@@ -57,6 +70,14 @@ export type AppDropShareServiceDeps = {
     clearLaneAppDropShare?(laneId: string): void;
   } | null;
 };
+
+/** `folder` relative to the repository it is in (`.` at its top, or with no repository): stable across computers. */
+function repoRelativeFolder(folder: string): string {
+  for (let cursor = folder; ; cursor = path.dirname(cursor)) {
+    if (fs.existsSync(path.join(cursor, ".git"))) return path.relative(cursor, folder).split(path.sep).join("/") || ".";
+    if (path.dirname(cursor) === cursor) return ".";
+  }
+}
 
 export function createAppDropShareService(deps: AppDropShareServiceDeps) {
   /** Lanes whose AppDrop badge this project's service published, and the drop each shows (cleared on dispose). */
@@ -85,11 +106,27 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     return { provider, isSameAccount, signedIn: startAccountId !== null };
   };
 
-  /** The vault keys for this project + lane: origin-keyed so every computer finds the same link, plus the older path key. */
-  const scopeFor = async (laneId: string | null | undefined) => {
-    const identity = await resolveAppDropProjectIdentity(deps.projectRoot);
-    const keys = buildAppDropScopeKeys(deps.projectRoot, laneId?.trim() || "default", identity);
+  /**
+   * The vault keys for this project + lane: origin-keyed so every computer
+   * finds the same link, plus the older path key. The person's own app folder
+   * (`standaloneRoot`) is keyed by that folder instead.
+   */
+  const scopeFor = async (laneId: string | null | undefined, standaloneRoot: string | null = null) => {
+    const owner = standaloneRoot ?? deps.projectRoot;
+    const identity = await resolveAppDropProjectIdentity(owner);
+    // Two app folders in one repository share its origin: the folder's place
+    // in that repository tells them apart, the same on every computer.
+    const keys = buildAppDropScopeKeys(owner, standaloneRoot ? `folder:${repoRelativeFolder(standaloneRoot)}` : laneId?.trim() || "default", identity);
     return { vaultScopeKey: keys.primary, legacyVaultScopeKeys: keys.legacy };
+  };
+
+  /** A named root's own scope: the person's own app folder when it is one, else the lane's. */
+  const scopeForRoot = async (target: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean }) => {
+    if (!target.projectRoot?.trim() || !deps.isStandaloneRoot) return scopeFor(target.laneId);
+    const root = await deps.resolveRoot({
+      laneId: target.laneId ?? null, projectRoot: target.projectRoot, agentCaller: target.agentCaller === true, localCaller: target.localCaller === true,
+    });
+    return scopeFor(target.laneId, await deps.isStandaloneRoot(root, target.laneId ?? null) ? root : null);
   };
 
   /** The build root, the app folder and the `.ipa`, each confined to the caller's lane (an agent never names another root). */
@@ -98,15 +135,24 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       laneId: target.laneId ?? null,
       projectRoot: target.projectRoot ?? null,
       agentCaller: target.agentCaller === true,
+      localCaller: target.localCaller === true,
     });
     const safeSubPath = target.path != null ? appleWorkspacePath(scopedRoot, target.path) : null;
     const ipaPath = target.ipaPath != null ? appleWorkspacePath(scopedRoot, target.ipaPath, "file") : null;
+    // An app's folder or `.ipa` never lives in DAEX's own data, where other lanes nest.
+    for (const [flag, inside] of [["--path", safeSubPath], ["the .ipa", ipaPath]] as const) {
+      if (inside && entersDaexData(path.relative(scopedRoot, inside))) {
+        throw markExpected(new Error(`${flag} ${path.relative(scopedRoot, inside)} is inside ${BRAND.NAME}'s own data, where other lanes work; nothing was built or shared. Name the app's own folder.`), "user");
+      }
+    }
+    const standaloneRoot = deps.isStandaloneRoot && await deps.isStandaloneRoot(scopedRoot, target.laneId ?? null) ? scopedRoot : null;
     return {
       scopedRoot,
       safeSubPath,
       subPath: safeSubPath ? path.relative(scopedRoot, safeSubPath) || null : null,
       ipaPath,
-      scope: await scopeFor(target.laneId),
+      standaloneRoot,
+      scope: await scopeFor(target.laneId, standaloneRoot),
     };
   };
 
@@ -156,7 +202,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     const stillCurrent = (): boolean => !disposed
       && isSameAccount()
       && (!laneKey || (laneGenerations.get(laneKey) ?? 0) === startGeneration);
-    const { scopedRoot, safeSubPath, subPath, ipaPath: givenIpa, scope } = await resolveShareTarget(shareArgs);
+    const { scopedRoot, safeSubPath, subPath, ipaPath: givenIpa, scope, standaloneRoot } = await resolveShareTarget(shareArgs);
 
     let ipaPath = givenIpa;
     let builtOn: "prebuilt" | "local-mac" | "cloud" = "prebuilt";
@@ -165,7 +211,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     let ownedTempIpaPath: string | null = null;
     if (!ipaPath) {
       const cloudBuild: CloudUnsignedIpaFn | undefined = deps.cloudUnsignedIpa
-        ? (cloudArgs) => deps.cloudUnsignedIpa!({ ...cloudArgs, laneId: shareArgs.laneId ?? null, chatSessionId: shareArgs.chatSessionId ?? null })
+        ? (cloudArgs) => deps.cloudUnsignedIpa!({ ...cloudArgs, laneId: shareArgs.laneId ?? null, chatSessionId: shareArgs.chatSessionId ?? null, standaloneRoot })
         : undefined;
       const built = await buildUnsignedIpa(
         {
@@ -206,7 +252,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
         updateLink: shareArgs.updateLink ?? null,
         manageKey: shareArgs.manageKey ?? null,
       });
-      if (laneKey && deps.badges && stillCurrent()) {
+      if (laneKey && !standaloneRoot && deps.badges && stillCurrent()) {
         badgeDropByLane.set(laneKey, shared.dropId);
         deps.badges.setLaneAppDropShare(laneKey, {
           shareUrl: shared.shareUrl,
@@ -229,11 +275,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
   }
 
   /** `daex apple share revoke`: ask AppDrop to delete a link and drop DAEX's saved key for it. */
-  async function revoke(revokeArgs: { laneId?: string | null; link?: string | null; all?: boolean; forget?: boolean; dryRun?: boolean } = {}) {
+  async function revoke(revokeArgs: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean; link?: string | null; all?: boolean; forget?: boolean; dryRun?: boolean } = {}) {
     const { provider } = providerFor(revokeArgs.dryRun !== true);
     const result = await provider.revoke({
       linkOrId: revokeArgs.link ?? null,
-      ...(await scopeFor(revokeArgs.laneId)),
+      ...(await scopeForRoot(revokeArgs)),
       all: revokeArgs.all === true,
       forget: revokeArgs.forget === true,
       dryRun: revokeArgs.dryRun === true,
@@ -250,11 +296,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
   }
 
   /** Crash reports for the lane's link (or a named one). Read-only: never writes the vault or the disk. */
-  async function crashes(crashArgs: { laneId?: string | null; link?: string | null; manageKey?: string | null } = {}) {
+  async function crashes(crashArgs: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean; link?: string | null; manageKey?: string | null } = {}) {
     const { provider } = providerFor(false);
     return provider.fetchCrashLogs({
       linkOrId: crashArgs.link ?? null,
-      ...(await scopeFor(crashArgs.laneId)),
+      ...(await scopeForRoot(crashArgs)),
       manageKey: crashArgs.manageKey ?? null,
       outDir: null,
     });
@@ -268,6 +314,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     manageKey?: string | null;
     outDir?: string | null;
     agentCaller?: boolean;
+    localCaller?: boolean;
   } = {}) {
     const requestedOutDir = crashArgs.outDir?.trim();
     if (!requestedOutDir) throw new Error("shareCrashesDownload requires outDir.");
@@ -276,10 +323,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       laneId: crashArgs.laneId ?? null,
       projectRoot: crashArgs.projectRoot ?? null,
       agentCaller: crashArgs.agentCaller === true,
+      localCaller: crashArgs.localCaller === true,
     });
     return provider.fetchCrashLogs({
       linkOrId: crashArgs.link ?? null,
-      ...(await scopeFor(crashArgs.laneId)),
+      ...(await scopeForRoot(crashArgs)),
       manageKey: crashArgs.manageKey ?? null,
       outDir: resolvePathWithinRoot(scopedRoot, requestedOutDir, { allowMissing: true }),
       allowedRoot: scopedRoot,

@@ -140,3 +140,22 @@ describe("mapMuseNotification settled-only item kinds", () => {
     expect(completed).toEqual(expected);
   });
 });
+
+describe("mapMuseNotification session/tokenUsage refusal", () => {
+  const context = { activeTurnId: "turn-1", cwd: "/workspace" };
+  function refused(params: Record<string, unknown>): MuseNotification {
+    const base = tokenUsageNotification(10, tokenUsage({ outputTokens: 1 }));
+    return { ...base, params: { ...base.params, finishReason: "content_filter", ...params } } as MuseNotification;
+  }
+  const notices = (events: ReturnType<typeof mapMuseNotification>) => events.filter((event) => event.type === "system_notice");
+
+  it("emits one notice per refusal and keeps free-form filter details out of the chat", () => {
+    const state = createMuseEventMapperState();
+    const event = refused({ refusal: { category: "the user asked: secret text", replyHadOutput: true } });
+    const first = notices(mapMuseNotification(event, context, state));
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ severity: "warning", turnId: "turn-1" });
+    expect(JSON.stringify(first)).not.toContain("secret text");
+    expect(notices(mapMuseNotification(event, context, state))).toEqual([]);
+  });
+});

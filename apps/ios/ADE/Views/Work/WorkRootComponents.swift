@@ -647,6 +647,10 @@ struct WorkSidebarSectionHeader: View {
 struct WorkSessionLaneMenuActions {
   var colorAvailable: Bool = false
   var manageAvailable: Bool = false
+  /// Per-lane capability overrides so DAEX Cloud and fleet lanes resolve
+  /// against their own live machine rather than the focused machine.
+  var isColorAvailable: ((LaneSummary) -> Bool)? = nil
+  var isManageAvailable: ((LaneSummary) -> Bool)? = nil
   /// Per lane: it lives on an ADE Cloud computer that is asleep. Such a lane
   /// has no colour row (it needs the computer), and "Manage lane" becomes
   /// "Manage computer" (account actions, no wake).
@@ -718,7 +722,7 @@ struct WorkLaneContextMenuContent: View {
       Label("Copy", systemImage: "doc.on.doc")
     }
     let resting = actions.restsOnCloud(lane)
-    if actions.colorAvailable, !resting {
+    if actions.isColorAvailable?(lane) ?? actions.colorAvailable, !resting {
       ADEMenu {
         ForEach(LaneColorPalette.entries) { entry in
           Button {
@@ -747,7 +751,7 @@ struct WorkLaneContextMenuContent: View {
           Label("Manage computer", systemImage: "slider.horizontal.3")
         }
       }
-    } else if actions.manageAvailable {
+    } else if actions.isManageAvailable?(lane) ?? actions.manageAvailable {
       Button {
         actions.onManage(lane)
       } label: {

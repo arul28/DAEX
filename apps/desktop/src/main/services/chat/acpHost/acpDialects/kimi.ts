@@ -4,13 +4,13 @@
  * This is NOT the deprecated Python `kimi-cli`.
  *
  * Captured handshake, verified live 2026-10-05 on both the installed 0.39.1
- * baseline and 2.1.1, again 2026-10-23 on 2.3.1, and 2026-11-28 on the pinned
- * 2.8.1: `loadSession`, list, resume, **and `session/close`** (also
+ * baseline and 2.1.1, again on 2.3.1 and 2.8.1, and on Windows with 2.10.0:
+ * `loadSession`, list, resume, **and `session/close`** (also
  * delete/fork/additionalDirectories). A dummy `session/close` returns `{}`. All
  * implement the mode/model/thinking `session/set_config_option` dispatcher,
  * which ADE exposes below. Image prompts yes. Audio no. The `initialize`
- * responses are identical apart from `agentInfo.version`, so
- * `fixtures/kimi.initialize.json` (captured from 2.8.1) describes all of them.
+ * responses match apart from `agentInfo.version` and local paths, so
+ * `fixtures/kimi.initialize.json` (captured from 2.10.0) describes all of them.
  * 2.8.1 resumes and loads a 2.3.1 session in the same home, and 2.3.1 still
  * opens a home 2.8.1 has used.
  *
@@ -352,8 +352,8 @@ async function watchKimiTurnOutcome(
 /**
  * DAEX's ACP ladder word as Kimi's ACP mode id (2.8.1 `modes.ts`
  * `acpModeToToggles`: `default` and `plan` are `manual`, `yolo` is `yolo`,
- * `auto` is `auto`). Kimi's ACP mode text calls `auto` "safe operations", but
- * the engine says otherwise: `auto` ("Never Ask") approves every tool with the
+ * `auto` is `auto`). Kimi 2.10 corrected the descriptions without changing
+ * the mapping: `auto` ("Never Ask") approves tools with the
  * dangerous-command guard skipped and refuses the agent's questions, while
  * `yolo` ("Ask When Needed") still asks before a dangerous command, a
  * sensitive file or a git control path (`permissionPolicyService.ts`,

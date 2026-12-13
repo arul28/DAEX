@@ -439,6 +439,32 @@ describe("DAEX Scouts: about-you and the skill shelf on the account", () => {
     expect(a.read().text).toBe(merged);
   });
 
+  it("carries only this checkout's latest skills to its first origin, even with stale folder copies", () => {
+    const vault = createAccount().vaultFor({ synced: "ready" });
+    const shelf = createSkillShelf({ dir: tempDir("shelf"), vault: () => vault, now: shelfNow });
+    const projectCtoDir = tempDir("project");
+    const aboutYou = createAboutYouStore({ dir: tempDir("home"), vault: () => vault });
+    const localScope = "local:device-a:app";
+    const filter = { projectOrigin: null, projectScope: localScope };
+    fs.mkdirSync(path.join(projectCtoDir, "skills", "release"), { recursive: true });
+    fs.writeFileSync(path.join(projectCtoDir, "skills", "release", "SKILL.md"), "old");
+    migrateProjectToScouts({ shelf, projectCtoDir, aboutYou, ...filter });
+    const local = skillShelfView({ shelf, projectCtoDir, filter });
+    local.write("release", "latest");
+    local.write("triage", "shelf only");
+    shelf.write({ name: "other", text: "private", projectOrigin: null, projectScope: "local:device-b:app" });
+
+    const repo = { projectOrigin: "https://github.com/acme/app", projectScope: SCOPE };
+    const linked = { shelf, projectCtoDir, aboutYou, localScope, ...repo };
+    migrateProjectToScouts(linked);
+    const view = skillShelfView({ shelf, projectCtoDir, filter: repo });
+    expect(view.names()).toEqual(["release", "triage"]);
+    expect(view.read("release")).toBe("latest");
+    const revision = shelf.read("release")?.revision;
+    migrateProjectToScouts(linked);
+    expect(shelf.read("release")?.revision).toBe(revision);
+  });
+
   it("moving a project's skills and USER.md onto the account loses nothing, keeps the folder, and a second run changes nothing", () => {
     const account = createAccount();
     const vault = account.vaultFor({ synced: "ready" });

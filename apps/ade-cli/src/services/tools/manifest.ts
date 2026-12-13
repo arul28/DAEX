@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import generatedManifest from "./toolsManifest.generated.json";
 import { ToolError, type ToolErrorContext } from "./errors";
 import { TOOL_TARGETS, type ToolTarget, assertSafePackageCoordinates, isToolTarget } from "./paths";
@@ -524,11 +525,18 @@ export function parseToolsManifest(raw: unknown): ToolsManifest {
   return { schemaVersion: TOOLS_MANIFEST_SCHEMA_VERSION, generatedFrom, tools };
 }
 
+// tsup defines this in the bundled CLI. Source runs use the JSON directly.
+declare const __ADE_TOOL_PINS_GZIP__: string | undefined;
 let cachedManifest: ToolsManifest | null = null;
 
 /** The manifest generated from `package-lock.json` and bundled with the CLI. */
 export function loadToolsManifest(): ToolsManifest {
-  if (!cachedManifest) cachedManifest = parseToolsManifest(generatedManifest);
+  if (!cachedManifest) {
+    const data = typeof __ADE_TOOL_PINS_GZIP__ === "string"
+      ? JSON.parse(gunzipSync(Buffer.from(__ADE_TOOL_PINS_GZIP__, "base64")).toString("utf8"))
+      : generatedManifest;
+    cachedManifest = parseToolsManifest(data);
+  }
   return cachedManifest;
 }
 

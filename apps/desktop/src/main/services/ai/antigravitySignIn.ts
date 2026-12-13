@@ -188,6 +188,10 @@ const IDLE: Pick<AntigravitySignInState, "flowId" | "method" | "phase" | "author
   expiresAt: null,
 };
 
+// agy 1.5.30 initialize.authMethods. Keep the legacy method readable without
+// starting a process or downloading the CLI just to open Settings.
+const SIGN_IN_METHODS: readonly AntigravityAuthMethod[] = ["oauth-personal", "gemini-api-key", "agent-platform"];
+
 async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
   const disk = await inspectAntigravityCredentials().catch(() => ({ authenticated: false, method: null }));
   const base = flow
@@ -204,6 +208,7 @@ async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
     : IDLE;
   return {
     ...base,
+    supportedMethods: SIGN_IN_METHODS,
     recordedMethod: disk.method,
     signedIn: disk.authenticated,
     agentPlatform: readAdeAntigravityAgentPlatformConfig(),
@@ -473,6 +478,9 @@ export async function getAntigravitySignInState(): Promise<AntigravitySignInStat
 export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): Promise<AntigravitySignInState> {
   const method = args?.method;
   if (!isAntigravityAuthMethod(method)) throw new Error("Choose an Antigravity sign-in method.");
+  if (!SIGN_IN_METHODS.includes(method)) {
+    throw new Error("This version of Antigravity does not offer separate Gemini Enterprise sign-in. Your saved account is unchanged.");
+  }
   if (current && !current.done) finish(current, "cancelled", "Replaced by a new sign-in.");
 
   const flow: Flow = {

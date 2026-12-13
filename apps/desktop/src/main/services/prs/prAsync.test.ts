@@ -245,7 +245,7 @@ describe("prPollingService", () => {
 
     await vi.advanceTimersByTimeAsync(20_000);
     expect(refresh).toHaveBeenCalledTimes(2);
-    expect(refresh).toHaveBeenLastCalledWith({ prIds: ["pr-1"] });
+    expect(refresh).toHaveBeenLastCalledWith({ prIds: ["pr-1"], invalidateCache: false });
   });
 
   it("announces one review request across an unknown-verdict dip", async () => {

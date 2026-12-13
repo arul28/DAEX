@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { AdeExpectedError } from "../../../desktop/src/shared/expectedError";
+import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
 import {
   resolveTrustedWindowsTool,
   trustedWindowsToolKernelPath,
@@ -53,7 +54,7 @@ export function normalizeEditorExternalUrl(url: string | undefined | null): stri
 
 function execFileOpen(file: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true }, (error) => {
+    execFile(file, args, { timeout: OPEN_TIMEOUT_MS, windowsHide: true, env: guiAppLaunchEnv() }, (error) => {
       if (error) {
         reject(error);
         return;

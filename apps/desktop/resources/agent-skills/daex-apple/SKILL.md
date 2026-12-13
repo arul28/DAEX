@@ -1,6 +1,6 @@
 ---
 name: daex-apple
-description: "iOS app or SwiftUI view running on a simulator via `daex apple`, on a Mac or, from any machine (Windows, Linux), the DAEX Cloud iPhone: plan the best free or cloud route (`daex apple plan <intent> --ask`), find or create the lane's device, boot and stream it, drive by element query, screenshots, recordings, proof, SwiftUI previews."
+description: "Boot the iOS simulator on Mac for an iOS app or SwiftUI view, or use DAEX Cloud iPhone (even Windows/Linux). Free/cloud route: `daex apple plan <intent> --ask`. Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
 ---
 
 # DAEX Apple Development
@@ -39,14 +39,36 @@ never started on its own). Stop when they choose Not now. Without a person,
 follow only `fallbackOptionId` (non-publishing $0 or `stop`). A recommendation
 never authorizes upload. Recheck with `--plan <planId>` if facts may have changed.
 
-**Waiting for the person.** `--ask` waits up to 5 minutes by default. Do not
-pass a shorter `--timeout-ms`: a person needs time to read the card. If it
-prints `No answer yet` (exit code 3, `answerWait.state: "waiting"` in JSON),
-nothing ran and the card is still open for 30 minutes. Tell the person in one
-line that a choice is waiting in the chat, then run the same command again
-(now, or after a wake-up) to read their answer. Never treat it as a refusal and
-never pick for them. `answerWait.state: "closed"` means the card closed
-unanswered: ask the person in the chat before planning again.
+**Waiting for the person.** `--ask` waits about 90 seconds by default, inside
+your shell's own tool timeout, so you are never stuck on a card. Don't pass a
+shorter `--timeout-ms`. If it prints `No answer yet` (exit code 3,
+`answerWait.state: "waiting"` in JSON), nothing ran and the card stays open
+for 30 minutes. Then do exactly this:
+
+1. Tell the person in one line that a choice is waiting in the chat.
+2. If the output names a free choice (`answerWait.freeDefaultOptionId`, "You
+   may go ahead with the free choice"), you may run its steps now. It is free
+   and publishes nothing. Never take a paid or publishing option for them,
+   and never pick any option that isn't the named free choice.
+3. If there is no free choice, carry on with other work. Don't re-run the plan
+   in a loop.
+4. If they answer later, DAEX sends you a message naming their pick. Run the
+   same plan command again (same folder) to get its steps, then switch to it,
+   even if you already took the free choice.
+
+Never treat no answer as a refusal. `answerWait.state: "closed"` means the
+card closed unanswered: ask the person in the chat before planning again.
+
+**Explain the choice in plain words.** These cards can confuse people. With
+the card (or right after it), write two or three plain sentences: what each
+option does on their phone or Mac, what it costs, and roughly how long. Say
+which one you recommend and why. No jargon: say "virtual iPhone" (not
+simulator), "install link" (not IPA or AppDrop), "your workspace" (not lane),
+"Apple's TestFlight app", "your Apple developer account". When they pick an
+option that needs setup (an install link: Developer Mode, then the VPN
+profile, then a free Apple ID; TestFlight: a paid Apple Developer account),
+offer to walk them through it one step at a time, and confirm each step
+worked before the next.
 
 Use `--json` to inspect `target.appRoot`, `facts` and each option’s `steps`.
 Use `--path apps/mobile` to select one app or `--project-root <dir>` to discover
@@ -54,11 +76,16 @@ apps below a folder. Check the returned root, especially in a chat lane.
 The person's own app folder outside the project (`/tmp/x/my-app`,
 `$env:TEMP\my-app`) works: run the plan from that folder, or pass
 `--project-root <its absolute path>`; its steps carry the same
-`--project-root`. Such a plan offers only this Mac's simulator (preview,
-test, launch); sharing, a phone, a release or another machine need the
-folder opened as its own project (`daex projects add <folder>`). Another lane's worktree, the primary checkout and another
-DAEX project are refused in one line that names your lane's folder. `--json`
-and `--text` are one or the other.
+`--project-root`. Such a plan offers every route: this Mac's simulator, an
+iPhone, the free install link (AppDrop), the DAEX Cloud iPhone (its own
+credit card) and TestFlight (its own team checks). Only another Mac on the
+account is left out. A folder the person registered as its own DAEX project
+works the same way, and so does `--project-root project_<id>`. Refused, in
+one line with the folder to use instead: another lane's worktree (also
+another project's lane), this project's primary checkout. Run from such a
+folder, the plan stops; it never plans your lane's app in its place. `apple
+launch|test|share|release|run` run from the person's app folder build that
+folder, not your lane's app. `--json` and `--text` are one or the other.
 Run the chosen argv in order, replacing argv[0] (`daex`) with
 `"$DAEX_CLI_PATH"`. Keep its lane, workspace and machine flags. Planning runs
 here. A one-time destination needs no `devices use`, which changes later calls.

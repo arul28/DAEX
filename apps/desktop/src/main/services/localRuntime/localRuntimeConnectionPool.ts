@@ -3337,6 +3337,23 @@ export class LocalRuntimeConnectionPool {
     if (child && !hasChildExited(child)) signalRuntimeChildProcess(child, "SIGKILL");
   }
 
+  /**
+   * Tell an already-connected shared Brain that the desktop app is explicitly
+   * quitting (never called on window reload), so idle provider runtimes and
+   * heap caches reclaim immediately instead of waiting for the unattended idle
+   * grace window. Never spawns or reconnects a Brain if none is connected.
+   */
+  async notifyDesktopQuitting(timeoutMs = 500): Promise<void> {
+    if (this.disposed || this.stopping || this.ownedRuntimeChild) return;
+    const entry = this.activeConnection;
+    if (!entry) return;
+    try {
+      await entry.client.call("runtime/desktopQuitting", {}, { timeoutMs });
+    } catch {
+      // Older brains return methodNotFound, or the link closed mid-quit.
+    }
+  }
+
   async stopOwnedRuntimeCooperatively(options: { closeAdmission?: boolean } = {}): Promise<void> {
     if (process.platform !== "win32") {
       // The kill timer `dispose()` leaves behind dies with this process, so a
@@ -4239,6 +4256,7 @@ export class LocalRuntimeConnectionPool {
     // it and it will answer, so waiting is right and restarting it is not.
     const deadline = Date.now() + LOCAL_RUNTIME_SERVICE_REPAIR_CONNECT_TIMEOUT_MS;
     let lastError: unknown = null;
+    let repairConnectRetries = 0;
     for (;;) {
       // Outside the `try` on purpose: the catch below exists to absorb connect
       // failures and keep retrying, so a disposed pool would be retried until
@@ -4257,7 +4275,12 @@ export class LocalRuntimeConnectionPool {
       } catch (error) {
         lastError = error;
         if (Date.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 750));
+        // Short and bounded (100, 200, then 300 ms): the brain this install
+        // just started answers moments after its socket binds, and a relaunch
+        // that lands on a brain's clean idle exit must reconnect within a beat
+        // of the replacement coming up, not 750 ms later.
+        repairConnectRetries += 1;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(300, 100 * repairConnectRetries)));
       }
     }
     if (lastError instanceof LocalRuntimeCompatibilityError) {

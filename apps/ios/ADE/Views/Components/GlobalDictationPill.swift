@@ -20,15 +20,13 @@ struct GlobalDictationPill: View {
   var body: some View {
     VStack(spacing: 8) {
       if isPresented {
-        RecordingPill(
-          elapsedTime: controller.elapsedTime,
-          audioLevel: controller.audioLevel,
+        GlobalMeteredRecordingPill(
+          meter: controller.meter,
           isStarting: controller.recordingPillIsStarting,
           isFinishing: controller.isFinishing,
           startupLabel: controller.recordingPillStartupLabel,
           onCancel: { controller.cancelRecording(origin: .globalPill) },
-          onDone: { controller.finishRecording(origin: .globalPill) },
-          opaque: true
+          onDone: { controller.finishRecording(origin: .globalPill) }
         )
         .frame(maxWidth: 360)
         .padding(.top, 6)
@@ -46,6 +44,28 @@ struct GlobalDictationPill: View {
     .padding(.bottom, (isPresented || controller.clipboardNotice != nil) ? 8 : 0)
     .animation(reduceMotion ? nil : .linear(duration: 0.05), value: isPresented)
     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.clipboardNotice)
+  }
+}
+
+private struct GlobalMeteredRecordingPill: View {
+  @ObservedObject var meter: DictationController.MeterModel
+  let isStarting: Bool
+  let isFinishing: Bool
+  let startupLabel: String
+  let onCancel: () -> Void
+  let onDone: () -> Void
+
+  var body: some View {
+    RecordingPill(
+      elapsedTime: meter.elapsedTime,
+      audioLevel: meter.audioLevel,
+      isStarting: isStarting,
+      isFinishing: isFinishing,
+      startupLabel: startupLabel,
+      onCancel: onCancel,
+      onDone: onDone,
+      opaque: true
+    )
   }
 }
 

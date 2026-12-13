@@ -189,6 +189,29 @@ export function resolveProjectAdeDir(projectRoot: string): string {
 }
 
 /**
+ * Which name under `homeDir` is a channel's machine home: `chooseAdeDirName`,
+ * except that when both are real folders and only the old one holds the
+ * project list, the old one is the home. A move that failed on Windows (a
+ * file open inside) leaves `~/.ade` real, and a brain that then reached
+ * `~/.daex` made only its own folders there (`secrets/`, `brains/`, a model
+ * manifest); reading that one would show the person no projects at all.
+ */
+export function chooseMachineHomeDirName(homeDir: string, channel: string | null = null): string {
+  const names = dataFolderNames("home", channel);
+  const currentPath = path.join(homeDir, names.current);
+  const legacyPath = path.join(homeDir, names.legacy);
+  if (
+    isRealDirectory(currentPath)
+    && isRealDirectory(legacyPath)
+    && !fs.existsSync(path.join(currentPath, "projects.json"))
+    && fs.existsSync(path.join(legacyPath, "projects.json"))
+  ) {
+    return names.legacy;
+  }
+  return chooseAdeDirName(homeDir, names, machineAdeHomeHoldsState);
+}
+
+/**
  * The default machine home of a package channel: `~/.daex` (`~/.daex-alpha`),
  * or `~/.ade` (`~/.ade-alpha`) until it moves. Same rule and memo as
  * `resolveProjectAdeDir`. An explicit `ADE_HOME` is the caller's to honor.
@@ -197,7 +220,7 @@ export function resolveDefaultAdeHome(channel: string | null = null, homeDir: st
   const key = `${channel === "alpha" ? "alpha" : "stable"}\0${homeDir}`;
   const cached = homeDirCache.get(key);
   if (cached) return cached;
-  const resolved = path.join(homeDir, chooseAdeDirName(homeDir, dataFolderNames("home", channel), machineAdeHomeHoldsState));
+  const resolved = path.join(homeDir, chooseMachineHomeDirName(homeDir, channel));
   homeDirCache.set(key, resolved);
   return resolved;
 }

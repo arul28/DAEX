@@ -223,6 +223,13 @@ Beta is an update track of the normal install, not a separate app: same
   `install_not_landed`). At most once per version and outcome (sent keys in
   `<userData>/update-health-reports.json`); signed out, offline or no machine
   key sends nothing and tries again next launch; 5 s timeout, never blocks.
+  The machine key is the directory key (`sync-cloud-relay.json`, the one
+  `machines.machine_key` holds), never the push-relay key: sending the wrong
+  one made every check-in a `403 unknown_machine` up to `1.2.145-beta.7`. A
+  non-2xx answer is a scrubbed Sentry warning (fingerprint
+  `["auto_update", "health_report_refused", <status>]`, tags `http_status`,
+  `outcome`, `update_kind`, `failure_reason`, `track`, `platform`,
+  `shell_version`, `ring`), once per status and outcome per launch.
   Traffic Cop uses the check-ins for its auto-brake and staged
   `founder -> friends -> default` promotion, both observe-only until the owner
   turns them on (`rollout-rings.mjs policy`; see
@@ -520,7 +527,16 @@ Beta is an update track of the normal install, not a separate app: same
   target, and one canary (of either track) gates the whole set. Needs
   attention's "Update all" never reads done for a stopped rollout (the
   stopped dialog says why). While any rollout is out, this computer's own
-  restart waits for it.
+  restart waits for it. The iPhone app's "Update all" (Settings › Machines
+  and General) runs the same rules
+  (`apps/ios/ADE/Services/MachineCanaryFleetUpdate.swift`, wired in
+  `MachineUpdateStore.swift`): lowest-impact canary first, a wait on the
+  phone's live machine state (debounced change events, no polling) that
+  ends just before the attempt's own grace, "Updating first (canary)…",
+  "Verifying health…" and "Waiting for <canary>…" with Cancel on each row,
+  and a stopped alert with Try again or Update remaining anyway. A Try again
+  after a timeout waits on the canary's install still landing instead of
+  sending it twice.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 
@@ -725,6 +741,15 @@ work; this section is the wire contract it reads.
   Electron's event loop was wedged), the brain fails fast with a clear restart
   message, logs `brain.desktop_bridge_unresponsive` (warn), and captures a
   scrubbed Sentry warning (`desktop_bridge_unresponsive_on_remote_update`).
+- **Closed app opened by the brain**: with the app closed, the brain opens it
+  (`openApp`; macOS `open -g -a`, Windows `cmd /c start`, Linux the AppImage)
+  and waits up to 60 s for it on the bridge. The brain is the app binary run
+  as Node, and macOS `open` passes the caller's environment to the app, so
+  every launch goes through `guiAppLaunchEnv` (`shared/hostRuntimeEnv.ts`):
+  without it the app inherits `ELECTRON_RUN_AS_NODE=1`, starts as plain Node
+  and exits without a window. The CLI's own app launches (`daex desktop open`,
+  `daex setup`, `daex open daex://…`) and the brain's computer-use `open -a`
+  use the same helper.
 - **Quit deadline** during handoff: a soft mark at 10 s, 15 s after Squirrel
   signals staging complete, and a hard bound of 5 min on macOS (60 s
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls

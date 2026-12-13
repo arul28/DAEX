@@ -262,7 +262,12 @@ describe("binary resolution", () => {
     const binaryPath = path.join(home, "bin", process.platform === "win32" ? "ade.exe" : "ade");
     fs.mkdirSync(path.dirname(binaryPath), { recursive: true });
     fs.writeFileSync(binaryPath, "", { mode: 0o755 });
-    fs.mkdirSync(path.join(home, "runtime", target, "node_modules"), { recursive: true });
+    const runtimeRoot = path.join(home, "runtime", target);
+    fs.mkdirSync(path.join(runtimeRoot, "node_modules"), { recursive: true });
+    fs.writeFileSync(
+      path.join(runtimeRoot, ".ade-sdk-channel"),
+      JSON.stringify({ channel: "latest", checksumVerified: true }),
+    );
 
     const resolved = await resolveBinary({
       home,
@@ -271,7 +276,7 @@ describe("binary resolution", () => {
         throw new Error("must not download");
       },
     });
-    expect(resolved).toMatchObject({ binaryPath, source: "cached-download" });
+    expect(resolved).toMatchObject({ binaryPath, source: "cached-download", checksumVerified: true });
   });
 
   it("falls back to an `ade` found on PATH before downloading", async () => {

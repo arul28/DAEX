@@ -24,18 +24,22 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
     --path <dir>           Target a specific app in the workspace.
     --project-root <dir>   Discover apps in this folder: in the lane, or the person's own app folder
-                           outside the project (never another lane or DAEX project). Its steps name it too.
+                           outside the project, a project id too (never another lane). Its steps name it.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
-    --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
+    --timeout-ms <ms>      How long --ask waits for the person's pick (default 90 seconds).
     --json | --text        One or the other, not both.
 
   No answer within the wait prints "No answer yet" and exits 3: nothing ran
-  and the card stays open for 30 minutes. Run the same command again to read
-  the person's answer. Every option that spends credits asks each time.
+  and the card stays open for 30 minutes. It names the free choice you may
+  take meanwhile (never a paid or publishing one), if there is one. A later
+  pick is sent to you as a message; run the same command again to get its
+  steps. Every option that spends credits asks each time.
 
-  Run from an app folder outside the lane, the plan uses that folder; from a
-  folder it may not use, it plans the lane and says which folder it used.
+  Run from an app folder outside the lane, the plan uses that folder, with
+  every route (simulator, iPhone, install link, cloud iPhone, TestFlight).
+  From an app folder it may not use (another lane), it stops and names the
+  folder to use; it never plans the lane's app instead.
 `,
   run: `${ADE_BANNER}
   Install a development build on your iPhone with Xcode and devicectl.
@@ -1610,7 +1614,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
     --project-root <dir>   An app folder of the person's own outside the project (an agent on this
-                           computer; never another lane or DAEX project). Runs on the lane's simulator.
+                           computer; never another lane). Runs on the lane's simulator or the phone.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.

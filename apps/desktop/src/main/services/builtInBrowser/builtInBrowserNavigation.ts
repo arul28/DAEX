@@ -33,11 +33,28 @@ export function normalizeBrowserUrl(rawUrl: string): string {
   return parsed.href;
 }
 
+const CLOUD_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "a9fe:a9fe",
+  "metadata.google.internal",
+  "metadata.goog",
+  "fd00:ec2::254",
+]);
+
+function normalizeNavigationHost(hostname: string): string {
+  const stripped = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (stripped.startsWith("::ffff:")) return stripped.slice("::ffff:".length);
+  if (stripped.startsWith("0:0:0:0:0:ffff:")) return stripped.slice("0:0:0:0:0:ffff:".length);
+  return stripped;
+}
+
 export function isAllowedNavigationUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol === "about:") return parsed.href.startsWith("about:blank");
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol === "about:") return parsed.href === "about:blank";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (CLOUD_METADATA_HOSTS.has(normalizeNavigationHost(parsed.hostname))) return false;
+    return true;
   } catch {
     return false;
   }

@@ -265,7 +265,14 @@ Renderer components are under `renderer/components/`.
   `UnifiedBuiltInPages.tsx`, `WhereScopePicker.tsx`, `ProjectScopePicker.tsx`,
   `useComposioConnections.ts`, `useAllMacApps.ts`, `useIntegrationScopes.ts`,
   `MachineIntegrationWarning.tsx` for a computer stuck on DAEX MCP,
-  `IntegrationChrome.tsx`; [composio-connections.md](./composio-connections.md)),
+  `IntegrationChrome.tsx` (the page system every integration shares: header,
+  `IntegrationDetails`, `IntegrationDangerZone`, `IntegrationSection`),
+  `integrationStyles.ts`; [composio-connections.md](./composio-connections.md)),
+  App Store Connect: `AppStoreConnectSection.tsx`,
+  `integrations/AppStoreConnectHome.tsx` (apps, activity, prompts),
+  `integrations/AppStoreConnectTeams.tsx`, `integrations/AppleIdSignInFlow.tsx`,
+  brain `main/services/appStoreConnect/` (`appStoreConnectOverview.ts` for the
+  home's reads) ([app-store-connect.md](./app-store-connect.md)),
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
@@ -410,6 +417,17 @@ Renderer components are under `renderer/components/`.
   and never retries on an in-process brain. With `--socket` and an inherited
   `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
   warns which one it uses.
+- **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
+  real folders (a move that failed on Windows), the brain at start copies the
+  other name's `projects.json` records this list lacks, whole, with their
+  database records, and touches no project folder
+  (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
+  makes it once, so a project removed later stays removed.
+- **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
+  every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
+  installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
+  `projects.json` (`chooseMachineHomeDirName`). The model manifest cache is
+  written in `ADE_HOME`, so it no longer makes a stray `~/.daex`.
 - **Project ids** hash the folder as this machine resolves it. When that
   differs from the stored id, the stored id becomes an alias in
   `project-aliases.json`.

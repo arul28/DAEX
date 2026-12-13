@@ -49,7 +49,7 @@ export type DraftScheduler = {
    * none, the scheduler is stopped, or the read failed. With `minAt`, a send
    * due before it is skipped so it cannot hide a later one.
    */
-  nextWakeAt(minAt?: number): number | null;
+  nextWakeAt(minAt?: number, options?: { strict?: boolean }): number | null;
 };
 
 const DEFAULT_RETRY_DELAY_MS = 60_000;
@@ -198,7 +198,7 @@ export function createDraftScheduler(options: DraftSchedulerOptions): DraftSched
       if (stopped) return;
       tickOrRereadAfterCurrent();
     },
-    nextWakeAt: (minAt) => {
+    nextWakeAt: (minAt, readOptions) => {
       if (stopped) return null;
       try {
         return options.wakeAt ? options.wakeAt(now(), minAt) : options.nextFireAt(now());
@@ -206,6 +206,9 @@ export function createDraftScheduler(options: DraftSchedulerOptions): DraftSched
         options.logger.warn("draft.scheduler_next_fire_read_failed", {
           message: error instanceof Error ? error.message : String(error),
         });
+        // A caller that must not mistake "unreadable" for "none" (the brain's
+        // clean idle exit) gets the error instead.
+        if (readOptions?.strict) throw error;
         return null;
       }
     },

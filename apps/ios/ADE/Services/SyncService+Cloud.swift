@@ -1056,6 +1056,8 @@ enum CloudWakeResult: Equatable {
 
 @MainActor
 extension SyncService {
+  private static let cloudRosterISOFormatter = ISO8601DateFormatter()
+
   /// How often the phone asks the account server at most. Asked when the
   /// account's machine list loads (sign-in, the app coming back to the
   /// front), never on a timer.
@@ -1134,6 +1136,8 @@ extension SyncService {
     // The last account's ADE Cloud computers and wake messages go too.
     setCloudMachines([])
     cloudAccountMachineKeys = nil
+    cloudAccountKeyByFleetKey = [:]
+    DeletedFocusedCloudComputer.left = []
     clearCloudWakeFailures()
   }
 
@@ -2084,7 +2088,7 @@ extension SyncService {
       }
       if !entry.chats.contains(where: { $0.id == row.chatId }) {
         let activity = nonEmptyTrimmed(row.lastActivityAt)
-          ?? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: row.updatedAt / 1000))
+          ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: row.updatedAt / 1000))
         // It waits on the person's answer, which wakes its computer. A deleted
         // computer took that card with it: the turn was stopped.
         let waiting = row.status == "waiting"
@@ -2153,7 +2157,7 @@ extension SyncService {
           toolType: copy.isShell ? "shell" : (nonEmptyTrimmed(copy.toolType) ?? "cli"),
           status: copy.status == "running" ? .idle : .ended,
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
-            ?? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
+            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
         ))
       }
       projects[origin] = entry

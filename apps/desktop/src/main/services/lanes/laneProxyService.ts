@@ -32,10 +32,13 @@ export function createLaneProxyService({
   logger,
   config: userConfig,
   broadcastEvent,
+  isBlockedPort,
 }: {
   logger: Logger;
   config?: Partial<ProxyConfig>;
   broadcastEvent: (ev: LaneProxyEvent) => void;
+  /** Optional hook to reject internal DAEX loopback ports from being proxied. */
+  isBlockedPort?: (port: number) => boolean;
 }) {
   const cfg: ProxyConfig = { ...DEFAULT_CONFIG, ...userConfig };
   const routes = new Map<string, ProxyRoute>();
@@ -43,6 +46,18 @@ export function createLaneProxyService({
   let server: http.Server | null = null;
   let startedAt: string | undefined;
   let startPromise: Promise<ProxyStatus> | null = null;
+
+  function assertAllowedTargetPort(targetPort: number): void {
+    if (!Number.isInteger(targetPort) || targetPort < 1024 || targetPort > 65535) {
+      throw new Error(`Invalid proxy target port: ${targetPort}. Expected an unprivileged port between 1024 and 65535.`);
+    }
+    if (cfg.proxyPort > 0 && targetPort === cfg.proxyPort) {
+      throw new Error(`Refusing to proxy to the lane proxy's own port (${targetPort}).`);
+    }
+    if (isBlockedPort?.(targetPort)) {
+      throw new Error(`Refusing to proxy to internal port ${targetPort}.`);
+    }
+  }
 
   // --- helpers ---------------------------------------------------------------
 
@@ -132,19 +147,48 @@ export function createLaneProxyService({
     };
 
     const proxyReq = http.request(options, (proxyRes) => {
+      proxyRes.on("error", (err) => {
+        logger.warn("lane_proxy.upstream_response_error", {
+          targetPort,
+          error: err.message,
+        });
+        if (!res.destroyed) {
+          if (!res.headersSent) {
+            res.writeHead(502, { "Content-Type": "text/plain" });
+            res.end(`Proxy error: upstream at port ${targetPort} failed`);
+          } else {
+            res.destroy(err);
+          }
+        }
+      });
       res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
       proxyRes.pipe(res, { end: true });
     });
 
+    let clientClosed = false;
+    const abortUpstream = () => {
+      clientClosed = true;
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    };
+    req.on("aborted", abortUpstream);
+    res.on("close", () => {
+      if (!res.writableEnded) abortUpstream();
+    });
+
     proxyReq.on("error", (err) => {
+      if (res.destroyed || clientClosed) return;
       logger.warn("lane_proxy.upstream_error", {
         targetPort,
         error: err.message,
       });
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end(`Proxy error: upstream at port ${targetPort} unreachable`);
+      } else {
+        // Headers/body already started streaming: destroy instead of appending
+        // plaintext into the middle of an HTTP response body.
+        res.destroy(err);
       }
-      res.end(`Proxy error: upstream at port ${targetPort} unreachable`);
     });
 
     req.pipe(proxyReq, { end: true });
@@ -186,6 +230,12 @@ export function createLaneProxyService({
     if (!route) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end(`No route for hostname: ${host.split(":")[0]}`);
+      return;
+    }
+
+    if (route.targetPort === cfg.proxyPort || isBlockedPort?.(route.targetPort)) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Refusing to proxy to a blocked or self-loop port");
       return;
     }
 
@@ -254,8 +304,17 @@ export function createLaneProxyService({
             reject(error);
           };
 
-          srv.once("error", (error: NodeJS.ErrnoException) => {
-            rejectStart(error);
+          srv.on("error", (error: NodeJS.ErrnoException) => {
+            if (!settled) {
+              rejectStart(error);
+              return;
+            }
+            logger.error("lane_proxy.runtime_server_error", {
+              error,
+              errorText: error.message,
+              code: error.code,
+              port: cfg.proxyPort,
+            });
           });
 
           srv.listen(listenPort, "127.0.0.1", () => {
@@ -304,10 +363,11 @@ export function createLaneProxyService({
      */
     async stop(): Promise<void> {
       if (!server) return;
+      const activeServer = server;
+      server = null;
 
       return new Promise((resolve) => {
-        server!.close(() => {
-          server = null;
+        activeServer.close(() => {
           startedAt = undefined;
           startPromise = null;
           const status = buildStatus();
@@ -315,6 +375,8 @@ export function createLaneProxyService({
           logger.info("lane_proxy.stopped");
           resolve();
         });
+        // Close keep-alive / HMR / SSE sockets so teardown never hangs.
+        activeServer.closeAllConnections?.();
       });
     },
 
@@ -322,6 +384,7 @@ export function createLaneProxyService({
      * Add or update a proxy route for a lane.
      */
     addRoute(laneId: string, targetPort: number, laneName?: string): ProxyRoute {
+      assertAllowedTargetPort(targetPort);
       const hostname = buildHostname(laneId, laneName);
 
       const route: ProxyRoute = {

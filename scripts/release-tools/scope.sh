@@ -48,7 +48,7 @@ echo "ios:     changed_files=$ios_changes since=$IOS_LAST_TAG"
 # the scanned runs has not changed in that window (its job is path-filtered),
 # so its baseline is the run of the last commit that changed it: deployed
 # there means unchanged since. A failed or missing job there stays UNKNOWN.
-surfaces="webclient account-directory webhook-relay tunnel-relay push-relay"
+surfaces="website webclient account-directory webhook-relay tunnel-relay password-key-service push-relay"
 found=""   # "name=sha" pairs; bash 3.2 (macOS) has no associative arrays
 base_of() { for p in $found; do [ "${p%%=*}" = "$1" ] && { echo "${p#*=}"; return; }; done; }
 for run in $(gh run list --repo "$REPO" --workflow deploy-web.yml --branch main \
@@ -65,7 +65,21 @@ for run in $(gh run list --repo "$REPO" --workflow deploy-web.yml --branch main 
   [ "$all" = 1 ] && break
 done
 for s in $surfaces; do
-  if [ "$s" = webclient ]; then
+  if [ "$s" = website ]; then
+    # Keep these inputs aligned with the website filter in deploy-web.yml.
+    paths="
+      apps/web
+      apps/account-directory/src/cloud/plans.ts
+      apps/account-directory/src/cloud/contract.ts
+      apps/account-directory/src/cloud/inviteCode.ts
+      apps/account-directory/src/cloud/billingPaths.ts
+      apps/account-directory/src/cloud/pricingHeader.ts
+      apps/account-directory/src/cloud/errorCodes.ts
+      apps/desktop/src/shared/brandNames.ts
+      apps/desktop/src/shared/brand.ts
+      package-lock.json
+    "
+  elif [ "$s" = webclient ]; then
     paths="apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts"
   else
     # The root package-lock.json is the Workers' one workspace lockfile.

@@ -28,6 +28,7 @@ import {
   type RolloutPolicy,
   type VersionHealthSummary,
 } from "./healthReports";
+import { emitLayerOfferChanges } from "./ringLayerOffers";
 import { listUpdateRings, promoteRing, type RingSummary } from "./rolloutRings";
 import {
   ALL_PLATFORMS,
@@ -505,11 +506,30 @@ async function evaluateStage(
     return result;
   }
   result.status = "promoted";
-  console.log("updates.auto_promoted", JSON.stringify({ appId, track, fromRing, toRing, version: promoted.targetVersion, healthy: result.healthy }));
+  console.log("updates.auto_promoted", JSON.stringify({
+    appId,
+    track,
+    fromRing,
+    toRing,
+    version: promoted.targetVersion,
+    healthy: result.healthy,
+    // Pins that took the source's fast-layer offer (target pins marked auto); `default` is always 0.
+    layerOffers: promoted.promoted.filter((pin) => pin.hasLayerOffer).length,
+  }));
   args.hooks?.onControlEvent?.(
     null,
     { action: "auto_promoted", track, ring: toRing },
     `${appId}:${track}:${fromRing}->${toRing}:${promoted.targetVersion}`,
+    now,
+  );
+  // Like a manual promotion: each pin that took the source's fast-layer offer.
+  emitLayerOfferChanges(
+    args.hooks,
+    "layer_offer_set",
+    { appId, track, ringName: toRing },
+    promoted.promoted
+      .filter((pin) => pin.hasLayerOffer)
+      .map((pin) => ({ appId, track, ringName: toRing, platform: pin.platform, version: pin.layerOfferVersion })),
     now,
   );
   return result;

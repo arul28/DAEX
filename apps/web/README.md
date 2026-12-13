@@ -1,6 +1,6 @@
-# ADE Web
+# DAEX website
 
-Marketing site + download page for ADE (Agentic Development Environment).
+Public marketing pages, documentation, app links and downloads.
 
 ## Dev
 
@@ -24,6 +24,44 @@ cd apps/web
 npm run build
 npm run preview
 ```
+
+## Cloudflare deployment
+
+Use Node 24 and run these commands at the repository root. The backend
+workspace pins Wrangler. The marketing site keeps its own lockfile.
+
+```bash
+npm ci
+npm --prefix apps/web ci
+npm --prefix apps/web test
+npm --prefix apps/web run build
+npm --prefix apps/web run deploy:staging
+```
+
+Staging serves `https://daex-web-staging.arulsharma1028.workers.dev` with no
+zone routes. Leave the analytics variables unset. The `website` job in
+`deploy-web.yml` builds production on main, including changes to the shared
+pricing contract, plans and brand. The production Worker uses four explicit
+routes. The hosted app and account subdomains are separate services.
+
+### Production and rollback
+
+The four routes serve the apex and www names of daex.dev and ade-app.dev.
+Both zones use proxied DNS. The apex records use reserved placeholder
+addresses and each www record aliases its own apex. These records have no
+application origin. Keep them proxied and keep all four routes attached.
+
+After a deploy, check the production build at
+`https://daex-web-production.arulsharma1028.workers.dev` and the public sites.
+Verify TLS, page and asset headers, docs, downloads, Apple association JSON,
+the old site's anonymous redirect and the signed-in and `?from=daex.dev`
+exceptions. Production CI needs permission to edit Worker routes in both zones.
+
+If a release fails, pause deployments and restore the previous working version
+of `daex-web-production` in Workers & Pages, then repeat the checks. To return
+to a different origin, verify it can serve the four hosts over HTTPS first.
+Restore its DNS targets while still proxied, verify those records, then change
+the proxy settings and remove the routes only after cached answers expire.
 
 ## iPhone app page
 
@@ -57,7 +95,7 @@ Never put a personal `phx_` API key in either `VITE_` variable. Personal keys ar
 
 ### X ads conversions
 
-Each X conversion event has its own oct.js website tag id, read at build time; an unset id turns that event off. `src/lib/xConversions.ts` loads `platform.twitter.com/oct.js` on the first conversion and follows the PostHog rules above (off after an opt-out or for a bot, and only once the visit is a person's):
+The website job takes the two public X website tag IDs from repository variables named below. Each X conversion event has its own oct.js website tag id, read at build time; an unset id turns that event off. `src/lib/xConversions.ts` loads `platform.twitter.com/oct.js` on the first conversion and follows the PostHog rules above (off after an opt-out or for a bot, and only once the visit is a person's):
 
 - `VITE_X_PIXEL_SITE_VISIT`: the landing page view (once per page load).
 - `VITE_X_PIXEL_DOWNLOAD`: the download buttons (`X_DOWNLOAD_CTAS`), from the same click that sends `ade_marketing_cta_clicked`.

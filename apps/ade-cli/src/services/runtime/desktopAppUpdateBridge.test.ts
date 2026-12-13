@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -8,9 +9,25 @@ import {
   DESKTOP_APP_UPDATE_INSTALL_METHOD,
   DESKTOP_APP_UPDATE_STATUS_METHOD,
   DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD,
+  openApp,
   requestDesktopAppTrackSwitch,
   requestDesktopAppUpdate,
 } from "./desktopAppUpdateBridge";
+
+const childProcessMock = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  spawn: vi.fn(),
+}));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: childProcessMock.execFile, spawn: childProcessMock.spawn };
+});
+
+vi.mock("../../lib/trustedWindowsTools", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/trustedWindowsTools")>();
+  return { ...actual, resolveTrustedWindowsTool: (tool: string) => `C:\\Windows\\System32\\${tool}.exe` };
+});
 
 const tempDirs: string[] = [];
 const openServers: net.Server[] = [];
@@ -51,6 +68,9 @@ async function startServer(
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
+  childProcessMock.execFile.mockReset();
+  childProcessMock.spawn.mockReset();
   connectSentry(null as unknown as SentryApi);
   for (const socket of openSockets.splice(0)) {
     socket.destroy();
@@ -255,5 +275,49 @@ describe("desktopAppUpdateBridge liveness probe", () => {
         probeMethod: DESKTOP_APP_UPDATE_STATUS_METHOD,
       }),
     );
+  });
+});
+
+describe("openApp from the brain", () => {
+  // The brain is the app's own executable run as Node, and the launcher hands
+  // the app this environment (macOS `open` too): an app that inherits the
+  // brain's Node settings boots as plain Node and exits without a window.
+  it.each([
+    ["darwin", "/Applications/ADE.app"],
+    ["win32", "C:\\Users\\someone\\AppData\\Local\\Programs\\ADE\\ADE.exe"],
+    ["linux", "/home/someone/Applications/ADE.AppImage"],
+  ] as const)("opens the %s app without the brain's Node settings", async (platform, appPath) => {
+    vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+    vi.stubEnv("NODE_PATH", "/Applications/ADE.app/Contents/Resources/app.asar/node_modules");
+    vi.stubEnv("NODE_COMPILE_CACHE", "/Users/someone/.daex/cache/node-compile");
+    vi.stubEnv("ADE_APPIMAGE_CLI", "1");
+    vi.stubEnv("ADE_HOME", "/Users/someone/.daex");
+    childProcessMock.execFile.mockImplementation(
+      (_file: string, _args: string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+        callback(null, "", "");
+      },
+    );
+    childProcessMock.spawn.mockImplementation(() => {
+      // Linux resolves on "spawn", Windows (`cmd /c start`) on a clean "exit".
+      const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      queueMicrotask(() => {
+        child.emit("spawn");
+        child.emit("exit", 0);
+      });
+      return child;
+    });
+
+    await openApp(appPath, platform);
+
+    const launcher = platform === "darwin" ? childProcessMock.execFile : childProcessMock.spawn;
+    expect(launcher).toHaveBeenCalledTimes(1);
+    const env = (launcher.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env;
+    expect(env).toBeDefined();
+    expect(env).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
+    expect(env).not.toHaveProperty("NODE_PATH");
+    expect(env).not.toHaveProperty("NODE_COMPILE_CACHE");
+    expect(env).not.toHaveProperty("ADE_APPIMAGE_CLI");
+    // The rest of this machine's environment stays, its ADE home included.
+    expect(env?.ADE_HOME).toBe("/Users/someone/.daex");
   });
 });

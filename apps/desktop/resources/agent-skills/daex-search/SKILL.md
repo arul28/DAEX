@@ -1,6 +1,6 @@
 ---
 name: daex-search
-description: "Search DAEX chats across projects, and this project's terminals, PRs, commits, branches, lanes, files, Linear issues and proof (`daex search`), instead of grepping .ade/."
+description: "Search DAEX chats across projects or project terminals, PRs, commits, branches, lanes, files, Linear issues and proof via `daex search`, instead of grepping .ade/."
 ---
 
 # DAEX search

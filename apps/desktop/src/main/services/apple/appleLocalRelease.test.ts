@@ -315,11 +315,35 @@ describe("apple release --dry-run preflight", () => {
     const result = await runAppleLocalRelease({ dryRun: true }, deps);
     expect(result.ok).toBe(false);
     const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry.status]));
-    expect(byId).toMatchObject({ xcode: "pass", appStoreConnect: "fail", project: "pass", scheme: "pass", bundleId: "pass", version: "pass", developmentTeam: "fail" });
+    expect(byId).toMatchObject({ xcode: "pass", appStoreConnect: "fail", project: "pass", scheme: "pass", bundleId: "warn", appRecord: "skip", version: "pass", developmentTeam: "fail" });
     expect(result.checks?.map((entry) => entry.id)).toEqual([
-      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "version", "developmentTeam", "infoPlist", "appIcon", "exportCompliance",
+      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "appRecord", "version", "developmentTeam", "infoPlist", "appIcon", "exportCompliance",
     ]);
     expect(calls.some((argv) => argv.includes("archive") || argv.includes("-exportArchive"))).toBe(false);
+  });
+
+  it("never passes the App Store Connect lines without Apple's answer: a missing app fails, an unasked one is not a pass", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+    const run = async (_command: string, args: string[]) => {
+      if (args.includes("-version")) return { stdout: "Xcode 27.0\nBuild version 27A1", stderr: "" };
+      if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+      if (args.includes("-showBuildSettings")) {
+        return { stdout: "Build settings for action build and target Demo:\n    WRAPPER_EXTENSION = app\n    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo\n    DEVELOPMENT_TEAM = TEAM123456\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const statuses = async (lookupAppRecord?: AppleLocalReleaseDeps["lookupAppRecord"]) => {
+      const result = await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { run, ...(lookupAppRecord ? { lookupAppRecord } : {}) }));
+      return { ok: result.ok, byId: Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry.status])) };
+    };
+    const missing = await statuses(async () => ({ state: "no_app", bundleIdRegistered: false }));
+    expect(missing.ok).toBe(false);
+    expect(missing.byId).toMatchObject({ appStoreConnect: "pass", bundleId: "fail", appRecord: "fail" });
+    const unasked = await statuses();
+    expect([unasked.byId.appStoreConnect, unasked.byId.bundleId, unasked.byId.appRecord]).not.toContain("pass");
+    const found = await statuses(async () => ({ state: "found", bundleIdRegistered: true, appName: "Demo", appId: "1" }));
+    expect(found.byId).toMatchObject({ appStoreConnect: "pass", bundleId: "pass", appRecord: "pass" });
   });
 
   it("carries the project's bound App Store Connect team (and --team) into credential resolution", async () => {

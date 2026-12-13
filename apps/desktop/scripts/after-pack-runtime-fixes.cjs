@@ -697,6 +697,32 @@ module.exports = async function afterPack(context) {
   }
   console.log(`[afterPack] Added daex CLI wrappers: ${daexAliases.map((aliasPath) => path.basename(aliasPath)).join(", ")}`);
 
+  const cliFastPath = path.join(resourcesRoot, "ade-cli", "cli-fast.cjs");
+  let builtCliVersion = "";
+  try {
+    const { execFileSync } = require("node:child_process");
+    builtCliVersion = execFileSync(
+      process.execPath,
+      ["-e", 'const m = require(process.argv[1]); process.stdout.write(String(m.BUNDLED_CLI_VERSION || ""));', cliFastPath],
+      {
+        env: { ...process.env, ADE_CLI_NO_DELEGATE: "1" },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15_000,
+      },
+    ).trim();
+  } catch {
+    builtCliVersion = "";
+  }
+  const packagedVersion = String(context?.packager?.appInfo?.version || "").trim();
+  if (builtCliVersion && builtCliVersion !== "0.0.0" && (!packagedVersion || builtCliVersion === packagedVersion)) {
+    // Immutable signed version stamp read by CLI shims to answer `--version`
+    // without booting Electron-as-node (only when no compatible brain layer
+    // overrides the shell). Derived from the built CLI bundle itself so an
+    // unstamped local build (0.0.0) never disagrees with its wrapper.
+    fs.writeFileSync(path.join(resourcesRoot, "ade-cli", "version"), `${builtCliVersion}\n`, "utf8");
+  }
+
   pruneUnneededRuntimePayload(runtimeRoot, platform, runtimeFetchedToolPackageNames);
   pruneForeignDarwinArchPackages(runtimeRoot, context, platform);
   assertPackagedRuntimeTargets(resourcesRoot, context, platform);

@@ -34,6 +34,7 @@ import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { afterWakeSettles } from "../power/wakeSettle";
 
 /** GitHub's own webhook payload limit; the hosted relay enforces the same 25 MB. */
 const MAX_GITHUB_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
@@ -1192,6 +1193,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       scheduleRelayPollRetry();
       return;
     }
+    // The events that queued while the machine slept drain after its wake
+    // settles (`wakeSettle.ts`): the windows and phones reconnecting go first.
+    await run.wait(afterWakeSettles("github_relay"));
     const config = buildGithubRelayConfig();
     const useLegacyProjectRoute = shouldUseLegacyGitHubRelayProjectRoute(config);
     const accountAccessToken = args.getAccountAccessToken
@@ -1234,7 +1238,6 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       }
     };
     try {
-      const initialCursor = getIngressCursor("github-relay");
       const baseUrl = config.apiBaseUrl!.replace(/\/+$/, "");
       const legacyAuthToken = gitHubRelayAuthorizationToken(config);
       if (useLegacyProjectRoute) {
@@ -1472,7 +1475,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         relayHistorySkipChecked = true;
         return headCursor;
       };
-      let startCursor = initialCursor;
+      let startCursor = getIngressCursor("github-relay");
       if (!startCursor && !relayHistorySkipChecked && repo && !useLegacyProjectRoute) {
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }

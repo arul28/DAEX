@@ -5,13 +5,12 @@ import {
   aiStatusRootMatches,
   aiStatusUpdatedRoot,
   getAiStatusCached,
-  statusCachePin,
   peekAiStatusCached,
 } from "../../../lib/aiDiscoveryCache";
 import { selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
 
 /**
- * The free-models block of the AI status on the machine `runtimePin` names
+ * The free-models block of the AI status on the machine `pin` names
  * (`shared/freeModels.ts`). Reads the shared status cache, so it adds no
  * request of its own beyond the one every picker already shares.
  *
@@ -23,14 +22,10 @@ import { selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
  * `active` false reads nothing (a picker whose chat does not run on that
  * machine, such as a new chat on ADE Cloud): `status` stays null.
  */
-export function useFreeModelsStatus(runtimePin: OpenProjectBinding | null, active = true): {
+export function useFreeModelsStatus(pin: OpenProjectBinding | null, active = true): {
   status: AiFreeModelsStatus | null;
   refresh: () => Promise<boolean>;
 } {
-  const projectBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
-  // The status cache keys the tab's own machine without a pin, as
-  // `useProviderAuthStatus` does.
-  const pin = statusCachePin(runtimePin, projectBindingKey);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;

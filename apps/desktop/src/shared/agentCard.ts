@@ -592,13 +592,13 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
       // Parity with the controls every client drew before the descriptor:
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
-      // option); an MCP approval only when the provider honours a scope; the
+      // option); OpenCode and MCP only when the provider honours a scope; the
       // rest always.
       const copilotSessionOption = request.source === "copilot"
         ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
         : null;
-      const offersAllowForChat = meta?.mcpElicitation === true
-        ? meta.persistenceSupported === true
+      const offersAllowForChat = meta?.mcpElicitation === true || request.source === "opencode"
+        ? meta?.persistenceSupported === true
         : request.source === "copilot"
           ? copilotSessionOption !== null
           : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);

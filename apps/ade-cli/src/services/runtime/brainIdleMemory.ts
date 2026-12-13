@@ -1,6 +1,7 @@
 import v8 from "node:v8";
 import vm from "node:vm";
 import type { AdeRuntime } from "../../bootstrap";
+import { CALM_LOOP_SHARE, loopBusyShareSince, loopMark } from "../../../../desktop/src/main/services/power/wakeSettle";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { brainLogPath } from "../projects/machineLayout";
 import { createBrainLogger } from "./brainLogger";
@@ -88,6 +89,16 @@ const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
  */
 const WAKE_HOLD_MS = 2 * 60_000;
 
+/**
+ * Stage 2 ends in a full collection that holds the main thread: about 0.5 s
+ * on an idle 4-core DAEX Cloud computer, and 2.2 s measured in the minute
+ * after a wake, when the links from before the sleep close (so the brain
+ * reads "nobody is connected") while every overdue timer, the reconnecting
+ * clients and the queued webhooks all run at once. It waits until the main
+ * thread was calm (`CALM_LOOP_SHARE`) over a wait of exactly this long.
+ */
+const LOOP_PROBE_MS = 3_000;
+
 let desktopClients = 0;
 let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -95,8 +106,53 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
+let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
+/** Unattended agents went since the last Stage 2: their teardown left garbage, so the next one skips the ten-minute wait. */
+let agentsReleasedSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
+/**
+ * `performance.now()` when the last desktop window said it is quitting, until
+ * any client connects again. Read by the clean idle exit
+ * (`brainCleanIdleExit.ts`), the only thing that may end the brain after a quit.
+ */
+let desktopQuitNotedAtMs: number | null = null;
+const desktopQuitListeners = new Set<() => void>();
+
+export type BrainClientPresence = {
+  desktopClients: number;
+  remoteClients: number;
+  desktopQuitNotedAtMs: number | null;
+  wakeHoldLeftMs: number;
+};
+
+/** Who uses this brain now, for the clean idle exit's gate. */
+export function readBrainClientPresence(): BrainClientPresence {
+  return { desktopClients, remoteClients, desktopQuitNotedAtMs, wakeHoldLeftMs: wakeHoldLeftMs() };
+}
+
+function notifyDesktopQuitListeners(): void {
+  for (const listener of [...desktopQuitListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener never blocks the quit's memory release or a disconnect.
+    }
+  }
+}
+
+/**
+ * Told each time a desktop says it is quitting, and again each time the last
+ * client leaves while that quit still stands (a second socket of the quitting
+ * app, a probe, or a phone closing after it), so the clean idle exit looks at
+ * once instead of at its next recheck. Returns the unsubscribe.
+ */
+export function onDesktopQuitNoted(listener: () => void): () => void {
+  desktopQuitListeners.add(listener);
+  return () => {
+    desktopQuitListeners.delete(listener);
+  };
+}
 
 /**
  * A cloud computer woke (or shows a sign of it): no idle release for
@@ -116,6 +172,8 @@ export type UserClientKind = "desktop" | "remote";
 
 export function noteUserClientOpened(kind: UserClientKind): void {
   setBrainLoopWatchdogDormant(false);
+  // Any client back (a relaunch, a reload, a phone) cancels a pending clean idle exit.
+  desktopQuitNotedAtMs = null;
   if (kind === "desktop") {
     desktopClients += 1;
     if (historyTimer) clearTimeout(historyTimer);
@@ -136,10 +194,13 @@ export function noteUserClientOpened(kind: UserClientKind): void {
 export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySources | null): void {
   if (kind === "desktop") desktopClients = Math.max(0, desktopClients - 1);
   else remoteClients = Math.max(0, remoteClients - 1);
+  if (desktopQuitNotedAtMs != null && desktopClients === 0 && remoteClients === 0) notifyDesktopQuitListeners();
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
-  if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
+  if (kind === "desktop" && desktopClients === 0 && Date.now() - desktopQuitReleasedAtMs >= 10_000) {
+    desktopLeftSinceIdleRelease = true;
+  }
   // Right after a wake the window that left is a link that died in the sleep: the
   // held unattended and stage 2 releases give these back later if it does not return.
   if (kind === "desktop" && desktopClients === 0 && wakeHoldLeftMs() === 0) {
@@ -160,6 +221,79 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (kind === "desktop" && desktopClients === 0 && !historyTimer) scheduleHistoryRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !idleTimer) scheduleIdleRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !agentTimer) scheduleUnattendedAgentRelease(RELEASE_DELAY_MS);
+}
+
+export type DesktopQuittingReleaseResult = {
+  releasedAgents: number;
+  keptAgents: number;
+  releasedMemory: boolean;
+};
+
+/**
+ * The last desktop window is explicitly quitting (Cmd+Q / File -> Exit, never
+ * a window reload). Immediately reclaim idle provider runtimes (0 ms grace
+ * instead of waiting `UNATTENDED_AGENT_IDLE_MS`), draft warmups, desktop
+ * helpers, retained history, SQLite caches, and V8 heap pages when no other
+ * client or sync peer is connected. Active turns, pending approvals, provider
+ * schedules, CLI sessions, and connected sync peers remain untouched.
+ */
+export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
+  // A desktop quitting is what lets the clean idle exit consider leaving. The
+  // count is not judged here: the quitting app can hold a second socket (a
+  // probe) that closes a moment later. The exit itself needs no client at all
+  // after its grace window, so any other live client still holds the brain.
+  if (sources) {
+    desktopQuitNotedAtMs = performance.now();
+    notifyDesktopQuitListeners();
+  }
+  if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+  latestSources = sources;
+  const runtimes = safeList(sources);
+  for (const runtime of runtimes) {
+    try {
+      runtime.agentChatService?.releaseAllDraftWarmups?.("desktop_quit");
+    } catch {
+      // Best-effort cleanup on explicit desktop quit.
+    }
+    releaseDesktopHelpers(runtime);
+  }
+  if (anySyncDeviceConnected(runtimes)) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+
+  let releasedAgents = 0;
+  let keptAgents = 0;
+  for (const runtime of runtimes) {
+    try {
+      const result = runtime.agentChatService?.releaseUnattendedRuntimes?.(0);
+      releasedAgents += result?.released ?? 0;
+      keptAgents += result?.kept ?? 0;
+    } catch {
+      keptAgents += 1;
+    }
+  }
+  if (releasedAgents > 0) {
+    machineLogger()?.info("brain.desktop_quit_agents_released", {
+      released: releasedAgents,
+      kept: keptAgents,
+    });
+  }
+
+  releaseHistory(sources);
+
+  let releasedMemory = false;
+  if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
+    const now = Date.now();
+    lastIdleReleaseAtMs = now;
+    desktopQuitReleasedAtMs = now;
+    desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
+    releaseIdleMemory(runtimes);
+    releasedMemory = true;
+  }
+  return { releasedAgents, keptAgents, releasedMemory };
 }
 
 /**
@@ -214,9 +348,12 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (released > 0) {
       machineLogger()?.info("brain.unattended_agents_released", { released, kept });
       // Provider teardown frees runtime closures/buffers after Stage 2 may
-      // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
-      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
-        releaseIdleMemory(runtimes);
+      // already have run at t=3s: Stage 2 again, with all its holds (no chat
+      // running, no sync device, the wake hold, a calm main thread).
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") {
+        agentsReleasedSinceIdleRelease = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        scheduleIdleRelease(LOOP_PROBE_MS);
       }
     }
     // Look again while a project can still run a chat: the pass above also
@@ -243,6 +380,7 @@ function scheduleHistoryRelease(delayMs: number): void {
 }
 
 function scheduleIdleRelease(delayMs: number): void {
+  const loopAtArm = loopMark();
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
@@ -259,7 +397,7 @@ function scheduleIdleRelease(delayMs: number): void {
       releaseHistory(latestSources);
     }
     const sinceLastMs = Date.now() - lastIdleReleaseAtMs;
-    if (!desktopLeftSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
+    if (!desktopLeftSinceIdleRelease && !agentsReleasedSinceIdleRelease && sinceLastMs < MIN_IDLE_RELEASE_INTERVAL_MS) {
       scheduleIdleRelease(MIN_IDLE_RELEASE_INTERVAL_MS - sinceLastMs);
       return;
     }
@@ -268,8 +406,19 @@ function scheduleIdleRelease(delayMs: number): void {
       scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
       return;
     }
+    // Judge the main thread over one probe-long wait only: a longer one says
+    // nothing about the last seconds, and a shorter one too little.
+    if (delayMs !== LOOP_PROBE_MS) {
+      scheduleIdleRelease(LOOP_PROBE_MS);
+      return;
+    }
+    if (loopBusyShareSince(loopAtArm, LOOP_PROBE_MS / 2) >= CALM_LOOP_SHARE) {
+      scheduleIdleRelease(RETRY_WHILE_BUSY_MS);
+      return;
+    }
     lastIdleReleaseAtMs = Date.now();
     desktopLeftSinceIdleRelease = false;
+    agentsReleasedSinceIdleRelease = false;
     releaseIdleMemory(runtimes);
   }, delayMs);
   idleTimer.unref?.();

@@ -20,7 +20,8 @@ describe("scaffoldProjectTemplate", () => {
 
     expect(fs.readFileSync(path.join(targetDir, "README.md"), "utf8")).toBe("my notes\n");
     expect(fs.readFileSync(path.join(targetDir, "package.json"), "utf8")).toBe('{"name":"mine"}\n');
-    expect(result.skipped.sort()).toEqual(["README.md", "package.json"]);
+    // The starter's test needs its own package.json's test tools, so it is left out too.
+    expect(result.skipped.sort()).toEqual(["App.test.tsx", "README.md", "package.json"]);
     expect(result.written).toContain("App.tsx");
     const appJson = JSON.parse(fs.readFileSync(path.join(targetDir, "app.json"), "utf8"));
     expect(appJson.expo).toMatchObject({ name: "My 1st App!", slug: "my-1st-app", ios: { bundleIdentifier: "com.example.my1stapp" } });

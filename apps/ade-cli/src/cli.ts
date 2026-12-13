@@ -343,10 +343,11 @@ import {
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { assertWordNamesFolder } from "./cliStrayWords";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
+import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
-import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
 import { forgetCliSessionsToReopen } from "../../desktop/src/main/services/pty/cliReopenAfterRestart";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
@@ -551,7 +552,6 @@ import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
-import { createProjectScaffoldService } from "../../desktop/src/main/services/projects/projectScaffoldService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
 import { withLinkSummary } from "./connectionLinkSummary";
@@ -942,6 +942,7 @@ import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../.
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
 import { boundServiceOutputLogs } from "./services/runtime/runtimeLogMaintenance";
@@ -990,6 +991,14 @@ import {
   startBrainHeartbeat,
 } from "./services/runtime/brainHeartbeat";
 import { publishServedRuntimeSocket } from "./services/runtime/adeCliShim";
+import {
+  BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
+  brainOrderlyExitCode,
+  clearBrainIdleExitRecord,
+  readBrainCleanIdleExitFacts,
+  startBrainCleanIdleExitMonitor,
+  writeBrainIdleExitRecord,
+} from "./services/runtime/brainCleanIdleExit";
 import { type CliGlobalValueFlag, isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
 import { helpFlagBeforeTerminator, terminatorIndex } from "./cliHelpFlag";
 import { ADE_BANNER } from "./help/banner";
@@ -1259,6 +1268,8 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-wait-element"
+  | "expo-servers"
   | "apple-release"
   | "apple-lease"
   | "apple-install"
@@ -7636,6 +7647,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
+ * the output switch, and a word after it is a stray argument the verb refuses
+ * (exit 2), never text that silently flips the output to JSON.
+ */
+const APPLE_OUTPUT_ONLY_TEXT_VERBS: ReadonlySet<string> = new Set([
+  "plan", "test", "release", "share", "status", "preview", "preview-render", "run", "build", "stop", "start",
+  "launch", "relaunch", "runtimes", "devices", "logs", "screenshot", "proof", "snapshot", "record",
+]);
+function outputOnlyTextCommand(command: readonly string[]): boolean {
+  const family = command[0]?.toLowerCase() ?? "";
+  if (family === "expo") return true;
+  if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
+  const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
+  return APPLE_OUTPUT_ONLY_TEXT_VERBS.has(verb);
+}
+
 function isCommandTextValue(
   argv: string[],
   index: number,
@@ -7645,6 +7673,7 @@ function isCommandTextValue(
   const token = argv[index];
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
+  if (outputOnlyTextCommand(command)) return false;
   const next = argv[index + 1];
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
@@ -18441,16 +18470,81 @@ function resetIosSimAliasDeprecationForTests(): void {
  * built, screenshotted, and inspected the primary checkout instead of its own
  * code.
  */
+/** An app folder's own files: an Xcode project or workspace, XcodeGen, SwiftPM, or Expo's config. */
+const APP_FOLDER_MARKERS: readonly RegExp[] = [
+  /\.xcodeproj$/i, /\.xcworkspace$/i, /^project\.yml$/, /^Package\.swift$/, /^app\.json$/, /^app\.config\.(?:js|ts|json|cjs|mjs)$/,
+];
+
+/** `dir` (its entries `names`) is an app's folder: a marker file, an Expo `package.json`, or an `ios/` holding an Xcode project. */
+function isAppFolder(dir: string, names: readonly string[]): boolean {
+  if (names.some((name) => APP_FOLDER_MARKERS.some((marker) => marker.test(name)))) return true;
+  if (names.includes("package.json")) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as Record<string, Record<string, unknown> | undefined>;
+      if (manifest.dependencies?.expo || manifest.devDependencies?.expo) return true;
+    } catch {
+      // Unreadable: not an Expo manifest.
+    }
+  }
+  if (names.includes("ios")) {
+    try {
+      return fs.readdirSync(path.join(dir, "ios")).some((name) => /\.(?:xcodeproj|xcworkspace)$/i.test(name));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * The app folder an agent's shell stands in when that is outside its lane and
+ * its project (the person's own `/tmp/x/MyApp`, or a folder under `%TEMP%`):
+ * the nearest folder at or above the shell's folder with an app's own files,
+ * stopping at a repository's top and never reaching the home folder or a
+ * drive's root. Null in a shell with no lane or project, inside them, or with
+ * no app here. A build verb (`launch`, `test`, `share`, …) builds this folder
+ * rather than the lane's app; the brain still checks it is not another lane.
+ * `publishing` (share, release, a phone install): a folder elsewhere in the
+ * project (its primary checkout, a sibling lane) is sent too, so the brain
+ * refuses it, instead of the lane's app going out in its place.
+ */
+function callerAppFolderOutsideLane(publishing = false): string | null {
+  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+  const project = process.env.ADE_PROJECT_ROOT?.trim() || null;
+  if (!workspace && !project) return null;
+  const cwd = process.cwd();
+  if (isNetworkPath(cwd)) return null;
+  const real = realpathIfExists(cwd);
+  const within = (root: string | null) => Boolean(root && isPathInside(real, realpathIfExists(path.resolve(root))));
+  if (within(workspace ?? project) || (!publishing && within(project))) return null;
+  const home = realpathIfExists(os.homedir());
+  for (let dir = real; ; dir = path.dirname(dir)) {
+    if (pathsEqual(dir, home) || path.dirname(dir) === dir) return null;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return null;
+    }
+    if (isAppFolder(dir, names)) return dir;
+    if (names.includes(".git")) return null;
+  }
+}
+
 function iosSimulatorRootArgs(
   args: string[],
   laneId: string | null,
   globalProjectRoot: string | null,
+  followCallerAppFolder = false,
+  publishingVerb = false,
 ): JsonObject {
   const explicitRoot =
     readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
   if (explicitRoot) {
     return { projectRoot: resolveCliPathArg(explicitRoot), ...(laneId ? { laneId } : {}) };
   }
+  const ownFolder = followCallerAppFolder ? callerAppFolderOutsideLane(publishingVerb) : null;
+  if (ownFolder) return { projectRoot: ownFolder, ...(laneId ? { laneId } : {}) };
   if (laneId) return { laneId };
   return { projectRoot: callerWorkspaceRoot() };
 }
@@ -18751,6 +18845,12 @@ function iosSimulatorErrorHint(
   if (message.includes(APPLE_DEVICE_ALREADY_RECORDING_CODE)) {
     return "Another lane is recording this device — stop it there with: daex apple record-stop --lane <lane named above>";
   }
+  // Off a Mac there is nothing to install a runtime into: the message already names the routes that work.
+  if (message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE) && process.platform !== "darwin") {
+    return subcommand === "test" || subcommand === "tests"
+      ? `For tests: ${BRAND.CLI} apple plan test --ask picks a Mac on your ${BRAND.NAME} network or the ${BRAND.CLOUD_NAME} iPhone.`
+      : null;
+  }
   if (message.includes(APPLE_RUNTIME_NOT_INSTALLED_CODE) || message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE)) {
     return "See runtimes: daex apple runtimes · install one (a large download; ask the person first): daex apple runtimes install [--version <v>]";
   }
@@ -19023,6 +19123,14 @@ function assertStrictAppleVerbArgs(
   });
 }
 
+/** `daex apple` verbs that build, upload or read the app's folder (see `callerAppFolderOutsideLane`). */
+const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
+  "launch", "open", "build", "test", "tests", "share", "release", "run", "expo", "expo-preview", "expo-compat", "expo-tunnel-start",
+]);
+
+/** Verbs that put the app somewhere others get it: share, release, a phone install. */
+const PUBLISHING_APPLE_VERBS: ReadonlySet<string> = new Set(["share", "release", "run", "expo-tunnel-start"]);
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19098,8 +19206,21 @@ function buildIosSimulatorPlan(
   // call never STARTS an automatic recording. Read once here, before the
   // verb's own flags, and carried on every step of the call.
   const noRecord = sub !== "share" && readFlag(args, ["--no-record"]);
+  // A build or upload verb from the person's own app folder outside the lane
+  // builds that folder, never the lane's app in its place.
+  const followCallerAppFolder = !hasExplicitLaneFlag && CALLER_APP_FOLDER_VERBS.has(sub);
+  // A phone preview sends the app to a phone, as a share does.
+  const publishingVerb = PUBLISHING_APPLE_VERBS.has(sub)
+    || (["expo", "expo-preview"].includes(sub) && args.some((token) => token === "--phone" || token === "--physical" || token === "--on-phone"));
   const rootArgs = (): JsonObject =>
-    iosSimulatorRootArgs(args, laneId, globalProjectRoot);
+    iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder, publishingVerb);
+  // A plain stray word that names no folder here is the answer (exit 2), not a path for another computer.
+  // A named lane's folders are on that lane's worktree, which only the brain knows: it checks those.
+  const checkFolderWord = (command: string, word: string, projectRoot: string | null = null): void => {
+    if (targetMachine || hasExplicitLaneFlag) return;
+    const root = projectRoot ?? globalProjectRoot;
+    assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
+  };
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
@@ -19170,7 +19291,7 @@ function buildIosSimulatorPlan(
   const appleShareHelperPlan = tryBuildAppleSharePlan(
     sub,
     args,
-    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message) },
+    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message), checkFolderWord },
     {
       shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp"),
       shareRevokeMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareRevoke"),
@@ -19239,6 +19360,7 @@ function buildIosSimulatorPlan(
     if (strict.values.path && strict.positional) {
       throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
     }
+    if (strict.positional) checkFolderWord("expo preview", strict.positional, strict.values.projectRoot ?? null);
     const appFolder = strict.values.path ?? strict.positional;
     const expoGo = strict.flags.expoGo === true;
     const build = strict.flags.build === true;
@@ -19249,12 +19371,16 @@ function buildIosSimulatorPlan(
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
       }
       if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      // The `--lane` handed on would stop the tunnel from reading the app
+      // folder this shell stands in, so that folder goes as its root here.
+      const tunnelRoot = strict.values.projectRoot
+        ?? (!hasExplicitLaneFlag && !globalProjectRoot ? callerAppFolderOutsideLane(true) : null);
       return buildIosSimulatorPlan([
         "expo-tunnel-start",
         ...(laneId ? ["--lane", laneId] : []),
         ...(appFolder ? ["--path", appFolder] : []),
         ...(strict.values.port ? ["--port", strict.values.port] : []),
-        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+        ...(tunnelRoot ? ["--project-root", tunnelRoot] : []),
       ], globalProjectRoot);
     }
     const port = strict.values.port ? Number(strict.values.port) : null;
@@ -19291,13 +19417,13 @@ function buildIosSimulatorPlan(
   }
   if (sub === "expo-status") {
     assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
-    return iosAction("Expo Metro servers", "expoPreviewStatus");
+    return { ...iosAction("Expo Metro servers", "expoPreviewStatus"), formatter: "expo-servers" as const };
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
     assertStrictAppleVerbArgs("expo stop", "expo", args, { values: {}, booleans: { "--all": "all", "--here": "here" } }, "none");
     const all = readFlag(args, ["--all"]);
-    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+    return { ...iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {}), formatter: "expo-servers" as const };
   }
   if (sub === "expo-skills") {
     // Its own `--text`: the generic table cut the skill names.
@@ -19640,15 +19766,23 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
+    // Its own words first (a missing --source is exit 2), then whether this computer can render.
+    const sourceFilePath = requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath");
+    // Xcode draws SwiftUI previews, so off a Mac this names the places that can.
+    if (process.platform !== "darwin" && !targetMachine) {
+      throw new CliToolError(
+        `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
+          + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
+          + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
+        { verb: sub },
+      );
+    }
     return {
       // A render that did not happen (Xcode not ready, no preview image) exits 1.
       exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
       ...iosAction("iOS simulator preview render", "renderPreview", {
       ...rootArgs(),
-      sourceFilePath: requireValue(
-        readValue(args, ["--source", "--file"]),
-        "sourceFilePath",
-      ),
+      sourceFilePath,
       previewDefinitionIndexInFile: readNumberOption(
         args,
         ["--index"],
@@ -20281,12 +20415,16 @@ function buildIosSimulatorPlan(
     }
     // A miss (`ok: false`: it never appeared, or never went) exits 1, so
     // `wait-for-element … && tap-element …` stops there.
+    const contains = !exact && query && typeof query.text === "string" ? query.text : null;
     return {
       ...iosAction("iOS simulator wait for element", "waitForElement", {
         ...target,
         ...(timeoutMs == null ? {} : { timeoutMs }),
         ...(gone ? { state: "gone" } : {}),
       }),
+      formatter: "apple-wait-element" as const,
+      // The text a loose `--text` looked for, so the answer says it was found inside a longer one.
+      ...(contains ? { shapeResult: (values: Record<string, unknown>) => ({ ...(unwrapActionEnvelope(values.result) as JsonObject), containsText: contains }) } : {}),
       exitCodeFromResult: appleElementMissExitCode,
     };
   }
@@ -20356,6 +20494,19 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "test" || sub === "tests") {
+    // Every word is a known flag or its value: `--onyl Foo` or a stray word
+    // stops here with a did-you-mean (exit 2), before any build starts.
+    assertStrictAppleVerbArgs("apple test", "apple", args, {
+      repeatable: new Set([...GENERIC_OBJECT_ARG_KEYS, "only", "skip"]),
+      values: {
+        ...GENERIC_OBJECT_ARG_FLAGS,
+        "--target": "target", "--scheme": "scheme",
+        "--project": "project", "--xcodeproj": "project", "--workspace": "project",
+        "--test-plan": "testPlan", "--only": "only", "--only-testing": "only", "--skip": "skip", "--skip-testing": "skip",
+        "--timeout-ms": "timeoutMs", "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: { "--build-only": "buildOnly", "--build-for-testing": "buildOnly" },
+    }, "none");
     // Each value is read ONCE: `readValue` consumes the flag from `args`.
     const readList = (names: string[]): string[] =>
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
@@ -20374,7 +20525,10 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: "Apple tests",
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
-      progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes.",
+      // Off a Mac with no other Mac named, the brain answers with the routes that work; nothing builds here.
+      ...(process.platform === "darwin" || targetMachine
+        ? { progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes." }
+        : {}),
       formatter: "apple-tests" as const,
       // A failed, timed-out or empty run (no test matched --only) exits 1.
       exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { passed?: unknown } | null)?.passed === true ? 0 : 1,
@@ -20411,6 +20565,8 @@ function buildIosSimulatorPlan(
     const releaseArgs = parseAppleReleaseFlags(args, {
       targetMachine,
       createUsageError: (message) => new CliUsageError(message),
+      // The command's own --project-root names the base folder, once read into `scopedRoot`.
+      checkFolderWord: (word) => checkFolderWord("apple release", word, asString(scopedRoot.projectRoot)),
     });
     assertAppleReleasePlatform({
       targetMachine,
@@ -30485,8 +30641,22 @@ function projectNotRegisteredMessage(input: {
  * in belongs to a different project: the command uses the inherited one,
  * which a caller pointing `--socket` at another brain rarely means.
  */
-function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+function inheritedProjectRootConflict(
+  options: Pick<GlobalOptions, "projectRoot">,
+  cwd = process.cwd(),
+  argv: readonly string[] = process.argv.slice(2),
+): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
+  // The command names its own folder (`apple … --project-root <dir>`), or it
+  // is an Apple or Expo command, which plans the app folder it runs in itself:
+  // the shell's project is not "instead of this folder" for either.
+  if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
+  try {
+    const primary = (parseCliArgs([...argv]).command[0] ?? "").toLowerCase();
+    if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
+  } catch {
+    // Unparseable here: the note below as before.
+  }
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
   const inherited = path.resolve(envRoot);
@@ -32644,10 +32814,12 @@ async function runRuntimeCommand(
   // is no watchdog. It reads a file and, at most, kills one pid.
   if (sub === "watchdog-check") {
     const { runBrainWatchdogCheck } = await import("./services/runtime/brainWatchdogCheck");
-    const { kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
+    const { kickstartLaunchdService, kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
     return runBrainWatchdogCheck({
       runtimeDir: resolveMachineAdeLayout().runtimeDir,
       restartService: process.platform === "darwin" ? kickstartLaunchdServiceAfterExit : undefined,
+      // launchd leaves a brain that exited 0 stopped; only the clean idle exit should.
+      startStoppedService: process.platform === "darwin" ? () => kickstartLaunchdService() : undefined,
     });
   }
 
@@ -33508,20 +33680,8 @@ async function launchDetachedDesktopApp(
   executablePath: string,
   appName: string,
 ): Promise<Record<string, unknown>> {
-  // The installed CLI wrapper runs ADE.exe as Node. Carrying this flag into
-  // the child would launch another CLI process instead of the desktop UI.
-  // The other host-only keys (the brain's compile cache included) stay behind too.
-  const env = stripHostRuntimeEnv({ ...process.env });
-  // An AppImage CLI's own markers: the first would start another CLI, not the
-  // window, and the others would make a .deb app believe it is that AppImage.
-  delete env.ADE_APPIMAGE_CLI;
-  delete env.APPIMAGE;
-  delete env.APPDIR;
-  // Electron reads this to decide whether to attach to the caller's console;
-  // the launched app keeps the caller's choice, as it did before the strip.
-  if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-    env.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-  }
+  // The installed CLI wrapper runs ADE.exe as Node; the app must not start as one.
+  const env = guiAppLaunchEnv();
   return await new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -33577,7 +33737,7 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   }
 
   if (process.platform === "darwin") {
-    const result = spawnSync("open", ["-a", appName], { encoding: "utf8" });
+    const result = spawnSync("open", ["-a", appName], { encoding: "utf8", env: guiAppLaunchEnv() });
     const detail =
       typeof result.stderr === "string" && result.stderr.trim()
         ? result.stderr.trim()
@@ -33873,6 +34033,19 @@ async function runServe(
   // is connected.
   const runtimeProfile = parseRuntimeProfile(readValue(args, ["--profile"]));
   const embedded = runtimeProfile === "embedded";
+  // The launchd job's own brain is starting, so the clean idle exit record its
+  // predecessor left no longer describes the service. Cleared before anything
+  // that can fail, so a start that dies before its endpoint binds never leaves
+  // the record behind to keep the macOS watchdog (the record's only reader
+  // that restarts anything) away. Only that brain: a hand-run or rejected
+  // `serve` against the same home must leave the record alone, and every
+  // other brain clears it once it owns the endpoint (below).
+  // (`--install-service` returned above: an installer must still see a
+  // predecessor mid-exit.)
+  if (!embedded && process.platform === "darwin" && process.ppid === 1 && readRuntimeParentPid() == null) {
+    const { ADE_RUNTIME_SERVICE_NAME } = await import("./serviceManager/common");
+    if (process.env.XPC_SERVICE_NAME === ADE_RUNTIME_SERVICE_NAME) clearIdleExitRecordReported();
+  }
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
   // would inherit it: whoever holds it may manage the end user's accounts and
@@ -34012,6 +34185,8 @@ async function runServe(
   let stopBrainLoopWatchdog: (() => void) | null = null;
   let brainStallProfiler: BrainStallProfiler | null = null;
   let stopBrainHeartbeat: (() => void) | null = null;
+  let stopWakeMemoryReadIn: (() => void) | null = null;
+  let stopMachineWakeWatch: (() => void) | null = null;
   let stopBrainFreshnessMonitor: (() => void) | null = null;
   let stopBrainQuietAutoUpdater: (() => void) | null = null;
   // Built much later than the watchdog that feeds it: the memory mitigation may
@@ -34359,7 +34534,36 @@ async function runServe(
   }
   // Only the machine brain publishes the machine heartbeat; see the helper.
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(rawSocketPath, machineRuntimeNames);
+  /**
+   * A sign that this machine just woke, from whichever source saw it; signs of
+   * the same wake count once. Catch-up work waits for the wake to settle
+   * (`wakeSettle.ts`), and on a DAEX Cloud computer the idle release holds
+   * (`brainIdleMemory.ts`): right after a wake the links from before the
+   * sleep close, which would otherwise read as "nobody is connected" and start
+   * a full collection in the middle of the rush.
+   */
+  const onMachineWake = (source: string): void => {
+    noteMachineWake(source);
+    if (!isAdeCloudComputer()) return;
+    void import("./services/runtime/brainIdleMemory").then(
+      (idle) => idle.holdIdleReleaseAfterWake(),
+      (error) => headlessProjectLogger.warn("brain.wake_idle_hold_failed", { error: error instanceof Error ? error.message : String(error) }),
+    );
+  };
   if (servesMachineEndpoint) {
+    setWakeSettleLogger(headlessProjectLogger);
+    // The brain's one wake monitor: within a second on a DAEX Cloud computer
+    // (`ADE_SUSPEND_GAP_TICK_MS=1000`), and at once when the desktop announces a resume.
+    const { borrowSharedMachinePowerSource } = await import("./services/power/sharedMachinePowerMonitor");
+    stopMachineWakeWatch = borrowSharedMachinePowerSource().subscribe((event) => {
+      if (event.kind === "resume") onMachineWake("power_monitor");
+    });
+    // A DAEX Cloud computer's memory comes back slowly after a wake: another
+    // thread reads it back in so the main thread is not left touching it page by page (`wakeMemoryReadIn.ts`).
+    if (isAdeCloudComputer() && !isAdeCloudMac()) {
+      const { startWakeMemoryReadIn } = await import("./services/runtime/wakeMemoryReadIn");
+      stopWakeMemoryReadIn = startWakeMemoryReadIn({ logger: headlessProjectLogger });
+    }
     stopBrainHeartbeat = startBrainHeartbeat({
       runtimeDir: layout.runtimeDir,
       warn: (event, meta) => headlessProjectLogger.warn(event, meta),
@@ -34486,6 +34690,14 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // DAEX-WINDOW: projects a failed home move left in the list under the
+  // home's other name come back once, before any client asks for the list.
+  try {
+    const recovered = projectRegistry.importStrandedSiblingList();
+    if (recovered > 0) headlessProjectLogger.info("project_registry.sibling_list_imported", { projects: recovered });
+  } catch (error) {
+    headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
@@ -34701,7 +34913,6 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
-  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -35390,7 +35601,7 @@ async function runServe(
         },
         // Right after a wake, the links from before the sleep close and memory comes back slowly:
         // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
-        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
+        onWakeSign: () => onMachineWake("cloud_keep_awake"),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
@@ -35513,6 +35724,7 @@ async function runServe(
       }
     : null;
   const createHeadlessProjectScaffoldService = async () => {
+    const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
     const stores = syncEnabled ? machineAccountStoresForRecords() : null;
     const { createHeadlessAccountVaultBridge } = stores
       ? await import("./services/account/accountRuntimeLifecycle")
@@ -36612,6 +36824,22 @@ async function runServe(
   let resolveDone: (() => void) | null = null;
   /** Set before `finish()` when the brain stops because something failed. */
   let stoppingOnFailure = false;
+  /**
+   * Set before `finish()` by the clean idle exit only: the one stop that exits
+   * 0, which every supervisor leaves stopped (`brainCleanIdleExit.ts`).
+   */
+  let cleanIdleExitRequested = false;
+  /**
+   * Whether the channel's service started this brain, read once after the
+   * endpoint binds. Until then (and when the manager did not answer) it is
+   * null, which the exit code reads as supervised; a macOS brain whose parent
+   * is not launchd is known not to be the service's from the start.
+   */
+  let serviceSupervised: boolean | null = process.platform === "darwin" && process.ppid !== 1 ? false : null;
+  const orderlyExitCode = (): number => brainOrderlyExitCode({
+    cleanIdleExit: cleanIdleExitRequested,
+    supervised: embedded || readRuntimeParentPid() != null ? false : serviceSupervised,
+  });
 
   /**
    * `requested`: someone asked this brain to stop (a signal from the service
@@ -38240,6 +38468,7 @@ async function runServe(
       },
       disposeScopesOnDispose: false,
       onShutdown: () => finish({ requested: true }),
+      exitRequestCode: () => orderlyExitCode(),
     })), { logger: headlessProjectLogger, peerDeviceId: context?.peerDeviceId ?? null });
   clearSyncRuntimeRpcHandlerFactory = setSyncRuntimeRpcHandlerFactory(createHandler);
   // An embedded runtime belongs to the process that spawned it. On POSIX an
@@ -38938,6 +39167,8 @@ async function runServe(
     const restartCause = brainRestartCause();
     if (restartCause) headlessProjectLogger.info("brain.restart_cause", restartCauseLogFields(restartCause));
     if (writesBrainRun) enableLiveTurnProjectsRecord({ runtimeDir, socketPath: serveSocketPath });
+    // This brain owns the endpoint now: the watchdog judges it from here on.
+    if (writesBrainRun) clearIdleExitRecordReported();
   }
   // A signal means launchd/systemd or an installer wants this brain gone.
   // Graceful disposal can wedge on live agent/PTY children; a wedged brain
@@ -38945,7 +39176,9 @@ async function runServe(
   // sync singleton, so force the exit if disposal does not finish in time.
   const finishFromSignal = () => {
     finish({ requested: true });
-    const timer = setTimeout(() => process.exit(0), 10_000);
+    // Not 0 for a service brain: a supervisor restarts on any other code, and a
+    // stop it asked for itself (bootout, `systemctl stop`) is not restarted anyway.
+    const timer = setTimeout(() => process.exit(orderlyExitCode()), 10_000);
     timer.unref();
   };
   let stopSignalsHandled = false;
@@ -38985,9 +39218,6 @@ async function runServe(
     });
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
-    );
-    const { borrowSharedMachinePowerSource } = await import(
-      "./services/power/sharedMachinePowerMonitor"
     );
     // Match the active sync-host/desktop project priority so a project Clerk
     // issuer cannot send the brain to a different directory Worker.
@@ -39170,12 +39400,6 @@ async function runServe(
         secretsDir: layout.secretsDir,
         runningVersion: VERSION,
         projectRoots: accountProjectRoots,
-        // The one monitor this brain has, shared with the chat service and with
-        // the desktop's forwarded suspend beat. Borrowed rather than owned: the
-        // publisher is rebuilt on every sync-host handoff, and disposing the
-        // machine's power tracking along with it would leave chats blind to
-        // sleep until the next one started.
-        powerSource: borrowSharedMachinePowerSource(),
         isSyncEnabled: () => syncEnabled,
         logger: headlessProjectLogger,
         getSnapshot: async () => {
@@ -39815,6 +40039,124 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // The clean idle exit: after the desktop quits, a brain the service started
+  // with nothing to do and nobody who could reach it leaves (exit 0, which the
+  // service leaves stopped). The next desktop launch, `daex` command or
+  // deeplink starts it again through the service manager.
+  const stopCleanIdleExitMonitor = await (async () => {
+    if (embedded || !writesBrainRun) return () => {};
+    const [{ isRuntimeServiceMainProcess }, idleMemory, { activeRemoteRunCount }, { isMachineUpdateInFlight }] = await Promise.all([
+      import("./serviceManager"),
+      import("./services/runtime/brainIdleMemory"),
+      import("./services/remoteMcp/remoteMcpRunner"),
+      import("./services/runtime/machineUpdateInFlight"),
+    ]);
+    try {
+      serviceSupervised = isRuntimeServiceMainProcess();
+    } catch (error) {
+      // Unknown: stops still exit 75 (restarted); the idle exit stays off.
+      serviceSupervised = null;
+      headlessProjectLogger.warn("brain.clean_idle_exit_supervision_unknown", { error: error instanceof Error ? error.message : String(error) });
+    }
+    if (serviceSupervised !== true || isAdeCloudComputer()) return () => {};
+    // A fact that cannot be read holds the brain; report each kind once per
+    // process, not on every look.
+    const reportedReadFailures = new Set<string>();
+    const reportReadFailure = (fact: string, error: unknown): void => {
+      if (reportedReadFailures.has(fact)) return;
+      reportedReadFailures.add(fact);
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_idle_exit", step: "read_fact", fact },
+        fingerprint: ["brain_idle_exit", "read_fact_failed", fact],
+      });
+    };
+    const readFacts = () => readBrainCleanIdleExitFacts({
+      supervised: () => serviceSupervised,
+      embedded,
+      cloudComputer: isAdeCloudComputer,
+      presence: idleMemory.readBrainClientPresence,
+      openConnections: () => hasActiveHeadlessConnections(states),
+      // Read lazily so a scope that is not up is never started by asking.
+      bootedRuntimes: async () => {
+        const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
+        const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
+        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+      },
+      readActivity: () => readMachineRuntimeActivitySummary({
+        projectRegistry,
+        scopeRegistry,
+        personalChatScope,
+        botsScope: botsScopeForTimers,
+        includeNextScheduledWake: true,
+        freshScheduledWake: true,
+      }),
+      activeRemoteRuns: activeRemoteRunCount,
+      commandIdle: () => currentBrainLoopWatchdogCommand() === "idle",
+      pairedDevices: () => brainMachineSyncStores.pairingStore.countPairingRecords(),
+      // Ownership, not usability: an expired or unreadable session still holds
+      // the brain for the phone and the account's other computers.
+      accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
+        || brainAccountUserId() != null,
+      // `scouts` is null here only when their optional start failed: unknown, not none.
+      scouts: () => (scouts ? scouts.registry.read().bots.length : null),
+      updateInFlight: isMachineUpdateInFlight,
+      onReadFailed: reportReadFailure,
+    }).catch((error: unknown) => {
+      reportReadFailure("facts", error);
+      throw error;
+    });
+    return startBrainCleanIdleExitMonitor({
+      readFacts,
+      onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
+      readQuitNotedAtMs: () => idleMemory.readBrainClientPresence().desktopQuitNotedAtMs,
+      logger: { info: (event, fields) => headlessProjectLogger.info(event, fields) },
+      // Content-free and closed; one per quit, and the same outcome at most
+      // every four hours (flushed before the process exits).
+      report: (outcome) => brainProductAnalytics.captureInternal({
+        event: "ade_feature_used",
+        surface: "cli",
+        properties: { feature: "updates", action: "brain_idle_exit", outcome, mode: "automatic" },
+        dedupeKey: `updates:brain_idle_exit:${outcome}`,
+        minimumIntervalMs: 4 * 60 * 60_000,
+      }),
+      stillClear: () => {
+        const presence = idleMemory.readBrainClientPresence();
+        return presence.desktopQuitNotedAtMs != null
+          && presence.desktopClients === 0
+          && presence.remoteClients === 0
+          && !hasActiveHeadlessConnections(states);
+      },
+      onExit: () => {
+        // Another stop already under way (a restart request, a signal) keeps
+        // its own exit code: turning it into 0 would leave a restart stopped.
+        if (done) return false;
+        // The record goes first, before the teardown closes the endpoint: an
+        // app relaunched or a `daex` command run mid-exit finds this pid named
+        // there and waits for it to go (`awaitBrainCleanIdleExit`) instead of
+        // stopping it. Without the record every supervisor would restart the
+        // brain, so it does not leave at all.
+        try {
+          writeBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()), { pid: process.pid, ts: Date.now(), reason: "clean_idle_exit" });
+        } catch (error) {
+          headlessProjectLogger.warn("brain.clean_idle_exit_record_failed", { error: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+        cleanIdleExitRequested = true;
+        // The decision line survives a teardown that dies before the batched write.
+        try {
+          headlessProjectLogger.flushSync?.();
+        } catch {
+          // Logging only.
+        }
+        finish();
+        // Bounded like a stop signal's teardown, so an installer waiting on
+        // this pid waits BRAIN_CLEAN_IDLE_EXIT_FORCE_MS at most.
+        setTimeout(() => process.exit(orderlyExitCode()), BRAIN_CLEAN_IDLE_EXIT_FORCE_MS).unref();
+        return true;
+      },
+    });
+  })().catch(() => () => {});
   // All fatal Brain startup initialization steps completed cleanly and the
   // daemon is ready to serve: declare the active signed `brain` layer healthy
   // (clears startup strikes and ratchets floor/minSeq).
@@ -39836,6 +40178,7 @@ async function runServe(
     stopParentMonitor();
     stopIdleMonitor();
     stopUnmanagedIdleMonitor();
+    stopCleanIdleExitMonitor();
     stopSocketOwnershipMonitor();
   }
 
@@ -39864,6 +40207,7 @@ async function runServe(
     serveStarted = false;
     throw syncHostStartupFailure;
   }
+  process.exitCode = orderlyExitCode();
   return null;
   } finally {
     clearSyncRuntimeRpcHandlerFactory?.();
@@ -39923,8 +40267,24 @@ async function runServe(
     stopBrainQuietAutoUpdater?.();
     brainMemoryRestartGuard?.stop();
     stopBrainHeartbeat?.();
+    stopWakeMemoryReadIn?.();
+    stopMachineWakeWatch?.();
     stopBrainLoopWatchdog?.();
     brainStallProfiler?.dispose();
+  }
+}
+
+/** Clears the clean idle exit record; a failure is reported, never thrown (`brainCleanIdleExit.ts`). */
+function clearIdleExitRecordReported(): void {
+  try {
+    clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+  } catch (error) {
+    // Left behind, it keeps the watchdog from restarting this brain if it stops.
+    captureError(error, {
+      level: "warning",
+      tags: { area: "brain_idle_exit", step: "clear_record" },
+      fingerprint: ["brain_idle_exit", "clear_record_failed"],
+    });
   }
 }
 
@@ -46954,6 +47314,10 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "apple-wait-element":
+      return formatAppleWaitForElement(value);
+    case "expo-servers":
+      return formatExpoServers(value);
     case "expo-preview":
       return formatExpoPreviewText(value);
     case "apple-release":
@@ -49858,15 +50222,9 @@ async function runResetCommand(
   }
   if (plan.relaunch) {
     try {
-      // This process runs the app binary as plain Node. Handed down, that
-      // setting would start the relaunched app as Node too, not as ADE.
-      // The other host-only keys (the brain's compile cache included) stay behind too.
-      const appEnv: NodeJS.ProcessEnv = stripHostRuntimeEnv({ ...process.env });
-      // Electron reads this to decide whether to attach to the caller's console;
-      // the relaunched app keeps the caller's choice, as it did before the strip.
-      if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-        appEnv.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-      }
+      // This process runs the app binary as plain Node; the relaunched app
+      // must not start as one, nor keep this reset's own ADE_* settings.
+      const appEnv = guiAppLaunchEnv();
       for (const key of Object.keys(appEnv)) {
         if (key === "NODE_PATH" || key.startsWith("ADE_")) delete appEnv[key];
       }
@@ -49928,24 +50286,35 @@ export function deviceShowCommandHere(command: readonly string[]): string[] | nu
  * and an older brain registered it as a new hidden project whose lanes did
  * not exist. The shell's own project (`ADE_PROJECT_ROOT`) stays the project;
  * the folder moves to the command's own `--project-root`, which the brain
- * checks against the caller's lane (`resolveAppleNamedFolder`). A folder in
- * the shell's project, or in any DAEX project, keeps the old meaning, as does
- * a shell with no project, a remote `--machine` and an account project id.
+ * checks against the caller's lane (`resolveAppleNamedFolder`), and another
+ * DAEX project's own folder is that app too. A folder in the shell's project
+ * keeps the old meaning, as does a shell with no project, a remote
+ * `--machine` and an account project id.
  */
+/** The command runs on another machine. The cloud iPhone is not one: it builds on this computer's brain, from this folder. */
+function targetsAnotherMachine(parsed: ParsedCli): boolean {
+  const notCloud = (value: string | null | undefined) => (value ?? "").trim().toLowerCase() !== "cloud";
+  return Boolean(parsed.options.machine && notCloud(parsed.options.machine))
+    || parsed.command.some((token, index) => /^(?:-m|--all-machines)(?:=|$)/.test(token)
+      || (token === "--machine" && notCloud(parsed.command[index + 1]))
+      || (token.startsWith("--machine=") && notCloud(token.slice("--machine=".length))));
+}
+
 function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   const folder = parsed.options.projectRoot;
   const primary = (parsed.command[0] ?? "").toLowerCase();
   const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
-  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
-  if (!folder || !isApple || !shellProject || remote) return parsed;
+  if (!folder || !isApple || !shellProject || targetsAnotherMachine(parsed)) return parsed;
   // A network path is never read here (reading one can start an SMB sign-in):
   // it goes to the command as the app's folder, and the brain refuses it in one line.
   if (!isNetworkPath(folder)) {
     const real = realpathIfExists(folder);
     if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
-    // In a DAEX project (its own, or one it sits in): a project, as before.
-    if (findEnclosingDaexProject(real)) return parsed;
+    // Another DAEX project's own folder (the person registered their app) is
+    // the app too: read as the project, the command left the shell's lane and
+    // the chat's own lane refused it. Its lanes are refused by the brain, with
+    // that project's folder as the one to name.
   }
   const fence = parsed.command.indexOf("--");
   const command = fence >= 0
@@ -49954,10 +50323,107 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
 }
 
+/**
+ * The chat's saved device is another Mac, and this command names the
+ * person's own app folder (its `--project-root`, or the app folder the shell
+ * stands in): another Mac's work copy is this lane's checkout, so it would
+ * run the lane's app. Refused with the way to run it here.
+ */
+function refuseOtherMacForAppFolder(
+  typed: ParsedCli,
+  chosen: { parsed: ParsedCli; cloudIphone: boolean },
+): { parsed: ParsedCli; cloudIphone: boolean } {
+  if (chosen.cloudIphone || chosen.parsed === typed) return chosen;
+  const machineOf = (command: readonly string[]) => {
+    const at = command.indexOf("--machine");
+    return at >= 0 ? command[at + 1] ?? null : null;
+  };
+  const added = machineOf(chosen.parsed.command);
+  if (!added || machineOf(typed.command) || added.toLowerCase() === "cloud") return chosen;
+  const sub = (typed.command[1] ?? "").toLowerCase();
+  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" ? sub === "preview" : CALLER_APP_FOLDER_VERBS.has(sub);
+  if (!verbReadsFolder) return chosen;
+  const named = readValue([...typed.command], ["--project-root", "--root"]);
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const outside = named
+    ? Boolean(shellProject) && !isPathInside(realpathIfExists(resolveCliPathArg(named)), realpathIfExists(path.resolve(shellProject!)))
+    : Boolean(callerAppFolderOutsideLane());
+  if (!outside) return chosen;
+  throw new CliUsageError(
+    `This chat runs Apple commands on ${added}, whose copy is this lane's checkout, not ${named ?? "this folder"}; nothing ran. `
+      + `Run it on this computer: add --here (or pick it with ${BRAND.CLI} apple plan preview${named ? ` --project-root ${quoteShellArg(named)}` : ""} --ask).`,
+  );
+}
+
+/**
+ * A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>`
+ * is an app folder outside the shell's project, checked by the same folder
+ * rule as a build here (`resolveAppleNamedFolder`: never another lane, a
+ * filesystem root, the home folder or DAEX's own data), so the upload is that
+ * app folder and nothing around it.
+ */
+async function cloudAppFolderFlag(flag: "--project-root" | "--workspace-root", value: string): Promise<"--project-root" | "--workspace-root"> {
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  if (flag !== "--project-root" || !shellProject || isNetworkPath(value) || isLocalProjectId(value) || parseAccountProjectSelector(value)) return flag;
+  const requested = resolveCliPathArg(value);
+  const real = realpathIfExists(requested);
+  if (!fs.existsSync(real) || isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return flag;
+  try {
+    await resolveAppleNamedFolder({
+      requested,
+      laneRoot: process.env.ADE_WORKSPACE_ROOT?.trim() || null,
+      projectRoot: shellProject,
+      mode: "read",
+    });
+  } catch (error) {
+    throw new CliUsageError(`Nothing was built or uploaded: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return "--workspace-root";
+}
+
+/**
+ * An Apple or Expo command's `--project-root project_<id>` (a project of this
+ * computer's registry, which every command accepts): the project's folder,
+ * so the command reads it as the app folder it names. Before, the id was
+ * read as a folder name ("Folder …/project_… does not exist").
+ */
+async function resolveAppleProjectIds(parsed: ParsedCli): Promise<ParsedCli> {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  if (!isApple || targetsAnotherMachine(parsed)) return parsed;
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  const ids = head.flatMap((token, index) => {
+    const eq = token.indexOf("=");
+    const flag = eq > 0 ? token.slice(0, eq) : token;
+    if (flag !== "--project-root" && flag !== "--root") return [];
+    const value = eq > 0 ? token.slice(eq + 1) : head[index + 1];
+    return value && isLocalProjectId(value) && !fs.existsSync(resolveCliPathArg(value)) ? [{ index, eq, value }] : [];
+  });
+  const selector = parsed.options.projectSelector?.trim() || null;
+  if (!ids.length && !(selector && isLocalProjectId(selector))) return parsed;
+  const { ProjectRegistry } = await import("./services/projects/projectRegistry");
+  const registry = new ProjectRegistry(resolveMachineAdeLayout());
+  const rootOf = (id: string): string => {
+    const record = registry.getFollowingMoves(id);
+    if (!record) throw new CliUsageError(`--project-root ${id}: there is no folder and no project with that id on this computer. \`${BRAND.CLI} projects list\` shows the ids.`);
+    return record.rootPath;
+  };
+  const command = [...parsed.command];
+  for (const { index, eq, value } of ids) {
+    if (eq > 0) command[index] = `${command[index]!.slice(0, eq)}=${rootOf(value)}`;
+    else command[index + 1] = rootOf(value);
+  }
+  const options = selector && isLocalProjectId(selector)
+    ? { ...parsed.options, projectRoot: rootOf(selector), projectSelector: null }
+    : parsed.options;
+  return { ...parsed, command, options };
+}
+
 async function runCli(
   argv: string[],
 ): Promise<{ output: string; exitCode: number }> {
-  const typed = appleAppFolderRoot(parseCliArgs(argv));
+  const typed = appleAppFolderRoot(await resolveAppleProjectIds(parseCliArgs(argv)));
   const showHere = deviceShowCommandHere(typed.command);
   // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
   let planHere: boolean;
@@ -49983,7 +50449,7 @@ async function runCli(
           },
           cloudIphone: false,
         }
-      : await cliDevices.withChatDeviceChoice(typed);
+      : refuseOtherMacForAppFolder(typed, await cliDevices.withChatDeviceChoice(typed));
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
@@ -50002,7 +50468,10 @@ async function runCli(
     const { cloudIphoneHelpTail, runCloudIphoneCommand, takeCloudRootFlags } = cloudIphoneMod ?? await loadCliCloudIphone();
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
-    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
+    // The person's own app folder outside the shell's project is the checkout
+    // to upload (`--workspace-root`), not a project to open: read as the
+    // project, the command stopped at "not a DAEX project yet".
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[await cloudAppFolderFlag(flag, value)](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
       const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
@@ -50333,7 +50802,9 @@ async function runParsedCli(
     // ADE's folders: the reset is about to remove all of them.
     return await runResetCommand(plan, parsed.options);
   }
-  if (plan.kind === "execute" && plan.progressNotice) {
+  // A command sent to another machine prints nothing before that machine answers:
+  // a mistyped name must not read as work that started.
+  if (plan.kind === "execute" && plan.progressNotice && !parsed.options.machine) {
     process.stderr.write(`${plan.progressNotice}\n`);
   }
   if (
@@ -50773,7 +51244,11 @@ async function runParsedCli(
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),
-        exitCode: isFailedServiceManagerResult(result) ? 1 : 0,
+        // A brain that served and stopped set its own code (`brainOrderlyExitCode`):
+        // 75 asks its supervisor for a restart, 0 is the clean idle exit.
+        exitCode: isFailedServiceManagerResult(result)
+          ? 1
+          : result == null && typeof process.exitCode === "number" ? process.exitCode : 0,
       };
     }
     if (plan.kind === "chat-wait") {
@@ -51081,9 +51556,11 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliUsageError) {
+      // A refusal that already names its fix (a did-you-mean, a help topic) says it once.
+      const namesFix = /\b(?:daex|ade) help\b|Did you mean/i.test(error.message);
       await writeProcessOutput(
         process.stderr,
-        `daex: ${error.message}\nRun 'daex help'.\n`,
+        `daex: ${error.message}\n${namesFix ? "" : "Run 'daex help'.\n"}`,
       );
       process.exitCode = 2;
       return;
@@ -51130,7 +51607,7 @@ async function main(): Promise<void> {
           }
         }
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(error.message) ? 2 : 1;
       return;
     }
     if (error instanceof CliExecutionError) {
@@ -51154,7 +51631,7 @@ async function main(): Promise<void> {
           `${JSON.stringify(error.details, null, 2)}\n`,
         );
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(`${error.message}\n${cause}`) ? 2 : 1;
       return;
     }
     await writeProcessOutput(
@@ -51164,6 +51641,47 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   }
 }
+
+/**
+ * `apple wait-for-element --text`: one line saying whether it was found, what
+ * was found and how long it took. A loose `--text` says it matched inside a
+ * longer text, and how to ask for the whole text.
+ */
+function formatAppleWaitForElement(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const match = isRecord(value.match) ? value.match : null;
+  const element = match && isRecord(match.element) ? match.element : null;
+  const name = element ? asString(element.label) ?? asString(element.value) ?? asString(element.identifier) : null;
+  const seconds = typeof value.waitedMs === "number" ? ` after ${(value.waitedMs / 1000).toFixed(1)} s` : "";
+  const contains = asString(value.containsText);
+  if (value.ok !== true) return `Not found${seconds}. ${asString(value.message) ?? ""}`.trim() + "\n";
+  if (!match) return `Gone${seconds}: it's no longer on screen.\n`;
+  const how = contains && name && name !== contains
+    ? ` ("${contains}" is inside it; add --exact to wait for exactly "${contains}")` : "";
+  const note = asString(value.message);
+  return `Found${name ? ` "${name}"` : ""}${seconds}${how}.${note ? ` ${note}` : ""}\n`;
+}
+
+/** `expo status|stop --text`: one readable line per preview server, running or just stopped. */
+function formatExpoServers(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const stopping = Array.isArray(value.stopped);
+  const servers = (stopping ? value.stopped : value.servers) as unknown;
+  const list = Array.isArray(servers) ? servers.filter(isRecord) : [];
+  if (!list.length) return stopping ? "No Expo preview was running, so nothing stopped.\n" : "No Expo preview is running.\n";
+  const lines = list.map((server) => {
+    const folder = asString(server.projectDir) ?? "?";
+    const since = asString(server.startedAt);
+    const started = since && Number.isFinite(Date.parse(since))
+      ? `, started ${new Date(since).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+    const go = server.supportsExpoGo === false ? " (needs a development build, not Expo Go)" : "";
+    return `  ${path.basename(folder) || folder}: ${asString(server.url) ?? `port ${String(server.port)}`}${started}${go}\n    ${folder}`;
+  });
+  return `${stopping ? `Stopped ${list.length} Expo preview${list.length === 1 ? "" : "s"}:` : `${list.length} Expo preview${list.length === 1 ? "" : "s"} running:`}\n${lines.join("\n")}\n`;
+}
+
+/** A `--machine` name that matches no machine is a usage mistake (exit 2), wherever the refusal came from. */
+const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matches) "/;
 
 function runMainAndExit(): void {
   void main().finally(async () => {

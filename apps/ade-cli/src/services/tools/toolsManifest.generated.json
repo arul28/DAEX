@@ -14,33 +14,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@openai/codex-darwin-arm64",
-          "version": "0.177.1-darwin-arm64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-darwin-arm64.tgz",
-          "integrity": "sha512-fkt62/+9me24/hk4qhAR/1TZa32xDOIjk9G3kG2F1ylcopsKMnvGlKELkLk3iSJL8XAkQ/M7hZYGEvQdwAbNPA=="
+          "version": "0.177.4-darwin-arm64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-arm64.tgz",
+          "integrity": "sha512-3oTLmYi96o82dAFaxdxj0k1csY1Jw4if54aIrYUB1rE5UWNPv/mLzCQW9R4HjsVkuAOn4PUltYc41IJMDBh/9Q=="
         },
         "darwin-x64": {
           "package": "@openai/codex-darwin-x64",
-          "version": "0.177.1-darwin-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-darwin-x64.tgz",
-          "integrity": "sha512-xlseFadMM06qv7w1YBlbgQY0Db7IFs4s6Eec7YKldioj9XiIk09nyhBIHatBVtk3nYWKzaU16e/emtLwniwQlw=="
+          "version": "0.177.4-darwin-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-x64.tgz",
+          "integrity": "sha512-bOV0V5q7fUYrZngA2WTbhifGigA1OR4ihub5oBkiokG8uBtoeBoZm7cg4icYQPhqpcB/tuR2doKMa9xZKSFpuQ=="
         },
         "linux-arm64": {
           "package": "@openai/codex-linux-arm64",
-          "version": "0.177.1-linux-arm64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-linux-arm64.tgz",
-          "integrity": "sha512-R9GrySDMC4AgfeBUp+bMJMOfxUVwXbIQukNxUbMmnM2g5A/+PxcirrrprxXmSSeWXPWET3m4DHSddtVyJMlnyw=="
+          "version": "0.177.4-linux-arm64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-arm64.tgz",
+          "integrity": "sha512-vjnkpPe0ZsQRgJSin3gjQ7pxkwXwjNKl6JCVna1aATurelz76ezktRGvjhkZY+T8GK/bGsjFiBgVAtOXt1nM1Q=="
         },
         "linux-x64": {
           "package": "@openai/codex-linux-x64",
-          "version": "0.177.1-linux-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-linux-x64.tgz",
-          "integrity": "sha512-Mc+UOWLJuphmX1b19+VbfEF1nGslYIhrI5Rpn69LRFDmadZiC3GyfcV76y7VbT/7mh8/Kvkz9RRvtkceho5VGQ=="
+          "version": "0.177.4-linux-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-x64.tgz",
+          "integrity": "sha512-DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw=="
         },
         "win32-x64": {
           "package": "@openai/codex-win32-x64",
-          "version": "0.177.1-win32-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-win32-x64.tgz",
-          "integrity": "sha512-o/nWFQg8XjCLOZh+VU4iISUlZcosDO1kxY3e58Jr7ZCzXi5NH8num7XjAUudzPsXtXOPTl1HPmzhmGMU9VrYmg=="
+          "version": "0.177.4-win32-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-win32-x64.tgz",
+          "integrity": "sha512-DYswDG//5F6E1/a5g16ymZV5lx5/zdhiY0tIMGqj2mYOD2/LO3/ymubqjP/HFdMfYv3Lx30mYrz8Fx/YscL+dg=="
         }
       }
     },
@@ -56,33 +56,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@anthropic-ai/claude-agent-sdk-darwin-arm64",
-          "version": "0.3.332",
-          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.332.tgz",
-          "integrity": "sha512-EFqYJyg1zpgQM3NxfOsOLCi2ktm8uYwgSR1DP9D6Z/InlQ0KSBbWAXL/s11itvLTAj6Pn15VeFtNJS7Ehw4xpg=="
+          "version": "0.3.346",
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.346.tgz",
+          "integrity": "sha512-dgpZvJPNB1QwztBSXsibH6nCFCc/XqT5+VI+GFxXle87+dU3HsWCSfA4aRPDkZnNxNBP1JQgnYJPfcNAjhmxLA=="
         },
         "darwin-x64": {
           "package": "@anthropic-ai/claude-agent-sdk-darwin-x64",
-          "version": "0.3.332",
-          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.332.tgz",
-          "integrity": "sha512-vHanIaflUZ5OGgkefYjLjUBfQfiduETCqFlnpvh3DjelEdpphDkBvVmYnPLgH1Lx/eAQBLbIwR8z0qry30u8Dw=="
+          "version": "0.3.346",
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.346.tgz",
+          "integrity": "sha512-0lTc7hpaeb0kZxQJb/TkLx3FBwwwPYZsPsKpGbDgGtZDB2nAt2Eae/+EFnv8E8GD48sCpermub6QVqlB1qisvA=="
         },
         "linux-arm64": {
           "package": "@anthropic-ai/claude-agent-sdk-linux-arm64",
-          "version": "0.3.332",
-          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.332.tgz",
-          "integrity": "sha512-sFApHjuWc+1+1cPoEvC9OpSKv+1LxWQJisjgGK2zIVXE+tBGYSodbsVvhLfLHFKc3pWEnqm90QqUqEQ+v+5vWA=="
+          "version": "0.3.346",
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.346.tgz",
+          "integrity": "sha512-KSK8+Ca6nPWW7FzmM49Q/G7xr62HOdz/cNZXQldhx0+xzOPx++mGGJpBOJo7dGQmWTbhJIcLb8t6SyUudqV2vg=="
         },
         "linux-x64": {
           "package": "@anthropic-ai/claude-agent-sdk-linux-x64",
-          "version": "0.3.332",
-          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.332.tgz",
-          "integrity": "sha512-jcy9+qHfZp8chlyAzugVCDSVoMv3lNIrDxuWo8ukM2SkZWJn0pr4K8sXhJIKbUIvbGrZhZeY5E68zPHNfpv6Sw=="
+          "version": "0.3.346",
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.346.tgz",
+          "integrity": "sha512-Ow0f4RksQnKRG1zPh9nevFpmY+fn8Z+VOaHAy6z7AB8TZF7qb0UVSaxrrpBnPcJHdigYEXNr9Q71RRjDQWZ86w=="
         },
         "win32-x64": {
           "package": "@anthropic-ai/claude-agent-sdk-win32-x64",
-          "version": "0.3.332",
-          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/-/claude-agent-sdk-win32-x64-0.3.332.tgz",
-          "integrity": "sha512-UgAe9yBXZJU3km8SY2/jRetE16HpPtWhEcfmQscS4PQFwqGvKHbpUjIZ6J917gAKA8jpJ2PRtDNpDHvCcgrOqg=="
+          "version": "0.3.346",
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/-/claude-agent-sdk-win32-x64-0.3.346.tgz",
+          "integrity": "sha512-tYSWg3jXclYsZMFszL03jt7MqnF4wRnu4tdqLoeAfJ7x+zLMZbR8QHkbU2I61vppWgAFRnDCb9O989C+zb8paQ=="
         }
       }
     },
@@ -98,33 +98,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@opencode/cli-darwin-arm64",
-          "version": "2.4.3",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.4.3.tgz",
-          "integrity": "sha512-KFNPhfu4arZQU2wbR0pSfXzzuMuwXHp0WyVnsxAk/RPiVtkDxFbtJFGmBa7+TREyvpCER3on0W/US7eqo4HZEw=="
+          "version": "2.5.1",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.5.1.tgz",
+          "integrity": "sha512-MrYv7MmRl4WB5o2Vo/B4JrfRMR1pvb7ModuSb0uWBngZ8nS0ZxNKMsrTgKv/mcZEtIwAOXzNq6amQILneAsxVQ=="
         },
         "darwin-x64": {
           "package": "@opencode/cli-darwin-x64",
-          "version": "2.4.3",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.4.3.tgz",
-          "integrity": "sha512-MPsTitWktx7iXL4nI7TH4P7kx2olvJQcj2OSzAwtVagoVB2ZiwT11CRWAE2ZIMT5pdplnUVttfxyAeG6Qsje1g=="
+          "version": "2.5.1",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.5.1.tgz",
+          "integrity": "sha512-bZXX3uIV/1FHUwdE4nyiqDvD8d5o7CqGIKylB3TU5SxFA4C0dC1BnqBEP+N3t37Fv9T9ttv/oFI+gEQI1rrLGg=="
         },
         "linux-arm64": {
           "package": "@opencode/cli-linux-arm64",
-          "version": "2.4.3",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.4.3.tgz",
-          "integrity": "sha512-oDzDRdet9y+pKrhpKpbLxBgijo21QmnrXyj5FpkZYCrnCa/vU1Jq9dVDJDpX1iggM4vn0TRbwUvE4CzlxwgcgA=="
+          "version": "2.5.1",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.5.1.tgz",
+          "integrity": "sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA=="
         },
         "linux-x64": {
           "package": "@opencode/cli-linux-x64",
-          "version": "2.4.3",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.3.tgz",
-          "integrity": "sha512-omqmwxOaacxdw7hsHRZ2d7MX6ivX0iUUBX3WxUIrCXwcliFW9xcnkj86Mn+Cd4PMnc1ACqMKDcOJKjVEIO8NaA=="
+          "version": "2.5.1",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.5.1.tgz",
+          "integrity": "sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg=="
         },
         "win32-x64": {
           "package": "@opencode/cli-windows-x64-baseline",
-          "version": "2.4.3",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.4.3.tgz",
-          "integrity": "sha512-HysPImc4LY9Wt/1BkGB45drpQ+yLAIbdot8VNItDDr+aucagvBfGiiiK/GaEfP8H6I25f1/sktXLXsU0RgH2fA=="
+          "version": "2.5.1",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.5.1.tgz",
+          "integrity": "sha512-6IUqRq527XAwulrQuq7Y5/jpapSqlxDJhxW6X/6uYUibQnd+f4eg7MvquCs8rRpa7bdgVDrNa5tiWlqarXKMvA=="
         }
       }
     },
@@ -140,33 +140,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@microsoft/copilot-sdk-darwin-arm64",
-          "version": "2.0.8",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-arm64/-/copilot-sdk-darwin-arm64-2.0.8.tgz",
-          "integrity": "sha512-+F1XOGPKUPbGQDVgel9Dx1vzHMC3Y5g4XPv/qLM0Xb+WJcNTeoC/LnCvzkE26Bd2jDQwyP9LTkqFx+sXlJqEIQ=="
+          "version": "2.0.12",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-arm64/-/copilot-sdk-darwin-arm64-2.0.12.tgz",
+          "integrity": "sha512-/g+4+qU3nnGBk/klHaL4vE5+bdOCvJ5Xb7DDe6MA7Dcsrcl5ltinNqg44QRGlGbD2gjfZTiuyXVmHBmvVdrqWg=="
         },
         "darwin-x64": {
           "package": "@microsoft/copilot-sdk-darwin-x64",
-          "version": "2.0.8",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-x64/-/copilot-sdk-darwin-x64-2.0.8.tgz",
-          "integrity": "sha512-NaMdpPTEikOJ2dLnuudqyyO+ebcMztFbHRHSvhgUOfed96IF1JZXeHFSPr1QOa2FZ3eGQHAKABKy5bka5CrDlw=="
+          "version": "2.0.12",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-x64/-/copilot-sdk-darwin-x64-2.0.12.tgz",
+          "integrity": "sha512-TsrTyGhP8cjM5BOtffZBVabo7ib4x0QwRLGBt+utMqAK85ZOz6aWE4/pgc7cV67EJdLJsyxmScOJk+Vb6aBGAA=="
         },
         "linux-arm64": {
           "package": "@microsoft/copilot-sdk-linux-arm64",
-          "version": "2.0.8",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-arm64/-/copilot-sdk-linux-arm64-2.0.8.tgz",
-          "integrity": "sha512-EN5dGfNfCu2nmPyAD4Paip1F5+xLUCdv9EKqab5AL09/nnMQdhtfc5zrf0VbikCpjsO8dMjpH7MuhilWdNpTdg=="
+          "version": "2.0.12",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-arm64/-/copilot-sdk-linux-arm64-2.0.12.tgz",
+          "integrity": "sha512-RP6THHAHz0clyd8fAYeASnyASHgExLNDEAAms4F0mSiLSMspdBdqdxm+WzVBm5CYvlgCJGlAOACGye3ObSJCng=="
         },
         "linux-x64": {
           "package": "@microsoft/copilot-sdk-linux-x64",
-          "version": "2.0.8",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-x64/-/copilot-sdk-linux-x64-2.0.8.tgz",
-          "integrity": "sha512-3U1x8GtDAPhioLD5EXYI2MMaC7uPB1mmlfU2MMpb9N7NqhqZkEV6a4aGFBF+yvT1oDOq8PrhfKhCAmPI+dux/g=="
+          "version": "2.0.12",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-x64/-/copilot-sdk-linux-x64-2.0.12.tgz",
+          "integrity": "sha512-ksZJWx1R3s7QOjPTdHUjqcSYEl4DfejRQc1PBcoq3Tr0LYp8fjrY6c6ON9ozqipI5mPnfw8pTjVDWbpJdJWa6g=="
         },
         "win32-x64": {
           "package": "@microsoft/copilot-sdk-win32-x64",
-          "version": "2.0.8",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-win32-x64/-/copilot-sdk-win32-x64-2.0.8.tgz",
-          "integrity": "sha512-C9m/YBG3CqY+zB1CgtsXTJcQdY53V2yAzrxWWe2Pn2RbYqZZPCbQ3QD1tHa6s5P52sURUHGXO7YOR7XYfDWMsg=="
+          "version": "2.0.12",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-win32-x64/-/copilot-sdk-win32-x64-2.0.12.tgz",
+          "integrity": "sha512-k/44oZSDtH0/z7P7zbChbRSnmCB50F6mRhJV9+FuyyuYECtuDFevqHG7XEc0p9rFVLmpCNHqHITyKDf4TgdBAQ=="
         }
       }
     },
@@ -182,42 +182,42 @@
         "darwin-arm64": {
           "format": "file",
           "package": "muse-code-darwin-arm64",
-          "version": "1.4.25-R9361.1",
-          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=muse-aarch64-macos",
-          "sha256": "d8faeec8b3a2507125d97f1a79ae18781d254e8cd376f26531587fb6e043c27d",
-          "size": 478310160
+          "version": "1.4.28-R10562.1",
+          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-aarch64-macos",
+          "sha256": "b1d3a4032de4adceb19e247e1a423d1c4b0edaf425b1627333413382411a956e",
+          "size": 463431776
         },
         "darwin-x64": {
           "format": "file",
           "package": "muse-code-darwin-x64",
-          "version": "1.4.25-R9361.1",
-          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=muse-x86-macos",
-          "sha256": "fb02e24b14958ead92325550f4dfef914bb4c496b6c504588e90c1e56fb166b0",
-          "size": 507643952
+          "version": "1.4.28-R10562.1",
+          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-x86-macos",
+          "sha256": "1325a2dc30e34766dd0306e3fa90a4b3155af677861cbaa59e021289c4ad4497",
+          "size": 488900640
         },
         "linux-arm64": {
           "format": "file",
           "package": "muse-code-linux-arm64",
-          "version": "1.4.25-R9361.1",
-          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=muse-aarch64-linux",
-          "sha256": "8fe089115ef137879fca46986d55edf18d5d3ab9cfdb6441c67e9d1807b4108a",
-          "size": 415897832
+          "version": "1.4.28-R10562.1",
+          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-aarch64-linux",
+          "sha256": "393b3b966506ea0d6576ac3e7dc0327873d1c1fb2845561033061a631b708246",
+          "size": 421206264
         },
         "linux-x64": {
           "format": "file",
           "package": "muse-code-linux-x64",
-          "version": "1.4.25-R9361.1",
-          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=muse-x86-linux",
-          "sha256": "c1b728fb9732503c5e1869e3ad2f2c9bdb5b2638fb4cf398d6e2c46aa6d8f94a",
-          "size": 468724056
+          "version": "1.4.28-R10562.1",
+          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-x86-linux",
+          "sha256": "987080744b3928c3dd9b6ad1165632991b089c044609af7daec1efcd303d4202",
+          "size": 469608824
         },
         "win32-x64": {
           "format": "file",
           "package": "muse-code-win32-x64",
-          "version": "1.4.25-R9361.1",
-          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=muse-x86-windows.exe",
-          "sha256": "eb03512b06982dd02481fcf5f090442824d92ff6070607afe5c7228596f3b089",
-          "size": 413176056
+          "version": "1.4.28-R10562.1",
+          "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-x86-windows.exe",
+          "sha256": "9f136c24a4613b672e414282f0414cdd9ac373f13fb4cf66f020370fb3611330",
+          "size": 418904824
         }
       }
     },
@@ -233,37 +233,37 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-darwin-arm64",
-          "version": "1.23.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.23.0.tgz",
-          "integrity": "sha512-ZrkpBIy2XbRYVCJrOJCgslcmt7dC+TMYJgrnfpcLtattX+dZuWSlFceOOoodWe/c+vakYUiAcbvoedU4kPoXjA=="
+          "version": "1.33.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.33.0.tgz",
+          "integrity": "sha512-yqvVUU4DPzNn6veJQ016Ku+NydMm0b6+cdp0m9t+/7NCl0t9f7VP4EU1FCXUrzEJtfLQou/8tSWiNM86bsPhtA=="
         },
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-darwin-x64-baseline",
-          "version": "1.23.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64-baseline/-/cli-darwin-x64-baseline-1.23.0.tgz",
-          "integrity": "sha512-UdSUXmhM2JG/eHt8GG2tXGbjQVz/eS3RIQ367V4iK/x2r8/Y39nu4aEFKtGQi04O+lUm/PFNTG4eoEaT/z/UWQ=="
+          "version": "1.33.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64-baseline/-/cli-darwin-x64-baseline-1.33.0.tgz",
+          "integrity": "sha512-LMBbrYrmWF09Avh6dtuquIdsF7NnHt194en3MqFp8/aStbJMkV1DNUIH9pmPbzrIn3p0SdZ5gEbAWQQ44uhlig=="
         },
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-linux-arm64",
-          "version": "1.23.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.23.0.tgz",
-          "integrity": "sha512-Ol13un78Oq3orgK5wF86jWtsMFkQAr4ftevxWJKRKlCaq9qFanjdAO4alJihYcR8BdNMg7r+BgcBv+U4i4cQ8g=="
+          "version": "1.33.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.33.0.tgz",
+          "integrity": "sha512-cZrpvRzH4GrtXWwQfpmxJHzDgGdl5zVGKkN45gCo16t8KFv9P93Vhw/UNMctEV1cRTRUMUHG4pU06M6DxHIMmw=="
         },
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-linux-x64-baseline",
-          "version": "1.23.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64-baseline/-/cli-linux-x64-baseline-1.23.0.tgz",
-          "integrity": "sha512-C8FEKliIEZsEH38y5JJGSZr5Q+bvU9b9pKxH0OK2C3K3M9eO8z7aFZO1UA0MIVx8FBId81BQMEljdqYVkvRKIA=="
+          "version": "1.33.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64-baseline/-/cli-linux-x64-baseline-1.33.0.tgz",
+          "integrity": "sha512-RaCDEVOrdMQPsokEQtfF4NPLWpenqmKfz3b8cXevca4FvyQgJ2jSzTyzuZsGvbZEQPLzXCE2XZ+CqIsr7eq0JQ=="
         },
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-win32-x64-baseline",
-          "version": "1.23.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64-baseline/-/cli-win32-x64-baseline-1.23.0.tgz",
-          "integrity": "sha512-3l5K2Uk82UydzkbJLwQdlAXoA77MPBEMkxZb30a6paj8wwA0Z/Lr2fBC2yMVPdszLaJ+BoWC3D9PAFVMDor6ZA=="
+          "version": "1.33.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64-baseline/-/cli-win32-x64-baseline-1.33.0.tgz",
+          "integrity": "sha512-5mWshvKGvjdv4no7B8pbQGA32Rd2DvDX5qFV2inaze/2sGztHNn2JJIhKo1rg+EImByGzLJMQrbDPXI8le++ig=="
         }
       }
     },
@@ -279,9 +279,9 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-darwin-arm64",
-          "version": "1.0.92",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.92.tgz",
-          "integrity": "sha512-sWqlpZz9xHMOfRa66iHBDkSG6BjRrEBSqALpVaCvuQZ/s3ZeME3+1YUXi1JLfq9DY5j0po6Yi34cf9791yqygg==",
+          "version": "1.0.112",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.112.tgz",
+          "integrity": "sha512-puiw+zmtQmxPM22Rs/plpa+XsjnXaI3jOx78nn0YIl4TtrREpr83IyvsuKJ3YC6wnB3QkqTT42Z6X+W3LMTZTQ==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -293,9 +293,9 @@
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-darwin-x64",
-          "version": "1.0.92",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.92.tgz",
-          "integrity": "sha512-v6kY1zqEcIwI5my2IrrOi49eet2s0rVc7Wb2ygeBIUAUZAO45SZVFfRi8UD/wuk8YTF2EHcnczXp8KoEvmQH5Q==",
+          "version": "1.0.112",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.112.tgz",
+          "integrity": "sha512-SePaMRZDW05Kq109Nzl7gBT22cyVFMQSLjvOrT0aKqJEVQvrESEJxiaLiONc0Bjj/5cEFg4qDDZgCmxq4E6/Cg==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -307,9 +307,9 @@
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-linux-arm64",
-          "version": "1.0.92",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.92.tgz",
-          "integrity": "sha512-46QIUxdE7OP98cVzxEcMOZ8+aFUudQaOi/Wt7btE83xjpnHt2NbOGCNRLteAn5cAvIOJ+xF2hBpYdw8kVzB+Ug==",
+          "version": "1.0.112",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.112.tgz",
+          "integrity": "sha512-lj3UxzzAGOtnpsr0s8ntjgmRzlJjyd5uTSUxQryQVc4YQorvGeAljDjZh68C5BcN6CY3GNDX6WdV5BLdh4ObaA==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -321,9 +321,9 @@
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-linux-x64",
-          "version": "1.0.92",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.92.tgz",
-          "integrity": "sha512-qwls1sZya5yZorl7QcSvICMfANANRUSnCHMLJozAGZrmwwXeuBScJEHijNF5sjrDb3o+ivO0u65vtQNeLPesCA==",
+          "version": "1.0.112",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.112.tgz",
+          "integrity": "sha512-9FQNq6CW/OLjnAho9XJ9ttJpCgkuGuI+1s4vL8topM1tZ9Q3HVnqrEqtGuB4GTeYJfqDoTwD8ZrLsYbUNQl9OQ==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -335,9 +335,9 @@
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-win32-x64",
-          "version": "1.0.92",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.92.tgz",
-          "integrity": "sha512-BK+5YW14gMdiMYwJFhJgjgxmkp/R44KFJpzR021Vka1V8xiHx1OJekA+IOmY2GhDLaNg5mibpwmL0BClVILLpg==",
+          "version": "1.0.112",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.112.tgz",
+          "integrity": "sha512-p4Osj3bBGpW5Pr9VQoyZamwcenXMlTQit4mN7szez1LauNRHO9MhiDvDl7e5RPCRVjssgAuxhPK/S5b0rcj65g==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -365,52 +365,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "qwen-code-darwin-arm64",
-          "version": "0.29.1",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.1/qwen-code-darwin-arm64.tar.gz",
+          "version": "0.29.10",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-darwin-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "d582bb07b28f0a5cc02418f6b900a5c31319e4da63f56bb46140e8eacfbd0c7b",
-          "size": 87283389
+          "sha256": "5da77ab38cce5dd5e969272fd4d221d656c6bdda01a0abc88be6cfb34f881b1a",
+          "size": 80455794
         },
         "darwin-x64": {
           "format": "archive",
           "package": "qwen-code-darwin-x64",
-          "version": "0.29.1",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.1/qwen-code-darwin-x64.tar.gz",
+          "version": "0.29.10",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-darwin-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "21120eefd2c7c23f5f9e7de13f5066a28e45e53ed1c82942fd2fdb77156de477",
-          "size": 88567554
+          "sha256": "0045ef19cd996bfd33b35e8a5b86b57eeade5f403ca611d639a4d68be10dd6de",
+          "size": 81277081
         },
         "linux-arm64": {
           "format": "archive",
           "package": "qwen-code-linux-arm64",
-          "version": "0.29.1",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.1/qwen-code-linux-arm64.tar.gz",
+          "version": "0.29.10",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-linux-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "0a77c9a2704e46fadc95a692623eec2bd9b49e214db5a2c0328964e1fbc8e363",
-          "size": 94179363
+          "sha256": "c176716bd15c6f1fa232f3aeb16fadc7a9a5990aaa463c9b53dcf9f187af3662",
+          "size": 87558255
         },
         "linux-x64": {
           "format": "archive",
           "package": "qwen-code-linux-x64",
-          "version": "0.29.1",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.1/qwen-code-linux-x64.tar.gz",
+          "version": "0.29.10",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-linux-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "724ffe24194a77dfe92667d867d600c87cda3d57532a89358946cc96e879ab9c",
-          "size": 94396013
+          "sha256": "43cd2a53840f35d941f0e6e721e24936c5af88cf4dbe3b6a3f545b388f3b1081",
+          "size": 88112627
         },
         "win32-x64": {
           "format": "archive",
           "package": "qwen-code-win32-x64",
-          "version": "0.29.1",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.1/qwen-code-win-x64.zip",
+          "version": "0.29.10",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-win-x64.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "7b86814457ff85bb9d7a2949ba06976877042986b3fc9377ea9bd1033b744c0d",
-          "size": 75911108
+          "sha256": "08e34552d925f9b845ff0df3806f93fe04e205cedd271058957e3c4cf9ef1aea",
+          "size": 68688270
         }
       }
     },
@@ -426,52 +426,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "kimi-code-darwin-arm64",
-          "version": "2.8.1",
-          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.8.1/kimi-code-darwin-arm64.tar.gz",
+          "version": "2.10.0",
+          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.10.0/kimi-code-darwin-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "39582deb22cb9c5a2127b3cfea28816b0f928b3b8e5506cc3c7db8bbcebfae63",
-          "size": 61367668
+          "sha256": "3c5d31938b702faf6744a9954faf5cb13fc1997c37a1b343733aa0f946ca33e4",
+          "size": 61719224
         },
         "darwin-x64": {
           "format": "archive",
           "package": "kimi-code-darwin-x64",
-          "version": "2.8.1",
-          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.8.1/kimi-code-darwin-x64.tar.gz",
+          "version": "2.10.0",
+          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.10.0/kimi-code-darwin-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "96a171e93d224481f5b7f86d8fb6c78b51f035530518cd0046e64cca322f987a",
-          "size": 62620835
+          "sha256": "0522279e9b4472ac6fd1e35b5e5f0ca09c9b5a267c8a8892301fc4c3f1b5cee4",
+          "size": 62975007
         },
         "linux-arm64": {
           "format": "archive",
           "package": "kimi-code-linux-arm64",
-          "version": "2.8.1",
-          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.8.1/kimi-code-linux-arm64.tar.gz",
+          "version": "2.10.0",
+          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.10.0/kimi-code-linux-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "1951e624991a9497405f4a49de84b039ce13c83cfbc28d64ebf7df8d92fff7cc",
-          "size": 64397695
+          "sha256": "08baa571d355ffe772512ca2e7b69770c8dfe7554defa59925b97e5a8d2199f0",
+          "size": 64777801
         },
         "linux-x64": {
           "format": "archive",
           "package": "kimi-code-linux-x64",
-          "version": "2.8.1",
-          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.8.1/kimi-code-linux-x64.tar.gz",
+          "version": "2.10.0",
+          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.10.0/kimi-code-linux-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "5d6fc22fc49b4c4a1cfc8d61e3fe7ae64a247636dea73796029840e1cbb7efdb",
-          "size": 64704882
+          "sha256": "13befcae7118ea8a76e0164b2cbd9eb77264b0770587c3970d5101af0364fce3",
+          "size": 65046837
         },
         "win32-x64": {
           "format": "archive",
           "package": "kimi-code-win32-x64",
-          "version": "2.8.1",
-          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.8.1/kimi-code-win32-x64.zip",
+          "version": "2.10.0",
+          "url": "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai/kimi-code%402.10.0/kimi-code-win32-x64.zip",
           "archive": "zip",
           "stripComponents": 0,
-          "sha256": "0e5833201b9d3885e95bfbf44b1d1391b87f65ddec4016ebff056aa0b8efd95e",
-          "size": 57235926
+          "sha256": "34e7b666126d435349acdc0365764c8a91a9c83e59a3df3fdf74ec9ddac62d1c",
+          "size": 57548350
         }
       }
     },
@@ -487,52 +487,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "devin-darwin-arm64",
-          "version": "3000.15.14",
-          "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-aarch64-apple-darwin.tar.gz",
+          "version": "3000.17.16",
+          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-aarch64-apple-darwin.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "23911fdf9b5c45ebefa382e57ff1996e762c2b30a2fe1f4b536fa633e2fcbd1f",
-          "size": 86968159
+          "sha256": "0aba8924136a5c7ed5eb88b7ea8961e10433061a4e8b4aa6bf8cf9dba2caa54f",
+          "size": 87624551
         },
         "darwin-x64": {
           "format": "archive",
           "package": "devin-darwin-x64",
-          "version": "3000.15.14",
-          "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-x86_64-apple-darwin.tar.gz",
+          "version": "3000.17.16",
+          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-apple-darwin.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "5f9197bac49d90c1c213a9405326588503d7813942f347cdcc4a21bdab6b5189",
-          "size": 94953380
+          "sha256": "dd48025245de332a6b41798ce92229fa1ac19c788286f10ab77f6d1c48b24c35",
+          "size": 95817829
         },
         "linux-arm64": {
           "format": "archive",
           "package": "devin-linux-arm64",
-          "version": "3000.15.14",
-          "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-aarch64-unknown-linux.tar.gz",
+          "version": "3000.17.16",
+          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-aarch64-unknown-linux.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "66a84d89ffff16bb0c4acdd8597102d752b3f4bf4ab53ff249637ac6ec698f87",
-          "size": 89148880
+          "sha256": "1e79ca5f3ecb7d122c701d26d5dfd61fa43d1d5e831e83c6726c5e2a0f997cde",
+          "size": 89861699
         },
         "linux-x64": {
           "format": "archive",
           "package": "devin-linux-x64",
-          "version": "3000.15.14",
-          "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-x86_64-unknown-linux.tar.gz",
+          "version": "3000.17.16",
+          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-unknown-linux.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "d219f885ed601d1424ae2ecdf5b37441cf60f15a38a4961d2a6f0b41ec913f28",
-          "size": 95766212
+          "sha256": "5cba0c2d804949ef864fc6933efd61fddfd0b413fbc4d66e8c9a966895f6b9f1",
+          "size": 96386905
         },
         "win32-x64": {
           "format": "archive",
           "package": "devin-win32-x64",
-          "version": "3000.15.14",
-          "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-x86_64-pc-windows.zip",
+          "version": "3000.17.16",
+          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-pc-windows.zip",
           "archive": "zip",
           "stripComponents": 0,
-          "sha256": "7cee2a258d9043a66c84d7f1613418b40d6b0a7a7ea5dc4a20f83fd0a30f5ddf",
-          "size": 94728593
+          "sha256": "4916696dc8989435c90a2d2693647ec6ab5aad34830756d796414d60ad5ed74a",
+          "size": 95857503
         }
       }
     },
@@ -548,52 +548,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "antigravity-cli-darwin-arm64",
-          "version": "1.5.27",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/agy_cli_mac_arm64.tar.gz",
+          "version": "1.5.30",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_mac_arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "911dbc2c047cda9bf7fd70e383fe4d6f6ca57d051d17104a1b357ed70ba4ac18",
-          "size": 91720790
+          "sha256": "c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e",
+          "size": 97826582
         },
         "darwin-x64": {
           "format": "archive",
           "package": "antigravity-cli-darwin-x64",
-          "version": "1.5.27",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/agy_cli_mac_x64.tar.gz",
+          "version": "1.5.30",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_mac_x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "b6f9534b1cf31b9c9bb9c342c6171fecbf319c789ef21ae8518325cfaf29e3f9",
-          "size": 97968290
+          "sha256": "3551bf334a3f408a5bf1a208b63968e2fa5e61843d4e55d3e8180c19cc02dcb5",
+          "size": 104756737
         },
         "linux-arm64": {
           "format": "archive",
           "package": "antigravity-cli-linux-arm64",
-          "version": "1.5.27",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/agy_cli_linux_arm64.tar.gz",
+          "version": "1.5.30",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "bd48b7c4d813475221540ed0dc6e1b7bdc5403f7a7542dab0a7f420bd44ae54d",
-          "size": 100618040
+          "sha256": "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192",
+          "size": 110842222
         },
         "linux-x64": {
           "format": "archive",
           "package": "antigravity-cli-linux-x64",
-          "version": "1.5.27",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/agy_cli_linux_x64.tar.gz",
+          "version": "1.5.30",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "7265b9b1ce68fce4e5b29e12bcfbb2c67a04c675d5b1f7698ed6d693e93422d2",
-          "size": 110165050
+          "sha256": "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060",
+          "size": 121189949
         },
         "win32-x64": {
           "format": "archive",
           "package": "antigravity-cli-win32-x64",
-          "version": "1.5.27",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/agy_cli_windows_x64.zip",
+          "version": "1.5.30",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_windows_x64.zip",
           "archive": "zip",
           "stripComponents": 0,
-          "sha256": "594a332fc9cc3925c0f4ef2fde72e1a2f7503522cf79ae0afc135273353f2bd4",
-          "size": 92133197
+          "sha256": "dfb2ba062dfe808a1ff698070e568a7cab2a999b1fc04afb5550d181aa7b37bf",
+          "size": 99625367
         }
       }
     },
@@ -616,7 +616,7 @@
         "darwin-arm64": {
           "format": "npm-tree",
           "package": "pi-coding-agent-darwin-arm64",
-          "version": "1.7.0",
+          "version": "1.10.0",
           "packages": [
             {
               "path": "node_modules/@anthropic-ai/sdk",
@@ -632,21 +632,21 @@
             },
             {
               "path": "node_modules/@aws-sdk/core",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz",
-              "integrity": "sha512-N3XKZdfa+Dcm7Kl8NJnaaHLx860Ts3QYHOraj/wuKOYHqqCApQBIKwzSxrpwZdwrqfbPt7BvJdYVhVMPpsRoGA==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.4.tgz",
+              "integrity": "sha512-lnG/BdYHz6/+tlkBsAAt7+TUiw5AtMc5MpUJovh6jIaoDmv1WYtvTM3WD5kUSAVatlYYw/q1Mj2Lp7l7noEZIQ==",
               "size": 84105
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-env",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz",
-              "integrity": "sha512-ZFIkIzLAiOLOakfrzUuOz938+AF+q4nc/MYINYwFlgBbl8CsI8ofJ8Ueh0/Pp7hXMJfpq10eJdnQ7aaE6kfikQ==",
-              "size": 6299
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.88.tgz",
+              "integrity": "sha512-KlW36Bk6Tr/coAk9gPcuIo53k+QpHpNLKww/yVhZ9u0h3c4z9hjKpkjAJWFoyHM4VEhhAjFFXCsuMWwUCLRsWw==",
+              "size": 6300
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz",
-              "integrity": "sha512-92dpM3lwCyDjcDI3R+olUI2IG8R+qfUdnMQgxWZB4XM37P+N+oBaRd5xGc7uOH7FqMQY03XsrVKQeuWbPfIrKg==",
-              "size": 5169
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.91.tgz",
+              "integrity": "sha512-aX4yPNSZxcf1l96hf/1Js498Ed9v6oHf7S5iJz4yciNgEenocOgAxltt8msJgVQcvw+lG0TXTZWEK4lqKNoOQQ==",
+              "size": 5179
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler",
@@ -656,15 +656,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-ini",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz",
-              "integrity": "sha512-MdIAf70d701Hj04Yo7AKqI1RfjTW5dFf+tEvUirYFMbs3NRHWiwqQj/C9wGFptZtmX+z/c57H3gQfzTt5Bsn8A==",
-              "size": 11284
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.35.tgz",
+              "integrity": "sha512-ihIi50kFDNVH+7JeI43jn7HYGFehs5flWbrotWfF2RdIyPXbcOkj2xak8xGT7gs9ncyQo/my3739ZyBmTS0Jdg==",
+              "size": 11281
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-login",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz",
-              "integrity": "sha512-sSq1PxdXT1kqR11/dRvE5AC2dEWMbYJCXzRU03Ulu4stu6vv08zju8uUNhVdqiIX+OrMIcEHHT1maLrUZDBGDA==",
-              "size": 6503
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.96.tgz",
+              "integrity": "sha512-eh6FwSXyGOT9mA2M8XMnAmKXzYtFtqtjJ2d9mHm3lJe/6lKUphV2eYUCRDUm1uMPiuNJYGo++1E7zaJBbo3k9Q==",
+              "size": 6504
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-node",
@@ -674,50 +674,50 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-process",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz",
-              "integrity": "sha512-9x/+gtSDNxMQrRXgwIdwdNCVGxzUZtTZArjEeLfsn9xDvyXdsgs4my1g7JN5wKxT61ZLx4bKPREaDXnO8j7gkg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.88.tgz",
+              "integrity": "sha512-A9gvYy2EppJSYfS1TPSEgc4pwBSBdXB3XSUTLu0MW4zKj7A2J7MLyNyuM/Bao8Cv3dPdlbp1H7vKaXrMSw3OXg==",
               "size": 7122
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz",
-              "integrity": "sha512-sMvwUIaKQEeprbMT5LXrI6nhM1IUEBDRpJAydEkAMrI7brrsRl7pxnOAJ6nweg/Hn5pJOVS7JgieJIv6CvJ7Sw==",
-              "size": 9080
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.32.tgz",
+              "integrity": "sha512-8smreX/ttW+Cs7ie7hHCGShq0rKQMgTLxQmdTHYJD3bZ4YrvE7NPZIdGHuL2UyCe9LW6ES87dBS2rlSU252GoA==",
+              "size": 9084
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz",
-              "integrity": "sha512-KFQ/2YqE7OIGNu05hys6y9ZUyoNxxLJVHM7NCvjfyjV0Mki0u0Euwjduj5M/HMurdbZJfBV0NjMNQQkGlJEQqg==",
-              "size": 10173
+              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1188.0.tgz",
+              "integrity": "sha512-7E9voWpeCvUhMQpXWaaiLcBBosZQ70RTfktefD0gWE1RvP7qtAMTz7oN23BMI73T7uy8n7CI61X97PNgGdlRtQ==",
+              "size": 10174
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-web-identity",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz",
-              "integrity": "sha512-AKaUwpy1wPN3B/byFWuvL6v+Qk8Gm840InZJw/bA1A+ciCL3zkzBUyEgxdeghJPEe79VKLs6BvbME74MQa3YKg==",
-              "size": 9075
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.94.tgz",
+              "integrity": "sha512-iuwN8CQOZ5NwhcY+/1kiYQc62yo6ROgLnYQIh9/fn221mXionBzDnAT67AK2F3kG4tFLxL7cvhS1OoLKUUP/8A==",
+              "size": 9076
             },
             {
               "path": "node_modules/@aws-sdk/eventstream-handler-node",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.43.tgz",
-              "integrity": "sha512-q7r2UxyaGdDf+//7esWvC95JLz9oEFljL2sKCZlkHa22HhEiIE4xwaP1CbWSxSPua/P2h2sgTHOgywuw8mVJRQ==",
-              "size": 7494
+              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.44.tgz",
+              "integrity": "sha512-Ke3Ce7LVXPsNPazbQ4Pk2zTSXmFcEfMF9lMcmzRnzBBG4BVOM6M84sy2Rwiow0YsvqnweWsF/sQrPJ9aTFnYoA==",
+              "size": 7496
             },
             {
               "path": "node_modules/@aws-sdk/middleware-eventstream",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.39.tgz",
-              "integrity": "sha512-FZiEHXudprvzex41hoFZecbVmqYhbrOGsCm2W8C+xBPhKtk4DCkvnCIohh1WfmXPcphoHICeLcdR3sVQClMNUw==",
-              "size": 6636
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.40.tgz",
+              "integrity": "sha512-Id1qlw7aESdjtzXNHB3KN0mZHYW6fROL3IfUZgGkFHZZS+Sbo0TCoEiK7OvU9Kx7nJcaHNq7UQwH/A4IpmcQIA==",
+              "size": 6639
             },
             {
               "path": "node_modules/@aws-sdk/middleware-websocket",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.68.tgz",
-              "integrity": "sha512-Jm9R6LtSw8IeolnhInwcUaAUOO74kKTpy+URWthFrCBQKbd5ZulLtePYoGwiRBkao1UiIjvU1vfDjksOJFP1Vw==",
-              "size": 12788
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.70.tgz",
+              "integrity": "sha512-smXAHwVRphSAqnJx3ReR/NcyydTxCOJtisCjpr61nNfin7Hna0lwtv74Io8V9N2FgtH4VFsntt5sdYN/nRdp3Q==",
+              "size": 12790
             },
             {
               "path": "node_modules/@aws-sdk/nested-clients",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz",
-              "integrity": "sha512-9w5mkwVLOuGqlJkPR1uhod6ZP+TOtaxrKtvK2pY9G/+FEx0e8wYRLIDeg30dYQjFDx27jHGSzEA+OaMqxeyTPg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.7.tgz",
+              "integrity": "sha512-1YANVxJzu2OZaHNf5T/BtR0daiaGpoJTmA2d0dUs6U8deiDQytUC/IlZNT8uzby9PZ4QeSY7Bnv7k8WoO8bU+g==",
               "size": 95324
             },
             {
@@ -728,9 +728,9 @@
             },
             {
               "path": "node_modules/@aws-sdk/signature-v4-multi-region",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
-              "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
-              "size": 8367
+              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
+              "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
+              "size": 8370
             },
             {
               "path": "node_modules/@aws-sdk/token-providers",
@@ -740,15 +740,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/types",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
-              "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
-              "size": 15154
+              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
+              "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
+              "size": 15156
             },
             {
               "path": "node_modules/@aws-sdk/xml-builder",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
-              "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
-              "size": 9758
+              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
+              "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
+              "size": 9745
             },
             {
               "path": "node_modules/@aws/lambda-invoke-store",
@@ -758,57 +758,57 @@
             },
             {
               "path": "node_modules/@babel/runtime",
-              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.16.tgz",
-              "integrity": "sha512-LKBjGopxrQE0aFucNL69OyyyF143MOWUULEOftU3oCgyD35Sy84UUpVnt/sNvTb7ZmCyALSt7om+fojlW35zYQ==",
-              "size": 55629
+              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.19.tgz",
+              "integrity": "sha512-+JezpAGYSxs8/Yd+4fNxF/LkLzqd/YXn6RGpTsU4peX1EhXkUUYJ/A4fgEDh74BRCaznV/1jaN7ovUS+xN/Hbg==",
+              "size": 56157
             },
             {
               "path": "node_modules/@earendil-works/pi-agent-core",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
-              "integrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.10.0.tgz",
+              "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
               "size": 63442
             },
             {
               "path": "node_modules/@earendil-works/pi-ai",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
-              "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-              "size": 929576
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+              "integrity": "sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==",
+              "size": 974856
             },
             {
               "path": "node_modules/@earendil-works/pi-codemode",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
-              "integrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
-              "size": 106951
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.10.0.tgz",
+              "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+              "size": 154101
             },
             {
               "path": "node_modules/@earendil-works/pi-coding-agent",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
-              "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
-              "size": 8016090
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.10.0.tgz",
+              "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==",
+              "size": 8130550
             },
             {
               "path": "node_modules/@earendil-works/pi-mcp",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
-              "integrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
-              "size": 158733
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.10.0.tgz",
+              "integrity": "sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==",
+              "size": 195931
             },
             {
               "path": "node_modules/@earendil-works/pi-schema",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
-              "integrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
-              "size": 145254
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.10.0.tgz",
+              "integrity": "sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==",
+              "size": 145278
             },
             {
               "path": "node_modules/@earendil-works/pi-telemetry",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
-              "integrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
-              "size": 51971
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.10.0.tgz",
+              "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+              "size": 51975
             },
             {
               "path": "node_modules/@earendil-works/pi-tui",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
-              "integrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
-              "size": 557785
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.10.0.tgz",
+              "integrity": "sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==",
+              "size": 567042
             },
             {
               "path": "node_modules/@google/genai",
@@ -884,15 +884,15 @@
             },
             {
               "path": "node_modules/@smithy/core",
-              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz",
-              "integrity": "sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==",
-              "size": 424825
+              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.42.1.tgz",
+              "integrity": "sha512-j+w0qglaXu1XIrNyhKS/rPr4nMghZ0/xmiVMJnNiWMvAV8JYSLaht8xGMUPMM6FMjfb952H8kuGBvfhwm/t4FQ==",
+              "size": 426659
             },
             {
               "path": "node_modules/@smithy/credential-provider-imds",
-              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
-              "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
-              "size": 17698
+              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
+              "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
+              "size": 18036
             },
             {
               "path": "node_modules/@smithy/fetch-http-handler",
@@ -908,27 +908,21 @@
             },
             {
               "path": "node_modules/@smithy/signature-v4",
-              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
-              "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
-              "size": 21353
+              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
+              "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
+              "size": 21441
             },
             {
               "path": "node_modules/@smithy/types",
-              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
-              "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
-              "size": 82635
-            },
-            {
-              "path": "node_modules/@stablelib/base64",
-              "tarball": "https://registry.npmjs.org/@stablelib/base64/-/base64-1.0.1.tgz",
-              "integrity": "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==",
-              "size": 10397
+              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
+              "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
+              "size": 82832
             },
             {
               "path": "node_modules/@types/node",
-              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.11.tgz",
-              "integrity": "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==",
-              "size": 480430
+              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
+              "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
+              "size": 480435
             },
             {
               "path": "node_modules/@types/retry",
@@ -986,9 +980,9 @@
             },
             {
               "path": "node_modules/cross-spawn",
-              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-              "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
-              "size": 6255
+              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+              "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+              "size": 8790
             },
             {
               "path": "node_modules/data-uri-to-buffer",
@@ -1019,12 +1013,6 @@
               "tarball": "https://registry.npmjs.org/extend/-/extend-3.0.2.tgz",
               "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
               "size": 7258
-            },
-            {
-              "path": "node_modules/fast-sha256",
-              "tarball": "https://registry.npmjs.org/fast-sha256/-/fast-sha256-1.3.0.tgz",
-              "integrity": "sha512-n11RGP/lrWEFI/bWdygLxhI+pVeo1ZYIVwvvPkW7azl/rOy+F3HYRZ2K5zeE9mmkhQppyv9sQFx0JM9UabnpPQ==",
-              "size": 9135
             },
             {
               "path": "node_modules/fetch-blob",
@@ -1166,9 +1154,9 @@
             },
             {
               "path": "node_modules/lru-cache",
-              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
-              "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
-              "size": 697866
+              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
+              "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
+              "size": 829195
             },
             {
               "path": "node_modules/marked",
@@ -1184,9 +1172,9 @@
             },
             {
               "path": "node_modules/minimatch",
-              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.3.tgz",
-              "integrity": "sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==",
-              "size": 102745
+              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
+              "size": 123285
             },
             {
               "path": "node_modules/ms",
@@ -1298,9 +1286,9 @@
             },
             {
               "path": "node_modules/standardwebhooks",
-              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
-              "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
-              "size": 4738
+              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
+              "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
+              "size": 173625
             },
             {
               "path": "node_modules/ts-algebra",
@@ -1346,9 +1334,9 @@
             },
             {
               "path": "node_modules/ws",
-              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-              "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-              "size": 35940
+              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+              "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+              "size": 36600
             },
             {
               "path": "node_modules/yaml",
@@ -1357,12 +1345,12 @@
               "size": 112086
             }
           ],
-          "unpackedSize": 124123299
+          "unpackedSize": 126314145
         },
         "darwin-x64": {
           "format": "npm-tree",
           "package": "pi-coding-agent-darwin-x64",
-          "version": "1.7.0",
+          "version": "1.10.0",
           "packages": [
             {
               "path": "node_modules/@anthropic-ai/sdk",
@@ -1378,21 +1366,21 @@
             },
             {
               "path": "node_modules/@aws-sdk/core",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz",
-              "integrity": "sha512-N3XKZdfa+Dcm7Kl8NJnaaHLx860Ts3QYHOraj/wuKOYHqqCApQBIKwzSxrpwZdwrqfbPt7BvJdYVhVMPpsRoGA==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.4.tgz",
+              "integrity": "sha512-lnG/BdYHz6/+tlkBsAAt7+TUiw5AtMc5MpUJovh6jIaoDmv1WYtvTM3WD5kUSAVatlYYw/q1Mj2Lp7l7noEZIQ==",
               "size": 84105
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-env",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz",
-              "integrity": "sha512-ZFIkIzLAiOLOakfrzUuOz938+AF+q4nc/MYINYwFlgBbl8CsI8ofJ8Ueh0/Pp7hXMJfpq10eJdnQ7aaE6kfikQ==",
-              "size": 6299
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.88.tgz",
+              "integrity": "sha512-KlW36Bk6Tr/coAk9gPcuIo53k+QpHpNLKww/yVhZ9u0h3c4z9hjKpkjAJWFoyHM4VEhhAjFFXCsuMWwUCLRsWw==",
+              "size": 6300
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz",
-              "integrity": "sha512-92dpM3lwCyDjcDI3R+olUI2IG8R+qfUdnMQgxWZB4XM37P+N+oBaRd5xGc7uOH7FqMQY03XsrVKQeuWbPfIrKg==",
-              "size": 5169
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.91.tgz",
+              "integrity": "sha512-aX4yPNSZxcf1l96hf/1Js498Ed9v6oHf7S5iJz4yciNgEenocOgAxltt8msJgVQcvw+lG0TXTZWEK4lqKNoOQQ==",
+              "size": 5179
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler",
@@ -1402,15 +1390,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-ini",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz",
-              "integrity": "sha512-MdIAf70d701Hj04Yo7AKqI1RfjTW5dFf+tEvUirYFMbs3NRHWiwqQj/C9wGFptZtmX+z/c57H3gQfzTt5Bsn8A==",
-              "size": 11284
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.35.tgz",
+              "integrity": "sha512-ihIi50kFDNVH+7JeI43jn7HYGFehs5flWbrotWfF2RdIyPXbcOkj2xak8xGT7gs9ncyQo/my3739ZyBmTS0Jdg==",
+              "size": 11281
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-login",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz",
-              "integrity": "sha512-sSq1PxdXT1kqR11/dRvE5AC2dEWMbYJCXzRU03Ulu4stu6vv08zju8uUNhVdqiIX+OrMIcEHHT1maLrUZDBGDA==",
-              "size": 6503
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.96.tgz",
+              "integrity": "sha512-eh6FwSXyGOT9mA2M8XMnAmKXzYtFtqtjJ2d9mHm3lJe/6lKUphV2eYUCRDUm1uMPiuNJYGo++1E7zaJBbo3k9Q==",
+              "size": 6504
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-node",
@@ -1420,50 +1408,50 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-process",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz",
-              "integrity": "sha512-9x/+gtSDNxMQrRXgwIdwdNCVGxzUZtTZArjEeLfsn9xDvyXdsgs4my1g7JN5wKxT61ZLx4bKPREaDXnO8j7gkg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.88.tgz",
+              "integrity": "sha512-A9gvYy2EppJSYfS1TPSEgc4pwBSBdXB3XSUTLu0MW4zKj7A2J7MLyNyuM/Bao8Cv3dPdlbp1H7vKaXrMSw3OXg==",
               "size": 7122
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz",
-              "integrity": "sha512-sMvwUIaKQEeprbMT5LXrI6nhM1IUEBDRpJAydEkAMrI7brrsRl7pxnOAJ6nweg/Hn5pJOVS7JgieJIv6CvJ7Sw==",
-              "size": 9080
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.32.tgz",
+              "integrity": "sha512-8smreX/ttW+Cs7ie7hHCGShq0rKQMgTLxQmdTHYJD3bZ4YrvE7NPZIdGHuL2UyCe9LW6ES87dBS2rlSU252GoA==",
+              "size": 9084
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz",
-              "integrity": "sha512-KFQ/2YqE7OIGNu05hys6y9ZUyoNxxLJVHM7NCvjfyjV0Mki0u0Euwjduj5M/HMurdbZJfBV0NjMNQQkGlJEQqg==",
-              "size": 10173
+              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1188.0.tgz",
+              "integrity": "sha512-7E9voWpeCvUhMQpXWaaiLcBBosZQ70RTfktefD0gWE1RvP7qtAMTz7oN23BMI73T7uy8n7CI61X97PNgGdlRtQ==",
+              "size": 10174
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-web-identity",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz",
-              "integrity": "sha512-AKaUwpy1wPN3B/byFWuvL6v+Qk8Gm840InZJw/bA1A+ciCL3zkzBUyEgxdeghJPEe79VKLs6BvbME74MQa3YKg==",
-              "size": 9075
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.94.tgz",
+              "integrity": "sha512-iuwN8CQOZ5NwhcY+/1kiYQc62yo6ROgLnYQIh9/fn221mXionBzDnAT67AK2F3kG4tFLxL7cvhS1OoLKUUP/8A==",
+              "size": 9076
             },
             {
               "path": "node_modules/@aws-sdk/eventstream-handler-node",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.43.tgz",
-              "integrity": "sha512-q7r2UxyaGdDf+//7esWvC95JLz9oEFljL2sKCZlkHa22HhEiIE4xwaP1CbWSxSPua/P2h2sgTHOgywuw8mVJRQ==",
-              "size": 7494
+              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.44.tgz",
+              "integrity": "sha512-Ke3Ce7LVXPsNPazbQ4Pk2zTSXmFcEfMF9lMcmzRnzBBG4BVOM6M84sy2Rwiow0YsvqnweWsF/sQrPJ9aTFnYoA==",
+              "size": 7496
             },
             {
               "path": "node_modules/@aws-sdk/middleware-eventstream",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.39.tgz",
-              "integrity": "sha512-FZiEHXudprvzex41hoFZecbVmqYhbrOGsCm2W8C+xBPhKtk4DCkvnCIohh1WfmXPcphoHICeLcdR3sVQClMNUw==",
-              "size": 6636
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.40.tgz",
+              "integrity": "sha512-Id1qlw7aESdjtzXNHB3KN0mZHYW6fROL3IfUZgGkFHZZS+Sbo0TCoEiK7OvU9Kx7nJcaHNq7UQwH/A4IpmcQIA==",
+              "size": 6639
             },
             {
               "path": "node_modules/@aws-sdk/middleware-websocket",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.68.tgz",
-              "integrity": "sha512-Jm9R6LtSw8IeolnhInwcUaAUOO74kKTpy+URWthFrCBQKbd5ZulLtePYoGwiRBkao1UiIjvU1vfDjksOJFP1Vw==",
-              "size": 12788
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.70.tgz",
+              "integrity": "sha512-smXAHwVRphSAqnJx3ReR/NcyydTxCOJtisCjpr61nNfin7Hna0lwtv74Io8V9N2FgtH4VFsntt5sdYN/nRdp3Q==",
+              "size": 12790
             },
             {
               "path": "node_modules/@aws-sdk/nested-clients",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz",
-              "integrity": "sha512-9w5mkwVLOuGqlJkPR1uhod6ZP+TOtaxrKtvK2pY9G/+FEx0e8wYRLIDeg30dYQjFDx27jHGSzEA+OaMqxeyTPg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.7.tgz",
+              "integrity": "sha512-1YANVxJzu2OZaHNf5T/BtR0daiaGpoJTmA2d0dUs6U8deiDQytUC/IlZNT8uzby9PZ4QeSY7Bnv7k8WoO8bU+g==",
               "size": 95324
             },
             {
@@ -1474,9 +1462,9 @@
             },
             {
               "path": "node_modules/@aws-sdk/signature-v4-multi-region",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
-              "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
-              "size": 8367
+              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
+              "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
+              "size": 8370
             },
             {
               "path": "node_modules/@aws-sdk/token-providers",
@@ -1486,15 +1474,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/types",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
-              "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
-              "size": 15154
+              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
+              "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
+              "size": 15156
             },
             {
               "path": "node_modules/@aws-sdk/xml-builder",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
-              "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
-              "size": 9758
+              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
+              "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
+              "size": 9745
             },
             {
               "path": "node_modules/@aws/lambda-invoke-store",
@@ -1504,57 +1492,57 @@
             },
             {
               "path": "node_modules/@babel/runtime",
-              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.16.tgz",
-              "integrity": "sha512-LKBjGopxrQE0aFucNL69OyyyF143MOWUULEOftU3oCgyD35Sy84UUpVnt/sNvTb7ZmCyALSt7om+fojlW35zYQ==",
-              "size": 55629
+              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.19.tgz",
+              "integrity": "sha512-+JezpAGYSxs8/Yd+4fNxF/LkLzqd/YXn6RGpTsU4peX1EhXkUUYJ/A4fgEDh74BRCaznV/1jaN7ovUS+xN/Hbg==",
+              "size": 56157
             },
             {
               "path": "node_modules/@earendil-works/pi-agent-core",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
-              "integrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.10.0.tgz",
+              "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
               "size": 63442
             },
             {
               "path": "node_modules/@earendil-works/pi-ai",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
-              "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-              "size": 929576
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+              "integrity": "sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==",
+              "size": 974856
             },
             {
               "path": "node_modules/@earendil-works/pi-codemode",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
-              "integrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
-              "size": 106951
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.10.0.tgz",
+              "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+              "size": 154101
             },
             {
               "path": "node_modules/@earendil-works/pi-coding-agent",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
-              "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
-              "size": 8016090
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.10.0.tgz",
+              "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==",
+              "size": 8130550
             },
             {
               "path": "node_modules/@earendil-works/pi-mcp",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
-              "integrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
-              "size": 158733
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.10.0.tgz",
+              "integrity": "sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==",
+              "size": 195931
             },
             {
               "path": "node_modules/@earendil-works/pi-schema",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
-              "integrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
-              "size": 145254
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.10.0.tgz",
+              "integrity": "sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==",
+              "size": 145278
             },
             {
               "path": "node_modules/@earendil-works/pi-telemetry",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
-              "integrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
-              "size": 51971
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.10.0.tgz",
+              "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+              "size": 51975
             },
             {
               "path": "node_modules/@earendil-works/pi-tui",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
-              "integrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
-              "size": 557785
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.10.0.tgz",
+              "integrity": "sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==",
+              "size": 567042
             },
             {
               "path": "node_modules/@google/genai",
@@ -1630,15 +1618,15 @@
             },
             {
               "path": "node_modules/@smithy/core",
-              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz",
-              "integrity": "sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==",
-              "size": 424825
+              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.42.1.tgz",
+              "integrity": "sha512-j+w0qglaXu1XIrNyhKS/rPr4nMghZ0/xmiVMJnNiWMvAV8JYSLaht8xGMUPMM6FMjfb952H8kuGBvfhwm/t4FQ==",
+              "size": 426659
             },
             {
               "path": "node_modules/@smithy/credential-provider-imds",
-              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
-              "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
-              "size": 17698
+              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
+              "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
+              "size": 18036
             },
             {
               "path": "node_modules/@smithy/fetch-http-handler",
@@ -1654,27 +1642,21 @@
             },
             {
               "path": "node_modules/@smithy/signature-v4",
-              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
-              "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
-              "size": 21353
+              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
+              "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
+              "size": 21441
             },
             {
               "path": "node_modules/@smithy/types",
-              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
-              "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
-              "size": 82635
-            },
-            {
-              "path": "node_modules/@stablelib/base64",
-              "tarball": "https://registry.npmjs.org/@stablelib/base64/-/base64-1.0.1.tgz",
-              "integrity": "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==",
-              "size": 10397
+              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
+              "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
+              "size": 82832
             },
             {
               "path": "node_modules/@types/node",
-              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.11.tgz",
-              "integrity": "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==",
-              "size": 480430
+              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
+              "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
+              "size": 480435
             },
             {
               "path": "node_modules/@types/retry",
@@ -1732,9 +1714,9 @@
             },
             {
               "path": "node_modules/cross-spawn",
-              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-              "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
-              "size": 6255
+              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+              "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+              "size": 8790
             },
             {
               "path": "node_modules/data-uri-to-buffer",
@@ -1765,12 +1747,6 @@
               "tarball": "https://registry.npmjs.org/extend/-/extend-3.0.2.tgz",
               "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
               "size": 7258
-            },
-            {
-              "path": "node_modules/fast-sha256",
-              "tarball": "https://registry.npmjs.org/fast-sha256/-/fast-sha256-1.3.0.tgz",
-              "integrity": "sha512-n11RGP/lrWEFI/bWdygLxhI+pVeo1ZYIVwvvPkW7azl/rOy+F3HYRZ2K5zeE9mmkhQppyv9sQFx0JM9UabnpPQ==",
-              "size": 9135
             },
             {
               "path": "node_modules/fetch-blob",
@@ -1912,9 +1888,9 @@
             },
             {
               "path": "node_modules/lru-cache",
-              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
-              "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
-              "size": 697866
+              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
+              "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
+              "size": 829195
             },
             {
               "path": "node_modules/marked",
@@ -1930,9 +1906,9 @@
             },
             {
               "path": "node_modules/minimatch",
-              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.3.tgz",
-              "integrity": "sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==",
-              "size": 102745
+              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
+              "size": 123285
             },
             {
               "path": "node_modules/ms",
@@ -2044,9 +2020,9 @@
             },
             {
               "path": "node_modules/standardwebhooks",
-              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
-              "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
-              "size": 4738
+              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
+              "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
+              "size": 173625
             },
             {
               "path": "node_modules/ts-algebra",
@@ -2092,9 +2068,9 @@
             },
             {
               "path": "node_modules/ws",
-              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-              "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-              "size": 35940
+              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+              "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+              "size": 36600
             },
             {
               "path": "node_modules/yaml",
@@ -2103,12 +2079,12 @@
               "size": 112086
             }
           ],
-          "unpackedSize": 124123299
+          "unpackedSize": 126314145
         },
         "linux-arm64": {
           "format": "npm-tree",
           "package": "pi-coding-agent-linux-arm64",
-          "version": "1.7.0",
+          "version": "1.10.0",
           "packages": [
             {
               "path": "node_modules/@anthropic-ai/sdk",
@@ -2124,21 +2100,21 @@
             },
             {
               "path": "node_modules/@aws-sdk/core",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz",
-              "integrity": "sha512-N3XKZdfa+Dcm7Kl8NJnaaHLx860Ts3QYHOraj/wuKOYHqqCApQBIKwzSxrpwZdwrqfbPt7BvJdYVhVMPpsRoGA==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.4.tgz",
+              "integrity": "sha512-lnG/BdYHz6/+tlkBsAAt7+TUiw5AtMc5MpUJovh6jIaoDmv1WYtvTM3WD5kUSAVatlYYw/q1Mj2Lp7l7noEZIQ==",
               "size": 84105
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-env",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz",
-              "integrity": "sha512-ZFIkIzLAiOLOakfrzUuOz938+AF+q4nc/MYINYwFlgBbl8CsI8ofJ8Ueh0/Pp7hXMJfpq10eJdnQ7aaE6kfikQ==",
-              "size": 6299
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.88.tgz",
+              "integrity": "sha512-KlW36Bk6Tr/coAk9gPcuIo53k+QpHpNLKww/yVhZ9u0h3c4z9hjKpkjAJWFoyHM4VEhhAjFFXCsuMWwUCLRsWw==",
+              "size": 6300
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz",
-              "integrity": "sha512-92dpM3lwCyDjcDI3R+olUI2IG8R+qfUdnMQgxWZB4XM37P+N+oBaRd5xGc7uOH7FqMQY03XsrVKQeuWbPfIrKg==",
-              "size": 5169
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.91.tgz",
+              "integrity": "sha512-aX4yPNSZxcf1l96hf/1Js498Ed9v6oHf7S5iJz4yciNgEenocOgAxltt8msJgVQcvw+lG0TXTZWEK4lqKNoOQQ==",
+              "size": 5179
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler",
@@ -2148,15 +2124,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-ini",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz",
-              "integrity": "sha512-MdIAf70d701Hj04Yo7AKqI1RfjTW5dFf+tEvUirYFMbs3NRHWiwqQj/C9wGFptZtmX+z/c57H3gQfzTt5Bsn8A==",
-              "size": 11284
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.35.tgz",
+              "integrity": "sha512-ihIi50kFDNVH+7JeI43jn7HYGFehs5flWbrotWfF2RdIyPXbcOkj2xak8xGT7gs9ncyQo/my3739ZyBmTS0Jdg==",
+              "size": 11281
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-login",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz",
-              "integrity": "sha512-sSq1PxdXT1kqR11/dRvE5AC2dEWMbYJCXzRU03Ulu4stu6vv08zju8uUNhVdqiIX+OrMIcEHHT1maLrUZDBGDA==",
-              "size": 6503
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.96.tgz",
+              "integrity": "sha512-eh6FwSXyGOT9mA2M8XMnAmKXzYtFtqtjJ2d9mHm3lJe/6lKUphV2eYUCRDUm1uMPiuNJYGo++1E7zaJBbo3k9Q==",
+              "size": 6504
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-node",
@@ -2166,50 +2142,50 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-process",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz",
-              "integrity": "sha512-9x/+gtSDNxMQrRXgwIdwdNCVGxzUZtTZArjEeLfsn9xDvyXdsgs4my1g7JN5wKxT61ZLx4bKPREaDXnO8j7gkg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.88.tgz",
+              "integrity": "sha512-A9gvYy2EppJSYfS1TPSEgc4pwBSBdXB3XSUTLu0MW4zKj7A2J7MLyNyuM/Bao8Cv3dPdlbp1H7vKaXrMSw3OXg==",
               "size": 7122
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz",
-              "integrity": "sha512-sMvwUIaKQEeprbMT5LXrI6nhM1IUEBDRpJAydEkAMrI7brrsRl7pxnOAJ6nweg/Hn5pJOVS7JgieJIv6CvJ7Sw==",
-              "size": 9080
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.32.tgz",
+              "integrity": "sha512-8smreX/ttW+Cs7ie7hHCGShq0rKQMgTLxQmdTHYJD3bZ4YrvE7NPZIdGHuL2UyCe9LW6ES87dBS2rlSU252GoA==",
+              "size": 9084
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz",
-              "integrity": "sha512-KFQ/2YqE7OIGNu05hys6y9ZUyoNxxLJVHM7NCvjfyjV0Mki0u0Euwjduj5M/HMurdbZJfBV0NjMNQQkGlJEQqg==",
-              "size": 10173
+              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1188.0.tgz",
+              "integrity": "sha512-7E9voWpeCvUhMQpXWaaiLcBBosZQ70RTfktefD0gWE1RvP7qtAMTz7oN23BMI73T7uy8n7CI61X97PNgGdlRtQ==",
+              "size": 10174
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-web-identity",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz",
-              "integrity": "sha512-AKaUwpy1wPN3B/byFWuvL6v+Qk8Gm840InZJw/bA1A+ciCL3zkzBUyEgxdeghJPEe79VKLs6BvbME74MQa3YKg==",
-              "size": 9075
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.94.tgz",
+              "integrity": "sha512-iuwN8CQOZ5NwhcY+/1kiYQc62yo6ROgLnYQIh9/fn221mXionBzDnAT67AK2F3kG4tFLxL7cvhS1OoLKUUP/8A==",
+              "size": 9076
             },
             {
               "path": "node_modules/@aws-sdk/eventstream-handler-node",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.43.tgz",
-              "integrity": "sha512-q7r2UxyaGdDf+//7esWvC95JLz9oEFljL2sKCZlkHa22HhEiIE4xwaP1CbWSxSPua/P2h2sgTHOgywuw8mVJRQ==",
-              "size": 7494
+              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.44.tgz",
+              "integrity": "sha512-Ke3Ce7LVXPsNPazbQ4Pk2zTSXmFcEfMF9lMcmzRnzBBG4BVOM6M84sy2Rwiow0YsvqnweWsF/sQrPJ9aTFnYoA==",
+              "size": 7496
             },
             {
               "path": "node_modules/@aws-sdk/middleware-eventstream",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.39.tgz",
-              "integrity": "sha512-FZiEHXudprvzex41hoFZecbVmqYhbrOGsCm2W8C+xBPhKtk4DCkvnCIohh1WfmXPcphoHICeLcdR3sVQClMNUw==",
-              "size": 6636
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.40.tgz",
+              "integrity": "sha512-Id1qlw7aESdjtzXNHB3KN0mZHYW6fROL3IfUZgGkFHZZS+Sbo0TCoEiK7OvU9Kx7nJcaHNq7UQwH/A4IpmcQIA==",
+              "size": 6639
             },
             {
               "path": "node_modules/@aws-sdk/middleware-websocket",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.68.tgz",
-              "integrity": "sha512-Jm9R6LtSw8IeolnhInwcUaAUOO74kKTpy+URWthFrCBQKbd5ZulLtePYoGwiRBkao1UiIjvU1vfDjksOJFP1Vw==",
-              "size": 12788
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.70.tgz",
+              "integrity": "sha512-smXAHwVRphSAqnJx3ReR/NcyydTxCOJtisCjpr61nNfin7Hna0lwtv74Io8V9N2FgtH4VFsntt5sdYN/nRdp3Q==",
+              "size": 12790
             },
             {
               "path": "node_modules/@aws-sdk/nested-clients",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz",
-              "integrity": "sha512-9w5mkwVLOuGqlJkPR1uhod6ZP+TOtaxrKtvK2pY9G/+FEx0e8wYRLIDeg30dYQjFDx27jHGSzEA+OaMqxeyTPg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.7.tgz",
+              "integrity": "sha512-1YANVxJzu2OZaHNf5T/BtR0daiaGpoJTmA2d0dUs6U8deiDQytUC/IlZNT8uzby9PZ4QeSY7Bnv7k8WoO8bU+g==",
               "size": 95324
             },
             {
@@ -2220,9 +2196,9 @@
             },
             {
               "path": "node_modules/@aws-sdk/signature-v4-multi-region",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
-              "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
-              "size": 8367
+              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
+              "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
+              "size": 8370
             },
             {
               "path": "node_modules/@aws-sdk/token-providers",
@@ -2232,15 +2208,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/types",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
-              "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
-              "size": 15154
+              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
+              "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
+              "size": 15156
             },
             {
               "path": "node_modules/@aws-sdk/xml-builder",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
-              "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
-              "size": 9758
+              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
+              "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
+              "size": 9745
             },
             {
               "path": "node_modules/@aws/lambda-invoke-store",
@@ -2250,57 +2226,57 @@
             },
             {
               "path": "node_modules/@babel/runtime",
-              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.16.tgz",
-              "integrity": "sha512-LKBjGopxrQE0aFucNL69OyyyF143MOWUULEOftU3oCgyD35Sy84UUpVnt/sNvTb7ZmCyALSt7om+fojlW35zYQ==",
-              "size": 55629
+              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.19.tgz",
+              "integrity": "sha512-+JezpAGYSxs8/Yd+4fNxF/LkLzqd/YXn6RGpTsU4peX1EhXkUUYJ/A4fgEDh74BRCaznV/1jaN7ovUS+xN/Hbg==",
+              "size": 56157
             },
             {
               "path": "node_modules/@earendil-works/pi-agent-core",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
-              "integrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.10.0.tgz",
+              "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
               "size": 63442
             },
             {
               "path": "node_modules/@earendil-works/pi-ai",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
-              "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-              "size": 929576
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+              "integrity": "sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==",
+              "size": 974856
             },
             {
               "path": "node_modules/@earendil-works/pi-codemode",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
-              "integrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
-              "size": 106951
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.10.0.tgz",
+              "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+              "size": 154101
             },
             {
               "path": "node_modules/@earendil-works/pi-coding-agent",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
-              "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
-              "size": 8016090
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.10.0.tgz",
+              "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==",
+              "size": 8130550
             },
             {
               "path": "node_modules/@earendil-works/pi-mcp",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
-              "integrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
-              "size": 158733
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.10.0.tgz",
+              "integrity": "sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==",
+              "size": 195931
             },
             {
               "path": "node_modules/@earendil-works/pi-schema",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
-              "integrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
-              "size": 145254
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.10.0.tgz",
+              "integrity": "sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==",
+              "size": 145278
             },
             {
               "path": "node_modules/@earendil-works/pi-telemetry",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
-              "integrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
-              "size": 51971
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.10.0.tgz",
+              "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+              "size": 51975
             },
             {
               "path": "node_modules/@earendil-works/pi-tui",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
-              "integrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
-              "size": 557785
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.10.0.tgz",
+              "integrity": "sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==",
+              "size": 567042
             },
             {
               "path": "node_modules/@google/genai",
@@ -2376,15 +2352,15 @@
             },
             {
               "path": "node_modules/@smithy/core",
-              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz",
-              "integrity": "sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==",
-              "size": 424825
+              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.42.1.tgz",
+              "integrity": "sha512-j+w0qglaXu1XIrNyhKS/rPr4nMghZ0/xmiVMJnNiWMvAV8JYSLaht8xGMUPMM6FMjfb952H8kuGBvfhwm/t4FQ==",
+              "size": 426659
             },
             {
               "path": "node_modules/@smithy/credential-provider-imds",
-              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
-              "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
-              "size": 17698
+              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
+              "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
+              "size": 18036
             },
             {
               "path": "node_modules/@smithy/fetch-http-handler",
@@ -2400,27 +2376,21 @@
             },
             {
               "path": "node_modules/@smithy/signature-v4",
-              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
-              "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
-              "size": 21353
+              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
+              "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
+              "size": 21441
             },
             {
               "path": "node_modules/@smithy/types",
-              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
-              "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
-              "size": 82635
-            },
-            {
-              "path": "node_modules/@stablelib/base64",
-              "tarball": "https://registry.npmjs.org/@stablelib/base64/-/base64-1.0.1.tgz",
-              "integrity": "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==",
-              "size": 10397
+              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
+              "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
+              "size": 82832
             },
             {
               "path": "node_modules/@types/node",
-              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.11.tgz",
-              "integrity": "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==",
-              "size": 480430
+              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
+              "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
+              "size": 480435
             },
             {
               "path": "node_modules/@types/retry",
@@ -2478,9 +2448,9 @@
             },
             {
               "path": "node_modules/cross-spawn",
-              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-              "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
-              "size": 6255
+              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+              "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+              "size": 8790
             },
             {
               "path": "node_modules/data-uri-to-buffer",
@@ -2511,12 +2481,6 @@
               "tarball": "https://registry.npmjs.org/extend/-/extend-3.0.2.tgz",
               "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
               "size": 7258
-            },
-            {
-              "path": "node_modules/fast-sha256",
-              "tarball": "https://registry.npmjs.org/fast-sha256/-/fast-sha256-1.3.0.tgz",
-              "integrity": "sha512-n11RGP/lrWEFI/bWdygLxhI+pVeo1ZYIVwvvPkW7azl/rOy+F3HYRZ2K5zeE9mmkhQppyv9sQFx0JM9UabnpPQ==",
-              "size": 9135
             },
             {
               "path": "node_modules/fetch-blob",
@@ -2658,9 +2622,9 @@
             },
             {
               "path": "node_modules/lru-cache",
-              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
-              "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
-              "size": 697866
+              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
+              "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
+              "size": 829195
             },
             {
               "path": "node_modules/marked",
@@ -2676,9 +2640,9 @@
             },
             {
               "path": "node_modules/minimatch",
-              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.3.tgz",
-              "integrity": "sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==",
-              "size": 102745
+              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
+              "size": 123285
             },
             {
               "path": "node_modules/ms",
@@ -2790,9 +2754,9 @@
             },
             {
               "path": "node_modules/standardwebhooks",
-              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
-              "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
-              "size": 4738
+              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
+              "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
+              "size": 173625
             },
             {
               "path": "node_modules/ts-algebra",
@@ -2838,9 +2802,9 @@
             },
             {
               "path": "node_modules/ws",
-              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-              "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-              "size": 35940
+              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+              "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+              "size": 36600
             },
             {
               "path": "node_modules/yaml",
@@ -2849,12 +2813,12 @@
               "size": 112086
             }
           ],
-          "unpackedSize": 124123299
+          "unpackedSize": 126314145
         },
         "linux-x64": {
           "format": "npm-tree",
           "package": "pi-coding-agent-linux-x64",
-          "version": "1.7.0",
+          "version": "1.10.0",
           "packages": [
             {
               "path": "node_modules/@anthropic-ai/sdk",
@@ -2870,21 +2834,21 @@
             },
             {
               "path": "node_modules/@aws-sdk/core",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz",
-              "integrity": "sha512-N3XKZdfa+Dcm7Kl8NJnaaHLx860Ts3QYHOraj/wuKOYHqqCApQBIKwzSxrpwZdwrqfbPt7BvJdYVhVMPpsRoGA==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.4.tgz",
+              "integrity": "sha512-lnG/BdYHz6/+tlkBsAAt7+TUiw5AtMc5MpUJovh6jIaoDmv1WYtvTM3WD5kUSAVatlYYw/q1Mj2Lp7l7noEZIQ==",
               "size": 84105
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-env",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz",
-              "integrity": "sha512-ZFIkIzLAiOLOakfrzUuOz938+AF+q4nc/MYINYwFlgBbl8CsI8ofJ8Ueh0/Pp7hXMJfpq10eJdnQ7aaE6kfikQ==",
-              "size": 6299
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.88.tgz",
+              "integrity": "sha512-KlW36Bk6Tr/coAk9gPcuIo53k+QpHpNLKww/yVhZ9u0h3c4z9hjKpkjAJWFoyHM4VEhhAjFFXCsuMWwUCLRsWw==",
+              "size": 6300
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz",
-              "integrity": "sha512-92dpM3lwCyDjcDI3R+olUI2IG8R+qfUdnMQgxWZB4XM37P+N+oBaRd5xGc7uOH7FqMQY03XsrVKQeuWbPfIrKg==",
-              "size": 5169
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.91.tgz",
+              "integrity": "sha512-aX4yPNSZxcf1l96hf/1Js498Ed9v6oHf7S5iJz4yciNgEenocOgAxltt8msJgVQcvw+lG0TXTZWEK4lqKNoOQQ==",
+              "size": 5179
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler",
@@ -2894,15 +2858,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-ini",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz",
-              "integrity": "sha512-MdIAf70d701Hj04Yo7AKqI1RfjTW5dFf+tEvUirYFMbs3NRHWiwqQj/C9wGFptZtmX+z/c57H3gQfzTt5Bsn8A==",
-              "size": 11284
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.35.tgz",
+              "integrity": "sha512-ihIi50kFDNVH+7JeI43jn7HYGFehs5flWbrotWfF2RdIyPXbcOkj2xak8xGT7gs9ncyQo/my3739ZyBmTS0Jdg==",
+              "size": 11281
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-login",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz",
-              "integrity": "sha512-sSq1PxdXT1kqR11/dRvE5AC2dEWMbYJCXzRU03Ulu4stu6vv08zju8uUNhVdqiIX+OrMIcEHHT1maLrUZDBGDA==",
-              "size": 6503
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.96.tgz",
+              "integrity": "sha512-eh6FwSXyGOT9mA2M8XMnAmKXzYtFtqtjJ2d9mHm3lJe/6lKUphV2eYUCRDUm1uMPiuNJYGo++1E7zaJBbo3k9Q==",
+              "size": 6504
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-node",
@@ -2912,50 +2876,50 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-process",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz",
-              "integrity": "sha512-9x/+gtSDNxMQrRXgwIdwdNCVGxzUZtTZArjEeLfsn9xDvyXdsgs4my1g7JN5wKxT61ZLx4bKPREaDXnO8j7gkg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.88.tgz",
+              "integrity": "sha512-A9gvYy2EppJSYfS1TPSEgc4pwBSBdXB3XSUTLu0MW4zKj7A2J7MLyNyuM/Bao8Cv3dPdlbp1H7vKaXrMSw3OXg==",
               "size": 7122
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz",
-              "integrity": "sha512-sMvwUIaKQEeprbMT5LXrI6nhM1IUEBDRpJAydEkAMrI7brrsRl7pxnOAJ6nweg/Hn5pJOVS7JgieJIv6CvJ7Sw==",
-              "size": 9080
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.32.tgz",
+              "integrity": "sha512-8smreX/ttW+Cs7ie7hHCGShq0rKQMgTLxQmdTHYJD3bZ4YrvE7NPZIdGHuL2UyCe9LW6ES87dBS2rlSU252GoA==",
+              "size": 9084
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz",
-              "integrity": "sha512-KFQ/2YqE7OIGNu05hys6y9ZUyoNxxLJVHM7NCvjfyjV0Mki0u0Euwjduj5M/HMurdbZJfBV0NjMNQQkGlJEQqg==",
-              "size": 10173
+              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1188.0.tgz",
+              "integrity": "sha512-7E9voWpeCvUhMQpXWaaiLcBBosZQ70RTfktefD0gWE1RvP7qtAMTz7oN23BMI73T7uy8n7CI61X97PNgGdlRtQ==",
+              "size": 10174
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-web-identity",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz",
-              "integrity": "sha512-AKaUwpy1wPN3B/byFWuvL6v+Qk8Gm840InZJw/bA1A+ciCL3zkzBUyEgxdeghJPEe79VKLs6BvbME74MQa3YKg==",
-              "size": 9075
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.94.tgz",
+              "integrity": "sha512-iuwN8CQOZ5NwhcY+/1kiYQc62yo6ROgLnYQIh9/fn221mXionBzDnAT67AK2F3kG4tFLxL7cvhS1OoLKUUP/8A==",
+              "size": 9076
             },
             {
               "path": "node_modules/@aws-sdk/eventstream-handler-node",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.43.tgz",
-              "integrity": "sha512-q7r2UxyaGdDf+//7esWvC95JLz9oEFljL2sKCZlkHa22HhEiIE4xwaP1CbWSxSPua/P2h2sgTHOgywuw8mVJRQ==",
-              "size": 7494
+              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.44.tgz",
+              "integrity": "sha512-Ke3Ce7LVXPsNPazbQ4Pk2zTSXmFcEfMF9lMcmzRnzBBG4BVOM6M84sy2Rwiow0YsvqnweWsF/sQrPJ9aTFnYoA==",
+              "size": 7496
             },
             {
               "path": "node_modules/@aws-sdk/middleware-eventstream",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.39.tgz",
-              "integrity": "sha512-FZiEHXudprvzex41hoFZecbVmqYhbrOGsCm2W8C+xBPhKtk4DCkvnCIohh1WfmXPcphoHICeLcdR3sVQClMNUw==",
-              "size": 6636
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.40.tgz",
+              "integrity": "sha512-Id1qlw7aESdjtzXNHB3KN0mZHYW6fROL3IfUZgGkFHZZS+Sbo0TCoEiK7OvU9Kx7nJcaHNq7UQwH/A4IpmcQIA==",
+              "size": 6639
             },
             {
               "path": "node_modules/@aws-sdk/middleware-websocket",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.68.tgz",
-              "integrity": "sha512-Jm9R6LtSw8IeolnhInwcUaAUOO74kKTpy+URWthFrCBQKbd5ZulLtePYoGwiRBkao1UiIjvU1vfDjksOJFP1Vw==",
-              "size": 12788
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.70.tgz",
+              "integrity": "sha512-smXAHwVRphSAqnJx3ReR/NcyydTxCOJtisCjpr61nNfin7Hna0lwtv74Io8V9N2FgtH4VFsntt5sdYN/nRdp3Q==",
+              "size": 12790
             },
             {
               "path": "node_modules/@aws-sdk/nested-clients",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz",
-              "integrity": "sha512-9w5mkwVLOuGqlJkPR1uhod6ZP+TOtaxrKtvK2pY9G/+FEx0e8wYRLIDeg30dYQjFDx27jHGSzEA+OaMqxeyTPg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.7.tgz",
+              "integrity": "sha512-1YANVxJzu2OZaHNf5T/BtR0daiaGpoJTmA2d0dUs6U8deiDQytUC/IlZNT8uzby9PZ4QeSY7Bnv7k8WoO8bU+g==",
               "size": 95324
             },
             {
@@ -2966,9 +2930,9 @@
             },
             {
               "path": "node_modules/@aws-sdk/signature-v4-multi-region",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
-              "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
-              "size": 8367
+              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
+              "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
+              "size": 8370
             },
             {
               "path": "node_modules/@aws-sdk/token-providers",
@@ -2978,15 +2942,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/types",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
-              "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
-              "size": 15154
+              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
+              "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
+              "size": 15156
             },
             {
               "path": "node_modules/@aws-sdk/xml-builder",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
-              "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
-              "size": 9758
+              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
+              "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
+              "size": 9745
             },
             {
               "path": "node_modules/@aws/lambda-invoke-store",
@@ -2996,57 +2960,57 @@
             },
             {
               "path": "node_modules/@babel/runtime",
-              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.16.tgz",
-              "integrity": "sha512-LKBjGopxrQE0aFucNL69OyyyF143MOWUULEOftU3oCgyD35Sy84UUpVnt/sNvTb7ZmCyALSt7om+fojlW35zYQ==",
-              "size": 55629
+              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.19.tgz",
+              "integrity": "sha512-+JezpAGYSxs8/Yd+4fNxF/LkLzqd/YXn6RGpTsU4peX1EhXkUUYJ/A4fgEDh74BRCaznV/1jaN7ovUS+xN/Hbg==",
+              "size": 56157
             },
             {
               "path": "node_modules/@earendil-works/pi-agent-core",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
-              "integrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.10.0.tgz",
+              "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
               "size": 63442
             },
             {
               "path": "node_modules/@earendil-works/pi-ai",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
-              "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-              "size": 929576
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+              "integrity": "sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==",
+              "size": 974856
             },
             {
               "path": "node_modules/@earendil-works/pi-codemode",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
-              "integrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
-              "size": 106951
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.10.0.tgz",
+              "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+              "size": 154101
             },
             {
               "path": "node_modules/@earendil-works/pi-coding-agent",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
-              "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
-              "size": 8016090
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.10.0.tgz",
+              "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==",
+              "size": 8130550
             },
             {
               "path": "node_modules/@earendil-works/pi-mcp",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
-              "integrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
-              "size": 158733
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.10.0.tgz",
+              "integrity": "sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==",
+              "size": 195931
             },
             {
               "path": "node_modules/@earendil-works/pi-schema",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
-              "integrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
-              "size": 145254
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.10.0.tgz",
+              "integrity": "sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==",
+              "size": 145278
             },
             {
               "path": "node_modules/@earendil-works/pi-telemetry",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
-              "integrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
-              "size": 51971
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.10.0.tgz",
+              "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+              "size": 51975
             },
             {
               "path": "node_modules/@earendil-works/pi-tui",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
-              "integrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
-              "size": 557785
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.10.0.tgz",
+              "integrity": "sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==",
+              "size": 567042
             },
             {
               "path": "node_modules/@google/genai",
@@ -3122,15 +3086,15 @@
             },
             {
               "path": "node_modules/@smithy/core",
-              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz",
-              "integrity": "sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==",
-              "size": 424825
+              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.42.1.tgz",
+              "integrity": "sha512-j+w0qglaXu1XIrNyhKS/rPr4nMghZ0/xmiVMJnNiWMvAV8JYSLaht8xGMUPMM6FMjfb952H8kuGBvfhwm/t4FQ==",
+              "size": 426659
             },
             {
               "path": "node_modules/@smithy/credential-provider-imds",
-              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
-              "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
-              "size": 17698
+              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
+              "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
+              "size": 18036
             },
             {
               "path": "node_modules/@smithy/fetch-http-handler",
@@ -3146,27 +3110,21 @@
             },
             {
               "path": "node_modules/@smithy/signature-v4",
-              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
-              "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
-              "size": 21353
+              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
+              "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
+              "size": 21441
             },
             {
               "path": "node_modules/@smithy/types",
-              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
-              "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
-              "size": 82635
-            },
-            {
-              "path": "node_modules/@stablelib/base64",
-              "tarball": "https://registry.npmjs.org/@stablelib/base64/-/base64-1.0.1.tgz",
-              "integrity": "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==",
-              "size": 10397
+              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
+              "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
+              "size": 82832
             },
             {
               "path": "node_modules/@types/node",
-              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.11.tgz",
-              "integrity": "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==",
-              "size": 480430
+              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
+              "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
+              "size": 480435
             },
             {
               "path": "node_modules/@types/retry",
@@ -3224,9 +3182,9 @@
             },
             {
               "path": "node_modules/cross-spawn",
-              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-              "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
-              "size": 6255
+              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+              "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+              "size": 8790
             },
             {
               "path": "node_modules/data-uri-to-buffer",
@@ -3257,12 +3215,6 @@
               "tarball": "https://registry.npmjs.org/extend/-/extend-3.0.2.tgz",
               "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
               "size": 7258
-            },
-            {
-              "path": "node_modules/fast-sha256",
-              "tarball": "https://registry.npmjs.org/fast-sha256/-/fast-sha256-1.3.0.tgz",
-              "integrity": "sha512-n11RGP/lrWEFI/bWdygLxhI+pVeo1ZYIVwvvPkW7azl/rOy+F3HYRZ2K5zeE9mmkhQppyv9sQFx0JM9UabnpPQ==",
-              "size": 9135
             },
             {
               "path": "node_modules/fetch-blob",
@@ -3404,9 +3356,9 @@
             },
             {
               "path": "node_modules/lru-cache",
-              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
-              "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
-              "size": 697866
+              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
+              "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
+              "size": 829195
             },
             {
               "path": "node_modules/marked",
@@ -3422,9 +3374,9 @@
             },
             {
               "path": "node_modules/minimatch",
-              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.3.tgz",
-              "integrity": "sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==",
-              "size": 102745
+              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
+              "size": 123285
             },
             {
               "path": "node_modules/ms",
@@ -3536,9 +3488,9 @@
             },
             {
               "path": "node_modules/standardwebhooks",
-              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
-              "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
-              "size": 4738
+              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
+              "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
+              "size": 173625
             },
             {
               "path": "node_modules/ts-algebra",
@@ -3584,9 +3536,9 @@
             },
             {
               "path": "node_modules/ws",
-              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-              "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-              "size": 35940
+              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+              "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+              "size": 36600
             },
             {
               "path": "node_modules/yaml",
@@ -3595,12 +3547,12 @@
               "size": 112086
             }
           ],
-          "unpackedSize": 124123299
+          "unpackedSize": 126314145
         },
         "win32-x64": {
           "format": "npm-tree",
           "package": "pi-coding-agent-win32-x64",
-          "version": "1.7.0",
+          "version": "1.10.0",
           "packages": [
             {
               "path": "node_modules/@anthropic-ai/sdk",
@@ -3616,21 +3568,21 @@
             },
             {
               "path": "node_modules/@aws-sdk/core",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz",
-              "integrity": "sha512-N3XKZdfa+Dcm7Kl8NJnaaHLx860Ts3QYHOraj/wuKOYHqqCApQBIKwzSxrpwZdwrqfbPt7BvJdYVhVMPpsRoGA==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.4.tgz",
+              "integrity": "sha512-lnG/BdYHz6/+tlkBsAAt7+TUiw5AtMc5MpUJovh6jIaoDmv1WYtvTM3WD5kUSAVatlYYw/q1Mj2Lp7l7noEZIQ==",
               "size": 84105
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-env",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz",
-              "integrity": "sha512-ZFIkIzLAiOLOakfrzUuOz938+AF+q4nc/MYINYwFlgBbl8CsI8ofJ8Ueh0/Pp7hXMJfpq10eJdnQ7aaE6kfikQ==",
-              "size": 6299
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.88.tgz",
+              "integrity": "sha512-KlW36Bk6Tr/coAk9gPcuIo53k+QpHpNLKww/yVhZ9u0h3c4z9hjKpkjAJWFoyHM4VEhhAjFFXCsuMWwUCLRsWw==",
+              "size": 6300
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz",
-              "integrity": "sha512-92dpM3lwCyDjcDI3R+olUI2IG8R+qfUdnMQgxWZB4XM37P+N+oBaRd5xGc7uOH7FqMQY03XsrVKQeuWbPfIrKg==",
-              "size": 5169
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.91.tgz",
+              "integrity": "sha512-aX4yPNSZxcf1l96hf/1Js498Ed9v6oHf7S5iJz4yciNgEenocOgAxltt8msJgVQcvw+lG0TXTZWEK4lqKNoOQQ==",
+              "size": 5179
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler",
@@ -3640,15 +3592,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-ini",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz",
-              "integrity": "sha512-MdIAf70d701Hj04Yo7AKqI1RfjTW5dFf+tEvUirYFMbs3NRHWiwqQj/C9wGFptZtmX+z/c57H3gQfzTt5Bsn8A==",
-              "size": 11284
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.35.tgz",
+              "integrity": "sha512-ihIi50kFDNVH+7JeI43jn7HYGFehs5flWbrotWfF2RdIyPXbcOkj2xak8xGT7gs9ncyQo/my3739ZyBmTS0Jdg==",
+              "size": 11281
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-login",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz",
-              "integrity": "sha512-sSq1PxdXT1kqR11/dRvE5AC2dEWMbYJCXzRU03Ulu4stu6vv08zju8uUNhVdqiIX+OrMIcEHHT1maLrUZDBGDA==",
-              "size": 6503
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.96.tgz",
+              "integrity": "sha512-eh6FwSXyGOT9mA2M8XMnAmKXzYtFtqtjJ2d9mHm3lJe/6lKUphV2eYUCRDUm1uMPiuNJYGo++1E7zaJBbo3k9Q==",
+              "size": 6504
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-node",
@@ -3658,50 +3610,50 @@
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-process",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz",
-              "integrity": "sha512-9x/+gtSDNxMQrRXgwIdwdNCVGxzUZtTZArjEeLfsn9xDvyXdsgs4my1g7JN5wKxT61ZLx4bKPREaDXnO8j7gkg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.88.tgz",
+              "integrity": "sha512-A9gvYy2EppJSYfS1TPSEgc4pwBSBdXB3XSUTLu0MW4zKj7A2J7MLyNyuM/Bao8Cv3dPdlbp1H7vKaXrMSw3OXg==",
               "size": 7122
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz",
-              "integrity": "sha512-sMvwUIaKQEeprbMT5LXrI6nhM1IUEBDRpJAydEkAMrI7brrsRl7pxnOAJ6nweg/Hn5pJOVS7JgieJIv6CvJ7Sw==",
-              "size": 9080
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.32.tgz",
+              "integrity": "sha512-8smreX/ttW+Cs7ie7hHCGShq0rKQMgTLxQmdTHYJD3bZ4YrvE7NPZIdGHuL2UyCe9LW6ES87dBS2rlSU252GoA==",
+              "size": 9084
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz",
-              "integrity": "sha512-KFQ/2YqE7OIGNu05hys6y9ZUyoNxxLJVHM7NCvjfyjV0Mki0u0Euwjduj5M/HMurdbZJfBV0NjMNQQkGlJEQqg==",
-              "size": 10173
+              "tarball": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1188.0.tgz",
+              "integrity": "sha512-7E9voWpeCvUhMQpXWaaiLcBBosZQ70RTfktefD0gWE1RvP7qtAMTz7oN23BMI73T7uy8n7CI61X97PNgGdlRtQ==",
+              "size": 10174
             },
             {
               "path": "node_modules/@aws-sdk/credential-provider-web-identity",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz",
-              "integrity": "sha512-AKaUwpy1wPN3B/byFWuvL6v+Qk8Gm840InZJw/bA1A+ciCL3zkzBUyEgxdeghJPEe79VKLs6BvbME74MQa3YKg==",
-              "size": 9075
+              "tarball": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.94.tgz",
+              "integrity": "sha512-iuwN8CQOZ5NwhcY+/1kiYQc62yo6ROgLnYQIh9/fn221mXionBzDnAT67AK2F3kG4tFLxL7cvhS1OoLKUUP/8A==",
+              "size": 9076
             },
             {
               "path": "node_modules/@aws-sdk/eventstream-handler-node",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.43.tgz",
-              "integrity": "sha512-q7r2UxyaGdDf+//7esWvC95JLz9oEFljL2sKCZlkHa22HhEiIE4xwaP1CbWSxSPua/P2h2sgTHOgywuw8mVJRQ==",
-              "size": 7494
+              "tarball": "https://registry.npmjs.org/@aws-sdk/eventstream-handler-node/-/eventstream-handler-node-3.972.44.tgz",
+              "integrity": "sha512-Ke3Ce7LVXPsNPazbQ4Pk2zTSXmFcEfMF9lMcmzRnzBBG4BVOM6M84sy2Rwiow0YsvqnweWsF/sQrPJ9aTFnYoA==",
+              "size": 7496
             },
             {
               "path": "node_modules/@aws-sdk/middleware-eventstream",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.39.tgz",
-              "integrity": "sha512-FZiEHXudprvzex41hoFZecbVmqYhbrOGsCm2W8C+xBPhKtk4DCkvnCIohh1WfmXPcphoHICeLcdR3sVQClMNUw==",
-              "size": 6636
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-eventstream/-/middleware-eventstream-3.972.40.tgz",
+              "integrity": "sha512-Id1qlw7aESdjtzXNHB3KN0mZHYW6fROL3IfUZgGkFHZZS+Sbo0TCoEiK7OvU9Kx7nJcaHNq7UQwH/A4IpmcQIA==",
+              "size": 6639
             },
             {
               "path": "node_modules/@aws-sdk/middleware-websocket",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.68.tgz",
-              "integrity": "sha512-Jm9R6LtSw8IeolnhInwcUaAUOO74kKTpy+URWthFrCBQKbd5ZulLtePYoGwiRBkao1UiIjvU1vfDjksOJFP1Vw==",
-              "size": 12788
+              "tarball": "https://registry.npmjs.org/@aws-sdk/middleware-websocket/-/middleware-websocket-3.972.70.tgz",
+              "integrity": "sha512-smXAHwVRphSAqnJx3ReR/NcyydTxCOJtisCjpr61nNfin7Hna0lwtv74Io8V9N2FgtH4VFsntt5sdYN/nRdp3Q==",
+              "size": 12790
             },
             {
               "path": "node_modules/@aws-sdk/nested-clients",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz",
-              "integrity": "sha512-9w5mkwVLOuGqlJkPR1uhod6ZP+TOtaxrKtvK2pY9G/+FEx0e8wYRLIDeg30dYQjFDx27jHGSzEA+OaMqxeyTPg==",
+              "tarball": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.7.tgz",
+              "integrity": "sha512-1YANVxJzu2OZaHNf5T/BtR0daiaGpoJTmA2d0dUs6U8deiDQytUC/IlZNT8uzby9PZ4QeSY7Bnv7k8WoO8bU+g==",
               "size": 95324
             },
             {
@@ -3712,9 +3664,9 @@
             },
             {
               "path": "node_modules/@aws-sdk/signature-v4-multi-region",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
-              "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
-              "size": 8367
+              "tarball": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
+              "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
+              "size": 8370
             },
             {
               "path": "node_modules/@aws-sdk/token-providers",
@@ -3724,15 +3676,15 @@
             },
             {
               "path": "node_modules/@aws-sdk/types",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
-              "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
-              "size": 15154
+              "tarball": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
+              "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
+              "size": 15156
             },
             {
               "path": "node_modules/@aws-sdk/xml-builder",
-              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
-              "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
-              "size": 9758
+              "tarball": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
+              "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
+              "size": 9745
             },
             {
               "path": "node_modules/@aws/lambda-invoke-store",
@@ -3742,57 +3694,57 @@
             },
             {
               "path": "node_modules/@babel/runtime",
-              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.16.tgz",
-              "integrity": "sha512-LKBjGopxrQE0aFucNL69OyyyF143MOWUULEOftU3oCgyD35Sy84UUpVnt/sNvTb7ZmCyALSt7om+fojlW35zYQ==",
-              "size": 55629
+              "tarball": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.19.tgz",
+              "integrity": "sha512-+JezpAGYSxs8/Yd+4fNxF/LkLzqd/YXn6RGpTsU4peX1EhXkUUYJ/A4fgEDh74BRCaznV/1jaN7ovUS+xN/Hbg==",
+              "size": 56157
             },
             {
               "path": "node_modules/@earendil-works/pi-agent-core",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
-              "integrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.10.0.tgz",
+              "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
               "size": 63442
             },
             {
               "path": "node_modules/@earendil-works/pi-ai",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
-              "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-              "size": 929576
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+              "integrity": "sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==",
+              "size": 974856
             },
             {
               "path": "node_modules/@earendil-works/pi-codemode",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
-              "integrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
-              "size": 106951
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.10.0.tgz",
+              "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+              "size": 154101
             },
             {
               "path": "node_modules/@earendil-works/pi-coding-agent",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
-              "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
-              "size": 8016090
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.10.0.tgz",
+              "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==",
+              "size": 8130550
             },
             {
               "path": "node_modules/@earendil-works/pi-mcp",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
-              "integrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
-              "size": 158733
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.10.0.tgz",
+              "integrity": "sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==",
+              "size": 195931
             },
             {
               "path": "node_modules/@earendil-works/pi-schema",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
-              "integrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
-              "size": 145254
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.10.0.tgz",
+              "integrity": "sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==",
+              "size": 145278
             },
             {
               "path": "node_modules/@earendil-works/pi-telemetry",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
-              "integrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
-              "size": 51971
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.10.0.tgz",
+              "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+              "size": 51975
             },
             {
               "path": "node_modules/@earendil-works/pi-tui",
-              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
-              "integrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
-              "size": 557785
+              "tarball": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.10.0.tgz",
+              "integrity": "sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==",
+              "size": 567042
             },
             {
               "path": "node_modules/@google/genai",
@@ -3868,15 +3820,15 @@
             },
             {
               "path": "node_modules/@smithy/core",
-              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz",
-              "integrity": "sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==",
-              "size": 424825
+              "tarball": "https://registry.npmjs.org/@smithy/core/-/core-3.42.1.tgz",
+              "integrity": "sha512-j+w0qglaXu1XIrNyhKS/rPr4nMghZ0/xmiVMJnNiWMvAV8JYSLaht8xGMUPMM6FMjfb952H8kuGBvfhwm/t4FQ==",
+              "size": 426659
             },
             {
               "path": "node_modules/@smithy/credential-provider-imds",
-              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
-              "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
-              "size": 17698
+              "tarball": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
+              "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
+              "size": 18036
             },
             {
               "path": "node_modules/@smithy/fetch-http-handler",
@@ -3892,27 +3844,21 @@
             },
             {
               "path": "node_modules/@smithy/signature-v4",
-              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
-              "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
-              "size": 21353
+              "tarball": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
+              "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
+              "size": 21441
             },
             {
               "path": "node_modules/@smithy/types",
-              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
-              "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
-              "size": 82635
-            },
-            {
-              "path": "node_modules/@stablelib/base64",
-              "tarball": "https://registry.npmjs.org/@stablelib/base64/-/base64-1.0.1.tgz",
-              "integrity": "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==",
-              "size": 10397
+              "tarball": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
+              "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
+              "size": 82832
             },
             {
               "path": "node_modules/@types/node",
-              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.11.tgz",
-              "integrity": "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==",
-              "size": 480430
+              "tarball": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
+              "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
+              "size": 480435
             },
             {
               "path": "node_modules/@types/retry",
@@ -3970,9 +3916,9 @@
             },
             {
               "path": "node_modules/cross-spawn",
-              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-              "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
-              "size": 6255
+              "tarball": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+              "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+              "size": 8790
             },
             {
               "path": "node_modules/data-uri-to-buffer",
@@ -4003,12 +3949,6 @@
               "tarball": "https://registry.npmjs.org/extend/-/extend-3.0.2.tgz",
               "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
               "size": 7258
-            },
-            {
-              "path": "node_modules/fast-sha256",
-              "tarball": "https://registry.npmjs.org/fast-sha256/-/fast-sha256-1.3.0.tgz",
-              "integrity": "sha512-n11RGP/lrWEFI/bWdygLxhI+pVeo1ZYIVwvvPkW7azl/rOy+F3HYRZ2K5zeE9mmkhQppyv9sQFx0JM9UabnpPQ==",
-              "size": 9135
             },
             {
               "path": "node_modules/fetch-blob",
@@ -4150,9 +4090,9 @@
             },
             {
               "path": "node_modules/lru-cache",
-              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
-              "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
-              "size": 697866
+              "tarball": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
+              "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
+              "size": 829195
             },
             {
               "path": "node_modules/marked",
@@ -4168,9 +4108,9 @@
             },
             {
               "path": "node_modules/minimatch",
-              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.3.tgz",
-              "integrity": "sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==",
-              "size": 102745
+              "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
+              "size": 123285
             },
             {
               "path": "node_modules/ms",
@@ -4282,9 +4222,9 @@
             },
             {
               "path": "node_modules/standardwebhooks",
-              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
-              "integrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
-              "size": 4738
+              "tarball": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
+              "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
+              "size": 173625
             },
             {
               "path": "node_modules/ts-algebra",
@@ -4330,9 +4270,9 @@
             },
             {
               "path": "node_modules/ws",
-              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-              "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-              "size": 35940
+              "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+              "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+              "size": 36600
             },
             {
               "path": "node_modules/yaml",
@@ -4341,7 +4281,7 @@
               "size": 112086
             }
           ],
-          "unpackedSize": 124123299
+          "unpackedSize": 126314145
         }
       }
     },
@@ -4357,37 +4297,37 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@github/copilot-darwin-arm64",
-          "version": "1.0.121",
-          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-arm64/-/copilot-darwin-arm64-1.0.121.tgz",
-          "integrity": "sha512-hzaTo6T3ILJZxWISc9WvZ1eNtBb6UqY51Wmqmc6rCUpynPmhGXXTzpTkXdYPz7fDFH4b5kbf25vmxrVu2h8O5A=="
+          "version": "1.0.125",
+          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-arm64/-/copilot-darwin-arm64-1.0.125.tgz",
+          "integrity": "sha512-bttYHIZkeg5zSzXjGMY40P43vE4etG5SgllkwljKANSm5TvcgvLxAcUSWlJUCJAf5DR2oxIo3HUgh/oKSONkeQ=="
         },
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-darwin-x64",
-          "version": "1.0.121",
-          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-x64/-/copilot-darwin-x64-1.0.121.tgz",
-          "integrity": "sha512-FxS4rBHvYEBfLXezKQxGxLxR6tSFah2gxnnnmkJxCeND0iavqgjg9RUyr+1GjF/Fo68f4qLN5xY7EPz9NQHR5A=="
+          "version": "1.0.125",
+          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-x64/-/copilot-darwin-x64-1.0.125.tgz",
+          "integrity": "sha512-obxk9jvsnubFkc1nIPIRDlBKnsYYajSMKe5wU5tdy1+A2rfhnIr5MmaVgspWXEu+Hr9kBPKjT/8rTXN31IYHgQ=="
         },
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@github/copilot-linux-arm64",
-          "version": "1.0.121",
-          "tarball": "https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-1.0.121.tgz",
-          "integrity": "sha512-5p5jzfoQyIR4gUCGsjdNC1doco/OyWL1Q4GDQOHmD7pYE2dx6f8HChtQ3qi3qD3Uf6YdK2iIW3EkHZSzIVLWuA=="
+          "version": "1.0.125",
+          "tarball": "https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-1.0.125.tgz",
+          "integrity": "sha512-Q9X5sQcxFMgYXFWLqySdmPylyJkd14ot9jqtK+yiqtyuZHh+xo5g04AqFMnLjPiTxOr81EgNqctIwWpPq+Xbcg=="
         },
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-linux-x64",
-          "version": "1.0.121",
-          "tarball": "https://registry.npmjs.org/@github/copilot-linux-x64/-/copilot-linux-x64-1.0.121.tgz",
-          "integrity": "sha512-gAC/KdW2v+sr+M/a9R6VN0CVwvoqG9lkVxLM4XnzkhZXfSRqx1MO8msMT5EPbosCZYXyBYy8Osmh95y4iwnzfw=="
+          "version": "1.0.125",
+          "tarball": "https://registry.npmjs.org/@github/copilot-linux-x64/-/copilot-linux-x64-1.0.125.tgz",
+          "integrity": "sha512-B1u13b9/zi1Q04lkZQv0liBHrbMeO4shFJEy59qQwrXRyZ2xcqM+oVgPcw0OLvb/TomtPBy/oCiDwkmaYM+GUQ=="
         },
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-win32-x64",
-          "version": "1.0.121",
-          "tarball": "https://registry.npmjs.org/@github/copilot-win32-x64/-/copilot-win32-x64-1.0.121.tgz",
-          "integrity": "sha512-UObR0MnxS/KURSqhAVJT/hIVOTtmA6uHzblX635gkvbCJWF5q9KBnBoMBr338kULuYvDwGpKZSa90rNO1mJzoA=="
+          "version": "1.0.125",
+          "tarball": "https://registry.npmjs.org/@github/copilot-win32-x64/-/copilot-win32-x64-1.0.125.tgz",
+          "integrity": "sha512-5DUy3bfaHvUEFpRuRMxv8QQtFzLqVXybDjVIV60nK6SBTlf3SMU9Y7F7aMwjCF47h0iqx65GiEHjwhkw7Q9olg=="
         }
       }
     },
@@ -4408,52 +4348,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "cursor-agent-darwin-arm64",
-          "version": "2026.12.04-3564be9",
-          "url": "https://downloads.cursor.com/lab/2026.12.04-3564be9/darwin/arm64/agent-cli-package.tar.gz",
+          "version": "2026.12.10-bbb5732",
+          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/darwin/arm64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "9a4e9409f1c7505827289229a8c8327c2ab5796226402f094e1a8cc8e9c5d91d",
-          "size": 176059360
+          "sha256": "cf50ffd75dd14682be97ccb03c7482c683afeab02b482fb9cee70cfb5602637f",
+          "size": 168854928
         },
         "darwin-x64": {
           "format": "archive",
           "package": "cursor-agent-darwin-x64",
-          "version": "2026.12.04-3564be9",
-          "url": "https://downloads.cursor.com/lab/2026.12.04-3564be9/darwin/x64/agent-cli-package.tar.gz",
+          "version": "2026.12.10-bbb5732",
+          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/darwin/x64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "8277f3e9690321c01152dbd2afaa6ae42e03bf5164409b89b6f23aac8d74088c",
-          "size": 183761641
+          "sha256": "3a872d61bac269dac38c68c37ab735d2a496ceced73423b6407f690b3a6af95d",
+          "size": 176015052
         },
         "linux-arm64": {
           "format": "archive",
           "package": "cursor-agent-linux-arm64",
-          "version": "2026.12.04-3564be9",
-          "url": "https://downloads.cursor.com/lab/2026.12.04-3564be9/linux/arm64/agent-cli-package.tar.gz",
+          "version": "2026.12.10-bbb5732",
+          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/arm64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "53792978c23e6fdd50f7153908a3e0a4afa41d861026c16fd745959eaaf5ee44",
-          "size": 176600020
+          "sha256": "867102a8c063f1dff9333c443eb7f04a4c3a446bae9a4f03227d63afa70395cc",
+          "size": 168813003
         },
         "linux-x64": {
           "format": "archive",
           "package": "cursor-agent-linux-x64",
-          "version": "2026.12.04-3564be9",
-          "url": "https://downloads.cursor.com/lab/2026.12.04-3564be9/linux/x64/agent-cli-package.tar.gz",
+          "version": "2026.12.10-bbb5732",
+          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/x64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "49a6a2d2c1aa87ad1156d1e639bdefc679c698e90191f7ef591803824063bc68",
-          "size": 178078613
+          "sha256": "05cc4609d415b89d2ef087739d98c08c1cef8e01f96ffaf8ead766bab7794df5",
+          "size": 170725762
         },
         "win32-x64": {
           "format": "archive",
           "package": "cursor-agent-win32-x64",
-          "version": "2026.12.04-3564be9",
-          "url": "https://downloads.cursor.com/lab/2026.12.04-3564be9/windows/x64/agent-cli-package.zip",
+          "version": "2026.12.10-bbb5732",
+          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/windows/x64/agent-cli-package.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "5283233b102e2e03062aae863cf93f94a036666aa449940e76980107cdfa7b6b",
-          "size": 80530993
+          "sha256": "08e09455787ce33d6acde2095e7ebb6f815f0c46028cb99c97c5a9a59da1e39d",
+          "size": 72704932
         }
       }
     },
@@ -4517,52 +4457,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "node-darwin-arm64",
-          "version": "24.22.3",
-          "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-arm64.tar.gz",
+          "version": "24.24.0",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd",
-          "size": 53084299
+          "sha256": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+          "size": 53188409
         },
         "darwin-x64": {
           "format": "archive",
           "package": "node-darwin-x64",
-          "version": "24.22.3",
-          "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-x64.tar.gz",
+          "version": "24.24.0",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7",
-          "size": 54395976
+          "sha256": "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+          "size": 54598457
         },
         "linux-arm64": {
           "format": "archive",
           "package": "node-linux-arm64",
-          "version": "24.22.3",
-          "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.gz",
+          "version": "24.24.0",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8",
-          "size": 58051304
+          "sha256": "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+          "size": 58151492
         },
         "linux-x64": {
           "format": "archive",
           "package": "node-linux-x64",
-          "version": "24.22.3",
-          "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.gz",
+          "version": "24.24.0",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2",
-          "size": 58330843
+          "sha256": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+          "size": 58536341
         },
         "win32-x64": {
           "format": "archive",
           "package": "node-win32-x64",
-          "version": "24.22.3",
-          "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
+          "version": "24.24.0",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
-          "size": 37762649
+          "sha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+          "size": 37858374
         }
       }
     },

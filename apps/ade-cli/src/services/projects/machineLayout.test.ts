@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   isChannelRuntimePipeName,
@@ -12,6 +12,7 @@ import {
   resolveMachineEndpointNames,
 } from "./machineLayout";
 import { isSameServeSocketPath } from "../../serviceManager/common";
+import { forgetResolvedAdeDirs } from "../../../../desktop/src/shared/adeDirNames";
 
 describe("isChannelRuntimePipeName", () => {
   it.each([
@@ -162,7 +163,7 @@ describe("resolveMachineAdeLayout", () => {
     ]));
   });
 
-  (process.platform === "win32" ? it : it.skip)(
+  it.runIf(process.platform === "win32")(
     "canonicalizes existing Windows ancestor casing before ADE_HOME is created",
     () => {
       const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-layout-case-"));
@@ -283,4 +284,42 @@ describe("resolveMachineAdeLayout", () => {
       }
     },
   );
+});
+
+describe("the machine home after a failed .ade → .daex move", () => {
+  // A brain whose move failed (Windows: a file open inside) kept `~/.ade` real
+  // with the project list, and something then made a real `~/.daex` beside it.
+  // A service started with `ADE_HOME=~/.ade` (as definitions written before the
+  // move say) read the near-empty `.daex`: no projects, every one refused.
+  function withHome(run: (home: string) => void): void {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-home-pick-"));
+    // A worker thread's `process.env` never reaches `os.homedir()`.
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+    forgetResolvedAdeDirs();
+    try {
+      run(home);
+    } finally {
+      homedir.mockRestore();
+      forgetResolvedAdeDirs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it("keeps the .ade that holds the project list, explicit or default, and follows a home that did move", () => {
+    withHome((home) => {
+      fs.mkdirSync(path.join(home, ".ade"));
+      fs.writeFileSync(path.join(home, ".ade", "projects.json"), '{"version":2,"projects":[]}');
+      fs.mkdirSync(path.join(home, ".daex", "secrets"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".daex", "model-manifest.json"), "{}");
+      const legacy = path.join(home, ".ade");
+      expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).projectsPath).toBe(path.join(legacy, "projects.json"));
+      expect(resolveMachineAdeLayout({}).projectsPath).toBe(path.join(legacy, "projects.json"));
+      // A home that did move (`.ade` now the link to `.daex`) is followed.
+      fs.rmSync(path.join(home, ".daex"), { recursive: true });
+      fs.renameSync(legacy, path.join(home, ".daex"));
+      fs.symlinkSync(path.join(home, ".daex"), legacy, process.platform === "win32" ? "junction" : "dir");
+      forgetResolvedAdeDirs();
+      expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).adeDir).toBe(path.join(home, ".daex"));
+    });
+  });
 });

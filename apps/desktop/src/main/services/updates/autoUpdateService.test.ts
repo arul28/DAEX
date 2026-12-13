@@ -4507,6 +4507,31 @@ describe.skipIf(process.platform === "win32")("background .deb install", () => {
       autoUpdate.dispose();
     }
   });
+
+  it("does not run shell expansion or space-escaping on installer paths and refuses non-dependency dpkg fallback", async () => {
+    const dir = makeTempDir("ade-deb-sec-");
+    const pwned = path.join(dir, "pwned");
+    const aptRuns = path.join(dir, "apt-runs");
+    const receivedPath = path.join(dir, "received-path");
+    const trickyDeb = path.join(dir, `daex ' $(touch "${pwned}") 1.0.1.deb`);
+    const { app, service, autoUpdate } = setup({
+      dpkg: `printf '%s' "$2" > '${receivedPath}'\necho 'dpkg-deb: error: not a debian format archive' >&2\nexit 2`,
+      "apt-get": `echo "$@" >> '${aptRuns}'\nexit 0`,
+    });
+    Object.assign(service, {
+      downloadedUpdateHelper: { file: trickyDeb, downloadedFileInfo: { isAdminRightsRequired: false } },
+    });
+
+    try {
+      await expect(service.installDebInBackground()).rejects.toThrow(/not a debian format archive/);
+      expect(fs.readFileSync(receivedPath, "utf8")).toBe(trickyDeb);
+      expect(fs.existsSync(pwned)).toBe(false);
+      expect(fs.existsSync(aptRuns)).toBe(false);
+      expect(app.relaunch).not.toHaveBeenCalled();
+    } finally {
+      autoUpdate.dispose();
+    }
+  });
 });
 
 describe("Traffic Cop credential isolation & kill-switch contracts", () => {

@@ -8,11 +8,17 @@ import SwiftUI
 /// Studio (Stable) and the MacBook (Beta) one build behind their tracks, so
 /// both rows show Update and the section shows "Update all";
 /// `settings-machine-update-page` opens the Studio's page with its ADE card.
+/// `settings-machine-updates-canary`: after Update all → confirm, the canary
+/// holds in Verifying health (the other row waits, with Cancel);
+/// `settings-machine-updates-canary-stopped`: after Update all → confirm, the
+/// canary stops the rollout.
 /// Update asks with fixed answers and sends nothing.
 struct SettingsMachinesPreviewHost: View {
   var showsPage = false
   var showsFailingPage = false
   var showsUpdates = false
+  /// The fixture canary's verdict; nil holds it until Cancel.
+  var canaryVerdict: MachineCanaryVerdict? = .healthy
   @State private var confirmRemove = false
   @State private var removed = false
 
@@ -140,7 +146,11 @@ struct SettingsMachinesPreviewHost: View {
     }
     .machineUpdateConfirmation(origin: Self.updateOrigin)
     .onAppear {
-      if showsUpdates { MachineUpdateStore.shared.useFixture(Self.updateFixture) }
+      if showsUpdates {
+        var fixture = Self.updateFixture
+        fixture.canaryVerdict = canaryVerdict
+        MachineUpdateStore.shared.useFixture(fixture)
+      }
     }
   }
 

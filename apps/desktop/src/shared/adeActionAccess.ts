@@ -351,7 +351,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   project_secret: {
     // The open card lives in the running brain's chat.
-    live: ["answerWithSaved"],
+    live: ["request", "answerWithSaved"],
     read: [
       "list", "get",
     ],
@@ -384,21 +384,23 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   // Composio Platform app connections, 3-tier approvals, and MCP bridge (account-wide, Where-scoped).
   composio_apps: {
+    live: ["requestConnect"],
     read: ["catalog", "list", "getChatPolicy", "listApprovals"],
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
   // The account's App Store Connect key: the status never carries it.
   // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus", "appleIdStatus"],
+    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "listApps", "appStatus", "activity"],
     write: [
       "connect", "verify", "disconnect", "setWhere",
       "setDefaultTeam", "removeTeam", "setProjectTeam",
       "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
     ],
-    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
+    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession"],
   },
   integration_connect: {
+    live: ["request"],
     read: ["status"],
     write: ["request"],
   },
@@ -423,6 +425,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status"],
   },
   mcp_registry: {
+    live: ["request", "remove", "chatStatus"],
     read: ["list", "chatStatus"],
     write: ["request", "remove"],
   },
@@ -886,6 +889,7 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     appleIdSelectTeam: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdConfirmCreate: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdCancel: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdWarmSession: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
   },
 };
 

@@ -61,7 +61,7 @@ import type { ContextMenuEntry } from "../ui/ContextMenu";
 import { useProjectDashboardStore } from "../projectDashboard/projectDashboardLayout";
 import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
 import { useRemoteConnectionMark } from "../../state/projectMachines";
-import { hasPendingComposerDock, onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
+import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
@@ -98,6 +98,7 @@ import { useSentPromptHistory } from "../chat/chatPromptHistory";
 import { isImeComposing } from "../../lib/imeComposition";
 import { noChatMachineError, withChatPin } from "../chat/chatMachinePin";
 import { useWorkInputFocusOnChatSwitch } from "../work/workShortcuts";
+import { parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -1439,7 +1440,15 @@ export function WorkViewArea({
   const projectKey = useAppStore(selectActiveProjectStateKey);
   const navigate = useNavigate();
   const draftRootRef = useRef<HTMLDivElement | null>(null);
+  const draftLayerRef = useRef<HTMLDivElement | null>(null);
+  const singleLayerRef = useRef<HTMLDivElement | null>(null);
   const draftBoxRef = useRef<AgentChatPaneComposerHandle | null>(null);
+  // Keep the draft surface and the single-chat surface mounted once visited so
+  // `single <-> empty` swaps (`Cmd+Shift+N` and first-message send) toggle
+  // `content-visibility: hidden` instead of tearing down and cold-mounting the
+  // 27k-line `AgentChatPane` + `AgentChatComposer` trees.
+  const hasMountedDraftRef = useRef(false);
+  const parkedSingleChatRef = useRef<TerminalSessionSummary | null>(null);
   // Stable, so the draft pane's launch callback keeps its identity across renders.
   const showChatDraft = useCallback(() => onShowDraftKind("chat"), [onShowDraftKind]);
   const listedActiveSession = showingDraft ? null : sessionsById.get(activeItemId) ?? null;
@@ -1520,6 +1529,30 @@ export function WorkViewArea({
     : activeSession
       ? "single"
       : "empty";
+  if (workAreaMode === "empty") {
+    hasMountedDraftRef.current = true;
+  }
+  if (workAreaMode === "grid") {
+    // Never keep a parked single-chat pane alongside a grid: the grid can
+    // mount the same session as a tile.
+    parkedSingleChatRef.current = null;
+  } else if (workAreaMode === "single" && activeSession) {
+    parkedSingleChatRef.current = isChatToolType(activeSession.toolType) ? activeSession : null;
+  }
+  const parkedSingleChat = workAreaMode === "empty" && parkedSingleChatRef.current
+    ? sessionsById.get(parkedSingleChatRef.current.id) ?? null
+    : null;
+  if (workAreaMode === "empty" && !parkedSingleChat) {
+    parkedSingleChatRef.current = null;
+  }
+  const singleLayerSession = workAreaMode === "single"
+    ? activeSession
+    : parkedSingleChat;
+  const singleLayerParked = workAreaMode !== "single";
+  const singleLayerActive = pageActive && !singleLayerParked;
+  const shouldRenderDraftLayer = workAreaMode === "empty" || hasMountedDraftRef.current;
+  const draftLayerParked = workAreaMode !== "empty";
+  const draftLayerActive = pageActive && !draftLayerParked;
   // Chat drafts and chats call `notifyDesktopWindowReady` from their composer,
   // and lazy saved terminal copies signal when loaded; a launch restored onto a
   // live terminal session or grid reveals immediately here.
@@ -1537,128 +1570,109 @@ export function WorkViewArea({
       notifyDesktopWindowReady();
     }
   }, [activeSession, pageActive, workAreaMode]);
-  const workAreaContent =
-    workAreaMode === "grid" && activeGridSet ? (
-      <WorkGridView
-        gridSet={activeGridSet}
-        sessions={sessions}
+
+  // Drop focus synchronously from whichever persistent layer just parked before
+  // `useWorkInputFocusOnChatSwitch` places focus into the newly active layer.
+  useParkedSurfaceFocus(singleLayerRef, singleLayerParked, singleLayerSession != null);
+  useParkedSurfaceFocus(draftLayerRef, draftLayerParked, shouldRenderDraftLayer);
+
+  const singleLayerContent = singleLayerSession ? (
+    <SingleSessionGridDropZone
+      targetSessionId={singleLayerSession.id}
+      onDropSession={(dragged, edge) => onCreateGridFromSingle?.(dragged, singleLayerSession.id, edge)}
+    >
+      <SessionSurface
+        session={singleLayerSession}
+        sessionTitleById={sessionTitleById}
         lanes={lanes}
-        activeItemId={activeItemId}
-        renderSession={renderGridSession}
-        onFocusSession={onSelectItem}
-        onAddSessionToGrid={(dragged, target, edge) => onAddSessionToGrid?.(dragged, target, edge)}
-        onRemoveFromGrid={(sessionId) => onRemoveSessionFromGrid?.(sessionId)}
-        className="ade-work-grid-tiling h-full min-h-0"
+        isActive={!singleLayerParked}
+        pageActive={singleLayerActive}
+        runtimePin={resolveSessionRuntimePin?.(singleLayerSession)}
+        terminalVisible={!singleLayerParked}
+        onInfoClick={onInfoClick}
+        onContextMenu={onContextMenu}
+        onStopRunningSession={onStopRunningSession}
+        stopping={Boolean(singleLayerSession.ptyId && closingPtyIds.has(singleLayerSession.ptyId))}
+        onOpenChatSession={onOpenChatSession}
+        onContinueCliSession={onContinueCliSession}
+        onResumeCliSession={onResumeCliSession}
+        onToggleToolsPane={onToggleWorkSidebar}
+        toolsPaneOpen={workSidebarOpen}
+        onToggleTerminalPane={onToggleTerminalPane}
+        onOpenTerminalPane={onOpenTerminalPane}
+        terminalPaneOpen={terminalPaneOpen}
       />
-    ) : workAreaMode === "single" && activeSession ? (
-      <SingleSessionGridDropZone
-        targetSessionId={activeSession.id}
-        onDropSession={(dragged, edge) => onCreateGridFromSingle?.(dragged, activeSession.id, edge)}
-      >
-        <SessionSurface
-          session={activeSession}
-          sessionTitleById={sessionTitleById}
-          lanes={lanes}
-          isActive
-          pageActive={pageActive}
-          runtimePin={resolveSessionRuntimePin?.(activeSession)}
-          terminalVisible
-          onInfoClick={onInfoClick}
-          onContextMenu={onContextMenu}
-          onStopRunningSession={onStopRunningSession}
-          stopping={Boolean(activeSession.ptyId && closingPtyIds.has(activeSession.ptyId))}
-          onOpenChatSession={onOpenChatSession}
-          onContinueCliSession={onContinueCliSession}
-          onResumeCliSession={onResumeCliSession}
-          onToggleToolsPane={onToggleWorkSidebar}
-          toolsPaneOpen={workSidebarOpen}
-          onToggleTerminalPane={onToggleTerminalPane}
-          onOpenTerminalPane={onOpenTerminalPane}
-          terminalPaneOpen={terminalPaneOpen}
-        />
-      </SingleSessionGridDropZone>
-    ) : (
-      <div
-        className="relative flex h-full min-h-0 flex-col overflow-hidden"
-        ref={draftRootRef}
-        data-work-draft-surface=""
-        onContextMenu={draftBackgroundMenu.onContextMenu}
-        onInputCapture={claimDraftWhileChatLoads}
-        onCompositionStartCapture={claimDraftWhileChatLoads}
-      >
-        {draftBackgroundMenu.menu}
-        <ProjectDashboardSurface
-          pageActive={pageActive}
-          lanes={lanes}
-          draftBoxRef={draftBoxRef}
-          backdrop={
-            /* The new chat pane is part of the window gradient, so the top bar above
-               flows into it with no seam. */
-            <WorkToolPickerBackdrop theme={theme} playing={pageActive} field="window" />
-          }
-          startSwitch={
-            <StartModeSwitch
-              mode={draftKind}
-              visible={pageActive}
-              onPickDraft={onShowDraftKind}
-              onPickScout={(route, hasScout) => {
-                // Only glide the composer when opening an existing project CTO chat;
-                // a separate scout on `/bots` or the uncreated setup view navigates directly.
-                if (route !== "/cto" || !hasScout) navigate(route);
-                else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
-              }}
-            />
-          }
-          onSelectSessionId={onSelectItem}
-          onSelectLaneId={onGoToLane}
-          renderStartSurface={({ aboveComposer, inline }) => (
-            <WorkStartSurface
-              draftKind={draftKind}
-              draftLaneId={draftLaneId}
-              draftMachineId={draftMachineId}
-              draftContextTargetId={draftContextTargetId}
-              lanes={lanes}
-              onOpenChatSession={onOpenChatSession}
-              onLaunchPtySession={onLaunchPtySession}
-              onShowChatDraft={showChatDraft}
-              onImportedSession={onImportedSession}
-              onOpenExistingImportedSession={onOpenExistingImportedSession}
-              onDraftLaneChange={onDraftLaneChange}
-              onDraftMachineChange={onDraftMachineChange}
-              initialLinearIssueContext={initialLinearIssueContext}
-              initialLinearIssueContextSource={initialLinearIssueContextSource}
-              initialModelId={initialModelId}
-              onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
-              suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
-              composerHandleRef={draftBoxRef}
-              aboveComposer={aboveComposer}
-              inline={inline}
-            />
-          )}
-        />
-      </div>
-    );
+    </SingleSessionGridDropZone>
+  ) : null;
+
+  const draftLayerContent = shouldRenderDraftLayer ? (
+    <div
+      className="relative flex h-full min-h-0 flex-col overflow-hidden"
+      ref={draftRootRef}
+      data-work-draft-surface=""
+      onContextMenu={draftBackgroundMenu.onContextMenu}
+      onInputCapture={claimDraftWhileChatLoads}
+      onCompositionStartCapture={claimDraftWhileChatLoads}
+    >
+      {draftBackgroundMenu.menu}
+      <ProjectDashboardSurface
+        pageActive={draftLayerActive}
+        lanes={lanes}
+        draftBoxRef={draftBoxRef}
+        backdrop={
+          /* The new chat pane is part of the window gradient, so the top bar above
+             flows into it with no seam. */
+          <WorkToolPickerBackdrop theme={theme} playing={draftLayerActive} field="window" />
+        }
+        startSwitch={
+          <StartModeSwitch
+            mode={draftKind}
+            visible={draftLayerActive}
+            onPickDraft={onShowDraftKind}
+            onPickScout={(route, hasScout) => {
+              // Only glide the composer when opening an existing project CTO chat;
+              // a separate scout on `/bots` or the uncreated setup view navigates directly.
+              if (route !== "/cto" || !hasScout) navigate(route);
+              else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
+            }}
+          />
+        }
+        onSelectSessionId={onSelectItem}
+        onSelectLaneId={onGoToLane}
+        renderStartSurface={({ aboveComposer, inline }) => (
+          <WorkStartSurface
+            draftKind={draftKind}
+            draftLaneId={draftLaneId}
+            draftMachineId={draftMachineId}
+            draftContextTargetId={draftContextTargetId}
+            lanes={lanes}
+            onOpenChatSession={onOpenChatSession}
+            onLaunchPtySession={onLaunchPtySession}
+            onShowChatDraft={showChatDraft}
+            onImportedSession={onImportedSession}
+            onOpenExistingImportedSession={onOpenExistingImportedSession}
+            onDraftLaneChange={onDraftLaneChange}
+            onDraftMachineChange={onDraftMachineChange}
+            initialLinearIssueContext={initialLinearIssueContext}
+            initialLinearIssueContextSource={initialLinearIssueContextSource}
+            initialModelId={initialModelId}
+            onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
+            suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
+            composerHandleRef={draftBoxRef}
+            aboveComposer={aboveComposer}
+            inline={inline}
+            isTileActive={draftLayerActive}
+            isTileVisible={draftLayerActive}
+          />
+        )}
+      />
+    </div>
+  ) : null;
 
   // A foreground new-lane launch opens its chat while the draft composer is
   // still on screen: the chat's own composer glides down from the draft's
   // position (`chatLaunchDock`), while the surface underneath swaps quickly.
   useStartModeArrival(projectKey, "draft", pageActive && workAreaMode === "empty", draftRootRef, draftBoxRef);
-  const composerDockTransition = workAreaMode === "single" && hasPendingComposerDock(activeSession?.id);
-  // Both `single -> empty` (Cmd+Shift+N new draft) and `empty -> single` (draft
-  // send -> first reply) use the quick opacity swap so the composer and first
-  // words show immediately without waiting on a long exit dissolve. The choice
-  // is made once per mode change and held until the next one: the leaving
-  // layer's exit reads it for as long as it animates.
-  const modeSwitchRef = useRef<{ mode: typeof workAreaMode; quick: boolean }>({ mode: workAreaMode, quick: false });
-  if (modeSwitchRef.current.mode !== workAreaMode) {
-    const prevMode = modeSwitchRef.current.mode;
-    modeSwitchRef.current = {
-      mode: workAreaMode,
-      quick: (prevMode === "single" && workAreaMode === "empty")
-        || (prevMode === "empty" && workAreaMode === "single"),
-    };
-  }
-  const quickModeSwap = composerDockTransition || modeSwitchRef.current.quick;
   // The prompt box takes the keyboard when the view first shows a chat after
   // launch, and after a click switches the chat (a new chat included). A grid
   // focuses its own active tile (`shouldAutofocus`).
@@ -1669,10 +1683,40 @@ export function WorkViewArea({
   useEffect(() => scheduleTerminalViewPreload(), []);
   const tabBody = (
     <div ref={workAreaBodyRef} className="relative min-h-0 flex-1" style={{ background: workAreaMode === "empty" ? "transparent" : "var(--chat-canvas-bg)" }}>
-      <AnimatePresence initial={false} custom={quickModeSwap}>
-        <WorkAreaModeLayer key={workAreaMode} dock={quickModeSwap}>
-          {workAreaContent}
-        </WorkAreaModeLayer>
+      {singleLayerContent ? (
+        <div
+          ref={singleLayerRef}
+          className="absolute inset-0"
+          {...parkedSurfaceProps(singleLayerParked)}
+        >
+          {singleLayerContent}
+        </div>
+      ) : null}
+      {draftLayerContent ? (
+        <div
+          ref={draftLayerRef}
+          className="absolute inset-0"
+          {...parkedSurfaceProps(draftLayerParked)}
+        >
+          {draftLayerContent}
+        </div>
+      ) : null}
+      <AnimatePresence initial={false} custom={false}>
+        {workAreaMode === "grid" && activeGridSet ? (
+          <WorkAreaModeLayer key="grid" dock={false}>
+            <WorkGridView
+              gridSet={activeGridSet}
+              sessions={sessions}
+              lanes={lanes}
+              activeItemId={activeItemId}
+              renderSession={renderGridSession}
+              onFocusSession={onSelectItem}
+              onAddSessionToGrid={(dragged, target, edge) => onAddSessionToGrid?.(dragged, target, edge)}
+              onRemoveFromGrid={(sessionId) => onRemoveSessionFromGrid?.(sessionId)}
+              className="ade-work-grid-tiling h-full min-h-0"
+            />
+          </WorkAreaModeLayer>
+        ) : null}
       </AnimatePresence>
     </div>
   );

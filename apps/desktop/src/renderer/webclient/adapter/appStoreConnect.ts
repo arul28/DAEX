@@ -4,6 +4,11 @@ import {
   type AppStoreConnectConnectArgs,
   type AppStoreConnectStatus,
 } from "../../../shared/appStoreConnect";
+import type {
+  AppStoreConnectActivityEntry,
+  AppStoreConnectAppStatus,
+  AppStoreConnectAppsResult,
+} from "../../../shared/appStoreConnectOverview";
 import type { WhereScope } from "../../../shared/whereScope";
 import type { AdapterInfra } from "./types";
 
@@ -17,6 +22,18 @@ const CHECK_TIMEOUT_MS = APP_STORE_CONNECT_CHECK_BUDGET_MS + 10_000;
  */
 export function createAppStoreConnectNamespace(infra: AdapterInfra): NonNullable<Window["ade"]["appStoreConnect"]> {
   const { commands } = infra;
+  // The home's reads ask Apple, so an error is the answer: never an empty list
+  // in its place. `authoritative` reads reject rather than resolve a fallback;
+  // the call's type still asks for one.
+  const homeRead = <T,>() => ({
+    idempotent: true as const,
+    authoritative: true,
+    requireProject: false,
+    timeoutMs: CHECK_TIMEOUT_MS,
+    fallback: (): T => {
+      throw new Error("App Store Connect has no offline answer.");
+    },
+  });
   const mutation = (timeoutMs?: number) => ({ idempotent: false as const, requireProject: false, ...(timeoutMs ? { timeoutMs } : {}) });
   return {
     getStatus: async (): Promise<AppStoreConnectStatus> =>
@@ -40,5 +57,11 @@ export function createAppStoreConnectNamespace(infra: AdapterInfra): NonNullable
       await commands.call("appStoreConnect.removeTeam", { teamId }, mutation()),
     setProjectTeam: async (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }): Promise<AppStoreConnectStatus> =>
       await commands.call("appStoreConnect.setProjectTeam", { ...args }, mutation()),
+    listApps: async (args?: { teamId?: string; fresh?: boolean }): Promise<AppStoreConnectAppsResult> =>
+      await commands.call("appStoreConnect.listApps", args ? { ...args } : {}, homeRead<AppStoreConnectAppsResult>()),
+    appStatus: async (args: { appId: string; teamId?: string; fresh?: boolean }): Promise<AppStoreConnectAppStatus> =>
+      await commands.call("appStoreConnect.appStatus", { ...args }, homeRead<AppStoreConnectAppStatus>()),
+    activity: async (args?: { teamId?: string }): Promise<{ entries: AppStoreConnectActivityEntry[] }> =>
+      await commands.call("appStoreConnect.activity", args ? { ...args } : {}, { idempotent: true, requireProject: false, fallback: { entries: [] } }),
   };
 }

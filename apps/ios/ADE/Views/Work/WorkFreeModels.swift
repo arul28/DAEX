@@ -377,6 +377,9 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   /// when its answer is forgotten (a sign-in). The New Chat page watches its
   /// machine's value to try its free default again.
   @Published private var generations: [String: Int] = [:]
+  /// Monotonic base bumped on `reset()` so an in-flight read started before
+  /// sign-out can never match the post-reset default generation.
+  @Published private var resetGenerationBase = 0
 
   private var entries: [String: Entry] = [:]
   private var inFlight: [String: Task<(status: WorkFreeModelsStatus?, read: Bool), Never>] = [:]
@@ -411,7 +414,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   }
 
   func generation(for host: ProviderAccountsHost) -> Int {
-    generations[Self.key(for: host)] ?? 0
+    generations[Self.key(for: host)] ?? resetGenerationBase
   }
 
   /// Forgets the machine's answer (a sign-in finished there).
@@ -420,11 +423,22 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     entries[key] = nil
     // A read started before the sign-in must not answer a new ask.
     inFlight[key] = nil
-    generations[key, default: 0] &+= 1
+    generations[key] = (generations[key] ?? resetGenerationBase) &+ 1
+  }
+
+  /// Account sign-out / switch: drops cached status across all hosts and
+  /// advances the base generation so stale pre-sign-out reads cannot write back.
+  func reset() {
+    for task in inFlight.values { task.cancel() }
+    inFlight.removeAll()
+    entries.removeAll()
+    resetGenerationBase = (generations.values.max() ?? resetGenerationBase) &+ 1
+    generations.removeAll()
   }
 
   func freeCatalogDidRefresh(for host: ProviderAccountsHost) {
-    generations[Self.key(for: host), default: 0] &+= 1
+    let key = Self.key(for: host)
+    generations[key] = (generations[key] ?? resetGenerationBase) &+ 1
   }
 
   /// Keeps the block of an `ai.getStatus` answer read for another reason.
@@ -432,7 +446,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   /// a sign-in outran is not kept.
   func record(aiStatus: Any, for host: ProviderAccountsHost, readAtGeneration generation: Int) {
     let key = Self.key(for: host)
-    guard (generations[key] ?? 0) == generation else { return }
+    guard (generations[key] ?? resetGenerationBase) == generation else { return }
     entries[key] = Entry(status: WorkFreeModelsStatus(aiStatus: aiStatus), at: Date())
   }
 
@@ -446,7 +460,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     if let entry = entries[key], Date().timeIntervalSince(entry.at) < ttl { return entry.status }
     guard host.providerAccountsConnected, host.supportsProviderAccountsAction("ai.getStatus") else { return nil }
     if let task = inFlight[key] { return await task.value.status }
-    let generation = generations[key] ?? 0
+    let generation = generations[key] ?? resetGenerationBase
     // A failed read is not kept: the next ask tries again.
     let task = Task { @MainActor () -> (status: WorkFreeModelsStatus?, read: Bool) in
       guard let raw = try? await host.runProviderAccountsCommand("ai.getStatus", args: [:]) else { return (nil, false) }
@@ -456,7 +470,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     let result = await task.value
     if inFlight[key] == task { inFlight[key] = nil }
     // The machine changed while this read ran (a sign-in): its answer is old.
-    if result.read, generations[key] ?? 0 == generation {
+    if result.read, (generations[key] ?? resetGenerationBase) == generation {
       entries[key] = Entry(status: result.status, at: Date())
     }
     return result.status
@@ -882,6 +896,7 @@ struct WorkFreeModelsConsentSheet: View {
           fact("eye", CloudFreeModelsState.sheetLead)
           fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetReceives)
           fact("globe.americas", CloudFreeModelsState.sheetRegion)
+          fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
         if let error {
           Text(error)
@@ -926,6 +941,10 @@ struct WorkFreeModelsConsentSheet: View {
     busy = true
     error = nil
     Task { @MainActor in
+      // Apple's question first, while the line that explains it is still on screen (once;
+      // nothing if already answered): the saved yes lets the chat send at once, and its
+      // first call must not reach the server before the answer does.
+      await CloudSponsoredStore.shared.askTrackingOnce()
       error = await onAgree()
       busy = false
     }
@@ -1122,15 +1141,28 @@ struct WorkFreeModelsLockSheet: View {
 }
 
 /// One calm line above the prompt box of a chat that runs an ADE Free Model:
-/// the account is locked (its next request is refused) or throttled for
-/// using them with no card on screen. Nothing otherwise.
+/// the account is locked (its next request is refused), throttled for using
+/// them with no card on screen, or this iPhone hasn't allowed tracking (the
+/// server runs no call for a chat this app watches without it). Nothing otherwise.
 struct WorkFreeModelsChatNotice: View {
   let state: CloudFreeModelsState
+  @ObservedObject private var store = CloudSponsoredStore.shared
 
-  private var line: (symbol: String, text: String)? {
-    if let lock = state.locked { return ("lock.fill", lock.chatLine) }
-    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine) }
-    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine) }
+  private enum Action { case allowTracking, openSettings }
+
+  private var line: (symbol: String, text: String, action: Action?)? {
+    if let lock = state.locked { return ("lock.fill", lock.chatLine, nil) }
+    // Tracking only matters once the person said yes to these models: before that the sheet asks.
+    if state.granted {
+      if store.tracking == CloudSponsoredTracking.notDetermined {
+        return ("hand.raised", CloudFreeModelsState.trackingAskLine, .allowTracking)
+      }
+      if store.tracking != CloudSponsoredTracking.authorized {
+        return ("hand.raised.slash", CloudFreeModelsState.trackingOffLine, .openSettings)
+      }
+    }
+    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
+    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil) }
     return nil
   }
 
@@ -1145,12 +1177,30 @@ struct WorkFreeModelsChatNotice: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
+        if let action = line.action {
+          Spacer(minLength: 4)
+          Button(action == .allowTracking ? "Allow" : "Settings") { run(action) }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.accent)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("Work.FreeModels.ChatNotice.Tracking")
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 6)
       .padding(.bottom, 8)
-      .accessibilityElement(children: .combine)
+      // One element to read; with a button, the button stays its own control.
+      .accessibilityElement(children: line.action == nil ? .combine : .contain)
       .accessibilityIdentifier("Work.FreeModels.ChatNotice")
+    }
+  }
+
+  private func run(_ action: Action) {
+    switch action {
+    case .allowTracking:
+      Task { @MainActor in await store.askTrackingOnce() }
+    case .openSettings:
+      if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
   }
 }

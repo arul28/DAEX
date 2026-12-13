@@ -2129,6 +2129,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsMachineUpdates = "settings-machine-updates"
   /// The Mac Studio's page with its ADE card and Update & restart.
   case settingsMachineUpdatePage = "settings-machine-update-page"
+  /// After Update all → confirm: held on its canary (Verifying health), the other row waiting with Cancel.
+  case settingsMachineUpdatesCanary = "settings-machine-updates-canary"
+  /// After Update all → confirm: stopped by its canary (Try again or Update remaining anyway).
+  case settingsMachineUpdatesCanaryStopped = "settings-machine-updates-canary-stopped"
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
@@ -2425,6 +2429,13 @@ struct ADEPreviewScreenHost: View {
       SettingsMachinesPreviewHost(showsUpdates: true)
     case .settingsMachineUpdatePage:
       SettingsMachinesPreviewHost(showsPage: true, showsUpdates: true)
+    case .settingsMachineUpdatesCanary:
+      SettingsMachinesPreviewHost(showsUpdates: true, canaryVerdict: nil)
+    case .settingsMachineUpdatesCanaryStopped:
+      SettingsMachinesPreviewHost(
+        showsUpdates: true,
+        canaryVerdict: .failed("Still on 1.2.128-beta.1 — the update to 1.2.128-beta.2 didn’t install on that machine.")
+      )
     case .workLoadNotice:
       WorkLoadNoticePreviewHost()
     case .toasts:

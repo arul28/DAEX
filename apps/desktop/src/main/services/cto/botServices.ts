@@ -359,6 +359,8 @@ export function migrateProjectToScouts(args: {
   projectCtoDir: string;
   projectOrigin: string | null;
   projectScope: string | null;
+  /** Previous local scope, only after the registry linked it to this repository. */
+  localScope?: string | null;
   shelf: Parameters<typeof migrateProjectSkills>[0]["shelf"];
   aboutYou: AboutYouStore & { overflow?: () => string[] };
   logger?: BotServicesLogger | null;
@@ -369,6 +371,7 @@ export function migrateProjectToScouts(args: {
     projectCtoDir: args.projectCtoDir,
     projectOrigin: args.projectOrigin,
     projectScope: args.projectScope,
+    localScope: args.localScope,
     logger: args.logger ?? null,
   });
   const notes = args.aboutYou.read();

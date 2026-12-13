@@ -28,6 +28,7 @@ import {
 import { WEB_CLIENT_BASE_URL, buildWebClientUrl } from "../../../desktop/src/shared/webClientUrl";
 import { copyToClipboard } from "../lib/clipboard";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { ADE_CLI_COMMAND_NAMES } from "../../../desktop/src/shared/cliCommandNames";
 
 export class CliDeeplinkUsageError extends Error {}
@@ -233,6 +234,8 @@ export function openUrlViaOs(url: string): { failed: boolean; message: string } 
       timeout: 10_000,
       windowsHide: true,
       shell: false,
+      // A `daex://` link opens DAEX itself, which must not start as Node.
+      env: guiAppLaunchEnv(),
     });
     if (r.error) return { failed: true, message: r.error.message };
     if (r.signal) return { failed: true, message: `${cmd} exited with signal ${r.signal}` };

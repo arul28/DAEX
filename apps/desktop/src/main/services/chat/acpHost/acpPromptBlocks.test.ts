@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { acpInlineMedia, buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpPromptBlocks";
 
@@ -155,11 +156,11 @@ describe("buildAcpPromptBlocks", () => {
       expect(blocks[audioIndex - 1]).toEqual({ type: "text", text: "\n[File attached (audio/mpeg): /lane/note.mp3]" });
       expect(blocks).toContainEqual({
         type: "resource",
-        resource: { uri: "file:///lane/demo.mp4", mimeType: "video/mp4", blob: mp4.toString("base64") },
+        resource: { uri: pathToFileURL("/lane/demo.mp4").href, mimeType: "video/mp4", blob: mp4.toString("base64") },
       });
       expect(blocks).toContainEqual({
         type: "resource",
-        resource: { uri: "file:///lane/spec.pdf", mimeType: "application/pdf", blob: pdf.toString("base64") },
+        resource: { uri: pathToFileURL("/lane/spec.pdf").href, mimeType: "application/pdf", blob: pdf.toString("base64") },
       });
     });
   });

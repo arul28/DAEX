@@ -50,7 +50,7 @@ function DesktopDownloadButton({ className }: { className?: string }) {
       className={cn("dx-btn dx-btn-violet", className)}
     >
       {phone ? <Download className="h-4 w-4" /> : <Mark className="h-[15px] w-[15px]" />}
-      Download free
+      Download
       <span className="dx-btn-os">
         {phone ? (
           <span className="flex items-center gap-1.5" aria-label="Mac, Windows and Linux">

@@ -110,6 +110,54 @@ export function findEnclosingDaexProject(dir: string): string | null {
   }
 }
 
+/**
+ * The DAEX lane worktree a folder is in, when it is one of any project's
+ * lanes: a git linked worktree (its `.git` is a file naming the main
+ * repository) under a `.ade/worktrees` or `.daex/worktrees` folder, or whose
+ * main checkout is a DAEX project. Read from disk only, so it holds whether or
+ * not this brain has the project registered. `mainCheckout` is that project's
+ * own folder, the one a chat elsewhere may name instead.
+ */
+export function findDaexLaneWorktree(dir: string): { worktree: string; mainCheckout: string } | null {
+  for (let cursor = realOf(dir); ; cursor = path.dirname(cursor)) {
+    const dotGit = path.join(cursor, ".git");
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(dotGit);
+    } catch {
+      stat = null;
+    }
+    // A repository (or a plain worktree) inside a lane does not end the walk:
+    // the lane may enclose it.
+    if (stat?.isFile()) {
+      let gitdir: string | null = null;
+      try {
+        gitdir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"))?.[1]?.trim() ?? null;
+      } catch {
+        gitdir = null;
+      }
+      // `<main>/.git/worktrees/<name>`: the main checkout is two folders above `worktrees`.
+      const resolvedGitdir = gitdir ? path.resolve(cursor, gitdir) : null;
+      const parts = resolvedGitdir ? resolvedGitdir.split(/[\\/]/) : [];
+      const at = parts.lastIndexOf("worktrees");
+      const mainCheckout = at >= 2 && parts[at - 1] === ".git" ? realOf(parts.slice(0, at - 1).join(path.sep) || path.sep) : null;
+      const segments = cursor.split(/[\\/]/);
+      const nestedLane = segments.some((part, index) => (part === ".ade" || part === ".daex") && segments[index + 1] === "worktrees");
+      if (mainCheckout && (nestedLane || isProjectDataDir(mainCheckout))) return { worktree: cursor, mainCheckout };
+    }
+    if (path.dirname(cursor) === cursor) return null;
+  }
+}
+
+/**
+ * A path inside an app folder that reaches into DAEX's own data (`.ade` or
+ * `.daex`, where lanes nest): an app's `--path` or `.ipa` never lives there,
+ * and a lane there is another chat's work.
+ */
+export function entersDaexData(relative: string): boolean {
+  return relative.split(/[\\/]/).some((part) => part === ".ade" || part === ".daex");
+}
+
 const defaultGitRead: AppleGitRead = (cwd, gitArgs) => new Promise((resolve) => {
   execFile("git", ["-C", cwd, ...gitArgs], { timeout: 5_000, windowsHide: true, env: APPLE_GIT_ENV }, (error, stdout, stderr) => {
     if (error) {
@@ -202,9 +250,16 @@ export async function resolveAppleNamedFolder(input: {
   if (realTop && !same(realTop, real) && input.mode === "write") {
     refuse(`${requested} is inside another git repository (${realTop}); name that repository's top folder, or run this from its own ${BRAND.NAME} project.`);
   }
+  // Another DAEX project's lane is another chat's work in progress. Its main
+  // checkout is the person's own app (they registered it): usable, so adding
+  // a folder as a project never takes a route away.
+  const otherLane = findDaexLaneWorktree(real);
+  if (otherLane) {
+    refuse(`${requested} is a lane of another ${BRAND.NAME} project, where another chat works. Name that project's own folder instead: --project-root ${otherLane.mainCheckout}`);
+  }
   const otherProject = findEnclosingDaexProject(real);
-  if (otherProject) {
-    refuse(`${requested} is in another ${BRAND.NAME} project (${otherProject}); run this from a chat in that project.`);
+  if (otherProject && path.relative(otherProject, real).split(path.sep).some((part) => part === ".ade" || part === ".daex")) {
+    refuse(`${requested} is inside ${BRAND.NAME}'s own data for ${otherProject}; name the app's folder: --project-root ${otherProject}`);
   }
   return { path: real, insideLane: false, repoTop: realTop ?? null };
 }

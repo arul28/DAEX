@@ -145,6 +145,7 @@ export function planBotRegistryWrite(
   named: BotRegistryWrite,
   registry: BotRegistryParse | null,
   now: () => string = () => new Date().toISOString(),
+  linkingLocalScope?: string | null,
 ): BotRegistryRowWrite[] {
   const botId = registry?.merged?.[named.botId];
   const write = !botId ? named : named.part === "bot" ? { ...named, botId, value: { ...named.value, id: botId } } : { ...named, botId };
@@ -191,7 +192,16 @@ export function planBotRegistryWrite(
 
   let value: unknown = write.value;
   if (write.part === "project" && live?.kind === "cto" && live.project) {
-    if (!isSameProject(write.value, live.project)) {
+    // Only project-open migration supplies the folder's device + project
+    // scope. An ordinary registry edit cannot move a CTO to another project.
+    const linkingThisCtoToItsRepo = Boolean(
+      linkingLocalScope?.startsWith("local:")
+      && ctoBotIdFor(linkingLocalScope) === live.id
+      && !live.project.origin
+      && !live.project.addresses?.length
+      && accountRepoScopeKey(write.value?.origin),
+    );
+    if (!linkingThisCtoToItsRepo && !isSameProject(write.value, live.project)) {
       refuse(`${live.name} is ${live.project.name}'s CTO and stays with it. It can still work in other projects: ask it to.`);
     }
     // The addresses a brain proved are only ever added to (an edit may hold older ones).
@@ -257,7 +267,7 @@ export function botRegistryChangeNeedsRegistry(change: BotRegistryChange): boole
 }
 
 /** The rows one change puts on the account (`planBotRegistryWrite` for a scout's part). */
-export function planBotRegistryChange(change: BotRegistryChange, registry: BotRegistryParse | null): BotRegistryRowWrite[] {
+export function planBotRegistryChange(change: BotRegistryChange, registry: BotRegistryParse | null, linkingLocalScope?: string | null): BotRegistryRowWrite[] {
   if (change.part === "pins") return [{ scope: BOT_SETTING_SCOPE, key: BOT_PINS_SETTING_KEY, value: change.value }];
-  return planBotRegistryWrite(change, registry);
+  return planBotRegistryWrite(change, registry, undefined, linkingLocalScope);
 }

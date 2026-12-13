@@ -603,7 +603,7 @@ export function GitHubSection() {
           detail: `with ${credentialSourceLabel(effectiveWriteAuthSource === "none" ? githubStatus?.authSource : effectiveWriteAuthSource)}`,
         } : null}
         actions={(
-          <button type="button" className="ade-modern-btn" data-size="sm" disabled={githubBusy} onClick={handleRefreshStatus}>
+          <button type="button" className="ade-modern-btn" disabled={githubBusy} onClick={handleRefreshStatus}>
             <ArrowClockwise size={12} className={githubBusy ? "ade-icon-spin" : undefined} /> Check again
           </button>
         )}

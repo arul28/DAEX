@@ -33,6 +33,44 @@ const ID = projectCtoBotId(project)!;
 const identity = () => ({ name: "Atlas", avatar: null, personality: null });
 
 describe("a project's CTO becomes a scout once, and never again after a delete", () => {
+  it.each([false, true])("keeps the local CTO, home and main selection after linking GitHub (duplicate already exists: %s)", async (duplicate) => {
+    const { settings, registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    const thisMachine = { deviceId: project.deviceId, name: () => "Studio" };
+    await writeProjectCtoRows({ registry, project: local, identity, thisMachine, now: () => new Date("2026-12-01") });
+    const note = registry.get(localId)!.project!;
+    await registry.write([{ part: "project", botId: localId, value: { ...note, mainAt: "2026-12-01T00:00:00.000Z" } }]);
+    if (duplicate) {
+      await writeProjectCtoRows({
+        registry, project: { ...project, deviceId: "device-b" }, identity: () => null,
+        thisMachine: { deviceId: "device-b", name: () => "Laptop" }, now: () => new Date("2026-12-02"),
+      });
+      expect(registry.list()).toHaveLength(2);
+      // The duplicate's open claimed its home in the repository's scope.
+      expect(settings.get("repo:github.com/acme/app", CTO_HOME_SETTING_KEY)).toMatchObject({ deviceId: "device-b" });
+    }
+
+    for (const checkout of [project, { ...project, deviceId: "device-b", projectId: "clone" }]) {
+      await writeProjectCtoRows({ registry, project: checkout, identity: () => null });
+      expect(registry.list().map((bot) => bot.id)).toEqual([localId]);
+      expect(registry.get(ID)).toMatchObject({
+        id: localId, name: "Atlas", home: { deviceId: project.deviceId },
+        project: { origin: project.origin, mainAt: "2026-12-01T00:00:00.000Z" },
+      });
+    }
+
+    // The person moving the CTO after the link still reaches the scout the
+    // folder's own id names, so routing follows the new machine.
+    const keys: RepositoryKeys = { own: "repo:github.com/acme/app", write: "repo:github.com/acme/app", read: ["repo:github.com/acme/app"], unproven: [], aliasesKnown: true };
+    const laptop = { version: 1 as const, deviceId: "device-b", name: "Laptop", hostname: null, chosenAt: "2026-12-05T00:00:00.000Z" };
+    // The link rewrote the repository's old home record to the CTO that stayed.
+    expect(settings.get(keys.write, CTO_HOME_SETTING_KEY)).toMatchObject({ deviceId: project.deviceId });
+    settings.set(keys.write, CTO_HOME_SETTING_KEY, laptop);
+    settleCtoHome(settings, keys);
+    expect(registry.get(localId)?.home).toMatchObject({ kind: "machine", deviceId: "device-b", name: "Laptop" });
+  });
+
   it("writes its rows on the first open, homed on the computer that made it, and nothing on a later open anywhere", async () => {
     const { settings, registry } = accountRows();
     const thisMachine = { deviceId: "device-a", name: async () => "Studio" };
@@ -68,6 +106,54 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     expect(settings.set.mock.calls.length).toBe(writesBefore);
     expect(registry.get(ID)).toBeNull();
     expect(registry.isDeleted(ID)).toBe(true);
+  });
+
+  it("leaves a CTO deleted when the delete came before the folder's first remote", async () => {
+    const { settings, registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-02T00:00:00.000Z" } }]);
+    // The repository address is a new way to name the same CTO, not a new CTO.
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toEqual({ outcome: "deleted", botId: ID });
+    expect(registry.isDeleted(localId)).toBe(true);
+    expect(registry.get(ID)).toBeNull();
+    // The delete is carried to the repository's own address, so every client sees it.
+    expect(registry.isDeleted(ID)).toBe(true);
+    expect(settings.get("all", botSettingKey("bot", ID))).toBeUndefined();
+  });
+
+  it.each([
+    ["an older build's duplicate falls to the delete", 2, "deleted"],
+    ["a CTO the person made after the delete stays", 4, "present"],
+  ])("a delete before the first remote: %s", async (_label, duplicateDay, expected) => {
+    const { registry } = accountRows();
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity, now: () => new Date("2026-12-01") });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" } }]);
+    await writeProjectCtoRows({
+      registry, project: { ...project, deviceId: "device-b" }, identity: () => null, now: () => new Date(`2026-12-0${duplicateDay}`),
+    });
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toMatchObject({ outcome: expected, botId: ID });
+    expect(registry.get(ID) === null).toBe(expected === "deleted");
+  });
+
+  it("does not carry a delete made for a different repository", async () => {
+    const { settings, registry } = accountRows();
+    // This repository's CTO was made earlier, from its own checkout.
+    await writeProjectCtoRows({ registry, project, identity, now: () => new Date("2026-12-01") });
+    // This folder's CTO was later linked to another repository, then deleted.
+    const local = { ...project, origin: null };
+    const localId = projectCtoBotId(local)!;
+    await writeProjectCtoRows({ registry, project: local, identity, now: () => new Date("2026-12-02") });
+    settings.set("all", botSettingKey("project", localId), {
+      origin: "https://github.com/acme/old", name: "app", addresses: ["repo:github.com/acme/old"],
+    });
+    await registry.write([{ part: "deleted", botId: localId, value: { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" } }]);
+    await expect(writeProjectCtoRows({ registry, project, identity })).resolves.toMatchObject({ outcome: "present", botId: ID });
+    expect(registry.get(ID)?.id).toBe(ID);
+    expect(registry.isDeleted(ID)).toBe(false);
   });
 
   it("is never written by a computer that hasn't read the account, where it looks missing", async () => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { MARKETING_CTA_POSITIONS, type MarketingCtaPosition } from "../../lib/marketingAnalytics";
+import { OpenSourceLink } from "./Community";
 import { cn } from "../../lib/cn";
 import { reducedMotion } from "../../lib/scrollFrame";
 import { Container } from "./Section";
@@ -85,6 +86,7 @@ export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title 
           <div className="mt-5 text-[16px]">
             <CloudSignupButton position={position} tone="link" label="Get a free cloud computer" className="min-h-[44px] text-[color:var(--dx-lilac)] hover:text-white" />
           </div>
+          <OpenSourceLink />
         </Reveal>
       </Container>
     </section>

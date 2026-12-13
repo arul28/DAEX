@@ -1,6 +1,6 @@
 ---
 name: daex-expo
-description: "Expo / React Native apps: make a new Expo (or SwiftUI) app offline in milliseconds, run it on the lane's iOS simulator in Expo Go with Fast Refresh (`daex expo preview`), get a compiled build when it has custom native code, and release to TestFlight with no Expo account."
+description: "Expo/React Native: create Expo or SwiftUI app offline in milliseconds, run Expo Go with Fast Refresh on lane iOS simulator (`daex expo preview`), compiled build with custom native code, release to TestFlight without Expo account."
 ---
 
 # DAEX Expo
@@ -9,9 +9,13 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
-(exit 3) is not a refusal: the card stays open, so run the same command again
-to read the answer (see **daex-apple**). See **daex-apple** for simulator
+and path on the chosen steps. `--ask` waits about 90 seconds; `No answer yet`
+(exit 3) is not a refusal: the card stays open. Take only the free choice it
+names (never a paid or publishing one), or carry on with other work; DAEX
+messages you when the person picks, and the same command then reads it (see
+**daex-apple**). With the card, explain the options in two or three plain
+sentences, recommend one with a reason, and offer to walk the person through
+its setup one step at a time (no jargon: "virtual iPhone", "install link"). See **daex-apple** for simulator
 controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
@@ -37,9 +41,11 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - A starter outside the project (`/tmp/x/my-app`) previews on your lane's
   simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
   A fresh starter has no `node_modules`, so the first preview needs
-  `--install` (the plan adds it). A folder outside the lane runs only on this
-  Mac's simulator; to share it, release it or use another machine, open it as
-  its own project (`daex projects add <folder>`).
+  `--install` (the plan adds it). Every route works for that folder: the
+  simulator, Expo Go or an install link on an iPhone, the DAEX Cloud iPhone
+  (its own credit card) and TestFlight. Each planned step carries
+  `--project-root <folder>`. Registering it (`daex projects add`) is never
+  needed and takes no route away.
 - `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
   `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 

@@ -468,7 +468,7 @@ export function createSyncListenerPortController(
   };
 
   /** Move to `port`. Call under the move lock. */
-  const migrateToPortLocked = async (port: number): Promise<number | null> => {
+  const migrateToPortLocked = async (port: number, backgroundRetry = false): Promise<number | null> => {
     if (listeningPromise) await listeningPromise.catch(() => null);
     const fromPort = currentPort();
     if (closed || fromPort == null || server == null || httpServer == null) return null;
@@ -484,7 +484,7 @@ export function createSyncListenerPortController(
     const previousHttp = httpServer;
     let nextPort: number;
     try {
-      nextPort = await bindOnce([target], { migrate: true });
+      nextPort = await bindOnce([target], { migrate: true, backgroundRetry });
     } catch (error) {
       logger.debug?.("sync_listener.canonical_port_still_busy", {
         port: target,
@@ -540,12 +540,12 @@ export function createSyncListenerPortController(
    * project also does this from its sync service; doing it here covers a brain
    * with no project. Called under the move lock.
    */
-  const returnToCanonicalPort = async (port: number): Promise<void> => {
+  const returnToCanonicalPort = async (port: number, backgroundRetry: boolean): Promise<void> => {
     if (canonicalPort == null || port === canonicalPort || hasConnectionHandler() || closed) return;
     if (canonicalBusyBackoff && Date.now() < canonicalBusyBackoff.recheckAtMs) {
       return;
     }
-    const migrated = await migrateToPortLocked(canonicalPort).catch(() => null);
+    const migrated = await migrateToPortLocked(canonicalPort, backgroundRetry).catch(() => null);
     if (migrated === canonicalPort) {
       canonicalBusyBackoff = null;
     } else if (!closed) {
@@ -727,7 +727,7 @@ export function createSyncListenerPortController(
   };
 
   /** One self-check. Call under the move lock. */
-  const runSelfHeal = async (): Promise<void> => {
+  const runSelfHeal = async (backgroundRetry: boolean): Promise<void> => {
     if (closed || !server) return;
     const port = currentPort();
     if (port == null) return;
@@ -739,7 +739,7 @@ export function createSyncListenerPortController(
       if (closed || currentPort() !== port) return;
       const lanShadow = await findShadowedLocalAddress(port);
       if (lanShadow == null) {
-        await returnToCanonicalPort(port);
+        await returnToCanonicalPort(port, backgroundRetry);
         return;
       }
       shadowedAddress = lanShadow;
@@ -767,16 +767,17 @@ export function createSyncListenerPortController(
     notifyPortChanged({ from: port, to: nextPort, reason: "loopback-shadowed" });
   };
 
-  const triggerHeal = (): Promise<void> => {
+  const triggerHeal = (backgroundRetry: boolean): Promise<void> => {
     if (healInFlight) return healInFlight;
     const current = withMoveLock(async () => {
-      await runSelfHeal();
+      await runSelfHeal(backgroundRetry);
       // An explicit `healNow()` that arrived while a periodic tick was already
       // in flight cleared the backoff; run one follow-up pass so it does not
       // coalesce onto a skipped canonical-port retry.
       if (explicitHealPending && !closed) {
         explicitHealPending = false;
-        await runSelfHeal();
+        if (canonicalBusyBackoff) canonicalBusyBackoff.recheckAtMs = 0;
+        await runSelfHeal(false);
       }
     })
       .catch((error) => {
@@ -794,13 +795,13 @@ export function createSyncListenerPortController(
   const healNow = (): Promise<void> => {
     if (canonicalBusyBackoff) canonicalBusyBackoff.recheckAtMs = 0;
     if (healInFlight) explicitHealPending = true;
-    return triggerHeal();
+    return triggerHeal(false);
   };
 
   const startSelfHealMonitor = (): void => {
     if (selfHealTimer || closed) return;
     selfHealTimer = setInterval(() => {
-      void triggerHeal();
+      void triggerHeal(true);
     }, SYNC_LISTENER_SELF_HEAL_INTERVAL_MS);
     selfHealTimer.unref?.();
   };

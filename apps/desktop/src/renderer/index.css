@@ -3818,6 +3818,9 @@ button, [role="button"] {
   background: var(--chat-canvas-bg);
   overflow-anchor: none;
   scrollbar-width: none;
+  /* Keeps a hovered row's `hover:z-20` inside the pane, so it cannot paint
+     over Jump to latest or the other controls floating over the thread. */
+  isolation: isolate;
 }
 .ade-chat-timeline-pane::-webkit-scrollbar {
   display: none;

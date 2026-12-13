@@ -69,6 +69,8 @@ export type MuseEventMapperState = {
   contextWindow: number | null;
   /** The "set up Muse's Windows sandbox" notice was already shown. */
   windowsSandboxSetupNoticed: boolean;
+  /** Turns whose provider safety-filter refusal DAEX already announced (one notice per turn). */
+  refusalNoticedTurns: Set<string>;
 };
 
 /**
@@ -135,6 +137,7 @@ export function createMuseEventMapperState(): MuseEventMapperState {
     servedModelId: null,
     contextWindow: null,
     windowsSandboxSetupNoticed: false,
+    refusalNoticedTurns: new Set(),
   };
 }
 
@@ -159,9 +162,35 @@ function windowsSandboxSetupNotice(state: MuseEventMapperState, output: string, 
   }];
 }
 
+/** A served refusal category is an open policy word (`bio`); show it only when it reads as one. */
+const MUSE_REFUSAL_CATEGORY = /^[a-z][a-z0-9_-]{0,39}$/i;
+
+/**
+ * Muse 1.4.28 serves `session/tokenUsage.refusal` when the provider's safety
+ * filter stopped a completion (`finishReason: content_filter`). Word it the way
+ * the person saw it, once per turn, from metadata only: the policy category and
+ * whether the reply was cut short. An older host serves no `refusal`, so a bare
+ * `content_filter` still gets the plain wording without guessing about output.
+ */
+function museRefusalNotice(usage: SessionTokenUsageParams, state: MuseEventMapperState, turnId: string | undefined): NoticeEvent[] {
+  const refusal = usage.refusal;
+  if (!refusal && usage.finishReason !== "content_filter") return [];
+  const key = turnId ?? "";
+  if (state.refusalNoticedTurns.has(key)) return [];
+  state.refusalNoticedTurns.add(key);
+  const category = typeof refusal?.category === "string" && MUSE_REFUSAL_CATEGORY.test(refusal.category.trim())
+    ? refusal.category.trim()
+    : null;
+  const message = refusal?.replyHadOutput === true
+    ? "The model provider's safety filter stopped this reply partway through."
+    : "The model provider’s safety filter stopped this reply.";
+  return [museNotice(turnId, message, "warning", category ? `Policy category • ${category}` : null)];
+}
+
 /** Clear the per-turn fields at a turn boundary; item identity maps survive (late completions). */
 export function resetMuseTurnState(state: MuseEventMapperState): void {
   state.turnUsage = null;
+  state.refusalNoticedTurns.clear();
 }
 
 type MuseMapContext = {
@@ -885,7 +914,7 @@ export function mapMuseNotification(
         ...(completion.cacheWriteTokens ? { cacheWriteTokens: completion.cacheWriteTokens } : {}),
         ...(completion.reasoningTokens ? { reasoningTokens: completion.reasoningTokens } : {}),
         ...(state.contextWindow ? { contextWindow: state.contextWindow } : {}),
-      }];
+      }, ...museRefusalNotice(usage, state, usage.turnId || context.activeTurnId || undefined)];
     }
     case "session/contextUsage": {
       const usage: SessionContextUsageParams = notification.params;

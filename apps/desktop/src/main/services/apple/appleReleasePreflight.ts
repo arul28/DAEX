@@ -20,6 +20,7 @@ export const CHECK_LABELS: Readonly<Record<AppleReleasePreflightCheck["id"], str
   cocoapods: "CocoaPods",
   scheme: "Scheme",
   bundleId: "Bundle ID",
+  appRecord: "App in App Store Connect",
   version: "Version and build",
   developmentTeam: "Developer team",
   infoPlist: "Info.plist",

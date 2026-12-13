@@ -21,7 +21,7 @@ export {
 export { branchNameFromHeadRef } from "./gitRefs";
 import { terminateProcessTree } from "../shared/processExecution";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
-import { pathKey } from "../shared/pathCompare";
+import { isPathInside, pathKey } from "../shared/pathCompare";
 import {
   resolveExecutableCandidatesFromKnownLocations,
   type ResolvedExecutable,
@@ -120,8 +120,9 @@ export async function resolveGitExecutable(): Promise<string> {
 }
 
 async function resolveGitExecutableUncached(): Promise<string> {
-  if (process.env.ADE_GIT_EXECUTABLE && fs.existsSync(process.env.ADE_GIT_EXECUTABLE)) {
-    cachedGitExecutable = process.env.ADE_GIT_EXECUTABLE;
+  const envGitExecutable = process.env.DAEX_GIT_EXECUTABLE?.trim() || process.env.ADE_GIT_EXECUTABLE?.trim() || "";
+  if (envGitExecutable && fs.existsSync(envGitExecutable)) {
+    cachedGitExecutable = envGitExecutable;
     return cachedGitExecutable;
   }
   const candidates = resolveExecutableCandidatesFromKnownLocations(
@@ -316,7 +317,28 @@ const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const STALE_GIT_INDEX_LOCK_MIN_AGE_MS = 2 * 60_000;
 /** What this machine's `git merge-tree` can do, read once per process from its `-h`. */
 let mergeTreeCapabilitiesPromise: Promise<{ mergeBaseFlag: boolean; writeTree: boolean }> | null = null;
-const activeGitPids = new Set<number>();
+const activeGitPidsByRepo = new Map<string, Set<number>>();
+
+function activeGitScopeKey(cwd: string): string {
+  const commonDir = knownGitCommonDir(cwd);
+  return pathKey(commonDir || path.resolve(cwd));
+}
+
+function trackActiveGitPid(scopeKey: string, pid: number): void {
+  let set = activeGitPidsByRepo.get(scopeKey);
+  if (!set) {
+    set = new Set<number>();
+    activeGitPidsByRepo.set(scopeKey, set);
+  }
+  set.add(pid);
+}
+
+function untrackActiveGitPid(scopeKey: string, pid: number): void {
+  const set = activeGitPidsByRepo.get(scopeKey);
+  if (!set) return;
+  set.delete(pid);
+  if (set.size === 0) activeGitPidsByRepo.delete(scopeKey);
+}
 
 function extractIndexLockPath(message: string): string | null {
   const singleQuoteMatch = message.match(/Unable to create '([^']*index\.lock)'/);
@@ -325,31 +347,71 @@ function extractIndexLockPath(message: string): string | null {
   return doubleQuoteMatch?.[1] ?? null;
 }
 
-async function isIndexLockHeldByProcess(lockPath: string): Promise<boolean> {
-  if (activeGitPids.size > 0) return true;
-  if (process.platform === "win32") return false;
+function resolveRealOrAbsolute(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
   try {
-    const { stdout } = await execFileAsync("lsof", [lockPath], {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isLockPathContainedInCwdGit(lockPath: string, cwd: string): boolean {
+  const resolvedLock = resolveRealOrAbsolute(lockPath);
+  const candidateRoots: string[] = [];
+  const commonDir = knownGitCommonDir(cwd);
+  if (commonDir) candidateRoots.push(resolveRealOrAbsolute(commonDir));
+  const dotGitPath = path.join(path.resolve(cwd), ".git");
+  try {
+    const stat = fs.statSync(dotGitPath);
+    if (stat.isDirectory()) {
+      candidateRoots.push(resolveRealOrAbsolute(dotGitPath));
+    } else if (stat.isFile()) {
+      const content = fs.readFileSync(dotGitPath, "utf8");
+      const match = content.match(/^gitdir:\s*(.+)$/im);
+      if (match?.[1]) {
+        const worktreeGitDir = path.resolve(path.resolve(cwd), match[1].trim());
+        candidateRoots.push(resolveRealOrAbsolute(worktreeGitDir));
+      }
+    }
+  } catch {
+    // No readable `.git` directly at cwd.
+  }
+  return candidateRoots.some((root) => isPathInside(resolvedLock, root));
+}
+
+async function isIndexLockHeldByProcess(lockPath: string, scopeKey: string): Promise<boolean> {
+  if ((activeGitPidsByRepo.get(scopeKey)?.size ?? 0) > 0) return true;
+  // On Windows we cannot reliably query open file handles without external tools;
+  // fail closed rather than renaming a live index.lock out from under git.
+  if (process.platform === "win32") return true;
+  try {
+    const { stdout } = await execFileAsync("lsof", ["--", lockPath], {
       encoding: "utf8",
       timeout: 2_000,
     });
     return stdout.trim().split(/\r?\n/).length > 1;
-  } catch {
-    return false;
+  } catch (error) {
+    // `lsof` exits with numeric status 1 when no process holds the file.
+    // Any other failure (e.g. ENOENT when `lsof` is not installed, or timeout)
+    // must fail closed to avoid corrupting a live git index.
+    const err = error as { code?: number | string; killed?: boolean };
+    if (!err.killed && err.code === 1) return false;
+    return true;
   }
 }
 
-async function recoverStaleIndexLock(lockPath: string): Promise<boolean> {
+async function recoverStaleIndexLock(lockPath: string, cwd: string): Promise<boolean> {
   try {
     const normalizedPath = path.normalize(lockPath);
     if (path.basename(normalizedPath) !== "index.lock") return false;
-    if (!normalizedPath.includes(`${path.sep}.git${path.sep}`)) return false;
-    if (!fs.existsSync(lockPath)) return false;
-    const stat = fs.statSync(lockPath);
+    if (!isLockPathContainedInCwdGit(normalizedPath, cwd)) return false;
+    if (!fs.existsSync(normalizedPath)) return false;
+    const stat = fs.lstatSync(normalizedPath);
     if (!stat.isFile()) return false;
     if (Date.now() - stat.mtimeMs < STALE_GIT_INDEX_LOCK_MIN_AGE_MS) return false;
-    if (await isIndexLockHeldByProcess(lockPath)) return false;
-    fs.renameSync(lockPath, `${lockPath}.stale-${Date.now()}`);
+    if (await isIndexLockHeldByProcess(normalizedPath, activeGitScopeKey(cwd))) return false;
+    fs.renameSync(normalizedPath, `${normalizedPath}.stale-${Date.now()}`);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -359,13 +421,13 @@ async function recoverStaleIndexLock(lockPath: string): Promise<boolean> {
   }
 }
 
-async function shouldRetryAfterIndexLock(result: GitRunResult): Promise<boolean> {
+async function shouldRetryAfterIndexLock(result: GitRunResult, cwd: string): Promise<boolean> {
   if (result.exitCode === 0) return false;
   const message = `${result.stderr}\n${result.stdout}`;
   const lockPath = extractIndexLockPath(message);
   if (!lockPath) return false;
   if (!message.includes("Another git process seems to be running")) return false;
-  return await recoverStaleIndexLock(lockPath);
+  return await recoverStaleIndexLock(lockPath, cwd);
 }
 
 /**
@@ -506,10 +568,11 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       if (child instanceof OffThreadChild) terminateOffThreadChildTree(child, "SIGKILL");
       else terminateProcessTree(child, "SIGKILL");
     };
+    const scopeKey = activeGitScopeKey(opts.cwd);
     // An off-thread child learns its pid with the "spawn" event; a direct one
     // has it already. Adding it twice is harmless.
     const trackPid = () => {
-      if (!settled && typeof child.pid === "number" && child.pid > 0) activeGitPids.add(child.pid);
+      if (!settled && typeof child.pid === "number" && child.pid > 0) trackActiveGitPid(scopeKey, child.pid);
     };
     child.once("spawn", trackPid);
     // Closed at once: git sees EOF on stdin exactly as it did with "ignore",
@@ -537,7 +600,7 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       if (terminationFallback) clearTimeout(terminationFallback);
       opts.signal?.removeEventListener("abort", onAbort);
       if (typeof child.pid === "number" && child.pid > 0) {
-        activeGitPids.delete(child.pid);
+        untrackActiveGitPid(scopeKey, child.pid);
       }
       resolve(result);
     };
@@ -864,7 +927,7 @@ export async function runGit(args: string[], opts: GitRunOptions): Promise<GitRu
   let result: GitRunResult;
   try {
     result = await runGitOnce(args, opts);
-    if (await shouldRetryAfterIndexLock(result)) {
+    if (await shouldRetryAfterIndexLock(result, opts.cwd)) {
       result = await runGitOnce(args, opts);
     }
   } finally {
@@ -971,13 +1034,14 @@ export async function gitCommonDirFor(cwd: string): Promise<string> {
 export async function runGitRepoCached(
   args: string[],
   opts: GitRunOptions,
-  cache: { key: string; cacheClass: GitRepoCacheClass },
+  cache: { key: string; cacheClass: GitRepoCacheClass; isKnownAnswer?: (result: GitRunResult) => boolean },
 ): Promise<GitRunResult> {
   const commonGitDir = await gitCommonDirFor(opts.cwd);
   return await cachedGitRepoValue<GitRunResult>({
     commonGitDir,
     key: cache.key,
     cacheClass: cache.cacheClass,
+    isKnownAnswer: cache.isKnownAnswer,
     load: () => runGit(args, opts),
   });
 }
@@ -1557,7 +1621,7 @@ function parseLegacyMergeTreeConflicts(output: string): {
 
 /** Whether git counts the change between two blobs as binary (`-\t-` in numstat). */
 async function blobsDifferAsBinary(cwd: string, ourSha: string, theirSha: string, timeoutMs: number): Promise<boolean> {
-  const numstat = await runGit(["diff", "--numstat", ourSha, theirSha], { cwd, timeoutMs });
+  const numstat = await runGit(["diff", "--numstat", ourSha, theirSha, "--"], { cwd, timeoutMs });
   return numstat.exitCode === 0 && /^-\t-\t/m.test(numstat.stdout);
 }
 

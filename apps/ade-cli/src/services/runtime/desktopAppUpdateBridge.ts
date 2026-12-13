@@ -6,6 +6,7 @@ import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import type { UpdateRequestedBy } from "../../../../desktop/src/shared/types/remoteRuntime";
 import type { UpdateTrack } from "../../../../desktop/src/shared/updateTrack";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { guiAppLaunchEnv } from "../../../../desktop/src/main/services/shared/hostRuntimeEnv";
 
 /**
  * "Update & restart" for a machine whose ADE desktop app is open.
@@ -422,15 +423,14 @@ export function hostAppPath(
 const CLOSED_APP_ANSWER_WAIT_MS = 60_000;
 const CLOSED_APP_POLL_MS = 2_000;
 
-function openApp(appPath: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+/** Opens the installed app from this brain, without the brain's own Node settings (`guiAppLaunchEnv`). */
+export function openApp(appPath: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const env = guiAppLaunchEnv();
   if (platform === "win32") {
     return new Promise((resolve, reject) => {
       // Through `cmd /c start`, which exits at once: the app is then nobody's
       // child, so a later `taskkill /T` of this brain's tree (watchdog
       // recovery) cannot take the open app and its unsaved work with it.
-      // This process is the same exe run as Node; the app must not inherit that.
-      const env = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
       const child = spawn(resolveTrustedWindowsTool("cmd"), ["/d", "/c", "start", "", appPath], {
         stdio: "ignore",
         windowsHide: true,
@@ -447,10 +447,6 @@ function openApp(appPath: string, platform: NodeJS.Platform = process.platform):
     return new Promise((resolve, reject) => {
       // Launch the recorded AppImage directly in the user's session. Give it
       // its own process group so restarting the brain leaves the app running.
-      const env = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
-      delete env.APPIMAGE;
-      delete env.APPDIR;
       const child = spawn(appPath, [], { detached: true, stdio: "ignore", env });
       child.once("error", reject);
       child.once("spawn", () => {
@@ -461,7 +457,7 @@ function openApp(appPath: string, platform: NodeJS.Platform = process.platform):
   }
   return new Promise((resolve, reject) => {
     // `-g` keeps it behind whatever is in front on that Mac.
-    execFile("/usr/bin/open", ["-g", "-a", appPath], { timeout: 15_000 }, (error, _stdout, stderr) => {
+    execFile("/usr/bin/open", ["-g", "-a", appPath], { timeout: 15_000, env }, (error, _stdout, stderr) => {
       if (error) reject(new Error(String(stderr ?? "").trim() || error.message));
       else resolve();
     });

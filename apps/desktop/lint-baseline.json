@@ -455,7 +455,7 @@
     },
     "apps/desktop/src/main/services/native/nativeHelperPaths.ts": {
       "ade-ui/no-cross-app-relative-import": 2,
-      "ade-ui/no-missing-windows-hide": 3
+      "ade-ui/no-missing-windows-hide": 1
     },
     "apps/desktop/src/main/services/notch/notchHelper.ts": {
       "ade-ui/no-missing-windows-hide": 1
@@ -668,9 +668,6 @@
     "apps/desktop/src/main/services/updates/autoUpdateService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/updates/debBackgroundInstall.ts": {
-      "ade-ui/no-missing-windows-hide": 1
-    },
     "apps/desktop/src/main/services/updates/remoteUpdateInstall.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -740,9 +737,6 @@
     "apps/desktop/src/renderer/components/capture/CaptureFlyIn.tsx": {
       "ade-ui/no-fixed-overlay": 1,
       "ade-ui/no-raw-z-index": 1
-    },
-    "apps/desktop/src/renderer/components/chat/AgentChatMessageList.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
     },
     "apps/desktop/src/renderer/components/chat/BrowserLoginImportDialog.tsx": {
       "ade-ui/no-fixed-overlay": 2
@@ -912,9 +906,6 @@
     },
     "apps/desktop/src/renderer/components/settings/LinearAgentSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4
-    },
-    "apps/desktop/src/renderer/components/settings/LinearSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 7
     },
     "apps/desktop/src/renderer/components/settings/NewLaneSettingsSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1

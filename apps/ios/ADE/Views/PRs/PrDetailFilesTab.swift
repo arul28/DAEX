@@ -281,9 +281,16 @@ struct PrFlatDiffBody: View {
   let file: PrFile
   /// The visible width, so every band reaches the edge however short its line.
   @State private var viewportWidth: CGFloat = 0
+  /// Cached syntax-highlighted lines computed off the main thread so scrolling
+  /// and geometry updates never re-highlight synchronously on main.
+  @State private var highlightedByLineId: [String: AttributedString] = [:]
 
   private var language: FilesLanguage {
     FilesLanguage.detect(languageId: nil, filePath: file.filename)
+  }
+
+  private var highlightTaskId: String {
+    "\(file.filename)\u{0}\(workStableDigest(file.patch ?? ""))"
   }
 
   var body: some View {
@@ -292,15 +299,34 @@ struct PrFlatDiffBody: View {
         ADEFlatInlineNotice(message: "\(limit.title). \(limit.message)", tint: ADEColor.textMuted)
           .padding(16)
       } else {
+        let lines = PrDiffRenderingCache.shared.lines(for: patch)
+        let activeHighlights = PrDiffRenderingCache.shared.cachedHighlightedLines(for: patch, language: language)
+          ?? highlightedByLineId
         ScrollView(.horizontal, showsIndicators: false) {
           LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(PrDiffRenderingCache.shared.lines(for: patch)) { line in
-              diffLine(line)
+            ForEach(lines) { line in
+              diffLine(line, highlighted: activeHighlights[line.id])
             }
           }
           .padding(.vertical, 6)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+          if abs(viewportWidth - newWidth) > 0.5 {
+            viewportWidth = newWidth
+          }
+        }
+        .task(id: highlightTaskId) {
+          let detectedLanguage = language
+          if let cached = PrDiffRenderingCache.shared.cachedHighlightedLines(for: patch, language: detectedLanguage) {
+            highlightedByLineId = cached
+            return
+          }
+          let computed = await Task.detached(priority: .userInitiated) {
+            PrDiffRenderingCache.shared.highlightedLines(for: patch, language: detectedLanguage)
+          }.value
+          guard !Task.isCancelled else { return }
+          highlightedByLineId = computed
+        }
       }
     } else {
       ADEFlatInlineNotice(
@@ -312,7 +338,7 @@ struct PrFlatDiffBody: View {
   }
 
   @ViewBuilder
-  private func diffLine(_ line: PrDiffDisplayLine) -> some View {
+  private func diffLine(_ line: PrDiffDisplayLine, highlighted: AttributedString?) -> some View {
     HStack(alignment: .top, spacing: 6) {
       Text(line.oldLineNumber.map(String.init) ?? "")
         .frame(width: 30, alignment: .trailing)
@@ -326,7 +352,12 @@ struct PrFlatDiffBody: View {
         Text(verbatim: line.prefix)
           .foregroundStyle(tint(line.kind))
           .frame(width: 10)
-        Text(highlighted(line.text))
+        if let highlighted {
+          Text(highlighted)
+        } else {
+          Text(verbatim: line.text.isEmpty ? " " : line.text)
+            .foregroundStyle(ADEColor.textPrimary)
+        }
       }
     }
     .font(.adeMono(11.5))
@@ -336,13 +367,6 @@ struct PrFlatDiffBody: View {
     .padding(.vertical, 1.5)
     .frame(minWidth: viewportWidth, alignment: .leading)
     .background(background(line.kind))
-  }
-
-  /// The highlighter sets its own font; the diff keeps one size.
-  private func highlighted(_ text: String) -> AttributedString {
-    var attributed = SyntaxHighlighter.highlightedAttributedString(text.isEmpty ? " " : text, as: language)
-    attributed.font = .adeMono(11.5)
-    return attributed
   }
 
   private func background(_ kind: PrDiffDisplayLineKind) -> Color {

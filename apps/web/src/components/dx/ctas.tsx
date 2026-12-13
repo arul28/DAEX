@@ -37,7 +37,7 @@ const CLOUD_TONE = {
 } as const;
 
 /**
- * "Download free · macOS" (or Windows, Linux): opens the install dialog with
+ * "Download · macOS" (or Windows, Linux): opens the install dialog with
  * the real installers. A phone or tablet opens the phone dialog instead.
  */
 export function DownloadButton({ position, className, tone = "violet" }: { position: MarketingCtaPosition; className?: string; tone?: "violet" | "ink" }) {
@@ -54,7 +54,7 @@ export function DownloadButton({ position, className, tone = "violet" }: { posit
       className={cn("dx-btn", tone === "ink" ? "dx-btn-ink" : "dx-btn-violet", className)}
     >
       {phone === "android" ? <Smartphone className="h-[15px] w-[15px]" /> : <Mark className="h-[15px] w-[15px]" />}
-      {phone === "android" ? "Get the app" : "Download free"}
+      {phone === "android" ? "Get the app" : "Download"}
       {phone !== "android" && <span className="dx-btn-os">{phone === "ios" ? "iPhone" : PLATFORM_NAMES[platform]}</span>}
     </button>
   );
@@ -119,13 +119,33 @@ export function CloudSignupButton({
 
 const SITE_LINK = "https://daex.dev/";
 
-/**
- * The phone's hero actions (a phone cannot run the desktop app): iOS gets the
- * iPhone app + Open Web; Android gets Open Web + Cloud sign-up; both get the
- * site link to open later on a computer.
- */
-export function PhoneActions({ position, dark }: { position: MarketingCtaPosition; dark?: boolean }) {
-  const phone = usePhone();
+export function PhoneActions({ position, phone }: { position: MarketingCtaPosition; phone: "ios" | "android" }) {
+  if (phone === "android") {
+    return (
+      <>
+        <OpenWebButton position={position} tone="violet" className="max-sm:w-full" />
+        <CloudSignupButton position={position} tone="glass" label="Get a free cloud computer" className="max-sm:w-full" />
+      </>
+    );
+  }
+  return (
+    <>
+      <Link
+        to={LINKS.ios}
+        data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
+        data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
+        data-ade-analytics-position={position}
+        className="dx-btn dx-btn-violet max-sm:w-full"
+      >
+        <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
+      </Link>
+      <CloudSignupButton position={position} tone="glass" label="Free cloud computer" className="dx-glass-strong max-sm:w-full" />
+      <OpenWebButton position={position} tone="glass" className="max-sm:w-full" />
+    </>
+  );
+}
+
+export function DesktopLinkActions({ position }: { position: MarketingCtaPosition }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -137,40 +157,16 @@ export function PhoneActions({ position, dark }: { position: MarketingCtaPositio
     }
   };
   const mail = `mailto:?subject=${encodeURIComponent(`${BRAND.NAME} for my computer`)}&body=${encodeURIComponent(`Download ${BRAND.NAME}: ${SITE_LINK}`)}`;
-  const quiet = cn(
-    "inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-full px-3 text-[13.5px] font-medium transition-colors",
-    dark ? "bg-white/[0.06] text-white/80 ring-1 ring-white/[0.1] hover:bg-white/[0.1] hover:text-white" : "bg-black/[0.04] text-[color:var(--dx-ink-2)] ring-1 ring-black/[0.08] hover:text-[color:var(--dx-ink)]",
-  );
+  const quiet = "inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-full px-3 text-[13.5px] font-medium text-white/80 transition-colors hover:text-white";
   return (
-    <div className="flex w-full flex-col gap-2">
-      {phone === "android" ? (
-        <>
-          <OpenWebButton position={position} tone="violet" className="w-full" />
-          <CloudSignupButton position={position} tone={dark ? "glass" : "line"} label="Get a free cloud computer" className="w-full" />
-        </>
-      ) : (
-        <>
-          <Link
-            to={LINKS.ios}
-            data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
-            data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
-            data-ade-analytics-position={position}
-            className="dx-btn dx-btn-violet w-full"
-          >
-            <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
-          </Link>
-          <OpenWebButton position={position} tone={dark ? "glass" : "line"} className="w-full" />
-        </>
-      )}
-      <div className="mt-0.5 flex items-center justify-center gap-2.5">
-        <button type="button" onClick={copy} data-ade-analytics-cta={MARKETING_CTA_LABELS.COPY_DESKTOP_LINK} data-ade-analytics-position={position} className={quiet} aria-live="polite">
-          {copied ? <Check className="h-4 w-4 text-[color:var(--dx-live)]" /> : <Copy className="h-4 w-4" />}
-          {copied ? "Link copied" : "Copy desktop link"}
-        </button>
-        <a href={mail} data-ade-analytics-cta={MARKETING_CTA_LABELS.EMAIL_DESKTOP_LINK} data-ade-analytics-position={position} className={quiet}>
-          <Mail className="h-4 w-4" /> Email it to me
-        </a>
-      </div>
+    <div className="flex flex-wrap items-center justify-center gap-x-2.5">
+      <button type="button" onClick={copy} data-ade-analytics-cta={MARKETING_CTA_LABELS.COPY_DESKTOP_LINK} data-ade-analytics-position={position} className={quiet} aria-live="polite">
+        {copied ? <Check className="h-4 w-4 text-[color:var(--dx-live)]" /> : <Copy className="h-4 w-4" />}
+        {copied ? "Link copied" : "Copy desktop link"}
+      </button>
+      <a href={mail} data-ade-analytics-cta={MARKETING_CTA_LABELS.EMAIL_DESKTOP_LINK} data-ade-analytics-position={position} className={quiet}>
+        <Mail className="h-4 w-4" /> Email it to me
+      </a>
     </div>
   );
 }

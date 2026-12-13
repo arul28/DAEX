@@ -20,10 +20,12 @@ const compatCache = new Map<string, BuiltinShellCompat | null>();
 
 /** `shell-compat.json` candidates under a packaged `Resources` directory. */
 export function resourcesShellCompatCandidates(resourcesDir: string): string[] {
+  // Prefer the unpacked plain-file mirror before `app.asar` so Electron-as-node
+  // CLI invocations do not pay ~8-10 ms parsing the full 150 MB ASAR index.
   return [
-    path.join(resourcesDir, "app.asar", "dist", SHELL_COMPAT_FILENAME),
     path.join(resourcesDir, "app.asar.unpacked", "dist", SHELL_COMPAT_FILENAME),
     path.join(resourcesDir, "ade-cli", SHELL_COMPAT_FILENAME),
+    path.join(resourcesDir, "app.asar", "dist", SHELL_COMPAT_FILENAME),
   ];
 }
 

@@ -347,7 +347,7 @@ func workSponsoredAsk(
   let ask: @MainActor () async -> CloudSponsoredAdAnswer = {
     guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return .unavailable }
     // Apple's tracking prompt, once, before the first card; the card is asked for whatever the answer.
-    _ = await CloudSponsoredTracking.askOnce()
+    await store.askTrackingOnce()
     // Pricing v3: name the live or recently-held cloud iPhone so the request counts as its proof too.
     let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
     do {

@@ -52,6 +52,10 @@ type WorkStartSurfaceProps = {
   aboveComposer?: React.ReactNode;
   /** The draft sits in its host's flow, sized to its content (the project page's widgets layout). */
   inline?: boolean;
+  /** Whether this start surface owns keyboard/focus and active draft side effects. */
+  isTileActive?: boolean;
+  /** Whether this start surface is currently on screen (false while parked behind a chat). */
+  isTileVisible?: boolean;
 };
 
 export function WorkStartSurface({
@@ -76,6 +80,8 @@ export function WorkStartSurface({
   composerHandleRef,
   aboveComposer,
   inline = false,
+  isTileActive = true,
+  isTileVisible = isTileActive,
 }: WorkStartSurfaceProps) {
   const globallySelectedLaneId = useAppStore((s) => s.selectedLaneId);
   const projectBinding = useAppStore((s) => s.projectBinding);
@@ -248,6 +254,8 @@ export function WorkStartSurface({
           onDraftMachineChange={onDraftMachineChange}
           aboveComposer={aboveComposer}
           inlineDraftLayout={inline}
+          isTileActive={isTileActive}
+          isTileVisible={isTileVisible}
         />
       </div>
     </div>

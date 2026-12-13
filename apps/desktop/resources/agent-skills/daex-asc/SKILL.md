@@ -1,6 +1,6 @@
 ---
 name: daex-asc
-description: "Any App Store Connect task: TestFlight, App Store releases and review, builds, signing (certificates, profiles, bundle IDs), app creation, privacy declarations, metadata, screenshots, IAP/subscriptions, crashes, feedback, reviews, and CloudKit. Run every step through `daex asc …` with the account's key; connect with `daex integrations connect appstore`, never ask for a .p8 or Apple ID password in chat. Also how to compile and ship an iOS or Expo app when this computer is not a Mac."
+description: "App Store Connect: TestFlight, releases/review, builds, signing (certificates, profiles, bundle IDs), app creation, privacy declarations, metadata, screenshots, IAP/subscriptions, crashes, feedback, reviews, CloudKit. Compile/ship iOS or Expo without a Mac. Always use `daex asc` with account key. `daex integrations connect appstore`, never ask for .p8 or Apple ID password in chat."
 ---
 
 # DAEX App Store Connect
@@ -9,7 +9,10 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 Use `"$DAEX_CLI_PATH"` wherever this guide says `daex`. For a new build, start
 with `daex apple plan ship --ask --text`. Confirm the app, team and destination
-before an upload, submission or change to tester access.
+before an upload, submission or change to tester access. Tell the person in
+plain words what TestFlight needs: a paid Apple Developer account, the app in App Store Connect, a build upload (15–30 minutes to show
+up), and Apple's review (often about a day) before people outside their team
+can install it. Offer to walk them through each step, one at a time.
 
 ## Connecting & keys
 
@@ -113,7 +116,11 @@ the Account Holder in App Store Connect on the web.
 
 ## Archive and upload
 
-- `daex apple release --dry-run` checks local setup. Use
+- `daex apple release --dry-run` checks local setup and asks App Store Connect
+  (read-only) whether the bundle ID is registered and the app exists. "No app
+  with bundle ID … in App Store Connect" means: offer to create it (ask the
+  person first), then dry-run again. A `com.example.*` bundle ID is a starter
+  placeholder; ask the person for their own before releasing. Use
   `daex apple release --machine "<Mac>" --dry-run` on an enabled peer.
   Omit `--dry-run` to archive, sign and upload. On either Mac, `--export-only`
   skips the upload and `--team <issuer>` picks a team for just this command.

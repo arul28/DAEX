@@ -95,6 +95,12 @@ export type AppleIdTeamOption = {
   name: string;
 };
 
+/** The teams of an Apple ID sign-in not yet connected (issuer IDs compare case-insensitively). */
+export function appleIdTeamsLeft(teams: readonly AppleIdTeamOption[] | undefined, connectedIssuerIds: readonly string[]): AppleIdTeamOption[] {
+  const connected = new Set(connectedIssuerIds.map((id) => id.toLowerCase()));
+  return (teams ?? []).filter((team) => !connected.has(team.publicProviderId.toLowerCase()));
+}
+
 export type AppleIdPhoneOption = {
   id: number;
   number: string;
@@ -165,6 +171,13 @@ export type AppleIdSignInSnapshot = {
   suggestManualP8?: boolean;
   /** Updated status when `phase === "completed"`. */
   status?: AppStoreConnectStatus | null;
+  /**
+   * Completed, and still signed in to Apple until this time, so another of
+   * `teams` can be added without signing in again (`appleIdSelectTeam`).
+   */
+  addTeamUntil?: string | null;
+  /** Issuer IDs this sign-in already connected (lowercase). */
+  connectedTeamIds?: string[];
 };
 
 export type AppleIdSignInStartArgs = {

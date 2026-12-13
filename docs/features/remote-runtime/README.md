@@ -114,7 +114,8 @@ See also [internal architecture](internal-architecture.md) and
   `runtimeServiceBudgets.ts` (every start timeout in one file);
   `installLaunchdWatchdog.ts`; `windowsSupervisor.ts`.
 - `apps/ade-cli/src/services/runtime/` — `brainHeartbeat.ts`,
-  `brainWatchdogCheck.ts`, `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
+  `brainWatchdogCheck.ts`, `brainCleanIdleExit.ts` (the clean idle exit: gate,
+  exit codes, record, monitor), `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
   `awaitRuntimeServiceEndpoint.ts`, `machineUpdateAndRestart.ts`,
   `machineUpdateInFlight.ts`, `desktopAppUpdateBridge.ts`, `hostStallRecord.ts`.
 - `apps/ade-cli/src/services/projects/` — machine project registry, lazy
@@ -726,6 +727,60 @@ A kill leaves `event-loop-wedge.json`; the next start promotes it to
 launch agent's `ThrottleInterval` is 10 s so a restart onto a half-replaced app
 retries slowly. `brainFreshnessMonitor` restarts into new code when the installed
 runtime's hash changes and holds still.
+
+### Clean idle exit
+
+After the desktop app quits, a service brain with nothing to do and nobody who
+could reach it exits, so an idle machine pays 0 MB for DAEX
+(`brainCleanIdleExit.ts`). It arms on the desktop's explicit quit
+(`runtime/desktopQuitting`, never a window reload) whatever the client count
+then: the quitting app can still hold a probe socket that closes a moment
+later. It waits 8 s (`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects
+disarms it), then needs zero clients. The last client leaving wakes it at once;
+otherwise it looks again every 30 s while work holds it (5 min for a schedule).
+A confirmed setting that holds it (an account, a pairing, an automation, a
+scout) stops the polling until the next quit; one that could not be read is
+retried. Only the desktop app's own connection can arm
+it. Every condition fails closed (an unreadable one holds the brain):
+
+- started by this channel's launchd job, systemd unit or Windows supervisor
+  (`isRuntimeServiceMainProcess`); never embedded, app-owned, hand-run or on a
+  DAEX Cloud computer;
+- no desktop or remote client and no open connection; no cloud wake hold; no
+  update in flight;
+- not signed in to a DAEX account (the phone, the web app and the account's
+  other computers reach a signed-in machine); no paired phone or computer
+  (`sync-paired-devices.json`); no device on a sync host;
+- no enabled automation that runs here, no Linear rule or agent wanting events,
+  no scout, in any booted project, personal chats or the scouts scope;
+- idle activity (no turn, pending approval, terminal, CLI session, lane setup,
+  PR watch or recording; no MCP app run) and no scheduled wake (chat schedules,
+  automations, waits, chat webhooks, PR deadlines).
+
+The exit code is the contract with the supervisors. Only this exit is `0`, and
+launchd (`KeepAlive` = `{ SuccessfulExit: false }`), systemd
+(`Restart=always`, `RestartPreventExitStatus=0`, `SuccessExitStatus=75`), the
+Windows supervisor and the detached Linux supervisor leave the brain stopped on
+it. Every other orderly stop of a service brain (a stop signal, the `shutdown`
+request, a lost socket, a memory or freshness restart) exits `75` and is
+restarted as before; crashes restart on their own code. On the decision, before
+its teardown, the brain writes `<home>/runtime/brain-idle-exit.json` (its pid;
+if it cannot, it stays) and caps the teardown at 10 s
+(`BRAIN_CLEAN_IDLE_EXIT_FORCE_MS`); the next brain start deletes the record. The Windows and detached supervisors stop only on exit
+`0` with that record naming the pid that exited, so an older brain that exits
+`0` on a restart request still comes back. The macOS watchdog leaves a brain
+with that record stopped (`idle_exited`) and runs `launchctl kickstart` for any
+other stopped brain, since launchd no longer restarts an exit `0` itself.
+
+The next desktop launch (`installServiceBestEffort`), `daex` command
+(`repairMachineRuntimeServiceConnection`) or deeplink starts it again through
+`serve --install-service`, which kickstarts a loaded, stopped launchd job,
+starts the systemd unit, or starts a new Windows supervisor. A launch that lands
+inside the teardown finds a running brain that does not answer, named by the
+record: the installer waits for that pid (`awaitBrainCleanIdleExit`, 100 ms
+polls) instead of stopping and reloading it, then starts the next brain, and
+the desktop's repair loop reconnects with a 100, 200, then 300 ms backoff. Login starts it as
+before (`RunAtLoad`, the Run key), and it then stays up until the next quit.
 
 A slow brain is not a broken one: the brain binds `ade.sock` before starting
 sync; installers wait `RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS` (30 s, 15 s on

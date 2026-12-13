@@ -579,9 +579,14 @@ actor SyncConnectionRaceTextMailbox {
   func next() async throws -> String {
     if !buffered.isEmpty { return buffered.removeFirst() }
     if let terminalError { throw terminalError }
+    try Task.checkCancellation()
     let waiterId = UUID()
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
         waiters[waiterId] = continuation
       }
     } onCancel: {

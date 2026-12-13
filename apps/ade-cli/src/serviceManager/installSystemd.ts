@@ -3,12 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  awaitBrainCleanIdleExit,
+  BRAIN_CLEAN_IDLE_EXIT_CODE,
+  BRAIN_SUPERVISOR_RESTART_EXIT_CODE,
+} from "../services/runtime/brainCleanIdleExit";
+import {
   ADE_RUNTIME_SERVICE_NAME,
   type AdeServiceCommand,
   isPidAlive,
   processOutputRaw,
   readPidElapsedMs,
-  renderCommand,
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
   runtimeServiceMutationRefusal,
@@ -83,6 +87,11 @@ function escapeSystemdQuotedValue(value: string): string {
     .replace(/%/g, "%%");
 }
 
+function renderSystemdExecStart(command: AdeServiceCommand): string {
+  const argv = [command.command, ...command.args];
+  return argv.map((part) => `"${escapeSystemdQuotedValue(part)}"`).join(" ");
+}
+
 export function renderSystemdEnvironment(key: string, value: string): string {
   return `Environment="${key}=${escapeSystemdQuotedValue(value)}"`;
 }
@@ -97,6 +106,14 @@ export function renderSystemdEnvironment(key: string, value: string): string {
  * that cannot serve a read answers with EIO or ENOENT from the mount itself --
  * a failure the caller sees the same way whichever process reads it, so no
  * per-unit policy could change the outcome.
+ */
+/*
+ * `Restart=always` with `RestartPreventExitStatus=0`: systemd restarts the
+ * brain after any exit or signal except code 0, which only the clean idle exit
+ * uses (`brainCleanIdleExit.ts`); the next app launch or `daex` command starts
+ * the unit again. `SuccessExitStatus=75` keeps a `systemctl stop` of a brain
+ * that exits 75 (its code for every other orderly stop) from reading as failed.
+ * The same rule as launchd's `KeepAlive` = `{ SuccessfulExit: false }`.
  */
 export function renderSystemdUnit(command: AdeServiceCommand, options: { runtimeLogDir?: string } = {}): string {
   const envLines = Object.entries(command.env ?? {})
@@ -116,8 +133,10 @@ Description=${BRAND.NAME} runtime service
 
 [Service]
 Type=simple
-ExecStart=${renderCommand(command)}
+ExecStart=${renderSystemdExecStart(command)}
 Restart=always
+RestartPreventExitStatus=${BRAIN_CLEAN_IDLE_EXIT_CODE}
+SuccessExitStatus=${BRAIN_SUPERVISOR_RESTART_EXIT_CODE}
 RestartSec=2${outputLines}
 ${envLines}
 
@@ -322,6 +341,18 @@ export async function installSystemdService(
     });
   }
 
+  // A brain mid clean idle exit is waited for, first: it may still answer a
+  // probe for a moment, and must not be taken for a running service. Once it
+  // is gone the unit is inactive, and the start below brings the next brain up.
+  if (unitUnchanged && state?.active === true && await awaitBrainCleanIdleExit({
+    runtimeDir: runtimeLogDir,
+    pid: state.mainPid,
+    isAlive,
+    sleep,
+  })) {
+    state = getSystemdUnitState(run, unitName);
+  }
+
   // The unit is current and systemd already has a live, answering child.
   // Restarting it would only interrupt a working brain.
   if (!forceRestart && unitUnchanged && state?.active === true) {
@@ -440,15 +471,21 @@ export async function installSystemdService(
   }
   const lingerNote = ensureLinger(run);
   const oldPid = state?.mainPid ?? null;
-  const restart = run("systemctl", ["--user", "restart", unitName], { encoding: "utf8" });
-  if (restart.status !== 0) {
-    return {
-      ok: false,
-      serviceName: ADE_RUNTIME_SERVICE_NAME,
-      action: "install",
-      path: targetPath,
-      message: serviceManagerResultText(restart) || "systemctl restart failed.",
-    };
+  // An unchanged unit known to be stopped (a brain that made its clean idle
+  // exit) was just started by `enable --now`; restarting it would boot the
+  // brain twice. A changed definition is always restarted (something may have
+  // started the old one meanwhile), as is a running or unknown unit.
+  if (!(unitUnchanged && state?.active === false)) {
+    const restart = run("systemctl", ["--user", "restart", unitName], { encoding: "utf8" });
+    if (restart.status !== 0) {
+      return {
+        ok: false,
+        serviceName: ADE_RUNTIME_SERVICE_NAME,
+        action: "install",
+        path: targetPath,
+        message: serviceManagerResultText(restart) || "systemctl restart failed.",
+      };
+    }
   }
 
   // A fresh full budget: the young-brain wait above may have spent all of its

@@ -35,10 +35,9 @@
 .ade-amcp-dialog { --ade-mcp-generic-tile: color-mix(in srgb, var(--color-fg) 9%, transparent); }
 
 /* ── Hero ── */
-.ade-amcp-hero .ade-ig-hero-row { grid-template-columns: auto minmax(0, 1fr) minmax(260px, 360px); }
 .ade-amcp-hero .ade-ig-hero-tagline { max-width: 46ch; }
 
-/* App marks floating on the banner, between the name and the panel. */
+/* App marks floating on the banner, right of the name. */
 .ade-amcp-hero-art { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
 .ade-amcp-hero-orbit {
   position: absolute;
@@ -49,14 +48,14 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   opacity: 0.7;
 }
-.ade-amcp-hero-orbit[data-app="claude"] { right: calc(min(360px, 38%) + 150px); top: 22px; }
-.ade-amcp-hero-orbit[data-app="chatgpt"] { right: calc(min(360px, 38%) + 88px); top: 54px; opacity: 0.85; }
-.ade-amcp-hero-orbit[data-app="grok"] { right: calc(min(360px, 38%) + 160px); top: 104px; opacity: 0.6; }
-.ade-amcp-hero-orbit[data-app="cursor"] { right: calc(min(360px, 38%) + 60px); top: 126px; opacity: 0.55; }
-.ade-amcp-hero-orbit[data-app="claude-code"] { right: calc(min(360px, 38%) + 214px); top: 64px; opacity: 0.45; }
+.ade-amcp-hero-orbit[data-app="claude"] { right: 150px; top: 14px; }
+.ade-amcp-hero-orbit[data-app="chatgpt"] { right: 88px; top: 46px; opacity: 0.85; }
+.ade-amcp-hero-orbit[data-app="grok"] { right: 200px; top: 70px; opacity: 0.6; }
+.ade-amcp-hero-orbit[data-app="cursor"] { right: 36px; top: 96px; opacity: 0.55; }
+.ade-amcp-hero-orbit[data-app="claude-code"] { right: 260px; top: 30px; opacity: 0.45; }
 
-.ade-amcp-hero .ade-ig-hero-panel { gap: 8px; }
-.ade-amcp-hero-url { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.ade-amcp-hero .ade-ig-hero-panel { gap: 10px 16px; }
+.ade-amcp-hero-url { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 320px; }
 .ade-amcp-hero-url > code {
   flex: 1 1 auto;
   min-width: 0;
@@ -65,8 +64,8 @@
   user-select: all;
   opacity: 0.95;
 }
-/* The frame draws the switch in the panel; the server URL wants a little more room above it. */
-.ade-amcp-hero .ade-ig-hero-panel > .ade-ig-hero-toggle { margin-top: 4px; }
+/* The switch closes the bar's row. */
+.ade-amcp-hero .ade-ig-hero-panel > .ade-ig-hero-toggle { margin-left: auto; }
 
 /* ── Gallery ── */
 .ade-amcp-gallery {
@@ -305,11 +304,10 @@
 
 /* ── Narrow windows ── */
 /* Narrower than this, the marks would sit on the tagline. */
-@container integrationpage (max-width: 1190px) {
+@container integrationpage (max-width: 860px) {
   .ade-amcp-hero-art { display: none; }
 }
 @container integrationpage (max-width: 700px) {
-  .ade-amcp-hero .ade-ig-hero-row { grid-template-columns: auto minmax(0, 1fr); }
   .ade-amcp-row { grid-template-columns: auto minmax(0, 1fr); }
   .ade-amcp-row-side { grid-column: 2; flex-wrap: wrap; }
 }

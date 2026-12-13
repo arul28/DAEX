@@ -35,7 +35,7 @@ import {
 } from "./projectRegistryJournal";
 import { assertDevTestMachineMayOpenProject } from "../sync/devTestMachine";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { currentProjectAdeDir, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, currentProjectAdeDir, isRealDirectory, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
 export type ProjectId = string;
 
@@ -222,6 +222,16 @@ function ensureProjectAdeDir(rootPath: string): void {
  * stale a root's normalization can get when the disk under it changes.
  */
 const REGISTRY_READ_CACHE_MS = 5_000;
+
+/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
+/** Written once `importStrandedSiblingList` has run in a home. */
+const SIBLING_IMPORT_MARKER = "sibling-projects-imported.json";
+const SIBLING_HOME_NAMES = new Map<string, string>([
+  [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
+  [LEGACY_ADE_DIR_NAME, ADE_DIR_NAME],
+  [ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME],
+  [LEGACY_ADE_ALPHA_HOME_NAME, ADE_ALPHA_HOME_NAME],
+]);
 
 function cloneRegistryFile(file: ProjectRegistryFile): ProjectRegistryFile {
   return { version: 2, projects: file.projects.map((project) => ({ ...project })) };
@@ -472,6 +482,63 @@ export class ProjectRegistry {
   findByRootPath(rootPath: string): ProjectRecord | null {
     const normalized = normalizeRoot(rootPath);
     return this.list().find((record) => record.rootPath === normalized) ?? null;
+  }
+
+  /**
+   * Once per home: the projects in the list under this home's other name
+   * (`~/.ade` beside `~/.daex`, or the Alpha pair) that this list lacks, when
+   * both are real folders. A move that failed (Windows: a file open inside)
+   * left the person's list in one while a build since read and wrote the
+   * other. Records come over whole (name, account links, CTO) with their
+   * database records, and no project folder is touched, so one whose data is
+   * gone opens to the missing-data screen, not an empty project. A marker in
+   * this home makes it once: a project removed afterwards stays removed. The
+   * other list is only read. Returns how many projects came over.
+   */
+  importStrandedSiblingList(): number {
+    const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
+    if (!sibling) return 0;
+    const siblingDir = path.join(path.dirname(this.layout.adeDir), sibling);
+    if (!isRealDirectory(this.layout.adeDir) || !isRealDirectory(siblingDir)) return 0;
+    const marker = path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER);
+    if (fs.existsSync(marker)) return 0;
+    let parsed: { version?: unknown; projects?: unknown };
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as typeof parsed;
+    } catch (error) {
+      // No list there is the usual case; an unreadable one is worth knowing about.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        forwardLogToSentry("warn", "project_registry.sibling_list_unreadable", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+      }
+      return 0;
+    }
+    const candidates = (Array.isArray(parsed?.projects) ? parsed.projects : []).flatMap((value) => {
+      const stored = value && typeof value === "object" ? value as Record<string, unknown> : null;
+      const record = coerceRecord(value, {
+        catalogVisibility: stored?.catalogVisibility === "recent" || parsed.version === 1 ? "recent" : "system",
+        registrationSource: isProjectRegistrationSource(stored?.registrationSource) ? stored.registrationSource : "runtime-auto",
+      }, this.layout.adeDir);
+      return record ? [record] : [];
+    });
+    const imported = this.mutate("import_sibling_list", { from: siblingDir, candidates: candidates.length }, (file) => {
+      const fresh = candidates.filter((record) =>
+        !file.projects.some((known) => known.rootPath === record.rootPath || known.projectId === record.projectId));
+      return { file: fresh.length > 0 ? { ...file, projects: [...file.projects, ...fresh] } : null, result: fresh };
+    });
+    for (const record of imported) {
+      try {
+        fs.mkdirSync(path.dirname(this.databaseIdentityPath(record.projectId)), { recursive: true });
+        fs.copyFileSync(
+          path.join(siblingDir, "project-data", `${record.projectId}.json`),
+          this.databaseIdentityPath(record.projectId),
+          fs.constants.COPYFILE_EXCL,
+        );
+      } catch {
+        // No database record there (never opened), or this home has its own.
+      }
+    }
+    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length })}\n`);
+    return imported.length;
   }
 
   /**

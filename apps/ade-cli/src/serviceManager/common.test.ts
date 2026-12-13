@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeBrainIdleExitRecord } from "../services/runtime/brainCleanIdleExit";
 import {
   ADE_RUNTIME_SERVICE_NAME,
   buildWindowsProcessCommandLineQueryArgs,
@@ -1158,6 +1159,61 @@ describe("launchd service install", () => {
     expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
     // Fast kickstart -k path skips unload/bootstrap churn when the plist is unchanged.
     expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
+  });
+
+  // An app relaunched (or a `daex` command run) inside a brain's clean idle
+  // exit: the brain still runs but no longer answers. It is waited for, never
+  // stopped or reloaded, and the next brain starts the moment it is gone.
+  it("waits for a brain mid clean idle exit, then kickstarts the next one without stopping or reloading it", async () => {
+    const homeDir = makeTempHome("ade-launchd-idle-exit-race-");
+    const adeHome = path.join(homeDir, ".ade");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    fs.writeFileSync(servicePath, renderLaunchdPlist(serviceCommand, homeDir), "utf8");
+    writeBrainIdleExitRecord(path.join(adeHome, "runtime"), { pid: 1234, ts: Date.now(), reason: "clean_idle_exit" });
+
+    const launchctlCalls: string[][] = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number }> = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") launchctlCalls.push([...args]);
+      return baseSpawnSync(command, args, options);
+    };
+    // The dying brain finishes its teardown on the third look.
+    let looks = 0;
+    let exited = false;
+    const handoverPidAlive = (pid: number): boolean => {
+      if (pid !== 1234) return true;
+      if (exited) return false;
+      looks += 1;
+      if (looks < 3) return true;
+      exited = true;
+      registered.get(ADE_RUNTIME_SERVICE_NAME)!.state = "waiting";
+      return false;
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_HOME: adeHome },
+      currentPid: 9999,
+      parentPid: () => null,
+      // It may still answer for a moment (a connection accepted just before its
+      // listener closed); that must not read as "already running".
+      responsivenessProbe: () => true,
+      handoverPidAlive,
+      sleep: async () => {},
+      terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: handoverPidAlive },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(looks).toBe(3);
+    expect(killed.filter((entry) => entry.pid === 1234)).toEqual([]);
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)).toMatchObject({ state: "running" });
     expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
   });
 

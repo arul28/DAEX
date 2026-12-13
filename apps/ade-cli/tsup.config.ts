@@ -3,6 +3,7 @@ import type { Plugin } from "esbuild";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
 import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
 
@@ -36,6 +37,9 @@ const droidSdkOwnZod: Plugin = {
   },
 };
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+// Keep the generated tool pins inside each standalone CJS/SEA entry, but
+// avoid parsing the entire multi-platform table before a tool is requested.
+const toolPins = gzipSync(readFileSync(path.join(packageRoot, "src/services/tools/toolsManifest.generated.json"))).toString("base64");
 const cliNodeModules = path.join(packageRoot, "node_modules");
 const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8")) as { version?: string };
 const version = process.env.ADE_CLI_VERSION?.trim() || packageJson.version || "0.0.0";
@@ -60,6 +64,7 @@ export default defineConfig([
   {
     entry: {
       cli: "src/cliEntry.ts",
+      cliFast: "src/cliFastEntry.ts",
       brainStub: "src/brainStubEntry.ts",
       layerExec: "src/layerExecEntry.ts",
       watchdogCheck: "src/watchdogCheckEntry.ts",
@@ -127,6 +132,7 @@ export default defineConfig([
       options.define = {
         ...(options.define ?? {}),
         __ADE_VERSION__: JSON.stringify(version),
+        __ADE_TOOL_PINS_GZIP__: JSON.stringify(toolPins),
         __ADE_UNRELEASED_VERSION__: JSON.stringify(unreleasedVersion),
         __ADE_POSTHOG_PROJECT_TOKEN__: JSON.stringify(posthogProjectToken),
         __ADE_POSTHOG_HOST__: JSON.stringify(process.env.ADE_POSTHOG_HOST?.trim() ?? ""),

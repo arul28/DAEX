@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_IDLE_MINUTES, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
 import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice, normalizeCloudPhoneSlot } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
@@ -24,6 +25,8 @@ import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple
 import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
 import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
+import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
+import { lookupAscAppRecord, type AscAppRecordLookup } from "../../desktop/src/main/services/appStoreConnect/ascAppRecordLookup";
 
 /* ──────────────────────────────────────────────────────────────────────────
    `daex apple …` on the ADE Cloud iPhone (`ios@cloud`).
@@ -739,8 +742,8 @@ export function cloudPhoneAbilityLines(value: { abilities?: unknown; lacks?: unk
 const ENDED_WORDS: Readonly<Record<string, string>> = {
   stopped: "stopped",
   stop_at: "stopped: the credits ran out",
-  idle: "stopped by itself: no input for 5 minutes",
-  on_its_own: "stopped by itself (no input for 5 minutes, or its time limit)",
+  idle: `stopped by itself: no input for its idle time (${CLOUD_PHONE_IDLE_MINUTES} minutes, 5 on some phones)`,
+  on_its_own: `stopped by itself (no input for its idle time, or its time limit)`,
   time_limit: "stopped by itself: its time limit",
   gone: "ended",
 };
@@ -830,8 +833,8 @@ function recentLines(recent: unknown): string {
     const span = `${clock(use.startedAt)}${typeof use.endedAt === "number" ? ` to ${clock(use.endedAt).slice(11)}` : ""} UTC`;
     // The seconds its charge counts, as minutes down to the tenth; a server from before sends whole minutes only.
     const minutes = typeof use.seconds === "number" ? (use.seconds > 0 ? Math.max(0.1, Math.floor(use.seconds / 6) / 10) : 0) : use.minutes;
-    // A tester's phones name who ran them (the server sends `provider` to no one else).
-    const provider = use.provider === "nomac" ? " · NoMac" : use.provider === "revyl" ? " · Revyl" : "";
+    // A tester's phones say which kind ran them (the server sends `provider` to no one else); never a vendor's name.
+    const provider = use.provider === "nomac" ? " · kind A" : use.provider === "revyl" ? " · kind B" : "";
     return `  ${span} · ${minutes} min · ${how}${provider}`;
   });
   return `This period's phones (newest first; a phone counts until it stops, its last idle minutes too):\n${lines.join("\n")}\n`;
@@ -860,6 +863,16 @@ const CLOUD_EXPO_STRICT: Readonly<Record<string, StrictFlagSpec & { positional: 
   "expo-stop": { values: { "--lane": "lane", "--slot": "slot" }, booleans: { "--all": "all" }, positional: "none" },
 };
 
+/** `apple test --machine cloud`: a typo (`--onyl`) must stop here (exit 2), never run the whole suite on a paid phone. */
+const CLOUD_TEST_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
+  values: {
+    "--path": "path", "--scheme": "scheme", "--only": "only", "--lane": "lane", "--slot": "slot",
+    "--project-root": "projectRoot", "--root": "projectRoot",
+  },
+  booleans: { "--here": "here" },
+  positional: "none",
+};
+
 /** `apple release --machine cloud`: a signed App Store build sent to App Store Connect, with no Mac and no phone. */
 function releaseCall(tokens: readonly string[], root: () => string): Call {
   const { path: sub, ...rest } = parseCloudAppleReleaseFlags(tokens, {
@@ -886,6 +899,13 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
   // A release publishes: its own strict parser, so a typo never becomes an upload.
   if (verb === "release") return releaseCall(tokens, root);
   // `expo preview|status|stop` refuse a typo here too, as on a Mac (`--instal` ran before).
+  if (verb === "test" || verb === "tests") {
+    parseStrictFlags("apple test --machine cloud", tokens, CLOUD_TEST_STRICT, {
+      createUsageError: (message) => new CliUsageError(message),
+      positional: "none",
+      helpTopic: "apple",
+    });
+  }
   const expoSpec = Object.hasOwn(CLOUD_EXPO_STRICT, verb) ? CLOUD_EXPO_STRICT[verb]! : null;
   if (expoSpec) {
     parseStrictFlags(`expo ${verb === "expo" || verb === "expo-preview" ? "preview" : verb.replace(/^expo-/, "")} --machine cloud`, tokens, expoSpec, {
@@ -921,7 +941,7 @@ function textOf(call: Call, value: unknown): string {
       ? `build: ${asString(value.build.tool) ?? "build"} running ${Math.max(1, Math.round(Number(value.build.seconds ?? 0) / 60))} min${asString(value.build.line) ? ` · ${asString(value.build.line)}` : ""}${asString(value.build.logLink) ? `\n  full log (2 hours): ${asString(value.build.logLink)}` : ""}\n`
       : "";
     return value.access === "on"
-      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${usageTodayLine(value)}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}capabilities: ${Array.isArray(value.capabilities) ? value.capabilities.join(", ") : ""}\n${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
+      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${usageTodayLine(value)}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
       : `${BRAND.CLOUD_NAME} iPhone · ${asString(value.reason) ?? "not available"}\n`;
   }
   if (action === "screenshot") {
@@ -1041,7 +1061,16 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
     if (call.args.dryRun === true) {
       // Read here; nothing is built or sent to the cloud.
       const app = await detectAppleAppFact({ rootPath: releaseRoot, explicitSubpath: asString(call.args.path) }).catch(() => null);
+      const lookup = await cloudReleaseAppRecord({
+        ascStatus,
+        projectKeys,
+        releaseRoot,
+        bundleId: asString(call.args.bundleId) ?? app?.bundleIdentifier ?? null,
+      });
       const result = cloudReleaseDryRunResult({
+        appRecord: lookup,
+        expoAppleTeamId: readExpoAppleTeamId(app?.root ?? null),
+        expoTeamElsewhere: expoTeamSetElsewhere(app?.root ?? null),
         ascStatus,
         projectKeys,
         app,
@@ -1074,6 +1103,64 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   const failed = isRecord(value) && value.failed === true;
   if (!options.text) return { output: formatOutput(value, options, undefined), exitCode: failed ? 1 : 0 };
   return { output: `${textOf(call, value)}${filed ? `${filed}\n` : ""}`, exitCode: failed ? 1 : 0 };
+}
+
+/**
+ * Apple's read-only answer for the bundle ID a cloud release would upload:
+ * asked with the key the cloud signs with (the account default), read on
+ * this computer the way `daex asc` reads it. Null when it can't be asked
+ * (no valid bundle ID, or the team can't be confirmed; those lines say so).
+ */
+async function cloudReleaseAppRecord(input: {
+  ascStatus: unknown;
+  projectKeys: readonly string[];
+  releaseRoot: string;
+  bundleId: string | null;
+}): Promise<AscAppRecordLookup | null> {
+  if (!input.bundleId || !CLOUD_RELEASE_ARGS.bundleId.pattern.test(input.bundleId)) return null;
+  if (cloudReleaseTeamRefusal(input.ascStatus, input.projectKeys)) return null;
+  const teams = isRecord(input.ascStatus) && Array.isArray(input.ascStatus.teams) ? input.ascStatus.teams as Array<Record<string, unknown>> : [];
+  const defaultTeam = teams.find((team) => team.isDefault === true) ?? teams[0];
+  const keyId = typeof defaultTeam?.keyId === "string" && defaultTeam.keyId.trim() ? defaultTeam.keyId.trim() : null;
+  let here: ReturnType<typeof import("./cliAsc").readAscCredentialForCheck>;
+  try {
+    // Loaded here: the key reader pulls in the account stores, which nothing else in this module needs.
+    const { readAscCredentialForCheck } = await import("./cliAsc");
+    here = readAscCredentialForCheck({ teamSelector: keyId, projectRoot: input.releaseRoot });
+  } catch {
+    return { state: "unchecked", reason: "this computer couldn't read the App Store Connect key", keyRefused: false };
+  }
+  if (here.state !== "ready") {
+    return { state: "unchecked", reason: "the App Store Connect key isn't readable on this computer", keyRefused: false };
+  }
+  // The cloud signs with the account's key: one saved on this computer only never reaches it.
+  if (here.storage !== "account") {
+    return { state: "unchecked", reason: `the App Store Connect key is saved on this computer only, and ${BRAND.CLOUD_NAME} uses your account's key`, keyRefused: false };
+  }
+  return await lookupAscAppRecord(here.credential, input.bundleId);
+}
+
+/** An Expo app whose team comes from somewhere app.json can't show: app.config.* or a committed ios/ project. */
+function expoTeamSetElsewhere(appRoot: string | null): boolean {
+  if (!appRoot) return false;
+  if (["app.config.js", "app.config.ts", "app.config.mjs", "app.config.cjs"].some((name) => fs.existsSync(path.join(appRoot, name)))) return true;
+  try {
+    return fs.readdirSync(path.join(appRoot, "ios")).some((name) => name.endsWith(".xcodeproj") || name.endsWith(".xcworkspace"));
+  } catch {
+    return false;
+  }
+}
+
+/** An Expo app's `expo.ios.appleTeamId` (or `ios.appleTeamId`) from its app.json, else null. */
+function readExpoAppleTeamId(appRoot: string | null): string | null {
+  if (!appRoot) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(appRoot, "app.json"), "utf8")) as { expo?: { ios?: { appleTeamId?: unknown } }; ios?: { appleTeamId?: unknown } };
+    const team = raw?.expo?.ios?.appleTeamId ?? raw?.ios?.appleTeamId;
+    return typeof team === "string" && team.trim() ? team.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The brain's `app_store_connect.getStatus` (teams, default and project bindings; never the key). */

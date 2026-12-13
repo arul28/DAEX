@@ -2585,8 +2585,8 @@ private struct WorkNewChatComposerBar: View {
           canCompose: !busy,
           attachmentsAvailable: attachmentsAvailable,
           onDictate: startDictation,
-          draftsAvailable: syncService.canInvokeRemoteAction("chat.listDrafts"),
-          scheduleAvailable: syncService.canInvokeRemoteAction("chat.createDraft"),
+          draftsAvailable: syncService.canInvokeRemoteAction("chat.listDrafts", targetProjectId: draftScopeProjectId),
+          scheduleAvailable: syncService.canInvokeRemoteAction("chat.createDraft", targetProjectId: draftScopeProjectId),
           scope: WorkDraftScope(
             projectId: draftScopeProjectId,
             projectRootPath: draftScopeProjectRootPath

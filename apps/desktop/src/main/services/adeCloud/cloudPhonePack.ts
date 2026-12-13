@@ -39,9 +39,9 @@ function cloudPhoneSkipsPath(relative: string): boolean {
 }
 
 
-function run(command: string, args: string[], options: { cwd: string; input?: Buffer }): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+function run(command: string, args: string[], options: { cwd: string; input?: Buffer; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: options.cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd: options.cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], ...(options.env ? { env: options.env } : {}) });
     const out: Buffer[] = [];
     let err = "";
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
@@ -130,13 +130,34 @@ type ProjectFiles = {
  * way, under its path, and each passes the same filter (a folder whole would
  * carry its keys).
  */
-async function projectFiles(root: string, prefix = "", into: ProjectFiles = { files: [], stats: new Map(), lf: new Set(), modes: new Map() }): Promise<ProjectFiles> {
+async function projectFiles(
+  root: string,
+  prefix = "",
+  into: ProjectFiles = { files: [], stats: new Map(), lf: new Set(), modes: new Map() },
+  scratchGitDir: string | null = null,
+): Promise<ProjectFiles> {
   const cwd = prefix ? path.join(root, prefix) : root;
+  const git = scratchGitDir ? ["--git-dir", scratchGitDir, "--work-tree", cwd] : [];
   const [listed, staged, autocrlf] = await Promise.all([
-    run("git", ["ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd }),
-    run("git", ["ls-files", "-s", "-z"], { cwd }),
+    // In English, so "not a git repository" reads the same on a localized Git.
+    run("git", [...git, "ls-files", "--eol", "-co", "--exclude-standard", "-z"], { cwd, env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" } }),
+    run("git", [...git, "ls-files", "-s", "-z"], { cwd }),
     normalizesOnAdd(cwd),
   ]);
+  // A person's own app folder with no repository (`daex expo init` outside
+  // one, a copied folder): listed by git through a throwaway, empty git
+  // folder, so its `.gitignore` holds as in a repository and a repository
+  // inside it is never sent.
+  if (listed.code !== 0 && !prefix && !scratchGitDir && /not a git repository/i.test(listed.stderr)) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-list-"));
+    try {
+      const made = await run("git", ["init", "-q", "--bare", scratch], { cwd: root });
+      if (made.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${made.stderr.trim() || "git failed"}.`, "pack_failed");
+      return await projectFiles(root, "", into, scratch);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
   if (listed.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${listed.stderr.trim() || "git failed"}.`, "pack_failed");
   // `<mode> <object> <stage>\t<path>`: only the modes a Windows checkout can't show (an executable, a symlink).
   for (const line of staged.stdout.toString("utf8").split("\0")) {
@@ -156,12 +177,17 @@ async function projectFiles(root: string, prefix = "", into: ProjectFiles = { fi
       continue; // Tracked but deleted here.
     }
     if (!stat.isDirectory()) {
+      // Not in a repository, a symbolic link is never sent: it could name a file outside the folder.
+      if (scratchGitDir && stat.isSymbolicLink()) continue;
       into.files.push(relative);
       into.stats.set(relative, { size: stat.size, mtimeMs: stat.mtimeMs });
       if (stat.isFile() && checkedOutWithCrlf(index, worktree, attr.trim(), autocrlf)) into.lf.add(relative);
+      // No index to read an executable bit from: the file's own (none on Windows).
+      if (scratchGitDir && process.platform !== "win32" && stat.isFile() && (stat.mode & 0o111) !== 0) into.modes.set(relative, "100755");
     }
     // A submodule that is checked out; one that isn't has no files to send.
-    else if (fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
+    // Outside a repository, a repository inside the folder is someone else's: not sent.
+    else if (!scratchGitDir && fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
   }
   return into;
 }

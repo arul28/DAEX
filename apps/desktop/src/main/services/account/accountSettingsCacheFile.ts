@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
+const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
 /**
  * The on-disk name of the settings cache's row map.
  *
@@ -31,6 +32,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Active signed-in account owner in the current process (`undefined` when not
+ * wired, e.g. standalone unit tests; `null` when signed out; string userId when
+ * signed in). Prevents readers that omit `accountUserId` from leaking a prior
+ * account's `account-settings.json` after sign-out or account switch.
+ */
+let activeAccountSettingsCacheOwner: string | null | undefined = undefined;
+
+function readPersistedAccountSettingsOwner(adeHome: string): string | null | undefined {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(adeHome, ACCOUNT_SETTINGS_OWNER_FILE), "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || !("accountUserId" in parsed)) return undefined;
+    return typeof parsed.accountUserId === "string" && parsed.accountUserId.trim()
+      ? parsed.accountUserId.trim()
+      : null;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setActiveAccountSettingsCacheOwner(
+  accountUserId: string | null | undefined,
+  adeHome?: string | null,
+): void {
+  const normalized = accountUserId === undefined
+    ? undefined
+    : (typeof accountUserId === "string" && accountUserId.trim() ? accountUserId.trim() : null);
+  activeAccountSettingsCacheOwner = normalized;
+  if (adeHome && normalized !== undefined) {
+    try {
+      const target = path.join(adeHome, ACCOUNT_SETTINGS_OWNER_FILE);
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.mkdirSync(adeHome, { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, accountUserId: normalized }), { mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch {
+      // Best-effort cross-process marker; in-process isolation remains active.
+    }
+  }
+}
+
+/**
  * Every cached row, or `null` when this machine cannot answer.
  *
  * WHY the null: an unreadable or unparsable cache is *not* "this account has
@@ -38,12 +86,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * would erase it the first time the file was mid-write, unreadable, or written
  * by a newer shape.
  */
-export function readAccountSettingsCacheRows(adeHome: string, accountUserId?: string): Record<string, unknown> | null {
+export function readAccountSettingsCacheRows(adeHome: string, accountUserId?: string | null): Record<string, unknown> | null {
   return readAccountSettingsCache(adeHome, accountUserId)?.rows ?? null;
 }
 
 /** The cached rows and the account they belong to, or `null` when this machine cannot answer (see `readAccountSettingsCacheRows`). */
-export function readAccountSettingsCache(adeHome: string, accountUserId?: string): { accountUserId: string | null; rows: Record<string, unknown> } | null {
+export function readAccountSettingsCache(adeHome: string, accountUserId?: string | null): { accountUserId: string | null; rows: Record<string, unknown> } | null {
   let raw: string;
   try {
     raw = fs.readFileSync(path.join(adeHome, ACCOUNT_SETTINGS_CACHE_FILE), "utf8");
@@ -56,10 +104,26 @@ export function readAccountSettingsCache(adeHome: string, accountUserId?: string
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || (accountUserId !== undefined && parsed.accountUserId !== accountUserId)) return null;
+  if (!isRecord(parsed)) return null;
+  const cachedOwner = typeof parsed.accountUserId === "string" && parsed.accountUserId.trim()
+    ? parsed.accountUserId.trim()
+    : null;
+  const expectedOwner = accountUserId !== undefined
+    ? accountUserId
+    : (activeAccountSettingsCacheOwner !== undefined
+      ? activeAccountSettingsCacheOwner
+      : readPersistedAccountSettingsOwner(adeHome));
+  if (expectedOwner !== undefined) {
+    if (expectedOwner === null) {
+      // Signed out: never serve settings owned by a signed-in account.
+      if (cachedOwner !== null) return null;
+    } else if (cachedOwner !== expectedOwner) {
+      return null;
+    }
+  }
   const rows = parsed[ACCOUNT_SETTINGS_ROWS_FIELD];
   if (!isRecord(rows)) return null;
-  return { accountUserId: typeof parsed.accountUserId === "string" ? parsed.accountUserId : null, rows };
+  return { accountUserId: cachedOwner, rows };
 }
 
 /** One setting's value out of the rows, or `undefined` when there is no such row. */

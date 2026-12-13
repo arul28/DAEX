@@ -25,7 +25,7 @@ final class SSHCredentialStore {
     guard let access = SecAccessControlCreateWithFlags(
       nil,
       kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-      .biometryCurrentSet,
+      .userPresence,
       &accessError
     ) else {
       if let accessError {

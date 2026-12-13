@@ -89,7 +89,7 @@ export type CopilotSdkPooled = {
   send(chatId: string, prompt: string, attachments?: CopilotSdkAttachment[], mode?: "enqueue" | "immediate", agentMode?: CopilotSdkAgentMode, displayPrompt?: string): Promise<unknown>;
   listCommands(chatId: string): Promise<CopilotSlashCommandInfo[]>;
   invokeCommand(chatId: string, name: string, input?: string): Promise<CopilotSlashCommandResult>;
-  setModel(chatId: string, model: string, reasoningEffort?: string | null, options?: { contextTier?: AgentChatCopilotContextTier; autoTier?: AgentChatCopilotAutoTier | null }): Promise<void>;
+  setModel(chatId: string, model: string, reasoningEffort?: string | null, options?: { contextTier?: AgentChatCopilotContextTier; autoTier?: AgentChatCopilotAutoTier | null; compactionDecision?: "compact" }): Promise<{ needsConfirmation: boolean }>;
   /** A Fusion tier goes through `setFusionTier`, Intelligence through `setAutoTier`. */
   setAutoTier(chatId: string, autoTier: AgentChatCopilotAutoTier | null): Promise<{ status: "unchanged" | "pending"; [key: string]: unknown }>;
   setPermissionMode(chatId: string, permissionMode: string): Promise<{ mode: string; error?: string | null }>;
@@ -206,7 +206,10 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     request: <T>(type: CopilotSdkWorkerRequest["type"], payload?: unknown) => {
       const requestId = randomUUID();
       return new Promise<T>((resolve, reject) => {
-        const timeoutMs = COPILOT_RPC_TIMEOUT_MS[type];
+        // An approved conversion can run a full summarization request.
+        const converting = type === "set_model" && payload && typeof payload === "object"
+          && "compactionDecision" in payload && payload.compactionDecision === "compact";
+        const timeoutMs = converting ? 180_000 : COPILOT_RPC_TIMEOUT_MS[type];
         const waiter: Waiter = { resolve: (value) => resolve(value as T), reject, type };
         if (timeoutMs != null) {
           waiter.timer = setTimeout(() => {
@@ -236,7 +239,7 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     send: (chatId, prompt, attachments, mode, agentMode, displayPrompt) => pooled.request("send", { chatId, prompt, attachments, mode, agentMode, displayPrompt }),
     listCommands: async (chatId) => (await pooled.request<{ commands?: CopilotSlashCommandInfo[] }>("commands", { chatId }))?.commands ?? [],
     invokeCommand: (chatId, name, input) => pooled.request("command", { chatId, name, ...(input ? { input } : {}) }),
-    setModel: async (chatId, model, reasoningEffort, options = {}) => { await pooled.request("set_model", { chatId, model, reasoningEffort, ...options }); },
+    setModel: async (chatId, model, reasoningEffort, options = {}) => pooled.request("set_model", { chatId, model, reasoningEffort, ...options }),
     setAutoTier: (chatId, autoTier) => pooled.request("set_auto_tier", { chatId, autoTier }),
     setPermissionMode: (chatId, permissionMode) => pooled.request("set_permission_mode", { chatId, permissionMode }),
     forkSession: async (chatId, sessionId, options = {}) => pooled.request("fork_session", { chatId, sessionId, ...options }),

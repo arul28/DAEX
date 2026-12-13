@@ -205,13 +205,15 @@ func prPatchMetrics(for patch: String) -> (lineCount: Int, byteCount: Int) {
   return (lineCount, patch.utf8.count)
 }
 
-final class PrDiffRenderingCache {
+final class PrDiffRenderingCache: @unchecked Sendable {
   static let shared = PrDiffRenderingCache()
 
   private let linesCache = NSCache<NSString, PrDiffLinesBox>()
+  private let highlightedCache = NSCache<NSString, PrDiffHighlightedBox>()
 
   private init() {
     linesCache.countLimit = 24
+    highlightedCache.countLimit = 24
   }
 
   func lines(for patch: String) -> [PrDiffDisplayLine] {
@@ -223,12 +225,44 @@ final class PrDiffRenderingCache {
     linesCache.setObject(PrDiffLinesBox(value: parsed), forKey: patch as NSString)
     return parsed
   }
+
+  func cachedHighlightedLines(for patch: String, language: FilesLanguage) -> [String: AttributedString]? {
+    highlightedCache.object(forKey: highlightKey(patch: patch, language: language))?.value
+  }
+
+  func highlightedLines(for patch: String, language: FilesLanguage) -> [String: AttributedString] {
+    let key = highlightKey(patch: patch, language: language)
+    if let cached = highlightedCache.object(forKey: key)?.value {
+      return cached
+    }
+    let parsed = lines(for: patch)
+    var highlighted: [String: AttributedString] = Dictionary(minimumCapacity: parsed.count)
+    for line in parsed where line.kind != .hunk && line.kind != .note {
+      var attributed = SyntaxHighlighter.highlightedAttributedString(line.text.isEmpty ? " " : line.text, as: language)
+      attributed.font = .adeMono(11.5)
+      highlighted[line.id] = attributed
+    }
+    highlightedCache.setObject(PrDiffHighlightedBox(value: highlighted), forKey: key)
+    return highlighted
+  }
+
+  private func highlightKey(patch: String, language: FilesLanguage) -> NSString {
+    "\(language.rawValue)\u{0}\(patch)" as NSString
+  }
 }
 
 private final class PrDiffLinesBox: NSObject {
   let value: [PrDiffDisplayLine]
 
   init(value: [PrDiffDisplayLine]) {
+    self.value = value
+  }
+}
+
+private final class PrDiffHighlightedBox: NSObject {
+  let value: [String: AttributedString]
+
+  init(value: [String: AttributedString]) {
     self.value = value
   }
 }

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -6,6 +7,11 @@ import {
   normalizeAppStoreConnectProjectKey,
 } from "../../desktop/src/shared/appStoreConnect";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
+import {
+  APP_STORE_CONNECT_ACTIVITY_FILE,
+  APP_STORE_CONNECT_ACTIVITY_KEEP,
+  classifyAscActivity,
+} from "../../desktop/src/shared/appStoreConnectOverview";
 import { normalizeLocalProjectKey } from "../../desktop/src/shared/whereScope";
 import { BRAND } from "../../desktop/src/shared/brand";
 import {
@@ -179,6 +185,17 @@ export function resolveAscProjectKeys(options: {
   return { projectRoot: explicitRoot ?? gitTopLevel, keys };
 }
 
+/**
+ * The App Store Connect key on this computer for `teamSelector` (a team
+ * name, key ID or issuer), else this project's bound team, else the default:
+ * the same key `daex asc` would use. For read-only checks (a release dry run).
+ */
+export function readAscCredentialForCheck(options: { teamSelector: string | null; projectRoot: string | null }): AppStoreConnectCredentialHere {
+  const stores = getMachineAccountStores(QUIET_LOGGER);
+  const project = resolveAscProjectKeys({ cwd: process.cwd(), projectRoot: options.projectRoot, accountUserId: stores.accountUserId() ?? null });
+  return readCredentialHere({ teamSelector: options.teamSelector, projectKeys: project.keys, stores });
+}
+
 function readCredentialHere(options: {
   teamSelector: string | null;
   projectKeys: readonly string[];
@@ -206,6 +223,34 @@ const NOT_CONNECTED = [
   "  daex integrations connect appstore --reason \"<why you need it>\"",
   `Or connect it in ${BRAND.NAME} Settings › Integrations › App Store Connect.`,
 ].join("\n");
+
+/**
+ * One line in this computer's App Store Connect activity file for a command
+ * that shipped something (an upload, a TestFlight send, a review submission,
+ * a release), so Settings › App Store Connect can show what agents did.
+ * Only what kind of thing, the `--app` the agent named and the team's issuer
+ * ID (not a secret): never a path, a key or other arguments. Best effort: a failed write never fails the run.
+ */
+function recordAscActivity(args: readonly string[], issuerId: string): void {
+  const activity = classifyAscActivity(args);
+  if (!activity) return;
+  try {
+    const dir = resolveMachineAdeLayout().adeDir;
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, APP_STORE_CONNECT_ACTIVITY_FILE);
+    const line = `${JSON.stringify({ at: new Date().toISOString(), ...activity, team: issuerId.toLowerCase() })}\n`;
+    fs.appendFileSync(file, line, { mode: 0o600 });
+    // Keep it small without ever rewriting it: past the cap the file is renamed
+    // to `.1` (replacing the older one) and a new one starts. A rename never
+    // loses a line another `daex asc` is appending, and the page reads both.
+    const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length;
+    if (lines >= APP_STORE_CONNECT_ACTIVITY_KEEP) fs.renameSync(file, `${file}.1`);
+  } catch (error) {
+    // The run already succeeded; the home simply misses this line. One quiet
+    // stderr line, never the arguments.
+    warnToStderr("app_store_connect.activity_write_failed", { message: error instanceof Error ? error.message : String(error) });
+  }
+}
 
 function signalExitCode(signal: NodeJS.Signals | null): number {
   return 128 + (signal ? os.constants.signals[signal] ?? 1 : 1);
@@ -353,6 +398,7 @@ export async function runAscCli(
       return await runChild(env);
     }, warnToStderr);
     normalExit = true;
+    if (result.exitCode === 0 && here?.state === "ready") recordAscActivity(forwardedArgs, here.credential.issuerId);
     return result;
   } finally {
     try {

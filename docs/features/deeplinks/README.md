@@ -75,7 +75,7 @@ Lane, session, commit and artifact links also carry a portable **envelope**
   (`linkOwnershipForMatches`) and `services/projects/localLinkOwnership.ts` —
   where a `daex link session` link opens.
 - `apps/web/src/app/pages/OpenPage.tsx`, `apps/web/api/open.ts` (OG rewrite),
-  `apps/web/vercel.json`, `apps/web/api/device.ts`.
+  `apps/web/worker/index.ts`, `apps/web/api/device.ts`.
 - iOS: `App/DeepLinkRouter.swift`, `Views/Lanes/LaneDeeplinkHelpers.swift`
   (minting), `Views/Deeplinks/SendToMacCard.swift`,
   `Services/DeviceSignInApproval.swift`, `Views/Account/DeviceSignInApprovalSheet.swift`;
@@ -166,7 +166,9 @@ choice opens after 1.5 s with Change and Open now. While choices show, the page
 frames the web client's `/link-status` for up to 4 s (only an
 `ade-link-status` message from that origin counts) and orders the choices by
 whether the account has a computer online. `apps/web/api/open.ts` rewrites title
-and OG tags for unfurlers.
+and OG tags for unfurlers in the empty `/spa.html` shell read from the Worker’s
+Static Assets binding. Shared links keep the `https://ade-app.dev/open` origin
+and the default DAEX preview image.
 
 ## Portable envelopes and the resolution ladder
 

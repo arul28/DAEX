@@ -24,6 +24,7 @@ import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APP_STORE_CONNECT_ACTIVITY_FILE } from "../../../shared/appStoreConnectOverview";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../shared/laneGitHubIssue";
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
@@ -423,7 +424,7 @@ import { listIntegrationConnections, requestIntegrationConnect } from "../integr
 import { createMcpRegistryService } from "../mcp/mcpRegistryService";
 import { scanProviderMcpConfigs } from "../mcp/mcpProviderConfigScan";
 import { listMcpRegistry, mcpRegistryVaultFromStore, requestMcpServer, requestMcpServerRemoval, type McpServerRequestDeps } from "../mcp/mcpServerRequest";
-import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
 import { isClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
@@ -5265,6 +5266,8 @@ export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppSto
         : null),
       accountUserId: readAccountUserId,
       device: () => cloudMachineStore(),
+      // `daex asc` on this computer appends what it shipped here (cliAsc.ts).
+      activityFile: () => path.join(resolveMachineAdeLayout().adeDir, APP_STORE_CONNECT_ACTIVITY_FILE),
       logger: runtime.logger,
       record: (action, outcome) => captureAppStoreConnectAnalytics({
         analytics: runtime.productAnalyticsService,
@@ -5290,6 +5293,7 @@ function projectAppStoreConnectServiceFor(runtime: AccountDomainRuntime): Opaque
     appleIdSelectTeam: _selectTeam,
     appleIdConfirmCreate: _confirmCreate,
     appleIdCancel: _cancel,
+    appleIdWarmSession: _warm,
     ...projectActions
   } = appStoreConnectServiceFor(runtime);
   return toService(projectActions);
@@ -6661,11 +6665,12 @@ function savedChatReads(credentials: CloudAccessDeps): {
  */
 const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
-/** After the brain builds the domain: soon, then again for an account still loading its sign-in. */
+/** After the brain's first action call: soon, then again for an account still loading its sign-in. */
 const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
 const composioStartupWarmScheduled = new Set<string>();
 
-function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+/** The account client and cache warm-up the Composio domain and its startup warm-up share. */
+function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const client = createComposioAccountClient({
@@ -6697,15 +6702,30 @@ function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueSe
         });
     }
   };
-  // A chat attaches the connected-apps bridge only when this cache already
-  // names an app, and the cache otherwise fills only on a bridge call or a
-  // Settings read: a computer nobody opened Settings on (a DAEX Cloud
-  // computer) never got one. Warmed shortly after the brain builds this,
-  // once per computer, and again for an account still loading its sign-in.
-  if (!composioStartupWarmScheduled.has(layout.adeDir)) {
-    composioStartupWarmScheduled.add(layout.adeDir);
-    for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
-  }
+  return { layout, client, warmActiveCache };
+}
+
+/**
+ * A chat attaches the connected-apps bridge only when this cache already
+ * names an app, and the cache otherwise fills only on a bridge call or a
+ * Settings read: a computer nobody opened Settings on (a DAEX Cloud computer)
+ * never got one. Warmed shortly after the brain's first action call, once per
+ * computer, and again for an account still loading its sign-in. Called on
+ * every `getAdeActionDomainServices` as well as by the domain's builder: a
+ * project's domains are built lazily, and a computer may never read this one.
+ */
+function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+  // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
+  const adeDir = resolveMachineAdeDir();
+  if (composioStartupWarmScheduled.has(adeDir)) return;
+  composioStartupWarmScheduled.add(adeDir);
+  const { warmActiveCache } = composioAccountParts(runtime);
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+}
+
+function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+  scheduleComposioStartupWarm(runtime);
+  const { layout, client, warmActiveCache } = composioAccountParts(runtime);
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,
@@ -6997,6 +7017,18 @@ function buildIosSimulatorDomainService(
               : runtime.agentChatService
                 ? (input) => runtime.agentChatService!.requestChatInput(input)
                 : undefined,
+            // A pick made after the agent moved on is told to it, in DAEX's words.
+            tellAgent: cloudApprovals?.tellAgent
+              ?? (runtime.agentChatService
+                ? async (chatSessionId: string, text: string) => {
+                    await runtime.agentChatService!.messageSession({
+                      sessionId: chatSessionId,
+                      kind: "wake",
+                      text,
+                      metadata: { hostContinuation: { reason: "card_answer" } },
+                    });
+                  }
+                : undefined),
           }
         : null,
       getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
@@ -7034,6 +7066,16 @@ function buildIosSimulatorDomainService(
       resolveLaneRoot: async (laneId) => {
         const lane = await resolveLane(runtime, laneId).catch(() => null);
         return lane?.worktreePath?.trim() || null;
+      },
+      resolvePrimaryLaneId: async () => {
+        try {
+          const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
+          return lanes.find((lane) => lane.laneType === "primary")?.id ?? null;
+        } catch (error) {
+          // The plan stays laneless (no phone or install-link routes); say why in the log.
+          runtime.logger.warn("apple_plan.primary_lane_unresolved", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }
       },
       listAccountMachines: async () => {
         if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
@@ -7080,44 +7122,80 @@ function buildIosSimulatorDomainService(
   };
 }
 
+type DomainServiceBuilder = () => OpaqueService | null | undefined;
+
+/**
+ * Each domain is built the first time it is read, then kept on the returned
+ * object. Every action call asks for this map and reads one or two domains,
+ * and building all of them (about 70, some copying a whole service object)
+ * cost about 30 ms a call on a DAEX Cloud computer: a phone or window that
+ * reconnects after a wake asks for each chat's summary at once, and the
+ * builds alone held the brain's main thread for over a second. A domain whose
+ * builder throws now fails only the calls that read it. `Object.keys` builds
+ * nothing; reading every value (`Object.values`, a spread) builds them all.
+ */
+function lazyDomainServices(
+  builders: Partial<Record<AdeActionDomain, DomainServiceBuilder>>,
+): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
+  const services: Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> = {};
+  for (const [domain, build] of Object.entries(builders) as Array<[AdeActionDomain, DomainServiceBuilder]>) {
+    Object.defineProperty(services, domain, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const value = build();
+        Object.defineProperty(services, domain, { value, enumerable: true, configurable: true, writable: true });
+        return value;
+      },
+    });
+  }
+  return services;
+}
+
 export function getAdeActionDomainServices(
   runtime: AdeRuntime,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
+  // The two domain builds with a side effect every call relied on while every
+  // domain was built eagerly: run them here so a lazy domain never skips them.
+  scheduleComposioStartupWarm(runtime);
+  registerCloudPhoneCapRuntime(runtime);
   const automationsEnabled = areAutomationsEnabledForPackagedState(Boolean(runtime.isPackaged));
-  return {
-    account: runtime.accountAuthService
+  let cloud: ReturnType<typeof buildCloudDomainBundle> | null = null;
+  const cloudBundle = () => (cloud ??= buildCloudDomainBundle(runtime));
+  return lazyDomainServices({
+    account: () => runtime.accountAuthService
       ? toService(createAccountActionDomainService(
           runtime.accountAuthService,
           runtime.productAnalyticsService ?? undefined,
         ))
       : null,
-    attention: toService(buildAttentionDomainService(runtime)),
-    keep_awake: toService(buildKeepAwakeDomainService(runtime)),
-    settings: toService(buildSettingsDomainService(runtime)),
-    remote_mcp: toService(buildRemoteMcpDomainService(runtime)),
-    lane_share: toService(buildLaneShareDomainService(runtime)),
-    lane: toService(buildLaneDomainService(runtime)),
-    proxy: toService(buildProxyDomainService(runtime)),
-    git: toService(runtime.gitService),
-    diff: toService(runtime.diffService),
-    conflicts: toService(runtime.conflictService),
-    pr: toService(buildPrDomainService(runtime)),
-    tests: toService(runtime.testService),
-    chat: toService(buildChatDomainService(runtime)),
-    keybindings: toService(runtime.keybindingsService),
-    ai: toService(buildAiDomainService(runtime)),
-    onboarding: toService(runtime.onboardingService),
-    automation_planner: automationsEnabled ? toService(runtime.automationPlannerService) : null,
-    cto_state: toService(buildCtoStateDomainService(runtime)),
-    cto_memory: toService(buildCtoMemoryDomainService(runtime)),
-    bots: buildBotsDomainService(runtime),
-    session: toService(buildSessionDomainService(runtime)),
-    operation: toService(runtime.operationService),
-    ade_project: toService(runtime.adeProjectService),
-    project_config: toService(runtime.projectConfigService),
-    project_secret: toService(buildProjectSecretDomainService(runtime)),
-    passwords: toService(buildPasswordsDomainService(runtime)),
-    messages: runtime.builtInBrowserService
+    attention: () => toService(buildAttentionDomainService(runtime)),
+    keep_awake: () => toService(buildKeepAwakeDomainService(runtime)),
+    settings: () => toService(buildSettingsDomainService(runtime)),
+    remote_mcp: () => toService(buildRemoteMcpDomainService(runtime)),
+    lane_share: () => toService(buildLaneShareDomainService(runtime)),
+    lane: () => toService(buildLaneDomainService(runtime)),
+    proxy: () => toService(buildProxyDomainService(runtime)),
+    git: () => toService(runtime.gitService),
+    diff: () => toService(runtime.diffService),
+    conflicts: () => toService(runtime.conflictService),
+    pr: () => toService(buildPrDomainService(runtime)),
+    tests: () => toService(runtime.testService),
+    chat: () => toService(buildChatDomainService(runtime)),
+    keybindings: () => toService(runtime.keybindingsService),
+    ai: () => toService(buildAiDomainService(runtime)),
+    onboarding: () => toService(runtime.onboardingService),
+    automation_planner: () => automationsEnabled ? toService(runtime.automationPlannerService) : null,
+    cto_state: () => toService(buildCtoStateDomainService(runtime)),
+    cto_memory: () => toService(buildCtoMemoryDomainService(runtime)),
+    bots: () => buildBotsDomainService(runtime),
+    session: () => toService(buildSessionDomainService(runtime)),
+    operation: () => toService(runtime.operationService),
+    ade_project: () => toService(runtime.adeProjectService),
+    project_config: () => toService(runtime.projectConfigService),
+    project_secret: () => toService(buildProjectSecretDomainService(runtime)),
+    passwords: () => toService(buildPasswordsDomainService(runtime)),
+    messages: () => runtime.builtInBrowserService
       ? toService(buildMessagesDomain({
           bridge: runtime.builtInBrowserService,
           requestChatInput: runtime.agentChatService ? (input) => runtime.agentChatService!.requestChatInput(input) : null,
@@ -7127,38 +7205,34 @@ export function getAdeActionDomainServices(
           resolveContactHandles: (query) => getSharedMacAppsService().resolveContactHandlesIfConnected(query),
         }))
       : null,
-    mac_apps: buildMacAppsDomainService(runtime),
-    composio_apps: buildComposioAppsDomainService(runtime),
-    integration_connect: buildIntegrationConnectDomainService(runtime),
-    app_store_connect: projectAppStoreConnectServiceFor(runtime),
-    ...(() => {
-      const cloudBundle = buildCloudDomainBundle(runtime);
-      return {
-        cloud: cloudBundle.service,
-        cloud_phone: toService(cloudPhoneDomainFor(runtime, cloudBundle.approvePhoneStart)),
-        ios_simulator: toService(buildIosSimulatorDomainService(runtime, cloudBundle.service)),
-      };
-    })(),
-    mcp_registry: buildMcpRegistryDomainService(runtime),
-    account_settings: buildAccountSettingsDomainService(runtime),
-    account_vault: buildAccountVaultDomainService(runtime),
-    linear_credentials: toService(runtime.linearCredentialService),
-    linear_oauth: buildLinearOAuthDomainService(runtime),
-    linear_agent: buildLinearAgentDomainService(runtime),
-    linear_issue_tracker: toService(buildLinearIssueTrackerDomainService(runtime)),
-    github: buildGithubDomainService(runtime),
-    jira: toService(runtime.jiraService),
-    issues: toService(runtime.issueTrackerService),
-    usage: buildUsageDomainService(runtime),
-    analytics: toService(runtime.productAnalyticsService),
-    storage: toService(buildStorageDomainService(runtime)),
-    project_health: toService(buildProjectHealthDomainService(runtime)),
-    archive: toService(createArchiveService(runtime)),
-    budget: toService(runtime.budgetCapService),
+    mac_apps: () => buildMacAppsDomainService(runtime),
+    composio_apps: () => buildComposioAppsDomainService(runtime),
+    integration_connect: () => buildIntegrationConnectDomainService(runtime),
+    app_store_connect: () => projectAppStoreConnectServiceFor(runtime),
+    // One bundle for all three: the phone and simulator domains ask the cloud domain.
+    cloud: () => cloudBundle().service,
+    cloud_phone: () => toService(cloudPhoneDomainFor(runtime, cloudBundle().approvePhoneStart)),
+    ios_simulator: () => toService(buildIosSimulatorDomainService(runtime, cloudBundle().service)),
+    mcp_registry: () => buildMcpRegistryDomainService(runtime),
+    account_settings: () => buildAccountSettingsDomainService(runtime),
+    account_vault: () => buildAccountVaultDomainService(runtime),
+    linear_credentials: () => toService(runtime.linearCredentialService),
+    linear_oauth: () => buildLinearOAuthDomainService(runtime),
+    linear_agent: () => buildLinearAgentDomainService(runtime),
+    linear_issue_tracker: () => toService(buildLinearIssueTrackerDomainService(runtime)),
+    github: () => buildGithubDomainService(runtime),
+    jira: () => toService(runtime.jiraService),
+    issues: () => toService(runtime.issueTrackerService),
+    usage: () => buildUsageDomainService(runtime),
+    analytics: () => toService(runtime.productAnalyticsService),
+    storage: () => toService(buildStorageDomainService(runtime)),
+    project_health: () => toService(buildProjectHealthDomainService(runtime)),
+    archive: () => toService(createArchiveService(runtime)),
+    budget: () => toService(runtime.budgetCapService),
     // Actions start an install the plain way only: the options that skip the
     // unsaved-work hold or pose as an automatic or remote install are for the
     // app's own callers.
-    update: runtime.autoUpdateService
+    update: () => runtime.autoUpdateService
       ? toService({
           ...runtime.autoUpdateService,
           // `true`, or `{ resumeChats: true }` from an automation's args object.
@@ -7168,8 +7242,8 @@ export function getAdeActionDomainServices(
           ),
         })
       : null,
-    file: toService(buildFileDomainService(runtime)),
-    pty: runtime.ptyService ? toService({
+    file: () => toService(buildFileDomainService(runtime)),
+    pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
@@ -7177,29 +7251,29 @@ export function getAdeActionDomainServices(
           : runtime.ptyService.dispose(args);
       },
     }) : null,
-    terminal: toService(buildTerminalDomainService(runtime)),
-    layout: toService(buildLayoutDomainService(runtime)),
-    tiling_tree: toService(buildTilingTreeDomainService(runtime)),
-    remote_work: toService(buildRemoteWorkDomainService(runtime)),
-    machine_stats: toService(buildMachineStatsDomainService(runtime)),
-    work_tools: toService(runtime.workToolsStateService),
-    computer_use_artifacts: toService(buildComputerUseArtifactsDomainService(runtime)),
+    terminal: () => toService(buildTerminalDomainService(runtime)),
+    layout: () => toService(buildLayoutDomainService(runtime)),
+    tiling_tree: () => toService(buildTilingTreeDomainService(runtime)),
+    remote_work: () => toService(buildRemoteWorkDomainService(runtime)),
+    machine_stats: () => toService(buildMachineStatsDomainService(runtime)),
+    work_tools: () => toService(runtime.workToolsStateService),
+    computer_use_artifacts: () => toService(buildComputerUseArtifactsDomainService(runtime)),
     // One private macOS screen per lane. The domain's own readers and its
     // platform gate live beside the service in `macDesktopActionDomain.ts`.
-    mac_desktop: toService(buildMacDesktopDomainService(runtime)),
+    mac_desktop: () => toService(buildMacDesktopDomainService(runtime)),
     // One Android emulator per lane. The argument readers live beside the
     // service in `androidActionDomain.ts`; null service = no domain.
-    android_emulator: toService(buildAndroidDomainService(runtime)),
-    app_control: toService(runtime.appControlService),
-    built_in_browser: toService(runtime.builtInBrowserService),
-    automations: automationsEnabled ? toService(buildAutomationsDomainService(runtime)) : null,
-    issue: toService(buildIssueDomainService(runtime)),
-    search: toService(buildSearchDomainService(runtime)),
-    "external-sessions": toService(buildExternalSessionsDomainService(runtime)),
-    provider_instances: toService(buildProviderInstancesDomainService(runtime)),
+    android_emulator: () => toService(buildAndroidDomainService(runtime)),
+    app_control: () => toService(runtime.appControlService),
+    built_in_browser: () => toService(runtime.builtInBrowserService),
+    automations: () => automationsEnabled ? toService(buildAutomationsDomainService(runtime)) : null,
+    issue: () => toService(buildIssueDomainService(runtime)),
+    search: () => toService(buildSearchDomainService(runtime)),
+    "external-sessions": () => toService(buildExternalSessionsDomainService(runtime)),
+    provider_instances: () => toService(buildProviderInstancesDomainService(runtime)),
     // The sign-ins the account keeps for ADE Cloud; the brain's one service answers.
-    provider_logins: toService(buildProviderLoginsDomainService()),
-  };
+    provider_logins: () => toService(buildProviderLoginsDomainService()),
+  });
 }
 
 /**

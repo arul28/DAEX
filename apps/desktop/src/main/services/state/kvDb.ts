@@ -13,6 +13,7 @@ import { isSqliteBusyOrLockedError, isSqliteIoError, sqliteErrorClass } from "./
 import { safeJsonParse } from "../shared/utils";
 import { isNoSpaceError, readVolumeSpace } from "../storage/volume";
 import { clearProvenDatabaseCopies, snapshotDatabaseBeforeVersionChange, writeDbCompatRecord } from "./dbCompatRecord";
+import { writeFileAtomic } from "./durableFile";
 import { classifyStorageFault } from "../storage/storageErrnoClassifier";
 import { resolveCrsqliteExtensionPath } from "./crsqliteExtension";
 import {
@@ -104,12 +105,51 @@ const SYNC_RETIRED_TABLES = new Set([
   "unified_memories",
   "unified_memories_fts",
   "queue_landing_state",
+  "github_pr_cache",
   ...RETIRED_EXECUTION_TABLES,
   ...RETIRED_REVIEW_TABLES,
   ...RETIRED_PR_AI_SUMMARY_TABLES,
   ...RETIRED_PR_WORKFLOW_TABLES,
   ...RETIRED_PROJECT_NOTES_TABLES,
 ]);
+
+/**
+ * Monotonic schema + CRR migration revision stamped in `PRAGMA user_version`
+ * (combined with `crsqliteLoaded` and SQLite's auto-incrementing
+ * `PRAGMA schema_version` so any out-of-band DDL automatically invalidates the
+ * fast path without touching any CRR table or bumping `crsql_db_version`).
+ * Bump whenever `migrate()`, retired-table drops, PK/FK retrofits, or CRR
+ * conversion rules change.
+ */
+const KV_DB_SCHEMA_REVISION = 1;
+
+function packSchemaFastPathUserVersion(schemaVersion: number, crsqliteLoaded: boolean): number | null {
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 0 || schemaVersion > 0x00ff_ffff) return null;
+  return ((KV_DB_SCHEMA_REVISION & 0x3f) << 25) | ((crsqliteLoaded ? 1 : 0) << 24) | (schemaVersion & 0x00ff_ffff);
+}
+
+function safeRollbackTransaction(db: DatabaseSyncType): void {
+  if (!db.isTransaction) return;
+  try {
+    runStatement(db, "rollback");
+  } catch {
+    // SQLite may have auto-rolled back on SQLITE_FULL / SQLITE_IOERR;
+    // preserve the caller's original error.
+  }
+}
+
+function writePreCompactDbVersionFloor(db: DatabaseSyncType, dbVersionFloor: number | null): void {
+  if (dbVersionFloor == null || !rawHasTable(db, "crsql_master")) return;
+  runStatement(
+    db,
+    `insert or replace into crsql_master (key, value)
+     values (
+       'pre_compact_dbversion',
+       max(coalesce((select cast(value as integer) from crsql_master where key = 'pre_compact_dbversion'), 0), ?)
+     )`,
+    [dbVersionFloor],
+  );
+}
 
 function isRetiredIncomingSyncTable(tableName: string): boolean {
   return SYNC_RETIRED_TABLES.has(tableName) || tableName.startsWith("unified_memories_");
@@ -553,19 +593,19 @@ const CRR_CONVERSION_BUDGET_MS = 30_000;
  * The conversion is idempotent: a table the last attempt converted is skipped.
  * The attempt after the budget uses the default wait and throws as before.
  */
-async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): Promise<void> {
+async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): Promise<boolean> {
   const deadline = Date.now() + CRR_CONVERSION_BUDGET_MS;
   for (let attempt = 1; Date.now() < deadline; attempt += 1) {
     try {
-      withAttemptBusyTimeout(db, () => ensureCrrTables(db, logger));
+      const clean = withAttemptBusyTimeout(db, () => ensureCrrTables(db, logger));
       if (attempt > 1) logger?.info("db.crr_conversion_settled", { attempt });
-      return;
+      return clean;
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
     }
     await waitForPeerLockRetry();
   }
-  ensureCrrTables(db, logger);
+  return ensureCrrTables(db, logger);
 }
 
 function openRawDatabase(dbPath: string): DatabaseSyncType {
@@ -1132,7 +1172,13 @@ function planLegacyPrimaryKeyRetrofit(
     if (!match) continue;
     let columnDefinition = match[0];
     if (column.pk > 0 && !/\bnot\s+null\b/i.test(columnDefinition)) {
-      columnDefinition = columnDefinition.replace(/\bprimary\s+key\b/i, "not null primary key");
+      if (/\bprimary\s+key\b/i.test(columnDefinition)) {
+        columnDefinition = columnDefinition.replace(/\bprimary\s+key\b/i, "not null primary key");
+      } else {
+        // Table-level composite PRIMARY KEY(a, b) columns do not carry an inline
+        // `primary key` token; append `not null` so `crsql_as_crr` accepts them.
+        columnDefinition = `${columnDefinition} not null`;
+      }
     }
     if (column.notnull === 1 && column.dflt_value == null && !/\bdefault\b/i.test(columnDefinition)) {
       columnDefinition = `${columnDefinition} default ${defaultLiteralForType(column.type)}`;
@@ -1309,10 +1355,18 @@ function retrofitForeignKeyCascadeActions(
   return changed;
 }
 
-function writeMigrationBackupIfNeeded(dbPath: string): void {
+function writeMigrationBackupIfNeeded(db: DatabaseSyncType, dbPath: string): void {
   if (!fs.existsSync(dbPath)) return;
   const backupPath = `${dbPath}.pre-crsqlite-w1.bak`;
   if (fs.existsSync(backupPath)) return;
+
+  // Flush any uncheckpointed WAL frames into the main DB file before copying so
+  // the backup snapshot is self-contained and consistent.
+  try {
+    getRow(db, "pragma wal_checkpoint(TRUNCATE)");
+  } catch {
+    // Best-effort: continue copying even if another reader prevents TRUNCATE.
+  }
 
   const dbSize = fs.statSync(dbPath, { bigint: true }).size;
   const freeBytes = BigInt(Math.trunc(readVolumeSpace(path.dirname(dbPath))?.freeBytes ?? 0));
@@ -1716,9 +1770,7 @@ function stripCrrMetadata(
   try {
     const dbVersionFloor = readCrsqlDbVersion(db, { throwOnLock: true });
     const stripped = stripCrrMetadataSteps(db, tableName, logger, changeTag);
-    if (dbVersionFloor != null && rawHasTable(db, "crsql_master")) {
-      runStatement(db, "insert or replace into crsql_master (key, value) values ('pre_compact_dbversion', ?)", [dbVersionFloor]);
-    }
+    writePreCompactDbVersionFloor(db, dbVersionFloor);
     runStatement(db, "release crr_strip_metadata");
     return stripped;
   } catch (error) {
@@ -1856,16 +1908,37 @@ function removeLegacyQueueStorage(db: DatabaseSyncType, logger?: Logger): void {
 function removeOrphanedCrrMetadata(db: DatabaseSyncType, logger?: Logger): void {
   // Read once: dropping one orphan's shadow tables never adds or removes a base table.
   const tableNames = readTableNames(db);
-  const clockTables = [...tableNames].filter((name) => name.endsWith("__crsql_clock"));
-  for (const clockTableName of clockTables) {
-    const tableName = clockTableName.slice(0, -"__crsql_clock".length);
-    if (!tableName || tableNames.has(tableName)) continue;
-    runStatement(db, `drop table if exists ${quoteIdentifier(clockTableName)}`);
-    runStatement(db, `drop table if exists ${quoteIdentifier(`${tableName}__crsql_pks`)}`);
-    if (rawHasTable(db, "crsql_master") && rawHasColumn(db, "crsql_master", "tbl_name")) {
-      runStatement(db, "delete from crsql_master where tbl_name = ?", [tableName]);
+  const orphanClockTables = [...tableNames].filter((name) => {
+    if (!name.endsWith("__crsql_clock")) return false;
+    const base = name.slice(0, -"__crsql_clock".length);
+    return Boolean(base) && !tableNames.has(base);
+  });
+  if (orphanClockTables.length === 0) return;
+
+  runStatement(db, "savepoint crr_orphan_cleanup");
+  try {
+    const dbVersionFloor = readCrsqlDbVersion(db, { throwOnLock: true });
+    for (const clockTableName of orphanClockTables) {
+      const tableName = clockTableName.slice(0, -"__crsql_clock".length);
+      runStatement(db, `drop table if exists ${quoteIdentifier(clockTableName)}`); // db-compat-exempt: drops orphaned cr-sqlite shadow table whose base table no longer exists
+      runStatement(db, `drop table if exists ${quoteIdentifier(`${tableName}__crsql_pks`)}`); // db-compat-exempt: drops orphaned cr-sqlite shadow table whose base table no longer exists
+      if (rawHasTable(db, "crsql_master") && rawHasColumn(db, "crsql_master", "tbl_name")) {
+        runStatement(db, "delete from crsql_master where tbl_name = ?", [tableName]);
+      }
+      logger?.warn("db.crr_orphan_removed", { tableName });
     }
-    logger?.warn("db.crr_orphan_removed", { tableName });
+    writePreCompactDbVersionFloor(db, dbVersionFloor);
+    runStatement(db, "release crr_orphan_cleanup");
+  } catch (error) {
+    if (db.isTransaction) {
+      try {
+        runStatement(db, "rollback to crr_orphan_cleanup");
+        runStatement(db, "release crr_orphan_cleanup");
+      } catch {
+        // Preserve original error.
+      }
+    }
+    throw error;
   }
 }
 
@@ -2394,6 +2467,7 @@ function rebuildCrrTableWithBackfill(db: DatabaseSyncType, tableName: string): v
   runStatement(db, "pragma foreign_keys = off");
   runStatement(db, "BEGIN IMMEDIATE");
   try {
+    const dbVersionFloor = readCrsqlDbVersion(db, { throwOnLock: true });
     runStatement(
       db,
       `create temp table ${quoteIdentifier(stageTable)} as select ${columnsSql} from ${quoteIdentifier(tableName)}`,
@@ -2405,6 +2479,7 @@ function rebuildCrrTableWithBackfill(db: DatabaseSyncType, tableName: string): v
     if (rawHasTable(db, `${tableName}__crsql_pks`)) {
       runStatement(db, `drop table ${quoteIdentifier(`${tableName}__crsql_pks`)}`);
     }
+    writePreCompactDbVersionFloor(db, dbVersionFloor);
     runStatement(db, createSql);
     for (const indexSql of indexSqls) {
       runStatement(db, indexSql);
@@ -2417,7 +2492,7 @@ function rebuildCrrTableWithBackfill(db: DatabaseSyncType, tableName: string): v
     runStatement(db, `drop table ${quoteIdentifier(stageTable)}`);
     runStatement(db, "commit");
   } catch (error) {
-    runStatement(db, "rollback");
+    safeRollbackTransaction(db);
     throw error;
   } finally {
     runStatement(db, "pragma foreign_keys = on");
@@ -2441,10 +2516,42 @@ function hasCrrRefusedSchema(db: DatabaseSyncType, tableName: string): boolean {
   return hasRefusedColumn || allRows(db, `pragma foreign_key_list('${quoted}')`).length > 0;
 }
 
-function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
+function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): void {
+  for (const tableName of PHONE_CRITICAL_CRR_TABLES) {
+    const mismatch = tableNeedsCrrRepair(db, tableName);
+    if (!mismatch) continue;
+    logger?.warn("db.crr_integrity_mismatch", {
+      tableName,
+      baseRowCount: mismatch.baseRowCount,
+      pkRowCount: mismatch.pkRowCount,
+    });
+    try {
+      rebuildCrrTableWithBackfill(db, tableName);
+      const remainingMismatch = tableNeedsCrrRepair(db, tableName);
+      if (remainingMismatch) {
+        logger?.warn("db.crr_integrity_repair_incomplete", {
+          tableName,
+          baseRowCount: remainingMismatch.baseRowCount,
+          pkRowCount: remainingMismatch.pkRowCount,
+        });
+      } else {
+        logger?.info("db.crr_integrity_repaired", { tableName, rowCount: mismatch.baseRowCount });
+      }
+    } catch (error) {
+      if (isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.crr_integrity_repair_failed", {
+        tableName,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
   removeOrphanedCrrMetadata(db, logger);
   removeExcludedCrrMetadata(db, logger);
 
+  let allClean = true;
   const repairTargets = new Set<string>(PHONE_CRITICAL_CRR_TABLES);
   /**
    * Turn one table into a CRR, or repair the triggers of one that already is.
@@ -2468,6 +2575,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       // it would turn a loud failure into a table that silently stops
       // replicating.
       if (!hasCrrRefusedSchema(db, tableName)) throw error;
+      allClean = false;
       logger?.warn("db.crr_conversion_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
@@ -2511,6 +2619,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       rebuildCrrTableWithBackfill(db, tableName);
       const remainingMismatch = tableNeedsCrrRepair(db, tableName);
       if (remainingMismatch) {
+        allClean = false;
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           baseRowCount: remainingMismatch.baseRowCount,
@@ -2523,21 +2632,101 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
       // A lock is the sibling process, not a failed repair: the caller waits and
       // runs the whole pass again.
       if (isSqliteBusyOrLockedError(error)) throw error;
+      allClean = false;
       logger?.warn("db.crr_integrity_repair_failed", {
         tableName,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   }
+  return allClean;
+}
+
+const LOCAL_SITE_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+function readValidLocalSiteIdFile(siteIdPath: string): string | null {
+  try {
+    const raw = fs.readFileSync(siteIdPath, "utf8").trim().toLowerCase();
+    return LOCAL_SITE_ID_PATTERN.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 function ensureLocalSiteIdFile(dbPath: string): string {
   const siteIdPath = path.join(path.dirname(dbPath), "secrets", "sync-site-id");
   ensureParentDir(siteIdPath);
-  if (!fs.existsSync(siteIdPath)) {
-    fs.writeFileSync(siteIdPath, randomBytes(16).toString("hex"));
+  const existing = readValidLocalSiteIdFile(siteIdPath);
+  if (existing) return existing;
+
+  const candidate = randomBytes(16).toString("hex");
+  const tmpPath = `${siteIdPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  let published = false;
+  try {
+    // Write full 32-char site id to a private temp file first, then publish
+    // atomically via `linkSync` so concurrent desktop + brain opens NEVER see
+    // a 0-byte file and NEVER overwrite a winning sibling's site id.
+    fs.writeFileSync(tmpPath, candidate, { mode: 0o600 });
+    try {
+      fs.linkSync(tmpPath, siteIdPath);
+      published = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        // Another process already published `siteIdPath`.
+      } else if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV" || code === "ENOSYS") {
+        try {
+          fs.writeFileSync(siteIdPath, candidate, { flag: "wx", mode: 0o600 });
+          published = true;
+        } catch (wxError) {
+          if ((wxError as NodeJS.ErrnoException)?.code !== "EEXIST") throw wxError;
+        }
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
   }
-  return fs.readFileSync(siteIdPath, "utf8").trim().toLowerCase();
+  if (published) return candidate;
+
+  const winner = readValidLocalSiteIdFile(siteIdPath);
+  if (winner) return winner;
+
+  // Existing file is corrupt/empty. Serialize repair via an exclusive lockfile
+  // so two concurrent openers cannot both repair to different site IDs.
+  const lockPath = `${siteIdPath}.repair.lock`;
+  let acquiredLock = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockPath, String(process.pid), { flag: "wx", mode: 0o600 });
+      acquiredLock = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") break;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 5_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      break;
+    }
+  }
+  if (acquiredLock) {
+    try {
+      const rechecked = readValidLocalSiteIdFile(siteIdPath);
+      if (rechecked) return rechecked;
+      writeFileAtomic(siteIdPath, candidate, { mode: 0o600 });
+      return candidate;
+    } finally {
+      try { fs.unlinkSync(lockPath); } catch { /* best-effort cleanup */ }
+    }
+  }
+  return readValidLocalSiteIdFile(siteIdPath) ?? candidate;
 }
 
 function forceSiteId(db: DatabaseSyncType, siteId: string): void {
@@ -5673,7 +5862,7 @@ async function openKvDbOnce(
     await ensureWalJournalMode(db, logger);
 
     if (existedBeforeOpen && !hadCrsqlMetadataBeforeOpen) {
-      writeMigrationBackupIfNeeded(dbPath);
+      writeMigrationBackupIfNeeded(db, dbPath);
     }
     // Before anything below can change the file: the copy a broken migration
     // is undone from (docs/plans/beta-track.md).
@@ -5693,99 +5882,182 @@ async function openKvDbOnce(
       disableCrrTriggersForUnavailableRuntime(db, logger);
     }
 
-    // Resolve interrupted table rebuilds BEFORE migrate(): a rebuild that
-    // crashed between drop and rename left the data only in the staging
-    // table, and migrate()'s `create table if not exists` would recreate the
-    // original empty — turning a completable rename into an ambiguous state.
-    const rebuildRecovery = recoverInterruptedTableRebuilds(db, logger);
-    const ambiguousRebuildTables = new Set(rebuildRecovery.ambiguous);
+    const readFastPathEligible = (): boolean => {
+      if (!existedBeforeOpen) return false;
+      if (hadCrsqlMetadata && !crsqliteLoaded) return false;
+      const schemaVersion = Number(getRow<{ schema_version?: number }>(db, "pragma schema_version")?.schema_version ?? -1);
+      const expected = packSchemaFastPathUserVersion(schemaVersion, crsqliteLoaded);
+      if (expected == null) return false;
+      const userVersion = Number(getRow<{ user_version?: number }>(db, "pragma user_version")?.user_version ?? 0);
+      return userVersion === expected;
+    };
 
-    migrate(crrAwareDb, db);
-    removeExcludedCrrMetadata(db, logger);
-    const retiredCheckTables = readTableNames(db);
-    // Tear down the legacy `unified_memories` schema (removed in #329) before
-    // any retrofit pass runs — the FTS4 shadow tables cannot be dropped
-    // individually and would crash the schema-rewrite loop further down.
-    if (retiredCheckTables.has("unified_memories_fts") || retiredCheckTables.has("unified_memories")) {
+    const stampSchemaFastPath = (): void => {
       try {
-        dropLegacyUnifiedMemoriesSchema(db, logger);
+        const schemaVersion = Number(getRow<{ schema_version?: number }>(db, "pragma schema_version")?.schema_version ?? -1);
+        const packed = packSchemaFastPathUserVersion(schemaVersion, crsqliteLoaded);
+        if (packed == null) return;
+        runStatement(db, `pragma user_version = ${packed}`);
       } catch (error) {
-        if (!isReadonlyDatabaseError(error)) throw error;
+        if (!isReadonlyDatabaseError(error)) {
+          logger.debug("db.schema_fastpath_stamp_skipped", {
+            dbPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
-    }
-    if (RETIRED_EXECUTION_TABLES.some((name) => hasTableOrCrrShadows(retiredCheckTables, name))) {
-      try {
-        dropRetiredExecutionSchema(db, logger);
-      } catch (error) {
-        if (!isReadonlyDatabaseError(error)) throw error;
-      }
-    }
-    for (const drop of RETIRED_TABLE_DROPS) {
-      try {
-        dropRetiredSchema(db, drop, logger, retiredCheckTables);
-      } catch (error) {
-        if (!isReadonlyDatabaseError(error)) throw error;
-      }
-    }
+    };
 
-    // Clear any orphaned rebuild staging table before the retrofit passes issue
-    // their bare `CREATE TABLE __ade_crr_repair_<name>`. A surviving orphan
-    // (pre-fix build or killed rebuild) otherwise throws "table already exists"
-    // and wedges the sync host in an infinite repair loop. Self-contained and
-    // never throws out.
-    sweepOrphanedRepairStagingTables(db, ambiguousRebuildTables, logger);
+    const runRecurringDataCleanups = (): void => {
+      const coalesceTableDuplicates = (table: string, partitionBy: string, orderBy: string): void => {
+        try {
+          const hasDup = crrAwareDb.get<{ dup: number }>(`
+            select 1 as dup
+            from ${table}
+            group by ${partitionBy}
+            having count(*) > 1
+            limit 1
+          `);
+          if (!hasDup) return;
+          crrAwareDb.run(`
+            with ranked as (
+              select rowid as rid,
+                     row_number() over (
+                       partition by ${partitionBy}
+                       order by ${orderBy}
+                     ) as rn
+              from ${table}
+            )
+            delete from ${table}
+            where rowid in (select rid from ranked where rn > 1)
+          `);
+        } catch {
+          // Best-effort cleanup; app-layer upsert path also deduplicates.
+        }
+      };
+      coalesceTableDuplicates("lane_linear_issues", "project_id, lane_id", "updated_at desc, id asc");
+      coalesceTableDuplicates("lane_linear_issue_links", "project_id, lane_id, issue_id, role", "updated_at desc, id asc");
+      coalesceTableDuplicates("session_linear_issues", "project_id, session_id, issue_id, role", "updated_at desc, id asc");
+      coalesceTableDuplicates(
+        "lane_branch_profiles",
+        "project_id, lane_id, normalized_branch_ref",
+        "coalesce(last_checked_out_at, updated_at) desc, updated_at desc, id asc",
+      );
+    };
 
-    let retrofittedLegacyPrimaryKeySchema = false;
-    try {
-      retrofittedLegacyPrimaryKeySchema = retrofitLegacyPrimaryKeyNotNullSchema(db, ambiguousRebuildTables, logger);
-    } catch (error) {
-      if (!isReadonlyDatabaseError(error)) throw error;
-    }
-    if (retrofittedLegacyPrimaryKeySchema) {
-      closeDatabase(db);
-      db = openRawDatabase(dbPath);
-      runStatement(db, "pragma foreign_keys = on");
-      await ensureWalJournalMode(db, logger);
-      crsqliteLoaded = false;
-      loadCrsqliteIfAvailable();
-      if (hasCrsqlMetadata(db) && !crsqliteLoaded) {
-        disableCrrTriggersForUnavailableRuntime(db, logger);
-      }
+    const usedSchemaFastPath = readFastPathEligible();
+    let hasAmbiguousRebuildTables = false;
+    let crrTablesClean = true;
+    if (!usedSchemaFastPath) {
+      // Resolve interrupted table rebuilds BEFORE migrate(): a rebuild that
+      // crashed between drop and rename left the data only in the staging
+      // table, and migrate()'s `create table if not exists` would recreate the
+      // original empty — turning a completable rename into an ambiguous state.
+      const rebuildRecovery = recoverInterruptedTableRebuilds(db, logger);
+      const ambiguousRebuildTables = new Set(rebuildRecovery.ambiguous);
+      hasAmbiguousRebuildTables = ambiguousRebuildTables.size > 0;
+
       migrate(crrAwareDb, db);
       removeExcludedCrrMetadata(db, logger);
-    }
-
-    let retrofittedForeignKeySchema = false;
-    try {
-      retrofittedForeignKeySchema = retrofitForeignKeyCascadeActions(db, crsqliteLoaded, ambiguousRebuildTables);
-    } catch (error) {
-      if (!isReadonlyDatabaseError(error)) throw error;
-    }
-    if (retrofittedForeignKeySchema) {
-      closeDatabase(db);
-      db = openRawDatabase(dbPath);
-      await ensureWalJournalMode(db, logger);
-      crsqliteLoaded = false;
-      loadCrsqliteIfAvailable();
-      if (hasCrsqlMetadata(db) && !crsqliteLoaded) {
-        disableCrrTriggersForUnavailableRuntime(db, logger);
+      const retiredCheckTables = readTableNames(db);
+      // Tear down the legacy `unified_memories` schema (removed in #329) before
+      // any retrofit pass runs — the FTS4 shadow tables cannot be dropped
+      // individually and would crash the schema-rewrite loop further down.
+      if (retiredCheckTables.has("unified_memories_fts") || retiredCheckTables.has("unified_memories")) {
+        try {
+          dropLegacyUnifiedMemoriesSchema(db, logger);
+        } catch (error) {
+          if (!isReadonlyDatabaseError(error)) throw error;
+        }
       }
-      migrate(crrAwareDb, db);
-      removeExcludedCrrMetadata(db, logger);
-    }
+      if (RETIRED_EXECUTION_TABLES.some((name) => hasTableOrCrrShadows(retiredCheckTables, name))) {
+        try {
+          dropRetiredExecutionSchema(db, logger);
+        } catch (error) {
+          if (!isReadonlyDatabaseError(error)) throw error;
+        }
+      }
+      for (const drop of RETIRED_TABLE_DROPS) {
+        try {
+          dropRetiredSchema(db, drop, logger, retiredCheckTables);
+        } catch (error) {
+          if (!isReadonlyDatabaseError(error)) throw error;
+        }
+      }
 
-    removeLegacyQueueStorage(db, logger);
-    retireLaneStacking(db);
+      // Clear any orphaned rebuild staging table before the retrofit passes issue
+      // their bare `CREATE TABLE __ade_crr_repair_<name>`. A surviving orphan
+      // (pre-fix build or killed rebuild) otherwise throws "table already exists"
+      // and wedges the sync host in an infinite repair loop. Self-contained and
+      // never throws out.
+      sweepOrphanedRepairStagingTables(db, ambiguousRebuildTables, logger);
+
+      let retrofittedLegacyPrimaryKeySchema = false;
+      try {
+        retrofittedLegacyPrimaryKeySchema = retrofitLegacyPrimaryKeyNotNullSchema(db, ambiguousRebuildTables, logger);
+      } catch (error) {
+        if (!isReadonlyDatabaseError(error)) throw error;
+      }
+      if (retrofittedLegacyPrimaryKeySchema) {
+        closeDatabase(db);
+        db = openRawDatabase(dbPath);
+        runStatement(db, "pragma foreign_keys = on");
+        await ensureWalJournalMode(db, logger);
+        crsqliteLoaded = false;
+        loadCrsqliteIfAvailable();
+        if (hasCrsqlMetadata(db) && !crsqliteLoaded) {
+          disableCrrTriggersForUnavailableRuntime(db, logger);
+        }
+        migrate(crrAwareDb, db);
+        removeExcludedCrrMetadata(db, logger);
+      }
+
+      let retrofittedForeignKeySchema = false;
+      try {
+        retrofittedForeignKeySchema = retrofitForeignKeyCascadeActions(db, crsqliteLoaded, ambiguousRebuildTables);
+      } catch (error) {
+        if (!isReadonlyDatabaseError(error)) throw error;
+      }
+      if (retrofittedForeignKeySchema) {
+        closeDatabase(db);
+        db = openRawDatabase(dbPath);
+        runStatement(db, "pragma foreign_keys = on");
+        await ensureWalJournalMode(db, logger);
+        crsqliteLoaded = false;
+        loadCrsqliteIfAvailable();
+        if (hasCrsqlMetadata(db) && !crsqliteLoaded) {
+          disableCrrTriggersForUnavailableRuntime(db, logger);
+        }
+        migrate(crrAwareDb, db);
+        removeExcludedCrrMetadata(db, logger);
+      }
+
+      removeLegacyQueueStorage(db, logger);
+      retireLaneStacking(db);
+    } else {
+      // Keep recurring duplicate-row data cleanups outside the schema-only
+      // fast-path gate; each is gated by a cheap `HAVING count(*) > 1 LIMIT 1`
+      // pre-check so clean databases skip writes in <0.2 ms.
+      runRecurringDataCleanups();
+    }
 
     if (crsqliteLoaded) {
       loadCrsqliteIfAvailable();
-      await ensureCrrTablesYielding(db, logger);
+      if (!usedSchemaFastPath) {
+        crrTablesClean = await ensureCrrTablesYielding(db, logger);
+      } else {
+        // Schema DDL is unchanged, so skip full sqlite_master/trigger scans,
+        // but still verify the 7 phone-critical CRR tables against data-only
+        // `__crsql_pks` divergence (which does not bump `schema_version`).
+        repairPhoneCriticalCrrTables(db, logger);
+      }
       forceSiteId(db, desiredSiteId);
       replayDeferredColumnChanges(db, logger);
 
       if (readCurrentSiteId(db) !== desiredSiteId) {
         closeDatabase(db);
         db = openRawDatabase(dbPath);
+        runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
         loadCrsqliteIfAvailable();
@@ -5801,6 +6073,11 @@ async function openKvDbOnce(
         dbPath,
         reason: hasCrsqlite ? "extension not usable for this runtime" : "extension not found for this platform",
       });
+    }
+
+    runStatement(db, "pragma foreign_keys = on");
+    if (!usedSchemaFastPath && !hasAmbiguousRebuildTables && crrTablesClean) {
+      stampSchemaFastPath();
     }
   } catch (err) {
     try {
@@ -6184,13 +6461,22 @@ async function openKvDbOnce(
         && !tableName.startsWith("sqlite_")
         && !tableName.startsWith("crsql_")
         && !tableName.includes("__crsql_");
-      // One table existence check and `pragma table_info` per table per batch, not per change.
+      // One table existence check, CRR clock check, and `pragma table_info` per table per batch, not per change.
       const tableExistsCache = new Map<string, boolean>();
       const hasIncomingTable = (tableName: string): boolean => {
         let present = tableExistsCache.get(tableName);
         if (present === undefined) {
           present = rawHasTable(db, tableName);
           tableExistsCache.set(tableName, present);
+        }
+        return present;
+      };
+      const tableClockCache = new Map<string, boolean>();
+      const hasIncomingClockTable = (tableName: string): boolean => {
+        let present = tableClockCache.get(tableName);
+        if (present === undefined) {
+          present = rawHasTable(db, `${tableName}__crsql_clock`);
+          tableClockCache.set(tableName, present);
         }
         return present;
       };
@@ -6203,8 +6489,8 @@ async function openKvDbOnce(
           // it and `insert into crsql_changes` would throw and roll back the
           // whole batch. Skip it up front for both known and unknown tables.
           if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
+          if (isRetiredIncomingSyncTable(rawChange.table)) continue;
           if (!hasIncomingTable(rawChange.table)) {
-            if (isRetiredIncomingSyncTable(rawChange.table)) continue;
             if (!isDeferrableSyncTableName(rawChange.table)) {
               const invalidKey = `invalid:${typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table}`;
               if (!deferredUnknownSyncTables.has(invalidKey) && deferredUnknownSyncTables.size < 64) {
@@ -6225,6 +6511,21 @@ async function openKvDbOnce(
             if (!deferredUnknownSyncTables.has(rawChange.table)) {
               deferredUnknownSyncTables.add(rawChange.table);
               logger.warn("sync.unknown_table_deferred", { table: rawChange.table });
+            }
+            continue;
+          }
+          // If a table exists locally without a `__crsql_clock` (e.g.
+          // `crsql_as_crr` was refused for a non-critical table at startup),
+          // inserting into `crsql_changes` would throw and roll back the entire
+          // batch, permanently wedging sync with this peer. Defer it instead.
+          if (!hasIncomingClockTable(rawChange.table)) {
+            if (isDeferrableSyncTableName(rawChange.table)) {
+              deferColumnChange(db, rawChange);
+            }
+            const nonCrrKey = `non_crr:${rawChange.table}`;
+            if (!deferredUnknownSyncTables.has(nonCrrKey) && deferredUnknownSyncTables.size < 64) {
+              deferredUnknownSyncTables.add(nonCrrKey);
+              logger.warn("sync.non_crr_table_deferred", { table: rawChange.table });
             }
             continue;
           }
@@ -6274,7 +6575,7 @@ async function openKvDbOnce(
         }
         runStatement(db, "commit");
       } catch (err) {
-        runStatement(db, "rollback");
+        safeRollbackTransaction(db);
         throw err;
       }
 
@@ -6334,7 +6635,7 @@ async function openKvDbOnce(
         }
         runStatement(db, "commit");
       } catch (err) {
-        runStatement(db, "rollback");
+        safeRollbackTransaction(db);
         throw err;
       }
     },

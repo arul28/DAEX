@@ -532,9 +532,12 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   // `apps/ios/` (verified across the full iOS tree). Outbound filter only:
   // ack watermarks still advance through filtered versions and older iOS
   // builds stay compatible without touching CRR metadata.
+  "agent_identities",
   "conflict_proposals",
   "cto_flow_policies",
   "cto_flow_policy_revisions",
+  "cto_identity_state",
+  "cursor_cloud_ingress_events",
   "lane_branch_profiles",
   "linear_dispatch_queue",
   "linear_ingress_state",
@@ -953,6 +956,10 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "lanes.refreshSnapshots",
   "prs.refresh",
   "ai.cursorCloudFleet",
+  // The App Store Connect home asks Apple per app (seconds each, with asc
+  // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
+  "appStoreConnect.appStatus",
+  "appStoreConnect.activity",
 ]);
 
 /**

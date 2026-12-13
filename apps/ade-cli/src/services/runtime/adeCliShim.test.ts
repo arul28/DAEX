@@ -71,6 +71,58 @@ describe("renderAdeCliShim", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("answers --version from the signed stamp only when no compatible layer or ambiguous home exists", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-shim-ver-"));
+    try {
+      const resourcesDir = path.join(root, "Resources");
+      const cliDir = path.join(resourcesDir, "ade-cli");
+      const compatDir = path.join(resourcesDir, "app.asar.unpacked", "dist");
+      const home = path.join(root, "home");
+      const daexHome = path.join(home, ".daex");
+      fs.mkdirSync(cliDir, { recursive: true });
+      fs.mkdirSync(compatDir, { recursive: true });
+      fs.mkdirSync(daexHome, { recursive: true });
+      const entry = path.join(cliDir, "cli.cjs");
+      const shim = path.join(root, "daex");
+      fs.writeFileSync(entry, 'process.stdout.write("ade from-runtime\\n")');
+      fs.writeFileSync(path.join(cliDir, "version"), "1.2.145-beta.6\n");
+      fs.writeFileSync(path.join(compatDir, "shell-compat.json"), JSON.stringify({ shellNativeHash: "shell-hash-A" }, null, 2));
+      fs.writeFileSync(shim, renderAdeCliShim({ entryPath: entry, execPath: process.execPath, brain: { adeHome: null, socketPath: null }, platform: "darwin" }));
+      const run = (env: NodeJS.ProcessEnv = {}) => {
+        const res = spawnSync("sh", [shim, "--version"], { env: { PATH: process.env.PATH, HOME: home, ...env }, encoding: "utf8" });
+        expect(res.status, res.stderr).toBe(0);
+        return res.stdout.trim();
+      };
+
+      // Clean home with no brain layer state answers from the stamp without running entry.
+      expect(run()).toBe("ade 1.2.145-beta.6");
+
+      // Incompatible stale layer hash still answers from the stamp.
+      const layerDir = path.join(daexHome, "layers", "brain", "1001-abcdef123456");
+      fs.mkdirSync(layerDir, { recursive: true });
+      fs.writeFileSync(path.join(daexHome, "layers", "brain", "state.json"), JSON.stringify({ current: "1001-abcdef123456", previousGood: [] }, null, 2));
+      fs.writeFileSync(path.join(layerDir, "layer.json"), JSON.stringify({ shellCompat: { shellNativeHash: "shell-hash-OLD" } }, null, 2));
+      expect(run()).toBe("ade 1.2.145-beta.6");
+
+      // Matching shellNativeHash fails closed to the runtime.
+      fs.writeFileSync(path.join(layerDir, "layer.json"), JSON.stringify({ shellCompat: { shellNativeHash: "shell-hash-A" } }, null, 2));
+      expect(run()).toBe("ade from-runtime");
+
+      // Divergent DAEX_HOME vs ADE_HOME fails closed to the runtime even when clean.
+      fs.rmSync(path.join(daexHome, "layers"), { recursive: true, force: true });
+      expect(run({ DAEX_HOME: daexHome, ADE_HOME: path.join(home, "other") })).toBe("ade from-runtime");
+
+      // Explicit legacy `.ade` home can be redirected to `.daex` by the runtime; fail closed.
+      expect(run({ ADE_HOME: path.join(home, ".ade") })).toBe("ade from-runtime");
+
+      // Ambiguous dual real `.daex` + `.ade` directories fail closed to the runtime.
+      fs.mkdirSync(path.join(home, ".ade"), { recursive: true });
+      expect(run()).toBe("ade from-runtime");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== "win32")("runs the Windows command shim with caller cache settings", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-shim-run-"));
     try {

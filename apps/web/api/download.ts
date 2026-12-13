@@ -1,5 +1,5 @@
 /**
- * Vercel serverless function behind /download/*.
+ * Worker handler behind /download/*.
  *
  *   /download/mac-arm64      → latest DAEX-<version>-arm64.dmg
  *   /download/mac-x64        → latest DAEX-<version>-x64.dmg
@@ -20,46 +20,18 @@ import {
   fallbackRedirect,
   fetchLatestRelease,
   parseDownloadRequest,
-  pickQuery,
-  rejectDisallowedMethod,
   resolveBrainRedirect,
   resolveVersionedRedirect,
   sendRedirect,
-  type ResolvedRedirect,
-  type VercelQuery,
-  type VercelReq,
-  type VercelRes,
-} from "./releaseAssets.js";
+} from "./releaseAssets.ts";
 
-function flatQuery(query: VercelQuery): Record<string, string | undefined> {
-  return {
-    kind: pickQuery(query.kind),
-    slug: pickQuery(query.slug),
-    target: pickQuery(query.target),
-    script: pickQuery(query.script),
-  };
-}
-
-// Deliberately analytics-free: docs/logging.md pins the public site to direct
-// browser-to-PostHog capture with zero Vercel-side analytics compute, and the
-// install dialog already records the click that produced this request.
-export default async function handler(req: VercelReq, res: VercelRes): Promise<void> {
-  if (rejectDisallowedMethod(req, res)) return;
-
-  const request = parseDownloadRequest(flatQuery(req.query));
-
-  let redirect: ResolvedRedirect;
-  if (!request) {
-    redirect = fallbackRedirect();
-  } else if (request.kind === "brain") {
+export default async function download(params: { kind: string; slug?: string; target?: string }): Promise<Response> {
+  const request = parseDownloadRequest(params);
+  let redirect = fallbackRedirect();
+  if (request?.kind === "brain") {
     redirect = await resolveBrainRedirect(request, fetchLatestRelease);
-  } else if (request.kind === "app") {
+  } else if (request?.kind === "app") {
     redirect = await resolveVersionedRedirect(request.target, fetchLatestRelease);
-  } else {
-    // /install.sh and /install.ps1 have their own entry point; a script request
-    // arriving here means a stale or hand-written URL.
-    redirect = fallbackRedirect();
   }
-
-  sendRedirect(res, redirect.location, redirect.cacheControl);
+  return sendRedirect(redirect.location, redirect.cacheControl);
 }

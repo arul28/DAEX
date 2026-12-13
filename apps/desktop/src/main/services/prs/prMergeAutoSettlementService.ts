@@ -147,6 +147,7 @@ export function createPrMergeAutoSettlementService(args: {
   // terminal history. Only currently open or draft PRs can later produce a
   // merge transition, so retain that bounded watch set instead of every state
   // we have ever observed.
+  let baselineReady = false;
   const previouslyWatchablePrIds = new Set<string>();
   /** Merges a past pass watched but could not finish filing: still to announce, however late. */
   const unannouncedMergePrIds = new Set<string>();
@@ -508,6 +509,13 @@ export function createPrMergeAutoSettlementService(args: {
       unannouncedMergePrIds.clear();
       for (const id of unfinishedMergePrIds) unannouncedMergePrIds.add(id);
     };
+    // The first snapshot establishes enabledSince even for an empty project.
+    // After that neither settlement nor pending origin work can match without
+    // a merged PR. Still remember opens and clear disappeared PRs.
+    if (baselineReady && !prs.some((pr) => pr.state === "merged")) {
+      rememberSnapshot();
+      return;
+    }
     const settings = getSessionLifecycleSettings(args.db);
     const state = getPrMergeAutoSettlementState(args.db);
     if (!state) {
@@ -517,9 +525,11 @@ export function createPrMergeAutoSettlementService(args: {
         now: polledAt,
         enabled: settings.autoSettleLaneSessionsOnPrMerge,
       });
+      baselineReady = true;
       rememberSnapshot();
       return;
     }
+    baselineReady = true;
     if (!settings.autoSettleLaneSessionsOnPrMerge || !state.enabledSince) {
       rememberSnapshot();
       return;

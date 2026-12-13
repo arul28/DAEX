@@ -1140,7 +1140,7 @@ turn with a credit posts `reset_credit_available` with **Use reset**.
 
 ## Codex models and runtime
 
-DAEX pins Codex app-server 0.177.1 (`@openai/codex` in
+DAEX pins Codex app-server 0.177.4 (`@openai/codex` in
 `apps/desktop/package.json`) for chats and terminals. New Codex chats default to
 the model the manifest names (`defaults.providers.codex` in
 `shared/model-manifest.json`, currently GPT-6.3 Astra). Codex realtime voice
@@ -1154,10 +1154,14 @@ maximum context; the running thread's reported limit is authoritative. See
 
 ### Claude Agent SDK pipeline
 
-- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.321 in
+- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.346 in
   `apps/desktop/package.json` and `apps/ade-cli/package.json`). Each chat owns a
   `ClaudeQuery` fed by a `ClaudeInputPump` (`claudeInputPump.ts`) into
   `query.streamInput`; warmup uses `startup()`.
+- Managed Claude binaries receive inline settings during initialization.
+  When Auto mode cannot run its check, interactive chats ask for one-time
+  approval. An agent or a saved grant cannot approve that call. Unattended
+  turns refuse it. Existing policy denials still apply.
 - Plugins use `pluginDelivery: "initialize"` for DAEX's binary (keeps Windows
   command lines short); `plugins_applied: false` logs
   `agent_chat.claude_plugins_ignored`. `claudeSubprocessReaper.ts` reaps
@@ -1249,8 +1253,12 @@ plan card takes one answer at a time (`codexPlanHandoff.ts`).
 ### Codex permission switches
 
 Codex takes approval/sandbox changes at thread or turn start. Switching a live
-session to Full Auto auto-answers stale lane-confined gates from the old policy
-(turn-scoped, path-checked); ambiguous grants stay manual.
+session to Full Auto also resolves pending requests confined to the lane.
+When Codex names a file request's changes, Full Auto checks every path from
+the matching thread, turn and item, both ends of a move included. A grant root
+is binding, and a list this build cannot read whole still needs approval and is
+never remembered as a chat-wide grant. In modes that ask, “Allow for this
+chat” covers the requested root or the same set of files.
 
 ### Steer queue
 
@@ -1912,7 +1920,8 @@ Unfinished state is recovered and cleaned on reload.
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
   live turns, pending sends, pending input and claimed background work. On a
   DAEX Cloud computer, every idle release waits two minutes after a wake
-  (`holdIdleReleaseAfterWake`, fed by the keep-awake's `onWakeSign`): the
+  (`holdIdleReleaseAfterWake`, fed by the brain's wake monitor and the
+  keep-awake's `onWakeSign`): the
   links that close then died in the sleep, and the message that woke the
   computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`
@@ -2351,7 +2360,9 @@ knowing:
 - `ade.agentChat.modelCatalog({ mode?, refreshProvider? }, pin?)` answers for the
   machine that served it; composers pass their machine's pin.
   Opening the OpenAI list rechecks stale Codex models on that machine. Refresh
-  asks again immediately. When Codex reports a revoked or expired sign-in,
+  asks again immediately. Checking or unchecking an online computer under a
+  provider account refreshes that computer's model list in open composers.
+  When Codex reports a revoked or expired sign-in,
   its bundled list cannot establish which models the account can use. Sign
   back in to Codex on the affected computer and refresh the list.
 - `ade.agentChat.saveTempAttachment` (base64, 10 MB) /
@@ -2518,7 +2529,7 @@ ends first answers `cancel` in the worker and retires the card
 
 Providers without host elicitation (checked 2026-12-07): Droid 0.11.0 exposes only
 its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
-has no `elicitation/create` handler; Muse 1.4.25 has no elicitation API;
+has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
 ### Refusal fallback follows the model

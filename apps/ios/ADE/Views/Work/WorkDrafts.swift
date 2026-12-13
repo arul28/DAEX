@@ -363,7 +363,10 @@ final class WorkDraftController: ObservableObject {
   func refresh(syncService: SyncService, scope: WorkDraftScope) async {
     let token = UUID()
     refreshToken = token
-    guard syncService.canInvokeRemoteAction("chat.listDrafts") else {
+    let canListDrafts = scope.chatSessionId.map {
+      syncService.canInvokeChatRemoteAction("chat.listDrafts", sessionId: $0)
+    } ?? syncService.canInvokeRemoteAction("chat.listDrafts", targetProjectId: scope.projectId)
+    guard canListDrafts else {
       guard refreshToken == token else { return }
       entries = []
       return

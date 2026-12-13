@@ -2,7 +2,7 @@
 // Checks that analytics still arrive in PostHog.
 //
 // 1. The marketing site's first-party proxy (`/_t/` on daex.dev, rewritten
-//    by apps/web/vercel.json) answers as PostHog, not as the site. A rewrite
+//    by apps/web/worker/index.ts) answers as PostHog, not as the site. A rewrite
 //    that missed paths ending in `/` sent every site event to `index.html`
 //    from 2026-11-03 22:20 UTC to about 07:00 UTC on 2026-11-05, and nothing
 //    noticed.

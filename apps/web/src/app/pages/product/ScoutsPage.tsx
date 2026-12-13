@@ -26,7 +26,7 @@ function JobsSection() {
       <Container className="relative pb-[clamp(44px,5.5vw,76px)] pt-[clamp(56px,7vw,96px)]">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
           <Title lines={["Give each one", "a job and a clock"]} dark />
-          <p className="dx-lead dx-lines text-white/75 lg:text-right">
+          <p className="dx-glide dx-lead dx-lines text-white/75 lg:text-right">
             <span>Every hour, every morning, or when CI fails.</span>
             <span>It tells you only what matters.</span>
           </p>
@@ -44,7 +44,7 @@ function MakeOneSection() {
       <Container className="py-[clamp(44px,5.5vw,76px)]">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
           <Title lines={["Make one", "in a minute"]} />
-          <p className="dx-lead dx-lines text-[color:var(--dx-ink-2)] lg:text-right">
+          <p className="dx-glide dx-lead dx-lines text-[color:var(--dx-ink-2)] lg:text-right">
             <span>Pick an animal and where it lives.</span>
             <span>Then tell it what to watch.</span>
           </p>

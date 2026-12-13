@@ -140,13 +140,13 @@ export async function versionServedToRing(
 /**
  * Upserts one machine's check-in. A failure replaces a healthy row; a healthy
  * check-in after a failure keeps the failure and sets `recovered = 1`.
- * `newFailure`: this check-in turned an in-audience machine failing (the only
- * case that can change the auto-brake's counts).
+ * `newlyFailing`: this check-in turned the machine failing. `newFailure`: it
+ * did so in the audience (the only case that can change the auto-brake's counts).
  */
 export async function recordHealthReport(
   db: D1Database,
   args: UpdateHealthReportInput & { machineHash: string; accountHash: string; ringName: string; inAudience: boolean; now: number },
-): Promise<{ outcome: UpdateHealthOutcome; newFailure: boolean }> {
+): Promise<{ outcome: UpdateHealthOutcome; newlyFailing: boolean; newFailure: boolean }> {
   const previous = await db.prepare(`
     select outcome from update_health_reports
      where app_id = ? and track = ? and version = ? and platform = ? and machine_hash = ?
@@ -189,9 +189,11 @@ export async function recordHealthReport(
     args.now,
   ).run();
   const wasFailing = previous != null && previous.outcome !== "healthy";
+  const newlyFailing = args.outcome !== "healthy" && !wasFailing;
   return {
     outcome: wasFailing && args.outcome === "healthy" ? previous.outcome : args.outcome,
-    newFailure: args.inAudience && args.outcome !== "healthy" && !wasFailing,
+    newlyFailing,
+    newFailure: args.inAudience && newlyFailing,
   };
 }
 

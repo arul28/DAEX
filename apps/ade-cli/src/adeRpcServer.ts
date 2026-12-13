@@ -40,7 +40,7 @@ import { demoTrackRegistry } from "../../desktop/src/main/services/demoVideo/dem
 import { DIRTY_WORKTREE_PREFIX } from "../../desktop/src/main/services/prs/prService";
 import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/githubRateLimit";
 import { createHash, randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import {
   createRemoteCallerCaptures,
@@ -69,6 +69,7 @@ import {
 import { isRemoteWorkFileOp, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
@@ -7121,38 +7122,69 @@ async function runTool(args: {
   if (isToolHiddenForStandaloneChat(name, callerCtx)) {
     throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
   }
-  const runLocalCommand = (
+  const DEFAULT_LOCAL_COMMAND_TIMEOUT_MS = 15_000;
+  const runLocalCommand = async (
     command: string,
     commandArgs: string[],
-    options?: { env?: NodeJS.ProcessEnv }
-  ): { stdout: string; stderr: string } => {
-    const result = spawnSync(command, commandArgs, {
-      cwd: runtime.projectRoot,
-      encoding: "utf8",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ...(options?.env ?? {}),
-      },
+    options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }
+  ): Promise<{ stdout: string; stderr: string }> => {
+    const timeoutMs = Math.max(1_000, options?.timeoutMs ?? DEFAULT_LOCAL_COMMAND_TIMEOUT_MS);
+    return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(command, commandArgs, {
+        cwd: runtime.projectRoot,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        // `open -a` hands this environment to the app it starts.
+        env: guiAppLaunchEnv({
+          ...process.env,
+          ...(options?.env ?? {}),
+        }),
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finishError = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new JsonRpcError(JsonRpcErrorCode.toolFailed, message));
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finishError(`${command} timed out after ${timeoutMs}ms`);
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
+      child.once("error", (error) => {
+        finishError(`${command} failed: ${error.message || "unknown error"}`);
+      });
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          const detail = (stderr || stdout || (signal ? `terminated by ${signal}` : "unknown error")).trim() || "unknown error";
+          reject(new JsonRpcError(JsonRpcErrorCode.toolFailed, `${command} failed: ${detail}`));
+          return;
+        }
+        resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+      });
     });
-    if (result.status !== 0) {
-      throw new JsonRpcError(
-        JsonRpcErrorCode.toolFailed,
-        `${command} failed: ${(result.stderr || result.stdout || "unknown error").trim() || "unknown error"}`,
-      );
-    }
-    return {
-      stdout: typeof result.stdout === "string" ? result.stdout.trim() : "",
-      stderr: typeof result.stderr === "string" ? result.stderr.trim() : "",
-    };
   };
-  const tryLocalCommand = (
+  const tryLocalCommand = async (
     command: string,
     commandArgs: string[],
-    options?: { env?: NodeJS.ProcessEnv }
-  ): { stdout: string; stderr: string } | null => {
+    options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }
+  ): Promise<{ stdout: string; stderr: string } | null> => {
     try {
-      return runLocalCommand(command, commandArgs, options);
+      return await runLocalCommand(command, commandArgs, options);
     } catch {
       return null;
     }
@@ -7273,10 +7305,15 @@ async function runTool(args: {
     };
   };
   const activateApp = async (app: string): Promise<void> => {
-    runLocalCommand("open", ["-a", app]);
+    await runLocalCommand("open", ["-a", app]);
     const capabilities = getLocalComputerUseCapabilities();
     if (capabilities.environmentInfo.available) {
-      tryLocalCommand("osascript", ["-e", `tell application ${JSON.stringify(app)} to activate`]);
+      await tryLocalCommand("osascript", [
+        "-e",
+        "on run argv\ntell application (item 1 of argv) to activate\nend run",
+        "--",
+        app,
+      ]);
     }
     await sleep(250);
   };
@@ -9614,14 +9651,14 @@ async function runTool(args: {
     }
     const capabilities = getLocalComputerUseCapabilities();
     const frontmostApp = capabilities.environmentInfo.available
-      ? tryLocalCommand("osascript", [
+      ? (await tryLocalCommand("osascript", [
           "-e",
           "tell application \"System Events\" to get name of first application process whose frontmost is true",
-        ])?.stdout || null
+        ]))?.stdout || null
       : null;
     let displays: unknown = [];
     if (includeDisplays && capabilities.environmentInfo.available) {
-      const displayResult = tryLocalCommand("system_profiler", ["SPDisplaysDataType", "-json"]);
+      const displayResult = await tryLocalCommand("system_profiler", ["SPDisplaysDataType", "-json"]);
       if (displayResult?.stdout) {
         try {
           displays = JSON.parse(displayResult.stdout);
@@ -9648,7 +9685,7 @@ async function runTool(args: {
     if (activate) {
       await activateApp(app);
     } else {
-      runLocalCommand("open", ["-a", app]);
+      await runLocalCommand("open", ["-a", app]);
     }
     if (waitMs > 0) {
       await sleep(waitMs);
@@ -9678,31 +9715,37 @@ async function runTool(args: {
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "click requires numeric x and y coordinates.");
       }
-      runLocalCommand("swift", [
-        "-e",
+      await runLocalCommand(
+        "swift",
         [
-          "import CoreGraphics",
-          "let x = Double(CommandLine.arguments[1]) ?? 0",
-          "let y = Double(CommandLine.arguments[2]) ?? 0",
-          "let point = CGPoint(x: x, y: y)",
-          "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
-          "move.post(tap: .cghidEventTap)",
-          "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
-          "down.post(tap: .cghidEventTap)",
-          "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
-          "up.post(tap: .cghidEventTap)",
-        ].join("\n"),
-        String(x),
-        String(y),
-      ]);
+          "-e",
+          [
+            "import CoreGraphics",
+            "let x = Double(CommandLine.arguments[1]) ?? 0",
+            "let y = Double(CommandLine.arguments[2]) ?? 0",
+            "let point = CGPoint(x: x, y: y)",
+            "let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!",
+            "move.post(tap: .cghidEventTap)",
+            "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!",
+            "down.post(tap: .cghidEventTap)",
+            "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!",
+            "up.post(tap: .cghidEventTap)",
+          ].join("\n"),
+          String(x),
+          String(y),
+        ],
+        { timeoutMs: 60_000 },
+      );
       return { action, x, y, app };
     }
     if (action === "type") {
       ensureLocalComputerUse(name, "guiInteraction");
       const text = assertNonEmptyString(toolArgs.text, "text");
-      runLocalCommand("osascript", [
+      await runLocalCommand("osascript", [
         "-e",
-        `tell application "System Events" to keystroke ${JSON.stringify(text)}`,
+        "on run argv\ntell application \"System Events\" to keystroke (item 1 of argv)\nend run",
+        "--",
+        text,
       ]);
       return { action, textLength: text.length, app };
     }
@@ -9711,14 +9754,16 @@ async function runTool(args: {
       const key = assertNonEmptyString(toolArgs.key, "key").trim().toLowerCase();
       const keyCodeMap: Record<string, number> = { enter: 36, return: 36, tab: 48, escape: 53, esc: 53, space: 49 };
       if (keyCodeMap[key] != null) {
-        runLocalCommand("osascript", [
+        await runLocalCommand("osascript", [
           "-e",
           `tell application "System Events" to key code ${keyCodeMap[key]}`,
         ]);
       } else {
-        runLocalCommand("osascript", [
+        await runLocalCommand("osascript", [
           "-e",
-          `tell application "System Events" to keystroke ${JSON.stringify(key)}`,
+          "on run argv\ntell application \"System Events\" to keystroke (item 1 of argv)\nend run",
+          "--",
+          key,
         ]);
       }
       return { action, key, app };
@@ -9748,7 +9793,7 @@ async function runTool(args: {
     const commandArgs = ["-x"];
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
-    runLocalCommand("screencapture", commandArgs);
+    await runLocalCommand("screencapture", commandArgs);
     await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
@@ -9784,7 +9829,7 @@ async function runTool(args: {
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
     const recordedFrom = new Date().toISOString();
-    runLocalCommand("screencapture", commandArgs);
+    await runLocalCommand("screencapture", commandArgs, { timeoutMs: (durationSec + 30) * 1_000 });
     const recordedTo = new Date().toISOString();
     await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
     return await ingestLocalComputerUseArtifact({

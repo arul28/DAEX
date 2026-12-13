@@ -16,7 +16,7 @@ ever sees it.
 | Display name | DAEX | ADE | Always "DAEX", in capitals (owner decision 2026-11-27; it replaced an earlier title-case spelling that never shipped). Said "dax", so the article is "a": "a DAEX chat". Lowercase `daex` only for the command, domain, scheme and package names. First mention in onboarding and release notes: "DAEX (formerly ADE)". |
 | CLI | `daex` | `ade` | `daex` is the primary command; `ade` stays installed as a permanent alias. |
 | Feature names | DAEX Cloud, DAEX Beta, `daex code` | ADE Cloud, ADE Beta, `ade code` | Same pattern for any "ADE <feature>" name. |
-| Domain | daex.dev | ade-app.dev | Site, docs, download, install links and outbound Resend emails (`support@daex.dev`, `notifications@daex.dev`) use daex.dev. ade-app.dev pages 301 to the same path and query on daex.dev (`apps/web/vercel.json`). Sign-in (`clerk.ade-app.dev`), the web app (`app.ade-app.dev`), API hosts, and `/open`, `/pair`, `/device` and `/invite` links stay on ade-app.dev for now. |
+| Domain | daex.dev | ade-app.dev | Site, docs, download, install links and outbound Resend emails (`support@daex.dev`, `notifications@daex.dev`) use daex.dev. ade-app.dev pages 301 to the same path and query on daex.dev (`apps/web/worker/index.ts`). Sign-in (`clerk.ade-app.dev`), the web app (`app.ade-app.dev`), API hosts, and `/open`, `/pair`, `/device` and `/invite` links stay on ade-app.dev for now. |
 | npm scope | `@daex-dev` | `@ade-dev` | |
 | URL scheme | `daex://` | `ade://` | `ade://` is accepted forever. |
 

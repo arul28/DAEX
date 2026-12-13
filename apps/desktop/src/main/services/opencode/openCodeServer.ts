@@ -141,6 +141,7 @@ type OpenCodeServerInstance = {
 type OpenCodeServerLaunchArgs = {
   port: number;
   env: NodeJS.ProcessEnv;
+  startTimeoutMs: number;
 };
 
 type OpenCodeServeLaunchSpec = {
@@ -172,6 +173,31 @@ type OpenCodeServerEntry = {
 
 const PORT_RETRY_ATTEMPTS = 3;
 const OPEN_CODE_SERVER_START_TIMEOUT_MS = 20_000;
+/**
+ * A start that missed the first deadline gets one more, longer try. A computer
+ * still busy booting, or an old server still letting go of OpenCode's database,
+ * can hold a cold start past 20 s; the same start a minute later takes ~2 s.
+ */
+const OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS = 45_000;
+/** How much of a timed-out server's own output the retry log keeps. */
+const START_OUTPUT_TAIL_CHARS = 1_500;
+/** A listen line that landed at the deadline: how long its listener lookup may still take. */
+const LISTENER_LOOKUP_GRACE_MS = 5_000;
+/** How long the slow-start retry waits for the timed-out server to let go of OpenCode's database. */
+const TIMED_OUT_SERVER_EXIT_WAIT_MS = 3_000;
+
+/** A start that printed no listen line in time; keeps what the server did print. */
+class OpenCodeStartTimeoutError extends Error {
+  readonly outputTail: string;
+  /** Settles once the timed-out server process has exited. */
+  readonly exited: Promise<void>;
+  constructor(timeoutMs: number, output: string, exited: Promise<void>) {
+    super(`Timeout waiting for server to start after ${timeoutMs}ms`);
+    this.name = "OpenCodeStartTimeoutError";
+    this.outputTail = output.trim().slice(-START_OUTPUT_TAIL_CHARS);
+    this.exited = exited;
+  }
+}
 /** The shared server outlives a quiet spell; restarting it costs a cold boot. */
 const SHARED_SERVER_IDLE_MS = 10 * 60_000;
 /** A per-chat profile has no other users; free its memory soon after release. */
@@ -573,12 +599,19 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
 
   let output = "";
   let resolved = false;
+  const exited = new Promise<void>((resolve) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) resolve();
+    else proc.once("exit", () => resolve());
+  });
   const exitHandlers: Array<(error: Error) => void> = [];
   /** Set when the server exits after it started, for a handler added later. */
   let exitError: Error | null = null;
 
   return await new Promise<OpenCodeServerInstance>((resolve, reject) => {
+    // Set once startup ended either way, so a deadline already in flight can't act after it.
+    let startupEnded = false;
     const cleanupStartup = (): void => {
+      startupEnded = true;
       clearTimeout(timeoutId);
       proc.stdout?.off("data", onStdout);
       proc.stderr?.off("data", onStderr);
@@ -587,18 +620,28 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
 
     // A failed attempt keeps the config file: the port-conflict retry launches
     // with the same one, and startEntry removes it when every attempt fails.
-    let failed = false;
     const fail = (error: Error): void => {
-      failed = true;
       cleanupStartup();
       stopChildProcess(proc);
       if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: true });
       reject(error);
     };
 
-    const timeoutId = setTimeout(() => {
-      fail(new Error(`Timeout waiting for server to start after ${OPEN_CODE_SERVER_START_TIMEOUT_MS}ms`));
-    }, OPEN_CODE_SERVER_START_TIMEOUT_MS);
+    const timedOut = (): void => fail(new OpenCodeStartTimeoutError(args.startTimeoutMs, output, exited));
+    // After a frozen event loop the deadline timer runs before the poll phase
+    // reads the pipe, so a server that printed its listen line during the
+    // freeze would lose to it. One I/O turn first lets that line land; a
+    // listener lookup it started then gets a short grace, not forever.
+    let timeoutId = setTimeout(() => {
+      setImmediate(() => {
+        if (startupEnded) return;
+        if (resolved) {
+          timeoutId = setTimeout(timedOut, LISTENER_LOOKUP_GRACE_MS);
+          return;
+        }
+        timedOut();
+      });
+    }, args.startTimeoutMs);
 
     const onStdout = (chunk: Buffer): void => {
       if (resolved) return;
@@ -625,7 +668,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
         void resolveOpenCodeListenerPidAsync(args.port)
           .catch(() => null)
           .then((found) => {
-            if (failed) return;
+            if (startupEnded) return;
             cleanupStartup();
             const listenerPid = found ?? proc.pid ?? null;
             resolve({
@@ -679,25 +722,45 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
   });
 }
 
-async function launchOpenCodeServerWithRetry(env: NodeJS.ProcessEnv): Promise<OpenCodeServerInstance> {
+async function launchOpenCodeServerWithRetry(
+  env: NodeJS.ProcessEnv,
+  logger?: Logger | null,
+): Promise<OpenCodeServerInstance> {
   const binaryPath = resolveOpenCodeBinaryPath();
-  let lastError: unknown;
-  let lastPort = 0;
-  for (let attempt = 0; attempt < PORT_RETRY_ATTEMPTS; attempt += 1) {
+  let portConflicts = 0;
+  let slowStartRetried = false;
+  for (;;) {
     const port = await findAvailablePort();
-    lastPort = port;
     protectedLaunchPorts.add(port);
+    const startTimeoutMs = slowStartRetried ? OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS : OPEN_CODE_SERVER_START_TIMEOUT_MS;
     try {
-      return await launchOpenCodeServer({ port, env });
+      return await launchOpenCodeServer({ port, env, startTimeoutMs });
     } catch (error) {
       protectedLaunchPorts.delete(port);
-      lastError = error;
-      if (!isPortConflict(error)) {
+      if (error instanceof OpenCodeStartTimeoutError) {
+        logger?.warn("opencode.server_start_timeout", {
+          port,
+          timeoutMs: startTimeoutMs,
+          willRetry: !slowStartRetried,
+          output: error.outputTail || null,
+        });
+        // One longer try, not a failed turn: the slow start is almost always the machine, not OpenCode.
+        if (!slowStartRetried) {
+          slowStartRetried = true;
+          // The stopped server may still hold OpenCode's database: let it go first, briefly.
+          await Promise.race([
+            error.exited,
+            new Promise<void>((resolve) => { setTimeout(resolve, TIMED_OUT_SERVER_EXIT_WAIT_MS).unref?.(); }),
+          ]);
+          continue;
+        }
+      }
+      // A port taken meanwhile gets a fresh one, a few times; anything else ends the start.
+      if (!isPortConflict(error) || ++portConflicts >= PORT_RETRY_ATTEMPTS) {
         throw toOpenCodeLaunchError(error, { port, binaryPath });
       }
     }
   }
-  throw toOpenCodeLaunchError(lastError, { port: lastPort, binaryPath });
 }
 
 function logServerEvent(
@@ -854,7 +917,7 @@ async function startEntry(args: {
   });
   let server: OpenCodeServerInstance;
   try {
-    server = await launchOpenCodeServerWithRetry(env);
+    server = await launchOpenCodeServerWithRetry(env, args.logger);
   } catch (error) {
     removeProfileConfig(configFile);
     throw error;

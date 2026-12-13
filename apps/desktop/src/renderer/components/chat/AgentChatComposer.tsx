@@ -2594,8 +2594,10 @@ function AgentChatComposerImpl({
   compactionPulse = false,
   onCompactContext,
   compactSessionProvider,
-  draft,
+  draft: draftProp,
   draftStore,
+  richModeActiveRef,
+  onRichModeChange,
   promptHistory = [],
   onPromptHistoryNavigate,
   attachments,
@@ -2876,8 +2878,12 @@ function AgentChatComposerImpl({
    */
   compactSessionProvider?: string | null;
   draft: string;
-  /** Optional external draft store from `LiveDraftComposer` so children like `ComposerDrafts` can read/subscribe without taking raw `draft` as a prop. */
+  /** Optional external draft store from `LiveDraftComposer` so children like `ComposerDrafts` and `PlainComposerTextarea` can read/subscribe without re-rendering `AgentChatComposerImpl` on plain keystrokes. */
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  /** Internal ref kept in sync with `useRichComposer` by `LiveDraftComposer` so plain-typing bailout never fires while the rich editor is active. */
+  richModeActiveRef?: React.MutableRefObject<boolean>;
+  /** Internal callback from `LiveDraftComposer` so promoting to rich mode immediately syncs `lastSyncedDraftRef` to the live store value. */
+  onRichModeChange?: (rich: boolean) => void;
   /** Chronological prompts from the selected chat, oldest first. */
   promptHistory?: readonly AgentChatPromptHistoryEntry[];
   /** Called when keyboard history selects a prompt so the transcript can follow it. */
@@ -3234,6 +3240,12 @@ function AgentChatComposerImpl({
   appControlOpen?: boolean;
   onToggleAppControl?: () => void;
 }) {
+  // When `LiveDraftComposer` holds `draftProp` steady during plain typing so
+  // plain keystrokes skip re-rendering `AgentChatComposerImpl`, any render
+  // triggered internally (e.g. `promoteToRichEditor` on image paste) or by
+  // another prop MUST read the live store value so seeding the rich editor or
+  // running effects/handlers never sees stale text.
+  const draft = draftStore ? draftStore.get() : draftProp;
   // The pane's chat API: the project chat domain, or the personal-chat adapter.
   const agentChatApi = useAgentChatApi();
   const agentChatApiRef = useRef(agentChatApi);
@@ -3889,6 +3901,12 @@ function AgentChatComposerImpl({
     || iosElementContextItems.length > 0
     || appControlContextItems.length > 0
     || builtInBrowserContextItems.length > 0;
+  if (richModeActiveRef) {
+    richModeActiveRef.current = useRichComposer;
+  }
+  useLayoutEffect(() => {
+    onRichModeChange?.(useRichComposer);
+  }, [onRichModeChange, useRichComposer]);
   /**
    * An approval (or plan, permissions, model choice) is waiting, and the
    * composer stays open anyway: sending declines every waiting card, then
@@ -5193,7 +5211,7 @@ function AgentChatComposerImpl({
   }, [draft]);
   const setUltrathinkKeyword = useCallback((enabled: boolean) => {
     if (!useRichComposer) {
-      const currentDraft = ultrathinkDraftRef.current;
+      const currentDraft = draftStore ? draftStore.get() : ultrathinkDraftRef.current;
       onDraftChange(enabled
         ? addUltrathinkKeyword(currentDraft, plainUltrathinkExcludedRangesRef.current)
         : removeUltrathinkKeyword(currentDraft, plainUltrathinkExcludedRangesRef.current));
@@ -5217,7 +5235,7 @@ function AgentChatComposerImpl({
       }
     }
     syncRichDraft();
-  }, [onDraftChange, serializeRichEditor, syncRichDraft, useRichComposer]);
+  }, [draftStore, onDraftChange, serializeRichEditor, syncRichDraft, useRichComposer]);
   // The agent's per-message actions (a swarm, a workflow, a review, a goal),
   // with Ultrathink first: like "ultrathink", each is text in the draft, so
   // the draft is the only state and typing the command by hand turns its chip
@@ -5273,14 +5291,15 @@ function AgentChatComposerImpl({
     const action = messageActionDefs.find((candidate) => candidate.id === id);
     if (!action) return;
     if (!useRichComposer) {
-      onDraftChange(setMessageActionInDraft(ultrathinkDraftRef.current, action, enabled, messageActionDefs));
+      const currentDraft = draftStore ? draftStore.get() : ultrathinkDraftRef.current;
+      onDraftChange(setMessageActionInDraft(currentDraft, action, enabled, messageActionDefs));
       return;
     }
     const editor = richEditorRef.current;
     if (!editor) return;
     setMessageActionInEditor(editor, action, enabled, messageActionDefs, serializeRichEditor());
     syncRichDraft();
-  }, [messageActionDefs, onDraftChange, serializeRichEditor, setUltrathinkKeyword, syncRichDraft, useRichComposer]);
+  }, [draftStore, messageActionDefs, onDraftChange, serializeRichEditor, setUltrathinkKeyword, syncRichDraft, useRichComposer]);
   // `setMessageAction` changes with every draft (Ultrathink's setter
   // serializes the editor); the effort picker gets a stable handle that calls
   // the latest one, so it re-renders only when a chip itself moves.
@@ -6415,13 +6434,14 @@ function AgentChatComposerImpl({
       return;
     }
     appliedBrowserTabInsertIdRef.current = request.id;
-    const caret = Math.min(Math.max(0, lastPlainSelectionRef.current ?? draft.length), draft.length);
-    const head = draft.slice(0, caret);
-    const tail = draft.slice(caret);
+    const currentDraft = draftStore ? draftStore.get() : draft;
+    const caret = Math.min(Math.max(0, lastPlainSelectionRef.current ?? currentDraft.length), currentDraft.length);
+    const head = currentDraft.slice(0, caret);
+    const tail = currentDraft.slice(caret);
     const inserted = `${head && !/\s$/.test(head) ? " " : ""}${request.token}${/^\s/.test(tail) ? "" : " "}`;
     richPromotionCaretRef.current = head.length + inserted.length;
     onDraftChange(`${head}${inserted}${tail}`);
-  }, [browserTabInsertRequest, draft, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
+  }, [browserTabInsertRequest, draft, draftStore, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
 
   /** Light up one part of a model chip and open its list. */
   const openModelChipSegment = useCallback((chip: HTMLElement, segment: ModelChipSegment) => {
@@ -6567,7 +6587,7 @@ function AgentChatComposerImpl({
       const after = atCaret ? text.slice(serializedComposerOffsetAt(editor, caret.endContainer, caret.endOffset, text)) : "";
       insertTextIntoRichEditor(spaceDictatedText(before, insertion, after));
     } else {
-      const current = draft;
+      const current = draftStore ? draftStore.get() : draft;
       const caret = lastPlainSelectionRef.current ?? current.length;
       const start = Math.max(0, Math.min(caret, current.length));
       const before = current.slice(0, start);
@@ -6592,7 +6612,7 @@ function AgentChatComposerImpl({
     }
     // Brief shimmer over the insert (CSS honors prefers-reduced-motion).
     triggerVoiceShimmer();
-  }, [draft, insertTextIntoRichEditor, onDraftChange, resizeTextarea, triggerVoiceShimmer, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, triggerVoiceShimmer, useRichComposer]);
 
   // ── App-global dictation target registration ─────────────────────────────
   // Register this composer as the active dictation target so the app-global
@@ -7665,10 +7685,10 @@ function AgentChatComposerImpl({
   /** A search pick lands as ↑ would: ↓ past the newest still restores the draft. */
   const pickPromptFromSearch = useCallback((entry: AgentChatPromptHistoryEntry, index: number) => {
     setPromptSearchOpen(false);
-    const currentText = useRichComposer ? serializeRichEditor() : draft;
+    const currentText = useRichComposer ? serializeRichEditor() : (draftStore ? draftStore.get() : draft);
     if (promptHistoryIndexRef.current === null) stashDraftBeforeHistory(currentText);
     applyPromptHistoryEntry(entry, index, currentText);
-  }, [applyPromptHistoryEntry, draft, serializeRichEditor, stashDraftBeforeHistory, useRichComposer]);
+  }, [applyPromptHistoryEntry, draft, draftStore, serializeRichEditor, stashDraftBeforeHistory, useRichComposer]);
   const closePromptSearch = useCallback((restoreFocus = true) => {
     setPromptSearchOpen(false);
     if (restoreFocus) focusComposerInputRef.current();
@@ -7865,8 +7885,9 @@ function AgentChatComposerImpl({
       if (attachmentPickerOpen) { setAttachmentPickerOpen(false); return; }
       // While a card waits under an open composer, Escape clears a typed
       // redirect first; only an empty composer cancels the card.
-      if (pendingInput && !(pendingRedirectActive && draft.length)) { onApproval("cancel"); return; }
-      if (draft.length) { onDraftChange(""); return; }
+      const currentDraftLen = draftStore ? draftStore.get().length : draft.length;
+      if (pendingInput && !(pendingRedirectActive && currentDraftLen)) { onApproval("cancel"); return; }
+      if (currentDraftLen) { onDraftChange(""); return; }
       if (offeredPromptSuggestion) onDismissPromptSuggestion?.();
       return;
     }
@@ -7987,8 +8008,9 @@ function AgentChatComposerImpl({
         draftsSetAsideForQuestion.set(questionOwnerId, "");
         return;
       }
-      rememberDraftSetAside(questionOwnerId, latestDraftRef.current);
-      if (latestDraftRef.current.length) writeAnswerDraft("");
+      const liveDraft = getComposerDraft();
+      rememberDraftSetAside(questionOwnerId, liveDraft);
+      if (liveDraft.length) writeAnswerDraft("");
       return;
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
@@ -7996,8 +8018,8 @@ function AgentChatComposerImpl({
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
-    if (saved.length && !latestDraftRef.current.trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, questionOwnerId, writeAnswerDraft]);
+    if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
+  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.
@@ -8137,10 +8159,11 @@ function AgentChatComposerImpl({
 
     const node = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
     if (!node) return true;
-    const start = node.selectionStart ?? draft.length;
+    const currentDraft = getComposerDraft();
+    const start = node.selectionStart ?? currentDraft.length;
     const end = node.selectionEnd ?? start;
     const normalized = normalizeComposerNewlines(payload.text);
-    const next = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
+    const next = `${currentDraft.slice(0, start)}${normalized}${currentDraft.slice(end)}`;
     const nextCaret = start + normalized.length;
     onDraftChange(next);
     lastPlainSelectionRef.current = nextCaret;
@@ -8339,8 +8362,9 @@ function AgentChatComposerImpl({
       if (useRichComposer) {
         insertTextIntoRichEditor(`${token} `);
       } else {
-        const separator = draft.length && !/\s$/.test(draft) ? " " : "";
-        onDraftChange(`${draft}${separator}${token} `);
+        const currentDraft = getComposerDraft();
+        const separator = currentDraft.length && !/\s$/.test(currentDraft) ? " " : "";
+        onDraftChange(`${currentDraft}${separator}${token} `);
       }
       return;
     }
@@ -8721,7 +8745,7 @@ function AgentChatComposerImpl({
     if (parallelChatMode) {
       if (busy || parallelLaunchBusy) return;
       if (parallelModelSlots.length < 2) return;
-      const hasPrompt = draft.trim().length > 0;
+      const hasPrompt = getComposerDraft().trim().length > 0;
       const hasAttachments = attachments.length > 0 || contextAttachmentCount > 0;
       if (!hasPrompt && !hasAttachments) return;
       closeCommandMenu();
@@ -8738,7 +8762,7 @@ function AgentChatComposerImpl({
       && onSubmitToCloud
     ) {
       if (busy || backgroundLaunchBusy || parallelLaunchBusy || composerInputLocked || pendingRedirectActive) return;
-      const trimmed = draft.trim();
+      const trimmed = getComposerDraft().trim();
       const block = resolveCloudSendBlock({
         hasEligibleModels: cloudHasEligibleModels,
         modelReady: cloudModelReady,
@@ -8783,7 +8807,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, draft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -9121,7 +9145,8 @@ function AgentChatComposerImpl({
   const handleCommandMenuSelectLatest = useLatestCallback(handleCommandMenuSelect);
   const handleProjectSecretSaved = useLatestCallback((name: string) => {
     const note = projectSecretComposerNote(name);
-    onDraftChange(draft.trim().length ? `${draft.replace(/\s+$/, "")}\n\n${note}` : note);
+    const currentDraft = getComposerDraft();
+    onDraftChange(currentDraft.trim().length ? `${currentDraft.replace(/\s+$/, "")}\n\n${note}` : note);
     showToast({
       tone: "success",
       title: `${name} saved to this project`,
@@ -10816,10 +10841,10 @@ function AgentChatComposerImpl({
                     </div>
                   </div>
                 ) : null}
-                <textarea
-                  ref={textareaRef}
-                  dir="auto"
-                  value={draft}
+                <PlainComposerTextarea
+                  textareaRef={textareaRef}
+                  draft={draft}
+                  draftStore={draftStore}
                   onChange={(event) => {
                     noteComposerTypingActivity();
                     const val = event.target.value;
@@ -10852,7 +10877,6 @@ function AgentChatComposerImpl({
                     }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
-                  rows={1}
                   onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
@@ -10878,11 +10902,7 @@ function AgentChatComposerImpl({
                     evaluatePlainTrigger(node, caret, false);
                   }}
                   disabled={parallelLaunchBusy || composerInputLocked}
-                  autoComplete="on"
-                  autoCorrect="on"
-                  autoCapitalize="sentences"
-                  spellCheck={true}
-                  aria-label={composerInputAccessibleLabel}
+                  ariaLabel={composerInputAccessibleLabel}
                   className={cn(
                     "block min-h-[28px] w-full resize-none overflow-y-auto bg-transparent px-4 py-2.5 [field-sizing:content] text-start [unicode-bidi:plaintext] text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors placeholder:text-muted-fg/30",
                     // The textarea sits above the token overlay with transparent text, so the
@@ -10894,10 +10914,7 @@ function AgentChatComposerImpl({
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                   )}
                   style={{ maxHeight: textareaMaxHeightPx, ...(plainOverlayContent ? { caretColor: "var(--color-fg)" } : {}) }}
-                  data-chat-layout-variant={layoutVariant}
-                  data-chat-composer-text=""
-                  // A suggestion draws as its own one-line hint: a long placeholder
-                  // would wrap, and the field sizes itself to fit it.
+                  layoutVariant={layoutVariant}
                   placeholder={offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
@@ -11361,19 +11378,166 @@ const AGENT_CHAT_COMPOSER_MEMO_OPTIONS = {
   keepIdentityFor: ["onSearchAttachments"],
 };
 
+const NOOP_DRAFT_SUBSCRIBE = () => () => {};
+
+/**
+ * Leaf `<textarea>` that subscribes directly to `draftStore` so plain typing
+ * updates only this single DOM input instead of re-rendering the 205-hook
+ * `AgentChatComposerImpl` tree on every keystroke.
+ */
+const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
+  textareaRef,
+  draft,
+  draftStore,
+  onChange,
+  onInput,
+  onScroll,
+  onCompositionStart,
+  onCompositionEnd,
+  onSelect,
+  disabled,
+  ariaLabel,
+  className,
+  style,
+  layoutVariant,
+  placeholder,
+  onKeyDown,
+  onPaste,
+  onCopy,
+  onCut,
+}: {
+  textareaRef: React.RefObject<HTMLTextAreaElement>;
+  draft: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
+  onInput?: React.FormEventHandler<HTMLTextAreaElement>;
+  onScroll: React.UIEventHandler<HTMLTextAreaElement>;
+  onCompositionStart: React.CompositionEventHandler<HTMLTextAreaElement>;
+  onCompositionEnd: React.CompositionEventHandler<HTMLTextAreaElement>;
+  onSelect: React.ReactEventHandler<HTMLTextAreaElement>;
+  disabled: boolean;
+  ariaLabel: string;
+  className: string;
+  style: React.CSSProperties;
+  layoutVariant: string;
+  placeholder: string;
+  onKeyDown: React.KeyboardEventHandler<HTMLTextAreaElement>;
+  onPaste: React.ClipboardEventHandler<HTMLTextAreaElement>;
+  onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
+  onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
+}) {
+  const storeValue = useSyncExternalStore(
+    draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
+    draftStore ? draftStore.get : () => draft,
+  );
+  const value = draftStore ? storeValue : draft;
+  return (
+    <textarea
+      ref={textareaRef}
+      dir="auto"
+      value={value}
+      onChange={onChange}
+      rows={1}
+      onInput={onInput}
+      onScroll={onScroll}
+      onCompositionStart={onCompositionStart}
+      onCompositionEnd={onCompositionEnd}
+      onSelect={onSelect}
+      disabled={disabled}
+      autoComplete="on"
+      autoCorrect="on"
+      autoCapitalize="sentences"
+      spellCheck={true}
+      aria-label={ariaLabel}
+      className={className}
+      style={style}
+      data-chat-layout-variant={layoutVariant}
+      data-chat-composer-text=""
+      placeholder={placeholder}
+      onKeyDown={onKeyDown}
+      onPaste={onPaste}
+      onCopy={onCopy}
+      onCut={onCut}
+    />
+  );
+});
+
+/**
+ * True when `text` is non-empty plain text with no composer triggers, chip
+ * tokens, URLs, or keyword actions (`ultrathink` / `ultracode`). While both
+ * the previously synced draft and the live draft satisfy this, `LiveDraftComposer`
+ * keeps its prop snapshot stable so only `PlainComposerTextarea` re-renders.
+ */
+function isPlainNonEmptyDraft(text: string): boolean {
+  if (!text) return false;
+  let hasNonWhitespace = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    // Special composer tokens: '@', '/', '$', '#', '<', '[', '!', ':' (for '://').
+    if (
+      code === 64 || code === 47 || code === 36 || code === 35
+      || code === 60 || code === 91 || code === 33 || code === 58
+    ) {
+      return false;
+    }
+    if (!hasNonWhitespace && code > 32 && code !== 160) {
+      hasNonWhitespace = true;
+    }
+  }
+  if (!hasNonWhitespace) return false;
+  if (text.length >= 9 && /(?:ultrathink|ultracode)/i.test(text)) return false;
+  return true;
+}
+
 export const AgentChatComposer = memoWithLatestHandlers(AgentChatComposerImpl, AGENT_CHAT_COMPOSER_MEMO_OPTIONS);
 
 /**
  * The composer reading its text from the pane's draft store. The subscription
- * sits inside the memo, so a keystroke renders this and the composer, and the
- * wrapper that refreshes the handlers renders only with the pane.
+ * sits inside the memo, and for plain non-empty typing in the `<textarea>`
+ * fast path `getSnapshot` holds the synced draft string steady so only
+ * `PlainComposerTextarea` re-renders on each keystroke while `AgentChatComposerImpl`
+ * stays completely bailed out until empty/non-empty transitions or special
+ * triggers occur.
  */
 export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftComposer({
   draftStore,
   ...rest
-}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore"> & {
+}: Omit<ComponentProps<typeof AgentChatComposerImpl>, "draft" | "draftStore" | "richModeActiveRef" | "onRichModeChange"> & {
   draftStore: Pick<ComposerDraftStore, "get" | "subscribe">;
 }) {
-  const draft = useSyncExternalStore(draftStore.subscribe, draftStore.get);
-  return <AgentChatComposerImpl {...rest} draft={draft} draftStore={draftStore} />;
+  const richModeActiveRef = useRef(false);
+  const [richModeActive, setRichModeActive] = useState(false);
+  const lastSyncedDraftRef = useRef<string>(draftStore.get());
+  const mustSyncExactDraft = Boolean(
+    richModeActive
+    || rest.sendBlockExempt
+    || rest.pendingInput
+    || !TEXTAREA_FIELD_SIZING_SUPPORTED
+    || rest.iosElementContextItems?.length
+    || rest.appControlContextItems?.length
+    || rest.builtInBrowserContextItems?.length,
+  );
+  const getSnapshot = useCallback(() => {
+    const live = draftStore.get();
+    if (
+      mustSyncExactDraft
+      || richModeActiveRef.current
+      || !isPlainNonEmptyDraft(live)
+      || !isPlainNonEmptyDraft(lastSyncedDraftRef.current)
+    ) {
+      lastSyncedDraftRef.current = live;
+      return live;
+    }
+    return lastSyncedDraftRef.current;
+  }, [draftStore, mustSyncExactDraft]);
+  const draft = useSyncExternalStore(draftStore.subscribe, getSnapshot);
+  return (
+    <AgentChatComposerImpl
+      {...rest}
+      draft={draft}
+      draftStore={draftStore}
+      richModeActiveRef={richModeActiveRef}
+      onRichModeChange={setRichModeActive}
+    />
+  );
 }, AGENT_CHAT_COMPOSER_MEMO_OPTIONS);

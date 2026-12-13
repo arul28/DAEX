@@ -324,7 +324,7 @@ import { localLinkOwnership } from "../../../ade-cli/src/services/projects/local
 import { projectRegistryDiagnosticAttachment } from "../../../ade-cli/src/services/projects/projectRegistryJournal";
 import { isRemoteMachineEvent } from "./sentry/desktopDiagnostics";
 import { buildRosterSnapshot } from "../../../ade-cli/src/services/sync/rosterBuilder";
-import { activeCompileCacheDir, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
+import { activeCompileCacheDir, flushActiveCompileCache, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
 import {
   detectDefaultBaseRef,
   hasGitEntryAbove,
@@ -4915,10 +4915,10 @@ app.whenReady().then(async () => {
     }
   };
   const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
-    const ctx = await resolveSharedTrafficCopContext({
-      secretsDir: machineAdeLayout.secretsDir,
-      readMachineKey: () => readNotificationMachineKey(),
-    });
+    // Its default reader sends the directory machine key (`sync-cloud-relay.json`),
+    // which Traffic Cop checks against `machines.machine_key`. Never the
+    // push-relay key: the directory does not know it, so `/updates/health` answered 403.
+    const ctx = await resolveSharedTrafficCopContext({ secretsDir: machineAdeLayout.secretsDir });
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
@@ -11279,6 +11279,9 @@ app.whenReady().then(async () => {
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
           finalPart("runtime_drain_and_stop", async () => {
+            if (!autoUpdateService.isInstallQuitArmed()) {
+              await settledWithin(localRuntimePool.notifyDesktopQuitting(500), 600, undefined);
+            }
             await localRuntimePool.drain({ timeoutMs: 1_000 });
             await localRuntimePool.stopOwnedRuntimeCooperatively();
           }),
@@ -13884,6 +13887,12 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
+  // Persist the main process's V8 compile cache right after the first window
+  // finishes loading instead of waiting for normal exit, so crashes, updates,
+  // or fast relaunches (A2) always hit warm bytecode.
+  setImmediate(() => {
+    flushActiveCompileCache();
+  });
   // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`
   // + `desktopCrashReferee.markBootHealthy` + external crash rescue GC) is
   // deferred until the renderer sends `daex:layer-healthy` after React mounts

@@ -204,6 +204,14 @@ export function renderWindowsServiceLauncher(
      * the process that owns the pipe keeps it.
      */
     lastFailurePath?: string;
+    /**
+     * The brain's clean idle exit record (`brainCleanIdleExit.ts`). A brain
+     * that exits 0 AND left this record naming its own pid made the clean idle
+     * exit: the supervisor exits too, and the next app launch or `daex`
+     * command starts a new one. Every other exit restarts as before, including
+     * an exit 0 from a brain that predates the record. Omitted: never stops.
+     */
+    idleExitPath?: string;
   },
 ): string {
   const environment = Object.entries(command.env ?? {}).sort(([left], [right]) =>
@@ -365,6 +373,11 @@ export function renderWindowsServiceLauncher(
         ? powerShellSingleQuotedLiteral(options.lastFailurePath)
         : "$null"
     }`,
+    `$idleExitPath = ${
+      options.idleExitPath
+        ? powerShellSingleQuotedLiteral(options.idleExitPath)
+        : "$null"
+    }`,
     `$runtimePipePath = ${
       options.socketPath ? powerShellSingleQuotedLiteral(options.socketPath) : "$null"
     }`,
@@ -449,6 +462,18 @@ export function renderWindowsServiceLauncher(
     "    if ($null -eq $report -or [string]$report.code -ne 'socket_owned_by_other') { return $false }",
     "    if ([string]::IsNullOrEmpty([string]$report.at)) { return $false }",
     "    return ([DateTimeOffset]::Parse([string]$report.at) -ge $since)",
+    "  } catch { return $false }",
+    "}",
+    // The clean idle exit: exit code 0 plus the brain's own record naming the
+    // pid that just exited. Either alone is not enough -- an older brain exits
+    // 0 when asked to restart, and a stale record names an earlier brain.
+    "function Test-CleanIdleExit([int]$brainPid) {",
+    "  if ([string]::IsNullOrEmpty($idleExitPath)) { return $false }",
+    "  try {",
+    "    if (-not (Test-Path -LiteralPath $idleExitPath)) { return $false }",
+    "    $record = (Get-Content -LiteralPath $idleExitPath -Raw -ErrorAction Stop) | ConvertFrom-Json",
+    "    if ($null -eq $record -or [string]$record.reason -ne 'clean_idle_exit') { return $false }",
+    "    return ([int]$record.pid -eq $brainPid)",
     "  } catch { return $false }",
     "}",
     "$restartCount = 0",
@@ -627,6 +652,10 @@ export function renderWindowsServiceLauncher(
     // should exist per account and channel. Log and exit so the loop ends.
     "      if (Test-SocketOwnedByOther -since $runtimeStartedAt) {",
     `        Write-SupervisorLog \"brain could not bind $runtimePipePath because another ${BRAND.NAME} brain owns it; exiting so the owner keeps the pipe\"`,
+    "        break",
+    "      }",
+    "      if ($lastExitCode -eq 0 -and (Test-CleanIdleExit -brainPid $process.Id)) {",
+    "        Write-SupervisorLog \"brain pid=$($process.Id) exited cleanly while idle; supervisor exiting until the next start\"",
     "        break",
     "      }",
     "      if ($runtimeLifetimeMs -ge $healthyRuntimeMs) { $restartCount = 0 } else { $restartCount += 1 }",

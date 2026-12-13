@@ -415,14 +415,21 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   // -------------------------------------------------------------------------
 
   const findRuleForHook = (hookId: string): { rule: AutomationRule; trigger: AutomationTrigger; config: AutomationWebhookTriggerConfig } | null => {
+    let disabledMatch: { rule: AutomationRule; trigger: AutomationTrigger; config: AutomationWebhookTriggerConfig } | null = null;
     for (const rule of deps.listRules()) {
-      for (const trigger of rule.triggers ?? []) {
+      const triggers = rule.triggers?.length
+        ? rule.triggers
+        : (rule.trigger ? [rule.trigger] : []);
+      for (const trigger of triggers) {
         if (trigger.type === "webhook" && trigger.webhook?.hookId === hookId) {
-          return { rule, trigger, config: trigger.webhook };
+          if (rule.enabled !== false) {
+            return { rule, trigger, config: trigger.webhook };
+          }
+          disabledMatch ??= { rule, trigger, config: trigger.webhook };
         }
       }
     }
-    return null;
+    return disabledMatch;
   };
 
   const recordDelivery = (row: DeliveryInsert): void => {

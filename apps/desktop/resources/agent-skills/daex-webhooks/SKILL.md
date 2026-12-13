@@ -1,6 +1,6 @@
 ---
 name: daex-webhooks
-description: "Run an agent whenever another service calls a URL or an email arrives (a GitHub issue or PR, a Stripe payment, a Sentry error, a failed deploy, any app, mail to a private address), or when asked for a webhook or callback URL, or when a scout should be told the moment something happens: `daex automations webhook create`, signing secret, conditions, cooldown, tests, delivery logs."
+description: "Webhook or callback URL, run agent or notify scout immediately when a service calls a URL or email arrives (private address, GitHub issue/PR, Stripe payment, Sentry error, failed deploy, any app). `daex automations webhook create`, signing secret, conditions, cooldown, tests, delivery logs."
 ---
 
 # DAEX webhooks

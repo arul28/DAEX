@@ -1805,7 +1805,7 @@ Expo: preview on the lane's simulator (also: daex expo preview)
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
     --project-root <dir>   An app folder of the person's own outside the project (an agent on this
-                           computer; never another lane or DAEX project). Runs on the lane's simulator.
+                           computer; never another lane). Runs on the lane's simulator or the phone.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.

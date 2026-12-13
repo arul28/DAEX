@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isInParkedSurface } from "../../lib/parkedSurface";
 import { revealVirtualizedSessionPlaceholder } from "../terminals/SessionListVirtualizer";
 import type { KeybindingsSnapshot } from "../../../shared/types";
-import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
+import { createKeybindingIndex, getEffectiveBinding, type KeybindingIndex } from "../../lib/keybindings";
 import { caretChordIsClaimed, keyChordIsClaimed } from "../../lib/keyboardClaims";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -279,7 +279,7 @@ export function useWorkInputFocusOnChatSwitch(
   useEffect(() => {
     installWorkInputTracker();
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     const previous = previousKeyRef.current;
     previousKeyRef.current = { key: chatKey };
@@ -308,8 +308,7 @@ export function useWorkInputFocusOnChatSwitch(
       return;
     }
     let frame = 0;
-    const tick = () => {
-      frame = 0;
+    const tryFocus = (): boolean => {
       if (!promptBoxMayTakeFocus()) {
         // The person put the keyboard somewhere first: launch focus is over.
         if (launchPending) launch.done = true;
@@ -319,7 +318,7 @@ export function useWorkInputFocusOnChatSwitch(
         const stillInPromptBox = document.activeElement?.closest("[data-chat-composer-text]") != null
           && rootRef.current?.contains(document.activeElement) === true;
         if (sendPending && sentDraftPromptFocus === sent && !stillInPromptBox) sentDraftPromptFocus = null;
-        return;
+        return true;
       }
       const root = rootRef.current;
       const target = root ? findWorkInputIn(root) : null;
@@ -327,8 +326,17 @@ export function useWorkInputFocusOnChatSwitch(
         target.focus({ preventScroll: true });
         if (launchPending) launch.focused = { chatKey, layerKey };
         if (sendPending && sentDraftPromptFocus === sent) sentDraftPromptFocus = null;
-        return;
+        return true;
       }
+      return false;
+    };
+    // Focus synchronously in the commit's layout pass when the composer is
+    // already mounted (e.g. unparking a persistent draft/chat surface) so the
+    // very first keystroke lands without waiting an extra animation frame.
+    if (tryFocus()) return undefined;
+    const tick = () => {
+      frame = 0;
+      if (tryFocus()) return;
       if (performance.now() < deadline) frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
@@ -402,7 +410,6 @@ export function useWorkShortcuts(args: WorkShortcutArgs): WorkShortcuts {
   const onToggleTools = useLatestCallback(args.onToggleTools);
   const onCloseTools = useLatestCallback(args.onCloseTools);
   const toolsOpen = useLatestCallback(args.toolsOpen);
-  const keybindings = useLatestCallback(() => args.keybindings);
 
   const moveSession = useCallback((direction: 1 | -1) => {
     const targets = visibleWorkSessionTargets();
@@ -448,23 +455,42 @@ export function useWorkShortcuts(args: WorkShortcutArgs): WorkShortcuts {
     if (toolsOpen()) onCloseTools();
   });
 
-  // The bindings are read at press time, not captured at mount, so a rebind
-  // takes effect without a reload.
-  const bindings = useRef<WorkBindings>(readWorkBindings(null));
-  bindings.current = readWorkBindings(keybindings());
+  // Index the Work shortcuts by modifier mask + key once per keybindings
+  // snapshot so plain typing skips all binding checks and DOM modal queries.
+  type WorkShortcutAction = keyof WorkBindings;
+  const shortcutIndex = useMemo<KeybindingIndex<WorkShortcutAction>>(() => {
+    const resolved = readWorkBindings(args.keybindings);
+    return createKeybindingIndex<WorkShortcutAction>([
+      { binding: resolved.nextChat, value: "nextChat" },
+      { binding: resolved.prevChat, value: "prevChat" },
+      { binding: resolved.focusComposer, value: "focusComposer" },
+      { binding: resolved.chatActions, value: "chatActions" },
+      { binding: resolved.newChat, value: "newChat" },
+      { binding: resolved.toggleTools, value: "toggleTools" },
+      { binding: resolved.back, value: "back" },
+    ]);
+  }, [args.keybindings]);
+  const shortcutIndexRef = useRef(shortcutIndex);
+  shortcutIndexRef.current = shortcutIndex;
 
   useEffect(() => {
     if (!args.active) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isImeComposing(event)) return;
-      const keys = bindings.current;
+
+      // O(1) shortcut match BEFORE any DOM `.closest(...)` modal/caret walks
+      // so plain typing returns immediately with zero DOM traversal.
+      const isHelpToggle = event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey;
+      const action = isHelpToggle ? null : shortcutIndexRef.current.match(event);
+      if (!isHelpToggle && action === null) return;
+
       const caretFree = !caretChordIsClaimed(event.target);
 
       // `?` toggles: it opens the sheet, and — decided before the modal rule
       // below, or the open sheet would own the very key that closes it — it
       // closes the sheet again. Every other modal keeps its keys, because only
       // our own sheet answers to `?`.
-      if (event.key === "?" && !event.repeat && caretFree && keysOpenRef.current) {
+      if (isHelpToggle && !event.repeat && caretFree && keysOpenRef.current) {
         event.preventDefault();
         event.stopPropagation();
         setKeysOpen(false);
@@ -472,69 +498,65 @@ export function useWorkShortcuts(args: WorkShortcutArgs): WorkShortcuts {
       }
       if (keyChordIsClaimed(event.target)) return;
 
-      if (eventMatchesBinding(event, keys.nextChat)) {
-        if (!caretFree) return;
-        event.preventDefault();
-        event.stopPropagation();
-        moveSession(1);
-        return;
-      }
-      if (eventMatchesBinding(event, keys.prevChat)) {
-        if (!caretFree) return;
-        event.preventDefault();
-        event.stopPropagation();
-        moveSession(-1);
-        return;
-      }
-      if (eventMatchesBinding(event, keys.focusComposer)) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        // The chord toggles: the caret is already there → leave the box (the
-        // page gets the keyboard back); otherwise go to it.
-        const leaving = promptBoxHasCaret();
-        finishCurrentEdit();
-        if (!leaving) focusWorkInputSoon();
-        return;
-      }
-      if (eventMatchesBinding(event, keys.chatActions)) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        openChatActions();
-        return;
-      }
-      if (eventMatchesBinding(event, keys.newChat)) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        openDraftAndFocusWorkInput(onNewChat);
-        return;
-      }
-      if (eventMatchesBinding(event, keys.toggleTools)) {
-        if (args.toolsAvailable === false) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        toggleToolsPane();
-        return;
-      }
-      // `?` is a character first: a typable field or a terminal keeps it, which
-      // is why this one asks about focus before anything else.
-      if (event.key === "?") {
+      if (isHelpToggle) {
         if (!caretFree || event.repeat) return;
         event.preventDefault();
         event.stopPropagation();
         setKeysOpen(true);
         return;
       }
-      // The pane's own Escape handler answers first when focus is inside it;
-      // reaching this point means focus was elsewhere, so this is "back out".
-      if (eventMatchesBinding(event, keys.back)) {
-        if (!toolsOpen()) return;
-        event.preventDefault();
-        event.stopPropagation();
-        backOut();
+
+      switch (action) {
+        case "nextChat":
+          if (!caretFree) return;
+          event.preventDefault();
+          event.stopPropagation();
+          moveSession(1);
+          return;
+        case "prevChat":
+          if (!caretFree) return;
+          event.preventDefault();
+          event.stopPropagation();
+          moveSession(-1);
+          return;
+        case "focusComposer": {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          // The chord toggles: the caret is already there → leave the box (the
+          // page gets the keyboard back); otherwise go to it.
+          const leaving = promptBoxHasCaret();
+          finishCurrentEdit();
+          if (!leaving) focusWorkInputSoon();
+          return;
+        }
+        case "chatActions":
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          openChatActions();
+          return;
+        case "newChat":
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          openDraftAndFocusWorkInput(onNewChat);
+          return;
+        case "toggleTools":
+          if (args.toolsAvailable === false) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          toggleToolsPane();
+          return;
+        case "back":
+          // The pane's own Escape handler answers first when focus is inside it;
+          // reaching this point means focus was elsewhere, so this is "back out".
+          if (!toolsOpen()) return;
+          event.preventDefault();
+          event.stopPropagation();
+          backOut();
+          return;
       }
     };
     window.addEventListener("keydown", onKeyDown);

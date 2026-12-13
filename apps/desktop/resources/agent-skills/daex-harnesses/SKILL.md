@@ -1,6 +1,6 @@
 ---
 name: daex-harnesses
-description: "Run a chat, CLI session or subagent on a chosen setup: any model in any harness (`--via`), a saved Custom provider (`--custom-provider`), one provider account (`--instance`), or one stored API key (`--credential`); `daex harness routes`, `providers`, `test` and `env`. Every launch passes `--model`."
+description: "Launch chat, CLI session or subagent with any model/harness (`--via`), saved Custom provider (`--custom-provider`), provider account (`--instance`) or stored API key (`--credential`). Always pass `--model`. `daex harness routes`, `providers`, `test`, `env`."
 ---
 
 # DAEX harnesses: picking what a session runs on

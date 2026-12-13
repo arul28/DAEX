@@ -301,26 +301,13 @@ import {
   createComputerUseArtifactBrokerService,
   type ComputerUseArtifactBrokerService,
 } from "../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
-import {
-  createIosSimulatorService,
-  type IosSimulatorService,
-} from "../../desktop/src/main/services/ios/iosSimulatorService";
-import { readAppStoreConnectCredentialHere } from "../../desktop/src/main/services/appStoreConnect/ascProcess";
-import { APPDROP_VAULT_KIND } from "../../desktop/src/main/services/apple/appDropShareProvider";
+import type { IosSimulatorService } from "../../desktop/src/main/services/ios/iosSimulatorService";
 import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services/adeActions/registry";
-import { getSharedExpoMetroTunnelHost } from "./services/sync/expoMetroTunnelHost";
-import {
-  createAppControlService,
-  type AppControlService,
-} from "../../desktop/src/main/services/appControl/appControlService";
+import type { AppControlService } from "../../desktop/src/main/services/appControl/appControlService";
 import { resolveSessionLaneId } from "../../desktop/src/main/services/lanes/resolveSessionLaneId";
-import {
-  createMacDesktopService,
-  type MacDesktopService,
-} from "../../desktop/src/main/services/macDesktop/macDesktopService";
+import type { MacDesktopService } from "../../desktop/src/main/services/macDesktop/macDesktopService";
 import { createMacDesktopLogger } from "../../desktop/src/main/services/macDesktop/macDesktopLogger";
 import type { BotSeatOwners } from "./services/bots/botsScopeRouting";
-import { createAndroidEmulatorService } from "../../desktop/src/main/services/android/androidEmulatorService";
 import {
   AndroidEmulatorOwnersStore,
   machineAndroidEmulatorOwnersPath,
@@ -330,9 +317,7 @@ import {
   type AndroidEmulatorLifecycle,
 } from "../../desktop/src/main/services/android/androidEmulatorSweep";
 import { readProcessStartTimeMs } from "../../desktop/src/main/services/processes/processStartTime";
-import { createAndroidStreamHub } from "../../desktop/src/main/services/android/androidStream";
 import { resolveScrcpyServerJarPath } from "../../desktop/src/main/services/android/scrcpyServer";
-import { sqlAndroidLaneDeviceRepo } from "../../desktop/src/main/services/android/androidLaneRelease";
 import { createWindowsDesktopSeatAdapter } from "../../desktop/src/main/services/windowsDesktop/windowsDesktopSeatProvider";
 import { createLinuxDesktopSeatAdapter } from "../../desktop/src/main/services/linuxDesktop/linuxDesktopSeatProvider";
 import { feedDemoTrackFromChatEvent } from "../../desktop/src/main/services/demoVideo/demoTrackRegistry";
@@ -370,7 +355,6 @@ import { createWorkToolShowRequests } from "./services/workTools/workToolShowReq
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
-import { createDevServerWatcher } from "../../desktop/src/main/services/devServers/devServerWatcher";
 import { stopChatDevServer } from "../../desktop/src/main/services/devServers/devServerStop";
 import { machineSecretTempFiles } from "../../desktop/src/main/services/secrets/secretTempFiles";
 import {
@@ -828,9 +812,6 @@ export function ensureAdePaths(projectRoot: string): AdeRuntimePaths {
 
 const currentModulePath =
   typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url);
-
-/** One Android stream hub (the emulators' live pictures) for every project this brain runs. */
-const androidStreamHub = createAndroidStreamHub();
 
 /**
  * One emulator lifecycle for every project this brain runs: the machine's
@@ -2661,9 +2642,10 @@ export async function createAdeRuntime(args: {
     // iosSimulatorService & appControlService below, so closures read this
     // holder at call time (including plan-mode checks for cloud unsigned .ipa).
     const agentChatServiceHolder: { current: ReturnType<typeof createAgentChatService> | null } = { current: null };
-    const iosSimulatorService = chatOnlyRuntime
+    const devices = chatOnlyRuntime ? null : await import("./projectDeviceServices");
+    const iosSimulatorService = !devices
       ? null
-      : createIosSimulatorService({
+      : devices.createIosSimulatorService({
         projectRoot,
         logger,
         captureAnalytics: (outcome) => captureAppleDeviceAnalytics({ analytics: productAnalyticsService, outcome }),
@@ -2724,7 +2706,7 @@ export async function createAdeRuntime(args: {
             }
             : event,
         }),
-        readAppStoreConnectCredential: ({ teamSelector, projectKeys }) => readAppStoreConnectCredentialHere({
+        readAppStoreConnectCredential: ({ teamSelector, projectKeys }) => devices.readAppStoreConnectCredentialHere({
           vault: accountVaultStore && accountAuthService.getStatus().signedIn === true ? accountVaultStore : null,
           device: {
             getSync: (key) => new EncryptedFileCredentialStore({
@@ -2740,8 +2722,8 @@ export async function createAdeRuntime(args: {
         backgroundMaintenance: true,
         appDropVault: accountVaultStore
           ? {
-            get: (key) => accountVaultStore.get(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key) ?? null,
-            set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key, value),
+            get: (key) => accountVaultStore.get(ACCOUNT_SCOPE_ALL, devices.APPDROP_VAULT_KIND, key) ?? null,
+            set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, devices.APPDROP_VAULT_KIND, key, value),
           }
           : null,
         // Where a manage key goes when the account vault can't take it: this
@@ -2763,12 +2745,16 @@ export async function createAdeRuntime(args: {
           };
         })(),
         getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
-        cloudUnsignedIpa: async ({ laneId, ...buildArgs }) => {
+        cloudUnsignedIpa: async ({ laneId, standaloneRoot, ...buildArgs }) => {
           const laneResolvers = withRemoteWorkLaneResolvers(projectRoot, {
             resolveLaneWorktreePath: (id) => laneService.getLaneWorktreePath(id),
           });
           let trustedRoot = projectRoot;
-          if (laneId) {
+          // The person's own app folder (checked by the folder rule in the
+          // share service, which alone sets this): its own root, not the lane's.
+          if (standaloneRoot) {
+            trustedRoot = standaloneRoot;
+          } else if (laneId) {
             const resolved = await laneResolvers.resolveLaneWorktreePath(laneId);
             if (!resolved) {
               throw new Error(`Lane not found for cloud unsigned .ipa build: ${laneId}`);
@@ -2787,7 +2773,7 @@ export async function createAdeRuntime(args: {
             buildArgs,
           );
         },
-        expoTunnelBridge: getSharedExpoMetroTunnelHost(),
+        expoTunnelBridge: devices.getSharedExpoMetroTunnelHost(),
       });
     teardown.push(() => iosSimulatorService?.dispose());
     // An archived or deleted lane lets go of its local and cloud previews.
@@ -2903,9 +2889,9 @@ export async function createAdeRuntime(args: {
       /** The desktop's cloud machine making, over the same bridge. */
       cloud: (CloudDesktopBridge & { dispose(): void }) | null;
     } = { current: null, demoEngine: null, scenePreview: null, cloud: null };
-    const appControlService = chatOnlyRuntime
+    const appControlService = !devices
       ? null
-      : createAppControlService({
+      : devices.createAppControlService({
         projectRoot,
         logger,
         ptyService,
@@ -3002,7 +2988,7 @@ export async function createAdeRuntime(args: {
     const scoutSeats = botsScopeArgs?.seats ?? null;
     const macDesktopService = chatOnlyRuntime && !scoutSeats
       ? null
-      : createMacDesktopService({
+      : (await import("../../desktop/src/main/services/macDesktop/macDesktopService")).createMacDesktopService({
         projectRoot,
         logger: macDesktopLogger,
         // Windows hosts reuse the whole seat service; only the helper, the
@@ -3080,10 +3066,10 @@ export async function createAdeRuntime(args: {
      * per-project data folder as the desktop's copy, so both read one
      * started-emulators file and one lane table.
      */
-    const androidEmulatorService = chatOnlyRuntime
+    const androidEmulatorService = !devices
       ? null
-      : createAndroidEmulatorService({
-        laneDevices: sqlAndroidLaneDeviceRepo(db),
+      : devices.createAndroidEmulatorService({
+        laneDevices: devices.sqlAndroidLaneDeviceRepo(db),
         dataDir: path.join(paths.adeDir, "android"),
         // A standalone brain's runtime archive first (`<runtime>/android`,
         // where install-runtime and `ade brain update` unpack it), then the
@@ -3095,7 +3081,7 @@ export async function createAdeRuntime(args: {
           resourcesPath: (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null,
           startDir: path.dirname(currentModulePath),
         }),
-        streamHub: androidStreamHub,
+        streamHub: devices.androidStreamHub,
         // A chat on another machine (`remote-work-…`) uses its work copy in
         // this project as its lane.
         projectRoot,
@@ -3301,9 +3287,9 @@ export async function createAdeRuntime(args: {
     // printed, plus what the listener scan finds. Published on the runtime
     // stream so a desktop on another machine lights up its Browser the same
     // way one on this machine does.
-    const devServerWatcher = chatOnlyRuntime
+    const devServerWatcher = !devices
       ? null
-      : createDevServerWatcher({
+      : devices.createDevServerWatcher({
         registry: devServerRegistry,
         projectRoot,
         listLaneRoots: async () =>
@@ -4347,6 +4333,12 @@ export async function createAdeRuntime(args: {
     if (projectScoutId && agentChatService) {
       const chatForScouts = agentChatService;
       const link = scoutsLinkAtOpen ?? readScoutsLink();
+      // The folder's own scope before its first remote, or null. The registry
+      // keeps the CTO's local id through the link, so a delete filed there is
+      // a delete of the project's CTO.
+      const scopeBeforeFirstRemote = (): string | null => scoutProjectScope?.startsWith("repo:")
+        ? ctoBotScopeFor({ origin: null, deviceId: scoutDeviceId, projectId: scoutRegistryProjectId })
+        : null;
       // A folder that runs no CTO reports no status and no model for it.
       let ctoAttached = false;
       let ctoClosed = false;
@@ -4450,10 +4442,18 @@ export async function createAdeRuntime(args: {
           mirrorLook();
           if (skillsMoved) return;
           skillsMoved = true;
+          // The folder's own scope before its first remote: pass it only when
+          // the registry now links that CTO to this project.
+          const localScope = scopeBeforeFirstRemote();
+          const linkedLocalScope = localScope
+            && link.registry.canonicalId(ctoBotIdFor(localScope)) === projectScoutId
+            ? localScope
+            : null;
           runProjectSkillMigration({
             projectCtoDir: path.join(paths.adeDir, "cto"),
             projectOrigin: scoutProjectOrigin,
             projectScope: scoutProjectScope,
+            localScope: linkedLocalScope,
             shelf: link.skillShelf,
             aboutYou: link.aboutYou,
             logger,

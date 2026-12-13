@@ -1,7 +1,7 @@
 name: Deploy Web Surfaces
 
 # Merged = deployed for the web tier. The desktop/iOS release workflow never
-# touches these five surfaces (hosted web client on Cloudflare Pages + four
+# touches these seven surfaces (hosted web client on Cloudflare Pages + six
 # Workers), which let production drift silently in the past. Push-to-main
 # deploys exactly the surfaces whose code changed; workflow_dispatch deploys
 # everything (manual full reconcile). Secrets are never exposed to fork PRs
@@ -17,6 +17,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "apps/web/**"
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
       - "apps/desktop/vite.webclient.config.ts"
@@ -45,6 +46,7 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      website: ${{ steps.filter.outputs.website }}
       webclient: ${{ steps.filter.outputs.webclient }}
       account-directory: ${{ steps.filter.outputs.account-directory }}
       webhook-relay: ${{ steps.filter.outputs.webhook-relay }}
@@ -77,6 +79,17 @@ jobs:
         id: filter
         with:
           filters: |
+            website:
+              - "apps/web/**"
+              - "apps/account-directory/src/cloud/plans.ts"
+              - "apps/account-directory/src/cloud/contract.ts"
+              - "apps/account-directory/src/cloud/inviteCode.ts"
+              - "apps/account-directory/src/cloud/billingPaths.ts"
+              - "apps/account-directory/src/cloud/pricingHeader.ts"
+              - "apps/account-directory/src/cloud/errorCodes.ts"
+              - "apps/desktop/src/shared/brandNames.ts"
+              - "apps/desktop/src/shared/brand.ts"
+              - "package-lock.json"
             webclient:
               - "apps/desktop/src/renderer/**"
               - "apps/desktop/src/shared/**"
@@ -97,6 +110,41 @@ jobs:
             password-key-service:
               - "apps/password-key-service/**"
               - "package-lock.json"
+
+  website:
+    needs: changes
+    if: github.ref == 'refs/heads/main' && (needs.changes.outputs.website == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Wrangler is pinned at the root. The public site has its own lockfile.
+      - run: npm ci
+      - run: npm --prefix apps/web ci
+      - name: Build the public site
+        env:
+          VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
+          VITE_POSTHOG_HOST: ${{ secrets.ADE_POSTHOG_HOST }}
+          VITE_X_PIXEL_SITE_VISIT: ${{ vars.VITE_X_PIXEL_SITE_VISIT }}
+          VITE_X_PIXEL_DOWNLOAD: ${{ vars.VITE_X_PIXEL_DOWNLOAD }}
+        run: npm --prefix apps/web run build
+      - name: Deploy website Worker and Static Assets
+        run: scripts/ci/retry-cloudflare.sh npm --prefix apps/web run deploy:production
+      - name: Verify the deployed homepage and Apple handoff
+        run: |
+          site=https://daex-web-production.arulsharma1028.workers.dev
+          for attempt in {1..6}; do
+            if curl -fsS "$site/" | cmp - apps/web/dist/index.html &&
+               curl -fsS "$site/.well-known/apple-app-site-association" | cmp - apps/web/dist/.well-known/apple-app-site-association; then
+              exit 0
+            fi
+            echo "Waiting for website propagation ($attempt/6)"
+            sleep 10
+          done
+          echo "::error::website assets did not propagate"
+          exit 1
 
   webclient:
     needs: changes
@@ -341,7 +389,7 @@ jobs:
   # only the surfaces this run deployed. Skips without POSTHOG_PERSONAL_API_KEY
   # and never fails the run.
   annotate:
-    needs: [webclient, account-directory, webhook-relay, tunnel-relay, push-relay, password-key-service]
+    needs: [website, webclient, account-directory, webhook-relay, tunnel-relay, push-relay, password-key-service]
     if: ${{ always() && contains(needs.*.result, 'success') }}
     runs-on: ubuntu-latest
     steps:
