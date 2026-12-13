@@ -30,7 +30,7 @@
   <img src="assets/readme/hero.png" alt="DAEX on a Mac, a server, and a phone" width="900" />
 </p>
 
-DAEX (formerly ADE) puts Claude Code, Codex, Cursor, Factory Droid, and OpenCode in one app. You use the plans you already pay for.
+DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. You use the plans you already pay for.
 
 You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, connect GitHub, pick a repo, and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
 
@@ -165,6 +165,6 @@ More: [local development](docs/development/local-development.md) · [architectur
 
 ## License
 
-[AGPL-3.0](LICENSE). © 2025 Arul Sharma. Free forever.
+[AGPL-3.0](LICENSE). © 2026 Arul Sharma. Free forever.
 
-`@ade-dev/sdk` and `@ade-dev/chat-ui` on npm are MIT. Shipping an unmodified DAEX runtime inside a larger work is covered by the [runtime embedding exception](RUNTIME-EMBEDDING-EXCEPTION.md).
+`@daex-dev/sdk` and `@daex-dev/chat-ui` on npm are MIT. Shipping an unmodified DAEX runtime inside a larger work is covered by the [runtime embedding exception](RUNTIME-EMBEDDING-EXCEPTION.md).
