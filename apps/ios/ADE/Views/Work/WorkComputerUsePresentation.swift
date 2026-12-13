@@ -99,8 +99,11 @@ private func workComputerUseWhere(_ action: WorkComputerUseAction) -> (prepositi
 func workComputerUseSurfaceLabel(_ action: WorkComputerUseAction) -> (label: String, symbol: String, warning: Bool) {
   switch action.surface {
   case .laneScreen:
-    let label = action.screenProduct == "windows" ? "Windows Desktop"
-      : action.screenProduct == "mac" ? "Mac Desktop" : "the lane screen"
+    // A global `--machine` names the computer the action ran on: "on launch ad
+    // filming mac", not "on the lane screen" (desktop `computerUseSurfaceLabel`).
+    let label = action.machine.flatMap { $0.isEmpty ? nil : $0 }
+      ?? (action.screenProduct == "windows" ? "Windows Desktop"
+        : action.screenProduct == "mac" ? "Mac Desktop" : "the lane screen")
     return (label, "display", false)
   case .appControl: return ("App Control", "macwindow", false)
   case .adeBrowser: return ("\(Brand.name) browser", "globe", false)

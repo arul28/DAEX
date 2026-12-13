@@ -396,9 +396,31 @@ func githubIssueDisplayMarkdown(_ raw: String) -> String {
     .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+// Immutable match-only regexes initialized once.
+private nonisolated(unsafe) let githubIssueCodeSegmentsRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?(```|$)|`[^`\\n]+`")
+private nonisolated(unsafe) let githubIssueHtmlRules: [(regex: NSRegularExpression, template: String)] = {
+  let specs: [(String, String)] = [
+    ("<!--.*?-->", ""),
+    ("<a\\s[^>]*href=\"([^\"]*)\"[^>]*>(.*?)</a>", "[$2]($1)"),
+    ("<img\\s[^>]*src=\"([^\"]*)\"[^>]*>", "[image]($1)"),
+    ("<br\\s*/?>", "\n"),
+    ("</?(p|div)[^>]*>", "\n"),
+    ("<summary[^>]*>(.*?)</summary>", "**$1**\n"),
+    // Only things shaped like tags: a letter or `/` right after `<`, so
+    // `a < b` and `<-` stay text.
+    ("</?[A-Za-z][^>]*>", ""),
+  ]
+  return specs.compactMap { pattern, template in
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+      return nil
+    }
+    return (regex, template)
+  }
+}()
+
 /// The text cut into code (``` fences and `inline` spans) and everything else.
 func githubIssueCodeSegments(_ text: String) -> [(text: String, isCode: Bool)] {
-  guard let regex = try? NSRegularExpression(pattern: "```[\\s\\S]*?(```|$)|`[^`\\n]+`") else { return [(text, false)] }
+  guard let regex = githubIssueCodeSegmentsRegex else { return [(text, false)] }
   var segments: [(text: String, isCode: Bool)] = []
   var cursor = text.startIndex
   for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
@@ -413,19 +435,13 @@ func githubIssueCodeSegments(_ text: String) -> [(text: String, isCode: Bool)] {
 
 private func githubIssueProseWithoutHTML(_ raw: String) -> String {
   var text = raw
-  func replace(_ pattern: String, _ template: String) {
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return }
-    text = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+  for rule in githubIssueHtmlRules {
+    text = rule.regex.stringByReplacingMatches(
+      in: text,
+      range: NSRange(text.startIndex..., in: text),
+      withTemplate: rule.template
+    )
   }
-  replace("<!--.*?-->", "")
-  replace("<a\\s[^>]*href=\"([^\"]*)\"[^>]*>(.*?)</a>", "[$2]($1)")
-  replace("<img\\s[^>]*src=\"([^\"]*)\"[^>]*>", "[image]($1)")
-  replace("<br\\s*/?>", "\n")
-  replace("</?(p|div)[^>]*>", "\n")
-  replace("<summary[^>]*>(.*?)</summary>", "**$1**\n")
-  // Only things shaped like tags: a letter or `/` right after `<`, so
-  // `a < b` and `<-` stay text.
-  replace("</?[A-Za-z][^>]*>", "")
   return text
     .replacingOccurrences(of: "&amp;", with: "&")
     .replacingOccurrences(of: "&lt;", with: "<")

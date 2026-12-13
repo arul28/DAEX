@@ -18,6 +18,7 @@ import { useQuickPromptStatus } from "../../quickPrompt/useQuickPromptStatus";
 import { IntegrationCard } from "../integrations/IntegrationChrome";
 import { SettingsToggle } from "../primitives";
 import { KeyCaps } from "./keyboardParts";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 
 type Check = "idle" | "listening" | "heard" | "silent";
 
@@ -130,8 +131,13 @@ export function QuickPromptSection({
     return true;
   }, [refusal, save]);
 
+  const pageShown = useProjectPageShown();
   // ── The recorder: a real key for the whole computer.
   useEffect(() => {
+    if (!pageShown) {
+      if (recording) setRecording(null);
+      return undefined;
+    }
     if (!recording) return undefined;
     const endCapture = beginKeyCapture();
     const menu = window.ade?.app?.setIgnoreMenuShortcuts;
@@ -164,10 +170,14 @@ export function QuickPromptSection({
       endCapture();
       void menu?.(false)?.catch?.(() => {});
     };
-  }, [platform, recording, saveKey]);
+  }, [pageShown, platform, recording, saveKey]);
 
   // ── "Check it": the next press comes here instead of opening the box.
   useEffect(() => {
+    if (!pageShown) {
+      if (check === "listening") setCheck("idle");
+      return undefined;
+    }
     if (check !== "listening" || !bridge) return undefined;
     const off = bridge.onCheckPressed(() => setCheck("heard"));
     void bridge.setCheckMode(true).catch(() => undefined);
@@ -177,7 +187,7 @@ export function QuickPromptSection({
       window.clearTimeout(timer);
       void bridge.setCheckMode(false).catch(() => undefined);
     };
-  }, [bridge, check, setCheck]);
+  }, [bridge, check, pageShown, setCheck]);
 
   // Until main answers, the card waits with its switch off; it never claims
   // "not available" for a computer that has not said so.

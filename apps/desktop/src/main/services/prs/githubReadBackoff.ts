@@ -1,3 +1,5 @@
+import { isCallerStoppedWaiting } from "../runtime/callerScope";
+
 /**
  * Failure backoff for GitHub reads.
  *
@@ -38,6 +40,8 @@ const GITHUB_REQUEST_ERROR = Symbol.for("ade.prs.githubRequestError");
  * for minutes and replay a local error to the UI as though the API had failed.
  */
 export function markGithubRequestError<T>(error: T): T {
+  // A caller that stopped waiting is not GitHub saying no (`callerScope.ts`).
+  if (isCallerStoppedWaiting(error)) return error;
   if (error && (typeof error === "object" || typeof error === "function")) {
     try {
       Object.defineProperty(error, GITHUB_REQUEST_ERROR, {
@@ -78,8 +82,17 @@ export type GithubReadBackoff = {
 type BackoffEntry = {
   attempts: number;
   untilMs: number;
+  retainUntilMs: number;
   error: Error;
 };
+
+/**
+ * How long a lapsed cooldown retains its rung count before resetting to rung 1.
+ * Must exceed `GITHUB_READ_FAILURE_BACKOFF_MAX_MS` so sequential retries after
+ * a cooldown elapses actually climb the exponential ladder instead of pinning
+ * at rung 1 forever; successful reads reset immediately via `clear(key)`.
+ */
+const BACKOFF_ATTEMPT_RETENTION_MS = 2 * GITHUB_READ_FAILURE_BACKOFF_MAX_MS;
 
 function toError(error: unknown): Error {
   if (error instanceof Error) return error;
@@ -92,8 +105,11 @@ export function createGithubReadBackoff(): GithubReadBackoff {
   const read = (key: string, nowMs: number): BackoffEntry | null => {
     const entry = entries.get(key);
     if (!entry) return null;
-    if (entry.untilMs <= nowMs) {
+    if (entry.retainUntilMs <= nowMs) {
       entries.delete(key);
+      return null;
+    }
+    if (entry.untilMs <= nowMs) {
       return null;
     }
     return entry;
@@ -103,18 +119,23 @@ export function createGithubReadBackoff(): GithubReadBackoff {
     isBackedOff: (key, nowMs = Date.now()) => read(key, nowMs) !== null,
     lastError: (key, nowMs = Date.now()) => read(key, nowMs)?.error ?? null,
     record: (key, error, successTtlMs, nowMs = Date.now()) => {
-      // Keys are per repo and per branch, so a long-lived process accumulates
-      // one entry per branch it ever failed on. Expired entries are only
-      // dropped when something asks about that exact key again, which never
-      // happens once a lane is archived — so sweep on every write instead.
-      // The sweep includes `key`: a lapsed cooldown must restart the ladder at
-      // rung 1 whether or not anything happened to read it first.
+      // A caller that stopped waiting says nothing about GitHub: never arm the ladder for it.
+      if (isCallerStoppedWaiting(error)) return { attempts: entries.get(key)?.attempts ?? 0, cooldownMs: 0 };
+      // Sweep entries whose attempt-retention window has expired so archived
+      // lanes/branches do not leak memory, while preserving `attempts` across
+      // normal cooldown expiry so consecutive failures climb the ladder.
       for (const [existingKey, existing] of entries) {
-        if (existing.untilMs <= nowMs) entries.delete(existingKey);
+        if (existing.retainUntilMs <= nowMs) entries.delete(existingKey);
       }
       const attempts = (entries.get(key)?.attempts ?? 0) + 1;
       const cooldownMs = githubReadFailureBackoffMs(attempts, successTtlMs);
-      entries.set(key, { attempts, untilMs: nowMs + cooldownMs, error: toError(error) });
+      const untilMs = nowMs + cooldownMs;
+      entries.set(key, {
+        attempts,
+        untilMs,
+        retainUntilMs: untilMs + BACKOFF_ATTEMPT_RETENTION_MS,
+        error: toError(error),
+      });
       return { attempts, cooldownMs };
     },
     clear: (key) => {

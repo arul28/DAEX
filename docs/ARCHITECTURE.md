@@ -417,7 +417,9 @@ SQLite and telemetry names stay `attention` (`AttentionItem`, `ade.attention.*`,
   `remoteConnectionService.ts` tracks status and reconnects;
   `runtimeRpcClient.ts` is the JSON-RPC client. An action that does work and
   outlives its budget keeps waiting while the brain still lists it in
-  `ade/requests/status` (`shared/runningRequests.ts`). `remoteBrainStart.ts`
+  `ade/requests/status` (`shared/runningRequests.ts`); a call it stops
+  waiting on is sent `ade/requests/cancel`, which stops the GitHub reads it
+  started (`runtime/callerScope.ts`). `remoteBrainStart.ts`
   starts a POSIX remote's brain over SSH only on a connect a person asked for.
   See [remote-runtime](./features/remote-runtime/README.md#a-remote-machine-whose-brain-is-not-running).
 
@@ -1011,11 +1013,11 @@ The look of every surface follows [design/visual-language.md](./design/visual-la
 <a id="kept-project-pages"></a>
 
 **Kept project pages.** A parked project keeps its current page mounted when
-that page is Lanes or PRs (`KEPT_PARKED_PAGE_PATHS`), for the front project and
-the three shown most recently (`KEPT_PAGE_SURFACE_LIMIT`, 4). A switch back
-shows the same nodes, scroll and selection. Files, Settings, Automations, CTO
-and History still remount and paint from their caches. Work stays mounted as
-before. The hosted web client renders only the front project.
+that page is Lanes, PRs, Files, Settings, Automations, or History
+(`KEPT_PARKED_PAGE_PATHS`), plus Work and CTO, for the front project and the
+three shown most recently (`KEPT_PAGE_SURFACE_LIMIT`, 4). A switch back shows
+the same nodes, scroll, filters, and typed input (including open Monaco editor
+models on Files). The hosted web client renders only the front project.
 
 A kept page must be **inert while parked**: no call, timer, poll,
 subscription, global key handler or portal. The pieces:

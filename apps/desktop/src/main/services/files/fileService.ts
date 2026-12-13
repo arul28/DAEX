@@ -36,6 +36,8 @@ import type {
 } from "../../../shared/types";
 import type { createLaneService } from "../lanes/laneService";
 import type { ExternalFilesWorkspaceRegistry } from "./externalFilesWorkspaceRegistry";
+import { readAllowedHarnessArtifact } from "./harnessArtifactAccess";
+import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { parseGitOwnershipError, runGit } from "../git/git";
 import {
   hasNullByte,
@@ -1311,6 +1313,18 @@ export function createFileService({
         return knownWorkspaceTarget;
       }
       return await externalWorkspaces.openPath(args);
+    },
+
+    async readHarnessArtifact(args: FilesReadHarnessArtifactArgs): Promise<HarnessArtifactContent> {
+      if (!projectRoot || !args?.sessionId || !args.workspaceId) {
+        throw new Error("Open this artifact from its original project chat.");
+      }
+      // Resolve only project lanes, never an external filesystem workspace.
+      const lane = laneService.resolveWorkspaceById(args.workspaceId);
+      if (!lane.laneId || lane.laneId !== args.workspaceId) throw new Error("Unknown chat workspace.");
+      return await readAllowedHarnessArtifact(args.path, {
+        owner: { projectRoot, laneRoot: lane.rootPath, laneId: lane.laneId, sessionId: args.sessionId },
+      });
     },
 
     isExternalWorkspaceRoot(rootPath: string): boolean {

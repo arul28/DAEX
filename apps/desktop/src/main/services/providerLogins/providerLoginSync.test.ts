@@ -11,6 +11,7 @@ import { holdProviderLoginGate, onProviderLoginPass, providerLoginGate, register
 import { originId } from "./providerLoginPayload";
 import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
+import { pickCloudSignIn } from "./providerLoginSyncShared";
 
 /**
  * The capture side must never put a login into the account that the CLI had
@@ -467,6 +468,8 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     removedHere?: ReadonlySet<string>;
     /** The account settings, shared by the computers of one account; none when left out. */
     settings?: Map<string, unknown>;
+    /** Custom OS-keyring / own-login sign-out callback. */
+    signOutOfOwnLogin?: (provider: string) => Promise<{ next: string | null } | null>;
   }) {
     const account = opts.account ?? { id: USER };
     const home = path.join(root, name, "home");
@@ -519,6 +522,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
         remove: (id) => { codexHomes = codexHomes.filter((account) => account.id !== id); },
       },
       ...(opts.now ? { now: opts.now } : {}),
+      ...(opts.signOutOfOwnLogin ? { signOutOfOwnLogin: opts.signOutOfOwnLogin } : {}),
       ...(opts.removedHere ? {
         ownLogins: {
           isRemoved: (provider: string, login: { email?: string | null } | null) => provider === "codex" && opts.removedHere!.has(login?.email ?? ""),
@@ -1273,5 +1277,107 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await origin.vault.sync();
     expect(keyOf(relay.rows).deleted).toBe(true);
     expect(fs.existsSync(origin.codexPath)).toBe(false);
+  });
+
+  it("keeps from_account keyed on own computers and prevents passive older-account renewals from hijacking DAEX Cloud", async () => {
+    // 1. Default cloud selection prefers the most recently signed-in account
+    // (`capturedAt`), then takes that account's freshest copy, while an
+    // explicit `chosenKey` pin always wins.
+    const candidates = [
+      { key: "antigravity/old.default", identity: "old@example.test", capturedAt: 1_000, renewedAt: 9_000 },
+      { key: "antigravity/new-origin.default", identity: "new@example.test", capturedAt: 5_000, renewedAt: null },
+      { key: "antigravity/new-copy.default", identity: "new@example.test", capturedAt: 4_000, renewedAt: 7_500 },
+    ];
+    const read = {
+      key: (entry: (typeof candidates)[number]) => entry.key,
+      identity: (entry: (typeof candidates)[number]) => entry.identity,
+      capturedAt: (entry: (typeof candidates)[number]) => entry.capturedAt,
+      renewedAt: (entry: (typeof candidates)[number]) => entry.renewedAt,
+    };
+    expect(pickCloudSignIn(candidates, undefined, read)?.key).toBe("antigravity/new-copy.default");
+    expect(pickCloudSignIn(candidates, "antigravity/old.default", read)?.key).toBe("antigravity/old.default");
+
+    // 2. Applying a synced login on an own computer immediately preserves its
+    // vault key in `local.state === "from_account"` (never `null`).
+    const relay = makeRelay();
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false });
+    owner.writeCodex(codexLogin("live", Date.now() + 240 * HOUR, "refresh-1", "new@example.test"));
+    await owner.sync.pass();
+    await owner.vault.sync();
+    const ownerKey = [...relay.rows.values()].find((row) => row.key.startsWith("codex/"))?.key ?? null;
+    expect(ownerKey).toBeTruthy();
+
+    const follower = await makeComputer("follower", { relay, device: "device-follower", machineKey: "machine-follower", cloud: false });
+    await follower.sync.pass();
+    const followerRow = (await follower.sync.status("codex")).providers.find((entry) => entry.provider === "codex");
+    expect(followerRow?.local.state).toBe("from_account");
+    expect(followerRow?.local.key).toBe(ownerKey);
+  });
+
+  it("guards untracked local login replacement with pre-validation, rollback, and keyring cleanup", async () => {
+    const relay = makeRelay();
+    const settings = new Map<string, unknown>();
+    const grokFile = (homeDir: string) => path.join(homeDir, ".grok", "auth.json");
+    const writeGrok = (homeDir: string, apiKey: string, email: string, expiresAtIso: string) => {
+      const file = grokFile(homeDir);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ "https://auth.x.ai": { key: apiKey, expires_at: expiresAtIso, email } }));
+      const seconds = (Date.now() - 10_000) / 1000;
+      fs.utimesSync(file, seconds, seconds);
+    };
+
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
+    writeGrok(owner.home, "live-key", "synced@example.test", "2099-01-01T00:00:00.000Z");
+    await owner.sync.pass();
+    await owner.vault.sync();
+    const liveKey = [...relay.rows.values()].find((row) => row.key.startsWith("grok/"))?.key ?? null;
+    expect(liveKey).toBeTruthy();
+
+    // Seed an expired copy alongside the live copy to verify pre-validation.
+    const expiredOwner = await makeComputer("expired-owner", { relay, device: "device-expired", machineKey: "machine-expired", cloud: false, settings });
+    writeGrok(expiredOwner.home, "expired-key", "old@example.test", "2020-01-01T00:00:00.000Z");
+    await expiredOwner.sync.pass();
+    await expiredOwner.vault.sync();
+    const expiredKey = [...relay.rows.values()].find((row) => row.key.startsWith("grok/") && row.key !== liveKey)?.key ?? null;
+    expect(expiredKey).toBeTruthy();
+
+    const signOutCalls: string[] = [];
+    const target = await makeComputer("target", {
+      relay,
+      device: "device-target",
+      machineKey: "machine-target",
+      cloud: false,
+      settings,
+      signOutOfOwnLogin: async (provider) => { signOutCalls.push(provider); return { next: null }; },
+    });
+    // Place a local Grok login on target and remove its copy from the account
+    // so it remains on disk as an untracked local login (`removed_from_account`).
+    writeGrok(target.home, "local-only-key", "local@example.test", "2099-01-01T00:00:00.000Z");
+    await target.sync.pass();
+    await target.vault.sync();
+    const localKey = [...relay.rows.values()].find((row) => row.key.startsWith("grok/") && row.key !== liveKey && row.key !== expiredKey)?.key ?? null;
+    expect(localKey).toBeTruthy();
+    await target.sync.remove({ key: localKey! });
+    await target.vault.sync();
+    await target.sync.pass();
+
+    // Without replace: refuses with other_account (unnamed untracked local) and leaves local file intact.
+    const prompt = await target.sync.setOnComputer({ provider: "grok", key: liveKey!, machineKey: "machine-target", on: true, replace: false });
+    expect(prompt.change?.result).toBe("other_account");
+    expect(prompt.change?.otherAccount).toBeNull();
+    expect(signOutCalls).toEqual([]);
+    expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("local-only-key");
+
+    // With replace on an expired vault copy: pre-validation refuses without deleting local file.
+    const expiredAttempt = await target.sync.setOnComputer({ provider: "grok", key: expiredKey!, machineKey: "machine-target", on: true, replace: true });
+    expect(expiredAttempt.change?.result).toBe("sign_in_there");
+    expect(signOutCalls).toEqual([]);
+    expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("local-only-key");
+
+    // With replace on the live vault copy: clears untracked local login (calling signOutOfOwnLogin) and applies synced account.
+    const replaced = await target.sync.setOnComputer({ provider: "grok", key: liveKey!, machineKey: "machine-target", on: true, replace: true });
+    expect(replaced.change?.result).toBe("done");
+    expect(signOutCalls).toEqual(["grok"]);
+    expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("live-key");
   });
 });

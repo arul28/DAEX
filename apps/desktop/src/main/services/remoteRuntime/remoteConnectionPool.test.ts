@@ -1650,4 +1650,38 @@ describe("RemoteConnectionPool", () => {
     expect(() => opened.filter.current()).not.toThrow();
     expect(() => opened.release()).not.toThrow();
   });
+
+  it("applies unified light (8s / 15s slow) vs heavy (25s) read timeouts per action", async () => {
+    const client = createClient();
+    client.call.mockResolvedValue({
+      domain: "lane",
+      action: "list",
+      result: [],
+    });
+    bootstrapRemoteRuntimeMock.mockResolvedValueOnce({
+      client,
+      ssh: createSsh(),
+      result: connectResult("1.0.0"),
+    });
+    const pool = new RemoteConnectionPool({} as RemoteTargetRegistry, "1.0.0");
+    let slow = false;
+    pool.setSlowLinkReader(() => slow);
+
+    // Light read on healthy link -> 8 s
+    await pool.callActionForTarget(target, "project-1", { domain: "lane", action: "list", args: { includeStatus: false } });
+    expect(client.call).toHaveBeenLastCalledWith("ade/actions/call", expect.anything(), { timeoutMs: 8_000 });
+
+    // Light read on slow link -> 15 s
+    slow = true;
+    await pool.callActionForTarget(target, "project-1", { domain: "lane", action: "list", args: { includeStatus: false } });
+    expect(client.call).toHaveBeenLastCalledWith("ade/actions/call", expect.anything(), { timeoutMs: 15_000 });
+
+    // Heavy read (git status / lane status) -> 25 s
+    slow = false;
+    await pool.callActionForTarget(target, "project-1", { domain: "lane", action: "list", args: { includeStatus: true } });
+    expect(client.call).toHaveBeenLastCalledWith("ade/actions/call", expect.anything(), { timeoutMs: 25_000 });
+
+    await pool.callActionForTarget(target, "project-1", { domain: "pr", action: "listAll" });
+    expect(client.call).toHaveBeenLastCalledWith("ade/actions/call", expect.anything(), { timeoutMs: 25_000 });
+  });
 });

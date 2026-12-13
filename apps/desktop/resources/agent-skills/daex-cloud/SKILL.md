@@ -45,7 +45,7 @@ A DAEX Cloud Mac has two disks:
   and running servers live on `/` and do **not** survive a stop.
 
 A DAEX Cloud Mac stops after a few idle minutes (`mac.stopAfterIdleMinutes` in
-`daex cloud status`, typically 5 minutes; a running build or test counts as
+`daex cloud status`. A running build or test counts as
 work) and saves `~/drive` to storage. When only 15% of `~/drive` is free, DAEX
 removes package download caches, Xcode index data and Xcode/DAEX iOS Simulator
 build data unused for 3 days by itself (at most once an hour; it skips the
@@ -94,7 +94,7 @@ Over DAEX MCP: the `daex` tool takes exactly `--machine cloud` (and `--size`) on
 - Size: leave out `--size` to use the person's saved size (`defaultSize`). Small uses no credits, so prefer it; Medium when Small is too slow. Large or X-Large (full computers) only for Android, Docker or a Windows VM: pass `--size large` (or `xlarge`) when you start the lane. With no `--size`, a Small whose setup runs out of memory moves to Medium once by itself (the launch says so), and that repository starts at Medium after that; a size you pass stays, so passing `--size small` turns this off.
 - macOS (`--os mac`): when `mac` is present in `daex cloud status`, `daex chat create --machine cloud --os mac --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` (or `daex lanes create --machine cloud --os mac ...`) starts a DAEX Cloud Mac (one shape, no `--size`). Starting a Cloud Mac always asks the person on a card in the chat (even in a full-auto chat); read its per-minute credit rate and idle-stop minutes from `status.mac` (or `pricing` in `status`).
 - Push the branch first. The lane starts from the pushed copy; uncommitted changes stay here.
-- The approval card asks the person in your chat, with the size and its credits rate. No answer in 5 minutes means no. The command waits for the answer: keep it running (or keep polling it) until it prints the outcome. A card that closed before anyone answered (your turn stopped, or the computer restarted or moved) is not a no: nothing was done, and you can ask again.
+- The approval card asks the person in your chat, with the size and its credits rate. An expired card means no. The command waits for the answer: keep it running (or keep polling it) until it prints the outcome. A card that closed before anyone answered (your turn stopped, or the computer restarted or moved) is not a no: nothing was done, and you can ask again.
 - In a full-auto chat, an automation or a DAEX MCP app, nobody watches. DAEX answers with the agent limits (`agents` in the status): only sizes in `sizesAllowed`, at most `newComputersLeftToday` new computers today. Each new lane counts one. A person never counts.
 - What only the person decides (a size change, deleting a computer this chat didn't make, looser agent limits) still puts a card in a full-auto chat, and the person answers it there. An automation or a DAEX MCP app has nobody to ask, so it is refused.
 - From a terminal with no DAEX chat, it is refused: DAEX can't tell a person there from an agent. Tell the person to start it in the DAEX app (Run on: DAEX Cloud) or in a DAEX chat.
@@ -131,7 +131,7 @@ Over DAEX MCP: the `daex` tool takes exactly `--machine cloud` (and `--size`) on
 | agents may pick up to a size | Pick an allowed size, or ask the person. |
 | DAEX has no chat to ask you in | See the terminal rule in section 2. |
 | the person said no, or nobody answered | Stop. Don't ask again in a loop. |
-| credits are used up, and the iPhone uses one a minute | Tell the person, with the reset day. A paid plan can turn on extra credits in Settings › DAEX Cloud; the free plan picks a plan. |
+| credits are used up (Cloud iPhone) | Tell the person, with the reset day (`daex cloud status --text`). A paid plan can turn on extra credits in Settings › DAEX Cloud; the free plan picks a plan. |
 | already holds a lane, or belongs to the archived lane | Start a new lane on DAEX Cloud, or the person restores that lane. |
 | a launch step failed | Run it again with the same `--launch-id`. |
 | Agents don't make DAEX Cloud computers | Start a lane on DAEX Cloud with the size the work needs (section 2). A computer with no lane is the person's to make, in Settings › DAEX Cloud. |
@@ -176,17 +176,20 @@ warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 
 ## 6. The DAEX Cloud iPhone
 
-`iphone` is in the status only when the account has the DAEX Cloud iPhone.
-Without it, the account has none: don't offer it. With it,
-`daex devices use ios@cloud`, then `daex apple …` (daex-apple).
-On a DAEX Cloud Mac it is no choice: that Mac runs the simulator itself (`daex apple` as it is).
+`iphone` is in `daex cloud status` only when the account has the DAEX Cloud
+iPhone. Let `daex apple plan <preview|my-iphone|share|ship|test> --ask --text` handle target
+selection and spend consent (never spend credits silently, and on a DAEX Cloud
+Mac run `daex apple` directly on that Mac's own simulator).
 
-- It spends the account's credits while it runs, building included
-  (`credits.iphonePerMinute` a minute; `iphone.creditsUsed` this period). They
-  come back on `iphone.resetsAt`. When the credits run out the phone stops,
-  unless extra credits are on (paid plans). Free never charges a card.
-- It stops after 5 minutes with no input and after 2 hours. `daex apple stop`
-  when done.
+- Read live credit rates and usage from `daex cloud status --text`
+  (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
+  Waking a sleeping computer bills for time awake. Check abilities and idle
+  stop timers with `daex apple status --machine cloud --text`. Free includes
+  ordinary SwiftUI builds, XCTest and Expo Go tunnels within the account’s
+  credit limits. A signed cloud release uses the default ASC team on paid plans.
+- For Cloud iPhone abilities, tunnels, and spend discipline, see **daex-apple**
+  (`references/cloud-iphone.md`). Stop the phone you started with
+  `daex apple stop --machine cloud`. Repeat its `--slot` if used.
 
 ## 7. Recommendations (DAEX Cloud Free)
 
@@ -234,12 +237,18 @@ command waits, and DAEX continues your chat after the restart with a note that
 the disk grew. Never ask the person to grow it instead.
 On a lane's cloud computer with a full disk, `daex actions run cloud.clear_caches`
 deletes package and build caches there (never a repository or dependencies). It
-asks the person with a card first; with nobody watching the answer is no. A computer sleeps 3 minutes after its last
-activity and wakes on use, so you rarely need `sleep` or `wake`. `daex chat send`
+asks the person with a card first; with nobody watching the answer is no. A computer sleeps after the idle period shown in `daex cloud status` and wakes on use, so you rarely need `sleep` or `wake`. `daex chat send`
 or `daex chat message` to a chat on a sleeping cloud computer wakes it and sends
 (a wake uses credits, except on a Small); a read (`daex chat read`) does not, and
 names the `daex cloud wake <id>` to run. A subagent's report to its parent on a
 sleeping cloud computer wakes it too.
+Is a computer usable? `daex cloud health <machine> --text` (read-only, wakes
+nothing, no card): state, awake since, restarts, memory and disk, whether its
+brain answers over sync, its build, and whether it resumed its memory or booted
+cold. `daex doctor --machine <name>` is the same read for any machine (exit 1
+when its brain doesn't answer). To use it now: `daex cloud wake <machine> --wait
+[--timeout 5m]` wakes it, then waits until its brain answers (exit 1 if not in
+time); don't loop on `status` yourself.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.
 Out of memory on a Linux cloud computer (a DAEX note says its memory guard stopped a process; "Killed" or exit 137 alone can be a timeout): don't narrow the check; run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` (Small → Medium; 8 GB → X-Large).

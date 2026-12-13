@@ -54,10 +54,13 @@ import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
+import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 
 const ANSWER_TIMEOUT_MS = 20_000;
+/** Best-effort cap for syncing account voice preferences before call start. */
+const VOICE_SETTINGS_WRITE_TIMEOUT_MS = 5_000;
 const CAPTION_LIMIT = 4;
 const ENDED_RETENTION_MS = 60_000;
 /** A hand-off starts its turn within a second or two; older requests never got one. */
@@ -76,6 +79,7 @@ export type CodexVoiceRuntime = {
   activeTurnId: string | null;
   awaitingTurnStart: boolean;
   accountPlanType?: string | null;
+  serverVersion?: CodexAppServerVersion | null;
 };
 
 /** The chat surface voice needs; the chat service's managed session satisfies it. */
@@ -107,7 +111,8 @@ export type CodexVoiceSessionDeps<TChat extends CodexVoiceChat, TRuntime extends
 type Transport<TRuntime> = {
   kind: "native" | "host";
   threadId: string;
-  request: (method: string, params: unknown) => Promise<unknown>;
+  serverVersion: CodexAppServerVersion | null;
+  request: (method: string, params: unknown, options?: { timeoutMs?: number }) => Promise<unknown>;
   /** The native runtime, for turn adoption and the working flag. */
   runtime: TRuntime | null;
   /**
@@ -575,11 +580,12 @@ export function createCodexVoiceSessions<
       throw new Error(`Your ChatGPT plan (${runtime.accountPlanType}) does not include Codex voice.`);
     }
     const threadId = await deps.ensureCodexThread(chat, runtime);
-    const request = (method: string, params: unknown) =>
-      runtime.request(method, params, { timeoutMs: deps.requestTimeoutMs });
+    const request = (method: string, params: unknown, options?: { timeoutMs?: number }) =>
+      runtime.request(method, params, { timeoutMs: options?.timeoutMs ?? deps.requestTimeoutMs });
     return {
       kind: "native",
       threadId,
+      serverVersion: runtime.serverVersion ?? null,
       runtime,
       request,
       // The chat's runtime keeps running; only the call ends. When OpenAI or
@@ -614,8 +620,9 @@ export function createCodexVoiceSessions<
     return {
       kind: "host",
       threadId: host.threadId,
+      serverVersion: host.serverVersion,
       runtime: null,
-      request: (method, params) => host.request(method, params),
+      request: (method, params, options) => host.request(method, params, options),
       // The host is private to this session: stop the call, then the process.
       // At shutdown the process may exit before the reply, so close at once.
       release: (_userInitiated, immediate) => {
@@ -729,15 +736,6 @@ export function createCodexVoiceSessions<
         throw stopped();
       }
       session.transport = transport;
-      const answer = new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          finish(chat, session, "Codex did not answer the voice offer in time.", true);
-        }, ANSWER_TIMEOUT_MS);
-        session.answer = { resolve, reject, timer };
-      });
-      // Rejections are delivered through `await answer` below; this keeps an
-      // early one (a stop, an error, or a failed start request) from going unhandled.
-      answer.catch(() => {});
       const initialItems = buildInitialItems(chat, preferences);
       logger.info("agent_chat.codex_realtime_start", {
         sessionId: chat.session.id,
@@ -759,6 +757,40 @@ export function createCodexVoiceSessions<
       // says and when, which is the only way a Codex chat can be narrated the
       // same way every other provider is. A Codex chat still runs each hand-off
       // as a turn on its own thread — that is the chat, not the forwarding.
+      // Codex 0.174+ (openai/codex#63810) removed per-session `voice` from
+      // `thread/realtime/start` and reads the voice from the user's ChatGPT
+      // account preferences instead. Sync the chosen voice before starting,
+      // without letting a preference write failure block the call itself.
+      const usesAccountVoiceSettings = codexServerSupportsAccountVoiceSettings(transport.serverVersion);
+      if (usesAccountVoiceSettings) {
+        try {
+          await transport.request(
+            "account/voiceSettings/write",
+            { voice: preferences.voice },
+            { timeoutMs: VOICE_SETTINGS_WRITE_TIMEOUT_MS },
+          );
+        } catch (error) {
+          if (!session.finished) {
+            logger.warn("agent_chat.codex_voice_settings_write_failed", {
+              sessionId: chat.session.id,
+              voice: preferences.voice,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (session.finished) throw stopped();
+      }
+      // Start the SDP answer timeout right before `thread/realtime/start` so a
+      // slow `account/voiceSettings/write` does not consume the answer budget.
+      const answer = new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          finish(chat, session, "Codex did not answer the voice offer in time.", true);
+        }, ANSWER_TIMEOUT_MS);
+        session.answer = { resolve, reject, timer };
+      });
+      // Rejections are delivered through `await answer` below; this keeps an
+      // early one (a stop, an error, or a failed start request) from going unhandled.
+      answer.catch(() => {});
       session.startSent = true;
       await transport.request("thread/realtime/start", {
         threadId: transport.threadId,
@@ -768,7 +800,7 @@ export function createCodexVoiceSessions<
         delegationAckFiller: true,
         backendReasoningStatus: session.mode === "native",
         clientManagedHandoffs: true,
-        voice: preferences.voice,
+        ...(usesAccountVoiceSettings ? {} : { voice: preferences.voice }),
         version: "v3",
         transport: { type: "webrtc", sdp: offer },
       });

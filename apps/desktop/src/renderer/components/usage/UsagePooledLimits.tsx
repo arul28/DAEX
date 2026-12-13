@@ -67,7 +67,7 @@ function PooledCard({
   openKey: string | null;
   onToggle: (key: string | null) => void;
 }) {
-  const label = `${card.provider} ${card.label}`;
+  const label = `${humanizeProvider(card.provider)} ${card.label}`;
   const percent = Math.round(card.percentLeft);
   // One account and one reading: its reset is the card's reset, so the row
   // list below would only repeat the headline.
@@ -148,7 +148,7 @@ export function UsagePooledLimits({
 
   // Re-pool from the raw per-environment readings so the filter recomputes the
   // cards rather than hiding rows from a pool that still counts them.
-  const pooled = useMemo(() => poolLiveQuota(environments, selected), [environments, selected]);
+  const pooled = useMemo(() => poolLiveQuota(environments, selected, nowMs), [environments, selected, nowMs]);
   const accountViews = useMemo<UsageAccountView[]>(
     () => pooled.accounts.map((account) => ({
       ...account,

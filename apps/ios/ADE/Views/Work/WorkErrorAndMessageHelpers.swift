@@ -333,6 +333,9 @@ struct WorkChatMessageFold {
       // Nor the message that continues a chat after a restart: the restart
       // notice says so (desktop `isRestartResumeScheduleId`).
       if envelope.userMessageIsRestartResume { return }
+      // Nor the person's answer to a card that went to the agent as a
+      // message: the answered card shows it (desktop `transcriptEventDrawsNothing`).
+      if envelope.userMessageIsCardAnswer { return }
       // Nor the CTO's child report: its `spawn_completed` line already shows
       // it (desktop `transcriptEventDrawsNothing`). Nor the hidden review turn
       // the host starts after the person corrects the CTO: its "Learned" card
@@ -1502,6 +1505,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
+  envelope.userMessageIsCardAnswer = entry.userMessageIsCardAnswer
   envelope.userMessageScheduledWakeLine = entry.userMessageScheduledWakeLine
   envelope.userMessageClientSendId = entry.userMessageClientSendId
   envelope.userMessageReactionKey = entry.userMessageReactionKey

@@ -5,8 +5,10 @@ import { installLaneShareRequestNotices } from "./laneShareRequestNotice";
 import { closeLaneShareSheet, useLaneShareStore } from "./laneShareStore";
 import { usePortalContainer } from "../ui/portalContainer";
 import { Z_LAYERS } from "../ui/zLayers";
-import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
-import { cn } from "../ui/cn";
+import "./laneShare.css";
+
+/** The header popover's width (`LANE_SHARE_PANEL_WIDTH`), kept here so the lazy panel stays lazy. */
+const LANE_SHARE_SHEET_WIDTH = 340;
 
 const LaneSharePanel = lazy(() =>
   import("./LaneSharePanel").then((m) => ({ default: m.LaneSharePanel })),
@@ -41,24 +43,24 @@ export function LaneShareSheetHost() {
           sideOffset={4}
           collisionPadding={8}
           avoidCollisions
-          className="outline-none"
-          style={{ zIndex: Z_LAYERS.popover }}
+          // The content is the rounded surface itself (see `.ade-ls-popover`).
+          className="ade-ls-popover"
+          style={{ zIndex: Z_LAYERS.popover, width: LANE_SHARE_SHEET_WIDTH }}
           data-testid="lane-share-sheet"
         >
-          <div className={cn(POPOVER_SURFACE_CLASS, "ade-ls-popover")} style={{ width: 392 }}>
-            <Suspense fallback={<div className="ade-ls-empty">Loading…</div>}>
-              <LaneSharePanel
-                // A new lane or machine is a new panel, with fresh drafts.
-                key={`${request.listKey ?? ""}:${request.laneId}`}
-                laneId={request.laneId}
-                laneName={request.laneName}
-                pin={request.pin}
-                listKey={request.listKey}
-                machineName={request.machineName}
-                onClose={closeLaneShareSheet}
-              />
-            </Suspense>
-          </div>
+          <Suspense fallback={<div className="ade-ls-sheet-loading">Loading…</div>}>
+            <LaneSharePanel
+              // A new lane, machine, or focused person is a fresh panel state.
+              key={`${request.listKey ?? ""}:${request.laneId}:${request.grantId ?? ""}`}
+              laneId={request.laneId}
+              laneName={request.laneName}
+              pin={request.pin}
+              listKey={request.listKey}
+              machineName={request.machineName}
+              focusGrantId={request.grantId ?? null}
+              onClose={closeLaneShareSheet}
+            />
+          </Suspense>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

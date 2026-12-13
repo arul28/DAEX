@@ -236,7 +236,7 @@ export function LaneShareGuestPage() {
 
   let main: React.ReactNode;
   if (linkToken) {
-    main = <LaneShareLinkLanding token={linkToken} />;
+    main = <LaneShareLinkLanding key={linkToken} token={linkToken} />;
   } else if (unavailable) {
     main = centered(
       <Banner
@@ -329,6 +329,20 @@ export function LaneShareGuestPage() {
   }
 
   const selectedTree = grantId ? { grantId, sessionId } : null;
+  const goBack = () => (window.history.length > 1 ? navigate(-1) : navigate("/"));
+  // A share link opened with nothing shared yet: no empty "Shared with me"
+  // list beside it, the landing gets the page, and Back sits above it.
+  if (linkToken && invites.length === 0 && active.length === 0) {
+    return (
+      <div className="relative h-full min-h-0 w-full overflow-y-auto" data-testid="lane-share-guest-page">
+        <button type="button" className="ade-lsl-back" onClick={goBack}>
+          <ArrowLeft size={13} aria-hidden />
+          Back
+        </button>
+        {main}
+      </div>
+    );
+  }
   return (
     <div className="flex h-full min-h-0 w-full" data-testid="lane-share-guest-page">
       <aside className="flex w-[260px] shrink-0 flex-col border-r border-fg/[0.06] max-md:hidden">
@@ -338,7 +352,7 @@ export function LaneShareGuestPage() {
             className="kit-icon-btn"
             aria-label="Back"
             title="Back"
-            onClick={() => (window.history.length > 1 ? navigate(-1) : navigate("/"))}
+            onClick={goBack}
           >
             <ArrowLeft size={14} />
           </button>

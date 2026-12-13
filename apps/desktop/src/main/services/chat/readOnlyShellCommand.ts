@@ -70,8 +70,8 @@ const GIT_READ_ONLY_FIRST_WORD: Readonly<Record<string, ReadonlySet<string>>> = 
   stash: new Set(["list", "show"]),
   worktree: new Set(["list"]),
 };
-/** Git options that run another program or change config for the call. */
-const GIT_RUNNING_OPTIONS = /^(-c|--ext-diff|-O|--open-files-in-pager|--exec|--upload-pack|--receive-pack|--config-env)/;
+/** Git options that run another program or change config for the call (including clustered short flags like `git grep -nOsh`). */
+const GIT_RUNNING_OPTIONS = /^(-[^-]*O|-c|--ext-diff|--open-files-in-pager|--exec|--upload-pack|--receive-pack|--config-env)/;
 
 /** `gh` reads: `<group> <verb>`. `gh api` is a read only without a body or method. */
 const READ_ONLY_GH: ReadonlySet<string> = new Set([
@@ -79,7 +79,7 @@ const READ_ONLY_GH: ReadonlySet<string> = new Set([
   "repo view", "run view", "run list", "auth status", "release list", "release view", "search issues",
   "search prs", "search repos", "search code",
 ]);
-const GH_API_WRITING_OPTIONS = /^(-X|--method|-f|-F|--field|--raw-field|--input)/;
+const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--input)/;
 
 /**
  * ADE CLI reads: `<group> <verb>` (`<group> <sub> <verb>` for `github`).

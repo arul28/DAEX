@@ -99,6 +99,11 @@ const NON_DIRECTIVE_METADATA_KEYS = [
   // sight, so it is stripped from callers with the rest.
   "automationRun",
   "terminalWatchWake",
+  // The person's answer to the chat's own card, sent as a message because
+  // nothing waited on the card any more: an answer, not a new instruction, as
+  // a live card's answer is. Stamped in-process; a caller asserting one would
+  // hide its own words from the person.
+  "pendingInputAnswer",
 ] as const;
 
 /**
@@ -265,8 +270,13 @@ export const resolveSpawnEndedTurnId = (args: {
     const lifecycleTurnId = event.turnId?.trim();
     if (!lifecycleTurnId) continue;
     latestLifecycleTurnId = lifecycleTurnId;
-    if (event.type === "done") doneTurnIds.add(lifecycleTurnId);
-    else if (event.turnStatus === "started") startedTurnIds.push(lifecycleTurnId);
+    // A restart's end for a turn that waits on the person reported nothing
+    // (`waitedOnPerson`), so a delete still owes its parent that report.
+    if (event.type === "done") {
+      if (event.waitedOnPerson !== true) doneTurnIds.add(lifecycleTurnId);
+    } else if (event.turnStatus === "started") {
+      startedTurnIds.push(lifecycleTurnId);
+    }
   }
   // A done with no id ends the newest turn only. An older turn that still looks
   // open may have ended through an idless done that was already reported.

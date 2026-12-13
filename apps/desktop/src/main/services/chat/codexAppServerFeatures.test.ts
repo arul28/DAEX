@@ -5,9 +5,11 @@ import { describe, expect, it } from "vitest";
 import { parseCodexServerVersion } from "./agentChatService";
 import {
   PINNED_CODEX_APP_SERVER_VERSION,
+  codexServerSupportsAccountVoiceSettings,
   codexServerSupportsBackgroundTerminals,
   codexServerSupportsDeferGoalContinuation,
   codexServerSupportsGoalMutationOrigin,
+  codexServerSupportsLocalAudio,
   codexServerSupportsMemoryRpc,
   codexServerSupportsPaginatedHistory,
   codexServerSupportsThreadQueue,
@@ -75,5 +77,19 @@ describe("codex app-server feature gates", () => {
     expect(codexServerSupportsThreadSample(parseCodexServerVersion("codex/0.163.0"))).toBe(false);
     expect(codexServerSupportsThreadSample(parseCodexServerVersion("codex/0.164.0"))).toBe(true);
     expect(codexServerSupportsThreadSample(null)).toBe(false);
+  });
+
+  it("gates `account/voiceSettings/*` on 0.174, and on nothing older", () => {
+    expect(codexServerSupportsAccountVoiceSettings(parseCodexServerVersion("codex/0.173.0"))).toBe(false);
+    expect(codexServerSupportsAccountVoiceSettings(parseCodexServerVersion("codex/0.174.0"))).toBe(true);
+    expect(codexServerSupportsAccountVoiceSettings(parseCodexServerVersion("codex/0.177.1"))).toBe(true);
+    expect(codexServerSupportsAccountVoiceSettings(null)).toBe(false);
+  });
+
+  it("gates `localAudio` input blocks on 0.177, and on nothing older", () => {
+    expect(codexServerSupportsLocalAudio(parseCodexServerVersion("codex/0.176.0"))).toBe(false);
+    expect(codexServerSupportsLocalAudio(parseCodexServerVersion("codex/0.177.0"))).toBe(true);
+    expect(codexServerSupportsLocalAudio(parseCodexServerVersion("codex/0.177.1"))).toBe(true);
+    expect(codexServerSupportsLocalAudio(null)).toBe(false);
   });
 });

@@ -405,7 +405,7 @@ export async function budgetedClerkAccount(
   env: LaneShareEnv,
   userId: string,
   now: number,
-  options: { cacheTtlMs?: number; retryLiveIf?: (account: ClerkAccount) => boolean } = {},
+  options: { cacheTtlMs?: number; retryLiveIf?: (account: ClerkAccount) => boolean; budgetUserId?: string } = {},
 ): Promise<ClerkAccount | null | "over_budget"> {
   if (!env.CLERK_SECRET_KEY?.trim()) return null;
   const cacheTtlMs = options.cacheTtlMs ?? LANE_SHARE_CLERK_CACHE_TTL_MS;
@@ -413,8 +413,9 @@ export async function budgetedClerkAccount(
     const cached = await readClerkAccountCache(env.DB, userId, now, cacheTtlMs);
     if (cached && (!options.retryLiveIf || !options.retryLiveIf(cached))) return cached;
   }
-  if (!(await claimDay(env, utcDayKey(now), clerkSubject(userId, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
-    logLaneShare({ event: "lane_share.refused", userId, code: "clerk_budget" });
+  const payer = options.budgetUserId ?? userId;
+  if (!(await claimDay(env, utcDayKey(now), clerkSubject(payer, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
+    logLaneShare({ event: "lane_share.refused", userId: payer, code: "clerk_budget" });
     return "over_budget";
   }
   const fresh = await clerkAccount(env, userId);

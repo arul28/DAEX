@@ -250,6 +250,8 @@ struct MobileProjectSummary: Codable, Equatable, Identifiable {
   /// of guessing from a same-named local directory.
   var repoOwner: String?
   var repoName: String?
+  /// Host-derived settings identity for non-GitHub repositories.
+  var repoScopeKey: String?
   var defaultBaseRef: String?
   var lastOpenedAt: String?
   var iconDataUrl: String?
@@ -761,6 +763,9 @@ struct LaneSummary: Codable, Identifiable, Equatable {
   var linearIssue: LaneLinearIssue?
   var linearIssueLinks: [LaneLinearIssueLink]?
   var createdAt: String
+  /// Newest commit timestamp, when the host sends it (desktop
+  /// `LaneSummary.lastCommitAt`). Drives the Lanes tab's Active / Stale split.
+  var lastCommitAt: String? = nil
   var archivedAt: String?
   var devicesOpen: [DeviceMarker]?
   /// Who made the lane; nil when unknown (and from older brains).
@@ -4989,6 +4994,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Never a bubble: the restart notice already says the agent continues.
   /// Same rule as desktop `isRestartResumeScheduleId`.
   var userMessageIsRestartResume: Bool = false
+  /// True for the person's answer to a card, sent to the agent as a message
+  /// (`metadata.pendingInputAnswer`). Never a bubble: the answered card shows
+  /// it. Same rule as desktop `transcriptEventDrawsNothing`.
+  var userMessageIsCardAnswer: Bool = false
   /// The row a scheduled wake's message draws as (`metadata.scheduledWake`):
   /// "Scheduled task · <its title>". Never the reader's bubble, and never the
   /// prompt (often a raw shell command). Same rule as desktop `userMessageBody`.
@@ -5093,6 +5102,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataHostContinuationLabel: String?
     var metadataMarksRecoveryHandOff = false
     var metadataMarksRestartResume = false
+    var metadataMarksCardAnswer = false
     var metadataScheduledWakeLine: String?
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
@@ -5214,6 +5224,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
           && (try? metadata.decodeNil(forKey: sideChatKey)) == false
         metadataMarksRecoveryHandOff =
           (try? metadata.decodeIfPresent(String.self, forKey: MetadataKey("kind"))) == "continuity_recovery"
+        let cardAnswerKey = MetadataKey("pendingInputAnswer")
+        metadataMarksCardAnswer = metadata.contains(cardAnswerKey)
+          && (try? metadata.decodeNil(forKey: cardAnswerKey)) == false
         if let wake = try? metadata.decodeIfPresent(ScheduledWake.self, forKey: MetadataKey("scheduledWake")) {
           metadataMarksRestartResume = workIsRestartResumeScheduleId(wake.scheduleId)
           metadataScheduledWakeLine = workScheduledWakeLine(kind: wake.kind, reason: wake.reason)
@@ -5323,6 +5336,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
+    userMessageIsCardAnswer = rawEvent?.type == "user_message" && rawEvent?.metadataMarksCardAnswer == true
     userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
     userMessageClientSendId = rawEvent?.type == "user_message" ? rawEvent?.clientSendId.flatMap { nonEmptyTrimmed($0) } : nil
     userMessageReactionKey = rawEvent?.type == "user_message"
@@ -8494,6 +8508,10 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   var claudeTag: String? = nil
   /// This chat's move to another machine; see `AgentChatCrossMachineHandoffRecord`.
   var crossMachineHandoff: AgentChatCrossMachineHandoffRecord? = nil
+  /// The Workstream Group this chat belongs to (`terminal_sessions.work_group_json`).
+  /// Groups are chat-carried, as on desktop: no group table, and two chats on
+  /// two machines join by carrying the same id. Older hosts omit it.
+  var workGroup: SessionWorkGroup? = nil
   /// Batch move awaiting approval in this caller chat. Older hosts omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
   /// Completed model/provider moves of a DAEX chat, oldest first (desktop
@@ -8585,6 +8603,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.claudeTag == rhs.claudeTag,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
+      lhs.workGroup == rhs.workGroup,
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
@@ -8655,6 +8674,7 @@ extension TerminalSessionSummary {
     case claudeTag
     case crossMachineHandoff
     case crossMachineBatchApproval
+    case workGroup
     case modelHandoffHistory
     case toolUse
     case currentTurnStartedAt
@@ -8724,6 +8744,7 @@ extension TerminalSessionSummary {
     claudeTag = try? container.decodeIfPresent(String.self, forKey: .claudeTag)
     crossMachineHandoff = try? container.decodeIfPresent(AgentChatCrossMachineHandoffRecord.self, forKey: .crossMachineHandoff)
     crossMachineBatchApproval = try? container.decodeIfPresent(AgentChatCrossMachineBatchMoveApproval.self, forKey: .crossMachineBatchApproval)
+    workGroup = try? container.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
     // Tolerant: an entry this build cannot read drops the stack, never the row.
     modelHandoffHistory = try? container.decodeIfPresent([AgentChatModelHandoffEntry].self, forKey: .modelHandoffHistory)
     // Tolerant like the decorations above: a mark this build cannot read drops the marks, never the row.
@@ -8861,6 +8882,9 @@ struct PullRequestListItem: Codable, Identifiable, Equatable {
   /// `PrSummary.crossLaneChatSessionIds`: a stack coordinator's link does not
   /// take the PR away from the chats on its own lane.
   var crossLaneChatSessionIds: [String]? = nil
+  /// GitHub reports merge conflicts (desktop `PrSummary.mergeConflicts`).
+  /// Nil when unknown: the list row has no status snapshot yet.
+  var mergeConflicts: Bool? = nil
 }
 
 struct PullRequestDraftSuggestion: Codable, Equatable {
@@ -10459,6 +10483,36 @@ struct MobileAdeUsageCostBreakdown: Decodable, Equatable {
   }
 }
 
+/// Where a summarized chat ran (desktop `AdeTurnUsageProjectKind`).
+enum ADETurnUsageProjectKind: Equatable {
+  case project, scouts, personal, unknown
+
+  init(wireValue: String) {
+    switch wireValue {
+    case "project": self = .project
+    case "scouts": self = .scouts
+    case "personal": self = .personal
+    default: self = .unknown
+    }
+  }
+}
+
+/// What kind of chat a summarized row is (desktop `AdeTurnUsageSessionRole`).
+enum ADETurnUsageSessionRole: Equatable {
+  case chat, scout, subagent, automation, personal, unknown
+
+  init(wireValue: String) {
+    switch wireValue {
+    case "chat": self = .chat
+    case "scout": self = .scout
+    case "subagent": self = .subagent
+    case "automation": self = .automation
+    case "personal": self = .personal
+    default: self = .unknown
+    }
+  }
+}
+
 /// One row from `usage.getTurnUsageSummary` (`groupBy: "session"`).
 struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
   var id: String { sessionId ?? "\(provider):\(model ?? "unknown"):\(turns):\(inputTokens):\(outputTokens)" }
@@ -10480,12 +10534,31 @@ struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
   var isSubagent: Bool
   var longContextTurns: Int
   var shareOfTokens: Double?
+  /// Share of the window's API-equivalent dollars; rows are ranked by dollars, so this is the share to show.
+  var shareOfUsd: Double?
   var lastAt: String?
+  var parentSessionTitle: String?
+  /// Where the chat ran: its project's name, or the scouts' or personal chats' home.
+  var projectName: String?
+  /// Where the chat ran, or nil when the project is no longer listed.
+  var projectKind: ADETurnUsageProjectKind?
+  var botId: String?
+  /// What kind of chat it is (older brains leave it out).
+  var role: ADETurnUsageSessionRole?
+  var rootSessionId: String?
+  var rootSessionTitle: String?
+  /// Background helper calls (titles, suggestions, summaries) filed under this chat.
+  var helperCalls: Int
+  var helperUsd: Double?
+  /// The link that opens this chat or scout where it lives (a scout page, or an owned session link).
+  var link: String?
 
   private enum CodingKeys: String, CodingKey {
     case provider, model, turns, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
     case apiEquivalentUsd, pricedTurns, sessionId, laneId, sessionTitle, inProject, surface
-    case identityKey, isSubagent, longContextTurns, shareOfTokens, lastAt
+    case identityKey, isSubagent, longContextTurns, shareOfTokens, shareOfUsd, lastAt
+    case parentSessionTitle, projectName, projectKind, botId, role, rootSessionId, rootSessionTitle
+    case helperCalls, helperUsd, link
   }
 
   init(from decoder: Decoder) throws {
@@ -10508,29 +10581,85 @@ struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
     isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
     longContextTurns = try container.decodeIfPresent(Int.self, forKey: .longContextTurns) ?? 0
     shareOfTokens = try container.decodeIfPresent(Double.self, forKey: .shareOfTokens)
+    shareOfUsd = try container.decodeIfPresent(Double.self, forKey: .shareOfUsd)
     lastAt = try container.decodeIfPresent(String.self, forKey: .lastAt)
+    parentSessionTitle = try container.decodeIfPresent(String.self, forKey: .parentSessionTitle)
+    projectName = try container.decodeIfPresent(String.self, forKey: .projectName)
+    projectKind = (try container.decodeIfPresent(String.self, forKey: .projectKind)).map(ADETurnUsageProjectKind.init(wireValue:))
+    botId = try container.decodeIfPresent(String.self, forKey: .botId)
+    role = (try container.decodeIfPresent(String.self, forKey: .role)).map(ADETurnUsageSessionRole.init(wireValue:))
+    rootSessionId = try container.decodeIfPresent(String.self, forKey: .rootSessionId)
+    rootSessionTitle = try container.decodeIfPresent(String.self, forKey: .rootSessionTitle)
+    helperCalls = try container.decodeIfPresent(Int.self, forKey: .helperCalls) ?? 0
+    helperUsd = try container.decodeIfPresent(Double.self, forKey: .helperUsd)
+    link = try container.decodeIfPresent(String.self, forKey: .link)
   }
 
   var totalTokens: Int {
     inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
   }
 
+  /// New input, cache writes and output: the tokens that cost full price.
+  var freshTokens: Int { inputTokens + cacheWriteTokens + outputTokens }
+
+  /// The role the brain named, or one read from the older marks and where it ran.
+  var resolvedRole: ADETurnUsageSessionRole {
+    if let role, role != .unknown { return role }
+    if isSubagent { return .subagent }
+    if identityKey == "cto" || projectKind == .scouts { return .scout }
+    if surface == "automation" { return .automation }
+    if surface == "personal" || projectKind == .personal { return .personal }
+    return .chat
+  }
+
+  private var viaTitle: String? {
+    if let root = rootSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty { return root }
+    if let parent = parentSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty { return parent }
+    return nil
+  }
+
+  private static var scoutWord: String { Brand.botNoun.prefix(1).uppercased() + Brand.botNoun.dropFirst() }
+
+  /// Mirrors `turnUsageSessionLabel` (desktop `shared/turnUsagePresentation.ts`).
   var displayTitle: String {
-    if let title = sessionTitle, !title.isEmpty { return title }
+    if let title = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
+    let role = resolvedRole
+    if role == .subagent, let via = viaTitle { return "Subagent of \(via)" }
     let shortId = String((sessionId ?? "").prefix(8))
     let kind: String
-    if identityKey == "cto" {
-      kind = "CTO chat"
-    } else if isSubagent {
-      kind = "Subagent"
-    } else if surface == "automation" {
-      kind = "Automation run"
-    } else if inProject {
-      kind = "Untitled chat"
-    } else {
-      kind = "Chat in another project"
+    switch role {
+    case .scout: kind = "\(Self.scoutWord) chat"
+    case .subagent: kind = "Subagent"
+    case .automation: kind = "Automation run"
+    case .personal: kind = "Personal chat"
+    case .chat, .unknown: kind = "Untitled chat"
     }
     return shortId.isEmpty ? kind : "\(kind) · \(shortId)"
+  }
+
+  private var roleWord: String {
+    switch resolvedRole {
+    case .scout: return Self.scoutWord
+    case .subagent: return "Subagent"
+    case .automation: return "Automation"
+    case .personal: return "Personal chat"
+    case .chat, .unknown: return "Chat"
+    }
+  }
+
+  /// Mirrors `turnUsageSessionKind`: what the row is, then where it ran ("Subagent · acme-web").
+  var kindLine: String {
+    guard let projectName, !projectName.isEmpty, projectKind != .scouts else { return roleWord }
+    return "\(roleWord) · \(projectName)"
+  }
+
+  /// The chat that started a subagent, for its detail.
+  var startedFrom: String? { resolvedRole == .subagent ? viaTitle : nil }
+
+  /// The row's link as a URL the app's deeplink router opens.
+  var linkURL: URL? {
+    guard let link, !link.isEmpty else { return nil }
+    return URL(string: link)
   }
 
   var isLongContextHeavy: Bool {
@@ -10614,7 +10743,7 @@ struct MobileAdeUsageModelDetail: Decodable, Equatable {
 // MARK: - Live provider quota
 
 struct MobileUsageQuotaWindow: Codable, Equatable, Identifiable {
-  var id: String { "\(provider):\(windowType):\(accountId ?? ""):\(resetsAt):\(percentUsed)" }
+  var id: String { "\(provider):\(windowType):\(label ?? ""):\(accountId ?? ""):\(resetsAt):\(percentUsed)" }
   var clampedPercentUsed: Double { max(0, min(100, percentUsed)) }
   // Headroom deliberately does NOT live here: it depends on the current clock
   // (a window past `resetsAt` has refilled), and a decoded model has no clock.
@@ -10622,6 +10751,10 @@ struct MobileUsageQuotaWindow: Codable, Equatable, Identifiable {
   // the desktop's `displayPercent`.
   var provider: String
   var windowType: String
+  /// A window a provider splits into independently-metered buckets, named in
+  /// full by the host (Antigravity's "Weekly · Gemini"). Absent when the
+  /// provider has one window per type, and on older hosts.
+  var label: String? = nil
   var percentUsed: Double
   var resetsAt: String
   var resetsInMs: Double

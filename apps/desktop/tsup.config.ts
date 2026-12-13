@@ -28,6 +28,7 @@ const inProcessProjectRuntime = Boolean(devMainReadyMarker) || process.env.ADE_B
 
 export default defineConfig({
   entry: {
+    "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",
     "main/cursorSdkWorker": "src/main/services/chat/cursorSdkWorker.ts",
     "main/droidSdkWorker": "src/main/services/chat/droidSdkWorker.ts",

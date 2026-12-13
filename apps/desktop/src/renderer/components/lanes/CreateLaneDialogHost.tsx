@@ -517,7 +517,7 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
     if (!open || !effectivePin || selectedIsTab) return;
     let cancelled = false;
     const pin = effectivePin;
-    void window.ade.lanes.list({ includeStatus: true }, pin)
+    void window.ade.lanes.list({ includeStatus: false }, pin)
       .then((next) => {
         if (!cancelled) setPinnedLanes({ key: pin.key, lanes: Array.isArray(next) ? next : [] });
       })

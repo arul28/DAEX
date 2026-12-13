@@ -14,16 +14,20 @@ const ACTION_LABEL = {
   start: "Start",
   reconnect: "Reconnect",
   reinstall: "How to fix",
+  wake: "Wake",
 } as const;
 
 /** One line at the top of the pane, and the raw text folded behind `Details`. */
 export function AppleDeviceStatusStrip({
   error,
+  busyAction = null,
   onAction,
   onDismiss,
 }: {
   /** The raw failure. Never rendered; only `describeAppleError` reads it. */
   error: unknown;
+  /** Action currently in flight (e.g., `"wake"`): renders disabled/busy so repeated clicks cannot stack. */
+  busyAction?: AppleErrorAction | null;
   onAction?: ((action: AppleErrorAction) => void) | undefined;
   onDismiss: () => void;
 }) {
@@ -31,7 +35,24 @@ export function AppleDeviceStatusStrip({
   const action = described.action;
   const actions: NoticeAction[] = [];
   if (action && onAction) {
-    actions.push({ label: ACTION_LABEL[action], onClick: () => onAction(action) });
+    const isBusy = busyAction === action;
+    actions.push({
+      label: described.wakeRefused ? "Try again" : ACTION_LABEL[action],
+      onClick: () => onAction(action),
+      disabled: isBusy,
+      busy: isBusy,
+    });
+  }
+  if (described.notice) {
+    return (
+      <DeviceNoticeStrip
+        tool="apple"
+        icon={<AppleLogo size={13} />}
+        sentence={described.sentence}
+        actions={actions}
+        onDismiss={action === "wake" && !described.wakeRefused ? undefined : onDismiss}
+      />
+    );
   }
   return (
     <DeviceErrorStrip

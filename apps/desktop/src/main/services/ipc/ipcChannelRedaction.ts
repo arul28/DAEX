@@ -52,6 +52,8 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
   // Passwords & Secrets: a saved value travels inside `args` (`saveSecret`'s
   // value, `importSecrets`' entries). The trace keeps only the action name.
   [IPC.passwordsCall]: new Set(["args"]),
+  // App Store Connect: `connect` carries the .p8 private key inside `args`.
+  [IPC.appStoreConnectCall]: new Set(["args"]),
   // An answer can be a secret: the private secret card and every `isSecret`
   // question send their value here, under a generic word.
   [IPC.agentChatRespondToInput]: new Set(["answers", "responseText"]),
@@ -76,7 +78,7 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
  *
  * Lives here rather than in `registerIpc` so the contract has a test.
  */
-const SECRET_SUBSTRINGS = ["token", "secret", "password", "authorization"] as const;
+const SECRET_SUBSTRINGS = ["token", "secret", "password", "authorization", "privatekey", "private_key"] as const;
 const SECRET_EXACT = ["apikey", "api_key", "pairingpin", "pairing_pin"] as const;
 
 export function shouldRedactIpcKey(key: string | undefined): boolean {

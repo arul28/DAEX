@@ -16,7 +16,7 @@ export function machineHint(machineCount: number, machineName: string): string |
   return machineCount > 1 ? `On ${machineName}` : undefined;
 }
 
-/** The kind filter with a count on each choice, and the search beside it. */
+/** The kind filter with a count on each choice, search, and optional trailing control on one row. */
 export function KindFilterSearchBar<K extends string>({
   options,
   value,
@@ -25,6 +25,7 @@ export function KindFilterSearchBar<K extends string>({
   onQueryChange,
   placeholder,
   searchLabel,
+  trailing,
 }: {
   options: ReadonlyArray<{ value: K; label: string; count: number }>;
   value: K;
@@ -33,6 +34,7 @@ export function KindFilterSearchBar<K extends string>({
   onQueryChange: (query: string) => void;
   placeholder: string;
   searchLabel: string;
+  trailing?: React.ReactNode;
 }) {
   return (
     <div className="ade-ar-toolbar">
@@ -50,16 +52,19 @@ export function KindFilterSearchBar<K extends string>({
           </button>
         ))}
       </div>
-      <label className="ade-ar-search">
-        <MagnifyingGlass size={13} aria-hidden="true" />
-        <input
-          className="kit-input"
-          value={query}
-          onChange={(event) => onQueryChange(event.target.value)}
-          placeholder={placeholder}
-          aria-label={searchLabel}
-        />
-      </label>
+      <div className="ade-ar-toolbar-right">
+        <label className="ade-ar-search">
+          <MagnifyingGlass size={13} aria-hidden="true" />
+          <input
+            className="kit-input"
+            value={query}
+            onChange={(event) => onQueryChange(event.target.value)}
+            placeholder={placeholder}
+            aria-label={searchLabel}
+          />
+        </label>
+        {trailing ? <div className="ade-ar-toolbar-trailing">{trailing}</div> : null}
+      </div>
     </div>
   );
 }

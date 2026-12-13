@@ -165,29 +165,21 @@ struct BotReadFailedLine: View {
   @State private var retrying = false
 
   var body: some View {
-    HStack(alignment: .top, spacing: 10) {
-      VStack(alignment: .leading, spacing: 2) {
-        Text("Couldn't load \(what)")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(error)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      Spacer(minLength: 8)
-      Button(retrying ? "Retrying…" : "Retry") {
+    ADENoticeCard(
+      title: "Couldn't load \(what)", message: error,
+      icon: "exclamationmark.triangle", tint: ADEColor.danger,
+      actionTitle: retrying ? "Retrying…" : "Retry",
+      action: {
+        guard !retrying else { return }
+        retrying = true
         Task {
-          retrying = true
           await retry()
           retrying = false
         }
-      }
-      .font(.subheadline.weight(.semibold))
-      .disabled(retrying)
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.vertical, 10)
+      },
+      isBusy: retrying
+    )
+    .padding(.vertical, 6)
   }
 }
 
@@ -245,6 +237,7 @@ struct BotScreen: View {
   @State private var firstAttachments: [WorkChatInputAttachment] = []
   @State private var firstSending = false
   @State private var firstError: String?
+  @State private var firstMessagePosition = ScrollPosition()
   @State private var carriedTailTurns: [BotCopyTailTurn] = []
   @State private var carriedFromName: String?
 
@@ -282,7 +275,7 @@ struct BotScreen: View {
         .toolbar { if onCloseColumn != nil { ScoutsRailToolbar() } }
       }
     }
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.ambient, accent: bot?.look.tintColor)
     .environment(\.workPageBotId, botId)
   }
 
@@ -383,7 +376,8 @@ struct BotScreen: View {
     } else {
       switch phase {
       case .loading:
-        CtoStateCard(look: legacy, name: bot.name, state: .thinking, line: "Opening…")
+        ADELoadingStateView(title: "Opening \(bot.name)…")
+          .accessibilityLabel("\(bot.name), opening…")
       case .chat(let summary):
         if let thread = fixture?.thread {
           thread
@@ -437,59 +431,50 @@ struct BotScreen: View {
   /// moved here from another home, or asks for its first message if brand new.
   private func firstMessagePage(_ bot: BotSummary, view: BotHomeView) -> some View {
     VStack(spacing: 0) {
-      GeometryReader { space in
-        ScrollView {
-          if !carriedTailTurns.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-              HStack(spacing: 8) {
-                BotAvatarView(look: bot.look, size: 28, state: .still, label: bot.name)
-                Text(carriedFromName.map { "Moved from \($0) · Send a message to wake \(bot.name) on \(Brand.cloudName)." }
-                  ?? "Send a message to wake \(bot.name) on \(Brand.cloudName).")
-                  .font(.caption)
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-              .padding(.horizontal, 12)
-              .padding(.vertical, 8)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(ADEColor.surfaceBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-              ForEach(carriedTailTurns) { turn in
-                HStack {
-                  if turn.isUser { Spacer(minLength: 40) }
-                  Text(turn.text)
-                    .font(.body)
-                    .foregroundStyle(turn.isUser ? Color.white : ADEColor.textPrimary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                      turn.isUser ? ADEColor.accent : ADEColor.surfaceBackground,
-                      in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                  if !turn.isUser { Spacer(minLength: 40) }
+      ScrollView {
+        VStack(spacing: 20) {
+          if carriedTailTurns.isEmpty {
+            BotAvatarView(look: bot.look, size: 112, state: .signature, label: bot.name)
+              .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 244) }
+            ADEEmptyStateView(
+              symbol: "bubble.left.and.text.bubble.right",
+              title: "What should \(bot.name) do?",
+              message: "Tell it its job. Its \(Brand.cloudName) computer starts with this first message.",
+              tint: bot.look.tintColor
+            ) {
+              if !firstFocused && firstError == nil {
+                Button { firstFocused = true } label: {
+                  Label("Write a message", systemImage: "square.and.pencil")
+                    .frame(minHeight: 44)
                 }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
               }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: 500)
           } else {
-            VStack(spacing: 12) {
-              BotAvatarView(look: bot.look, size: 112, state: .signature, label: bot.name)
-              Text("What should \(bot.name) do?")
-                .font(.system(.title2, design: .rounded).weight(.bold))
-                .foregroundStyle(ADEColor.textPrimary)
-                .multilineTextAlignment(.center)
-              Text("Tell it its job. Its \(Brand.cloudName) computer starts with this first message.")
-                .font(.subheadline)
-                .foregroundStyle(ADEColor.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 340)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 28)
-            .frame(maxWidth: .infinity, minHeight: space.size.height)
+            carriedConversation(bot)
+          }
+          if let firstError {
+            ADENoticeCard(
+              title: "Couldn't send your message", message: firstError,
+              icon: "exclamationmark.triangle", tint: ADEColor.danger,
+              actionTitle: firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Try again",
+              action: { Task { await sendFirstMessage(bot, view: view) } },
+              onDismiss: { self.firstError = nil }
+            )
           }
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 24)
+      }
+      .defaultScrollAnchor(carriedTailTurns.isEmpty ? .center : .top, for: .alignment)
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollDismissesKeyboard(.interactively)
+      .scrollPosition($firstMessagePosition)
+      .onChange(of: firstError) { _, error in
+        if error != nil { firstMessagePosition.scrollTo(edge: .bottom) }
       }
       .task(id: "\(bot.id)|\(bot.home?.chosenAt ?? "")") {
         guard fixture == nil else { return }
@@ -502,13 +487,6 @@ struct BotScreen: View {
           carriedTailTurns = []
           carriedFromName = nil
         }
-      }
-      if let firstError {
-        Text(firstError)
-          .font(.caption)
-          .foregroundStyle(ADEColor.danger)
-          .padding(.horizontal, 20)
-          .padding(.bottom, 8)
       }
       ADEPlainGlassComposer(
         text: $firstDraft,
@@ -538,8 +516,39 @@ struct BotScreen: View {
         },
         controls: { EmptyView() }
       )
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth)
       .padding(.horizontal, 16)
-      .padding(.bottom, 10)
+      .padding(.bottom, 12)
+    }
+  }
+
+  private func carriedConversation(_ bot: BotSummary) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 10) {
+        BotAvatarView(look: bot.look, size: 36, state: .still, label: bot.name)
+          .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 66) }
+        Text(carriedFromName.map { "Moved from \($0) · Send a message to wake \(bot.name) on \(Brand.cloudName)." }
+          ?? "Send a message to wake \(bot.name) on \(Brand.cloudName).")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .adeKitCard(padding: 12)
+      ForEach(carriedTailTurns) { turn in
+        HStack {
+          if turn.isUser { Spacer(minLength: 40) }
+          Text(turn.text)
+            .font(.body)
+            .foregroundStyle(turn.isUser ? Color.white : ADEColor.textPrimary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+              turn.isUser ? ADEColor.accentDeep : ADEKit.surface,
+              in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+          if !turn.isUser { Spacer(minLength: 40) }
+        }
+      }
     }
   }
 
@@ -866,6 +875,7 @@ struct BotPageChrome: ViewModifier {
         .accessibilityLabel("\(bot.name) settings")
       }
     }
+    .frame(maxWidth: workChatReadableWidth)
     .padding(.horizontal, 12)
     .padding(.top, 2)
     .padding(.bottom, 6)
@@ -877,16 +887,17 @@ struct BotPageChrome: ViewModifier {
       onProfile()
     } label: {
       HStack(spacing: 9) {
-        BotAvatarView(look: bot.look, size: 34, state: clip, playKey: playKey, offline: home.offline)
-        VStack(alignment: .leading, spacing: 0) {
+        BotAvatarView(look: bot.look, size: 36, state: clip, playKey: playKey, offline: home.offline)
+          .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 56) }
+        VStack(alignment: .leading, spacing: 1) {
           Text(bot.name)
-            .font(.subheadline.weight(.semibold))
+            .font(.system(.subheadline, design: .rounded).weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
           Text(shownStatus)
             .font(.caption2.weight(.medium))
-            .foregroundStyle(status == "Needs you" || home.offline ? ADEColor.warning : ADEColor.textSecondary)
-            .lineLimit(1)
+            .foregroundStyle(status == "Needs you" || home.offline ? ADEColor.warningText : ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         Spacer(minLength: 0)
       }

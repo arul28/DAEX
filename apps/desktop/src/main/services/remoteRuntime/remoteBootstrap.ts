@@ -43,6 +43,7 @@ import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport
 import { routeKey } from "./routeUtils";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
 import { syncEndpointForHost } from "./pairedRuntimeRoutes";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { generateDesktopDpopKeyPair, type DesktopPairedMachineStore } from "./syncPairedMachineStore";
 import {
   normalizeRemoteTargetRoutes,
@@ -168,6 +169,7 @@ type RemoteRuntimeInitializeInfo = {
   /** See `RemoteRuntimeConnectResult.hostUpdateBlock`. */
   hostUpdateBlock: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   packageChannel: string | null;
   capabilities: RemoteRuntimeCapabilities;
@@ -226,6 +228,9 @@ export function validateRemoteRuntimeInitializeResult(args: {
     : null;
   const updateInstallMode = runtimeInfo.updateInstallMode === "in_place" || runtimeInfo.updateInstallMode === "manual_download" || runtimeInfo.updateInstallMode === "runtime_only"
     ? runtimeInfo.updateInstallMode : undefined;
+  const automaticInstall = typeof runtimeInfo.automaticInstall === "boolean"
+    ? runtimeInfo.automaticInstall
+    : undefined;
   const downloadUrl = typeof runtimeInfo.downloadUrl === "string" ? runtimeInfo.downloadUrl : null;
   // Wall-clock age only: `uptimeMs` stops while the computer sleeps, so an older
   // brain's start cannot be told from a restart (`hostUpdateFacts.ts`).
@@ -238,6 +243,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     hostStartedAt: startedAgoMs == null ? null : Date.now() - startedAgoMs,
     hostUpdateBlock: readHostUpdateBlock(runtimeInfo.lastUpdateBlock),
     updateInstallMode,
+    ...(automaticInstall !== undefined ? { automaticInstall } : {}),
     downloadUrl,
     packageChannel,
     capabilities: {
@@ -2509,11 +2515,12 @@ async function readWindowsRuntimeIdentity(
 
 async function bootstrapWindowsRemoteRuntime(args: {
   request: Parameters<typeof bootstrapRemoteRuntime>[0];
+  desktopAppVersion: string;
   ssh: Client;
   connectedRoute: ConnectedSshRoute;
   platform: WindowsRemotePlatform;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
-  const { request, ssh, connectedRoute, platform } = args;
+  const { request, desktopAppVersion, ssh, connectedRoute, platform } = args;
   const preferredLayout = resolveWindowsRemoteRuntimeLayout(platform.userProfile, process.env, platform.homeKinds);
   let layout = preferredLayout;
   let identity = await readWindowsRuntimeIdentity(ssh, layout);
@@ -2683,7 +2690,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
     opened = await openValidatedRuntimeClient({
       ssh,
       command: runtimeCommand,
-      appVersion: request.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion: localBinary ? request.appVersion : null,
       expectedLayout: layout.channelLayout,
     });
@@ -2711,7 +2718,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
         runtimeEnvPrefix: "",
         binaryExpr: "",
         commandOverride: windowsRuntimeRpcCommand({ layout, nativeDepsReady, ptyHostWorkerReady, pairDevice: true }),
-        appVersion: request.appVersion,
+        appVersion: desktopAppVersion,
         connectedRoute,
         store: request.pairedStore,
       });
@@ -2744,6 +2751,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
       hostStartedAt: opened.initializeInfo.hostStartedAt,
       hostUpdateBlock: opened.initializeInfo.hostUpdateBlock,
       updateInstallMode: opened.initializeInfo.updateInstallMode,
+      automaticInstall: opened.initializeInfo.automaticInstall,
       downloadUrl: opened.initializeInfo.downloadUrl,
       route: { kind: "ssh", endpoint: `${host}:${connectedRoute.port ?? request.target.port ?? 22}` },
       capabilities: opened.initializeInfo.capabilities,
@@ -2753,7 +2761,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
   };
 }
 
-export async function bootstrapRemoteRuntime(args: {
+export async function bootstrapRemoteRuntime(rawArgs: {
   target: RemoteRuntimeTarget;
   registry: RemoteTargetRegistry;
   resourcesPath: string;
@@ -2767,6 +2775,11 @@ export async function bootstrapRemoteRuntime(args: {
    */
   connect: RemoteConnectIntent;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
+  // Keep standalone runtime binary selection/verification tied to the shell's
+  // bundled runtime version (`rawArgs.appVersion`) while reporting the desktop's
+  // effective layer version (`desktopAppVersion`) in RPC handshake & pairing.
+  const args = rawArgs;
+  const desktopAppVersion = effectiveAppVersion(rawArgs.appVersion);
   const {
     client: ssh,
     route: connectedRoute,
@@ -2782,7 +2795,7 @@ export async function bootstrapRemoteRuntime(args: {
     const arch = await detectRemotePlatform(ssh);
     if (arch.platform === "win32") {
       step = `setting up ${BRAND.NAME} on Windows`;
-      return await bootstrapWindowsRemoteRuntime({ request: args, ssh, connectedRoute, platform: arch });
+      return await bootstrapWindowsRemoteRuntime({ request: args, desktopAppVersion, ssh, connectedRoute, platform: arch });
     }
     step = `checking which ${BRAND.NAME} is installed`;
     const preferredLayout = resolveRemoteRuntimeLayout();
@@ -3076,7 +3089,7 @@ export async function bootstrapRemoteRuntime(args: {
     const openRuntime = () => openValidatedRuntimeClient({
       ssh,
       command,
-      appVersion: args.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion,
       expectedLayout: layout,
     });
@@ -3135,7 +3148,7 @@ export async function bootstrapRemoteRuntime(args: {
           openedRuntime = await openValidatedRuntimeClient({
             ssh,
             command: candidateCommand,
-            appVersion: args.appVersion,
+            appVersion: desktopAppVersion,
             expectedVersion: null,
             expectedLayout: candidateLayout,
           });
@@ -3210,7 +3223,7 @@ export async function bootstrapRemoteRuntime(args: {
           layout,
           runtimeEnvPrefix,
           binaryExpr: layout.binaryExpr,
-          appVersion: args.appVersion,
+          appVersion: desktopAppVersion,
           connectedRoute,
           store: args.pairedStore,
         });
@@ -3251,6 +3264,7 @@ export async function bootstrapRemoteRuntime(args: {
         version: initializeInfo.version ?? runtimeVersion,
         appVersion: initializeInfo.desktopAppVersion,
         updateInstallMode: initializeInfo.updateInstallMode,
+        automaticInstall: initializeInfo.automaticInstall,
         downloadUrl: initializeInfo.downloadUrl,
         route: {
           kind: "ssh",

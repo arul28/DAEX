@@ -1,5 +1,5 @@
 import type { AgentChatEvent } from "../../../shared/types";
-import { isUsageLimitChatError } from "../../../shared/chatAutoResume";
+import { isRestartInterruptedNotice, isUsageLimitChatError } from "../../../shared/chatAutoResume";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
 
 type ErrorEvent = Extract<AgentChatEvent, { type: "error" }>;
@@ -83,6 +83,9 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  *   thing (the storage guard's notice next to its refusal) is dropped too.
  * - The turn-end line of a failed turn whose failure is already drawn says no
  *   second "FAILED": it reads like any other turn end (`failureShown`).
+ * - A turn a restart cut short shows a restart notice instead of an error. That
+ *   notice is its failure line: the turn-end line goes quiet the same way, so
+ *   the fact is not also said by an amber "Interrupted" footer.
  * - A turn that ended at a usage limit draws no row of its own: its turn-end
  *   line says "Usage limit" (`endedAtUsageLimit`), and the pill above the
  *   composer owns what happens next.
@@ -94,7 +97,23 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  *   stacks one identical prompt and failure per press.
  */
 export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
-  if (!rows.some((row) => row.event.type === "error")) return rows;
+  // A restart notice explains its turn as surely as an error row does, and a
+  // turn cut short by one usually has no error at all. A notice written before
+  // turn ids names no turn: it explains the next turn that ends after it.
+  const restartInterruptedTurns = new Set<string>();
+  let hasUntaggedRestartNotice = false;
+  for (const row of rows) {
+    const event = row.event;
+    if (event.type !== "system_notice" || !isRestartInterruptedNotice(event.message)) continue;
+    const turnId = rowTurnId(event);
+    if (turnId) restartInterruptedTurns.add(turnId);
+    else hasUntaggedRestartNotice = true;
+  }
+  if (
+    !rows.some((row) => row.event.type === "error")
+    && restartInterruptedTurns.size === 0
+    && !hasUntaggedRestartNotice
+  ) return rows;
 
   // Each turn's error messages, so a notice of that turn that repeats one can
   // drop out whichever came first.
@@ -130,9 +149,20 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
     done: GroupedRow | null;
     replay: GroupedRow | null;
   } | null = null;
+  // An untagged restart notice explains the next turn that ends after it.
+  let pendingUntaggedNotice = false;
 
   for (const row of rows) {
     const event = row.event;
+    if (event.type === "system_notice" && isRestartInterruptedNotice(event.message) && !rowTurnId(event)) {
+      pendingUntaggedNotice = true;
+    }
+    const quietRestartDone = event.type === "done"
+      && event.status !== "completed"
+      && (restartInterruptedTurns.has(rowTurnId(event) ?? "") || pendingUntaggedNotice);
+    // A notice explains only the turn that ends right after it: a new user
+    // message (or the end itself) closes that window.
+    if (event.type === "done" || event.type === "user_message") pendingUntaggedNotice = false;
     if (event.type === "error") {
       const turnId = rowTurnId(event);
       const line = turnId ? lineByTurn.get(turnId) : undefined;
@@ -198,6 +228,11 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       }
       if (open.count > 1) patchOf(row).repeatCount = open.count;
       continue;
+    }
+    if (quietRestartDone) {
+      // The turn's restart notice already says it was cut off: the turn-end
+      // line goes quiet instead of adding an amber "Interrupted".
+      patchOf(row).failureShown = true;
     }
     // Another turn's end: the failure before it can no longer fold with a later one.
     if (event.type === "done" && open?.turnId && rowTurnId(event) && rowTurnId(event) !== open.turnId) {

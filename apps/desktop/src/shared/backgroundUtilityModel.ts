@@ -15,6 +15,7 @@
  */
 import { isAdeFreeModelId } from "./adeFreeModels";
 import type { ModelDescriptor } from "./modelRegistry";
+import { THINKING_LEVELS } from "./types/models";
 
 /**
  * Whether a background helper may run on this model. Never an ADE Free
@@ -91,7 +92,7 @@ export function backgroundUtilityModelId(
  * Effort names from least to most thinking. `off` is Pi's name for `none`.
  * Anything else (OpenCode's `free`, `budget`) is not an effort.
  */
-export const REASONING_TIERS_LOW_TO_HIGH = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"];
+export const REASONING_TIERS_LOW_TO_HIGH: readonly string[] = ["off", ...THINKING_LEVELS];
 
 /**
  * The effort a background utility call runs at: the lowest tier the model

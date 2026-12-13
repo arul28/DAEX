@@ -665,6 +665,27 @@ export class SyncConnection {
     this.intentionalClose = false;
   }
 
+  /**
+   * Drops the live socket immediately after a `host_health.goingAway` notice
+   * without disabling auto-reconnect or clearing the relay token provider, so
+   * the browser fails pending reads in 1 RTT and still reconnects after wake.
+   */
+  dropForHostGoingAway(displayReason: string): void {
+    const socket = this.ws;
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    try {
+      // Fixed short ASCII reason (RFC 6455 requires <= 123 UTF-8 bytes).
+      socket.close(1000, "host_going_away");
+    } catch {
+      // ignore
+    }
+    this.handleClose({ code: 1000, reason: displayReason } as CloseEvent, false, socket, this.connectionGeneration);
+  }
+
   dispose(): void {
     this.disconnect({ reconnect: false, code: 1000, reason: "Disposed" });
     this.documentRef?.removeEventListener("visibilitychange", this.handleVisibilityChange);

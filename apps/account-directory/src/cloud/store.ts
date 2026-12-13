@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/cloudflare";
-import { phoneCreditMilliAtSql } from "./credits";
+import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
@@ -356,6 +356,8 @@ export type AccountRow = {
   /** A phone start whose answer was lost: the provider and when (migration 0057, `heldToUnsureStart`). */
   phone_start_unsure?: string | null;
   phone_start_unsure_at?: number | null;
+  /** Monotonic generation incremented on live-phone set / limit changes (migration 0119). */
+  phone_allowance_gen?: number;
   /** When the ADE account was created (Clerk), for the invite code's 30-day window. */
   account_created_at: number | null;
   /** Unused since Pricing v2 (Cloud 7's old plan terms, migration 0033): every new period writes 0. */
@@ -447,6 +449,11 @@ const REQUESTS_PER_MINUTE = {
   free_models: 50,
   /** Every account's ADE Free Models calls together (counted under `*`): under the partner's limit for DAEX. */
   free_models_all: 550,
+  /**
+   * The server's own card requests for DAEX Free Models calls Gravity refused as uncovered
+   * (`askFreeModelCoverage`), per account: one renews a chat's cover, so this only stops a loop.
+   */
+  free_models_cover: 6,
   /** A slowed account's ADE Free Models calls (`freeModelsMeter.ts`): no cards asked for in too long. */
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */
@@ -817,7 +824,7 @@ export async function listShownComputers(env: CloudDb, userId: string): Promise<
  * Holds a statement back unless the row still reads what the caller read, so two
  * requests racing a status change (the idle call and a tick or read) charge once.
  */
-export type StatusGuard = { sql: string; binds: Array<string | number> };
+export type StatusGuard = { sql: string; binds: Array<string | number | null> };
 
 export function statusGuard(computer: Pick<ComputerRow, "instance_id" | "status" | "awake_since">): StatusGuard {
   return computer.awake_since == null
@@ -1840,7 +1847,22 @@ const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
  * write, so an owner's remove during the Clerk lookup holds. The phone row's
  * `provider` is the tester's own pick (`phones.ts`): never set here.
  */
-export function testerAddStatement(db: D1Database, list: TesterList, userId: string, email: string | null, now: number, { whilePending = false }: { whilePending?: boolean } = {}): D1PreparedStatement {
+export function testerAddStatement(
+  db: D1Database,
+  list: TesterList,
+  userId: string,
+  email: string | null,
+  now: number,
+  { whilePending = false, maxPhones = null }: { whilePending?: boolean; maxPhones?: number | null } = {},
+): D1PreparedStatement {
+  if (list.table === "cloud_phone_beta" && maxPhones != null) {
+    return db.prepare(`insert into cloud_phone_beta (user_id, email, added_at, max_phones) values (?, ?, ?, ?) on conflict(user_id) do update set email = coalesce(excluded.email, cloud_phone_beta.email), max_phones = excluded.max_phones`)
+      .bind(userId, email, now, maxPhones);
+  }
+  if (whilePending && list.table === "cloud_phone_beta") {
+    return db.prepare(`insert into cloud_phone_beta (user_id, email, added_at, max_phones) select ?, ?, ?, max_phones from cloud_phone_beta_pending where email = ? on conflict(user_id) do update set email = coalesce(excluded.email, cloud_phone_beta.email), max_phones = max(cloud_phone_beta.max_phones, excluded.max_phones)`)
+      .bind(userId, email, now, email);
+  }
   const upsert = `on conflict(user_id) do update set email = coalesce(excluded.email, ${list.table}.email)`;
   return whilePending
     ? db.prepare(`insert into ${list.table} (user_id, email, added_at) select ?, ?, ? from ${list.pendingTable} where email = ? ${upsert}`)
@@ -1932,22 +1954,47 @@ type FreshPeriod = { plan: "free" | "paid"; start: number; end: number; included
  * a second roll of the same period changes nothing (it would wipe what the new
  * period used since), and the row is answered as it is after the batch.
  */
+type FreshPeriodOptions = {
+  stashEarnedDraw?: boolean;
+  heldToPeriod?: boolean;
+  /** Atomic CAS guard + column updates folded into the single period-start `UPDATE cloud_accounts`. */
+  planChangeGuard?: {
+    extras: ReadonlyArray<[keyof AccountRow, unknown]>;
+    restoreSamePeriodUsedMilli?: number;
+  };
+};
+
 async function startFreshPeriod(
   env: CloudEnv,
   account: AccountRow,
   next: FreshPeriod,
   now: number,
   alongside: D1PreparedStatement[] = [],
-  options: { stashEarnedDraw?: boolean; heldToPeriod?: boolean } = {},
-): Promise<AccountRow> {
+  options: FreshPeriodOptions = {},
+): Promise<{ account: AccountRow; applied: boolean }> {
   const computers = await listComputers(env, account.user_id);
   const statements: D1PreparedStatement[] = [];
+  const planGuard = options.planChangeGuard;
+  // Every statement in this batch shares one optimistic CAS predicate so if
+  // another request changed `period_start`, `plan`, `stripe_status`, or
+  // `stripe_subscription_id`, zero settlements, earned draws, or resets commit.
+  const accountGuardSql = planGuard
+    ? "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ?"
+    : "user_id = ? and period_start = ?";
+  const accountGuardBinds: Array<string | number | null> = planGuard
+    ? [account.user_id, account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? ""]
+    : [account.user_id, account.period_start];
+  const accountExistsSql = `exists (select 1 from cloud_accounts where ${accountGuardSql})`;
   // Each held to the row as read: a stop or a price move that charged the stretch since (a request, the
   // Mac tick beside the minute tick) is never charged again, and its new stretch isn't restarted.
   // Open stretches restart at the boundary (a free update window keeps its future start); a Mac's at its last whole minute charged.
   for (const computer of computers) {
     if (computer.awake_since == null || computer.awake_since > now) continue;
-    const guard = statusGuard(computer);
+    const read = statusGuard(computer);
+    const guard: StatusGuard = {
+      sql: `${read.sql} and ${accountExistsSql}`,
+      binds: [...read.binds, ...accountGuardBinds],
+    };
     statements.push(
       ...settleStatements(env, computer, now, guard, { partial: true }),
       env.DB.prepare(`
@@ -1958,8 +2005,8 @@ async function startFreshPeriod(
   }
   // A running credits phone's minutes its provider hasn't billed yet go into the ending period, at its time
   // so far, before the earned draw reads `used_milli`; its later answers add nothing to the new period
-  // (`phoneCreditStatements` counts a phone only in the period it started). Held to the period read, so
-  // two racing rolls add them once; the phones' marks only grow.
+  // (`phoneCreditStatements` counts a phone only in the period it started). Held to the same account CAS
+  // guard as the period reset, so two racing rolls or plan changes add them once; the phones' marks only grow.
   const phonePeriod = [account.user_id, account.period_start] as const;
   const phoneMilliAt = phoneCreditMilliAtSql(now);
   statements.push(env.DB.prepare(`
@@ -1967,61 +2014,89 @@ async function startFreshPeriod(
       select sum(max(0, ${phoneMilliAt} - credited_milli)) from cloud_phones
       where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
     ), 0)
-    where user_id = ? and period_start = ?
-  `).bind(...phonePeriod, ...phonePeriod));
+    where ${accountGuardSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
   statements.push(env.DB.prepare(`
     update cloud_phones set credited_milli = max(credited_milli, ${phoneMilliAt})
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
-      and exists (select 1 from cloud_accounts where user_id = ? and period_start = ?)
-  `).bind(...phonePeriod, ...phonePeriod));
+      and ${accountExistsSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}
       ${options.stashEarnedDraw ? `, past_due_earned_milli = ${EARNED_DRAW_SQL}` : ""}
-    where user_id = ? and period_start = ?
-  `).bind(account.user_id, account.period_start));
-  const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
-  // A refusal written since `account` was read still holds: the free hours are read from the row.
-  const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";
-  statements.push(env.DB.prepare(`
-    update cloud_accounts set plan = ?, included_milli = ${included},
-      used_milli = 0, period_start = ?, period_end = ?, old_plan_terms = 0,
-      warned_80_at = null, warned_95_at = null, warned_zero_at = null, hours_restored_at = ?, updated_at = ?
-    where user_id = ?${options.heldToPeriod ? " and period_start = ?" : ""}
-  `).bind(next.plan, ...(next.included === "free" ? [] : [next.included]), next.start, next.end, restored, now, account.user_id,
-    ...(options.heldToPeriod ? [account.period_start] : [])));
+    where ${accountGuardSql}
+  `).bind(...accountGuardBinds));
   // The links of chats to phones before the new period (`cloud_phone_chats`): `chatUse` reads the current one only.
+  // Run immediately before the period reset while `accountGuardSql` still matches iff the reset will succeed.
   statements.push(env.DB.prepare(`
     delete from cloud_phone_chats where user_id = ?
       and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
-  `).bind(account.user_id, account.user_id, next.start));
+      and ${accountExistsSql}
+  `).bind(account.user_id, account.user_id, next.start, ...accountGuardBinds));
+  const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
+  // A refusal written since `account` was read still holds: the free hours are read from the row.
+  const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";
+  const extraSetSql = planGuard
+    ? [
+      ...planGuard.extras.map(([column]) => `, ${column} = ?`),
+      ...(planGuard.restoreSamePeriodUsedMilli !== undefined
+        ? [", earned_used_milli = max(0, earned_used_milli - coalesce(past_due_earned_milli, 0)), past_due_earned_milli = null"]
+        : []),
+    ].join("")
+    : "";
+  const extraSetBinds = planGuard ? planGuard.extras.map(([, value]) => value) : [];
+  const usedValue = planGuard?.restoreSamePeriodUsedMilli ?? 0;
+  const resetWhereSql = planGuard || options.heldToPeriod ? accountGuardSql : "user_id = ?";
+  const resetWhereBinds = planGuard || options.heldToPeriod ? accountGuardBinds : [account.user_id];
+  const startStmtIndex = statements.length;
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set plan = ?, included_milli = ${included},
+      used_milli = ?, period_start = ?, period_end = ?, old_plan_terms = 0,
+      warned_80_at = null, warned_95_at = null, warned_zero_at = null, hours_restored_at = ?, updated_at = ?${extraSetSql}
+    where ${resetWhereSql}
+  `).bind(
+    next.plan,
+    ...(next.included === "free" ? [] : [next.included]),
+    usedValue,
+    next.start,
+    next.end,
+    restored,
+    now,
+    ...extraSetBinds,
+    ...resetWhereBinds,
+  ));
   // One batch: a retry decides from these columns, so half of a change could never be finished.
-  await env.DB.batch([...statements, ...alongside]);
-  if (options.heldToPeriod) {
+  const results = await env.DB.batch([...statements, ...alongside]);
+  const applied = (results[startStmtIndex]?.meta?.changes ?? 0) > 0;
+  if (options.heldToPeriod || planGuard) {
     // This roll's start, or the one that started the next period first.
     const current = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(account.user_id).first<AccountRow>();
     if (!current) throw new Error("cloud account row missing after a period start");
-    return current;
+    return { account: current, applied };
   }
   const after = await env.DB.prepare("select earned_used_milli, past_due_earned_milli, included_milli from cloud_accounts where user_id = ?")
     .bind(account.user_id).first<Pick<AccountRow, "earned_used_milli" | "past_due_earned_milli" | "included_milli">>();
   // The batch just wrote this row.
   if (!after) throw new Error("cloud account row missing after a period start");
   return {
-    ...account,
-    plan: next.plan,
-    included_milli: after.included_milli,
-    earned_used_milli: after.earned_used_milli,
-    past_due_earned_milli: after.past_due_earned_milli,
-    used_milli: 0,
-    period_start: next.start,
-    period_end: next.end,
-    old_plan_terms: 0,
-    warned_80_at: null,
-    warned_95_at: null,
-    warned_zero_at: null,
-    hours_restored_at: restored,
-    updated_at: now,
+    applied,
+    account: {
+      ...account,
+      plan: next.plan,
+      included_milli: after.included_milli,
+      earned_used_milli: after.earned_used_milli,
+      past_due_earned_milli: after.past_due_earned_milli,
+      used_milli: 0,
+      period_start: next.start,
+      period_end: next.end,
+      old_plan_terms: 0,
+      warned_80_at: null,
+      warned_95_at: null,
+      warned_zero_at: null,
+      hours_restored_at: restored,
+      updated_at: now,
+    },
   };
 }
 
@@ -2037,10 +2112,10 @@ export async function rollPeriodIfDue(env: CloudEnv, account: AccountRow, now: n
   // `past_due` stays a paid account underneath: only a cancel ends the plan here.
   const nextPlan = cancelled ? "free" : account.plan === "paid" ? "paid" : "free";
   // The cancel ends only with this roll's free period: a roll that lost to another, or to a new plan, changes nothing.
-  return startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: "free" }, now, cancelled ? [
+  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: "free" }, now, cancelled ? [
     env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, extra_enabled = 0, stripe_status = null, updated_at = ? where user_id = ? and cancel_at_period_end = 1 and plan = 'free'")
       .bind(now, account.user_id),
-  ] : [], { heldToPeriod: true });
+  ] : [], { heldToPeriod: true })).account;
 }
 
 export type CloudPlanChange = {
@@ -2104,89 +2179,100 @@ function planTransition(
  * Plus waits for the next period (`paid_plan_next`).
  */
 export async function applyCloudPlanChange(env: CloudEnv, userId: string, change: CloudPlanChange, now = Date.now()): Promise<AccountRow> {
-  const account = await loadAccount(env, userId, now);
-  const nextPlan = change.plan ?? account.plan;
-  const nextStripeStatus = change.stripeStatus === undefined ? account.stripe_status : change.stripeStatus;
-  const wasPastDue = account.stripe_status === "past_due";
-  const isPastDue = nextStripeStatus === "past_due";
-  const currentPaidPlan = paidPlanOf(account);
-  const requestedPaidPlan = change.paidPlan ?? currentPaidPlan;
-  // A downgrade waits for the next period: the person paid for the higher plan's hours and disk until then.
-  const newPeriod = change.periodStart !== undefined && change.periodStart !== account.period_start;
-  const deferDowngrade = account.plan === "paid" && nextPlan === "paid" && !wasPastDue && !isPastDue
-    && isPaidDowngrade(currentPaidPlan, requestedPaidPlan) && !newPeriod;
-  const nextPaidPlan: CloudPaidPlanId = deferDowngrade ? currentPaidPlan : requestedPaidPlan;
-  /** A new billing period: nothing is reported or owed in it yet. */
-  const clearExtraReports: Array<[keyof AccountRow, unknown]> = [["extra_reported_milli", 0], ["extra_owed_milli", 0]];
+  // Retry once on an optimistic CAS conflict against a concurrent period roll or plan webhook.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const account = await loadAccount(env, userId, now);
+    const nextPlan = change.plan ?? account.plan;
+    const nextStripeStatus = change.stripeStatus === undefined ? account.stripe_status : change.stripeStatus;
+    const wasPastDue = account.stripe_status === "past_due";
+    const isPastDue = nextStripeStatus === "past_due";
+    const currentPaidPlan = paidPlanOf(account);
+    const requestedPaidPlan = change.paidPlan ?? currentPaidPlan;
+    // A downgrade waits for the next period: the person paid for the higher plan's hours and disk until then.
+    const newPeriod = change.periodStart !== undefined && change.periodStart !== account.period_start;
+    const deferDowngrade = account.plan === "paid" && nextPlan === "paid" && !wasPastDue && !isPastDue
+      && isPaidDowngrade(currentPaidPlan, requestedPaidPlan) && !newPeriod;
+    const nextPaidPlan: CloudPaidPlanId = deferDowngrade ? currentPaidPlan : requestedPaidPlan;
+    /** A new billing period: nothing is reported or owed in it yet. */
+    const clearExtraReports: Array<[keyof AccountRow, unknown]> = [["extra_reported_milli", 0], ["extra_owed_milli", 0]];
 
-  const extras: Array<[keyof AccountRow, unknown]> = [];
-  if (change.stripeCustomerId !== undefined) extras.push(["stripe_customer_id", change.stripeCustomerId]);
-  if (change.stripeSubscriptionId !== undefined) extras.push(["stripe_subscription_id", change.stripeSubscriptionId]);
-  if (change.stripeStatus !== undefined) extras.push(["stripe_status", change.stripeStatus]);
-  if (change.cancelAtPeriodEnd !== undefined) extras.push(["cancel_at_period_end", change.cancelAtPeriodEnd ? 1 : 0]);
-  if (nextPaidPlan !== account.paid_plan) extras.push(["paid_plan", nextPaidPlan]);
-  if (deferDowngrade) {
-    if (account.paid_plan_next !== requestedPaidPlan) extras.push(["paid_plan_next", requestedPaidPlan]);
-  } else if ((change.paidPlan !== undefined || nextPlan === "free") && account.paid_plan_next != null) {
-    // The new period began, the person went back to the higher plan, or the plan ended.
-    extras.push(["paid_plan_next", null]);
-  }
-
-  const transition = planTransition(account, change, { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now });
-  if (transition?.kind === "past_due") {
-    // Read before the fresh start replaces them: a later paid invoice restores these.
-    const stashUsed = liveUsedMilli(account, await listComputers(env, userId), now);
-    const stashPeriodEnd = change.periodEnd ?? account.period_end;
-    // Extra hours go off here, but what was already used is still owed.
-    const owed = extraActive(account) ? extraOwedMilli(account, stashUsed) : account.extra_owed_milli;
-    extras.push(["past_due_used_milli", stashUsed], ["past_due_period_end", stashPeriodEnd], ["past_due_included_milli", account.included_milli], ["extra_enabled", 0], ["extra_owed_milli", owed]);
-  }
-  const updates: D1PreparedStatement[] = [];
-  switch (transition?.kind) {
-    case "restored_same_period":
-      updates.push(env.DB.prepare("update cloud_accounts set used_milli = ? where user_id = ?").bind(account.past_due_used_milli ?? 0, userId));
-      // The restored hours draw from earned hours again when this period ends, so what the cut drew comes back.
-      updates.push(env.DB.prepare("update cloud_accounts set earned_used_milli = max(0, earned_used_milli - coalesce(past_due_earned_milli, 0)), past_due_earned_milli = null where user_id = ?").bind(userId));
-      extras.push(["past_due_used_milli", null], ["past_due_period_end", null], ["past_due_included_milli", null], ["billing_restored_at", now]);
-      break;
-    case "restored_new_period":
-      extras.push(...clearExtraReports, ["past_due_used_milli", null], ["past_due_period_end", null], ["past_due_included_milli", null], ["past_due_earned_milli", null], ["billing_restored_at", now]);
-      break;
-    case "to_paid":
-    case "renewal":
-      extras.push(...clearExtraReports);
-      break;
-    case "to_free":
-      extras.push(["extra_enabled", 0]);
-      break;
-  }
-  // An upgrade, or back to the higher plan, inside a running period (no new period start): the
-  // hours used stay, and the plan's hours change now. An upgrade at 0 hours
-  // gives hours back, so the warnings start over.
-  if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && nextPaidPlan !== account.paid_plan) {
-    const included = CLOUD_PLANS[nextPaidPlan].includedMilli;
-    extras.push(["included_milli", included]);
-    if (included > account.included_milli) {
-      extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
-      if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
+    const extras: Array<[keyof AccountRow, unknown]> = [];
+    if (change.stripeCustomerId !== undefined) extras.push(["stripe_customer_id", change.stripeCustomerId]);
+    if (change.stripeSubscriptionId !== undefined) extras.push(["stripe_subscription_id", change.stripeSubscriptionId]);
+    if (change.stripeStatus !== undefined) extras.push(["stripe_status", change.stripeStatus]);
+    if (change.cancelAtPeriodEnd !== undefined) extras.push(["cancel_at_period_end", change.cancelAtPeriodEnd ? 1 : 0]);
+    if (nextPaidPlan !== account.paid_plan) extras.push(["paid_plan", nextPaidPlan]);
+    if (deferDowngrade) {
+      if (account.paid_plan_next !== requestedPaidPlan) extras.push(["paid_plan_next", requestedPaidPlan]);
+    } else if ((change.paidPlan !== undefined || nextPlan === "free") && account.paid_plan_next != null) {
+      // The new period began, the person went back to the higher plan, or the plan ended.
+      extras.push(["paid_plan_next", null]);
     }
-  }
 
-  if (change.extraEnabled !== undefined && nextPlan === "paid" && !isPastDue) extras.push(["extra_enabled", change.extraEnabled ? 1 : 0]);
-  if (extras.length) {
-    const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-    updates.push(env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where user_id = ?`)
-      .bind(...extras.map(([, value]) => value), now, userId));
+    const transition = planTransition(account, change, { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now });
+    if (transition?.kind === "past_due") {
+      // Read before the fresh start replaces them: a later paid invoice restores these.
+      // Include live unsettled Cloud iPhone credits so `startFreshPeriod` advancing
+      // `cloud_phones.credited_milli` never erases them across `past_due` -> restore.
+      const stashUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+      const stashPeriodEnd = change.periodEnd ?? account.period_end;
+      // Extra hours go off here, but what was already used is still owed.
+      const owed = extraActive(account) ? extraOwedMilli(account, stashUsed) : account.extra_owed_milli;
+      extras.push(["past_due_used_milli", stashUsed], ["past_due_period_end", stashPeriodEnd], ["past_due_included_milli", account.included_milli], ["extra_enabled", 0], ["extra_owed_milli", owed]);
+    }
+    let restoreSamePeriodUsedMilli: number | undefined;
+    switch (transition?.kind) {
+      case "restored_same_period":
+        restoreSamePeriodUsedMilli = account.past_due_used_milli ?? 0;
+        extras.push(["past_due_used_milli", null], ["past_due_period_end", null], ["past_due_included_milli", null], ["billing_restored_at", now]);
+        break;
+      case "restored_new_period":
+        extras.push(...clearExtraReports, ["past_due_used_milli", null], ["past_due_period_end", null], ["past_due_included_milli", null], ["past_due_earned_milli", null], ["billing_restored_at", now]);
+        break;
+      case "to_paid":
+      case "renewal":
+        extras.push(...clearExtraReports);
+        break;
+      case "to_free":
+        extras.push(["extra_enabled", 0]);
+        break;
+    }
+    // An upgrade, or back to the higher plan, inside a running period (no new period start): the
+    // hours used stay, and the plan's hours change now. An upgrade at 0 hours
+    // gives hours back, so the warnings start over.
+    if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && nextPaidPlan !== account.paid_plan) {
+      const included = CLOUD_PLANS[nextPaidPlan].includedMilli;
+      extras.push(["included_milli", included]);
+      if (included > account.included_milli) {
+        extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
+        if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
+      }
+    }
+
+    if (change.extraEnabled !== undefined && nextPlan === "paid" && !isPastDue) extras.push(["extra_enabled", change.extraEnabled ? 1 : 0]);
+    if (transition) {
+      const started = await startFreshPeriod(env, account, transition.next, now, [], {
+        stashEarnedDraw: transition.kind === "past_due",
+        planChangeGuard: { extras, restoreSamePeriodUsedMilli },
+      });
+      if (!started.applied && attempt < 2) continue;
+      if (started.applied || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+        await diskDayStatement(env, started.account, now).run();
+      }
+      return started.account;
+    }
+    if (extras.length) {
+      const sets = extras.map(([column]) => `${column} = ?`).join(", ");
+      await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where user_id = ?`)
+        .bind(...extras.map(([, value]) => value), now, userId).run();
+    }
+    const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
+    // Today's disk-day follows the plan as it is now (its free-use mark, for the owner's cost report).
+    if (nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+      await diskDayStatement(env, after, now).run();
+    }
+    return after;
   }
-  if (transition) {
-    await startFreshPeriod(env, account, transition.next, now, updates, { stashEarnedDraw: transition.kind === "past_due" });
-  }
-  else if (updates.length) await env.DB.batch(updates);
-  const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
-  // Today's disk-day follows the plan as it is now (its free-use mark, for the owner's cost report).
-  if (transition || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
-    await diskDayStatement(env, after, now).run();
-  }
-  return after;
+  return await loadAccount(env, userId, now);
 }
 

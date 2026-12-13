@@ -36,6 +36,7 @@ import path from "node:path";
 import { terminateProcessTree } from "../../shared/processExecution";
 import type { LoginImportReadRequest, LoginImportReadResponse } from "./loginImportRead";
 import { BRAND } from "../../../../shared/brand";
+import { resolveVerifiedWorkerSpawnArgs } from "../../shared/layers/workerFork";
 
 export type LoginImportReadWorkerOptions = {
   /** Injected for tests. */
@@ -102,7 +103,10 @@ export function readLoginImportSourceInWorker(
     try {
       child = spawnWorker(
         process.execPath,
-        [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath],
+        resolveVerifiedWorkerSpawnArgs({
+          entryName: options.workerPath ? null : "loginImportReadWorker.cjs",
+          workerPath,
+        }),
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       ) as ChildProcessWithoutNullStreams;
     } catch (error) {

@@ -1,3 +1,4 @@
+import { parseGithubResponseText } from "../../desktop/src/shared/githubConditionalRequestCache";
 import { randomUUID } from "node:crypto";
 import { createGithubIssueOps } from "../../desktop/src/main/services/github/githubIssueOps";
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
@@ -87,7 +88,8 @@ import {
   type GithubRequestAccountingContext,
   type GithubRequestTokenSource,
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
-import { acquireGithubRequestSlot } from "../../desktop/src/main/services/github/githubRequestGate";
+import { admitGithubRequest } from "../../desktop/src/main/services/github/githubRequestGate";
+import { isCallerStoppedWaiting, runWithCaller, startSharedWork } from "../../desktop/src/main/services/runtime/callerScope";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
   collectGithubRestPages,
@@ -147,7 +149,7 @@ import {
 } from "../../desktop/src/shared/githubApiPath";
 import { codedError } from "../../desktop/src/shared/codedError";
 import { markExpected } from "../../desktop/src/shared/expectedError";
-import { createGithubConditionalRequestCache } from "../../desktop/src/shared/githubConditionalRequestCache";
+import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import {
   clearGithubCredentialHealth,
   githubBackgroundRequestPauseUntilMs,
@@ -861,6 +863,8 @@ function boundGitHubResponseBody(
         return await readText();
       } catch (error) {
         if (bodyTimedOut) throw githubTimeoutError("response body");
+        // The caller stopped waiting (`fetchGitHub` tags that abort).
+        if (isCallerStoppedWaiting(controller.signal.reason)) throw controller.signal.reason;
         throw error;
       } finally {
         clearTimeout(timer);
@@ -914,12 +918,14 @@ async function fetchGitHub(
   fetchImpl: typeof fetch = fetch,
   accounting?: GithubRequestAccountingContext,
 ): Promise<Response> {
+  // A read stops when the caller waiting on it has gone (`callerScope.ts`).
   // Waiting for a slot happens before the timeout starts: the timeout is for
   // GitHub's answer, not for ADE's own queue.
-  const releaseSlot = await acquireGithubRequestSlot(init.signal);
+  const admission = await admitGithubRequest(input, init);
+  const upstreamSignal = admission.signal;
   const controller = new AbortController();
-  const upstreamSignal = init.signal;
-  const abortFromUpstream = (): void => controller.abort(upstreamSignal?.reason);
+  // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
+  const abortFromUpstream = (): void => controller.abort(admission.callerGone());
   if (upstreamSignal?.aborted) abortFromUpstream();
   else upstreamSignal?.addEventListener("abort", abortFromUpstream, { once: true });
   const release = (): void => {
@@ -929,6 +935,7 @@ async function fetchGitHub(
   let response: Response;
   try {
     response = await fetchImpl(input, { ...init, signal: controller.signal });
+    admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
       context: accounting,
@@ -937,14 +944,17 @@ async function fetchGitHub(
     });
   } catch (error) {
     release();
+    admission.unanswered();
     recordGithubRequestTransportFailure({ url: input, context: accounting });
+    // The caller stopped waiting: say so, not "timed out".
+    const gone = admission.callerGone();
+    if (gone) throw gone;
     if (error instanceof Error && error.name === "AbortError") {
       throw githubTimeoutError("request");
     }
     throw error;
   } finally {
     clearTimeout(timer);
-    releaseSlot();
   }
   // `release` now runs when the body settles, not here — the upstream abort has
   // to stay wired through the body phase for it to be cancellable at all.
@@ -1033,10 +1043,12 @@ export function createHeadlessGitHubService(
     generation: number;
     binding: string;
     promise: Promise<HeadlessGitHubStatus>;
+    join(): Promise<HeadlessGitHubStatus>;
   } | null = null;
   let forcedStatusLookupInFlight: {
     generation: number;
     promise: Promise<HeadlessGitHubStatus>;
+    join(): Promise<HeadlessGitHubStatus>;
   } | null = null;
 
   type AppCredentialLookup = {
@@ -1599,7 +1611,9 @@ export function createHeadlessGitHubService(
     });
   };
 
-  const conditionalRequestCache = createGithubConditionalRequestCache();
+  // One per process, shared by every project's service and every credential
+  // of one GitHub user; the brain keeps it across starts (`githubConditionalRequestStore.ts`).
+  const conditionalRequestCache = sharedGithubConditionalRequestCache();
 
   const requestRawWithCredentialFallback = async (
     args: GithubRawRequestArgs,
@@ -1711,7 +1725,7 @@ export function createHeadlessGitHubService(
         firstUnavailable ??= cooldown;
         continue;
       }
-      const cacheKey = `${githubCredentialTokenDigest(candidate.token)}:${accept}:${url.toString()}`;
+      const cacheKey = githubConditionalRequestKey(candidate, accept, url.toString());
       const headers: Record<string, string> = {
         accept,
         authorization: `Bearer ${candidate.token}`,
@@ -1719,11 +1733,15 @@ export function createHeadlessGitHubService(
         ...(args.body == null ? {} : { "content-type": "application/json" }),
       };
       let releaseConditionalRequest: (() => void) | null = null;
+      // What a 304 answers with: the entry whose ETag was sent, this
+      // credential's own or one borrowed from another credential.
+      let conditionalEntry: { data: unknown; linkHeader: string | null } | null = null;
       if (args.method === "GET") {
         const conditional = conditionalRequestCache.begin(cacheKey);
         if (conditional) {
           headers["if-none-match"] = conditional.entry.etag;
           releaseConditionalRequest = conditional.release;
+          conditionalEntry = conditional.entry;
         }
       }
       // A request that never got an answer from GitHub — a hang, a timeout, a
@@ -1736,6 +1754,8 @@ export function createHeadlessGitHubService(
       // carry no cooldown, so it can never park a credential the user's next
       // action needs.
       const recordTransportFailure: (error: unknown) => never = (error) => {
+        // The caller stopped waiting: GitHub did nothing wrong.
+        if (isCallerStoppedWaiting(error)) throw error;
         recordGithubOperationFailure(
           candidate,
           classifyGitHubAuthFailure({
@@ -1763,7 +1783,7 @@ export function createHeadlessGitHubService(
         releaseConditionalRequest?.();
       }
       if (response.status === 304) {
-        const cached = conditionalRequestCache.get(cacheKey);
+        const cached = conditionalEntry;
         if (cached) {
           recordGithubCredentialSuccess(candidate, response.headers);
           repositoryFallback.recordSuccess(candidate);
@@ -1785,12 +1805,8 @@ export function createHeadlessGitHubService(
       // (Unlike the desktop owner, this transport arms no body timeout, so a
       // body that stalls without erroring simply never settles.)
       const text = await response.text().catch(recordTransportFailure);
-      let data: unknown = text;
-      try {
-        data = text.trim().length ? JSON.parse(text) : {};
-      } catch {
-        // Keep non-JSON response bodies for callers and error messages.
-      }
+      // Non-JSON bodies are kept as text for callers and error messages.
+      const data = parseGithubResponseText(text);
       if (!response.ok) {
         const { message, detailed } = githubApiErrorMessage(
           data,
@@ -1907,7 +1923,7 @@ export function createHeadlessGitHubService(
       if (args.method === "GET") {
         const etag = response.headers.get("etag");
         if (etag) {
-          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text.length);
+          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text);
         }
       }
       return { data: data as T, response, linkHeader };
@@ -2371,10 +2387,10 @@ export function createHeadlessGitHubService(
       && statusLookupInFlight?.generation === generation
       && statusLookupInFlight.binding === binding
     ) {
-      return await statusLookupInFlight.promise;
+      return await statusLookupInFlight.join();
     }
 
-    const lookup = (async (): Promise<HeadlessGitHubStatus> => {
+    const shared = startSharedWork(async (): Promise<HeadlessGitHubStatus> => {
       await noteAccountAppWriteGrant(inventory.candidates, repo);
       const readCandidates = githubOperationCredentialCandidates(inventory.candidates, "read");
       const writeCandidates = githubOperationCredentialCandidates(inventory.candidates, "write");
@@ -2564,9 +2580,10 @@ export function createHeadlessGitHubService(
         repoAccessError: null,
         connected: false,
       };
-    })();
+    });
+    const lookup = shared.promise;
     if (!forceRefresh) {
-      statusLookupInFlight = { generation, binding, promise: lookup };
+      statusLookupInFlight = { generation, binding, promise: lookup, join: shared.join };
     }
     try {
       const status = await lookup;
@@ -2586,17 +2603,20 @@ export function createHeadlessGitHubService(
   const resolveStatus = async (opts: { forceRefresh?: boolean }): Promise<GitHubStatus> => {
     const forceRefresh = opts.forceRefresh === true;
     if (forcedStatusLookupInFlight?.generation === statusLookupGeneration) {
-      return await forcedStatusLookupInFlight.promise;
+      return await forcedStatusLookupInFlight.join();
     }
+    // Shared and cached: the lookup runs to its end whoever stopped waiting
+    // (`startSharedWork`), so an abandoned caller never caches a failure.
     if (!forceRefresh) {
-      return await performStatusLookup(false, statusLookupGeneration);
+      return await runWithCaller({ signal: null }, () => performStatusLookup(false, statusLookupGeneration));
     }
 
     invalidateStatusCache();
     accountApp.clearNegative();
     const generation = statusLookupGeneration;
-    const lookup = performStatusLookup(true, generation);
-    forcedStatusLookupInFlight = { generation, promise: lookup };
+    const shared = startSharedWork(() => performStatusLookup(true, generation));
+    const lookup = shared.promise;
+    forcedStatusLookupInFlight = { generation, promise: lookup, join: shared.join };
     try {
       return await lookup;
     } finally {

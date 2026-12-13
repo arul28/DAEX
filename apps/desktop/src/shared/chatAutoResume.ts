@@ -669,8 +669,8 @@ export function restartResumeHold(args: {
   archived: boolean;
 }): RestartResumeHold | null {
   if (args.archived) return "archived";
-  // Before the setting and the age: the notice must ask for the answer, not
-  // offer a generic "retry or continue".
+  // Before the setting and the age: a chat never resumes past an open card;
+  // the person's answer continues it.
   if (args.awaitingUser) return "awaiting_user";
   if (!args.continueEnabled) return "disabled";
   if (!args.recent) return "stale";
@@ -687,10 +687,14 @@ export function isRestartInterruptedNotice(message: string | null | undefined): 
   return typeof message === "string" && (message.startsWith(RESTART_INTERRUPTED_NOTICE_PREFIX) || message.startsWith(LEGACY_RESTART_INTERRUPTED_NOTICE_PREFIX));
 }
 
-/** The notice for a turn a restart cut short, by what happens next. */
+/**
+ * The notice for a turn a restart cut short, by what happens next. A turn that
+ * waited on the person gets none from here (`awaiting_user`): its card still
+ * takes the answer, and the answer continues the chat.
+ */
 export function restartInterruptedNotice(args: {
   announceThisTurn: boolean;
-  hold: RestartResumeHold | null;
+  hold: Exclude<RestartResumeHold, "awaiting_user"> | null;
   cancelledLine: string;
 }): string {
   const { hold, cancelledLine } = args;
@@ -699,9 +703,6 @@ export function restartInterruptedNotice(args: {
   }
   if (hold === null) {
     return `${BRAND.NAME} restarted while this response was running. The agent picks up where it stopped.${cancelledLine}`;
-  }
-  if (hold === "awaiting_user") {
-    return `${BRAND.NAME} restarted while this chat was waiting for your answer, so it doesn't continue on its own. Send your answer as a message to continue.${cancelledLine}`;
   }
   if (hold === "capped") {
     return `${BRAND.NAME} restarted while this response was running, again. It already continued this chat ${MAX_CONSECUTIVE_RESTART_RESUMES} times in a row, so it waits for you now. Send a message to continue.${cancelledLine}`;

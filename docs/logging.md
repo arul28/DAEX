@@ -138,7 +138,12 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`), failures
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
-  it never sends the address or the device), and feature-specific warnings
+  it never sends the address or the device), Traffic Cop failures
+  (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
+  YAML that cannot be made absolute, an email lookup error, and
+  `updates.layer_offer_invalid` when a stored ring layer offer cannot be read,
+  which then serves no offer; only ring, track and platform go along), and
+  feature-specific warnings
   with a stable `fingerprint`. A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
@@ -323,6 +328,19 @@ or the window went away, or the agent withdrew it). Never the tool, the chat,
 the reason, the note or the machine. One per outcome every four hours: at most
 36 a day per installation, under the existing `ade_feature_used` budget.
 
+**Apple and Android panels.** `ade_feature_used` with `feature: "work"`,
+`action: "apple_device"` or `"android_device"`, and one closed outcome
+(`APPLE_DEVICE_ANALYTICS_OUTCOMES`, `ANDROID_DEVICE_ANALYTICS_OUTCOMES`): a
+runtime installed or removed, a Duo fold, a lease, an extra device, and for
+Expo `expo_go_preview`, `expo_dev_build_preview` and `starter_scaffolded`
+(`agentTurnProductAnalytics.ts`), `expo_sent_to_phone` (the person put a
+running preview on their phone: DAEX Mobile's Open on this iPhone or the
+desktop's Send to my iPhone; `iosSimulatorService.ts`), and AppDrop `appdrop_shared` (a link
+published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
+`share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
+SDK. One event per outcome per installation per UTC day, under the existing
+`ade_feature_used` budget.
+
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
 `outcome` `started` (opened), `delivered` or `failed` (a message it sent to its
@@ -384,6 +402,16 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**App Store Connect.** The brain service that saves the account's App Store
+Connect key records `ade_feature_used` with `feature: "connections"`, `action`
+`app_store_connect_connected`, `app_store_connect_verified` or
+`app_store_connect_disconnected`, and `outcome` `completed` or `failed`
+(`captureAppStoreConnectAnalytics`). Settings, the connect card, the web client
+and the phone all reach that one service, so each change counts once. Never the
+key, its Key ID or Issuer ID, the team, or Apple's answer. The one-hour dedupe
+per action and outcome keeps it to at most six events an hour, under the
+existing `ade_feature_used` budget.
+
 **Automatic update deferrals.** `ade_feature_used` with `feature: "updates"`,
 `mode: "automatic"` (`interactive: false`), and `action` `auto_apply_deferred`
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
@@ -409,6 +437,14 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+- `canary_fleet_update` (`mode: "manual"`, `renderer_route`): `completed`,
+  `canary_failed`, `canary_timeout` or `cancelled` when a canary-first
+  "Update all" (two or more other machines, from Settings or this computer's
+  install dialog) ends, one-hour dedupe per outcome. A stopped rollout
+  (`canary_failed` / `canary_timeout`) also sends one scrubbed Sentry warning
+  fingerprinted `machine-updates / canary-stopped / <outcome>`, with the
+  outcome and the untouched-machine count as tags; never a machine name,
+  version, path or reason.
 - `brain_kickstart_restart` (`mode: "automatic"`, `desktop`): `completed`
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
@@ -422,7 +458,41 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   verified and marked done), `fresh_profile` (clean install with no legacy
   storage skipped hidden migration windows), `failed`, or `timed_out`, 24-hour
   dedupe.
-Never versions, URLs, ring notes, paths or raw errors.
+- `layer_boot_fallback` (`mode: "automatic"`, `desktop` | `cli`):
+  `to_previous_good`, `to_builtin`, or `fallback` when the signed-layer boot
+  shim falls back from an unusable or crashed JS layer, one-hour dedupe.
+- `layer_quarantined` (`mode: "automatic"`, `desktop` | `cli`):
+  `pre_window_boot_failure`, `boot_exception`, `native_crash`, or `quarantined`
+  when a JS layer hits its pre-window strike budget and is quarantined,
+  one-hour dedupe.
+- `layer_staged` (`mode: "automatic"`, `desktop` | `cli`): `renderer_only`,
+  `desktop_and_brain` or `brain_only` when a signed fast layer (macOS or
+  Windows) is downloaded, verified and staged in place of the full update,
+  one-hour dedupe.
+- `layer_applied` (`mode: "automatic"` | `"manual"`, `desktop` | `cli`): the
+  same kinds when a staged fast layer is activated (renderer reload, Brain
+  `kickstart -k` on macOS or supervised Brain swap on Windows, or ~3 s
+  relaunch), one-hour dedupe.
+- `layer_fallback_to_full` (`desktop` | `cli`): `gate_rejected`,
+  `download_failed`, `verify_failed`, `stage_failed` or `apply_failed` when an
+  offered fast layer is refused and the full update runs instead, one-hour
+  dedupe.
+- `layer_reverted` (`mode: "automatic"`, `desktop` | `cli`): `revoked` or
+  `halted` when Traffic Cop revokes the running fast layer and it is
+  quarantined (the next start boots `previousGood` or the built-in), one-hour
+  dedupe.
+Desktop events also carry common properties `platform`, `shell_version`
+(immutable binary version) and `layer_applied` (boolean) alongside
+`app_version`. Sentry fast-layer failure captures carry `platform`, `step`
+(`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
+`layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
+`layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
+with stable fingerprints `["auto_update", step, reason]`. Remote update
+liveness-probe timeouts against an unresponsive desktop bridge log
+`brain.desktop_bridge_unresponsive` (warn) and capture a scrubbed Sentry
+warning with stable fingerprint `["desktop_bridge_unresponsive_on_remote_update"]`
+(tags `area`, `method`, `platform`; zero paths or PII).
+Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets
@@ -453,6 +523,21 @@ account (so retries dedupe):
   `launch_live` letter has no holdout). Never the address.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
+- `ade_update_control` for every Traffic Cop change (`src/updates/`, through
+  `src/daexUpdatesHost.ts`): `action` is one of the closed values in
+  `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
+  `platform` when they apply. `layer_offer_set` and `layer_offer_cleared` count
+  ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
+  `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
+  one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
+  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  auto_brake`) when the Traffic Cop auto-brake revokes a version on one
+  platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
+  staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event
+  per action, key and minute; never versions in free text, URLs, emails or
+  notes. The auto-brake is also a Sentry warning
+  (`updates.auto_brake_triggered`: track, platform, version, failing and total
+  machine and account counts) and auto-promotion a log line (`updates.auto_promoted`).
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).
@@ -524,6 +609,12 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
 - Signed-out replays stay personless (`$process_person_profile: false`); signed-in
   replays (`ade_user_<hash>`) omit `$process_person_profile: false` so recordings
   attach to the identified person profile.
+- While a recording is active, Desktop (via `analytics.setReplaySessionId` IPC into
+  `productAnalyticsService.ts`), hosted web (`preConnectAnalytics.ts` and connected
+  `adapter/analytics.ts`), and `daex.dev` (`marketingReplay.ts` into
+  `marketingAnalyticsBrowser.ts`) attach the active PostHog `$session_id` to custom
+  events so recordings link to events; `$session_id` is omitted whenever replay is
+  off or opted out, and cleared immediately on opt-out or sign-out.
 - iOS (`apps/ios/ADE/Services/SessionReplay.swift`, main app only) records
   screenshot-based replay with every text, input and image masked.
 - The marketing site (`marketingReplay.ts`) keeps public page text and records

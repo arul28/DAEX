@@ -153,6 +153,12 @@ export type ModelDescriptor = {
    */
   openCodeMediaInput?: AttachmentMediaKind[];
   /**
+   * Non-image media input this Codex model takes natively (e.g. `["audio"]`
+   * for GPT-6.3 Astra's `localAudio` input). Live `model/list` `inputModalities`
+   * also supplies this for any runtime-discovered Codex model.
+   */
+  codexMediaInput?: AttachmentMediaKind[];
+  /**
    * How OpenCode runs Fast for this row. A prompt takes one `variant` string,
    * so Fast and an effort combine only through the `<id>-fast` sibling model
    * OpenCode builds from a models.dev fast mode, or through a combined key
@@ -737,6 +743,30 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // below are ones a ChatGPT sign-in can no longer run; they stay so persisted
   // chats still resolve.
   {
+    id: "openai/gpt-6.3-astra",
+    shortId: "gpt-6.3-astra",
+    aliases: ["astra", "gpt-6.3-astra"],
+    displayName: "GPT-6.3 Astra",
+    family: "openai",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_050_000,
+    maxOutputTokens: 128_000,
+    capabilities: ALL_CAPS,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    defaultReasoningEffort: "medium",
+    serviceTiers: ["fast"],
+    codexMediaInput: ["audio"],
+    color: "#10A37F",
+    providerRoute: "codex-cli",
+    providerModelId: "gpt-6.3-astra",
+    cliCommand: "codex",
+    isCliWrapped: true,
+    inputPricePer1M: 8,
+    outputPricePer1M: 40,
+    cacheReadPricePer1M: 0.4,
+    costTier: "very_high",
+  },
+  {
     id: "openai/gpt-6.2-sol",
     shortId: "gpt-6.2-sol",
     aliases: ["sol", "gpt-6.2-sol"],
@@ -762,8 +792,9 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   {
     id: "openai/gpt-6.2-astra",
     shortId: "gpt-6.2-astra",
-    aliases: ["astra", "gpt-6.2-astra"],
+    aliases: ["gpt-6.2-astra"],
     displayName: "GPT-6.2 Astra",
+    successorId: "openai/gpt-6.3-astra",
     family: "openai",
     authTypes: ["cli-subscription"],
     contextWindow: 1_050_000,
@@ -1478,15 +1509,18 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // Offline and DAEX Cloud fallback rows; live ACP discovery replaces them
   // once `agy acp` has reported the account's catalog. Only models whose
   // effort ladder is verified carry `reasoningTiers`: `agy` drops a model
-  // given an effort it does not accept.
+  // given an effort it does not accept. Verified on 1.5.27 from the entry
+  // call's own catalog (`models.availableModels`): Neon and Hydrogen take
+  // low/medium/high/xhigh, Carbon and Claude Opus/Sonnet 5.5 stop at high,
+  // and the Orchestrators take none.
   antigravityRow("gemini-4-neon", "antigravity-gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
-  antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon"),
-  antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+  antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+  antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-pro-orchestrator-neon", "antigravity-orchestrator-neon", "Orchestrator (Neon)"),
   antigravityRow("gemini-pro-orchestrator", "antigravity-orchestrator-carbon", "Orchestrator (Carbon)"),
   antigravityRow("gemini-pro-orchestrator-argon", "antigravity-orchestrator-argon", "Orchestrator (Argon)"),
-  antigravityRow("claude-opus-5-5", "antigravity-claude-opus-5-5", "Claude Opus 5.5"),
-  antigravityRow("claude-sonnet-5-5", "antigravity-claude-sonnet-5-5", "Claude Sonnet 5.5"),
+  antigravityRow("claude-opus-5-5", "antigravity-claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"]),
+  antigravityRow("claude-sonnet-5-5", "antigravity-claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]),
 
   // ---- Cursor SDK models: discovered at runtime via @cursor/sdk (see cursorModelsDiscovery + getResolvedAvailableModels) ----
 
@@ -1785,7 +1819,20 @@ function applyManifestOverlay(manifest: ModelManifest, adeVersion: string | null
       const previous: ManifestPatchUndo["previous"] = {};
       for (const [key, value] of Object.entries(entry.fields) as Array<[ModelManifestPatchableField, unknown]>) {
         previous[key] = { had: Object.prototype.hasOwnProperty.call(target, key), value: target[key] };
-        target[key] = cloneManifestValue(value);
+        if (
+          key === "reasoningTiers"
+          && Array.isArray(value)
+          && value.length > 0
+          && Array.isArray(existing.reasoningTiers)
+          && existing.reasoningTiers.includes("persistent")
+          && !value.includes("persistent")
+        ) {
+          // `model-manifest.json` omits `persistent` so older DAEX releases can
+          // still parse it; preserve the built-in row's `persistent` mode here.
+          target[key] = [...(cloneManifestValue(value) as string[]), "persistent"];
+        } else {
+          target[key] = cloneManifestValue(value);
+        }
       }
       manifestPatchUndo.push({ descriptor: existing, previous });
       result.patched.push(entry.id);
@@ -3457,7 +3504,7 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
     const adeFree = openCodeDecoded.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID
       ? adeFreeModelByAlias(openCodeDecoded.openCodeModelId)
       : null;
-    return createDynamicOpenCodeModelDescriptor("", {
+    const descriptor = createDynamicOpenCodeModelDescriptor("", {
       openCodeProviderId: openCodeDecoded.openCodeProviderId,
       openCodeModelId: openCodeDecoded.openCodeModelId,
       ...(adeFree
@@ -3469,6 +3516,9 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
         }
         : {}),
     });
+    // The media it reads as file parts; any other goes as a path hint (`openCodeMediaFiles`).
+    if (adeFree) descriptor.openCodeMediaInput = [...adeFree.mediaInput];
+    return descriptor;
   }
   const local = parseDynamicLocalModelRef(normalized);
   if (local) return createDynamicLocalModelDescriptor(local.provider, local.modelId);
@@ -3922,13 +3972,19 @@ function pickDefaultClaudeModel(models: ModelDescriptor[]): ModelDescriptor | un
 }
 
 function pickDefaultCodexModel(models: ModelDescriptor[]): ModelDescriptor | undefined {
-  const sol = models
-    .filter((model) => /gpt-\d+(?:\.\d+)*-sol$/i.test(model.providerModelId))
-    .sort((left, right) => compareVersionSegmentsDesc(
-      parseVersionSegments(left.providerModelId),
-      parseVersionSegments(right.providerModelId),
-    ));
-  if (sol[0]) return sol[0];
+  const flagship = models
+    .filter((model) => /gpt-\d+(?:\.\d+)*-(?:astra|sol)$/i.test(model.providerModelId))
+    .sort((left, right) => {
+      const versionCompare = compareVersionSegmentsDesc(
+        parseVersionSegments(left.providerModelId),
+        parseVersionSegments(right.providerModelId),
+      );
+      if (versionCompare !== 0) return versionCompare;
+      const leftAstra = /-astra$/i.test(left.providerModelId) ? 0 : 1;
+      const rightAstra = /-astra$/i.test(right.providerModelId) ? 0 : 1;
+      return leftAstra - rightAstra;
+    });
+  if (flagship[0]) return flagship[0];
   const standard = models
     .filter((model) => /gpt-\d+(?:\.\d+)*(?:-codex)?$/i.test(model.id) || /gpt-\d+(?:\.\d+)*$/i.test(model.providerModelId))
     .sort((left, right) => {

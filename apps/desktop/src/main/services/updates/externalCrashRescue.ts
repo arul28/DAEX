@@ -5,7 +5,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
-import { readMacAppBundleInfo, type MacAppBundleInfo } from "../native/nativeHelperPaths";
+import { readMacAppBundleInfo, type MacAppBundleInfo } from "../native/macAppBundleInfo";
 import { readDiskSpace, type DiskSpaceInfo } from "./autoUpdateErrors";
 import {
   defaultVersionsEqual,

@@ -685,6 +685,16 @@ export type AcpNewSessionResponse = {
   sessionId: AcpSessionId;
   modes?: AcpSessionModeState | null;
   configOptions?: AcpSessionConfigOption[] | null;
+  /**
+   * The agent's model catalog, in the older ACP shape: every model variant it
+   * can run (`claude-opus-5-5-high`) and the current one. Antigravity names
+   * each model's effort levels here; the `model` config option lists the
+   * model families without them.
+   */
+  models?: {
+    availableModels?: unknown;
+    currentModelId?: unknown;
+  } | null;
   _meta?: AcpMeta;
 };
 

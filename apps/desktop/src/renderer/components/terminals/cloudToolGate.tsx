@@ -42,8 +42,8 @@ import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseO
 
 /**
  * Tools that run on the computer; PR and Issues don't need it awake. Apple
- * Development runs on a DAEX Cloud Mac itself (its own simulators), and on a
- * Linux one streams from another Mac: `needsComputerFor`.
+ * Development also needs the lane's computer awake unless the user explicitly
+ * routed it to another Mac (`runsElsewhere === true`).
  */
 const TOOLS_NEEDING_COMPUTER = new Set<string>([
   "terminal", "git", "files", "android", "app-control", "mac-desktop", "windows-desktop", "side-chat", "browser",
@@ -79,8 +79,21 @@ const FILE_KIND_BADGE: Record<FileChange["kind"], string> = {
 export type WorkToolOpen = { tool: string; at: number };
 
 /** Whether the tool needs this lane's computer running for live actions. */
-function needsComputerFor(tool: string, box: CloudMachine | null): boolean {
-  return TOOLS_NEEDING_COMPUTER.has(tool) || (tool === "ios" && box?.os === "mac");
+export function needsComputerFor(tool: string, _box: CloudMachine | null): boolean {
+  return TOOLS_NEEDING_COMPUTER.has(tool) || tool === "ios";
+}
+
+/**
+ * Whether `CloudToolGate` should gate `tool` while the lane's cloud computer is
+ * asleep/down. A tool routed to another machine (`runsElsewhere === true`, e.g.
+ * Apple Development switched to a peer Mac) stays ungated.
+ */
+export function shouldGateCloudTool(
+  tool: string,
+  box: CloudMachine | null,
+  runsElsewhere?: boolean | null,
+): boolean {
+  return runsElsewhere !== true && needsComputerFor(tool, box);
 }
 
 /** Whether active interaction inside this tool should hold an awake cloud computer awake. */
@@ -614,9 +627,9 @@ export function CloudToolGate({
   opened: WorkToolOpen | null;
   children: ReactNode;
 }) {
-  // Apple Development is read too, to learn whether the computer is a Mac.
+  // Apple Development is read too, to gate sleeping cloud boxes unless routed elsewhere.
   const { box, account, refresh } = useCloudComputer(pin, TOOLS_NEEDING_COMPUTER.has(tool) || tool === "ios");
-  const needsComputer = runsElsewhere !== true && needsComputerFor(tool, box);
+  const needsComputer = shouldGateCloudTool(tool, box, runsElsewhere);
   const toolContainerRef = useRef<HTMLDivElement | null>(null);
   useStillWatching(tool, pin, box, needsComputer, opened, toolContainerRef);
 
@@ -645,7 +658,7 @@ export function CloudToolGate({
     void noteCloudPersonStart(instanceId).then(() => machineAction({ instanceId, action: "wake" })).then(
       (result) => {
         setWaking(false);
-        if (result && !result.ok) setWakeError(result.message);
+        if (result && !result.ok) setWakeError(result.message || "Couldn’t wake the computer. Try again in a few minutes.");
         refresh();
       },
       (error: unknown) => {
@@ -733,40 +746,28 @@ export function CloudToolGate({
   }
   const comingUp = waking || box.state === "starting";
   return restingBody(
-    wakeError ? (
-      <Banner
-        layout="inline"
-        model={{
-          id: "cloud-tool-wake-failed",
-          tone: "error",
-          title: `Couldn't wake this lane's environment`,
-          detail: wakeError,
-          report: { surface: "cloud_tool_wake" },
-          actions: [{ label: "Try again", onClick: wake }],
-        }}
-      />
-    ) : (
       <Banner
         layout="inline"
         model={{
           id: "cloud-tool-resting",
-          tone: "info",
+          tone: wakeError ? "error" : "info",
+          report: wakeError ? { surface: "cloud_tool_wake" } : false,
           busy: comingUp,
           title: comingUp
             ? (isMac ? "Starting Mac…" : "Waking computer…")
             : (isMac ? "This lane's Mac is stopped" : "This lane's computer is asleep"),
-          detail: pressWakes && !comingUp
+          dismiss: wakeError ? { onDismiss: () => setWakeError(null) } : undefined,
+          detail: wakeError ?? (pressWakes && !comingUp
             ? "You're out of credits. With ads on, a Small computer still starts when you wake it."
             : !comingUp
               ? (hasRichPreview
                   ? "Showing the last saved copy from your account. Wake it to edit or run live commands."
                   : "Wake it to interact with this live tool.")
-              : undefined,
+              : undefined),
           actions: comingUp
             ? undefined
-            : [{ label: isMac ? "Start Mac" : "Wake", variant: "solid", onClick: wake }],
+            : [{ label: wakeError ? "Try again" : isMac ? "Start Mac" : "Wake", variant: "solid", onClick: wake }],
         }}
-      />
-    ),
+      />,
   );
 }

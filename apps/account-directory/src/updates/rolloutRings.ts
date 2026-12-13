@@ -24,11 +24,13 @@ import {
   extractVersionFromJson,
   extractVersionFromYml,
   normalizeAppId,
+  normalizeLayerOffer,
   normalizePlatform,
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
   type AccountRingAssignment,
+  type LayerOffer,
   type AccountTrackRecord,
   type EffectiveAccountTrack,
   type PinnedTagRecord,
@@ -53,6 +55,9 @@ export type RingSummary = {
   targetVersion: string;
   hasManifestYml: boolean;
   hasManifestJson: boolean;
+  hasLayerOffer: boolean;
+  layerOfferVersion: string | null;
+  autoLayerOffer: boolean;
   updatedAt: number;
 };
 
@@ -240,67 +245,15 @@ function validateManifestYml(value: string | null | undefined): string | null {
   return value;
 }
 
-function upsertRingStatement(
-  db: D1Database,
-  row: {
-    appId: string;
-    track: UpdateTrack;
-    ringName: string;
-    platform: string;
-    targetVersion: string;
-    manifestYml: string | null;
-    manifestJson: string | null;
-    now: number;
-  },
-): { statement: D1PreparedStatement; summary: RingSummary } {
-  const statement = db.prepare(`
-    insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at)
-    values (?, ?, ?, ?, ?, ?, ?, ?)
-    on conflict(app_id, track, ring_name, platform) do update set
-      target_version = excluded.target_version,
-      manifest_yml = excluded.manifest_yml,
-      manifest_json = excluded.manifest_json,
-      updated_at = excluded.updated_at
-  `).bind(row.appId, row.track, row.ringName, row.platform, row.targetVersion, row.manifestYml, row.manifestJson, row.now);
-  return {
-    statement,
-    summary: {
-      appId: row.appId,
-      track: row.track,
-      ringName: row.ringName,
-      platform: row.platform,
-      targetVersion: row.targetVersion,
-      hasManifestYml: row.manifestYml !== null,
-      hasManifestJson: row.manifestJson !== null,
-      updatedAt: row.now,
-    },
-  };
-}
+type ValidPinEntry = { platform: string; manifestYml: string | null; manifestJson: string | null };
 
-export async function pinRingReleaseBatch(
-  db: D1Database,
-  args: {
-    appId?: string;
-    track: UpdateTrack;
-    ringName: string;
-    targetVersion: string;
-    platforms: readonly PinPlatformInput[];
-    now?: number;
-  },
-): Promise<RingSummary[]> {
-  const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
-  const track = normalizeTrack(args.track);
-  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
-  const ringName = normalizeRingName(args.ringName);
-  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
-  const targetVersion = normalizeVersion(args.targetVersion);
-  if (!targetVersion) throw new RingValidationError(`Invalid version: ${args.targetVersion}`);
-  if (!args.platforms.length) throw new RingValidationError("At least one platform entry is required");
-  const now = args.now ?? Date.now();
-
-  const statements: D1PreparedStatement[] = [];
-  const summaries: RingSummary[] = [];
-  for (const entry of args.platforms) {
+/**
+ * Normalizes and checks each platform's manifests for a pin of
+ * `targetVersion`: a known platform, at least one manifest, both naming the
+ * pinned version, and YAML installer URLs that are absolute.
+ */
+export function validatePinEntries(targetVersion: string, platforms: readonly PinPlatformInput[]): ValidPinEntry[] {
+  return platforms.map((entry) => {
     const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
     if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
     const manifestYml = validateManifestYml(entry.manifestYml);
@@ -330,6 +283,94 @@ export async function pinRingReleaseBatch(
         );
       }
     }
+    return { platform, manifestYml, manifestJson };
+  });
+}
+
+function upsertRingStatement(
+  db: D1Database,
+  row: {
+    appId: string;
+    track: UpdateTrack;
+    ringName: string;
+    platform: string;
+    targetVersion: string;
+    manifestYml: string | null;
+    manifestJson: string | null;
+    /** Replaces the pin's layer offer: a re-pin or a promotion never carries an older offer along. */
+    layerOffer: LayerOffer | null;
+    now: number;
+  },
+): { statement: D1PreparedStatement; summary: RingSummary } {
+  const statement = db.prepare(`
+    insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    on conflict(app_id, track, ring_name, platform) do update set
+      target_version = excluded.target_version,
+      manifest_yml = excluded.manifest_yml,
+      manifest_json = excluded.manifest_json,
+      layer_offer_json = excluded.layer_offer_json,
+      updated_at = excluded.updated_at
+  `).bind(
+    row.appId,
+    row.track,
+    row.ringName,
+    row.platform,
+    row.targetVersion,
+    row.manifestYml,
+    row.manifestJson,
+    row.layerOffer ? JSON.stringify(row.layerOffer) : null,
+    row.now,
+  );
+  return {
+    statement,
+    summary: {
+      appId: row.appId,
+      track: row.track,
+      ringName: row.ringName,
+      platform: row.platform,
+      targetVersion: row.targetVersion,
+      hasManifestYml: row.manifestYml !== null,
+      hasManifestJson: row.manifestJson !== null,
+      hasLayerOffer: row.layerOffer !== null,
+      layerOfferVersion: row.layerOffer?.version ?? null,
+      autoLayerOffer: false,
+      updatedAt: row.now,
+    },
+  };
+}
+
+export async function pinRingReleaseBatch(
+  db: D1Database,
+  args: {
+    appId?: string;
+    track: UpdateTrack;
+    ringName: string;
+    targetVersion: string;
+    platforms: readonly PinPlatformInput[];
+    /** Optional layer offer for every pinned platform (refused on `default`). */
+    layerOffer?: unknown;
+    now?: number;
+  },
+): Promise<RingSummary[]> {
+  const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
+  const track = normalizeTrack(args.track);
+  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
+  const ringName = normalizeRingName(args.ringName);
+  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
+  const targetVersion = normalizeVersion(args.targetVersion);
+  if (!targetVersion) throw new RingValidationError(`Invalid version: ${args.targetVersion}`);
+  if (!args.platforms.length) throw new RingValidationError("At least one platform entry is required");
+  const now = args.now ?? Date.now();
+  let layerOffer: LayerOffer | null = null;
+  if (args.layerOffer !== undefined && args.layerOffer !== null) {
+    if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
+    layerOffer = normalizeLayerOffer(args.layerOffer, now);
+  }
+
+  const statements: D1PreparedStatement[] = [];
+  const summaries: RingSummary[] = [];
+  for (const { platform, manifestYml, manifestJson } of validatePinEntries(targetVersion, args.platforms)) {
     const built = upsertRingStatement(db, {
       appId,
       track,
@@ -338,13 +379,14 @@ export async function pinRingReleaseBatch(
       targetVersion,
       manifestYml,
       manifestJson,
+      layerOffer,
       now,
     });
     statements.push(built.statement);
     summaries.push(built.summary);
   }
   await db.batch(statements);
-  return summaries;
+  return withStoredAutoMarks(db, summaries);
 }
 
 export async function unpinRingRelease(
@@ -374,12 +416,21 @@ export async function unpinRingRelease(
 
 export type PromoteRingResult =
   | { ok: true; promoted: RingSummary[]; targetVersion: string }
-  | { ok: false; code: "source_ring_empty" | "release_revoked"; message: string; version?: string; reason?: string | null };
+  | {
+    ok: false;
+    code: "source_ring_empty" | "release_revoked" | "source_changed" | "target_changed" | "rollout_halted";
+    message: string;
+    version?: string;
+    reason?: string | null;
+  };
 
 /**
  * Atomically promotes every pinned platform manifest from `fromRing` to
  * `toRing` in a single D1 batch. Refuses to promote a version that is
- * currently revoked on any of the promoted platforms.
+ * currently revoked on any of the promoted platforms. `expectedVersion`
+ * refuses when a source pin no longer names that version or a target pin is
+ * already at it or newer, and `refuseIfHalted` when either ring is halted
+ * (an automatic promotion's checks ran on an earlier read).
  */
 export async function promoteRing(
   db: D1Database,
@@ -390,6 +441,8 @@ export async function promoteRing(
     toRing: string;
     platforms?: readonly string[];
     now?: number;
+    expectedVersion?: string;
+    refuseIfHalted?: boolean;
   },
 ): Promise<PromoteRingResult> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
@@ -413,7 +466,7 @@ export async function promoteRing(
   }
 
   const sourceRows = (await db.prepare(`
-    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, auto_layer_offer, updated_at
       from update_rings
      where app_id = ? and track = ? and ring_name = ?
      order by platform asc
@@ -427,6 +480,32 @@ export async function promoteRing(
       code: "source_ring_empty",
       message: `No pinned releases found for (${appId}, ${track}, ${fromRing}).`,
     };
+  }
+
+  if (args.expectedVersion !== undefined && selected.some((row) => row.target_version !== args.expectedVersion)) {
+    return {
+      ok: false,
+      code: "source_changed",
+      message: `(${appId}, ${track}, ${fromRing}) no longer pins ${args.expectedVersion}.`,
+    };
+  }
+  if (args.expectedVersion !== undefined) {
+    const expected = args.expectedVersion;
+    const targetRows = await readAllRingRows(db, appId, track, toRing);
+    const promotedPlatforms = new Set(selected.map((row) => row.platform));
+    if (targetRows.some((row) => promotedPlatforms.has(row.platform) && compareUpdateVersions(row.target_version, expected) >= 0)) {
+      return { ok: false, code: "target_changed", message: `(${appId}, ${track}, ${toRing}) is already at ${expected} or newer.` };
+    }
+  }
+  if (args.refuseIfHalted) {
+    const [fromHalt, toHalt] = await Promise.all([
+      getActiveHalt(db, { appId, track, ringName: fromRing }),
+      getActiveHalt(db, { appId, track, ringName: toRing }),
+    ]);
+    const halt = fromHalt ?? toHalt;
+    if (halt) {
+      return { ok: false, code: "rollout_halted", reason: halt.reason, message: `Rollouts are halted for (${appId}, ${track}, ${halt.ringName}).` };
+    }
   }
 
   const revokedList = await listRevokedReleases(db, appId);
@@ -456,13 +535,14 @@ export async function promoteRing(
       targetVersion: row.target_version,
       manifestYml: row.manifest_yml,
       manifestJson: row.manifest_json,
+      layerOffer: null,
       now,
     });
     statements.push(built.statement);
     promoted.push(built.summary);
   }
   await db.batch(statements);
-  return { ok: true, promoted, targetVersion: firstSelected.target_version };
+  return { ok: true, promoted: await withStoredAutoMarks(db, promoted), targetVersion: firstSelected.target_version };
 }
 
 export async function listUpdateRings(
@@ -474,6 +554,8 @@ export async function listUpdateRings(
     select app_id, track, ring_name, platform, target_version,
            (manifest_yml is not null) as has_yml,
            (manifest_json is not null) as has_json,
+           layer_offer_json,
+           auto_layer_offer,
            updated_at
       from update_rings
      where app_id = ?
@@ -486,6 +568,8 @@ export async function listUpdateRings(
     target_version: string;
     has_yml: number;
     has_json: number;
+    layer_offer_json: string | null;
+    auto_layer_offer: number | null;
     updated_at: number;
   }>();
   return (rows.results ?? []).map((row) => ({
@@ -496,17 +580,32 @@ export async function listUpdateRings(
     targetVersion: row.target_version,
     hasManifestYml: Boolean(row.has_yml),
     hasManifestJson: Boolean(row.has_json),
+    hasLayerOffer: row.layer_offer_json != null,
+    layerOfferVersion: storedOfferVersion(row.layer_offer_json),
+    autoLayerOffer: row.auto_layer_offer === 1,
     updatedAt: row.updated_at,
   }));
 }
 
+function storedOfferVersion(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return normalizeVersion(parsed.version);
+  } catch {
+    return null;
+  }
+}
+
 /** Pure helper deriving deduplicated pinned versions and `v<version>` tags from ring rows. */
 export function summarizePinnedVersions(
-  rows: readonly Pick<RingSummary, "targetVersion">[],
+  rows: readonly (Pick<RingSummary, "targetVersion"> & { layerOfferVersion?: string | null })[],
 ): { versions: string[]; tags: string[] } {
   const versionSet = new Set<string>();
   for (const row of rows) {
     versionSet.add(normalizeVersion(row.targetVersion) ?? row.targetVersion);
+    // A release whose signed layers a ring is offered must stay downloadable too.
+    if (row.layerOfferVersion) versionSet.add(row.layerOfferVersion);
   }
   const versions = [...versionSet].sort();
   return { versions, tags: versions.map((v) => `v${v}`) };
@@ -524,12 +623,12 @@ export async function listPinnedTags(
   const normalizedApp = appId === "*" ? "*" : (normalizeAppId(appId) ?? DEFAULT_APP_ID);
   const query = normalizedApp === "*"
     ? db.prepare(`
-        select app_id, track, ring_name, platform, target_version, updated_at
+        select app_id, track, ring_name, platform, target_version, layer_offer_json, updated_at
           from update_rings
          order by app_id asc, track asc, ring_name asc, platform asc
       `)
     : db.prepare(`
-        select app_id, track, ring_name, platform, target_version, updated_at
+        select app_id, track, ring_name, platform, target_version, layer_offer_json, updated_at
           from update_rings
          where app_id = ?
          order by track asc, ring_name asc, platform asc
@@ -540,6 +639,7 @@ export async function listPinnedTags(
     ring_name: string;
     platform: string;
     target_version: string;
+    layer_offer_json: string | null;
     updated_at: number;
   }>()).results ?? [];
 
@@ -552,11 +652,24 @@ export async function listPinnedTags(
       platform: row.platform,
       targetVersion: version,
       tag: `v${version}`,
+      layerOfferVersion: storedOfferVersion(row.layer_offer_json),
       updatedAt: row.updated_at,
     };
   });
   const { versions, tags } = summarizePinnedVersions(pins);
   return { appId: normalizedApp, versions, tags, pins };
+}
+
+/** Fills `autoLayerOffer` from the stored marks: an upsert keeps an existing pin's mark. */
+async function withStoredAutoMarks(db: D1Database, summaries: RingSummary[]): Promise<RingSummary[]> {
+  const [first] = summaries;
+  if (!first) return summaries;
+  const rows = (await db.prepare(`
+    select platform, auto_layer_offer from update_rings
+     where app_id = ? and track = ? and ring_name = ?
+  `).bind(first.appId, first.track, first.ringName).all<{ platform: string; auto_layer_offer: number | null }>()).results ?? [];
+  const marks = new Map(rows.map((row) => [row.platform, row.auto_layer_offer === 1]));
+  return summaries.map((summary) => ({ ...summary, autoLayerOffer: marks.get(summary.platform) ?? false }));
 }
 
 export type NeutralPlatformStrategy = "wildcard_only" | "lowest_version";
@@ -568,7 +681,7 @@ async function readAllRingRows(
   ringName: string,
 ): Promise<UpdateRingRow[]> {
   return (await db.prepare(`
-    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, auto_layer_offer, updated_at
       from update_rings
      where app_id = ? and track = ? and ring_name = ?
   `).bind(appId, track, ringName).all<UpdateRingRow>()).results ?? [];
@@ -597,7 +710,7 @@ async function readRingRow(
     // Prefer an exact platform pin, then fall back to a wildcard `*` pin inside
     // the SAME ring before ever falling through to `'default'` or upstream.
     const rows = (await db.prepare(`
-      select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+      select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, auto_layer_offer, updated_at
         from update_rings
        where app_id = ? and track = ? and ring_name = ? and platform in (?, '*')
        order by case when platform = ? then 0 else 1 end asc
@@ -609,7 +722,7 @@ async function readRingRow(
   // match ONLY an explicit wildcard `*` row so a single-platform pin is never
   // advertised as a cross-platform manifest body to other OSes.
   const rows = (await db.prepare(`
-    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, layer_offer_json, auto_layer_offer, updated_at
       from update_rings
      where app_id = ? and track = ? and ring_name = ? and platform = '*'
      limit 1

@@ -861,7 +861,9 @@ export type AcpDialectBase = {
    * or only for the native modes this names (a mode whose fallback would be
    * broader than the one picked).
    */
-  readonly modeSetupRequired?: boolean | ((nativeModeValue: string) => boolean);
+  readonly modeSetupRequired?:
+    | boolean
+    | ((nativeModeValue: string, context?: { entryMode: "new" | "resume" | "load"; initialModeId: string | null }) => boolean);
 
   /**
    * True when the agent has no full-access mode of its own: ADE's Full access
@@ -1092,6 +1094,7 @@ export type AcpDialectBase = {
    */
   readonly postSessionNewNotifications: (args: {
     sessionId: AcpSessionId;
+    permissionMode?: string;
   }) => AcpOutboundNotification[];
 
   /**
@@ -1179,6 +1182,20 @@ export type AcpDialectBase = {
 
   /** Absent when the agent takes no reasoning effort through a config option. */
   readonly reasoningEffortOption?: AcpReasoningEffortOption;
+
+  /**
+   * Each model's effort levels, read from the model catalog the entry call
+   * reports (`session/new`'s `models.availableModels`), which names every
+   * model's full ids (`claude-opus-5-5-high`). The `thought_level` option
+   * describes only the current model, so without this every other model would
+   * show no effort picker until it was selected. Absent: the entry call's
+   * option is the only evidence, as for the other ACP providers.
+   */
+  readonly modelEfforts?: (args: {
+    models: readonly string[];
+    /** The entry call's `models` field, in the agent's own shape. */
+    sessionModels: unknown;
+  }) => ReadonlyMap<string, string[]>;
 
   readonly sessionIdPersistence: AcpSessionIdPersistence;
 

@@ -37,6 +37,7 @@ export const ADE_ACTION_DOMAIN_NAMES = [
   "messages",
   "mac_apps",
   "composio_apps",
+  "app_store_connect",
   "integration_connect",
   "cloud",
   "cloud_phone",

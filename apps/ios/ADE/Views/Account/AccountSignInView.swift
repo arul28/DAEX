@@ -1,11 +1,13 @@
 import AuthenticationServices
 import ClerkKit
+import Combine
 import SwiftUI
 
 /// Native account flow matching `ADEDesignSystem`. Covers email one-time-code,
 /// Apple, Google, and GitHub. On success the launch gate's sheet closes onto
 /// the Hub (`finishesOnSignIn`); a sheet opened from Settings shows the
-/// "here are your machines" step instead.
+/// "here are your machines" step instead, but only when the account has a
+/// computer to connect: with none it closes like the gate's.
 ///
 /// Structurally close to ClerkKit's `AuthView` (identifier-first, then a
 /// dedicated code step) but rendered entirely with ADE's kit primitives.
@@ -23,9 +25,12 @@ struct AccountSignInView: View {
 
   @ObservedObject private var account = AccountService.shared
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.pixelLength) private var pixel
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
-  private enum Step: Equatable {
+  private enum Step: Hashable {
     case identifier
     case emailCode
     case machines
@@ -36,31 +41,48 @@ struct AccountSignInView: View {
   @State private var code = ""
   @State private var busy: BusyKind?
   @State private var errorText: String?
+  /// The invite box: filled from a held invite (`SyncService.pendingInviteCode`).
+  @State private var inviteText = ""
+  @State private var inviteHeldAtOpen = false
+  @State private var showInviteField = false
   @FocusState private var focusedField: Field?
 
-  private enum Field { case email, code }
+  private enum Field { case email, code, invite }
   private enum BusyKind: Equatable { case email, apple, google, github, verify }
 
   var body: some View {
     NavigationStack {
       ScrollView {
-        VStack(spacing: 22) {
-          header
-          switch step {
-          case .identifier: identifierStep
-          case .emailCode: emailCodeStep
-          case .machines: machinesStep
+        VStack(spacing: 14) {
+          ADEBrandGlyphHero()
+
+          VStack(spacing: 22) {
+            header
+            switch step {
+            case .identifier: identifierStep
+            case .emailCode: emailCodeStep
+            case .machines: machinesStep
+            }
           }
+          .id(step)
+          .transition(stepTransition)
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 8)
-        .padding(.bottom, 32)
-        // A readable column wherever the sheet is wide (the Duo's inner
-        // display shows it as a large form sheet).
-        .frame(maxWidth: 460)
+        .frame(maxWidth: step == .machines ? 416 : 380)
+        .padding(.horizontal, 24)
+        // Balance the close toolbar above the column with space below the footer.
+        .padding(.top, 4)
+        .padding(.bottom, horizontalSizeClass == .regular ? 52 : 36)
         .frame(maxWidth: .infinity)
       }
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      // Center only when everything fits. Taller content keeps its natural
+      // height and scrolls from the top, including when the keyboard appears.
+      .defaultScrollAnchor(.center, for: .alignment)
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollDismissesKeyboard(.interactively)
+      .background {
+        ADELandingMistLayer()
+      }
+      .adeAtmosphericBackground(.sheet)
       .adeNavigationGlass()
       .navigationTitle("")
       .navigationBarTitleDisplayMode(.inline)
@@ -85,14 +107,27 @@ struct AccountSignInView: View {
           dismiss()
           return
         }
+        // The machines step is for picking a computer to connect. With none
+        // (every new account) it is a dead end, so the sheet just closes and
+        // the person is in. The code step keeps its spinner while they load.
         if newValue == .signedIn, step != .machines {
-          step = .machines
-          Task { await account.loadMachines() }
+          busy = busy ?? .verify
+          Task {
+            await account.loadMachines()
+            busy = nil
+            // Only a list that loaded and is empty: a failed read shows the step and its error.
+            if account.machinesState == .loaded && account.machines.isEmpty {
+              onFinish()
+              dismiss()
+            } else {
+              withAnimation(stepAnimation) { step = .machines }
+            }
+          }
         }
       }
       .onAppear {
         guard account.isSignedIn, step != .machines else { return }
-        step = .machines
+        withAnimation(stepAnimation) { step = .machines }
         Task { await account.loadMachines() }
       }
     }
@@ -100,31 +135,30 @@ struct AccountSignInView: View {
 
   // MARK: - Header
 
-  private var header: some View {
-    VStack(spacing: 14) {
-      // The real ADE wordmark, rendered directly (no circled monogram).
-      Image("BrandMark")
-        .resizable()
-        .renderingMode(.original)
-        .interpolation(.high)
-        .aspectRatio(contentMode: .fit)
-        .frame(maxWidth: 168)
-        .frame(height: 52)
-        .accessibilityLabel(Brand.name)
+  private var stepAnimation: Animation? {
+    ADEMotion.animation(.snappy(duration: 0.28, extraBounce: 0), reduceMotion: reduceMotion, scenePhase: scenePhase)
+  }
 
-      VStack(spacing: 5) {
-        Text(headerTitle)
-          .font(.system(size: 22, weight: .bold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .multilineTextAlignment(.center)
-        Text(headerSubtitle)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+  private var stepTransition: AnyTransition {
+    guard ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) else { return .identity }
+    return .asymmetric(
+      insertion: .opacity.combined(with: .offset(y: 12)),
+      removal: .opacity
+    )
+  }
+
+  private var header: some View {
+    VStack(spacing: 6) {
+      Text(headerTitle)
+        .font(.title2.bold())
+        .foregroundStyle(ADEColor.textPrimary)
+        .accessibilityAddTraits(.isHeader)
+      Text(headerSubtitle)
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
     }
-    .padding(.top, 12)
+    .multilineTextAlignment(.center)
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private var headerTitle: String {
@@ -143,7 +177,7 @@ struct AccountSignInView: View {
   private var headerSubtitle: String {
     switch step {
     case .identifier:
-      return "Choose a method below. If you're new, we'll create your account automatically."
+      return "Sign in or create an account."
     case .emailCode:
       return "Enter the 6-digit code we sent to \(email)."
     case .machines:
@@ -157,13 +191,18 @@ struct AccountSignInView: View {
   // MARK: - Identifier step (email + social)
 
   private var identifierStep: some View {
-    VStack(spacing: 16) {
+    VStack(spacing: 12) {
       VStack(spacing: 10) {
         HStack(spacing: 10) {
-          Image(systemName: "envelope.fill")
-            .font(.system(size: 14, weight: .semibold))
+          Image(systemName: "envelope")
+            .font(.body.weight(.medium))
             .foregroundStyle(ADEColor.textSecondary)
-          TextField("you@example.com", text: $email)
+            .frame(width: 20)
+            .accessibilityHidden(true)
+          TextField(
+            "you@example.com", text: $email,
+            prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
+          )
             // Agents drive this screen first, and an element with no identity
             // leaves them tapping coordinates — the one query tier that
             // survives nothing. See `ade-apple`.
@@ -176,7 +215,8 @@ struct AccountSignInView: View {
             .focused($focusedField, equals: .email)
             .onSubmit { Task { await continueWithEmail() } }
         }
-        .adeKitField()
+        .signInControl(edge: focusedField == .email ? ADEColor.accent : ADEKit.edge)
+        .onTapGesture { focusedField = .email }
 
         primaryButton(
           title: "Continue with email",
@@ -222,24 +262,124 @@ struct AccountSignInView: View {
         }
       }
 
-      errorView
-
-      legalAgreement
+      VStack(spacing: 12) {
+        inviteField
+        errorView
+        legalAgreement
+      }
     }
     .disabled(busy != nil)
+    .onAppear {
+      guard inviteText.isEmpty, let held = SyncService.shared?.pendingInviteCode else { return }
+      inviteText = held
+      inviteHeldAtOpen = true
+    }
+    // An invite link opened while the sheet shows fills the box too.
+    .onReceive(SyncService.shared?.$pendingInviteCode.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { held in
+      guard let held, PendingInvite.code(from: inviteText) != held else { return }
+      inviteText = held
+      inviteHeldAtOpen = true
+    }
+  }
+
+  /// A held link or a draft stays visible. Only an empty, optional field
+  /// can collapse, so an invite can never be applied out of sight.
+  private var inviteField: some View {
+    let hasInvite = inviteHeldAtOpen || !inviteText.isEmpty
+    return VStack(spacing: 4) {
+      if hasInvite {
+        Label(inviteHeldAtOpen ? "You were invited" : "Invite code", systemImage: "gift")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(minHeight: 44)
+      } else {
+        Button {
+          withAnimation(stepAnimation) { showInviteField.toggle() }
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "gift")
+            Text("Have an invite code?")
+            Image(systemName: "chevron.down")
+              .font(.caption2.weight(.semibold))
+              .rotationEffect(.degrees(showInviteField ? 180 : 0))
+          }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Have an invite code?")
+        .accessibilityValue(showInviteField ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("account-sign-in-invite-toggle")
+      }
+      if hasInvite || showInviteField {
+        inviteInput
+          .transition(.opacity)
+      }
+    }
+    .onChange(of: showInviteField) { _, expanded in
+      if expanded { focusedField = .invite }
+    }
+    .onChange(of: inviteText) { _, text in
+      // Half-typed is no code: hold one only once the box reads as one.
+      let next = PendingInvite.code(from: text)
+      if SyncService.shared?.pendingInviteCode != next { SyncService.shared?.pendingInviteCode = next }
+    }
+  }
+
+  private var inviteInput: some View {
+    let code = PendingInvite.code(from: inviteText)
+    let invalid = !inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && code == nil
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        TextField(
+          "Invite link or code", text: $inviteText,
+          prompt: Text("Invite link or code").foregroundStyle(ADEColor.textSecondary)
+        )
+          .accessibilityIdentifier("account-sign-in-invite")
+          .textInputAutocapitalization(.characters)
+          .autocorrectionDisabled()
+          .font(.adeMono(14))
+          .focused($focusedField, equals: .invite)
+          .submitLabel(.done)
+        if code != nil {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(ADEColor.success)
+            .accessibilityLabel("Invite code added")
+        } else {
+          PasteButton(payloadType: String.self) { strings in
+            guard let first = strings.first else { return }
+            Task { @MainActor in inviteText = first }
+          }
+          .labelStyle(.iconOnly)
+          .buttonStyle(.borderless)
+          .tint(ADEColor.accentText)
+          .frame(minWidth: 44, minHeight: 44)
+          .accessibilityIdentifier("account-sign-in-invite-paste")
+        }
+      }
+      .signInControl(edge: focusedField == .invite ? ADEColor.accent : ADEKit.edge)
+      Text(invalid
+        ? "That isn't an invite link or code. Codes are 8 letters and numbers."
+        : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there.")
+        .font(.caption)
+        .foregroundStyle(invalid ? ADEColor.dangerText : ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
   }
 
   /// Every sign-up on the phone passes this step, so the agreement lives here.
   private var legalAgreement: some View {
     // A literal, so SwiftUI reads the Markdown links (an interpolated URL is not parsed).
-    Text("By continuing, you agree to DAEX's [Terms](https://daex.dev/terms) and [Privacy Policy](https://daex.dev/privacy).")
+    Text("By continuing, you agree to \(Brand.name)'s\n[Terms](https://daex.dev/terms) and [Privacy Policy](https://daex.dev/privacy).")
       .font(.caption)
-      .foregroundStyle(ADEColor.textMuted)
-      .tint(ADEColor.accent)
+      .foregroundStyle(ADEColor.textSecondary)
+      .tint(ADEColor.accentText)
       .multilineTextAlignment(.center)
+      .lineSpacing(3)
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity)
-      .padding(.top, 4)
       .accessibilityIdentifier("account-sign-in-legal")
   }
 
@@ -258,7 +398,8 @@ struct AccountSignInView: View {
           .font(.system(.title3, design: .monospaced).weight(.semibold))
           .focused($focusedField, equals: .code)
       }
-      .adeKitField()
+      .signInControl(edge: focusedField == .code ? ADEColor.accent : ADEKit.edge)
+      .onTapGesture { focusedField = .code }
 
       primaryButton(
         title: "Verify code",
@@ -270,7 +411,7 @@ struct AccountSignInView: View {
       }
 
       Button("Use a different email") {
-        withAnimation(ADEMotion.standard(reduceMotion: reduceMotion)) {
+        withAnimation(stepAnimation) {
           step = .identifier
           code = ""
           errorText = nil
@@ -295,6 +436,7 @@ struct AccountSignInView: View {
         AccountIdentityCard(identity: identity)
       }
 
+
       AccountMachinesList(
         onConnect: { machine in
           dismiss()
@@ -306,7 +448,7 @@ struct AccountSignInView: View {
         onFinish()
         dismiss()
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       .padding(.top, 4)
     }
     .task { await account.loadMachines() }
@@ -319,15 +461,15 @@ struct AccountSignInView: View {
       line
       Text("or")
         .font(.caption.weight(.medium))
-        .foregroundStyle(ADEColor.textMuted)
+        .foregroundStyle(ADEColor.textSecondary)
       line
     }
   }
 
   private var line: some View {
     Rectangle()
-      .fill(ADEKit.rule)
-      .frame(height: 0.75)
+      .fill(ADEColor.textPrimary.opacity(0.16))
+      .frame(height: pixel)
       .frame(maxWidth: .infinity)
   }
 
@@ -336,7 +478,7 @@ struct AccountSignInView: View {
     if let errorText {
       Text(errorText)
         .font(.caption)
-        .foregroundStyle(ADEColor.danger)
+        .foregroundStyle(ADEColor.dangerText)
         .frame(maxWidth: .infinity, alignment: .leading)
         .transition(.opacity)
     }
@@ -358,9 +500,15 @@ struct AccountSignInView: View {
         }
         Text(title)
       }
-      .frame(maxWidth: .infinity)
+      .font(.subheadline.weight(.semibold))
+      .foregroundStyle(disabled ? ADEColor.accentText : Color.white)
+      .padding(.vertical, 8)
+      .signInControl(
+        fill: disabled ? ADEColor.accent.opacity(0.14) : ADEColor.accentDeep,
+        edge: .clear
+      )
     }
-    .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+    .buttonStyle(.plain)
     .accessibilityIdentifier(identifier)
     .disabled(disabled || busy != nil)
   }
@@ -378,7 +526,7 @@ struct AccountSignInView: View {
     errorText = nil
     do {
       try await account.sendEmailCode(to: email)
-      withAnimation(ADEMotion.standard(reduceMotion: reduceMotion)) {
+      withAnimation(stepAnimation) {
         step = .emailCode
       }
     } catch {
@@ -449,15 +597,29 @@ struct AccountSignInView: View {
       let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
       message = raw.isEmpty ? "Something went wrong. Try again." : raw
     }
-    withAnimation(ADEMotion.standard(reduceMotion: reduceMotion)) {
+    withAnimation(stepAnimation) {
       errorText = message
     }
     ADEHaptics.error()
   }
 }
 
-/// A provider sign-in button (Apple / Google / GitHub) styled as a kit row
-/// with a leading brand glyph, matching the design system.
+private extension View {
+  func signInControl(fill: Color = ADEKit.track, edge: Color = ADEKit.edge) -> some View {
+    let shape = RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
+    return padding(.horizontal, 16)
+      .frame(maxWidth: .infinity, minHeight: 48)
+      .background(fill, in: shape)
+      .overlay {
+        shape.strokeBorder(edge, lineWidth: 0.75)
+          .allowsHitTesting(false)
+      }
+      .contentShape(shape)
+  }
+}
+
+/// Reserve the same space on either side so the label stays centered
+/// across providers, even while one is waiting for a response.
 struct AccountProviderButton: View {
   enum Glyph { case none, google }
 
@@ -503,20 +665,22 @@ struct AccountProviderButton: View {
     } label: {
       HStack(spacing: 10) {
         icon
-          .frame(width: 22, height: 22)
+          .frame(width: 20, height: 20)
         Text(label)
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(foreground)
-        Spacer(minLength: 0)
-        if isBusy {
-          ProgressView().controlSize(.small)
-        }
+          .multilineTextAlignment(.center)
+          .padding(.vertical, 8)
+          .frame(maxWidth: .infinity)
+        Color.clear
+          .frame(width: 20, height: 20)
+          .overlay {
+            if isBusy { ProgressView().controlSize(.small) }
+          }
       }
-      .padding(.horizontal, ADEKit.inset)
-      .frame(minHeight: 48)
-      .adeKitCard(padding: nil)
+      .signInControl(fill: ADEKit.surface.opacity(0.78))
     }
-    .buttonStyle(ADEScaleButtonStyle())
+    .buttonStyle(.plain)
     .accessibilityLabel(label)
     .accessibilityIdentifier(identifier)
   }
@@ -541,24 +705,54 @@ struct AccountProviderButton: View {
   }
 }
 
-/// A compact multi-color "G" mark for the Google button (no bundled asset).
+/// The four filled paths of the desktop sign-in mark, in its 48 × 48 view box.
 private struct GoogleGlyph: View {
   var body: some View {
-    Text("G")
-      .font(.system(size: 15, weight: .bold, design: .rounded))
-      .foregroundStyle(
-        LinearGradient(
-          colors: [
-            Color(red: 0x42 / 255, green: 0x85 / 255, blue: 0xF4 / 255),
-            Color(red: 0x34 / 255, green: 0xA8 / 255, blue: 0x53 / 255),
-            Color(red: 0xFB / 255, green: 0xBC / 255, blue: 0x05 / 255),
-            Color(red: 0xEA / 255, green: 0x43 / 255, blue: 0x35 / 255),
-          ],
-          startPoint: .topLeading,
-          endPoint: .bottomTrailing
-        )
-      )
-      .frame(width: 22, height: 22)
-      .background(Color.white, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    Canvas { context, size in
+      func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+      context.scaleBy(x: size.width / 48, y: size.height / 48)
+
+      var red = Path()
+      red.move(to: point(24, 9.5))
+      red.addCurve(to: point(33.21, 13.1), control1: point(27.54, 9.5), control2: point(30.71, 10.72))
+      red.addLine(to: point(40.06, 6.25))
+      red.addCurve(to: point(24, 0), control1: point(35.9, 2.38), control2: point(30.47, 0))
+      red.addCurve(to: point(2.56, 13.22), control1: point(14.62, 0), control2: point(6.51, 5.38))
+      red.addLine(to: point(10.53, 19.41))
+      red.addCurve(to: point(24, 9.5), control1: point(12.43, 13.72), control2: point(17.74, 9.5))
+      context.fill(red, with: .color(Color(red: 234 / 255, green: 67 / 255, blue: 53 / 255)))
+
+      var yellow = Path()
+      yellow.move(to: point(10.53, 28.59))
+      yellow.addCurve(to: point(9.77, 24), control1: point(10.05, 27.14), control2: point(9.77, 25.6))
+      yellow.addCurve(to: point(10.53, 19.41), control1: point(9.77, 22.4), control2: point(10.04, 20.86))
+      yellow.addLine(to: point(2.56, 13.22))
+      yellow.addCurve(to: point(0, 24), control1: point(0.92, 16.46), control2: point(0, 20.12))
+      yellow.addCurve(to: point(2.56, 34.78), control1: point(0, 27.88), control2: point(0.92, 31.54))
+      context.fill(yellow, with: .color(Color(red: 251 / 255, green: 188 / 255, blue: 5 / 255)))
+
+      var green = Path()
+      green.move(to: point(24, 48))
+      green.addCurve(to: point(39.89, 42.2), control1: point(30.48, 48), control2: point(35.93, 45.87))
+      green.addLine(to: point(32.16, 36.2))
+      green.addCurve(to: point(24, 38.5), control1: point(30.01, 37.65), control2: point(27.24, 38.5))
+      green.addCurve(to: point(10.53, 28.59), control1: point(17.74, 38.5), control2: point(12.43, 34.28))
+      green.addLine(to: point(2.56, 34.78))
+      green.addCurve(to: point(24, 48), control1: point(6.51, 42.62), control2: point(14.62, 48))
+      context.fill(green, with: .color(Color(red: 52 / 255, green: 168 / 255, blue: 83 / 255)))
+
+      var blue = Path()
+      blue.move(to: point(46.98, 24.55))
+      blue.addCurve(to: point(46.6, 20), control1: point(46.98, 22.98), control2: point(46.83, 21.46))
+      blue.addLine(to: point(24, 20))
+      blue.addLine(to: point(24, 29.02))
+      blue.addLine(to: point(36.94, 29.02))
+      blue.addCurve(to: point(32.16, 36.2), control1: point(36.36, 31.98), control2: point(34.68, 34.5))
+      blue.addLine(to: point(39.89, 42.2))
+      blue.addCurve(to: point(46.98, 24.55), control1: point(44.4, 38.02), control2: point(46.98, 31.84))
+      context.fill(blue, with: .color(Color(red: 66 / 255, green: 133 / 255, blue: 244 / 255)))
+    }
+    .frame(width: 20, height: 20)
+    .accessibilityHidden(true)
   }
 }

@@ -233,6 +233,10 @@ function appCliEnv(app: MacDesktopApp, env: NodeJS.ProcessEnv): NodeJS.ProcessEn
     ADE_DESKTOP_APP_NAME: path.basename(app.appPath, ".app"),
     ADE_DISABLE_CLI_AUTO_INSTALL: "1",
     ELECTRON_RUN_AS_NODE: "1",
+    // This child registers the app's own service (an update's lifecycle step).
+    // A "do not manage a login service" hint inherited from the shell that
+    // launched the app must not turn that into a no-op.
+    ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "0",
     // The CLI's externals live in the app's asar, as the app's own `ade` wrapper sets them.
     NODE_PATH: packagedCliNodeModulePaths(app.cliPath, { platform: "darwin" }).join(path.delimiter),
     // Re-registering the service stops the brain that is running now, which

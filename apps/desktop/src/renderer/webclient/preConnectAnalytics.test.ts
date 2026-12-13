@@ -325,4 +325,49 @@ describe("preConnectAnalytics sign-up attribution", () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
+
+  it("attaches active replay $session_id to pre-connect events and clears it on opt-out or sign-out", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true as unknown as string);
+    vi.stubEnv("VITE_POSTHOG_PROJECT_TOKEN", TEST_POSTHOG_TOKEN);
+    const { localStorage } = installFakeBrowser(VALID_UA);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+
+    const mod = await import("./preConnectAnalytics");
+    mod.noteWebClientHumanInteraction();
+    // Queue event before replay starts, then start replay before flush fires -> flush backfills $session_id.
+    mod.captureWebClientOpened(null);
+    await Promise.resolve();
+    mod.setActiveWebReplaySessionId("0193c4f1-7a8b-7000-8000-0000000000aa");
+    expect(mod.getActiveWebReplaySessionId()).toBe("0193c4f1-7a8b-7000-8000-0000000000aa");
+    vi.advanceTimersByTime(2_500);
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const firstBatch = JSON.parse(String((fetchSpy.mock.calls[0]?.[1] as RequestInit).body)) as {
+      batch: Array<{ event: string; properties: Record<string, unknown> }>;
+    };
+    expect(firstBatch.batch[0]?.properties.$session_id).toBe("0193c4f1-7a8b-7000-8000-0000000000aa");
+
+    // Sign-out clears the active replay session id.
+    mod.resetWebClientAnalyticsIdentity();
+    expect(mod.getActiveWebReplaySessionId()).toBeNull();
+    mod.captureWebPreConnectStep("gate_viewed", null);
+    await Promise.resolve();
+    vi.advanceTimersByTime(2_500);
+    const secondBatch = JSON.parse(String((fetchSpy.mock.calls[1]?.[1] as RequestInit).body)) as {
+      batch: Array<{ event: string; properties: Record<string, unknown> }>;
+    };
+    expect(secondBatch.batch[0]?.properties).not.toHaveProperty("$session_id");
+
+    // Opt-out clears and prevents setting $session_id.
+    mod.setActiveWebReplaySessionId("0193c4f1-7a8b-7000-8000-0000000000bb");
+    expect(mod.getActiveWebReplaySessionId()).toBe("0193c4f1-7a8b-7000-8000-0000000000bb");
+    localStorage.setItem("ade:web-product-analytics-enabled", "false");
+    mod.notifyWebClientAnalyticsPreferenceChanged();
+    expect(mod.getActiveWebReplaySessionId()).toBeNull();
+
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
 });

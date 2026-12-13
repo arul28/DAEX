@@ -39,7 +39,7 @@ export class JsonRpcResponseError extends Error {
 }
 
 /** A request that got no reply in time; any other rejection is a reply. */
-class RpcRequestTimeoutError extends Error {}
+export class RpcRequestTimeoutError extends Error {}
 
 export class JsonRpcClient {
   private nextId = 1;

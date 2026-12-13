@@ -30,7 +30,10 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
  *   spawn) gets a row, appended after the transcript's rows;
  * - any child-chat row whose chat is waiting on the user says so;
  * - the pane's self-heal learns the state of children this chat's runtime has
- *   not loaded, so it does not close a row whose child is still working.
+ *   not loaded, so it does not close a row whose child is still working;
+ * - a chat in another lane that reports back to this one is a "managed" chat:
+ *   the pane lists all of them under Managing, whether or not the transcript
+ *   still names them. The Work list keeps them as their own rows.
  *
  * Titles and liveness are not read here: the pane's own props carry them.
  */
@@ -40,11 +43,15 @@ type ChildChat = { session: TerminalSessionSummary; phase: CanonicalSessionPhase
 type ChatChildRoster = {
   /** Filed subagents of this chat, in filing order. */
   filed: readonly ChildChat[];
-  /** Every child chat the pane can name, filed or named by a transcript row. */
+  /** Chats in another lane that report back to this chat, oldest first. */
+  managed: readonly ChildChat[];
+  /** Every child chat the pane can name: filed, managed, or named by a transcript row. */
   byId: ReadonlyMap<string, ChildChat>;
+  /** The children in `byId` whose lane is not this chat's lane. */
+  managedIds: ReadonlySet<string>;
 };
 
-const EMPTY_ROSTER: ChatChildRoster = { filed: [], byId: new Map() };
+const EMPTY_ROSTER: ChatChildRoster = { filed: [], managed: [], byId: new Map(), managedIds: new Set() };
 
 /**
  * The sessions of the machine this chat runs on: that machine's slice of the
@@ -80,37 +87,84 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
 
 /** Churn elsewhere on the machine must not rebuild this pane's rows. */
 function sameRoster(left: ChatChildRoster, right: ChatChildRoster): boolean {
-  if (left.filed.length !== right.filed.length || left.byId.size !== right.byId.size) return false;
+  if (
+    left.filed.length !== right.filed.length
+    || left.managed.length !== right.managed.length
+    || left.byId.size !== right.byId.size
+    || left.managedIds.size !== right.managedIds.size
+  ) return false;
   for (const [id, child] of right.byId) {
     if (!sameChildChat(left.byId.get(id), child)) return false;
   }
-  return right.filed.every((child, index) => left.filed[index]?.session.id === child.session.id);
+  for (const id of right.managedIds) {
+    if (!left.managedIds.has(id)) return false;
+  }
+  return right.filed.every((child, index) => left.filed[index]?.session.id === child.session.id)
+    && right.managed.every((child, index) => left.managed[index]?.session.id === child.session.id);
+}
+
+function compareStartedAt(left: TerminalSessionSummary, right: TerminalSessionSummary): number {
+  if (left.startedAt !== right.startedAt) return left.startedAt < right.startedAt ? -1 : 1;
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
 function buildChatChildRoster(
   sessions: readonly TerminalSessionSummary[] | null,
   parentId: string | null | undefined,
   namedChildIds: readonly string[],
+  parentLaneIdHint: string | null | undefined,
 ): ChatChildRoster {
-  if (!sessions?.length || !parentId) return EMPTY_ROSTER;
+  const id = parentId?.trim();
+  if (!sessions?.length || !id) return EMPTY_ROSTER;
   const nowMs = Date.now();
   const byId = new Map<string, ChildChat>();
-  const filed = filedSubagentsOf(sessions, parentId, nowMs).map((session) => {
+  const filed = filedSubagentsOf(sessions, id, nowMs).map((session) => {
     const child = { session, phase: spawnNestingPhase(session, nowMs) };
     byId.set(session.id, child);
     return child;
   });
+  // The host names the chat's lane. A CTO chat is in no session list, so the
+  // list cannot be the only source.
+  const parentLaneId = parentLaneIdHint?.trim()
+    || sessions.find((session) => session.id === id)?.laneId?.trim()
+    || null;
+  const inOtherLane = (session: TerminalSessionSummary): boolean => {
+    const laneId = session.laneId?.trim();
+    return Boolean(parentLaneId && laneId && laneId !== parentLaneId);
+  };
+  // Every chat in another lane that reports back here. The Work list does not
+  // file these under the parent, so without this list the pane would show only
+  // the ones the transcript still names.
+  const managed: ChildChat[] = [];
+  if (parentLaneId) {
+    const reporting = sessions.filter((session) => session.id !== id
+      && !session.archivedAt
+      && session.spawnKind === "subagent"
+      && session.orchestrationParentSessionId?.trim() === id
+      && inOtherLane(session)
+      && !byId.has(session.id));
+    for (const session of reporting.sort(compareStartedAt)) {
+      const child = { session, phase: spawnNestingPhase(session, nowMs) };
+      byId.set(session.id, child);
+      managed.push(child);
+    }
+  }
   // A `chat:<id>` row is only ever written into the chat that spawned that
   // child, so looking the id up among all the machine's sessions finds the same
   // chat the iOS mirror finds among this chat's children.
   if (namedChildIds.length > 0) {
     const sessionById = new Map(sessions.map((session) => [session.id, session] as const));
-    for (const id of namedChildIds) {
-      const session = sessionById.get(id);
-      if (session && !byId.has(id)) byId.set(id, { session, phase: spawnNestingPhase(session, nowMs) });
+    for (const namedId of namedChildIds) {
+      const session = sessionById.get(namedId);
+      if (session && !byId.has(namedId)) byId.set(namedId, { session, phase: spawnNestingPhase(session, nowMs) });
     }
   }
-  return byId.size === 0 ? EMPTY_ROSTER : { filed, byId };
+  if (byId.size === 0) return EMPTY_ROSTER;
+  const managedIds = new Set<string>();
+  for (const [childId, child] of byId) {
+    if (inOtherLane(child.session)) managedIds.add(childId);
+  }
+  return { filed, managed, byId, managedIds };
 }
 
 /** The chat status a child in this phase has, in the self-heal's terms. */
@@ -166,9 +220,11 @@ export function useChatChildRoster(
   parentId: string | null | undefined,
   snapshots: ChatSubagentSnapshot[],
   runtimeChildStatuses: ReadonlyMap<string, AgentChatSessionStatus> | undefined,
+  parentLaneId?: string | null,
 ): {
   snapshots: ChatSubagentSnapshot[];
   childById: ReadonlyMap<string, ChildChat>;
+  managedChildIds: ReadonlySet<string>;
   childStatuses: ReadonlyMap<string, AgentChatSessionStatus> | undefined;
 } {
   const sessions = useChatMachineSessions();
@@ -186,14 +242,14 @@ export function useChatChildRoster(
   );
   const roster = useStableIdentity(
     useMemo(
-      () => buildChatChildRoster(sessions, parentId, namedChildIds),
-      [sessions, parentId, namedChildIds],
+      () => buildChatChildRoster(sessions, parentId, namedChildIds, parentLaneId),
+      [sessions, parentId, namedChildIds, parentLaneId],
     ),
     sameRoster,
   );
   const withFiled = useMemo(() => {
     const covered = new Set(namedChildIds);
-    const missing = roster.filed.filter((child) => !covered.has(child.session.id));
+    const missing = [...roster.filed, ...roster.managed].filter((child) => !covered.has(child.session.id));
     const rows = missing.length === 0 ? snapshots : [...snapshots, ...missing.map(filedSubagentRow)];
     // Only children that report back are this chat's subagents. A chat that
     // does not report back is a normal chat, listed in Work, not here.
@@ -209,7 +265,7 @@ export function useChatChildRoster(
     }
     return merged ?? runtimeChildStatuses;
   }, [roster, runtimeChildStatuses]);
-  return { snapshots: withFiled, childById: roster.byId, childStatuses };
+  return { snapshots: withFiled, childById: roster.byId, managedChildIds: roster.managedIds, childStatuses };
 }
 
 /**
@@ -223,11 +279,18 @@ export function useChatSubagentRows(
   snapshots: ChatSubagentSnapshot[],
   runtimeChildStatuses: ReadonlyMap<string, AgentChatSessionStatus> | undefined,
   runtimeAlive: boolean | undefined,
-): { rows: ChatSubagentSnapshot[]; childById: ReadonlyMap<string, ChildChat> } {
-  const { snapshots: withRoster, childById, childStatuses } = useChatChildRoster(
+  parentLaneId?: string | null,
+): {
+  rows: ChatSubagentSnapshot[];
+  childById: ReadonlyMap<string, ChildChat>;
+  /** Rows of these child chats belong under Managing, not Subagents. */
+  managedChildIds: ReadonlySet<string>;
+} {
+  const { snapshots: withRoster, childById, managedChildIds, childStatuses } = useChatChildRoster(
     parentId,
     snapshots,
     runtimeChildStatuses,
+    parentLaneId,
   );
   const rows = useMemo(
     () => settleChildRowsLikeCards(
@@ -237,7 +300,7 @@ export function useChatSubagentRows(
     ),
     [withRoster, runtimeAlive, childStatuses, childById],
   );
-  return { rows, childById };
+  return { rows, childById, managedChildIds };
 }
 
 /** How many of those rows are running now: the toolbar badge's number. */

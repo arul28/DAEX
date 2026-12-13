@@ -56,8 +56,9 @@ function createEnv(): { env: PasswordsEnv; raw: InstanceType<typeof DatabaseSync
   const db = {
     prepare,
     async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      for (const statement of statements) await statement.run();
-      return [];
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
     },
   } as unknown as D1Database;
   // The real key service, reached the way the service binding reaches it.
@@ -142,5 +143,80 @@ describe("passwords relay routes", () => {
     expect(late.body.results.map((r: { status: string }) => r.status)).toEqual(["stale_key", "ok"]);
     const after = await call(env, "user_a", "GET", "passwords/items");
     expect(after.body.items.map((r: { id: string }) => r.id).sort()).toEqual(["item_00000001", "item_00000003"]);
+  });
+
+  it("serializes concurrent resets to strictly increasing epochs and matches the winning DEK", async () => {
+    const { env } = createEnv();
+    await call(env, "user_a", "POST", "passwords/key", releaseBody);
+    const [resetA, resetB] = await Promise.all([
+      call(env, "user_a", "POST", "passwords/reset", { deviceId: "dev-a", machineKind: "desktop", confirm: "reset" }),
+      call(env, "user_a", "POST", "passwords/reset", { deviceId: "dev-b", machineKind: "phone", confirm: "reset" }),
+    ]);
+    expect(resetA.status).toBe(200);
+    expect(resetB.status).toBe(200);
+    const finalKey = await call(env, "user_a", "POST", "passwords/key", releaseBody);
+    expect(finalKey.body.epoch).toBe(3);
+    // Neither caller can hold a wrong DEK labeled with the winning epoch.
+    if (resetA.body.epoch === finalKey.body.epoch) expect(resetA.body.dek).toBe(finalKey.body.dek);
+    if (resetB.body.epoch === finalKey.body.epoch) expect(resetB.body.dek).toBe(finalKey.body.dek);
+    expect(resetA.body.epoch === resetB.body.epoch ? resetA.body.dek === resetB.body.dek : true).toBe(true);
+  });
+
+  it("enforces the 5,000-item live cap while allowing updates and delete-and-add batches at the cap", async () => {
+    const { env, raw } = createEnv();
+    raw.exec("begin");
+    const insert = raw.prepare(
+      "insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted) values (?, ?, ?, ?, ?, 0)",
+    );
+    for (let i = 0; i < 5_000; i += 1) {
+      insert.run("user_a" as never, `seed_${String(i).padStart(4, "0")}` as never, "ct" as never, "2026-01-01T00:00:00.000Z" as never, "dev-1" as never);
+    }
+    raw.exec("commit");
+
+    // Adding a 5,001st live item fails with 429.
+    const overCap = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [{ id: "overflow_0001", ciphertext: "ct-new", ifRevision: "absent" }],
+    });
+    expect(overCap.status).toBe(429);
+    expect(overCap.body.code).toBe("password_limit_reached");
+
+    // Updating an existing live item at the cap succeeds.
+    const updateAtCap = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [{ id: "seed_0000", ciphertext: "ct-updated" }],
+    });
+    expect(updateAtCap.status).toBe(200);
+    expect(updateAtCap.body.results).toEqual([expect.objectContaining({ id: "seed_0000", status: "ok" })]);
+
+    // A single delete-and-add batch (even with the add listed before the delete) succeeds at the cap.
+    const rotate = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [
+        { id: "rotated_0001", ciphertext: "ct-rotated", ifRevision: "absent" },
+        { id: "seed_0000", deleted: true },
+      ],
+    });
+    expect(rotate.status).toBe(200);
+    expect(rotate.body.results).toEqual([
+      expect.objectContaining({ id: "rotated_0001", status: "ok" }),
+      expect.objectContaining({ id: "seed_0000", status: "ok" }),
+    ]);
+
+    // If a delete in a delete-and-add batch fails its `ifRevision` check at the
+    // cap, report `stale` only for the delete and omit the cap-refused insert
+    // (with `limitReached: true`) so clients keep the new password queued instead
+    // of dropping it as `stale`.
+    const staleRotate = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [
+        { id: "queued_0001", ciphertext: "ct-queued", ifRevision: "absent" },
+        { id: "seed_0001", deleted: true, ifRevision: "1999-01-01T00:00:00.000Z" },
+      ],
+    });
+    expect(staleRotate.status).toBe(200);
+    expect(staleRotate.body.limitReached).toBe(true);
+    expect(staleRotate.body.results).toEqual([
+      expect.objectContaining({ id: "seed_0001", status: "stale" }),
+    ]);
+
+    const liveCount = (raw.prepare("select count(*) as n from password_items where user_id = ? and deleted = 0").get("user_a" as never) as { n: number }).n;
+    expect(liveCount).toBe(5_000);
   });
 });

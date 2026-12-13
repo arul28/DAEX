@@ -67,6 +67,14 @@ final class MachineConnection {
     didSet { commandDescriptorsByAction = syncCommandDescriptorIndex(commandDescriptors) }
   }
   private var commandDescriptorsByAction: [String: SyncRemoteCommandDescriptor] = [:]
+  /// Last `commandRouting.actionsDigest` received from this host, sent on
+  /// reconnect hellos so unchanged descriptor lists return `actionsUnchanged`.
+  private var commandRoutingDigest: String?
+  /// Optional project id this phone is currently viewing on this machine;
+  /// while set, steady-state `roster_delta` frames suppress preview churn for other projects.
+  private var rosterFocusProjectId: String?
+  /// True when the connected host advertised `features.rosterFocusV1`.
+  private var supportsRosterFocus = false
   /// Host display name from the last hello.
   private(set) var hostName: String?
   /// The machine's ADE version from the last hello (`brain.appVersion`). Nil
@@ -78,6 +86,9 @@ final class MachineConnection {
   /// kept after the link drops so the restart reads "Updating…". Replaced by
   /// every hello and `host_health` frame.
   private(set) var hostLiveUpdating: SyncHostLiveUpdating?
+  /// Going-away notice announced over `host_health.goingAway` (sleep, quit,
+  /// drain, or cloud rest). Replaced by every hello and `host_health` frame.
+  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway?
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
@@ -310,30 +321,59 @@ final class MachineConnection {
       }
       if phase != .live { setPhase(.connecting) }
       let dialGeneration = generation
+      let fleet = syncService.machineFleet
+      let dialSlotToken = await fleet?.acquireCellularDialSlot(for: machineKey)
+      guard generation == dialGeneration, !Task.isCancelled else {
+        if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
+        return
+      }
       do {
-        let result = try await syncService.dialFleetConnection(
-          profile: profile,
-          token: token,
-          isCurrent: { [weak self] in
-            guard let self, let service = self.syncService else { return false }
-            return self.generation == dialGeneration && self.mayDial(service)
-          }
-        )
+        let dialedFocusProjectId = rosterFocusProjectId
+        let pipelinedRoster: [[String: Any]] = [[
+          "type": "roster_subscribe",
+          "payload": rosterSubscribePayload(),
+        ]]
+        let result: SyncFleetDialResult
+        do {
+          result = try await syncService.dialFleetConnection(
+            profile: profile,
+            token: token,
+            commandRoutingDigest: commandDescriptors.isEmpty ? nil : commandRoutingDigest,
+            pipelined: pipelinedRoster,
+            isCurrent: { [weak self] in
+              guard let self, let service = self.syncService else { return false }
+              return self.generation == dialGeneration && self.mayDial(service)
+            }
+          )
+        } catch {
+          if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
+          throw error
+        }
+        if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
         guard generation == dialGeneration, !Task.isCancelled else {
           result.task.cancel(with: .goingAway, reason: nil)
           return
         }
-        guard attach(result) else {
-          // Old host: closes at once and does not retry until the app restarts
-          // the fleet (a machine update changes its hello).
-          runTask = nil
-          return
+        if let goingAway = parseSyncHostLiveGoingAway(result.helloPayload["hostHealth"]),
+           goingAway.reason == .sleep || goingAway.reason == .cloudRest {
+          // Host already announced sleep/cloud rest on handshake: drop the socket
+          // immediately and fall through to backoff retry instead of holding a dying link.
+          hostLiveGoingAway = goingAway
+          result.task.cancel(with: .goingAway, reason: nil)
+          setPhase(.offline(message: nil))
+        } else {
+          guard attach(result, dialedFocusProjectId: dialedFocusProjectId) else {
+            // Old host: closes at once and does not retry until the app restarts
+            // the fleet (a machine update changes its hello).
+            runTask = nil
+            return
+          }
+          consecutiveFailures = 0
+          await receiveLoop(for: result.task, generation: dialGeneration)
+          guard generation == dialGeneration, !Task.isCancelled else { return }
+          closeSocket(reason: "Connection closed.")
+          setPhase(.offline(message: nil))
         }
-        consecutiveFailures = 0
-        await receiveLoop(for: result.task, generation: dialGeneration)
-        guard generation == dialGeneration, !Task.isCancelled else { return }
-        closeSocket(reason: "Connection closed.")
-        setPhase(.offline(message: nil))
       } catch is CancellationError {
         guard generation == dialGeneration, !Task.isCancelled else { return }
       } catch let requirement as SyncRelayAuthorizationRequirement {
@@ -368,7 +408,7 @@ final class MachineConnection {
   }
 
   /// Apply `hello_ok`. Returns false when the host cannot serve a roster peer.
-  private func attach(_ result: SyncFleetDialResult) -> Bool {
+  private func attach(_ result: SyncFleetDialResult, dialedFocusProjectId: String?) -> Bool {
     let payload = result.helloPayload
     let negotiation = SyncHelloNegotiation(helloPayload: payload)
     let features = negotiation.features
@@ -387,6 +427,7 @@ final class MachineConnection {
     supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
     supportsProjectIcon = featureEnabled("projectIcon", "project_icon")
     supportsRosterTerminal = featureEnabled("rosterTerminal", "roster_terminal")
+    supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
     applyTerminalInputAckFeature(
       enabled: featureEnabled("terminalInputAck", "terminal_input_ack"),
       config: features?["terminalInputAck"] as? [String: Any]
@@ -395,14 +436,13 @@ final class MachineConnection {
     maxFrameBytes = negotiation.chunkedMaxFrameBytes ?? syncDefaultMaxFrameBytes
     compressionCodec = negotiation.deflateThresholdBytes != nil ? .deflate : nil
     compressionThresholdBytes = negotiation.deflateThresholdBytes ?? syncApplicationCompressionThresholdBytes
-    if let routing = features?["commandRouting"] as? [String: Any],
-       let actions = routing["actions"],
-       let data = try? JSONSerialization.data(withJSONObject: actions),
-       let descriptors = try? JSONDecoder().decode([SyncRemoteCommandDescriptor].self, from: data) {
-      commandDescriptors = descriptors
-    } else {
-      commandDescriptors = []
-    }
+    let decodedCommandRouting = syncDecodeCommandRoutingFeature(
+      features?["commandRouting"] as? [String: Any],
+      cachedDescriptors: commandDescriptors,
+      cachedDigest: commandRoutingDigest
+    )
+    commandDescriptors = decodedCommandRouting.descriptors
+    commandRoutingDigest = decodedCommandRouting.digest
     if let brain = payload["brain"] as? [String: Any],
        let name = nonEmptyTrimmed(brain["deviceName"] as? String) {
       hostName = name
@@ -412,6 +452,7 @@ final class MachineConnection {
     hostAppVersion = nonEmptyTrimmed((payload["brain"] as? [String: Any])?["appVersion"] as? String)
     hostUpdateFacts = HostUpdateFacts.fromHello(payload["brain"] as? [String: Any], now: Date())
     hostLiveUpdating = parseSyncHostLiveUpdating(payload["hostHealth"])
+    hostLiveGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
@@ -424,7 +465,10 @@ final class MachineConnection {
       intervalNanoseconds: syncClientHeartbeatIntervalNanoseconds(serverIntervalMs: payload["heartbeatIntervalMs"]),
       generation: generation
     )
-    subscribeRoster()
+    let pipelinedAccepted = ((features?["pipelinedHello"] as? [String: Any])?["accepted"] as? NSNumber)?.intValue ?? 0
+    if pipelinedAccepted < 1 || (supportsRosterFocus && rosterFocusProjectId != dialedFocusProjectId) {
+      subscribeRoster()
+    }
     restoreChatSubscriptions()
     restoreTerminalSubscriptions()
     // Over the relay the host closes this socket when the account proof in
@@ -645,10 +689,28 @@ final class MachineConnection {
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
     case "host_health":
-      // The machine announces an install in the last frame before its app stops.
+      // The machine announces an install or an intentional sleep/stop in the
+      // last frame before it stops.
+      var changed = false
       let updating = parseSyncHostLiveUpdating(payload)
       if updating != hostLiveUpdating {
         hostLiveUpdating = updating
+        changed = true
+      }
+      if (payload as? [String: Any])?["goingAway"] != nil || hostLiveGoingAway != nil {
+        let goingAway = parseSyncHostLiveGoingAway(payload)
+        if goingAway != hostLiveGoingAway {
+          hostLiveGoingAway = goingAway
+          changed = true
+        }
+        if goingAway != nil {
+          // Host announced sleep, cloud rest, quit, or drain: drop the dying
+          // socket immediately so pending reads fail fast while the run loop's
+          // backoff + wake triggers handle clean recovery.
+          socket?.cancel(with: .goingAway, reason: nil)
+        }
+      }
+      if changed {
         onChange?()
       }
     default:
@@ -700,7 +762,14 @@ final class MachineConnection {
     lateWriteMachineName: String? = nil
   ) async throws -> Any {
     guard socket != nil, phase == .live else {
-      throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage])
+      throw NSError(
+        domain: "ADE",
+        code: 14,
+        userInfo: [
+          NSLocalizedDescriptionKey: machineConnectionUnreachableMessage,
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     let lateWrite = lateWriteAction.map { LateWriteWaiter(action: $0, machineName: lateWriteMachineName) }
     return try await withCheckedThrowingContinuation { continuation in
@@ -735,8 +804,16 @@ final class MachineConnection {
     } else {
       resolve(requestId: requestId, result: .failure(SyncRequestTimeout.error(message: timeoutMessage)))
     }
-    // No answer may mean a dead link that reads live (`probeLink`).
-    probeLink(trigger: "request_timeout")
+    // No answer may mean a dead link that reads live, but only probe if the
+    // socket has actually been silent; a slow/busy cellular link still carrying
+    // frames should not tear itself down because one heavy command timed out.
+    if syncRequestTimeoutRecoveryAction(
+      disconnectOnTimeout: true,
+      now: ProcessInfo.processInfo.systemUptime,
+      lastInboundMessageAt: lastInboundUptime > 0 ? lastInboundUptime : nil
+    ) == .probeTransport {
+      probeLink(trigger: "request_timeout")
+    }
   }
 
   private func recordLateWriteWaiter(requestId: String, waiter: LateWriteWaiter) {
@@ -787,7 +864,7 @@ final class MachineConnection {
         return
       }
       machineConnectionLog.notice("late_write_result_succeeded action=\(waiter.action, privacy: .public)")
-      requestRosterSnapshot()
+      requestRosterDeltaOrSnapshot()
     case .failure(let error):
       let message = SyncUserFacingError.message(for: error)
       machineConnectionLog.notice(
@@ -982,11 +1059,12 @@ final class MachineConnection {
         },
         perform: { [weak self] attempt in
           guard let self else { throw CancellationError() }
+          let timeoutNanoseconds = self.syncService?.relayReauthorizationTimeoutNanoseconds ?? 10_000_000_000
           let raw = try await self.request(
             type: "relay_reauthorize",
             payload: attempt.payload,
             requestId: attempt.requestId,
-            timeoutNanoseconds: 6_000_000_000,
+            timeoutNanoseconds: timeoutNanoseconds,
             timeoutMessage: "Relay authorization refresh timed out."
           )
           return try syncRelayReauthorizationLease(from: raw)
@@ -1010,10 +1088,33 @@ final class MachineConnection {
 
   // MARK: - Roster
 
-  private func subscribeRoster() {
+  private func rosterSubscribePayload(includeSinceSeq: Bool = true) -> [String: Any] {
     var payload: [String: Any] = [:]
-    if let rosterSeq { payload["sinceSeq"] = rosterSeq }
-    send(type: "roster_subscribe", requestId: nil, payload: payload)
+    if includeSinceSeq, let rosterSeq { payload["sinceSeq"] = rosterSeq }
+    if let rosterFocusProjectId {
+      payload["focusProjectId"] = rosterFocusProjectId
+    }
+    return payload
+  }
+
+  private func subscribeRoster() {
+    send(type: "roster_subscribe", requestId: nil, payload: rosterSubscribePayload(includeSinceSeq: true))
+  }
+
+  /// Scope steady-state `roster_delta` updates to one project while the user is
+  /// inside it, or pass `nil` on the Hub to catch up every project in one delta.
+  func setRosterFocusProjectId(_ projectId: String?) {
+    let normalized = nonEmptyTrimmed(projectId)
+    guard normalized != rosterFocusProjectId else { return }
+    rosterFocusProjectId = normalized
+    guard isLive, supportsRosterFocus else { return }
+    subscribeRoster()
+  }
+
+  /// Prefer a delta against the current seq when live; falls back to full snapshot if no seq.
+  func requestRosterDeltaOrSnapshot() {
+    guard isLive else { return }
+    subscribeRoster()
   }
 
   /// Load older chats of a project (`roster_chats_request`): the next page,
@@ -1083,7 +1184,7 @@ final class MachineConnection {
   func requestRosterSnapshot() {
     guard isLive else { return }
     rosterSeq = nil
-    send(type: "roster_subscribe", requestId: nil, payload: [:])
+    send(type: "roster_subscribe", requestId: nil, payload: rosterSubscribePayload(includeSinceSeq: false))
   }
 
   private func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {

@@ -1,8 +1,11 @@
+import { accountRepoScopeKey } from "./accountSettingsScope";
+import { isHostedRepositoryOrigin } from "./crossMachineHandoff";
 import { parseGithubRemoteUrl } from "./githubRemote";
 
 export type SyncMobileProjectRepositoryIdentity = {
   repoOwner: string | null;
   repoName: string | null;
+  repoScopeKey?: string;
 };
 
 /**
@@ -17,7 +20,11 @@ export function mobileProjectRepositoryIdentityFromGitOrigin(
   gitOriginUrl: string | null | undefined,
 ): SyncMobileProjectRepositoryIdentity {
   const repo = parseGithubRemoteUrl(gitOriginUrl);
+  // Release settings also support GitLab and other hosted origins. Keep
+  // these separate from the GitHub-only deep-link coordinates above.
+  const scope = repo ? null : accountRepoScopeKey(gitOriginUrl);
   return {
+    ...(scope && isHostedRepositoryOrigin(scope.slice("repo:".length)) ? { repoScopeKey: scope } : {}),
     repoOwner: repo?.owner ?? null,
     repoName: repo?.repo ?? null,
   };

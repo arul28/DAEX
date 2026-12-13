@@ -173,6 +173,7 @@ export const IPC = {
   analyticsGetEligibleSurvey: "ade.analytics.getEligibleSurvey",
   analyticsSurveyEvent: "ade.analytics.surveyEvent",
   analyticsGetReplayConfig: "ade.analytics.getReplayConfig",
+  analyticsSetReplaySessionId: "ade.analytics.setReplaySessionId",
   projectOpenRepo: "ade.project.openRepo",
   projectChooseDirectory: "ade.project.chooseDirectory",
   projectBrowseDirectories: "ade.project.browseDirectories",
@@ -1007,6 +1008,7 @@ export const IPC = {
   filesOpenExternalPath: "ade.files.openExternalPath",
   filesReadFile: "ade.files.readFile",
   filesReadFileRange: "ade.files.readFileRange",
+  filesReadHarnessArtifact: "ade.files.readHarnessArtifact",
   filesGitBlame: "ade.files.gitBlame",
   filesWriteText: "ade.files.writeText",
   filesWatchChanges: "ade.files.watchChanges",
@@ -1482,6 +1484,12 @@ export const IPC = {
    * person-only writes; it never exposes `resolveForFill` or a value.
    */
   passwordsCall: "ade.passwords.call",
+  /**
+   * Settings › Integrations › App Store Connect on this computer's brain, with
+   * no project bound: `{ action, args }` through the brain's
+   * `appStoreConnect.call`. The status never carries the key.
+   */
+  appStoreConnectCall: "ade.appStoreConnect.call",
   /** Settings › Passwords & Secrets: Reveal / Copy after Touch ID or Windows Hello, on this computer. */
   passwordsReveal: "ade.passwords.reveal",
   /**

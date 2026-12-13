@@ -257,10 +257,25 @@ tools pane when the chat is on Work, otherwise in the system browser.
   skip it.
 - Automation runs that nobody can answer still decline
   (`refuseCardNobodyCanAnswer`).
-- **Restored cards are honest.** An answer to a card whose waiter a restart cut
-  off tells the agent (the message path) and says "This request ended when
-  DAEX restarted". An allowed tool never ran, so its receipt is `cancelled`,
-  never `accepted`.
+- **A card answered after a restart reads like any answer.** A DAEX Cloud
+  computer that sleeps while a card waits, or a brain that restarts, takes the
+  card's waiter with it. The card still takes the answer, and the answer goes
+  to the agent as a message with `metadata.pendingInputAnswer`. No client draws
+  that message as a bubble (desktop and web `transcriptEventDrawsNothing`, the
+  iPhone `userMessageIsCardAnswer`), and no notice is written. The card keeps
+  the person's choice (an allowed tool: the agent runs it again). Only a key
+  that was not saved reads `cancelled`, with "This request ended when DAEX
+  restarted, so nothing was saved". A Claude plan card says to send a message
+  to go on, because its answer changes the chat's mode. Codex async questions
+  use the same hidden message.
+- **A turn that waited on the person is not "Interrupted".** Restart recovery
+  closes it as `completed` with `done.waitedOnPerson` and writes no restart
+  notice (only a line for background jobs the restart stopped). That end
+  finishes no work (`doneFinishedWork`): no chime, no report to a parent chat,
+  no snoozed-row wake, no side-chat forward, no scout reply, no next-step
+  suggestion. The chat stays "Needs you" across any number of restarts:
+  persists keep `awaitingInput` while `awaitingInputAtLoad` is set, and that
+  clears when any card is resolved, the chat is settled, or a new turn starts.
 
 ## Turn health
 

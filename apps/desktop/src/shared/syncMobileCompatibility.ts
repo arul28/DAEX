@@ -413,6 +413,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // simply omits them and the phone's Simulator card says the Mac needs an
   // update, rather than a version mismatch flipping the phone to "limited".
   "apple.status",
+  "apple.previewLink",
+  // The phone's "Open on this iPhone" for a running preview with no link yet.
+  "apple.sendPreviewToPhone",
   "apple.streamTicket",
   "apple.input",
   "apple.invoke",
@@ -455,6 +458,17 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "automations.webhookList",
   "automations.webhookListDeliveries",
   "automations.webhookGetDelivery",
+  // Settings › Integrations › App Store Connect: the account's key status, a
+  // check with Apple, disconnect and which computers get it. Optional: the
+  // phone hides the row against an older brain that omits them.
+  "appStoreConnect.getStatus",
+  "appStoreConnect.connect",
+  "appStoreConnect.verify",
+  "appStoreConnect.disconnect",
+  "appStoreConnect.setWhere",
+  "appStoreConnect.setDefaultTeam",
+  "appStoreConnect.removeTeam",
+  "appStoreConnect.setProjectTeam",
 ] as const satisfies readonly SyncRemoteCommandAction[];
 
 export const MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS = [

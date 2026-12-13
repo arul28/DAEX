@@ -172,6 +172,14 @@ enum PrFlatPreviewData {
 extension PrFlatPreviewData {
   /// The open, bot-heavy PR as the Duo's column sees it: one failing and one
   /// running check, two open threads, reviewers, labels and an assignee.
+  /// The words a brain whose GitHub quota is spent until 3:45 PM gives.
+  static var rateLimitNotice: String {
+    let until = Calendar.current.date(bySettingHour: 15, minute: 45, second: 0, of: Date().addingTimeInterval(86_400)) ?? Date()
+    return githubRateLimitNoticeText(
+      SettingsGitHubBudget(pausedUntil: nil, failureKind: "rate_limited", retryAt: ISO8601DateFormatter().string(from: until))
+    ) ?? ""
+  }
+
   static func duoModel(state: String = "open", conversation: Bool = false) -> PrDuoDetailModel {
     let pr = pr(state: state)
     var snapshot = snapshot()
@@ -267,6 +275,7 @@ extension PrDuoDetailActions {
 
 /// `-adePreviewScreen prs-list`: the Merged tab with date groups.
 struct PrsListPreviewHost: View {
+  var rateLimitNotice: String? = nil
   @State private var category = PrGitHubCategory.merged
   @State private var search = ""
   @StateObject private var drawer = ActivityDrawerModel()
@@ -274,6 +283,12 @@ struct PrsListPreviewHost: View {
   var body: some View {
     NavigationStack {
       List {
+        if let rateLimitNotice {
+          Section {
+            ADEFlatInlineNotice(message: rateLimitNotice)
+              .adeFlatRow(separator: .hidden)
+          }
+        }
         let groups = prListPeriodGroups(PrFlatPreviewData.mergedItems)
         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
           Section {
@@ -338,12 +353,21 @@ struct PrDetailPreviewHost: View {
   @State var tab: PrDetailTab
   var state = "merged"
   var conversation = false
+  var rateLimitNotice: String? = nil
   @State private var method: PrMergeMethodOption = .squash
+
+  private var model: PrDuoDetailModel {
+    var model = PrFlatPreviewData.duoModel(state: state, conversation: conversation)
+    if let rateLimitNotice {
+      model.notices.append(PrDuoNotice(id: "github-rate-limited", message: rateLimitNotice, isError: false))
+    }
+    return model
+  }
 
   var body: some View {
     NavigationStack {
       PrDuoDetail(
-        model: PrFlatPreviewData.duoModel(state: state, conversation: conversation),
+        model: model,
         actions: .inert,
         tab: $tab,
         mergeMethod: $method,

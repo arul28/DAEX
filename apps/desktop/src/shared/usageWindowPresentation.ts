@@ -22,6 +22,11 @@ export type UsageWindowLabelInput = {
    */
   windowType: UsageWindowType | (string & {});
   windowDurationMs?: number | null;
+  /**
+   * A provider-split bucket's full name (Antigravity's "Weekly · Gemini").
+   * Takes the window's own name when present.
+   */
+  label?: string | null;
 };
 
 /** The window fields that decide its fill. Satisfied by `UsageWindow`. */
@@ -47,6 +52,10 @@ export function computeResetsInMs(resetsAt: string, nowMs: number): number {
 
 /** "5-hour" / "Weekly" / "90-min" — the window, named once for every client. */
 export function windowLabel(window: UsageWindowLabelInput): string {
+  // A provider-split bucket names itself in full ("Weekly · Gemini"); its
+  // bare type would collide with the other bucket of the same type.
+  const explicit = window.label?.trim();
+  if (explicit) return explicit;
   if (window.windowType === "five_hour" && window.windowDurationMs && window.windowDurationMs > 0) {
     const minutes = Math.round(window.windowDurationMs / 60_000);
     if (minutes < 60) return `${minutes}-min`;

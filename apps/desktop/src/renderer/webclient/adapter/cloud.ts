@@ -1,4 +1,4 @@
-import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl } from "../../../shared/adeCloud";
+import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl, readCloudInviteRedeemResult, readCloudInviteRefusalReason, type CloudInviteRedeemOutcome } from "../../../shared/adeCloud";
 import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -565,6 +565,23 @@ export function createWebCloudNamespace(
         forwardSignalToSentry("web.cloud_computer_status_failed", { code: error instanceof CloudApiError ? error.code : null }, "cloud_computer_status_failed", "info");
         return null;
       }
+    },
+    // Enter a friend's invite: an account call, so the web app needs no computer for it (the desktop's `redeemInvite`).
+    redeemInvite: async (code: string): Promise<CloudInviteRedeemOutcome> => {
+      const api = webAccountCloudApi(accountClient);
+      if (!api) throw new Error("Sign in to enter an invite.");
+      let answer: unknown;
+      try {
+        answer = await api.redeemInvite(code);
+      } catch (error) {
+        const reason = error instanceof CloudApiError && error.code === "invite_refused" ? readCloudInviteRefusalReason(error.reason) : null;
+        if (!reason || !(error instanceof CloudApiError)) throw error;
+        return { ok: false, reason, message: error.message };
+      }
+      // The desktop's check (`cloudServerProvider.redeemInvite`): an answer that isn't an accept is no answer.
+      const result = readCloudInviteRedeemResult(answer);
+      if (!result) throw new Error("The account server sent an answer this app can't read.");
+      return { ok: true, rewarded: result.rewarded, referral: result.referral };
     },
     // The account server runs the code on that computer; no machine connection needed.
     sendLaunchSignInCode: async ({ instanceId, jobId, code }) => {

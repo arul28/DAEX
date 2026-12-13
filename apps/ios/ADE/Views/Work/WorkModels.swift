@@ -1058,6 +1058,28 @@ func providerSupportsLiveRedirect(_ provider: String) -> Bool {
   ctoLiveRedirectProviders.contains(providerFamilyKey(provider))
 }
 
+/// The runtime a catalog entry runs on, as the host launches it. An OpenCode
+/// route of a Claude model runs on OpenCode, while its `provider` (its logo)
+/// says Claude: the CTO's pickers filter, save and pick accounts by this.
+func ctoRuntimeProvider(for option: WorkModelOption) -> String {
+  ctoRuntimeProvider(modelId: option.id, provider: option.provider)
+}
+
+/// The runtime a picker reported for its pick (`onSelect`), else the entry's own.
+func ctoRuntimeProvider(for option: WorkModelOption, picked runtime: String?) -> String {
+  nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option)
+}
+
+/// Whether the CTO can run on a catalog entry: its runtime takes a message mid-turn.
+func ctoCanRunOn(_ option: WorkModelOption) -> Bool {
+  providerSupportsLiveRedirect(ctoRuntimeProvider(for: option))
+}
+
+/// `ctoRuntimeProvider(for:)` for a saved pick (its id can be missing on an older one).
+func ctoRuntimeProvider(modelId: String?, provider: String) -> String {
+  workResolveCliProvider(for: modelId ?? "", provider: provider) ?? providerFamilyKey(provider)
+}
+
 /// Hand mirror of desktop `chatStopModes.ts`. iOS cannot import the TS table,
 /// so the two stay in step by this struct plus `testWorkChatStopCapabilityMirrorsDesktopStopMatrix`.
 struct WorkChatStopCapability: Equatable {
@@ -1882,6 +1904,10 @@ struct WorkTurnEndMarker: Hashable {
   /// The turn folded: its tool and file counts moved up to the fold row, so
   /// the line keeps only time, usage, proof and sources. Set by presentation.
   var workSummaryInFold: Bool = false
+  /// The turn shows a restart-interrupted notice, which already says why it
+  /// stopped: the line goes quiet (desktop `DoneFooter`'s `failureShown`).
+  /// Set by presentation.
+  var restartNotice: Bool = false
 }
 
 struct WorkBackgroundJobModel: Identifiable, Hashable {
@@ -1928,11 +1954,17 @@ struct WorkTurnFoldModel: Identifiable, Hashable {
   var sourceCount: Int = 0
   /// The proof the turn filed (the same records its turn-end line counts).
   var proofArtifactIds: [String] = []
+  /// The turn shows a restart-interrupted notice: the head says the counts
+  /// instead of repeating "Stopped after …" (desktop `TurnFold.restartNotice`).
+  var restartNotice: Bool = false
 
   /// `Worked for 4m 12s`, or `Stopped after …` for an interrupted turn
   /// (desktop `formatTurnFoldHead`).
   var head: String {
-    if status == "interrupted" { return durationLabel.map { "Stopped after \($0)" } ?? "Stopped" }
+    if status == "interrupted" {
+      if restartNotice { return "" }
+      return durationLabel.map { "Stopped after \($0)" } ?? "Stopped"
+    }
     return durationLabel.map { "Worked for \($0)" } ?? "Worked"
   }
 
@@ -1942,14 +1974,16 @@ struct WorkTurnFoldModel: Identifiable, Hashable {
     return failedJobCount > 0 ? "\(base) (\(failedJobCount) failed)" : base
   }
 
-  /// Desktop `formatTurnFoldLabel`: zero counts are omitted.
+  /// Desktop `formatTurnFoldLabel`: zero counts are omitted. A suppressed head
+  /// with no count to carry the line still names the interruption.
   var label: String {
-    var parts = [head]
+    var parts = head.isEmpty ? [] : [head]
     if toolCount > 0 { parts.append(workPluralCount(toolCount, "tool")) }
     if fileCount > 0 { parts.append(workPluralCount(fileCount, "file")) }
     if subagentCount > 0 { parts.append(workPluralCount(subagentCount, "subagent")) }
     if jobCount > 0 { parts.append(jobLabel) }
     if sourceCount > 0 { parts.append(workPluralCount(sourceCount, "source")) }
+    if parts.isEmpty { parts.append("Interrupted") }
     return parts.joined(separator: " · ")
   }
 }
@@ -2788,6 +2822,9 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.
   var userMessageIsRestartResume = false
+  /// The person's answer to a card, sent as a message
+  /// (`metadata.pendingInputAnswer`). Never a bubble: the card shows it.
+  var userMessageIsCardAnswer = false
   /// A scheduled wake's row line (`AgentChatEventEnvelope.userMessageScheduledWakeLine`).
   var userMessageScheduledWakeLine: String? = nil
   /// The send id of the send that wrote this user message

@@ -91,6 +91,8 @@ export const PROPERTIES = Object.freeze({
   ACTION: "action",
   OUTCOME: "outcome",
   APP_VERSION: "app_version",
+  SHELL_VERSION: "shell_version",
+  LAYER_APPLIED: "layer_applied",
   RUNTIME_MODE: "runtime_mode",
   PROVIDER: "provider",
   MODEL_FAMILY: "model_family",
@@ -1125,6 +1127,17 @@ export const dashboardSpec = Object.freeze({
           trends({
             series: [eventNode(EVENTS.UPDATE_PROMPTED, "Update decisions")],
             breakdown: PROPERTIES.USER_ACTION,
+            interval: "day",
+            dateFrom: "-30d",
+          }),
+        ),
+        insight(
+          "update-control-plane",
+          "Update rollout control",
+          "Server-side Traffic Cop changes by action: ring pins and promotions, kill switches, track switches, and ring-only signed JS layer offers set or cleared. Closed values only.",
+          trends({
+            series: [eventNode(EVENTS.UPDATE_CONTROL, "Update control changes")],
+            breakdown: PROPERTIES.ACTION,
             interval: "day",
             dateFrom: "-30d",
           }),

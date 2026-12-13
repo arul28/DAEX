@@ -330,12 +330,14 @@ describe("asks kept for a resting cloud home", () => {
     const approveToolUse = vi.fn(async () => ({ ok: true }));
     const dismissPendingInput = vi.fn(async () => undefined);
     const isUserOnlyPendingInput = vi.fn(({ itemId }: { sessionId: string; itemId: string }) => itemId === "cloud-delete-card");
+    const runScheduledWorkNow = vi.fn(async () => ({ fired: true }));
     const chat: ChatFake = {
       listBotSessions: vi.fn(async () => [{ sessionId: "scout-chat-1" }]),
       respondToInput,
       approveToolUse,
       dismissPendingInput,
       isUserOnlyPendingInput,
+      runScheduledWorkNow,
     };
     const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
 
@@ -379,6 +381,18 @@ describe("asks kept for a resting cloud home", () => {
     expect(respondToInput).toHaveBeenCalledTimes(1);
     expect(approveToolUse).toHaveBeenCalledTimes(1);
     expect(dismissPendingInput).toHaveBeenCalledTimes(1);
+
+    // Run now on a scout routine: who asked comes from the caller, never the
+    // args, so an agent cannot pass as the person and skip the wake chain.
+    await router.call({ botId: SCOUT, method: "chat.runScheduledWorkNow", args: { scheduleId: "routine-1" } }, person);
+    await router.call(
+      { botId: SCOUT, method: "chat.runScheduledWorkNow", args: { scheduleId: "routine-1", requestedBy: "person" } },
+      agent,
+    );
+    expect(runScheduledWorkNow.mock.calls).toEqual([
+      [{ sessionId: "scout-chat-1", scheduleId: "routine-1", requestedBy: "person" }],
+      [{ sessionId: "scout-chat-1", scheduleId: "routine-1", requestedBy: "agent" }],
+    ]);
   });
 
   it("marks bots.call no_session refusals as expected", async () => {

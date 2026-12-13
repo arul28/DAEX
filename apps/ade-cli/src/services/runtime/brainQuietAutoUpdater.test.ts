@@ -3,7 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
-import { createBrainQuietAutoUpdater } from "./brainQuietAutoUpdater";
+import { createBrainQuietAutoUpdater, type BrainFastLayerDeps } from "./brainQuietAutoUpdater";
+import { activateStagedFastLayer, checkAndStageFastLayer } from "../../../../desktop/src/main/services/updates/fastLayerUpdate";
+import { createLayerStore } from "../../../../desktop/src/main/services/shared/layers/layerStore";
+import {
+  buildLayerReleaseFixture,
+  createFixtureFetch,
+  createLayerSigner,
+  fixtureBuiltinCompat,
+  fixtureRuntimeEnv,
+  type LayerReleaseFixture,
+} from "../../../../desktop/src/main/services/shared/layers/layerRelease.testFixtures";
 import { readSavedUpdateTrack } from "./updateTrackStore";
 
 const tempRoots: string[] = [];
@@ -192,5 +202,251 @@ describe("createBrainQuietAutoUpdater", () => {
     expect(await deferredUpdater.checkNow()).toEqual({ status: "skipped", reason: "runtime_busy" });
     updater.stop();
     deferredUpdater.stop();
+  });
+});
+
+describe("closed-app Brain: the automatic-install preference on a machine whose desktop never opens", () => {
+  /** A Brain on a headless box: its desktop's `ade-state.json` in a temp folder, the desktop closed unless said. */
+  const headlessBrain = (args: { userData: string; version?: string; desktopOpen?: boolean }) => createBrainQuietAutoUpdater({
+    currentVersion: args.version ?? "1.2.150",
+    env: { ADE_HOME: path.join(args.userData, "home"), ADE_DESKTOP_USER_DATA_PATH: args.userData },
+    platform: "linux",
+    arch: "x64",
+    readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+    isDesktopAppOpen: async () => args.desktopOpen === true,
+    readActivity: async () => ({ idle: true }),
+    trafficCopBaseUrl: () => null,
+    // Up to date: the check ends after the preference is read.
+    fetchGithubManifestImpl: async () => ({ version: args.version ?? "1.2.150", tag: `v${args.version ?? "1.2.150"}`, track: "stable", dbCompat: DB_COMPAT_LEVEL }),
+    applyUpdate: vi.fn(async () => ({ ok: true })),
+  });
+  const writeState = (userData: string, state: Record<string, unknown>) => {
+    fs.writeFileSync(path.join(userData, "ade-state.json"), JSON.stringify(state));
+  };
+  const readState = (userData: string) => JSON.parse(fs.readFileSync(path.join(userData, "ade-state.json"), "utf8")) as Record<string, any>;
+
+  it("turns the legacy off on once, then keeps a later opt-out for good", async () => {
+    const userData = makeTempHome();
+    writeState(userData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: false }, recentProjects: [] });
+
+    expect(await headlessBrain({ userData }).checkNow()).not.toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData)).toMatchObject({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: false },
+      recentProjects: [],
+    });
+
+    // The person turns it off again; the next Brain leaves it off.
+    writeState(userData, { ...readState(userData), autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: false } });
+    expect(await headlessBrain({ userData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData).autoUpdatePreferences).toEqual({ automaticInstall: false, onlyWhenIdle: false });
+  });
+
+  it("keeps it off through a Go back pause, and turns it back on past the build Go back left", async () => {
+    const userData = makeTempHome();
+    const wentBackFrom = { version: "1.2.151", toVersion: "1.2.150", at: "2026-12-12T00:00:00.000Z" };
+    writeState(userData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true }, wentBackFrom });
+
+    expect(await headlessBrain({ userData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(readState(userData)).toMatchObject({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: false },
+      wentBackFrom: { ...wentBackFrom, pausedAutomaticInstall: true },
+    });
+
+    // A newer build (installed by hand) ends the pause.
+    await headlessBrain({ userData, version: "1.2.152" }).checkNow();
+    const after = readState(userData);
+    expect(after.wentBackFrom).toBeUndefined();
+    expect(after.autoUpdatePreferences.automaticInstall).toBe(true);
+  });
+
+  it("never writes while the desktop is open, and never rewrites a file it cannot read", async () => {
+    const openData = makeTempHome();
+    writeState(openData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true } });
+    expect(await headlessBrain({ userData: openData, desktopOpen: true }).checkNow()).toEqual({ status: "skipped", reason: "desktop_app_open" });
+    expect(readState(openData).autoUpdateDefaultOnMigratedV1).toBeUndefined();
+
+    const corruptData = makeTempHome();
+    fs.writeFileSync(path.join(corruptData, "ade-state.json"), "{\"autoUpdatePreferences\": {");
+    expect(await headlessBrain({ userData: corruptData }).checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(fs.readFileSync(path.join(corruptData, "ade-state.json"), "utf8")).toBe("{\"autoUpdatePreferences\": {");
+  });
+});
+
+describe("createBrainQuietAutoUpdater fast layers (closed app, macOS & Windows)", () => {
+  function fastLayerDeps(args: {
+    layersRootDir: string;
+    signer: ReturnType<typeof createLayerSigner>;
+    fixture: LayerReleaseFixture;
+    restartBrain: BrainFastLayerDeps["restartBrain"];
+    platform?: NodeJS.Platform;
+  }): BrainFastLayerDeps {
+    const platform = args.platform ?? "darwin";
+    const builtin = fixtureBuiltinCompat();
+    const layerRuntime = { keySet: args.signer.keySet, runtimeEnv: fixtureRuntimeEnv(builtin), builtinShellCompat: builtin };
+    const server = createFixtureFetch(args.fixture);
+    return {
+      checkAndStage: (ctx) => checkAndStageFastLayer({
+        surface: "cli",
+        platform,
+        trafficCopBaseUrl: ctx.baseUrl,
+        auth: ctx.auth,
+        track: ctx.track,
+        effectiveVersion: builtin.shellVersion,
+        shellVersion: builtin.shellVersion,
+        activeLayerIds: { desktop: null, brain: null },
+        layersRootDir: args.layersRootDir,
+        layerRuntime,
+        revokedVersions: ctx.revokedVersions,
+        fetchOffer: async () => ({ kind: "ok", layerOffer: args.fixture.offer, version: String(args.fixture.offer.version) }),
+        fetchArtifact: server.fetchImpl,
+      }),
+      activate: (staged) => activateStagedFastLayer({
+        surface: "cli",
+        platform,
+        staged,
+        layersRootDir: args.layersRootDir,
+        layerRuntime,
+        mode: "automatic",
+      }),
+      restartBrain: args.restartBrain,
+    };
+  }
+
+  it.each(["darwin", "win32"] as const)(
+    "stages Desktop + Brain layers while busy on %s, activates both once quiet, and restarts only the Brain (no full installer)",
+    async (targetPlatform) => {
+      const adeHome = makeTempHome();
+      const layersRootDir = path.join(adeHome, "layers");
+      const signer = createLayerSigner();
+      const fixture = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 7 });
+      const restartBrain = vi.fn(async () => ({ ok: true }));
+      const applyUpdate = vi.fn(async () => ({ ok: true }));
+      const fetchGithub = vi.fn(async () => null);
+      const updater = createBrainQuietAutoUpdater({
+        currentVersion: "1.2.144",
+        env: { ADE_HOME: adeHome },
+        platform: targetPlatform,
+        quietGraceMs: 0,
+        readAutomaticInstallEnabled: () => true,
+        readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+        isDesktopAppOpen: async () => false,
+        readActivity: async () => ({ idle: true }),
+        trafficCopBaseUrl: () => "https://account.ade-app.dev",
+        getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+        fetchTrafficCopPolicyImpl: async () => { throw new Error("offline policy"); },
+        fetchGithubManifestImpl: fetchGithub,
+        applyUpdate,
+        fastLayer: fastLayerDeps({ layersRootDir, signer, fixture, restartBrain, platform: targetPlatform }),
+      });
+
+      // First quiet observation: staged and verified, nothing active yet.
+      expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
+      const desktop = createLayerStore({ layersRootDir, component: "desktop" });
+      const brain = createLayerStore({ layersRootDir, component: "brain" });
+      expect(desktop.readState().current).toBeNull();
+      expect(brain.readState().current).toBeNull();
+      expect(restartBrain).not.toHaveBeenCalled();
+
+      // Still quiet: both layers activate; the Brain restarts onto its layer.
+      expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145-beta.1" });
+      expect(desktop.readState().current).toBe(fixture.layerIds.desktop);
+      expect(brain.readState().current).toBe(fixture.layerIds.brain);
+      expect(restartBrain).toHaveBeenCalledTimes(1);
+      expect(applyUpdate).not.toHaveBeenCalled();
+      expect(fetchGithub).not.toHaveBeenCalled();
+      updater.stop();
+    },
+  );
+
+  it("honors win32-scoped revocations on Windows while ignoring darwin-only revocations", async () => {
+    const adeHome = makeTempHome();
+    const layersRootDir = path.join(adeHome, "layers");
+    const signer = createLayerSigner();
+    const fixture = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 7 });
+    const restartBrain = vi.fn(async () => ({ ok: true }));
+    const applyUpdate = vi.fn(async () => ({ ok: true }));
+    let revokedPlatform: "darwin" | "win32" = "win32";
+    const updater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.144",
+      env: { ADE_HOME: adeHome },
+      platform: "win32",
+      quietGraceMs: 0,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+      fetchTrafficCopPolicyImpl: async () => ({
+        appId: "daex-desktop",
+        userId: "user-1",
+        track: "stable",
+        trackSource: "account",
+        trackUpdatedAt: 1,
+        ring: "founder",
+        halted: false,
+        haltReason: null,
+        halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+        revokedVersions: [{ appId: "daex-desktop", version: "1.2.145-beta.1", platform: revokedPlatform, reason: "broken on platform", revokedAt: 1 }],
+        effectiveTargets: {
+          stable: { version: "1.2.145-beta.1", source: "ring", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+          beta: { version: null, source: "none", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+        },
+      }),
+      fetchTrafficCopManifestImpl: async () => ({ kind: "not_found" }),
+      fetchGithubManifestImpl: async () => null,
+      applyUpdate,
+      fastLayer: fastLayerDeps({ layersRootDir, signer, fixture, restartBrain, platform: "win32" }),
+    });
+
+    // win32 revocation blocks staging the offered 1.2.145-beta.1 layer on win32.
+    const blocked = await updater.checkNow();
+    expect(blocked.status).not.toBe("waiting_quiet");
+    expect(createLayerStore({ layersRootDir, component: "desktop" }).readState().current).toBeNull();
+    expect(restartBrain).not.toHaveBeenCalled();
+
+    // When the revocation only targets darwin, win32 proceeds cleanly.
+    revokedPlatform = "darwin";
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
+    expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145-beta.1" });
+    expect(restartBrain).toHaveBeenCalledTimes(1);
+    updater.stop();
+  });
+
+  it("falls back to the full closed-app update when the offered layer changes the database", async () => {
+    const adeHome = makeTempHome();
+    const signer = createLayerSigner();
+    const fixture = buildLayerReleaseFixture({
+      signer,
+      version: "1.2.145",
+      seq: 8,
+      builtin: fixtureBuiltinCompat({ schemaFingerprint: "schema-next-0000000", dbCompat: 2 }),
+    });
+    const restartBrain = vi.fn(async () => ({ ok: true }));
+    const applyUpdate = vi.fn(async () => ({ ok: true }));
+    const updater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.144",
+      env: { ADE_HOME: adeHome },
+      platform: "darwin",
+      quietGraceMs: 0,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+      fetchTrafficCopPolicyImpl: async () => { throw new Error("offline policy"); },
+      fetchTrafficCopManifestImpl: async () => ({ kind: "not_found" }),
+      fetchGithubManifestImpl: async () => ({ version: "1.2.145", tag: "v1.2.145", track: "stable", dbCompat: DB_COMPAT_LEVEL }),
+      applyUpdate,
+      fastLayer: fastLayerDeps({ layersRootDir: path.join(adeHome, "layers"), signer, fixture, restartBrain }),
+    });
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145" });
+    expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145" });
+    expect(applyUpdate).toHaveBeenCalledTimes(1);
+    expect(restartBrain).not.toHaveBeenCalled();
+    updater.stop();
   });
 });

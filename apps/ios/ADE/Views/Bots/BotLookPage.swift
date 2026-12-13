@@ -23,22 +23,17 @@ struct BotLookPage: View {
   }
 
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.look.title, subtitle: BotSettingsRoute.look.subtitle) {
+    ADESettingsPage(title: BotSettingsRoute.look.title, subtitle: BotSettingsRoute.look.subtitle, backdrop: .ambient) {
       ADESettingsSection("Appearance", hint: "Name, animal face and tint") {
-        VStack(spacing: 0) {
-          BotLookEditor(
-            look: Binding(get: { look }, set: { next in
-              look = next
-              saveLookSoon(next)
-            }),
-            name: $nameDraft,
-            namePlaceholder: bot.name,
-            onNameCommit: { enqueueSave(name: nameDraft) }
-          )
-          .padding(.horizontal, 14)
-          .padding(.vertical, 16)
-        }
-        .adeKitCard(padding: nil)
+        BotLookEditor(
+          look: Binding(get: { look }, set: { next in
+            look = next
+            saveLookSoon(next)
+          }),
+          name: $nameDraft,
+          namePlaceholder: bot.name,
+          onNameCommit: { enqueueSave(name: nameDraft) }
+        )
       }
 
       ADESettingsSection("Personality", hint: "How \(bot.name) talks") {
@@ -54,8 +49,9 @@ struct BotLookPage: View {
               HStack(alignment: .top, spacing: 12) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                   .font(.system(size: 18))
-                  .foregroundStyle(selected ? look.tintColor : ADEColor.textMuted)
-                  .padding(.top, 1)
+                  .foregroundStyle(selected ? look.tintColor : ADEColor.textSecondary)
+                  .frame(width: 36, height: 36)
+                  .background(selected ? look.tintColor.opacity(0.12) : .clear, in: Circle())
                 VStack(alignment: .leading, spacing: 3) {
                   Text(option.title)
                     .font(.system(size: 15, weight: .medium))
@@ -69,6 +65,7 @@ struct BotLookPage: View {
               }
               .padding(.horizontal, ADEKit.inset)
               .padding(.vertical, 12)
+              .background(selected ? look.tintColor.opacity(0.06) : Color.clear)
               .contentShape(Rectangle())
             }
             .buttonStyle(ADEKitRowButtonStyle())
@@ -79,7 +76,11 @@ struct BotLookPage: View {
       }
 
       if let error {
-        ADESettingsNotice(message: error, tone: .crit)
+        ADENoticeCard(
+          title: "Couldn't save all changes", message: error,
+          icon: "exclamationmark.triangle", tint: ADEColor.danger,
+          actionTitle: nil, action: nil, onDismiss: { self.error = nil }
+        )
       }
     }
     .scrollDismissesKeyboard(.interactively)

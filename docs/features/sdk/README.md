@@ -302,7 +302,11 @@ both the Claude gate and the Codex handlers.
   admits its whole server; both are in `residual`.
 - **Codex**: `approvalPolicy: on-request` with `sandbox: workspace-write`, so the
   policy only answers what Codex raises: sandbox escapes
-  (`codexApprovalContainment.ts`) and MCP tool calls. Codex asks before every MCP
+  (`codexApprovalContainment.ts`) and MCP tool calls. A command's text must stay
+  inside `sandboxRoot` under every shell that could run it: on Windows the bash,
+  PowerShell and cmd readings must all pass (bash reads `C:\x` as the relative
+  `C:x`); a `bash -c` or `powershell -Command` script is read in its own shell.
+  Codex asks before every MCP
   tool call via `mcpServer/elicitation/request`; the tool name comes from
   `_meta.tool_name` or the message (`codexMcpToolApproval.ts`), and is judged on
   `mcp:<server>:<tool>`. Unparseable names are judged on the server alone.

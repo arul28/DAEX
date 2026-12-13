@@ -29,7 +29,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { HelpMenu } from "../onboarding/HelpMenu";
-import { settingsReturnRoute } from "../app/projectSidebar/settingsReturnRoute";
+import { projectRouteKey, settingsReturnRoute } from "../app/projectSidebar/settingsReturnRoute";
 import { useAppStore } from "../../state/appStore";
 import {
   SETTINGS_GROUPS,
@@ -137,10 +137,7 @@ export function SettingsSidebar({
 }) {
   const navigate = useNavigate();
   // The same key the project sidebar uses to remember where you were.
-  const routeKey = useAppStore((s) => {
-    if (s.projectBinding?.key) return s.projectBinding.key;
-    return s.project?.rootPath ? `local:${s.project.rootPath}` : null;
-  });
+  const routeKey = useAppStore((s) => projectRouteKey(s.projectBinding?.key, s.project?.rootPath));
   const [query, setQuery] = useState("");
   const search = useDeferredValue(query).trim();
   const inputRef = useRef<HTMLInputElement | null>(null);

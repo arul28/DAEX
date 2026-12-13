@@ -1,0 +1,159 @@
+---
+name: daex-expo
+description: "Expo / React Native apps: make a new Expo (or SwiftUI) app offline in milliseconds, run it on the lane's iOS simulator in Expo Go with Fast Refresh (`daex expo preview`), get a compiled build when it has custom native code, and release to TestFlight with no Expo account."
+---
+
+# DAEX Expo
+
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
+Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
+Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
+folder first. `daex expo plan` is an alias. Keep the returned machine, lane
+and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
+(exit 3) is not a refusal: the card stays open, so run the same command again
+to read the answer (see **daex-apple**). See **daex-apple** for simulator
+controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+
+For "send it to a friend", the install link (AppDrop) works for anyone with an
+iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
+previews and install links run in a lane. The starter has a placeholder icon
+and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
+
+## Make a new app
+
+When the person asks for an Expo app (or a SwiftUI app), write the bundled
+starter. It needs no network, asks no questions and takes a few milliseconds:
+
+```bash
+"$DAEX_CLI_PATH" expo init my-app --name "My App" --text        # Expo SDK app, TypeScript
+"$DAEX_CLI_PATH" apple scaffold --template swiftui MyApp --text  # SwiftUI Xcode project
+```
+
+- Do not run `npx create-expo-app`. It prompts, downloads a template, and
+  fails on Node 18.
+- The starter sets `ios.bundleIdentifier` (`com.example.<name>`;
+  `--bundle-id-prefix` changes the prefix). Existing files stay as they are.
+- New Project in the DAEX app stays an empty folder. Make the app from chat.
+- A starter outside the project (`/tmp/x/my-app`) previews on your lane's
+  simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
+  A fresh starter has no `node_modules`, so the first preview needs
+  `--install` (the plan adds it). A folder outside the lane runs only on this
+  Mac's simulator; to share it, release it or use another machine, open it as
+  its own project (`daex projects add <folder>`).
+- `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
+  `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
+
+## Run it: Expo Go with Fast Refresh
+
+```bash
+"$DAEX_CLI_PATH" expo preview --install --text     # first run: npm install, then open
+"$DAEX_CLI_PATH" expo preview --text               # later runs
+"$DAEX_CLI_PATH" expo preview --path apps/mobile --text   # a monorepo app
+```
+
+One call does all of this:
+
+1. It finds the app (the lane, else its one Expo app in a top folder, `apps/*` or `packages/*`).
+2. It caches Expo Go for the app's SDK once per machine.
+3. It installs Expo Go only when the device does not have that build.
+4. It starts Metro on Node 24 (DAEX's own, else a new enough Node on PATH),
+   or reuses the Metro that runs.
+5. It starts Expo Go on the project's `exp://` link (iOS asks nothing).
+
+The call returns in a few seconds, before the JS bundle is loaded. Wait for
+the app's own text: `daex apple wait-for-element --text "<text>" --timeout-ms 20000`
+(the first bundle of a run takes about 5 seconds).
+
+**Do not run it again after an edit.** Save the file: Fast Refresh shows the
+change in one or two seconds. Then check the new text with `daex apple
+wait-for-element --text "<new text>" --exact --timeout-ms 5000` (`--exact`
+needs the whole text, so the old screen cannot pass) or `daex apple screenshot
+--no-proof --out /abs/shot.png`. Both work on the DAEX Cloud iPhone too.
+
+- `daex expo status --text` lists the lane's Metro servers.
+- `daex expo stop --text` stops them. A lane's Metro also stops when the lane
+  is archived or deleted, and when DAEX quits.
+- `--open-drawer` shows the device to the person.
+
+## One tap on a physical iPhone
+
+Run `daex apple plan my-iphone --ask` or check `daex apple expo-compat --path apps/mobile`.
+A phone can install only the App Store Expo Go SDK. If the project lags it,
+explain both versions and offer `expo-upgrade`, a development build on a paired
+iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
+working on the simulator does not establish compatibility on a phone.
+
+After approval, `daex expo preview --phone` publishes a temporary Metro relay.
+Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
+this also previews on the simulator. On Windows and Linux the CLI starts
+Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
+and Metro. Close the relay with `daex apple expo-tunnel-stop`.
+While a preview runs, the person can publish the link themselves: **Open on
+this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
+You never get that link. On a Mac, leave a plain preview running instead of
+adding `--phone` when the person only might want it on their phone.
+
+## Preview on the DAEX Cloud iPhone or another Mac
+
+Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
+plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
+iPhone — it handles Mac ranking, offline fallbacks, and spend consent
+automatically.
+
+- **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` runs Expo Go
+  and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
+  locally first. Omit Mac-only `--install` on cloud. Check `daex expo status
+  --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
+  phone with `daex apple stop --machine cloud` when done. For custom native code,
+  `plan` routes to `daex apple launch --machine cloud --configuration Release`
+  (paid plan). See **daex-apple** (`references/cloud-iphone.md`) for live rates,
+  timers, and tunnels.
+- **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
+  that Mac's simulator (add `--install` the first time).
+
+## When Expo Go cannot run the app
+
+The preview compiles the app instead when one of these is true:
+
+- The app has `expo-dev-client`.
+- The app has a native module that Expo Go lacks (for example
+  `react-native-vision-camera` or `@react-native-firebase/*`).
+- The app has a committed `ios/` folder.
+- Metro reports `availableRuntimes` without `expo`.
+
+The compile runs `expo prebuild` (only when `ios/` is missing or generated),
+then xcodebuild into the lane's cache, then it launches the app against the
+same Metro. The answer's `route` is `expo-go` or `dev-build`, and `reasons`
+says why. Use `--build` to always compile and `--expo-go` to never compile.
+
+| Error code | What to do |
+| --- | --- |
+| `deps_missing` | Run again with `--install`, or run `npm install` in the app folder. |
+| `several_expo_apps` | Name one with `--path`. |
+| `expo_go_unavailable` | Expo Go has no build for this SDK. Run again with `--build`. |
+| `needs_bundle_id` | Add `expo.ios.bundleIdentifier` to `app.json`, then run again. |
+| `needs_cocoapods` | Ask the person to install CocoaPods (`brew install cocoapods`). Do not install it yourself. |
+| `build_failed` | Read the log the answer names (`expo-xcodebuild.log`). |
+
+## Expo's own skills
+
+The first preview copies Expo's open-source agent skills (`expo-router`,
+`expo-ui`, `expo-upgrade` and more, from github.com/expo/skills, MIT) into
+the project's `.daex/skills/`. Git ignores them through `.git/info/exclude`.
+Use them for Expo APIs. `daex expo skills --text` updates them.
+Name an app with `daex expo skills apps/mobile --text` or `--path`.
+
+## Release to TestFlight or the App Store (no Expo account)
+
+Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` to pick the right build host
+and App Store Connect team. Confirm before upload. Use `daex apple release`
+on a Mac, add `--machine "<Mac>"` for a peer or use
+`daex apple release --machine cloud` on a paid plan with the default team.
+See **daex-asc** for tester groups and submission.
+
+## Optional: Expo's hosted services
+
+Suggest Expo's remote MCP only when the person asks for EAS Update (OTA JS
+updates), EAS Workflows or Expo Observe. Connect it with
+`daex mcp servers add expo --reason "<why>" --url https://mcp.expo.dev/mcp`.
+It signs in with the person's Expo account in the browser.

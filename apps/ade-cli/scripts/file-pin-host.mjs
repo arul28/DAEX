@@ -15,6 +15,7 @@ export const VENDOR_DOWNLOAD_HOSTS = {
   kimi: GITHUB_RELEASE_HOSTS,
   qwen: GITHUB_RELEASE_HOSTS,
   ffmpeg: GITHUB_RELEASE_HOSTS,
+  asc: GITHUB_RELEASE_HOSTS,
   "cursor-cli": ["downloads.cursor.com"],
   node: ["nodejs.org"],
 };

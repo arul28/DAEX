@@ -197,6 +197,7 @@ func workReasoningChipLabel(_ effort: String?) -> String? {
   case "xhigh", "extra-high", "extra_high", "extra high": return "XH"
   case "max": return "MAX"
   case "ultra", "ultracode": return "ULTRA"
+  case "persistent": return "∞"
   default: return String(lower.prefix(3)).uppercased()
   }
 }
@@ -211,6 +212,7 @@ func workReasoningEffortDisplayName(_ effort: String) -> String {
   case "max": return "Max"
   case "ultra": return "Ultra"
   case "ultracode": return "Ultracode"
+  case "persistent": return "∞ Persistent"
   default: return effort.capitalized
   }
 }
@@ -309,6 +311,7 @@ private func workModelRefsLookFastCapable(_ rawRefs: [String?]) -> Bool {
     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     .filter { !$0.isEmpty }
   let fastRefs: Set<String> = [
+    "gpt-6.3-astra", "openai/gpt-6.3-astra",
     "gpt-6.2-astra", "openai/gpt-6.2-astra",
     "gpt-6.2-sol", "openai/gpt-6.2-sol",
     "astra", "gpt-6-astra", "openai/gpt-6-astra",

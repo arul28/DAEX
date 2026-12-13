@@ -1,10 +1,7 @@
 import os from "node:os";
 
-import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { readDesktopUpdateInstallMode } from "../../../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { checkTrackSwitch } from "../../../../desktop/src/main/services/updates/trackSwitchGuard";
-import { isGateExemptVersion } from "../../../../desktop/src/shared/clientUpdateGate";
-import { normalizeAppPackageChannel } from "../../../../desktop/src/shared/packageChannel";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
@@ -14,6 +11,7 @@ import {
   findRevokedReleaseInPolicy,
   normalizeTrafficCopBaseUrl,
   resolveTrackManifestWithTrafficCopFallback,
+  revokedVersionsForPlatform,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
   type TrafficCopUpdatePolicy,
@@ -29,8 +27,33 @@ import { fileStampAsync, readTextIfExists } from "../../lib/fileStampedMemo";
 import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
 import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/machineLayout";
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
-import { findDeniedUpdateVersion, resolveDesktopGlobalStatePath } from "./updatePolicyStore";
+import {
+  findDeniedUpdateVersion,
+  isBrainQuietAutoUpdateEligible,
+  isMachineHomeWithoutDesktopState,
+  resolveDesktopGlobalStatePath,
+} from "./updatePolicyStore";
+
+export { isBrainQuietAutoUpdateEligible };
+import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../../desktop/src/shared/types/core";
+import { readGlobalStateForUpdate, writeGlobalStateStrict } from "../../../../desktop/src/main/services/state/globalState";
+import { reconcileAutoUpdatePreferences } from "../../../../desktop/src/main/services/updates/autoUpdateDefaultOn";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack } from "./updateTrackStore";
+import {
+  activateStagedFastLayer,
+  captureLayerFailure,
+  checkAndStageFastLayer,
+  type FastLayerCheckOutcome,
+} from "../../../../desktop/src/main/services/updates/fastLayerUpdate";
+import { resolveActiveBrainLayer } from "../../../../desktop/src/main/services/shared/layers/activeLayers";
+import { createLayerStore, resolveLayersRootDir } from "../../../../desktop/src/main/services/shared/layers/layerStore";
+import { brainBootLayerRuntime } from "../../../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
+import {
+  isFastLayerSupportedPlatform,
+  type StagedLayerRelease,
+} from "../../../../desktop/src/main/services/shared/layers/layerApplier";
+import { resolveMachineAdeDir } from "../projects/machineLayout";
+import { readUpdatePolicy } from "./updatePolicyStore";
 
 /**
  * Always-on closed-app quiet auto-updater for the background Brain (e.g. a Mac
@@ -56,6 +79,13 @@ import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack
  *   the Brain service after downloads complete.
  * - Strictly ONE Brain at a time: delegates to `runBrainUpdateCommand` which
  *   performs atomic swap + clean stop before starting the single replacement brain.
+ * - macOS & Windows fast layers (Chapter 3 Waves 3-4): when Traffic Cop offers
+ *   a compatible signed `layerOffer`, the Desktop and Brain layers are
+ *   downloaded, verified and staged into `LayerStore` first (no `.app` swap /
+ *   no NSIS installer). Once quiet, both are activated: Desktop boots its layer
+ *   the next time it opens, and the Brain restarts itself onto its layer
+ *   (`launchctl kickstart -k` on macOS, supervised cooperative shutdown on
+ *   Windows). No compatible offer falls back to the full closed-app update.
  */
 
 export const DEFAULT_BRAIN_AUTO_UPDATE_INITIAL_DELAY_MS = 5 * 60_000;
@@ -118,7 +148,86 @@ export type BrainQuietAutoUpdaterDeps = {
     warn: (event: string, data?: Record<string, unknown>) => void;
   };
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
+  /**
+   * Fast signed-layer path (macOS & Windows). Absent: built from the Brain
+   * stub's layer runtime on darwin/win32, disabled elsewhere. `null` disables it.
+   */
+  fastLayer?: BrainFastLayerDeps | null;
 };
+
+export type BrainFastLayerDeps = {
+  checkAndStage: (ctx: {
+    auth: TrafficCopAuthContext | null;
+    baseUrl: string | null;
+    track: UpdateTrack;
+    revokedVersions: string[];
+  }) => Promise<FastLayerCheckOutcome>;
+  /** Activates staged layers (Brain before Desktop); never restarts anything. */
+  activate: (staged: StagedLayerRelease) => { ok: true } | { ok: false; reason: string };
+  /** Restarts this Brain onto its active layer (`launchctl kickstart -k` on macOS, supervised swap on Windows). */
+  restartBrain: () => Promise<{ ok: boolean; error?: string | null }>;
+};
+
+/** Default darwin/win32 fast-layer deps, built from the layer runtime the Brain stub resolved. */
+function createDefaultBrainFastLayerDeps(args: {
+  currentVersion: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  captureAnalytics?: (input: ProductAnalyticsCapture) => void;
+  logger?: BrainQuietAutoUpdaterDeps["logger"];
+}): BrainFastLayerDeps | null {
+  if (!isFastLayerSupportedPlatform(args.platform)) return null;
+  const layerRuntime = brainBootLayerRuntime();
+  if (!layerRuntime?.builtinShellCompat) return null;
+  const layersRootDir = resolveLayersRootDir(resolveMachineAdeDir(args.env));
+  const shellVersion = (globalThis as { __daexBrainBoot?: { shellVersion?: string } }).__daexBrainBoot?.shellVersion
+    ?? layerRuntime.runtimeEnv.shellVersion;
+  return {
+    checkAndStage: async ({ auth, baseUrl, track, revokedVersions }) => {
+      let skippedVersions: string[] = [];
+      try {
+        skippedVersions = readUpdatePolicy(args.env).skippedVersions.map((entry) => entry.version);
+      } catch (error) {
+        // Never stage past a deny-list this Brain cannot read.
+        args.logger?.warn("brainQuietAutoUpdate.fast_layer_policy_unreadable", {
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+        });
+        return { kind: "unavailable", reason: "policy_unreadable" };
+      }
+      const desktopLayer = createLayerStore({ layersRootDir, component: "desktop" }).readState().current;
+      const brainLayer = resolveActiveBrainLayer({ layersRootDir, keySet: layerRuntime.keySet, runtimeEnv: layerRuntime.runtimeEnv });
+      return await checkAndStageFastLayer({
+        surface: "cli",
+        platform: args.platform,
+        trafficCopBaseUrl: baseUrl,
+        auth,
+        track,
+        effectiveVersion: args.currentVersion,
+        shellVersion,
+        activeLayerIds: { desktop: desktopLayer, brain: brainLayer?.layerId ?? null },
+        layersRootDir,
+        layerRuntime,
+        revokedVersions,
+        skippedVersions,
+        captureAnalytics: args.captureAnalytics,
+        logger: args.logger,
+      });
+    },
+    activate: (staged) => activateStagedFastLayer({
+      surface: "cli",
+      platform: args.platform,
+      staged,
+      layersRootDir,
+      layerRuntime,
+      mode: "automatic",
+      captureAnalytics: args.captureAnalytics,
+    }),
+    restartBrain: async () => {
+      const { kickstartRuntimeServiceImmediateAsync } = await import("../../serviceManager");
+      return await kickstartRuntimeServiceImmediateAsync();
+    },
+  };
+}
 
 export type BrainQuietAutoUpdater = {
   start: () => void;
@@ -132,28 +241,36 @@ const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boo
  * Async, stat-stamped reader for `autoUpdatePreferences.automaticInstall` in
  * desktop `ade-state.json`. Never blocks the Brain event loop with sync I/O
  * and avoids re-parsing JSON when the file's inode/mtime/size has not changed.
+ *
+ * A machine with no desktop data at all (a headless box) or no file yet has
+ * the product default, on (`DEFAULT_AUTO_UPDATE_PREFERENCES`); the quiet,
+ * halt, revocation and database checks still guard every install. A file that
+ * cannot be read or parsed stays off, and a saved `false` is the person's.
  */
 export async function readDesktopAutomaticInstallEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
   const statePath = resolveDesktopGlobalStatePath(env, platform);
-  if (!statePath) return false;
+  if (!statePath) {
+    return isMachineHomeWithoutDesktopState(env, platform) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+  }
   try {
     const stamp = await fileStampAsync(statePath);
     if (stamp === "missing") {
       automaticInstallStampCache.delete(statePath);
-      return false;
+      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     }
     const cached = automaticInstallStampCache.get(statePath);
     if (cached && cached.stamp === stamp) return cached.enabled;
     const raw = await readTextIfExists(statePath);
     if (raw === null) {
       automaticInstallStampCache.delete(statePath);
-      return false;
+      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     }
     const parsed = JSON.parse(raw) as { autoUpdatePreferences?: { automaticInstall?: unknown } };
-    const enabled = parsed?.autoUpdatePreferences?.automaticInstall === true;
+    const saved = parsed?.autoUpdatePreferences?.automaticInstall;
+    const enabled = typeof saved === "boolean" ? saved : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     automaticInstallStampCache.set(statePath, { stamp, enabled });
     return enabled;
   } catch {
@@ -161,16 +278,42 @@ export async function readDesktopAutomaticInstallEnabled(
   }
 }
 
-export function isBrainQuietAutoUpdateEligible(
-  currentVersion: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (!currentVersion.trim() || isGateExemptVersion(currentVersion)) return false;
-  if (isAdeCloudComputer(env)) return false;
-  if (normalizeAppPackageChannel(env.ADE_PACKAGE_CHANNEL) !== "stable") return false;
-  if (env.ADE_DISABLE_AUTO_UPDATE_APPLY === "1") return false;
-  return true;
+/**
+ * The desktop's launch steps for the automatic-install preference
+ * (`reconcileAutoUpdatePreferences`), for a machine whose desktop does not run:
+ * one that saved the legacy `automaticInstall: false` kept it forever. A strict
+ * read-modify-write: an unreadable or corrupt file is never rewritten. Sync file
+ * calls on one small file (the caller gates it). False when it should be tried
+ * again (a locked or unreadable file).
+ */
+export function reconcileHeadlessAutoUpdatePreferences(args: {
+  currentVersion: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  logger?: BrainQuietAutoUpdaterDeps["logger"];
+}): boolean {
+  const statePath = resolveDesktopGlobalStatePath(args.env ?? process.env, args.platform ?? process.platform);
+  if (!statePath) return true;
+  try {
+    const live = readGlobalStateForUpdate(statePath);
+    const result = reconcileAutoUpdatePreferences(live, args.currentVersion);
+    if (result.state === live) return true;
+    writeGlobalStateStrict(statePath, result.state);
+    if (result.wentBackCleared) {
+      args.logger?.info("brainQuietAutoUpdate.went_back_cleared", { ...result.wentBackCleared, currentVersion: args.currentVersion });
+    }
+    if (result.defaultOnMigrated) {
+      args.logger?.info("brainQuietAutoUpdate.default_on_migrated", { ...result.defaultOnMigrated });
+    }
+    return true;
+  } catch (error) {
+    args.logger?.warn("brainQuietAutoUpdate.default_on_migration_failed", {
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+    });
+    return false;
+  }
 }
+
 
 export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): BrainQuietAutoUpdater {
   const env = deps.env ?? process.env;
@@ -190,6 +333,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
   let quietRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let quietFirstSeen: { version: string; atMs: number } | null = null;
+  let preferencesReconciled = false;
   let reportedStartupStatus = false;
 
   const emitAnalytics = (
@@ -383,6 +527,107 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     }
   };
 
+  /**
+   * Requires genuine quietness across two consecutive observations separated
+   * by `quietGraceMs`. Null means "quiet long enough: go ahead".
+   */
+  const gateOnQuiet = async (version: string): Promise<BrainQuietAutoUpdateOutcome | null> => {
+    const quietCheck = await isMachineQuietNow();
+    if (!quietCheck.quiet) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: quietCheck.reason ?? "busy" };
+    }
+    const now = nowMs();
+    if (!quietFirstSeen || compareUpdateVersions(quietFirstSeen.version, version) !== 0) {
+      quietFirstSeen = { version, atMs: now };
+      if (!stopped && quietGraceMs > 0) {
+        clearQuietRetryTimer();
+        quietRetryTimer = setTimeout(() => {
+          quietRetryTimer = null;
+          if (!stopped) void checkNow();
+        }, quietGraceMs + 1_000);
+        quietRetryTimer.unref?.();
+      }
+      return { status: "waiting_quiet", version };
+    }
+    if (now - quietFirstSeen.atMs < quietGraceMs) {
+      return { status: "waiting_quiet", version };
+    }
+    return null;
+  };
+
+  const fastLayer = deps.fastLayer === undefined
+    ? createDefaultBrainFastLayerDeps({ currentVersion: deps.currentVersion, env, platform, captureAnalytics: deps.captureAnalytics, logger: deps.logger })
+    : deps.fastLayer;
+
+  /**
+   * Fast-layer path. Returns an outcome when it handled this check, or null to
+   * continue with the full closed-app update.
+   */
+  const tryFastLayer = async (args: {
+    auth: TrafficCopAuthContext | null;
+    baseUrl: string | null;
+    track: UpdateTrack;
+    policy: TrafficCopUpdatePolicy | null;
+  }): Promise<BrainQuietAutoUpdateOutcome | null> => {
+    if (!fastLayer || !isFastLayerSupportedPlatform(platform)) return null;
+    let outcome: FastLayerCheckOutcome;
+    try {
+      outcome = await fastLayer.checkAndStage({
+        auth: args.auth,
+        baseUrl: args.baseUrl,
+        track: args.track,
+        revokedVersions: revokedVersionsForPlatform(args.policy?.revokedVersions ?? [], platformSlug),
+      });
+    } catch (error) {
+      deps.logger?.warn("brainQuietAutoUpdate.fast_layer_check_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+      return null;
+    }
+    if (outcome.kind === "running_layer_reverted") {
+      // The quarantined layer stops at the next start; restart now only when quiet.
+      if (!outcome.components.includes("brain")) return { status: "skipped", reason: "layer_reverted" };
+      const quiet = await isMachineQuietNow();
+      if (!quiet.quiet || stopped || await isDesktopOpen()) return { status: "skipped", reason: "layer_reverted" };
+      deps.logger?.warn("brainQuietAutoUpdate.layer_reverted_restart", { reason: outcome.reason });
+      await fastLayer.restartBrain();
+      return { status: "skipped", reason: "layer_reverted" };
+    }
+    if (outcome.kind !== "staged") return null;
+    const staged = outcome.staged;
+    const quietGate = await gateOnQuiet(staged.version);
+    if (quietGate) return quietGate.status === "waiting_quiet" ? { status: "waiting_quiet", version: staged.version } : quietGate;
+    if (stopped) return { status: "skipped", reason: "stopped" };
+    if (await isDesktopOpen()) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "desktop_app_opened" };
+    }
+    const activated = fastLayer.activate(staged);
+    quietFirstSeen = null;
+    if (!activated.ok) {
+      deps.logger?.warn("brainQuietAutoUpdate.fast_layer_activate_failed", { version: staged.version, reason: activated.reason });
+      // Activation never half-applies; the full closed-app update takes over.
+      return null;
+    }
+    deps.logger?.info("brainQuietAutoUpdate.fast_layer_applied", {
+      version: staged.version,
+      kind: staged.kind,
+      downloadBytes: staged.downloadBytes,
+    });
+    emitAnalytics("completed", staged.version);
+    if (staged.brainLayerId) {
+      // Restart onto the Brain layer last: launchd or the Windows supervisor replaces this process.
+      const restarted = await fastLayer.restartBrain();
+      if (!restarted.ok) {
+        captureLayerFailure("layer_apply_failed", "cli", "brain_kickstart_failed", {}, platform);
+        deps.logger?.warn("brainQuietAutoUpdate.fast_layer_restart_failed", { error: restarted.error ?? null });
+        return { status: "failed", version: staged.version, reason: "brain_kickstart_failed" };
+      }
+    }
+    return { status: "applied", version: staged.version };
+  };
+
   const runCheck = async (): Promise<BrainQuietAutoUpdateOutcome> => {
     if (stopped) return { status: "skipped", reason: "stopped" };
     if (!isBrainQuietAutoUpdateEligible(deps.currentVersion, env)) {
@@ -401,6 +646,12 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     if (await isDesktopOpen()) {
       quietFirstSeen = null;
       return { status: "skipped", reason: "desktop_app_open" };
+    }
+
+    // The desktop's own launch steps for the preference, once per Brain (again after a failure), while it
+    // is closed (checked just above: the desktop, which owns the file, is not running).
+    if (!preferencesReconciled) {
+      preferencesReconciled = reconcileHeadlessAutoUpdatePreferences({ currentVersion: deps.currentVersion, env, platform, logger: deps.logger });
     }
 
     await reconcileDetachedStatusOnce();
@@ -426,6 +677,12 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         deps.logger?.info("brainQuietAutoUpdate.paused_halted", { track: selectedTrack, reason: activeHalt.reason });
         return { status: "skipped", reason: "rollout_halted" };
       }
+    }
+
+    // A cross-track switch is always a full update; a same-track signed layer is not.
+    if (selectedTrack === runningTrack) {
+      const fastOutcome = await tryFastLayer({ auth, baseUrl, track: selectedTrack, policy });
+      if (fastOutcome) return fastOutcome;
     }
 
     const candidate = await resolveCandidateManifest({ track: selectedTrack, baseUrl, auth });
@@ -488,29 +745,8 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "skipped", reason: "desktop_app_opened" };
     }
 
-    // Require genuine quietness across two consecutive observations separated by quietGraceMs.
-    const quietCheck = await isMachineQuietNow();
-    if (!quietCheck.quiet) {
-      quietFirstSeen = null;
-      return { status: "skipped", reason: quietCheck.reason ?? "busy" };
-    }
-
-    const now = nowMs();
-    if (!quietFirstSeen || compareUpdateVersions(quietFirstSeen.version, manifest.version) !== 0) {
-      quietFirstSeen = { version: manifest.version, atMs: now };
-      if (!stopped && quietGraceMs > 0) {
-        clearQuietRetryTimer();
-        quietRetryTimer = setTimeout(() => {
-          quietRetryTimer = null;
-          if (!stopped) void checkNow();
-        }, quietGraceMs + 1_000);
-        quietRetryTimer.unref?.();
-      }
-      return { status: "waiting_quiet", version: manifest.version };
-    }
-    if (now - quietFirstSeen.atMs < quietGraceMs) {
-      return { status: "waiting_quiet", version: manifest.version };
-    }
+    const quietGate = await gateOnQuiet(manifest.version);
+    if (quietGate) return quietGate;
 
     // Re-check quietness AND desktop-closed right before the detached helper
     // stops the Brain service (downloads can take minutes, during which a user

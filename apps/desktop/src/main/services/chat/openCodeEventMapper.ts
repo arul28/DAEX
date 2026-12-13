@@ -143,6 +143,8 @@ export type OpenCodeTurnMapper = {
   readonly toolName: (callId: string) => string | null;
   /** The input a tool call was made with, once `session.tool.called` arrived. */
   readonly toolInput: (callId: string) => unknown;
+  /** The chat's `question` form reached the person as a card (`onOpenCodeFormCreated`). */
+  readonly noteQuestionFormShown: () => void;
 };
 
 function textFromContent(content: unknown): string {
@@ -155,6 +157,18 @@ function textFromContent(content: unknown): string {
     })
     .filter(Boolean)
     .join("\n");
+}
+
+/**
+ * OpenCode's `question` tool. Its question reaches the person as a form
+ * (`onOpenCodeFormCreated`), drawn as the question card, and the card keeps
+ * the answer. So the live turn draws no tool row for it: a raw "Ask User"
+ * call with its JSON beside the card was the same question twice. A call that
+ * fails before any card showed still draws its row, with the error. History
+ * read back from OpenCode has no card, so that path still draws the row.
+ */
+function isOpenCodeQuestionTool(name: string | undefined): boolean {
+  return name === "question";
 }
 
 export function createOpenCodeTurnMapper(args: {
@@ -179,6 +193,15 @@ export function createOpenCodeTurnMapper(args: {
   let finalText = "";
   let servedModel: { providerID: string; modelID: string } | null = null;
   let lastStepError: OpenCodeStructuredError | null = null;
+  // `question` calls waiting for their card, oldest first, and the calls whose
+  // card showed: a failed call whose card showed (dismissed, interrupted)
+  // needs no row of its own; one that failed before its card keeps its error.
+  const questionCallsAwaitingCard: string[] = [];
+  const questionCallsWithCard = new Set<string>();
+  const endQuestionCall = (callId: string): void => {
+    const waiting = questionCallsAwaitingCard.indexOf(callId);
+    if (waiting >= 0) questionCallsAwaitingCard.splice(waiting, 1);
+  };
   const emittedImageIds = new Set<string>();
 
   const activity = (kind: ActivityKind, detail: string): OpenCodeMappedEvent => ({
@@ -265,12 +288,17 @@ export function createOpenCodeTurnMapper(args: {
       case "session.tool.input.started": {
         const data = event.data;
         toolNames.set(data.id, data.name);
+        if (isOpenCodeQuestionTool(data.name)) {
+          questionCallsAwaitingCard.push(data.id);
+          return [];
+        }
         const next = deps.activityForToolName(data.name);
         return [activity(next.activity, next.detail), toolCall(data.id)];
       }
       case "session.tool.called": {
         const data = event.data;
         toolInputs.set(data.id, data.input);
+        if (isOpenCodeQuestionTool(toolNames.get(data.id))) return [];
         return [toolCall(data.id)];
       }
       case "session.tool.progress": {
@@ -287,6 +315,10 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
+        if (isOpenCodeQuestionTool(tool)) {
+          endQuestionCall(data.id);
+          return [];
+        }
         const output = textFromContent(data.content);
         const sources = openCodeWebToolSourceRefs(tool, toolInputs.get(data.id), output, null);
         const images: OpenCodeMappedEvent[] = openCodeToolImageEvents({
@@ -318,12 +350,17 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
+        const question = isOpenCodeQuestionTool(tool);
+        if (question) endQuestionCall(data.id);
+        if (question && questionCallsWithCard.has(data.id)) return [];
         const message = data.error?.message ?? "Tool failed";
         // The failed tool row is the whole report. A failed tool call does not
         // end the turn — the model reads the error and carries on — so a
         // chat-level `error` here drew a turn-failure card over a turn that
         // went on to finish (and over every tool a Stop interrupted).
         return [
+          // A question that failed before its card showed drew no call row.
+          ...(question ? [toolCall(data.id)] : []),
           {
             event: {
               type: "tool_result",
@@ -433,6 +470,11 @@ export function createOpenCodeTurnMapper(args: {
     callForChildSession: (childId) => callByChild.get(childId) ?? null,
     toolName: (callId) => toolNames.get(callId) ?? null,
     toolInput: (callId) => toolInputs.get(callId),
+    noteQuestionFormShown: () => {
+      // A form follows its call, so it belongs to the oldest call still waiting.
+      const callId = questionCallsAwaitingCard.shift();
+      if (callId) questionCallsWithCard.add(callId);
+    },
   };
 }
 

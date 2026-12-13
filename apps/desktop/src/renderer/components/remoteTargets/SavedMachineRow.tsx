@@ -66,6 +66,7 @@ import {
 } from "./remoteTargetListStyles";
 import { adeCloudMachineLabel, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../shared/brand";
+import { cancelCanaryRollout, type MachineCanaryLine } from "./machineUpdates";
 
 const CONNECTING_STALE_MS = 20_000;
 
@@ -184,6 +185,11 @@ type SavedMachineRowProps = {
   /** The machine's account directory row: its sleep and any update it announced. */
   accountMachine?: AdeAccountMachine | null;
   onUpdateAndRestart?: (targetVersion: string | null) => void;
+  /**
+   * Canary-first "Update all": this machine is the canary (its step), or waits
+   * for one (with Cancel for every machine still waiting).
+   */
+  canaryLine?: MachineCanaryLine | null;
   hostKeyTrust: RemoteRuntimeSshHostKeyTrustStatus | null;
   trustingHostKey: boolean;
   onConnect: (targetId: string) => void;
@@ -257,6 +263,7 @@ export function SavedMachineRow({
   updateAttempt = null,
   accountMachine = null,
   onUpdateAndRestart,
+  canaryLine = null,
   hostKeyTrust,
   trustingHostKey,
   onConnect,
@@ -404,7 +411,10 @@ export function SavedMachineRow({
           : "offline";
   const routeLabel = activeRoute?.kind ? ROUTE_KIND_LABELS[activeRoute.kind] ?? null : null;
   const latency = typeof activeRoute?.latencyMs === "number" ? `${Math.round(activeRoute.latencyMs)} ms` : null;
-  const detailLine = updatePhase === "checking"
+  const manualUpdates = row.connected && (status?.automaticInstall === false || manualDownloadUrl !== undefined);
+  const detailLine = canaryLine
+    ? canaryLine.text
+    : updatePhase === "checking"
     ? "Checking what's running there…"
     : updatePhase === "sending"
       ? "Sending the update…"
@@ -417,7 +427,12 @@ export function SavedMachineRow({
           : section === "unavailable" && row.unavailableReason
           ? row.unavailableReason
           : row.connected
-            ? [routeLabel ?? "Online", latency, status?.slowLink?.active ? "Slow connection" : null].filter(Boolean).join(" · ")
+            ? [
+                routeLabel ?? "Online",
+                latency,
+                status?.slowLink?.active ? "Slow connection" : null,
+                manualUpdates ? "Manual updates" : null,
+              ].filter(Boolean).join(" · ")
             : targetConnecting && !connectingStale
               ? "Connecting…"
               : onlineLine
@@ -485,11 +500,22 @@ export function SavedMachineRow({
                   tone={showFinalUpdateStatus && updateStatus?.ok && !behind ? "success" : "muted"}
                 />
               ) : null}
-              <span role={updatePhase ? "status" : undefined} style={subTextStyle}>{detailLine}</span>
+              <span role={updatePhase || canaryLine ? "status" : undefined} style={subTextStyle}>{detailLine}</span>
             </div>
           </div>
           <div className="ade-cx-row-actions" style={{ alignItems: "center", gap: 2 }}>
-            {behind && onUpdateAndRestart && !updatePhase ? (
+            {canaryLine?.waitingFor ? (
+              <button
+                type="button"
+                aria-label={canaryLine.waitingFor.cancelLabel}
+                title={canaryLine.waitingFor.cancelLabel}
+                onClick={() => cancelCanaryRollout(canaryLine.waitingFor!.canaryId)}
+                style={{ ...outlineButton({ height: 28, padding: "0 11px", fontSize: 11.5 }), marginRight: 4 }}
+              >
+                Cancel
+              </button>
+            ) : null}
+            {behind && onUpdateAndRestart && !updatePhase && !canaryLine ? (
               <button
                 type="button"
                 disabled={busy || updating || checkingUpdate || (manualDownloadUrl !== undefined && !manualDownloadUrl)}

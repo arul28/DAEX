@@ -3,6 +3,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { AppleLaneDeviceOrigin } from "../../../shared/types/iosSimulator";
 import { applePowerFromPhase, laneDeviceBooted } from "./appleDeviceState";
 import { useDeviceMachinePin } from "./useDeviceMachinePin";
+import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 
 /**
  * The tools grid card's one fact about the Apple tool: which device this lane
@@ -22,6 +23,20 @@ import { useDeviceMachinePin } from "./useDeviceMachinePin";
  */
 
 const POLL_MS = 6_000;
+const PUSH_BACKED_POLL_MS = 30_000;
+
+function sameAppleLaneDeviceCard(
+  a: AppleLaneDeviceCard | null,
+  b: AppleLaneDeviceCard | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.name === b.name
+    && a.state === b.state
+    && a.laneId === b.laneId
+    && a.udid === b.udid
+    && a.origin === b.origin;
+}
 
 export type AppleLaneDeviceCard = {
   name: string;
@@ -77,35 +92,64 @@ export function useAppleLaneDeviceCard(args: {
       return undefined;
     }
     let cancelled = false;
+    let inFlight = false;
+    let lastReadAtMs = 0;
+    let wasPaused = !isWindowActive();
+
     const read = async () => {
+      if (inFlight || cancelled) return;
       const api = window.ade?.iosSimulator;
       const pin = pinRef.current;
       if (!api?.deviceList || !pin) {
         if (!cancelled) setCard(null);
         return;
       }
-      const listed = await api
-        .deviceList({ laneId, installed: true }, pin)
-        .catch(() => null);
-      if (cancelled) return;
-      const lane = listed?.lane ?? null;
-      if (!lane) {
-        setCard(null);
-        return;
+      inFlight = true;
+      lastReadAtMs = Date.now();
+      try {
+        const listed = await api
+          .deviceList({ laneId, installed: true }, pin)
+          .catch(() => null);
+        if (cancelled) return;
+        const lane = listed?.lane ?? null;
+        if (!lane) {
+          setCard(null);
+          return;
+        }
+        const next: AppleLaneDeviceCard = {
+          name: lane.name,
+          state: laneDeviceBooted(listed) ? "running" : "off",
+          laneId: lane.laneId,
+          udid: lane.udid,
+          origin: lane.origin,
+        };
+        setCard((current) => (sameAppleLaneDeviceCard(current, next) ? current : next));
+      } finally {
+        inFlight = false;
       }
-      setCard({
-        name: lane.name,
-        state: laneDeviceBooted(listed) ? "running" : "off",
-        laneId: lane.laneId,
-        udid: lane.udid,
-        origin: lane.origin,
-      });
     };
     void read();
-    const timer = window.setInterval(() => void read(), POLL_MS);
+    const hasPushEvents = typeof window.ade?.iosSimulator?.onEvent === "function" && runtimePin?.kind !== "remote";
+    const pollIntervalMs = hasPushEvents ? PUSH_BACKED_POLL_MS : POLL_MS;
+    const timer = window.setInterval(() => {
+      if (isWindowActive()) void read();
+    }, pollIntervalMs);
+    const onActiveChange = () => {
+      const activeNow = isWindowActive();
+      if (activeNow && wasPaused) {
+        wasPaused = false;
+        if (Date.now() - lastReadAtMs >= POLL_MS) {
+          void read();
+        }
+      } else if (!activeNow) {
+        wasPaused = true;
+      }
+    };
+    const unsubscribeActive = subscribeWindowActive(onActiveChange);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      unsubscribeActive();
     };
   }, [enabled, laneId, readNonce, refreshKey, runtimePin?.key]);
 

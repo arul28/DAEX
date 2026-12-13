@@ -7,6 +7,7 @@ import {
   type ReleaseManifest,
   type UpdateTrack,
 } from "./updateTrack";
+import type { UpdateFailureReason, UpdateHealthOutcome, UpdateKind } from "./updateHealth";
 import { compareUpdateVersions } from "./updateVersions";
 
 /**
@@ -194,6 +195,15 @@ export function parseTrafficCopPolicy(raw: unknown): TrafficCopUpdatePolicy | nu
   };
 }
 
+export function revokedVersionsForPlatform(
+  revokedVersions: readonly TrafficCopRevokedRelease[],
+  platform: TrafficCopPlatform,
+): string[] {
+  return revokedVersions
+    .filter((entry) => entry.platform === "*" || entry.platform === platform)
+    .map((entry) => entry.version);
+}
+
 export function findRevokedReleaseInPolicy(
   revokedVersions: readonly TrafficCopRevokedRelease[],
   version: string | null | undefined,
@@ -337,6 +347,52 @@ export async function setTrafficCopAccountTrack(args: {
   return { ok: true, track: savedTrack, updatedAt };
 }
 
+export type TrafficCopUpdateHealthReport = {
+  version: string;
+  track: UpdateTrack;
+  outcome: UpdateHealthOutcome;
+  updateKind?: UpdateKind;
+  failureReason?: UpdateFailureReason | null;
+  shellVersion?: string | null;
+};
+
+/**
+ * `POST /updates/health`: this machine's check-in on the update it runs.
+ * Needs the account token and the machine key (the server derives the
+ * machine hash and ring itself). Resolves with the HTTP status; throws only
+ * on a network error or timeout.
+ */
+export async function reportTrafficCopUpdateHealth(args: {
+  baseUrl: string;
+  accessToken: string;
+  machineKey: string;
+  report: TrafficCopUpdateHealthReport;
+  platform?: TrafficCopPlatform;
+  appId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; status: number }> {
+  const base = normalizeTrafficCopBaseUrl(args.baseUrl);
+  if (!base) throw new Error("traffic_cop_no_base_url");
+  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/health`, {
+    method: "POST",
+    headers: buildTrafficCopHeaders(
+      { accessToken: args.accessToken, machineKey: args.machineKey },
+      { accept: "application/json", "content-type": "application/json" },
+    ),
+    body: JSON.stringify({
+      appId: args.appId?.trim() || TRAFFIC_COP_APP_ID,
+      platform: args.platform ?? trafficCopPlatformSlug(),
+      ...args.report,
+    }),
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
+  });
+  await response.body?.cancel().catch(() => undefined);
+  return { ok: response.ok, status: response.status };
+}
+
 export type TrafficCopManifestFetchResult =
   | { kind: "ok"; body: unknown; version: string | null; ring: string | null; source: string | null }
   | { kind: "revoked"; version: string | null; reason: string | null }
@@ -457,4 +513,84 @@ export async function resolveTrackManifestWithTrafficCopFallback(args: {
     return { kind: "unreadable", raw, source: "github" };
   }
   return { kind: "ok", manifest: parsed, raw, source: "github" };
+}
+
+export type TrafficCopLayerOfferFetchResult =
+  /** `layerOffer` is UNSIGNED and unparsed; the layer applier parses and verifies it. */
+  | { kind: "ok"; layerOffer: unknown; version: string | null }
+  /** 410: the running version or layer was revoked. */
+  | { kind: "revoked"; version: string | null; layerId: string | null; reason: string | null }
+  /** 503 + `x-daex-update-halted`: rollout halted (optionally naming the running layer). */
+  | { kind: "halted"; version: string | null; layerId: string | null; reason: string | null }
+  /** 404: no manifest endpoint or nothing offered; treat as "no layer offer". */
+  | { kind: "not_found" };
+
+/**
+ * Asks Traffic Cop (`GET /updates/manifest`) what this machine should run next,
+ * including an optional fast-layer `layerOffer`. The running effective version
+ * and active desktop `layerId` are sent so the server can answer `410` when the
+ * layer this machine runs was revoked. Bounded by a timeout; account
+ * credentials only ever go to the directory origin.
+ */
+export async function fetchTrafficCopLayerOffer(args: {
+  baseUrl: string;
+  track: UpdateTrack;
+  auth?: TrafficCopAuthContext | null;
+  currentVersion: string;
+  shellVersion: string;
+  layerId?: string | null;
+  platform?: TrafficCopPlatform;
+  appId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<TrafficCopLayerOfferFetchResult> {
+  const base = normalizeTrafficCopBaseUrl(args.baseUrl);
+  if (!base) throw new Error("traffic_cop_no_base_url");
+  const params = new URLSearchParams({
+    appId: args.appId?.trim() || TRAFFIC_COP_APP_ID,
+    platform: args.platform ?? trafficCopPlatformSlug(),
+    track: args.track,
+    currentVersion: args.currentVersion,
+    shellVersion: args.shellVersion,
+  });
+  if (args.layerId?.trim()) params.set("layerId", args.layerId.trim());
+  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/manifest?${params.toString()}`, {
+    method: "GET",
+    headers: buildTrafficCopHeaders(args.auth, { accept: "application/json" }),
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
+  });
+  if (response.status === 410 || response.headers.get("x-daex-update-revoked") === "1") {
+    const body = asRecord(await response.json().catch(() => null));
+    return {
+      kind: "revoked",
+      version: stringOrNull(body?.version) ?? stringOrNull(response.headers.get("x-daex-update-version")),
+      layerId: stringOrNull(body?.layerId),
+      reason: stringOrNull(body?.reason),
+    };
+  }
+  if (response.status === 503 && response.headers.get("x-daex-update-halted") === "1") {
+    const body = asRecord(await response.json().catch(() => null));
+    return {
+      kind: "halted",
+      version: stringOrNull(body?.version),
+      layerId: stringOrNull(body?.layerId),
+      reason: stringOrNull(body?.reason),
+    };
+  }
+  if (response.status === 404) {
+    await response.body?.cancel().catch(() => undefined);
+    return { kind: "not_found" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw Object.assign(new Error(`traffic_cop_manifest_http_${response.status}`), { status: response.status });
+  }
+  const body = asRecord(await response.json().catch(() => null));
+  return {
+    kind: "ok",
+    layerOffer: body?.layerOffer ?? null,
+    version: stringOrNull(body?.version),
+  };
 }

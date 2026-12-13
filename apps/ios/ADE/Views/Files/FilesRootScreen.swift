@@ -104,55 +104,124 @@ struct FilesRootScreen: View {
   /// No workspace to browse: a machine is missing, or it exposes none.
   @ViewBuilder
   var filesNoWorkspaceState: some View {
-    let isDisconnected = filesStatus.phase == .disconnected || syncService.activeHostProfile == nil
-    ADEEmptyStateView(
-      symbol: isDisconnected ? "wifi.slash" : "folder.badge.questionmark",
-      title: isDisconnected ? "Files unavailable" : "No workspaces",
-      message: isDisconnected
-        ? "Files need a connected machine. Reconnect or pair a machine in Settings to browse workspaces."
-        : "This machine does not expose any lane workspaces for Files yet."
-    ) {
-      Button(syncService.activeHostProfile == nil ? "Open Settings" : "Refresh Files") {
-        if syncService.activeHostProfile == nil {
-          syncService.settingsPresented = true
-        } else {
-          Task { await reload(refreshRemote: true) }
+    let needsPairing = syncService.activeHostProfile == nil
+    let isConnecting = syncService.connectionState == .connecting
+      && syncService.relayAuthorizationRequirement == nil
+    if isConnecting && !needsPairing {
+      ADELoadingStateView(title: "Connecting…")
+        .frame(maxWidth: 520)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      let isDisconnected = needsPairing || filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable
+      let failure = errorMessage ?? filesStatus.lastError
+      let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
+      ADEEmptyStateView(
+        symbol: isDisconnected ? "wifi.slash" : (failure == nil ? "folder" : "exclamationmark.triangle.fill"),
+        title: isDisconnected ? "Files unavailable" : (failure == nil ? "No workspaces" : "Couldn’t load workspaces"),
+        message: isDisconnected
+          ? "Reconnect or pair a computer in Settings to browse its files."
+          : (failure ?? "This computer has no lane workspaces to browse yet."),
+        tint: isDisconnected || failure != nil ? ADEColor.warning : ADEColor.accent,
+        centered: true
+      ) {
+        Button(actionTitle) {
+          if needsPairing {
+            syncService.settingsPresented = true
+          } else {
+            Task {
+              if isDisconnected { await syncService.reconnectIfPossible(userInitiated: true) }
+              await reload(refreshRemote: true)
+            }
+          }
         }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true))
+      .frame(maxWidth: 520)
+      .padding(24)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .padding(24)
   }
 
-  /// The tree with its notices and the lane's proof. `showsSearch` is false
-  /// where another bar (the edge bar, the viewer's bar) already carries search.
+  @ViewBuilder
+  private func filesTreeFooter(_ workspace: FilesWorkspace) -> some View {
+    if workspace.laneId != nil {
+      FilesProofListSection(
+        artifacts: proofArtifacts,
+        errorMessage: proofErrorMessage,
+        onRefresh: { Task { await loadProofArtifacts() } },
+        onOpenArtifact: { artifact in selectedProofArtifact = artifact },
+        onCopyReference: { artifact in UIPasteboard.general.string = artifact.uri }
+      )
+    }
+  }
+
+  private func filesTreeState(_ workspace: FilesWorkspace, failure: String?) -> some View {
+    let offline = failure != nil && workspace.machineName == nil && syncService.connectionState.isHostUnreachable
+    return List {
+      filesListPreamble
+      ADEEmptyStateView(
+        symbol: failure == nil ? "folder" : "exclamationmark.triangle.fill",
+        title: failure == nil ? "Empty workspace" : "Couldn’t load files",
+        message: offline ? "Reconnect to browse this workspace." : (failure ?? "Files you add to this workspace will appear here."),
+        tint: failure == nil ? ADEColor.accent : ADEColor.warning,
+        centered: true
+      ) {
+        Button(offline ? "Reconnect" : (failure == nil ? "Refresh" : "Retry")) {
+          if offline {
+            Task {
+              await syncService.reconnectIfPossible(userInitiated: true)
+              guard treeModel.workspaceId == workspace.id else { return }
+              treeModel.retry("")
+            }
+          } else if failure == nil {
+            Task { await treeModel.refreshVisible() }
+          } else {
+            treeModel.retry("")
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
+      .frame(maxWidth: 520)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 16)
+      .adeFlatRow(separator: .hidden)
+      filesTreeFooter(workspace)
+    }
+    .listStyle(.plain)
+    .scrollContentBackground(.hidden)
+    .adeAtmosphericBackground(.subtle)
+    .refreshable {
+      await refreshFromPullGesture()
+      await treeModel.refreshVisible()
+    }
+  }
+
   @ViewBuilder
   func filesTreeList(selectedPath: String?, onOpenFile: @escaping (String) -> Void) -> some View {
     if let workspace = selectedWorkspace {
-      FilesOutlineTree(
-        model: treeModel,
-        workspace: workspace,
-        selectedPath: selectedPath,
-        isLive: canUseLiveFileActions,
-        onOpenFile: onOpenFile,
-        onRefresh: { await refreshFromPullGesture() }
-      ) {
-        filesListPreamble
-      } footer: {
-        if workspace.laneId != nil {
-          FilesProofListSection(
-            artifacts: proofArtifacts,
-            errorMessage: proofErrorMessage,
-            onRefresh: { Task { await loadProofArtifacts() } },
-            onOpenArtifact: { artifact in selectedProofArtifact = artifact },
-            onCopyReference: { artifact in UIPasteboard.general.string = artifact.uri }
-          )
+      switch treeModel.rootPhase {
+      case .empty:
+        filesTreeState(workspace, failure: nil)
+      case .failed(let message):
+        filesTreeState(workspace, failure: message)
+      case .loading, .ready:
+        FilesOutlineTree(
+          model: treeModel,
+          workspace: workspace,
+          selectedPath: selectedPath,
+          isLive: canUseLiveFileActions,
+          onOpenFile: onOpenFile,
+          onRefresh: { await refreshFromPullGesture() }
+        ) {
+          filesListPreamble
+        } footer: {
+          filesTreeFooter(workspace)
         }
       }
     } else if hasLoadedWorkspaces {
       filesNoWorkspaceState
-        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .adeAtmosphericBackground(.subtle)
     } else {
       // Workspaces still listing: the tree's own skeleton rows.
       List {
@@ -162,7 +231,9 @@ struct FilesRootScreen: View {
         }
       }
       .environment(\.defaultMinListRowHeight, 0)
-      .adeFlatList()
+      .listStyle(.plain)
+      .scrollContentBackground(.hidden)
+      .adeAtmosphericBackground(.subtle)
       .scrollDisabled(true)
     }
   }
@@ -170,8 +241,11 @@ struct FilesRootScreen: View {
   var body: some View {
     Group {
       // Wide windows (the Duo's inner display, an iPad) put the tree beside
-      // the viewer; every other size keeps the phone's push navigation.
-      if duoLayout.isWide && !embeddedInPane {
+      // the viewer; embedded inside Work Tools uses a dedicated stack-free
+      // pane body so it never creates a nested NavigationStack or Files tab bar.
+      if embeddedInPane {
+        filesEmbeddedPaneBody
+      } else if duoLayout.isWide {
         duoFilesWindowBody
       } else {
         filesPhoneBody
@@ -250,6 +324,68 @@ struct FilesRootScreen: View {
     }
   }
 
+  /// Embedded inside Work Tools (Duo pane or iPhone Tools sheet): no nested
+  /// NavigationStack and no Files-tab project-hub chrome. File detail replaces
+  /// the tree in place with a crisp local Back-to-Files bar.
+  @ViewBuilder
+  private var filesEmbeddedPaneBody: some View {
+    if case .editor(let workspaceId, let relativePath, let focusLine)? = navigationPath.last,
+       let workspace = workspaces.first(where: { $0.id == workspaceId }) {
+      VStack(spacing: 0) {
+        HStack(spacing: 8) {
+          Button {
+            ADEHaptics.light()
+            navigationPath.removeAll()
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "chevron.left")
+                .font(.caption.weight(.semibold))
+              Text("Files")
+                .font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(ADEColor.accentText)
+            .frame(minHeight: 36)
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("WorkTools.Files.BackToTree")
+          Text((relativePath as NSString).lastPathComponent)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(ADEColor.surfaceBackground.opacity(0.85))
+        .overlay(alignment: .bottom) { Divider().opacity(0.45) }
+
+        FilesDetailScreen(
+          workspace: workspace,
+          relativePath: relativePath,
+          focusLine: focusLine,
+          transitionNamespace: transitionNamespace,
+          onBack: { navigationPath.removeAll() },
+          navigateToDirectory: { path in
+            navigationPath.removeAll()
+            openDirectory(path, in: workspace)
+          }
+        )
+        .environmentObject(syncService)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+    } else {
+      filesTreeList(selectedPath: selectedFileTransitionPath) { path in
+        guard let workspace = selectedWorkspace else { return }
+        openFile(path, in: workspace, focusLine: nil)
+      }
+      .safeAreaInset(edge: .top, spacing: 0) {
+        filesTreeHeaderRow(showsSearch: true)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+    }
+  }
+
   /// The phone layout: the tree, pushing the viewer.
   private var filesPhoneBody: some View {
     NavigationStack(path: $navigationPath) {
@@ -281,9 +417,13 @@ struct FilesRootScreen: View {
             ADEEmptyStateView(
               symbol: "doc.badge.questionmark",
               title: "File unavailable",
-              message: "The workspace for this file is no longer available."
+              message: "The workspace for this file is no longer available.",
+              centered: true
             )
-            .adeScreenBackground()
+            .frame(maxWidth: 520)
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .adeAtmosphericBackground(.subtle)
             .adeNavigationGlass()
           }
         }
@@ -296,14 +436,41 @@ struct FilesRootScreen: View {
   @ViewBuilder
   func filesTreeHeaderRow(showsSearch: Bool) -> some View {
     if !workspaces.isEmpty {
-      FilesTreeHeaderRow(
-        workspaces: workspaces,
-        lanes: lanes,
-        selectedWorkspaceId: selectedWorkspaceBinding,
-        isLive: canUseLiveFileActions,
-        showsSearch: showsSearch,
-        onSearch: presentSearch
-      )
+      HStack(spacing: 8) {
+        FilesWorkspacePickerDropdown(
+          workspaces: workspaces,
+          lanes: lanes,
+          selectedWorkspaceId: selectedWorkspaceBinding,
+          isLive: canUseLiveFileActions
+        )
+        .overlay(ADEKitRim(
+          shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+          tint: canUseLiveFileActions ? ADEColor.accent : ADEColor.warning
+        ))
+        if showsSearch {
+          Button(action: presentSearch) {
+            Image(systemName: "magnifyingglass")
+              .font(.system(size: 17, weight: .medium))
+              .foregroundStyle(ADEColor.textPrimary)
+              .frame(width: 44, height: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEPressableCardStyle())
+          .disabled(!canUseLiveFileActions)
+          .accessibilityLabel("Search files")
+        }
+        WorkHeaderOverflowMenu(
+          showsLinear: false,
+          showsCursorCloud: false,
+          actions: WorkRootHeaderActions(
+            onOpenActivity: { syncService.attentionDrawerPresented = true },
+            onOpenSettings: { syncService.settingsPresented = true }
+          )
+        )
+      }
+      .padding(.horizontal, 16)
+      .padding(.bottom, 8)
+      .adeAtmosphericBackground(.subtle)
     }
   }
 

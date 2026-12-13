@@ -182,12 +182,24 @@ export type AutomationRunDetail = {
   ingressEvent: AutomationIngressEventRecord | null;
 };
 
+/**
+ * Who asked for a Run now, a test run, or a webhook replay. Stamped by the
+ * host (the desktop's IPC, the runtime's action server), never taken from an
+ * agent's arguments. A person's request runs unguarded; an agent's is held to
+ * the event-rule ceilings and cannot start a rule from the rule's own chats.
+ * Absent means an agent.
+ */
+export type AutomationRunRequester =
+  | { by: "person" }
+  | { by: "agent"; chatSessionId?: string | null };
+
 export type AutomationManualTriggerRequest = {
   id: string;
   laneId?: string | null;
   reviewProfileOverride?: AutomationReviewProfile | null;
   verboseTrace?: boolean;
   dryRun?: boolean;
+  requestedBy?: AutomationRunRequester | null;
 };
 
 /**
@@ -216,6 +228,7 @@ export type AutomationTestRequest = {
   id: string;
   mode: AutomationTestRunMode;
   event?: AutomationTestEvent | null;
+  requestedBy?: AutomationRunRequester | null;
 };
 
 /**

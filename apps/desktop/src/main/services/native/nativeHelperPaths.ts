@@ -13,10 +13,12 @@
  */
 
 import { runningAppImagePath } from "./runningAppImage";
+import { readMacAppBundleInfo } from "./macAppBundleInfo";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { resolveAssociatedAppBundleId } from "../../../../../ade-cli/src/serviceManager/common";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
@@ -310,62 +312,7 @@ export function installedDesktopAppNames(env: NodeJS.ProcessEnv = process.env): 
   return dedupePaths(names);
 }
 
-/** Bundle facts of a macOS app, from its Info.plist. */
-export type MacAppBundleInfo = {
-  id: string | null;
-  version: string | null;
-  /** `CFBundleExecutable`: the file in `Contents/MacOS`. */
-  executable: string | null;
-};
-
-/** Bundle facts already read, by Info.plist path and file identity: status polls resolve helpers often. */
-const bundleInfoCache = new Map<string, { stamp: string; info: MacAppBundleInfo }>();
-
-function plistString(raw: string, key: string): string | null {
-  const match = new RegExp(`<key>\\s*${key}\\s*</key>\\s*<string>\\s*([^<]+?)\\s*</string>`, "i").exec(raw);
-  return match?.[1]?.trim() || null;
-}
-
-function bundleInfoFromXml(raw: string): MacAppBundleInfo {
-  return {
-    id: plistString(raw, "CFBundleIdentifier"),
-    version: plistString(raw, "CFBundleShortVersionString"),
-    executable: plistString(raw, "CFBundleExecutable"),
-  };
-}
-
-/**
- * The bundle id, short version and executable of a macOS app bundle. XML
- * Info.plists are read directly; a binary one goes through `plutil`. Null when
- * the bundle has no Info.plist.
- */
-export function readMacAppBundleInfo(appPath: string): MacAppBundleInfo | null {
-  const plist = path.join(appPath, "Contents", "Info.plist");
-  try {
-    const stat = fs.statSync(plist);
-    // The inode matters: an update swaps a new bundle in at the same path, and
-    // its Info.plist can carry the same mtime.
-    const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-    const cached = bundleInfoCache.get(plist);
-    if (cached && cached.stamp === stamp) return cached.info;
-    const raw = fs.readFileSync(plist);
-    let info: MacAppBundleInfo;
-    if (raw.subarray(0, 6).toString("latin1") === "bplist" && process.platform === "darwin") {
-      const converted = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", plist], {
-        encoding: "utf8",
-        timeout: 5_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      info = bundleInfoFromXml(converted.status === 0 ? String(converted.stdout ?? "") : "");
-    } else {
-      info = bundleInfoFromXml(raw.toString("utf8"));
-    }
-    bundleInfoCache.set(plist, { stamp, info });
-    return info;
-  } catch {
-    return null;
-  }
-}
+export { readMacAppBundleInfo, type MacAppBundleInfo } from "./macAppBundleInfo";
 
 /** The CFBundleIdentifier of an app bundle. */
 function readBundleIdentifier(appPath: string): string | null {
@@ -777,19 +724,14 @@ function bundleIdentityStamp(appPath: string): string | null {
   }
 }
 
-/**
- * A bundle's signature facts, from the cache while the bundle is unchanged.
- * `verify` also asks whether the signature is valid (`codesign --verify
- * --strict`); the team is read only from a bundle that is not known invalid.
- * A bundle with anything left to judge spends one of `budget`'s checks, and
- * none is left: its facts stay unknown (undefined), as do the ones that timed
- * out, so a later lookup tries again.
- */
-function bundleSignature(
+const execFileAsync = promisify(execFile);
+const spotlightRefreshInFlight = new Map<string, Promise<string | null>>();
+
+async function bundleSignatureAsync(
   appPath: string,
   verify: boolean,
   budget: { left: number },
-): { valid?: boolean; team?: string | null } {
+): Promise<{ valid?: boolean; team?: string | null }> {
   const stamp = bundleIdentityStamp(appPath);
   if (!stamp) return { valid: false, team: null };
   const cached = bundleSignatureCache.get(appPath);
@@ -799,27 +741,72 @@ function bundleSignature(
   if ((needsVerify || needsTeam) && budget.left > 0) {
     budget.left -= 1;
     if (needsVerify) {
-      const result = spawnSync("/usr/bin/codesign", ["--verify", "--strict", appPath], {
-        timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
-        stdio: "ignore",
-      });
-      if (result.status !== null) entry.valid = result.status === 0;
+      try {
+        await execFileAsync("/usr/bin/codesign", ["--verify", "--strict", appPath], {
+          timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
+          windowsHide: true,
+        });
+        entry.valid = true;
+      } catch (error) {
+        const err = error as { killed?: boolean; code?: number | string };
+        if (!err.killed && typeof err.code === "number") {
+          entry.valid = false;
+        }
+      }
     }
     if (entry.valid !== false) {
-      let timedOut = false;
-      const team = readCodeSigningTeam(appPath, {
-        timeoutMs: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
-        run: (command, args, options) => {
-          const result = spawnCodeSigningCommand(command, args, options);
-          timedOut = result.status === null;
-          return result;
-        },
-      });
-      if (!timedOut) entry.team = team;
+      try {
+        const { stdout, stderr } = await execFileAsync("/usr/bin/codesign", ["-dv", "--verbose=2", appPath], {
+          encoding: "utf8",
+          timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
+          windowsHide: true,
+        });
+        const output = `${stderr ?? ""}\n${stdout ?? ""}`;
+        const match = output.match(/TeamIdentifier=([^\s\r\n]+)/);
+        entry.team = match && match[1] && match[1] !== "not" ? match[1] : null;
+      } catch (error) {
+        const err = error as { killed?: boolean; stderr?: string; stdout?: string };
+        if (!err.killed) {
+          const output = `${err.stderr ?? ""}\n${err.stdout ?? ""}`;
+          const match = output.match(/TeamIdentifier=([^\s\r\n]+)/);
+          entry.team = match && match[1] && match[1] !== "not" ? match[1] : null;
+        }
+      }
     }
     bundleSignatureCache.set(appPath, entry);
   }
   return { valid: entry.valid, team: entry.team };
+}
+
+async function refreshSpotlightAppPathAsync(bundleId: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  let found: string | null = null;
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${bundleId}'`], {
+      encoding: "utf8",
+      timeout: 1_500,
+      windowsHide: true,
+    });
+    const hits = String(stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.endsWith(".app") && readBundleIdentifier(line) === bundleId);
+    if (hits.length > 0) {
+      const installed = readInstalledDesktopApp({ platform: "darwin", env });
+      const expectedTeam = (installed ? (await bundleSignatureAsync(installed.path, false, { left: 1 })).team : null) ?? ADE_DEVELOPER_TEAM_ID;
+      const budget = { left: SPOTLIGHT_MAX_CHECKS_PER_LOOKUP };
+      for (const hit of hits) {
+        const signature = await bundleSignatureAsync(hit, true, budget);
+        if (signature.valid === true && signature.team === expectedTeam) {
+          found = hit;
+          break;
+        }
+      }
+    }
+  } catch {
+    found = null;
+  }
+  spotlightAppByBundleId.set(bundleId, { path: found, at: Date.now() });
+  return found;
 }
 
 /**
@@ -828,35 +815,60 @@ function bundleSignature(
  * only when its signature verifies and its team is the installed ADE app's
  * (ADE's own team when no app is installed). An unsigned dev build never
  * passes: it keeps its explicit paths.
+ *
+ * Non-blocking: returns the cached result immediately and primes Spotlight +
+ * `codesign` discovery asynchronously off the event loop so callers never stall
+ * for up to 61.5 s on synchronous `mdfind` / `codesign --verify --strict`.
  */
+function ensureSpotlightRefreshAsync(bundleId: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const cached = spotlightAppByBundleId.get(bundleId);
+  if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) {
+    return Promise.resolve(cached.path);
+  }
+  const existing = spotlightRefreshInFlight.get(bundleId);
+  if (existing) return existing;
+  const promise = refreshSpotlightAppPathAsync(bundleId, env).finally(() => {
+    if (spotlightRefreshInFlight.get(bundleId) === promise) {
+      spotlightRefreshInFlight.delete(bundleId);
+    }
+  });
+  spotlightRefreshInFlight.set(bundleId, promise);
+  return promise;
+}
+
+/**
+ * Prime macOS Spotlight + `codesign` discovery off the event loop and return
+ * the discovered app bundle path (or null). Async startup paths can await this
+ * before declaring an installed helper unavailable when the app lives outside
+ * `/Applications` or `~/Applications`.
+ */
+export function warmSpotlightNativeHelperDiscovery(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+  if (platform !== "darwin") return Promise.resolve(null);
+  return ensureSpotlightRefreshAsync(resolveAssociatedAppBundleId(env), env);
+}
+
+// Pre-warm Spotlight discovery asynchronously on macOS when no standard
+// `/Applications` or `~/Applications` bundle is present, so the first helper
+// request succeeds immediately without ever blocking the event loop.
+if (
+  process.platform === "darwin"
+  && !process.env.VITEST
+  && !readInstalledDesktopApp({ platform: "darwin", env: process.env })
+) {
+  const timer = setTimeout(() => {
+    void warmSpotlightNativeHelperDiscovery(process.env, "darwin");
+  }, 0);
+  timer.unref?.();
+}
+
 function spotlightAppPath(bundleId: string, env: NodeJS.ProcessEnv): string | null {
   const cached = spotlightAppByBundleId.get(bundleId);
   if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) return cached.path;
-  let found: string | null = null;
-  try {
-    const result = spawnSync("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${bundleId}'`], {
-      encoding: "utf8",
-      timeout: 1_500,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const hits = String(result.stdout ?? "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.endsWith(".app") && readBundleIdentifier(line) === bundleId);
-    if (hits.length > 0) {
-      const installed = readInstalledDesktopApp({ platform: "darwin", env });
-      const expectedTeam = (installed ? bundleSignature(installed.path, false, { left: 1 }).team : null) ?? ADE_DEVELOPER_TEAM_ID;
-      const budget = { left: SPOTLIGHT_MAX_CHECKS_PER_LOOKUP };
-      found = hits.find((hit) => {
-        const signature = bundleSignature(hit, true, budget);
-        return signature.valid === true && signature.team === expectedTeam;
-      }) ?? null;
-    }
-  } catch {
-    found = null;
-  }
-  spotlightAppByBundleId.set(bundleId, { path: found, at: Date.now() });
-  return found;
+  void ensureSpotlightRefreshAsync(bundleId, env);
+  return cached?.path ?? null;
 }
 
 /**

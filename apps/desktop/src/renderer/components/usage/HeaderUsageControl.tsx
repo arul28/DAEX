@@ -9,7 +9,17 @@ import { subscribeUsagePopoverRequests } from "../../lib/usagePopover";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { cn } from "../ui/cn";
 import { HeaderSheet } from "../app/HeaderSheet";
-import { headerUsageProviders, quotaPopoverProviders } from "./usageLimitModel";
+import {
+  type LimitCard,
+  type UsageAccountView,
+  buildAccountRows,
+  buildLimitCards,
+  headerUsageProviders,
+  orderLimitCards,
+  poolAccounts,
+  quotaPopoverProviders,
+  selectPrimaryAndSecondaryCards,
+} from "./usageLimitModel";
 import {
   USAGE_HAIRLINE_CLASS,
   USAGE_NUMERIC_CLASS,
@@ -39,22 +49,6 @@ const HeaderUsagePopoverContent = lazy(() =>
 
 const WARNING_COLOR = "var(--color-warning)";
 
-function clampPercent(percent: number): number | null {
-  if (!Number.isFinite(percent)) return null;
-  return Math.max(0, Math.min(100, percent));
-}
-
-function windowPercentFor(
-  snapshot: UsageSnapshot | null,
-  provider: UsageProvider,
-  windowType: "five_hour" | "weekly" | "monthly",
-): number | null {
-  if (!snapshot) return null;
-  const window = snapshot.windows.find((w) => w.provider === provider && w.windowType === windowType);
-  if (!window) return null;
-  return clampPercent(window.percentUsed);
-}
-
 const HEADER_USAGE_PROVIDER_STATUS_REFRESH_MS = 300_000;
 
 type HeaderUsageWindowSummary = {
@@ -62,22 +56,75 @@ type HeaderUsageWindowSummary = {
   loaded: boolean;
   fiveHourPercent: number | null;
   planPercent: number | null;
-  planLabel: "wk" | "mo";
+  planLabel: "wk" | "mo" | "5h";
+  /** A split bucket's group ("Gemini"), for the title; null for one window per type. */
+  planGroup: string | null;
+  fiveHourGroup: string | null;
+  /** Account rows the tile counts for this provider ("2 accounts"). */
+  accountCount: number;
 };
 
-function headerUsageFor(snapshot: UsageSnapshot | null, provider: UsageProvider): HeaderUsageWindowSummary {
-  const weeklyPercent = windowPercentFor(snapshot, provider, "weekly");
-  const monthlyPercent = windowPercentFor(snapshot, provider, "monthly");
-  return {
-    loaded: snapshot != null,
-    fiveHourPercent: windowPercentFor(snapshot, provider, "five_hour"),
-    planPercent: weeklyPercent ?? monthlyPercent,
-    planLabel: weeklyPercent == null && monthlyPercent != null ? "mo" : "wk",
-  };
+/**
+ * A split bucket's group name for the chip's title ("Gemini" from "Weekly ·
+ * Gemini"); null for an account-wide window, which needs none. The chip itself
+ * shows only "wk 10%", and with two independent weeklies that number alone
+ * would not say which allowance it is.
+ */
+function cardGroup(card: LimitCard | null | undefined): string | null {
+  // The window's own label, not the card's: an account-wide window has none,
+  // while the card names it "Weekly".
+  const label = card?.segments[0]?.window.label?.trim();
+  if (!label) return null;
+  const separator = label.indexOf(" · ");
+  return separator >= 0 ? label.slice(separator + 3).trim() || null : label;
 }
 
-function percentLabel(percent: number | null): string {
-  return percent == null ? "…" : `${Math.round(percent)}%`;
+/**
+ * The chip's numbers, read from the same cards as the popover's bento tile:
+ * `buildLimitCards` pools every account (an exhausted login and a fresh one
+ * read 50% left, not whichever window the provider listed first), and
+ * `selectPrimaryAndSecondaryCards` picks the window the tile's hero shows —
+ * the account-wide weekly, else the tightest weekly bucket (Antigravity's
+ * Gemini or Claude & GPT), else the monthly. The ring and the tile can then
+ * never disagree about one provider.
+ */
+function headerUsageFor(
+  snapshot: UsageSnapshot | null,
+  accounts: UsageAccountView[],
+  provider: UsageProvider,
+  nowMs = Date.now(),
+): HeaderUsageWindowSummary {
+  if (!snapshot) {
+    return {
+      loaded: false,
+      fiveHourPercent: null,
+      planPercent: null,
+      planLabel: "wk",
+      planGroup: null,
+      fiveHourGroup: null,
+      accountCount: 0,
+    };
+  }
+  const cards = orderLimitCards(buildLimitCards(provider, snapshot.windows, accounts, nowMs));
+  const { primary } = selectPrimaryAndSecondaryCards(cards);
+  const typeOf = (card: LimitCard) => card.segments[0]?.window.windowType;
+  const primaryType = primary ? typeOf(primary) : null;
+  // The account-wide short window when there is one, else the tightest bucket.
+  const shortCards = cards.filter((card) => card !== primary && typeOf(card) === "five_hour");
+  const fiveHour = shortCards.find((card) => !cardGroup(card))
+    ?? shortCards.reduce<LimitCard | null>(
+      (tightest, card) => (!tightest || card.percentLeft < tightest.percentLeft ? card : tightest),
+      null,
+    );
+  return {
+    loaded: true,
+    fiveHourPercent: fiveHour ? fiveHour.percentUsed : null,
+    planPercent: primary ? primary.percentUsed : null,
+    planLabel: primaryType === "monthly" ? "mo" : primaryType === "five_hour" ? "5h" : "wk",
+    planGroup: cardGroup(primary),
+    fiveHourGroup: cardGroup(fiveHour),
+    accountCount: buildAccountRows(provider, snapshot.windows, accounts, nowMs).length,
+  };
 }
 
 /**
@@ -96,15 +143,17 @@ function headroomLabel(percentUsed: number | null): string {
 }
 
 function formatUsageTitle(provider: UsageProvider, usage: HeaderUsageWindowSummary): string {
-  const plan = `${usage.planLabel} ${headroomLabel(usage.planPercent)}`;
+  const group = (name: string | null) => (name ? ` · ${name}` : "");
+  const plan = `${usage.planLabel} ${headroomLabel(usage.planPercent)}${group(usage.planGroup)}`;
   // Only the windows the provider reports. Before the first snapshot Claude and
   // Codex hold a "5h …" slot; once it lands, an account with no five-hour
   // window (idle, or a plan without one) does not get a phantom one.
   const fiveHourPending = !usage.loaded && (provider === "claude" || provider === "codex");
+  const accounts = usage.accountCount > 1 ? ` · ${usage.accountCount} accounts` : "";
   if (usage.fiveHourPercent != null || fiveHourPending) {
-    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}`;
+    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}${group(usage.fiveHourGroup)}${accounts}`;
   }
-  return plan;
+  return `${plan}${accounts}`;
 }
 
 function formatUpdatedAgo(snapshot: UsageSnapshot | null, nowMs: number): string {
@@ -230,6 +279,10 @@ export function HeaderUsageControl({
   deferInitialRead?: boolean;
 } = {}) {
   const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
+  useEffect(() => {
+    if (open) setHasOpened(true);
+  }, [open]);
   // Other surfaces (the welcome page's usage summary) ask the chip to open.
   // Only the chip answers: the menu-row copy lives inside a closed menu.
   useEffect(() => {
@@ -269,6 +322,32 @@ export function HeaderUsageControl({
     return () => window.clearInterval(timer);
   }, [open, snapshot]);
 
+  // A snapshot can arrive while the chip is closed; measure it from the moment
+  // it landed, not from when the chip mounted or the popover last opened. The
+  // reset timer below then skips only resets that are still ahead.
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [snapshot]);
+
+  // The header chip is always visible and its pick can change when a named
+  // bucket resets, so wake once at the next reset instead of running a clock
+  // for a ring. `nowMs` is a dependency so the timer re-arms after it fires.
+  useEffect(() => {
+    if (!snapshot) return undefined;
+    const now = Date.now();
+    let next = Number.POSITIVE_INFINITY;
+    for (const window of snapshot.windows) {
+      const at = Date.parse(window.resetsAt);
+      if (Number.isFinite(at) && at > now && at < next) next = at;
+    }
+    if (!Number.isFinite(next)) return undefined;
+    const timer = window.setTimeout(
+      () => setNowMs(Date.now()),
+      Math.min(6 * 60 * 60_000, Math.max(1_000, next - now + 1_000)),
+    );
+    return () => window.clearTimeout(timer);
+  }, [snapshot, nowMs]);
+
   // Drop the previous runtime's answer the moment the binding changes, so the
   // old project's meters are not drawn for the fraction of a second the new
   // answer is in flight. Keyed off a ref rather than folded into the fetch
@@ -283,11 +362,14 @@ export function HeaderUsageControl({
 
   const documentVisible = useDocumentVisible();
 
+  const shouldReadProviderStatus = !deferInitialRead || hasOpened;
+
   // Fetch provider connection status so the header only shows configured
-  // Claude/Codex usage meters.
+  // Claude/Codex usage meters. Latched on `hasOpened` when deferred so closing
+  // the popover never triggers an extra `ai.getStatus()` IPC or restarts the timer.
   useEffect(() => {
     if (!window.ade?.ai?.getStatus) return;
-    if (deferInitialRead && !open) {
+    if (!shouldReadProviderStatus) {
       setProviderConnections(undefined);
       return;
     }
@@ -316,7 +398,7 @@ export function HeaderUsageControl({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [bindingRevision, deferInitialRead, documentVisible, open]);
+  }, [bindingRevision, documentVisible, shouldReadProviderStatus]);
 
   const detectedProviders = useMemo<UsageProvider[]>(() => headerUsageProviders({
     connections: providerConnections,
@@ -332,12 +414,15 @@ export function HeaderUsageControl({
     };
   }, [open]);
 
+  // Pooled the same way as the popover's band, so a login read on two
+  // machines is one account and the chip's count matches the tile's.
+  const pooledAccounts = useMemo(() => poolAccounts(snapshot?.accounts), [snapshot?.accounts]);
   const providersWithUsage = useMemo(
     () => detectedProviders.filter((provider) => headerPreferences.providers[provider]).map((provider) => ({
       provider,
-      usage: headerUsageFor(snapshot, provider),
+      usage: headerUsageFor(snapshot, pooledAccounts, provider, nowMs),
     })),
-    [detectedProviders, headerPreferences.providers, snapshot],
+    [detectedProviders, headerPreferences.providers, snapshot, pooledAccounts, nowMs],
   );
   const popoverProviders = useMemo<UsageProvider[]>(() => quotaPopoverProviders({
     connections: providerConnections,
@@ -394,7 +479,7 @@ export function HeaderUsageControl({
       {providersWithUsage.length > 0 ? (
         <span className={cn("shrink-0 text-muted-fg", USAGE_TEXT.micro, USAGE_NUMERIC_CLASS)}>
           {providersWithUsage.map(({ provider, usage }) => (
-            `${humanizeProvider(provider)} ${percentLabel(usage.planPercent)}`
+            `${humanizeProvider(provider)} ${headroomLabel(usage.planPercent)}`
           )).join(" · ")}
         </span>
       ) : null}

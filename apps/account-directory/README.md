@@ -434,11 +434,15 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
+| `POST /updates/health` | Required account bearer + `x-ade-machine-key` of a registered machine | One machine's update health check-in (`healthy`, `rolled_back`, `failed`, closed `failureReason` slug). Deduplicated per machine; a failing check-in runs the auto-brake at once. |
+| `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
+| `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
+| `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -447,6 +451,57 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
+- **Health check-ins, auto-brake and auto-promotion** (migration
+  `0120_update_health_rollout_policies.sql`, `src/updates/healthReports.ts`,
+  `src/updates/rolloutGuard.ts`):
+  - `update_health_reports` keeps one row per machine per
+    `(app, track, version, platform)`; `machine_hash` is SHA-256 of
+    `(app, account, machine key)` made on the server, and `ring_name` is the
+    account's ring read on the server. Only machines the version was served
+    to (`in_audience`: their ring's full-update pin or layer offer, or
+    `default`'s when the ring pins nothing for the platform; when neither
+    pins it, the version GitHub currently serves on that track; a late
+    report counts while the version is still pinned somewhere and the ring
+    has since moved past it) drive the brake and promotion; others show as `outsideAudience`. A crash-looping machine
+    counts once. A failure sticks over a later `healthy` (which only sets `recovered`).
+    `failure_reason` is a closed slug (anything else is stored as `other`);
+    the wire lists live in `apps/desktop/src/shared/updateHealth.ts`. The
+    version must belong to the reported track. The host only counts machines
+    registered to the account (`machines`), and one account may touch 50 rows
+    an hour (429 after). Rows not touched for 30 days are pruned (cron minute
+    23, 500 a tick).
+  - `update_rollout_policies` (per `(app, track)`) starts **observe-only**:
+    `auto_brake_enabled = 0`, `auto_promote_enabled = 0`. Defaults: brake at
+    `>= 2` failing accounts and `>= 10%` of the accounts that reported the
+    version on one platform (distinct accounts, so one account cannot trip it
+    by registering machines; `brake_founder_single_failure` trips on any
+    failing machine of the owner-assigned founder ring); promote `founder ->
+    friends` at 2 healthy founder machines after a 2 h soak and `friends ->
+    default` at 5 healthy friends machines after 6 h, with zero failing
+    machines anywhere for that version.
+  - **Auto-brake**: when on and tripped, revokes the version on that platform
+    (`revoked_releases`, reason `auto_brake:<failing>/<total accounts>_failed_on_<platform>`)
+    and records it in `update_auto_brakes`, in one batch. Only versions pinned
+    in a ring of that track (`unpinned` otherwise); the cron sweeps every
+    pinned version. Never twice for the same count; while revoked the ledger
+    follows the count, so a revocation the owner removed (the brake's, or the
+    owner's own, recorded as `owner_revoked:`) stays removed until a new
+    account fails. Ledger rows are pruned with the check-ins. Observe mode reports
+    `would_trip` and writes nothing.
+  - **Auto-promotion** runs at cron minute 3 of every ten (only for policies
+    with a switch on) and on `evaluate-rollouts`. It never promotes a halted,
+    revoked or auto-braked version, never backwards, never into an unpinned
+    `default` (that ring follows GitHub). Into `default` it copies only the
+    platforms `default` already pins; into another ring the source must pin
+    every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
+    (refusing if the source pin or a halt changed since the checks), which
+    drops layer offers, so `default` never gets one. The healthy count is
+    across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
+    `ready_to_promote`.
+  - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
+    `policy --track beta --auto-brake on --auto-promote on ...`, and
+    `evaluate --track beta [--apply]`; `status` shows the policy and
+    auto-brake alerts.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
   accept optional `runningVersion`, stored on `machines.running_version`.
 - **DAEX Cloud safe return & `/booted` health:** `cloud/updates.ts` reads
@@ -614,7 +669,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -774,7 +829,13 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
   `build.upload_url|start|status|logs|install` build the brain's packed source
-  (or a prebuilt `.app`) on Revyl's runners into the workspace's app.
+  (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
+  Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
+  register a prebuilt `.app` by its content digest with no runner. A new
+  app counts against 50 different apps an account a UTC day
+  (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
+  that day counts once (up to 3 upload sessions), a session registers only
+  its own digest, and a digest lookup never counts.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -1174,11 +1235,12 @@ answer `free_models_off`.
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
 serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity's capacity refuses, or an older yes's, gets the
+`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
-stretch), any refusal there sends the call on to Gravity; after Gravity's
-capacity refused the call, only a refusal of the request itself (400, 413,
-422) reaches the person. A call it never answered counts nowhere. Configuration: the
+stretch), any refusal there sends the call on to Gravity; after Gravity
+couldn't answer the call (its capacity, a call still uncovered after the
+server's card request, unreachable, or a 5xx), only a refusal of the request
+itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`

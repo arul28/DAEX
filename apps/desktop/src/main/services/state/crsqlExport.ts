@@ -47,6 +47,11 @@ export function* exportChangesPlan(
   options: ExportChangesOptions | undefined,
   desiredSiteId: string,
 ): Generator<ExportPlanQuery | typeof EXPORT_PLAN_BEGIN_SNAPSHOT, ExportedChangeRow[], unknown[]> {
+  // Pin the WAL read snapshot BEFORE reading `local_crr_change_suppressions`
+  // so both the suppression watermarks and `crsql_changes` observe the exact
+  // same consistent snapshot (preventing a concurrent writer from committing a
+  // delete + suppression between the two queries and leaking suppressed clears).
+  yield EXPORT_PLAN_BEGIN_SNAPSHOT;
   const suppressionRows = (yield {
     sql: `select table_name,
                   through_db_version
@@ -96,12 +101,6 @@ export function* exportChangesPlan(
     }
     return Buffer.from(row.site_id).toString("hex") !== desiredSiteId;
   };
-  // The crsql_changes vtab aborts a scan ("query aborted", SQLITE_ABORT)
-  // whenever another connection commits mid-read. Outside a transaction
-  // there is no snapshot isolation, so on a busy machine (multi-process
-  // writers) every export dies. A read transaction pins the WAL snapshot
-  // for the duration of the scan, making it immune to concurrent commits.
-  yield EXPORT_PLAN_BEGIN_SNAPSHOT;
   if (maxRows == null) {
     return ((yield { sql: selectSql, params: rangeParams }) as ExportedChangeRow[]).filter(survivesExportFilters);
   }

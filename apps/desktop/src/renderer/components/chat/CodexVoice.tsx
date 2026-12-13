@@ -7,6 +7,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
 import { withChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
+import { useTicker } from "../../lib/ticker";
 
 /**
  * Voice conversations: talk with any chat, carried by Codex voice.
@@ -27,7 +28,10 @@ import { plainErrorText } from "../../lib/plainError";
  * itself gets one summary line when the session ends.
  */
 
-const STATE_POLL_MS = 300;
+// Push events from `agentChat.onEvent` trigger immediate state reads; this
+// gentle fallback catches any non-event state transitions while cutting relay
+// RPC traffic ~85% compared to 300ms unconditional polling.
+const STATE_FALLBACK_POLL_MS = 2_000;
 const LEVEL_TICK_MS = 80;
 /** RMS above this counts as sound; below it is room noise. */
 const SPEAKING_THRESHOLD = 0.035;
@@ -73,6 +77,22 @@ function rms(analyser: AnalyserNode | null, buffer: Float32Array<ArrayBuffer>): 
   let sum = 0;
   for (let i = 0; i < buffer.length; i += 1) sum += buffer[i]! * buffer[i]!;
   return Math.sqrt(sum / buffer.length);
+}
+
+function sameCaptions(
+  a: AgentChatCodexRealtimeCaption[],
+  b: AgentChatCodexRealtimeCaption[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (left.id !== right.id || left.role !== right.role || left.text !== right.text || left.final !== right.final) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cleanError(error: unknown): string {
@@ -332,7 +352,7 @@ export function useCodexVoice({
         }
         setWorking(state.working);
         setCaptions((current) => (
-          JSON.stringify(current) === JSON.stringify(state.captions) ? current : state.captions
+          sameCaptions(current, state.captions) ? current : state.captions
         ));
       } catch (error) {
         logVoice("state read failed", error);
@@ -341,10 +361,25 @@ export function useCodexVoice({
       }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), STATE_POLL_MS);
+    const activeConnection = connectionRef.current;
+    const unsubscribeEvents = activeConnection?.pin && window.ade?.agentChat?.onEvent
+      ? window.ade.agentChat.onEvent((event) => {
+          if (cancelled || event.sessionId !== activeConnection.sessionId) return;
+          void poll();
+        }, activeConnection.pin)
+      : null;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void poll();
+    }, STATE_FALLBACK_POLL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribeEvents?.();
     };
   }, [phase, teardown]);
 
@@ -385,7 +420,7 @@ export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceContro
           active
             ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_18%,transparent)] text-[var(--chat-accent)]"
             : "text-muted-fg/35 hover:bg-[color:color-mix(in_srgb,var(--chat-accent)_10%,transparent)] hover:text-[var(--chat-accent)]",
-          voice.phase === "connecting" ? "animate-pulse" : "",
+          voice.phase === "connecting" ? "ade-stepped-pulse" : "",
           className,
         )}
         aria-label={active ? "End voice" : "Talk to this chat"}
@@ -399,13 +434,8 @@ export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceContro
 }
 
 function useElapsed(startedAt: number | null): string {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (startedAt == null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [startedAt]);
-  return formatCodexVoiceDuration(startedAt == null ? 0 : now - startedAt);
+  const now = useTicker(1_000, startedAt != null);
+  return formatCodexVoiceDuration(startedAt == null ? 0 : Math.max(0, now - startedAt));
 }
 
 /** The waveform's resting shape, so it still reads as a waveform when nothing is happening. */
@@ -422,7 +452,7 @@ function VoiceWaveform({ level, still }: { level: number; still: boolean }) {
     <span
       aria-hidden
       style={{ width: WAVE_WIDTH }}
-      className={cn("flex h-4 shrink-0 items-center justify-between", still && "animate-pulse")}
+      className={cn("flex h-4 shrink-0 items-center justify-between", still && "ade-stepped-pulse")}
     >
       {WAVE_WEIGHTS.map((weight, index) => (
         <span

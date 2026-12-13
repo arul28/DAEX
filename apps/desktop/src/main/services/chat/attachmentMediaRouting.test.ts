@@ -2,14 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { droidPdfDocuments } from "./attachmentMediaRouting";
+import { codexAudioAttachmentDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import { retainedBytesForInline } from "./claudeInlineDocument";
 import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 
 /**
  * Droid PDFs: the main process decides which PDFs go as native documents
  * (the chat's retained-media budget), and the worker reads them (the inline
- * limits). A PDF never silently disappears: it goes inline or as a path hint.
+ * limits). OpenCode gets file parts for what its server passes on. An
+ * attachment never silently disappears: it goes inline or as a path hint.
  */
 
 const tempDirs: string[] = [];
@@ -112,5 +113,102 @@ describe("materializeWorkerPdfDocuments", () => {
     expect(result.omittedHints[1]).toContain("inline limit");
     expect(result.omittedHints[2]).toContain(`[File attached (application/pdf): ${changed}] Not sent inline: it changed after it was checked.`);
     expect(result.failures).toEqual([]);
+  });
+});
+
+describe("openCodeMediaFiles", () => {
+  it("never hands OpenCode an audio or video file part, which its server drops: each goes as a path hint", () => {
+    const root = makeTempDir();
+    const pdf = path.join(root, "spec.pdf");
+    const image = path.join(root, "shot.png");
+    const video = path.join(root, "clip.mp4");
+    const audio = path.join(root, "voice.mp3");
+    writePdf(pdf, 1);
+    fs.writeFileSync(image, Buffer.alloc(3000, 1));
+    fs.writeFileSync(video, Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(64)]));
+    fs.writeFileSync(audio, Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]));
+    const attachment = (file: string) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root });
+
+    // The model lists every kind (a catalog that says it reads audio and video): OpenCode still drops them.
+    const routed = openCodeMediaFiles({
+      attachments: [attachment(pdf), { ...attachment(image), type: "image" as const }, attachment(video), attachment(audio)],
+      mediaInput: ["audio", "video", "pdf"],
+      byteSize: (entry) => fs.statSync(entry._resolvedPath).size,
+    });
+
+    expect(routed.filePaths).toEqual([pdf, image]);
+    expect(routed.hints).toHaveLength(2);
+    expect(routed.hints[0]).toContain(video);
+    expect(routed.hints[1]).toContain(audio);
+  });
+});
+
+describe("codexAudioAttachmentDecision", () => {
+  it("routes supported audio bytes inline only on audio-capable models and gives path hints for every skip", async () => {
+    const mp3Bytes = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]);
+    const oggBytes = Buffer.concat([Buffer.from("OggS"), Buffer.alloc(64)]);
+
+    const okMp3 = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/memo.mp3",
+      supportsAudioInput: true,
+      byteLength: mp3Bytes.byteLength,
+      readBytes: () => mp3Bytes,
+    });
+    expect(okMp3).toMatchObject({ inline: true, extension: ".mp3", pathText: expect.stringContaining("/workspace/memo.mp3") });
+
+    // `.opus` is `audio/ogg` (even when declared as `audio/opus`); Codex checks extension strictly, so staging rewrites to `.ogg`.
+    const okOpus = await codexAudioAttachmentDecision({
+      attachment: { type: "file", mimeType: "audio/opus" },
+      agentPath: "/workspace/clip.opus",
+      supportsAudioInput: true,
+      byteLength: oggBytes.byteLength,
+      readBytes: () => oggBytes,
+    });
+    expect(okOpus).toMatchObject({ inline: true, extension: ".ogg" });
+
+    // Non-audio model (e.g. GPT-6.2 Sol) gets a path hint without reading disk bytes.
+    let readCalled = false;
+    const unsupportedModel = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/memo.mp3",
+      supportsAudioInput: false,
+      byteLength: mp3Bytes.byteLength,
+      readBytes: () => {
+        readCalled = true;
+        return mp3Bytes;
+      },
+    });
+    expect(unsupportedModel).toMatchObject({ inline: false, reason: "unsupported_model" });
+    expect(readCalled).toBe(false);
+
+    // Unsupported format (FLAC) and fake text bytes never go as `localAudio`.
+    const flac = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/lossless.flac",
+      supportsAudioInput: true,
+      byteLength: 1024,
+      readBytes: () => Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)]),
+    });
+    expect(flac).toMatchObject({ inline: false, reason: "unsupported_format" });
+
+    const fakeMp3 = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/notes.mp3",
+      supportsAudioInput: true,
+      byteLength: 16,
+      readBytes: () => Buffer.from("just plain text!"),
+    });
+    expect(fakeMp3).toMatchObject({ inline: false, reason: "invalid_bytes" });
+
+    // FLAC bytes renamed to `.mp3` must not pass as MP3 `localAudio`.
+    const flacAsMp3 = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/disguised.mp3",
+      supportsAudioInput: true,
+      byteLength: 68,
+      readBytes: () => Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)]),
+    });
+    expect(flacAsMp3).toMatchObject({ inline: false, reason: "invalid_bytes" });
   });
 });

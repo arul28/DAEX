@@ -6,53 +6,35 @@
  * names the account's live phone, and allows only the calls listed in
  * `phoneRevyl.ts`. Revyl answers the raw accessibility tree and plain device
  * actions; this driver turns them into the same screen text and `act` steps
- * NoMac answers (`cloudPhoneScreenText.ts`), and a build into an upload, a
- * build on Revyl's Xcode runner, an install and a launch. It never calls
+ * NoMac answers (`cloudPhoneScreenText.ts`), and a build (the account's,
+ * `cloudPhoneRevylBuilds.ts`) into an install and a launch. It never calls
  * Revyl's AI-billed steps: an element is found in the tree, here.
  */
 
-import fs from "node:fs";
 import { PNG } from "pngjs";
-import { CLOUD_PHONE_PROVIDERS, withoutPhoneProviderNames, type CloudPhoneBuildNeed } from "../../../../../account-directory/src/cloud/contract";
+import { withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
+import { CloudProviderError } from "./cloudProvider";
 import {
   CloudPhoneError,
   CloudPhoneGoneError,
+  STOREKIT_UUID_PATTERN,
   envValues,
+  readVerifiedStoreKitFile,
   sleep,
   textAnswer,
-  type CloudPhoneBuilt,
   type CloudPhoneDriver,
   type CloudPhoneDriverContext,
   type CloudPhoneHeld,
-  type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
 } from "./cloudPhoneDriver";
 import { findElement, readTarget, screenOf, screenText, stepWords, swipeOnPanel, targetWords, toPanel, type Screen, type StepTarget, type Turn } from "./cloudPhoneScreenText";
 import { BRAND } from "../../../shared/brand";
+import { CONNECT_WAIT_MS, createRevylBuilds, parseJson, refusalOf, refusedError, SAFE_TO_REPEAT, SLOW_CALL_MS, type Raw } from "./cloudPhoneRevylBuilds";
 
-type Raw = { status: number; type: string | null; body: Buffer };
 /** One command's calls: its first finding no live phone means the phone ended before it (`CloudPhoneGoneError`). */
 type Command = { first: boolean };
 const command = (): Command => ({ first: true });
 
-/** A call that installs, launches or hands back a large file waits this long. */
-const SLOW_CALL_MS = 150_000;
-/** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
-const BUILD_KEEP_AWAKE_MS = 60_000;
-/** A build is followed this long (a cold Release build of a large app runs past 15 minutes, seen 2026-12-08; as NoMac's `JOB_WAIT_MS`), read this often. */
-const BUILD_WAIT_MS = 35 * 60_000;
-const BUILD_POLL_MS = 2_000;
-/**
- * A build's log is read in pages this big (Revyl's largest), back from its
- * tail. A failed build's answer reads at most `BUILD_LOG_PAGES` (its first
- * compiler errors sit near the tail: about 900 lines from the end in a 24,000
- * line build); `buildLog` reads the whole of it, up to `BUILD_LOG_ALL_PAGES`.
- */
-const BUILD_LOG_PAGE = 1000;
-const BUILD_LOG_PAGES = 8;
-const BUILD_LOG_ALL_PAGES = 80;
-/** The device can still be connecting for a few seconds after the phone reads ready. */
-const CONNECT_WAIT_MS = 20_000;
 /** `wait` and `gone` read the screen this often, for at most this long. */
 const WAIT_POLL_MS = 700;
 const WAIT_LIMIT_S = 30;
@@ -61,9 +43,12 @@ const LAUNCH_SETTLE_MS = 1_500;
 /** Reads of a just-launched app's screen before its empty answer is shown as it is. */
 const LAUNCH_SETTLE_READS = 4;
 const LOG_LINES = 200;
+const ASYNC_INSTALL_TIMEOUT_MS = 10 * 60_000;
+const ASYNC_INSTALL_POLL_BASE_MS = 500;
+const ASYNC_INSTALL_POLL_MAX_MS = 2_000;
+const ASYNC_INSTALL_POLL_CALL_CAP_MS = 30_000;
+const INSTALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Calls that only read, so a gateway error may be tried again. */
-const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs"]);
 /**
  * `key` step names as Revyl's keys (its CLI's `ParseDeviceKey`): a bare
  * Return and Delete go as `ENTER` and `BACKSPACE`, every other key and any
@@ -128,34 +113,6 @@ const PERF_SECONDS = 5;
 const PERF_READ_LIMIT = 5_000;
 /** Pages read to reach the capture's end: a phone's longest run fits in 3. */
 const PERF_PAGES_MAX = 4;
-
-const parseJson = (raw: Raw): Record<string, unknown> | null => {
-  try {
-    const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-};
-
-/** The server's or Revyl's words for a refusal, without Revyl's name. */
-function refusalOf(raw: Raw): { code: string; message: string } {
-  const body = parseJson(raw);
-  const error = body?.error as { code?: unknown; message?: unknown } | undefined;
-  const detail = body?.detail;
-  const code = typeof error?.code === "string" ? error.code : typeof body?.code === "string" ? body.code : `http_${raw.status}`;
-  const message = typeof error?.message === "string" ? error.message
-    : typeof detail === "string" ? detail
-      : Array.isArray(detail) ? detail.map((item) => (item as { msg?: unknown })?.msg).filter((msg): msg is string => typeof msg === "string").join("; ")
-        : typeof body?.error === "string" ? body.error : "";
-  return { code, message: withoutPhoneProviderNames(message) };
-}
-
-/** A refusal from the server or Revyl, as the error a command answers with. */
-function refusedError(raw: Raw): CloudPhoneError {
-  const { code, message } = refusalOf(raw);
-  return new CloudPhoneError(message || `The cloud iPhone answered ${raw.status}.`, code);
-}
 
 /** A device action's own answer: `{ success, error }`. */
 function actionFailure(raw: Raw): string | null {
@@ -222,19 +179,56 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * that finds no live phone answers `CloudPhoneGoneError` (the service tries
    * a fresh one); a phone still connecting is waited for briefly.
    */
-  async function call(phone: CloudPhoneHeld, action: string, body?: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; cmd?: Command } = {}): Promise<Raw> {
+  async function call(
+    phone: CloudPhoneHeld,
+    action: string,
+    body?: Record<string, unknown>,
+    options: { query?: Record<string, string>; timeoutMs?: number; maxWaitMs?: number; deadlineMs?: number; cmd?: Command } = {},
+  ): Promise<Raw> {
     const first = options.cmd?.first === true;
     if (options.cmd) options.cmd.first = false;
-    const by = Date.now() + CONNECT_WAIT_MS;
+    const hardDeadline = options.deadlineMs;
+    const waitLimitMs = options.maxWaitMs !== undefined ? Math.min(CONNECT_WAIT_MS, Math.max(0, options.maxWaitMs)) : CONNECT_WAIT_MS;
+    const by = hardDeadline !== undefined ? Math.min(hardDeadline, Date.now() + waitLimitMs) : Date.now() + waitLimitMs;
     for (;;) {
+      if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       // Checked before every dispatch, a retry too: the call carries the token signed in now, and
       // after a switch that is another account's, never this command's next step.
-      const client = await ctx.client();
+      // Bound provider acquisition itself by `hardDeadline` so access refresh cannot exceed the install budget (#21).
+      const client = hardDeadline !== undefined
+        ? await (async () => {
+            const rem = hardDeadline - Date.now();
+            if (rem <= 0) return null;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              return await Promise.race([
+                ctx.client(),
+                new Promise<null>((resolve) => {
+                  timer = setTimeout(() => resolve(null), rem);
+                  timer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          })()
+        : await ctx.client();
+      if (!client) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
       if ((client.account ?? null) !== phone.account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");
+      const reqTimeout = hardDeadline !== undefined
+        ? Math.min(options.timeoutMs ?? SLOW_CALL_MS, hardDeadline - Date.now())
+        : options.timeoutMs;
+      if (hardDeadline !== undefined && (reqTimeout ?? 0) <= 0) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       // `phoneId`: the held phone. A replacement (another chat stopped and started one) is refused
       // `phone_not_running`, so a command never goes on on a phone it didn't start on.
-      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: options.timeoutMs });
+      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: reqTimeout });
       const { code } = raw.status === 409 || raw.status >= 500 ? refusalOf(raw) : { code: "" };
       if (raw.status === 409 && code === "phone_not_running") {
         if (first) throw new CloudPhoneGoneError();
@@ -242,15 +236,21 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
       // Ready on the server, still connecting at the phone: a moment more. A gateway error is
       // tried again only for a read: a tap or a build may have happened before the 502.
-      const connecting = (raw.status === 409 && code === "phone_starting") || (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503));
-      if (connecting && Date.now() < by) {
-        await sleep(1_000);
+      const isSafeRead = SAFE_TO_REPEAT.has(action) || action.startsWith("proxy.install_status/");
+      const connecting = (raw.status === 409 && code === "phone_starting") || (isSafeRead && (raw.status === 502 || raw.status === 503));
+      const sleepMs = Math.min(1_000, Math.max(0, by - Date.now()));
+      if (connecting && sleepMs > 0) {
+        await sleep(sleepMs);
         continue;
       }
       if (raw.status < 400) ctx.touched(phone);
       return raw;
     }
   }
+
+  /** The account's builds: a phone up beside one is touched (`proxy.health`) so its idle stop doesn't come first. */
+  const builds = createRevylBuilds(ctx, (phone) => call(phone, "proxy.health"));
+  const { buildOnRunner, buildApp } = builds;
 
   async function callJson(phone: CloudPhoneHeld, action: string, body?: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; cmd?: Command } = {}): Promise<Record<string, unknown>> {
     const raw = await call(phone, action, body, options);
@@ -492,201 +492,152 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         if (screen.elements.length || read >= LAUNCH_SETTLE_READS) return screenText(screen);
       } catch (error) {
         if (error instanceof CloudPhoneGoneError) return "The cloud iPhone stopped right after the launch.";
-        return `The screen couldn't be read just now (${error instanceof Error ? withoutPhoneProviderNames(error.message) : "no answer"}). Run ade apple snapshot to look again.`;
+        return `The screen couldn't be read just now (${error instanceof Error ? withoutPhoneProviderNames(error.message) : "no answer"}). Run daex apple snapshot to look again.`;
       }
     }
   }
+
+  const FAILED_INSTALL_STATES = new Set(["failed", "error", "cancelled", "canceled", "timed_out", "timeout"]);
+  const SUCCEEDED_INSTALL_STATES = new Set(["completed", "succeeded", "success", "installed", "ok", "done"]);
+  const PENDING_INSTALL_STATES = new Set(["accepted", "queued", "pending", "running", "in_progress", "installing", "started"]);
 
   /**
-   * One build call for the account, with or without a phone up: a build
-   * belongs to the account, so it names no phone. Checked against the account
-   * the command began under before every dispatch; a read is tried again on a
-   * gateway error.
+   * Single strict install-response validator matching server semantics (#20):
+   * explicit failures ALWAYS win over `bundle_id` or nested fields, and a bare `bundle_id` never proves success.
    */
-  async function accountCall(account: string | null, action: string, body: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[] } = {}): Promise<Raw> {
-    const by = Date.now() + CONNECT_WAIT_MS;
-    for (;;) {
-      const client = await ctx.client();
-      if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
-      if ((client.account ?? null) !== account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");
-      const raw = await client.phoneCall({
-        action,
-        body,
-        ...(options.query ? { query: options.query } : {}),
-        ...(options.builds?.length ? { builds: [...options.builds] } : {}),
-        providers: CLOUD_PHONE_PROVIDERS,
-      }, { timeoutMs: options.timeoutMs });
-      if (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503) && Date.now() < by) {
-        await sleep(1_000);
-        continue;
+  function classifyInstallBody(body: Record<string, unknown> | null): { verdict: "succeeded" | "failed" | "pending" | "invalid"; bundleId: string | null; error: string | null } {
+    if (!body) return { verdict: "invalid", bundleId: null, error: null };
+    const containers: Array<Record<string, unknown>> = [body];
+    for (const key of ["result", "data"] as const) {
+      const candidate = body[key];
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        containers.push(candidate as Record<string, unknown>);
       }
-      return raw;
     }
-  }
-
-  async function accountJson(account: string | null, action: string, body: Record<string, unknown>, options: Parameters<typeof accountCall>[3] = {}): Promise<Record<string, unknown>> {
-    const raw = await accountCall(account, action, body, options);
-    if (raw.status >= 400) throw refusedError(raw);
-    return parseJson(raw) ?? {};
-  }
-
-  /** This account's builds run on the phone itself (NoMac's): the server's answer to a build with no phone. */
-  const buildsOnPhone = (raw: Raw): boolean => raw.status === 409 && refusalOf(raw).code === "phone_builds_on_phone";
-
-  /** Uploads the packed project as a build's source: the key Revyl stored it under, or `phone_builds`. */
-  async function uploadSource(account: string | null, packed: { file: string; size: number }, builds: readonly CloudPhoneBuildNeed[] | undefined): Promise<string | "phone_builds"> {
-    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size }, { builds });
-    if (buildsOnPhone(raw)) return "phone_builds";
-    if (raw.status >= 400) throw refusedError(raw);
-    const link = parseJson(raw) ?? {};
-    const url = link.upload_url;
-    const fields = link.upload_fields as Record<string, unknown> | undefined;
-    if (typeof url !== "string" || !url.startsWith("https://") || !fields || typeof fields.key !== "string") {
-      throw new CloudPhoneError("The cloud iPhone gave no place to upload the project.", "upload_failed");
-    }
-    // A presigned POST: its fields, then the file last. The file is read from disk as it goes.
-    const form = new FormData();
-    for (const [name, value] of Object.entries(fields)) if (typeof value === "string") form.append(name, value);
-    form.append("file", await fs.openAsBlob(packed.file, { type: "application/gzip" }), "source.tar.gz");
-    const posted = await ctx.fetcher(url, { method: "POST", body: form, signal: AbortSignal.timeout(30 * 60_000) });
-    if (!posted.ok) throw new CloudPhoneError(`Uploading the project failed (${posted.status}).`, "upload_failed");
-    return fields.key;
-  }
-
-  /** The build's own step (ADE's, `type: run`), as Revyl's status lists it. */
-  const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null =>
-    (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).find((step) => step?.type === "run") ?? null;
-
-  /** Follows a build to its end. `nearlyDone`: once, when the build step passed and only packing the app is left. */
-  async function followBuild(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<CloudPhoneBuilt> {
-    const started = Date.now();
-    let told = !nearlyDone;
-    for (;;) {
-      const status = await accountJson(account, "build.status", { job });
-      const state = String(status.status ?? "").toLowerCase();
-      if (state === "success" || state === "succeeded" || state === "completed") {
-        const version = typeof status.version_id === "string" ? status.version_id : null;
-        if (!version) return { ok: false, job, answer: textAnswer(`${doing}: the build finished but left no app.`, true) };
-        return { ok: true, version, seconds: Math.round((Date.now() - started) / 1000), job };
+    const nested = containers[1] ?? null;
+    const bundleId = typeof nested?.bundle_id === "string"
+      ? nested.bundle_id
+      : typeof body.bundle_id === "string" ? body.bundle_id : null;
+    const states: string[] = [];
+    let rawErr: string | null = null;
+    let hasFailure = false;
+    for (const obj of containers) {
+      if (obj.success === false || obj.ok === false || obj.installed === false || obj.error === true) hasFailure = true;
+      if (typeof obj.error === "string" && obj.error.trim()) {
+        rawErr ??= obj.error.trim();
+        hasFailure = true;
+      } else if (obj.error != null && typeof obj.error === "object") {
+        hasFailure = true;
       }
-      if (state === "failed" || state === "error" || state === "cancelled" || state === "canceled" || state === "timeout") {
-        return { ok: false, job, answer: textAnswer(await buildErrors(account, job, status), true) };
+      for (const field of ["status", "state"] as const) {
+        if (typeof obj[field] === "string" && obj[field].trim()) {
+          const normalized = obj[field].trim().toLowerCase();
+          if (FAILED_INSTALL_STATES.has(normalized)) hasFailure = true;
+          states.push(normalized);
+        }
       }
-      if (!told && String(runStepOf(status)?.status ?? "").toLowerCase() === "success") {
-        told = true;
-        nearlyDone?.();
+    }
+    if (hasFailure) {
+      const msg = rawErr
+        ? withoutPhoneProviderNames(rawErr)
+        : states.some((s) => s === "cancelled" || s === "canceled")
+          ? "install was cancelled"
+          : "the phone refused it";
+      return { verdict: "failed", bundleId, error: msg };
+    }
+    if (states.some((s) => PENDING_INSTALL_STATES.has(s))) {
+      return { verdict: "pending", bundleId, error: null };
+    }
+    for (const obj of containers) {
+      if (obj.success === true || obj.installed === true) {
+        return { verdict: "succeeded", bundleId, error: null };
       }
-      if (Date.now() - started > BUILD_WAIT_MS) throw new CloudPhoneError(`${doing} is still running after ${Math.round(BUILD_WAIT_MS / 60_000)} minutes.`, "tool_timeout");
-      await sleep(BUILD_POLL_MS);
     }
-  }
-
-  /**
-   * A build's log lines, oldest first, read back from the tail a page at a
-   * time (`before_id`, Revyl's cursor for older lines) for at most `pages`
-   * pages; `step`, only that step's. `complete` when it reached the start.
-   */
-  async function logLines(account: string | null, job: string, pages: number, step: number | null): Promise<{ lines: string[]; complete: boolean }> {
-    const lines: string[] = [];
-    let before: string | null = null;
-    for (let page = 0; page < pages; page += 1) {
-      const query: Record<string, string> = { limit: String(BUILD_LOG_PAGE), ...(step != null ? { step_index: String(step) } : {}), ...(before ? { before_id: before } : {}) };
-      const logs: Record<string, unknown> | null = await accountJson(account, "build.logs", { job }, { query }).catch((error: unknown) => {
-        ctx.logger?.warn?.("cloud_phone.build_logs_failed", { error: error instanceof Error ? error.message : String(error) });
-        return null;
-      });
-      if (!logs) return { lines, complete: false };
-      const events = Array.isArray(logs.events) ? (logs.events as Array<Record<string, unknown>>) : [];
-      lines.unshift(...events.map((event) => (typeof event.message === "string" ? event.message : "")).filter(Boolean));
-      const previous: string | null = logs.has_more_before === true && typeof logs.previous_cursor === "string" ? logs.previous_cursor : null;
-      // A cursor that didn't move would read the same page again: stop rather than repeat it.
-      if (!events.length || !previous || previous === before) return { lines, complete: !previous };
-      before = previous;
+    if (states.some((s) => SUCCEEDED_INSTALL_STATES.has(s))) {
+      return { verdict: "succeeded", bundleId, error: null };
     }
-    return { lines, complete: false };
+    return { verdict: "invalid", bundleId, error: null };
   }
 
-  /** A failed build's own error lines, as Xcode wrote them. */
-  async function buildErrors(account: string | null, job: string, status: Record<string, unknown>): Promise<string> {
-    // The build step's lines only; the compiler's errors sit before its "BUILD FAILED" tail.
-    const step = Number(runStepOf(status)?.index);
-    const read = await logLines(account, job, BUILD_LOG_PAGES, Number.isInteger(step) ? step : null);
-    // Revyl logs the step's own command (ADE's script) as a line when it runs and when it fails: never an error of the app's.
-    const lines = read.lines.filter((line) => !line.includes("ade_xcodebuild"));
-    const compiler = [...new Set(lines.filter((line) => /:\d+(:\d+)?: (fatal )?error:/.test(line)))];
-    // Xcode's own summary of what failed (a script phase, a copy): its heading up to "(N failures)".
-    const summaryAt = lines.findIndex((line) => /^The following build commands failed:/.test(line.trim()));
-    const summaryEnd = summaryAt < 0 ? -1 : lines.findIndex((line, index) => index > summaryAt && /^\(\d+ failures?\)$/.test(line.trim()));
-    const summary = summaryAt < 0 ? [] : lines.slice(summaryAt, summaryEnd < 0 ? summaryAt + 12 : summaryEnd + 1).map((line) => line.trimEnd());
-    // The first compiler errors are the cause; without any, the lines that say error, then what stopped the build.
-    const errors = [...new Set(lines.filter((line) => /error:|\berror\b|No (Xcode|scheme)/i.test(line) && !/^\s*builtin-/.test(line)))];
-    // The runner's own toolchain line rides along: the brain moves a Metal build on it (`missedMetal`).
-    const metal = compiler.length ? lines.filter((line) => /missing Metal Toolchain/i.test(line)).slice(-1) : [];
-    const shown = compiler.length
-      ? [...compiler.slice(0, 40), ...metal]
-      : [...errors.slice(0, 20), ...(summary.length ? ["", ...summary] : []), ...(errors.length || summary.length ? [] : lines.slice(-40))];
-    // Revyl's `error` repeats a failed step's whole command before "failed with exit code 65": only that part.
-    const why = [status.error, status.suggested_fix]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-      .map((value) => {
-        const exit = /failed with exit code (\d+)\s*$/.exec(value.trim());
-        return exit ? `Its build step failed with exit code ${exit[1]}.` : withoutPhoneProviderNames(value.trim().split("\n").pop()!.trim().slice(0, 300));
-      });
-    // Always named, so the whole log (warnings, the lines around an error) stays one command away.
-    const more = ["", `The whole log: ${BRAND.CLI} apple build-log ${job} --out <file>.`];
-    return ["The build failed.", ...why, ...(shown.length ? ["", ...shown] : []), ...more].join("\n");
-  }
-
-  /** Builds for the account on Revyl's runner, with no phone: the build's version, its errors, or `phone_builds`. */
-  async function buildOnRunner(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds"> {
-    if (awake) return whileAwake(awake, () => buildOnRunner(account, input, nearlyDone));
-    const key = await uploadSource(account, input.project, input.builds);
-    if (key === "phone_builds") return key;
-    const raw = await accountCall(account, "build.start", {
-      source_key: key,
-      ...(input.prebuilt ? { prebuilt: true } : {}),
-      ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
-      ...(input.scheme ? { scheme: input.scheme } : {}),
-      ...(input.configuration ? { configuration: input.configuration } : {}),
-      ...(input.clean ? { clean: true } : {}),
-      ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
-      ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
-      ...(input.xcode ? { xcode: input.xcode } : {}),
-    }, { timeoutMs: SLOW_CALL_MS, builds: input.builds });
-    // Moved between the upload and the start (the route changed): the phone builds.
-    if (buildsOnPhone(raw)) return "phone_builds";
-    if (raw.status >= 400) throw refusedError(raw);
-    const job = parseJson(raw)?.build_job_id;
-    if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
-    return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
-  }
-
-  /** Installs a built version into the live phone; its bundle id, or why not. */
+  /** Installs a built version into the live phone (using async install + install_status polling when available); its bundle id, or why not. */
   async function installVersion(phone: CloudPhoneHeld, version: string, cmd?: Command): Promise<{ bundleId: string | null; failure: string | null }> {
-    const raw = await call(phone, "build.install", { version_id: version }, { timeoutMs: SLOW_CALL_MS, cmd });
+    const deadline = Date.now() + ASYNC_INSTALL_TIMEOUT_MS;
+    const remainingMs = (): number => Math.max(0, deadline - Date.now());
+    const initialBudget = Math.min(SLOW_CALL_MS, remainingMs());
+    if (initialBudget <= 0) return { bundleId: null, failure: "installing the app timed out" };
+    const raw = await call(phone, "build.install", { version_id: version, async: true }, { timeoutMs: initialBudget, maxWaitMs: initialBudget, deadlineMs: deadline, cmd });
     const body = parseJson(raw);
-    return {
-      bundleId: typeof body?.bundle_id === "string" ? body.bundle_id : null,
-      failure: actionFailure(raw),
-    };
-  }
-
-  /**
-   * Work that runs with a phone up but makes no call to it (a build): the
-   * phone is touched every minute meanwhile, so its idle stop doesn't come
-   * first and the build isn't installed on a fresh phone by building again.
-   */
-  async function whileAwake<T>(phone: CloudPhoneHeld, work: () => Promise<T>): Promise<T> {
-    const awake = setInterval(() => {
-      void call(phone, "proxy.health").catch((error: unknown) => {
-        ctx.logger?.warn?.("cloud_phone.build_keep_awake_failed", { error: error instanceof Error ? error.message : String(error) });
-      });
-    }, BUILD_KEEP_AWAKE_MS);
-    try {
-      return await work();
-    } finally {
-      clearInterval(awake);
+    const classified = classifyInstallBody(body);
+    const bundleId = classified.bundleId;
+    if (raw.status >= 400) {
+      return { bundleId, failure: actionFailure(raw) ?? `the phone answered ${raw.status}` };
     }
+    if (classified.verdict === "failed") {
+      return { bundleId, failure: classified.error ?? "the phone refused it" };
+    }
+    const installId = typeof body?.install_id === "string" ? body.install_id.trim() : "";
+    if (raw.status === 202) {
+      if (classified.verdict !== "pending" || body?.status !== "accepted" || !INSTALL_ID_PATTERN.test(installId)) {
+        return { bundleId, failure: "the cloud iPhone returned an invalid async install acknowledgment" };
+      }
+      let delayMs = ASYNC_INSTALL_POLL_BASE_MS;
+      let consecutiveErrors = 0;
+      for (;;) {
+        const rem = remainingMs();
+        if (rem <= 0) {
+          return { bundleId, failure: "installing the app timed out" };
+        }
+        const pollBudget = Math.min(ASYNC_INSTALL_POLL_CALL_CAP_MS, rem);
+        let pollRaw: Raw | null = null;
+        let transportError: string | null = null;
+        try {
+          pollRaw = await call(phone, `proxy.install_status/${installId}`, undefined, { timeoutMs: pollBudget, maxWaitMs: pollBudget, deadlineMs: deadline });
+        } catch (error) {
+          if (error instanceof CloudPhoneGoneError) throw error;
+          if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === "phone_ended")) throw error;
+          const isTransient = error instanceof CloudProviderError && error.code === "network";
+          if (!isTransient) throw error;
+          transportError = error.message;
+        }
+        if (!pollRaw || pollRaw.status >= 400) {
+          consecutiveErrors += 1;
+          const fatalClientError = pollRaw != null && pollRaw.status >= 400 && pollRaw.status < 500 && pollRaw.status !== 408 && pollRaw.status !== 429;
+          if (fatalClientError || consecutiveErrors > 5 || remainingMs() <= 0) {
+            return {
+              bundleId,
+              failure: pollRaw ? (actionFailure(pollRaw) ?? `the phone answered ${pollRaw.status}`) : (transportError ?? "installing the app lost connection"),
+            };
+          }
+        } else {
+          consecutiveErrors = 0;
+          const pollClassified = classifyInstallBody(parseJson(pollRaw));
+          const resolvedBundle = pollClassified.bundleId ?? bundleId;
+          if (pollClassified.verdict === "succeeded") {
+            return { bundleId: resolvedBundle, failure: null };
+          }
+          if (pollClassified.verdict === "failed") {
+            return { bundleId: resolvedBundle, failure: pollClassified.error ?? "the phone refused it" };
+          }
+          if (pollClassified.verdict === "invalid") {
+            return { bundleId: resolvedBundle, failure: "the cloud iPhone returned an invalid install status response" };
+          }
+        }
+        const sleepMs = Math.min(delayMs, remainingMs());
+        if (sleepMs <= 0) {
+          return { bundleId, failure: "installing the app timed out" };
+        }
+        await sleep(sleepMs);
+        delayMs = Math.min(ASYNC_INSTALL_POLL_MAX_MS, delayMs * 2);
+      }
+    }
+    // Synchronous 200 fallback (older workers): require explicit completion verdict (never bare bundle_id).
+    if (raw.status === 200 && classified.verdict === "succeeded") {
+      return { bundleId, failure: null };
+    }
+    return {
+      bundleId,
+      failure: actionFailure(raw) ?? "the cloud iPhone returned an invalid install response",
+    };
   }
 
   /** A launch's own values: its argument tokens and env values, as Revyl's launch takes them. */
@@ -697,8 +648,16 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   }
 
   /** Installs a build into the phone and, unless told not to, launches it: the answer, and its first screen. */
-  async function installBuilt(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }> {
-    const done = built.seconds == null ? "Used the last build that worked (the source hasn't changed since)" : `Built in ${built.seconds} s`;
+  async function installBuilt(
+    phone: CloudPhoneHeld,
+    built: { version: string; seconds: number | null; reusedFingerprint?: boolean },
+    input: { env?: string; launch: boolean; prebuilt?: boolean },
+  ): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }> {
+    const done = built.seconds == null
+      ? "Used the last build that worked (the source hasn't changed since)"
+      : built.reusedFingerprint
+        ? `Reused a matching native build in ${built.seconds} s`
+        : `Built in ${built.seconds} s`;
     const installed = await installVersion(phone, built.version, command());
     if (installed.failure) {
       return { answer: textAnswer(input.prebuilt ? `Installing the app failed: ${installed.failure}.` : `${done}, but installing it failed: ${installed.failure}.`, true), bundleId: installed.bundleId };
@@ -715,7 +674,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   return {
     async read(phone) {
       const client = await ctx.client();
-      const state = await client.phoneState!();
+      const state = await client.phoneState!(phone.slot ? { slot: phone.slot } : undefined);
       const live = state.phone?.id === phone.phoneId ? state.phone : null;
       if (!live) return { state: "gone", code: "phone_gone" };
       if (live.state === "ended") return { state: "ended", end: { why: live.endReason, at: null } };
@@ -770,33 +729,28 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async run(phone, input) {
       // A build belongs to the account: with this phone up it runs as one with none, then goes on it.
-      const built = await buildOnRunner(phone.account, input, undefined, phone);
+      const built = await buildOnRunner(phone.account, input, undefined, phone, phone.slot);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't start the build. Try again.", "build_failed");
       if (!built.ok) return built.answer;
       return (await installBuilt(phone, built, { ...(input.env ? { env: input.env } : {}), launch: true })).answer;
     },
 
     async install(phone, input) {
-      // A `.app` goes up like a project, and Revyl's runner takes it as the build's app.
-      const built = await buildOnRunner(phone.account, { project: input.app, name: "app", prebuilt: true }, undefined, phone);
+      // A build belongs to the account: with this phone up the app becomes one (by its contents, else through a runner), then goes on it.
+      const built = await buildApp(phone.account, input.app, undefined, phone, phone.slot);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't take the app. Try again.", "build_failed");
       if (!built.ok) return { answer: built.answer, bundleId: null };
+      // A call stopped meanwhile (an Expo preview closed) installs nothing.
+      input.app.stillWanted?.();
       return installBuilt(phone, built, { launch: false, prebuilt: true });
     },
 
     buildOnRunner,
+    buildApp,
+    buildLog: builds.buildLog,
+    releaseOnRunner: builds.releaseOnRunner,
+    unsignedIpaOnRunner: builds.unsignedIpaOnRunner,
     installBuilt,
-
-    async buildLog(account, job) {
-      const status = await accountJson(account, "build.status", { job });
-      const { lines, complete } = await logLines(account, job, BUILD_LOG_ALL_PAGES, null);
-      const steps = (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).map((step) => ({
-        name: typeof step.name === "string" ? step.name : `step ${String(step.index ?? "?")}`,
-        status: typeof step.status === "string" ? step.status : null,
-        seconds: Number.isFinite(Number(step.duration_ms)) && step.duration_ms != null ? Math.round(Number(step.duration_ms) / 100) / 10 : null,
-      }));
-      return { status: String(status.status ?? "unknown"), steps, lines, complete };
-    },
 
     async control(phone, input) {
       const { action, value, app } = input;
@@ -813,6 +767,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           // Its launch arguments and env values are for this launch only: the app restarts with them.
           const failure = await act(phone, "launch", { bundle_id: id, ...launchValues(input) }, command());
           if (failure) return done(failure, `Launching ${id}`);
+          if (input.skipSettle) return textAnswer(`Launched ${id}.`);
           return textAnswer(`Launched ${id}.\n\n${await settledScreen(phone)}`);
         }
         case "terminate": {
@@ -836,7 +791,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         case "text_size": {
           // An iPhone takes a content size code alone (Revyl: "Each platform refuses the other's form"); the Mac's
-          // names (`simctl ui content_size`, as `ade apple content-size` documents) map onto them.
+          // names (`simctl ui content_size`, as `daex apple content-size` documents) map onto them.
           const size = (value ?? "").toLowerCase();
           const code = CONTENT_SIZE_CODES[size] ?? (Object.values(CONTENT_SIZE_CODES).includes(size) ? size : null);
           if (!code) return textAnswer("text_size on this cloud iPhone is a content size code: xs, s, m, l (the default), xl, xxl, xxxl, ax-m, ax-l, ax-xl, ax-xxl or ax-xxxl (or the Mac's names, such as accessibility-large). No code is exactly 200%: ax-l is about 194% for body text, ax-xl about 235%.", true);
@@ -904,8 +859,58 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           if (!id) return textAnswer("uninstall needs the app's bundle id (--app).", true);
           return done(await act(phone, "uninstall_app", { bundle_id: id }, command()), `Uninstalled ${id}`);
         }
+        case "storekit": {
+          const rawValue = (value ?? "").trim();
+          const lower = rawValue.toLowerCase();
+          if (!rawValue || lower === "status" || lower === "get") {
+            const read = await callJson(phone, "storekit.get", undefined, { cmd: command() });
+            const ref = read.result && typeof read.result === "object" ? read.result as Record<string, unknown> : null;
+            if (!ref) return textAnswer("No StoreKit configuration is attached.");
+            if (ref.mode === "disabled") return textAnswer("StoreKit testing is disabled.");
+            return textAnswer(`StoreKit configuration attached: ${typeof ref.filename === "string" ? ref.filename : String(ref.file_id ?? "configured")}.`);
+          }
+          if (lower === "disable" || lower === "off" || lower === "none") {
+            await callJson(phone, "storekit.set", { mode: "disabled", file_id: null }, { cmd: command() });
+            return textAnswer("StoreKit testing disabled.");
+          }
+          if (lower === "clear" || lower === "reset" || lower === "delete") {
+            await callJson(phone, "storekit.delete", undefined, { cmd: command() });
+            return textAnswer("Cleared the StoreKit configuration.");
+          }
+          let fileId: string;
+          let label = rawValue;
+          if (STOREKIT_UUID_PATTERN.test(rawValue)) {
+            fileId = rawValue;
+          } else {
+            const verified = input.storekitFile ?? await readVerifiedStoreKitFile(rawValue, input.root);
+            if ("error" in verified) {
+              return textAnswer(verified.error, true);
+            }
+            const { filename, bytes } = verified;
+            label = filename;
+            const presign = await callJson(phone, "storekit.upload_url", { filename, file_size: bytes.length }, { cmd: command() });
+            const uploadUrl = typeof presign.upload_url === "string" ? presign.upload_url : "";
+            const contentType = typeof presign.content_type === "string" && presign.content_type ? presign.content_type : "application/json";
+            const fileObj = presign.file && typeof presign.file === "object" ? presign.file as Record<string, unknown> : null;
+            const uploadedId = typeof fileObj?.id === "string" ? fileObj.id : "";
+            if (!uploadUrl.startsWith("https://") || !STOREKIT_UUID_PATTERN.test(uploadedId)) {
+              throw new CloudPhoneError("The cloud iPhone gave no upload link for the StoreKit file.", "upload_failed");
+            }
+            const put = await ctx.fetcher(uploadUrl, {
+              method: "PUT",
+              headers: { "content-type": contentType },
+              body: new Uint8Array(bytes),
+              signal: AbortSignal.timeout(120_000),
+            });
+            if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit file failed (${put.status}).`, "upload_failed");
+            await callJson(phone, "storekit.complete_upload", { file_id: uploadedId });
+            fileId = uploadedId;
+          }
+          await callJson(phone, "storekit.set", { mode: "file", file_id: fileId });
+          return textAnswer(`StoreKit configuration attached (${label}). Relaunch the app to test local in-app purchases.`);
+        }
         default:
-          return textAnswer(`${action} isn't a control this cloud iPhone does (launch, terminate, uninstall, open_url, location, push, appearance, text_size, grant, revoke, reset_permissions, shake, orientation, fold).`, true);
+          return textAnswer(`${action} isn't a control this cloud iPhone does (launch, terminate, uninstall, open_url, location, push, appearance, text_size, grant, revoke, reset_permissions, storekit, shake, orientation, fold).`, true);
       }
     },
 
@@ -976,6 +981,244 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return { answer: textAnswer(`Stopping the recording failed: ${actionFailure(raw) ?? refusalOf(raw).message}.`, true), video: null };
       }
       return { answer: textAnswer("Recording stopped."), video: { bytes: raw.body, extension: videoExtension(raw.body) } };
+    },
+
+    async networkRequests(phone, input) {
+      const query: Record<string, string> = {};
+      if (input.limit && Number.isInteger(input.limit) && input.limit > 0) query.limit = String(Math.min(500, input.limit));
+      if (input.cursor) query.cursor = input.cursor;
+      const body = await callJson(phone, "proxy.network_requests", undefined, { cmd: command(), ...(Object.keys(query).length ? { query } : {}) });
+      const items = (Array.isArray(body.items) ? body.items : Array.isArray(body.requests) ? body.requests : [])
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object");
+      const pattern = input.grep ? (() => { try { return new RegExp(input.grep!, "i"); } catch { return null; } })() : null;
+      const filtered = input.grep
+        ? items.filter((item) => {
+            const haystack = `${String(item.method ?? "")} ${String(item.url ?? "")} ${String(item.status_code ?? item.status ?? "")}`;
+            return pattern ? pattern.test(haystack) : haystack.toLowerCase().includes(input.grep!.toLowerCase());
+          })
+        : items;
+      if (!filtered.length) return textAnswer(input.grep ? `No network requests match ${JSON.stringify(input.grep)}.` : "No network requests captured yet.");
+      const lines = filtered.slice(-100).map((item) => {
+        const method = String(item.method ?? "GET").toUpperCase();
+        const status = item.status_code ?? item.status ?? "-";
+        const duration = typeof item.duration_ms === "number" ? ` ${Math.round(item.duration_ms)}ms` : "";
+        const url = String(item.url ?? "");
+        return `${method} ${status}${duration} ${url}`;
+      });
+      return textAnswer(`${filtered.length} network request${filtered.length === 1 ? "" : "s"}:\n${lines.join("\n")}`);
+    },
+
+    async a11yAudit(phone) {
+      const raw = await call(phone, "proxy.accessibility_audit", undefined, { cmd: command(), timeoutMs: SLOW_CALL_MS });
+      if (raw.status >= 400) throw refusedError(raw);
+      const body = parseJson(raw);
+      if (!body) {
+        return textAnswer("Accessibility audit failed: the cloud iPhone returned malformed JSON.", true);
+      }
+      if (
+        body.success === false
+        || body.ok === false
+        || (typeof body.error === "string" && body.error.trim().length > 0)
+        || (body.error != null && (typeof body.error === "object" || body.error === true))
+      ) {
+        const err = typeof body.error === "string" && body.error.trim()
+          ? withoutPhoneProviderNames(body.error.trim())
+          : typeof body.message === "string" && body.message.trim()
+            ? withoutPhoneProviderNames(body.message.trim())
+            : "the phone reported an audit failure";
+        return textAnswer(`Accessibility audit failed: ${err}.`, true);
+      }
+      const status = typeof body.status === "string" ? body.status : "";
+      if (status !== "audited" && status !== "ok") {
+        const reason = typeof body.not_audited_detail === "string"
+          ? body.not_audited_detail
+          : typeof body.not_audited_reason === "string"
+            ? body.not_audited_reason
+            : status || "missing audit status";
+        return textAnswer(`Accessibility audit did not run: ${withoutPhoneProviderNames(reason).replace(/\.+$/, "")}.`, true);
+      }
+      if (!Array.isArray(body.findings)) {
+        return textAnswer("Accessibility audit failed: the cloud iPhone returned no findings array.", true);
+      }
+      // Reject malformed or empty finding entries instead of silently dropping them into a clean pass (#26).
+      const findings: Array<Record<string, unknown>> = [];
+      for (const item of body.findings) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone returned malformed finding entries.", true);
+        }
+        const entry = item as Record<string, unknown>;
+        const hasFindingField = ["rule", "id", "title", "message", "description", "suggestion", "severity", "type"]
+          .some((field) => typeof entry[field] === "string" && (entry[field] as string).trim().length > 0);
+        if (!hasFindingField) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone returned an incomplete finding entry.", true);
+        }
+        findings.push(entry);
+      }
+      const omittedCount = typeof body.omitted_finding_count === "number" && Number.isFinite(body.omitted_finding_count)
+        ? body.omitted_finding_count
+        : 0;
+      const reportedTotal = typeof body.total_findings === "number" && Number.isFinite(body.total_findings)
+        ? body.total_findings
+        : typeof body.finding_count === "number" && Number.isFinite(body.finding_count)
+          ? body.finding_count
+          : null;
+      const incomplete = body.truncated === true || body.incomplete === true;
+      if (!findings.length) {
+        if (omittedCount > 0 || incomplete || (reportedTotal !== null && reportedTotal > 0)) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone reported omitted or truncated findings with an empty findings list.", true);
+        }
+        const nodes = typeof body.node_count === "number" ? ` (${body.node_count} elements checked)` : "";
+        return textAnswer(`Accessibility audit passed with 0 findings${nodes}.`);
+      }
+      const lines = findings.slice(0, 50).map((finding) => {
+        const severity = String(finding.severity ?? "warning").toUpperCase();
+        const rule = String(finding.rule ?? "rule");
+        const wcag = Array.isArray(finding.wcag) && finding.wcag.length ? ` [WCAG ${(finding.wcag as unknown[]).map(String).join(", ")}]` : "";
+        const element = finding.element && typeof finding.element === "object" ? finding.element as Record<string, unknown> : null;
+        const target = typeof element?.label === "string" && element.label
+          ? JSON.stringify(element.label)
+          : typeof element?.identifier === "string" && element.identifier ? `#${element.identifier}` : String(element?.type ?? "element");
+        const suggestion = typeof finding.suggestion === "string" && finding.suggestion ? ` — ${withoutPhoneProviderNames(finding.suggestion)}` : "";
+        return `[${severity}] ${rule}${wcag} on ${target}${suggestion}`;
+      });
+      const omitted = typeof body.omitted_finding_count === "number" && body.omitted_finding_count > 0 ? `\n(${body.omitted_finding_count} additional findings omitted)` : "";
+      return textAnswer(`Accessibility audit found ${findings.length} issue${findings.length === 1 ? "" : "s"}:\n${lines.join("\n")}${omitted}`);
+    },
+
+    async a11ySettings(phone, input) {
+      if (input.action === "get") {
+        const body = await callJson(phone, "proxy.accessibility_settings", undefined, { cmd: command() });
+        const pairs = Object.entries(body)
+          .filter(([key, value]) => key !== "success" && value !== null && value !== undefined)
+          .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`);
+        return textAnswer(pairs.length ? `Accessibility settings:\n${pairs.join("\n")}` : "No accessibility settings reported.");
+      }
+      if (input.action === "reset") {
+        const failure = await act(phone, "reset_accessibility_settings", {}, command());
+        return textAnswer(failure ? `Resetting accessibility settings failed: ${failure}.` : "Accessibility settings reset to defaults.", failure != null);
+      }
+      if (typeof input.boldText === "boolean") {
+        return textAnswer("--bold-text is not available on an iOS simulator (Android 12+ only). Use --increase-contrast on iOS.", true);
+      }
+      if (typeof input.reduceMotion === "boolean") {
+        return textAnswer("--reduce-motion is not available on an iOS simulator (Android/Chrome only). Use a Mac simulator's daex apple accessibility for reduced motion.", true);
+      }
+      if (typeof input.displaySize === "string" && input.displaySize.trim()) {
+        return textAnswer("--display-size is not available on an iOS simulator (Android only). Use daex apple content-size for Dynamic Type on iOS.", true);
+      }
+      const payload: Record<string, unknown> = {};
+      if (typeof input.increaseContrast === "boolean") payload.increase_contrast = input.increaseContrast;
+      if (!Object.keys(payload).length) {
+        return textAnswer("Specify --increase-contrast (increaseContrast) to update accessibility settings on a cloud iPhone.", true);
+      }
+      const failure = await act(phone, "set_accessibility_settings", payload, command());
+      return textAnswer(
+        failure
+          ? `Updating accessibility settings failed: ${failure}.`
+          : `Updated accessibility settings: ${Object.entries(payload).map(([k, v]) => `${k}=${String(v)}`).join(", ")}.`,
+        failure != null,
+      );
+    },
+
+    async deviceState(phone, input) {
+      const cmd = command();
+      const failureReasonOf = (body: Record<string, unknown>): string => {
+        const direct = [body.error, body.detail, body.message]
+          .find((value): value is string => typeof value === "string" && value.trim().length > 0);
+        if (direct) return withoutPhoneProviderNames(direct.trim()).replace(/\.+$/, "");
+        if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
+          const nested = (body.error as { message?: unknown; detail?: unknown }).message ?? (body.error as { detail?: unknown }).detail;
+          if (typeof nested === "string" && nested.trim().length > 0) {
+            return withoutPhoneProviderNames(nested.trim()).replace(/\.+$/, "");
+          }
+        }
+        if (Array.isArray(body.detail)) {
+          const msgs = body.detail
+            .map((item) => (item && typeof item === "object" ? (item as { msg?: unknown }).msg : item))
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => withoutPhoneProviderNames(item.trim()));
+          if (msgs.length) return msgs.join("; ").replace(/\.+$/, "");
+        }
+        if (Array.isArray(body.errors)) {
+          const joined = body.errors
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => withoutPhoneProviderNames(item.trim()))
+            .join("; ");
+          if (joined) return joined.replace(/\.+$/, "");
+        }
+        return "the phone reported a failure";
+      };
+      const stopSlotFlag = phone.slot && phone.slot !== "default" ? ` --slot ${phone.slot}` : "";
+      const samplerHint = (err: string): string =>
+        /sampler not running/i.test(err)
+          ? ` Stop this phone (${BRAND.CLI} apple stop --machine cloud${stopSlotFlag}) and start via ${BRAND.CLI} expo preview --machine cloud${stopSlotFlag} --needs deviceState, ${BRAND.CLI} apple launch --machine cloud${stopSlotFlag} --needs deviceState, or ${BRAND.CLI} apple install --app <path> --machine cloud${stopSlotFlag} --needs deviceState so the session boots with the app attached to the device_state sampler.`
+          : "";
+      const formatResult = (body: Record<string, unknown>, label: string): CloudPhoneToolAnswer => {
+        if (body.success === false) {
+          const err = failureReasonOf(body);
+          return textAnswer(`${label} failed: ${err}.${samplerHint(err)}`, true);
+        }
+        return textAnswer(JSON.stringify(body, null, 2));
+      };
+      const runDeviceState = async (fn: () => Promise<CloudPhoneToolAnswer>, label: string): Promise<CloudPhoneToolAnswer> => {
+        try {
+          return await fn();
+        } catch (error) {
+          if (error instanceof CloudPhoneError && /sampler not running/i.test(error.message)) {
+            const cleaned = withoutPhoneProviderNames(error.message).replace(/\.+$/, "");
+            return textAnswer(`${label} failed: ${cleaned}.${samplerHint(cleaned)}`, true);
+          }
+          throw error;
+        }
+      };
+      switch (input.action) {
+        case "list": {
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/list", undefined, { cmd });
+            if (body.success === false) return formatResult(body, "Listing device state");
+            const defaults = Array.isArray(body.userdefaults) ? body.userdefaults : [];
+            const sqlite = Array.isArray(body.sqlite) ? body.sqlite : [];
+            const lines: string[] = [];
+            if (defaults.length) lines.push(`UserDefaults (${defaults.length}):\n${JSON.stringify(defaults, null, 2)}`);
+            if (sqlite.length) lines.push(`SQLite (${sqlite.length}):\n${JSON.stringify(sqlite, null, 2)}`);
+            return textAnswer(lines.length ? lines.join("\n\n") : "No app UserDefaults or SQLite files found.");
+          }, "Listing device state");
+        }
+        case "snapshot": {
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/snapshot", {}, { cmd });
+            if (body.success === false) return formatResult(body, "Taking state snapshot");
+            const id = typeof body.snapshot_id === "string" ? body.snapshot_id : "";
+            return textAnswer(id ? `Captured device state snapshot: ${id}` : JSON.stringify(body, null, 2));
+          }, "Taking state snapshot");
+        }
+        case "diff": {
+          if (!input.snapshotId) return textAnswer("diff requires snapshotId.", true);
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/diff", { snapshot_id: input.snapshotId }, { cmd });
+            return formatResult(body, "Diffing device state");
+          }, "Diffing device state");
+        }
+        case "userdefaults": {
+          if (!input.plistPath) return textAnswer("userdefaults requires plistPath.", true);
+          const reqBody: Record<string, unknown> = { plist_path: input.plistPath, ...(input.key ? { key: input.key } : {}) };
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/userdefaults", reqBody, { cmd });
+            if (body.success === false) return formatResult(body, "Reading UserDefaults");
+            return textAnswer(JSON.stringify(body.value ?? body, null, 2));
+          }, "Reading UserDefaults");
+        }
+        case "sqlite": {
+          if (!input.dbPath || !input.sql) return textAnswer("sqlite requires dbPath and sql.", true);
+          const reqBody: Record<string, unknown> = { db_path: input.dbPath, sql: input.sql, params: input.params ?? [] };
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/sqlite/query", reqBody, { cmd });
+            return formatResult(body, "Querying SQLite");
+          }, "Querying SQLite");
+        }
+        default:
+          return textAnswer(`Unsupported device state action: ${String(input.action)}.`, true);
+      }
     },
   };
 }

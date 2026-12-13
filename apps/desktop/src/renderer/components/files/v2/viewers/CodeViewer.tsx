@@ -64,7 +64,7 @@ export function CodeViewer({
     reg.markSaved(t.id);
     // Sync the cached payload so clean-model consumers (markdown preview,
     // CSV table) show the saved text before the watcher echoes the write.
-    updateCachedFileContentText(ws, t.path, text);
+    updateCachedFileContentText(filesApi, ws, t.path, text);
     onDirty?.(t.id, false);
   }).current;
 

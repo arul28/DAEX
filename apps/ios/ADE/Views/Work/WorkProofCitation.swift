@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -80,7 +81,7 @@ struct WorkProofCitationView: View {
             media(artifact: artifact, content: content, load: citations.load)
           }
         }
-        .task(id: artifactId) {
+        .task(id: "\(artifactId)|\(artifact.uri)") {
           // The account first; only a proof it has no picture for (or a video) is asked of the computer.
           await askSaved()
           if saved?.source != .image { await citations.load(artifact, .preview) }
@@ -93,7 +94,7 @@ struct WorkProofCitationView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .fullScreenCover(isPresented: $viewerOpen) {
         // A saved picture opens from its own bytes: the viewer never asks the computer for it.
-        if let saved, saved.source == .image, let image = UIImage(data: saved.data) {
+        if let saved, saved.source == .image, let image = Self.decodedImage(for: saved, artifactId: artifactId) {
           WorkProofViewer(
             artifacts: [artifact],
             artifactContent: citations.content.merging([artifact.id: .image(image)]) { _, kept in kept },
@@ -150,7 +151,7 @@ struct WorkProofCitationView: View {
         }
       }
       .fullScreenCover(isPresented: $savedViewerOpen) {
-        if let saved, let image = UIImage(data: saved.data) {
+        if let saved, let image = Self.decodedImage(for: saved, artifactId: artifactId) {
           ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
             WorkProofZoomableImage(image: image).ignoresSafeArea()
@@ -187,13 +188,30 @@ struct WorkProofCitationView: View {
     saved = await ask(artifactId, fresh)
   }
 
+  private static let savedImageCache: NSCache<NSString, UIImage> = {
+    let cache = NSCache<NSString, UIImage>()
+    cache.countLimit = 48
+    cache.totalCostLimit = 32 * 1024 * 1024
+    return cache
+  }()
+
+  private static func decodedImage(for proof: CloudSavedChatProof, artifactId: String) -> UIImage? {
+    let digest = SHA256.hash(data: proof.data).map { String(format: "%02x", $0) }.joined()
+    let key = "\(artifactId):\(digest)" as NSString
+    if let cached = savedImageCache.object(forKey: key) { return cached }
+    guard let image = UIImage(data: proof.data) else { return nil }
+    let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
+    savedImageCache.setObject(image, forKey: key, cost: cost)
+    return image
+  }
+
   /// The saved picture where the live proof would be. A video shows its
   /// still with "Wake to play"; the video itself plays only from the computer.
   @ViewBuilder
   private func savedMedia(_ proof: CloudSavedChatProof, label: String, onOpen: (() -> Void)? = nil, retry: @escaping @MainActor () async -> Void) -> some View {
     let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     VStack(alignment: .leading, spacing: 4) {
-      if let image = UIImage(data: proof.data) {
+      if let image = Self.decodedImage(for: proof, artifactId: artifactId) {
         ZStack {
           if proof.source == .image, let onOpen {
             Button(action: onOpen) {

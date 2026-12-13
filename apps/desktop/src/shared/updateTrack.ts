@@ -129,7 +129,8 @@ export type ReleaseManifest = {
   syncProtocol: { version: number; minSupported: number } | null;
 };
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+/** A plain release version (`1.2.3` or `1.2.3-beta.4`), no `v`, no build suffix. */
+export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)

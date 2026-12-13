@@ -140,7 +140,18 @@ export async function buildSyntheticPerfProject(
         push({ type: "tool_call", tool: name, args: { path: `src/file-${Math.floor(random() * 40)}.ts`, command: name === "Bash" ? "npm test -- --run" : undefined }, itemId, turnId });
         push({ type: "tool_result", tool: name, result: `${sentence(8)}\n`.repeat(big ? 16 : 10), itemId, turnId, status: "completed" });
       }
-      push({ type: "context_usage", turnId, inputTokens: 1000 + turn * 50, outputTokens: 300 });
+      const inputTokens = 1000 + turn * 50;
+      const outputTokens = 300;
+      push({
+        type: "context_usage",
+        turnId,
+        usage: {
+          totalTokens: inputTokens + outputTokens,
+          maxTokens: 200_000,
+          inputTokens,
+          outputTokens,
+        },
+      });
       push({ type: "done", turnId, status: "completed" });
     }
     const file = path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`);

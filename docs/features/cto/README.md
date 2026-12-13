@@ -371,8 +371,8 @@ Continue on <account>). The CTO is never handed off as a new chat
   thread on a step where it is. A new main model in settings is a model change
   and removes the chain, as on any chat (settings asks first); a thinking-level
   change keeps it, and on a step it is saved for the return.
-- **Migration** (`adoptCtoFallbackChain`, on every CTO ensure and before each
-  CTO send): a chain waiting in the sidecar becomes the CTO chat's chain once,
+- **Migration** (`adoptCtoFallbackChain`, on every CTO ensure, before each
+  CTO send and before a person's chain save, so that save is the last word): a chain waiting in the sidecar becomes the CTO chat's chain once,
   then leaves the sidecar (`clearPendingFallbackChain`), so a second load does
   nothing. Sources: `fallbackModels` (an older build's list: same order, effort
   and account, `end: "wait"`, `returnWhenReset: true` and every trigger on,
@@ -387,6 +387,10 @@ Continue on <account>). The CTO is never handed off as a new chat
 - **Home moves:** the account copy carries the chain (`CtoAccountCopy.fallbackChain`,
   named accounts by email, most room as `auto`; no steps clears the new home's).
   The new home stores it as `pendingFallbackChain` and the CTO chat adopts it.
+  A chain save on a machine the CTO left is refused before the write
+  (`chat.setFallbackChain` checks the account's home record, `homeIsHereNow`,
+  and the chat's move lock), and a save on the home writes the account copy at
+  once, so a move right after it carries it.
   A copy from an older build carries `identity.fallbackModels`, which goes the
   same way.
 - **What changed from the old backups:** the failures it moves on are the
@@ -556,11 +560,35 @@ same one-line summaries. Quiet turns are left out unless `includeQuiet`.
   tells the CTO its turns (`cto_child_report`, the orphan rules) and its cards
   (the stall judge), so a follow leaves out its turn ends, questions and
   answers; its notices, proof, usage limits, deletion and PR changes still
-  come. A lane or project follow leaves out chats another chat started.
+  come. A lane or project follow leaves out chats another chat started, and
+  every follow leaves out any scout or CTO thread (any scout's, loaded or only
+  saved, a failed turn's included), so two scouts cannot wake each other.
 - **Stored** in the project's kv (`cto:follows:v1`, at most 50). A chat
   follow ends when the chat is deleted (the wake says so). Events waiting when
-  the brain stops are lost; the follows are kept. Like the record of remote
-  launches, the follows do not move with the CTO to a new home.
+  the brain stops are lost; the follows are kept, and so are the hour's follow
+  wake times (`cto:follow-wakes:v1`, at most 40 an hour). Like the record of
+  remote launches, the follows do not move with the CTO to a new home.
+
+### Unattended wake chain
+
+Every automatic wake that would start a turn in an idle scout or CTO thread
+(child reports, follow news, stall nudges, a one-shot wake, another agent's
+message) counts in that thread (`cto/scoutWakeChain.ts`, kv
+`cto:wake-chain:v1`, so a restart keeps it). At `MAX_UNATTENDED_SCOUT_WAKES`
+(30) automatic wakes stop: the thread shows one notice that it paused and that
+replying resumes it, and child reports are held. The person's next typed
+message resets the count and sends the held reports. Another agent's message
+counts on every path (any `sentBy`, also a send through `chat.sendMessage`);
+a person's own message never does. A person's Run now of a routine never
+counts; an agent's Run now does. A steady recurring routine (runs at least 5
+minutes apart) does not count but waits while the chain is paused, and so do
+one-shot wake-ups and other crons: they stay scheduled and go out after the
+person replies, never "Not delivered". Follow news waits the same way, and its
+wake slot is given back. DAEX's own upkeep wake (provider schedule cleanup)
+neither counts nor waits. A paused thread is never dropped from the kv for
+newer ones: with the store full of paused threads (500), a new thread's
+automatic wake is refused instead, and deleting a chat removes its count. The hourly child-report wake count (`cto:child-report-wakes:v1`)
+is kept in the kv too.
 - **This machine only**: the hub holds this machine's events. Reading another
   machine's would need a forwarded read on a schedule (the one `events_poll`
   makes), and the CTO's read of other machines runs only at its turn starts and

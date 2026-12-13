@@ -20,6 +20,8 @@ import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { syncAutoRingRelease } from "./ringLayerOffers";
+import { runUpdateRolloutCron } from "./rolloutGuard";
 import { setAccountUpdateTrack } from "./rolloutRings";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -39,7 +41,7 @@ function makeHarness() {
     WEB_CLIENT_ORIGIN: "https://app.daex.dev",
   };
 
-  async function admin(method: "GET" | "POST", path: string, body?: unknown, token = OWNER_TOKEN) {
+  async function admin(method: "GET" | "POST", path: string, body?: unknown, token = OWNER_TOKEN, now = NOW) {
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -50,7 +52,7 @@ function makeHarness() {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
       env,
-      daexUpdatesOptions(env, { now: NOW }),
+      daexUpdatesOptions(env, { now }),
     );
   }
 
@@ -488,6 +490,254 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await otherApp.text()).toContain("version: 2.0.0");
     expect(await daexApp.text()).toContain("version: 1.2.148");
   });
+
+  it("sync-auto-ring moves only auto-marked non-default rings forward, pins and offer together, keeping the marks", async () => {
+    const h = makeHarness();
+    const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `${base(version)}layer-release.json`,
+      signatureUrl: `${base(version)}layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: version, shellNativeHash: "c".repeat(64), abiHash: "d".repeat(64) },
+      kind: "desktop_and_brain",
+    });
+    const platforms = (version: string) => [
+      { platform: "*", manifestJson: { version } },
+      { platform: "darwin", manifestYml: `version: ${version}\npath: ${base(version)}DAEX.zip\n` },
+      { platform: "win32", manifestYml: `version: ${version}\npath: ${base(version)}DAEX-Setup.exe\n` },
+      { platform: "linux-x64", manifestYml: `version: ${version}\npath: ${base(version)}DAEX.AppImage\n` },
+    ];
+    const pin = (ringName: string, version: string) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName, targetVersion: version, platforms: platforms(version),
+    });
+    const sync = async (ringName: string, version: string, seq: number) => h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "beta", ringName, targetVersion: version, platforms: platforms(version), layerOffer: offer(version, seq),
+    });
+    const rows = (ringName: string) => Object.fromEntries(h.rows(
+      "select platform, target_version, auto_layer_offer, json_extract(layer_offer_json, '$.version') as offer from update_rings where ring_name = ? order by platform",
+      ringName,
+    ).map((row) => [row.platform, row]));
+
+    for (const ring of ["default", "friends", "founder"]) expect((await pin(ring, "1.2.144-beta.5")).status).toBe(200);
+    // founder: darwin marked auto; win32 deliberately not (its layers are paused).
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.144-beta.5", 1002144005), auto: true,
+    })).status).toBe(200);
+    const before = { default: rows("default"), friends: rows("friends") };
+
+    // default is refused outright; friends has no auto mark, so nothing moves.
+    expect((await sync("default", "1.2.145-beta.1", 1002145001)).status).toBe(400);
+    const friends = (await (await sync("friends", "1.2.145-beta.1", 1002145001)).json()) as { pinned: unknown[]; changed: unknown[] };
+    expect(friends).toMatchObject({ pinned: [], changed: [] });
+
+    const moved = (await (await sync("founder", "1.2.145-beta.1", 1002145001)).json()) as {
+      pinned: Array<{ platform: string; fromVersion: string }>;
+      changed: Array<{ platform: string }>;
+    };
+    expect(moved.pinned.map((p) => p.platform).sort()).toEqual(["*", "darwin", "linux-x64"]);
+    expect(moved.changed.map((c) => c.platform)).toEqual(["darwin"]);
+    expect(rows("founder")).toMatchObject({
+      "*": { target_version: "1.2.145-beta.1", auto_layer_offer: 0 },
+      darwin: { target_version: "1.2.145-beta.1", auto_layer_offer: 1, offer: "1.2.145-beta.1" },
+      "linux-x64": { target_version: "1.2.145-beta.1" },
+      win32: { target_version: "1.2.144-beta.5", auto_layer_offer: 0, offer: null },
+    });
+    // A founder Mac whose shell no longer matches the layer gets this beta's full update.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect(await (await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).text()).toContain("version: 1.2.145-beta.1");
+
+    // A late job of an older beta never moves anything back.
+    const late = (await (await sync("founder", "1.2.144-beta.9", 1002144009)).json()) as { pinned: unknown[]; changed: unknown[] };
+    expect(late).toMatchObject({ pinned: [], changed: [] });
+    expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.1", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+    // A job that loses every race for a pin (another job keeps moving it
+    // between the read and the write) never commits its offer beside it.
+    let raced = 0;
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        raced += 1;
+        h.exec("update update_rings set target_version = ? where ring_name = 'founder' and platform = 'darwin'", `1.2.145-beta.${raced + 1}`);
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const lost = await syncAutoRingRelease(racingDb, {
+      track: "beta", ringName: "founder", targetVersion: "1.2.146-beta.1", platforms: platforms("1.2.146-beta.1"),
+      offer: offer("1.2.146-beta.1", 1002146001), now: NOW,
+    });
+    expect(raced).toBe(3);
+    expect(lost.changed).toEqual([]);
+    expect(lost.pinned.map((p) => p.platform).sort()).toEqual(["*", "linux-x64"]);
+    expect(rows("founder").darwin).toMatchObject({ target_version: "1.2.145-beta.4", offer: "1.2.145-beta.1", auto_layer_offer: 1 });
+
+    // The rings it must never touch are exactly as they were.
+    expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
+  });
+
+  it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {
+    const h = makeHarness();
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json`,
+      signatureUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: "1.2.144-beta.5", shellNativeHash: "a".repeat(64), abiHash: "b".repeat(64) },
+      kind: "renderer_only",
+    });
+    const managed = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/manifest?track=beta&platform=darwin")).json()) as {
+      layerOffer: { version: string; seq: number; updatedAt: number } | null;
+      resolvedRing: string;
+    };
+    const policy = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/policy?platform=darwin")).json()) as {
+      effectiveTargets: Record<"stable" | "beta", { layerOffer: { version: string } | null }>;
+    };
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    const shellPin = (ringName: string) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName,
+      targetVersion: "1.2.144-beta.5",
+      platform: "darwin",
+      manifestYml: "version: 1.2.144-beta.5\npath: https://github.com/arul28/DAEX/releases/download/v1.2.144-beta.5/DAEX.zip\n",
+    });
+    expect((await shellPin("founder")).status).toBe(200);
+    expect((await shellPin("default")).status).toBe(200);
+
+    // default never gets a layer offer, through either admin route; a ring with no pin is refused too.
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
+      manifestYml: "version: 1.2.144-beta.5\n", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "friends", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: { ...offer("1.2.145-beta.1", 1002145001), releaseUrl: "http://x" },
+    })).status).toBe(400);
+
+    const set = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001), auto: true,
+    });
+    expect(set.status).toBe(200);
+
+    const founder = await managed(FOUNDER);
+    expect(founder.resolvedRing).toBe("founder");
+    expect(founder.layerOffer).toMatchObject({ version: "1.2.145-beta.1", seq: 1002145001, updatedAt: NOW });
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer?.version).toBe("1.2.145-beta.1");
+    // The friends account falls back to the default pin: no offer. Neither do default or signed-out callers.
+    expect((await managed(FRIEND)).layerOffer).toBeNull();
+    expect((await policy(FRIEND)).effectiveTargets.beta.layerOffer).toBeNull();
+    expect((await managed(REGULAR)).layerOffer).toBeNull();
+    expect(((await (await h.anon("GET", "/updates/manifest?track=beta&platform=darwin")).json()) as { layerOffer: unknown }).layerOffer).toBeNull();
+    // The electron-updater feed stays byte-for-byte what it was.
+    expect(await (await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).text()).not.toContain("layer");
+
+    // The offered release stays protected from prune.
+    const pinned = (await (await h.admin("GET", "/updates/admin/pinned-tags")).json()) as { tags: string[] };
+    expect(pinned.tags).toEqual(expect.arrayContaining(["v1.2.144-beta.5", "v1.2.145-beta.1"]));
+
+    // A halt or a revocation of the layer version suppresses the offer at once.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "founder", reason: "layer crash" });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // The fast-layer client, which sends what it runs, reads a halt as 503.
+    const layerClient = (query: string) => h.authed(FOUNDER, "GET", `/updates/manifest?track=beta&platform=darwin&${query}`);
+    const halted = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(halted.status).toBe(503);
+    expect(halted.headers.get("x-daex-update-halted")).toBe("1");
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "founder" });
+    await h.admin("POST", "/updates/admin/revoke", { version: "1.2.145-beta.1", reason: "bad layer" });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // A client running the revoked version gets 410 naming its layer, so it reverts.
+    const revoked = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(revoked.status).toBe(410);
+    expect(revoked.headers.get("x-daex-update-revoked")).toBe("1");
+    expect(await revoked.json()).toMatchObject({ version: "1.2.145-beta.1", layerId: "1002145001-abc", reason: "bad layer" });
+    expect((await layerClient("currentVersion=1.2.144-beta.5")).status).toBe(200);
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/unrevoke", { version: "1.2.145-beta.1" });
+
+    // The release pipeline updates only pins marked auto; clear removes the offer.
+    const auto = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.2", 1002145002), onlyIfAuto: true,
+    });
+    expect(((await auto.json()) as { changed: unknown[] }).changed).toHaveLength(1);
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
+    // A late automatic job of an older release never replaces a newer offer.
+    const stale = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.1", 1002145001), onlyIfAuto: true,
+    });
+    expect(((await stale.json()) as { changed: unknown[] }).changed).toHaveLength(0);
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
+    await h.admin("POST", "/updates/admin/clear-layer-offer", { track: "beta", ringName: "founder", auto: false });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    const notAuto = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.3", 1002145003), onlyIfAuto: true,
+    });
+    expect(((await notAuto.json()) as { changed: unknown[] }).changed).toHaveLength(0);
+
+    // A re-pin clears the offer but keeps, and reports, the pin's auto mark.
+    await h.admin("POST", "/updates/admin/set-layer-offer", { track: "beta", ringName: "founder", platform: "darwin", auto: true, layerOffer: offer("1.2.145-beta.3", 1002145003) });
+    const repinned = (await (await shellPin("founder")).json()) as { pinned: Array<{ hasLayerOffer: boolean; autoLayerOffer: boolean }> };
+    expect(repinned.pinned[0]).toMatchObject({ hasLayerOffer: false, autoLayerOffer: true });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+
+    // A promotion never carries a layer offer to the next ring.
+    await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.145-beta.3", 1002145003),
+    });
+    expect((await h.admin("POST", "/updates/admin/promote-ring", { track: "beta", fromRing: "founder", toRing: "default" })).status).toBe(200);
+    expect((await managed(REGULAR)).layerOffer).toBeNull();
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.3");
+
+    // Ring-only win32 layer offers: founder gets win32 layerOffer; default,
+    // signed-out, halts, and win32 revocations always get null; onlyIfAuto
+    // updates both darwin and win32 auto-marked pins in one call.
+    const winManifest = async (userId: string) =>
+      (await (await h.authed(userId, "GET", "/updates/manifest?track=beta&platform=win32")).json()) as {
+        resolvedRing: string;
+        layerOffer: { version: string; seq: number } | null;
+      };
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName: "founder",
+      targetVersion: "1.2.144-beta.5",
+      platform: "win32",
+      manifestYml: "version: 1.2.144-beta.5\npath: https://github.com/arul28/DAEX/releases/download/v1.2.144-beta.5/DAEX-Setup.exe\n",
+    })).status).toBe(200);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta",
+      ringName: "founder",
+      platform: "win32",
+      layerOffer: offer("1.2.145-beta.3", 1002145003),
+      auto: true,
+    })).status).toBe(200);
+    expect((await winManifest(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.3");
+    expect((await winManifest(REGULAR)).layerOffer).toBeNull();
+    expect(((await (await h.anon("GET", "/updates/manifest?track=beta&platform=win32")).json()) as { layerOffer: unknown }).layerOffer).toBeNull();
+    // Auto-roll advances both darwin and win32 pins together when marked auto.
+    const autoBoth = (await (await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta",
+      ringName: "founder",
+      layerOffer: offer("1.2.145-beta.4", 1002145004),
+      onlyIfAuto: true,
+    })).json()) as { changed: Array<{ platform: string }> };
+    expect(autoBoth.changed.map((c) => c.platform).sort()).toEqual(["darwin", "win32"]);
+    expect((await winManifest(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    // A win32 revocation blocks win32 offer + returns 410 for win32 running it, leaving darwin intact.
+    await h.admin("POST", "/updates/admin/revoke", { version: "1.2.145-beta.4", platform: "win32", reason: "win32 regression" });
+    expect((await winManifest(FOUNDER)).layerOffer).toBeNull();
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    const winRevoked = await h.authed(FOUNDER, "GET", "/updates/manifest?track=beta&platform=win32&currentVersion=1.2.145-beta.4&layerId=1002145004-win");
+    expect(winRevoked.status).toBe(410);
+  });
 });
 
 describe("Account-wide track switch and DAEX Cloud safe return to Stable", () => {
@@ -848,5 +1098,234 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", cloudComp.instance_id, NOW);
     await h.DB.batch(closedComputerStatements({ DB: h.DB } as unknown as CloudEnv, cloudComp, { who: "user", reason: "deleted", events: null }, NOW + 1000));
     expect(h.rows("select * from cloud_computer_update_meta where instance_id = ?", cloudComp.instance_id)).toEqual([]);
+  });
+});
+
+describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", () => {
+  const HOUR = 60 * 60_000;
+
+  function registerMachines(h: ReturnType<typeof makeHarness>, userId: string, keys: readonly string[]) {
+    for (const key of keys) h.exec("insert into machines (user_id, machine_key, created_at) values (?, ?, ?)", userId, key, NOW);
+  }
+
+  async function checkIn(
+    h: ReturnType<typeof makeHarness>,
+    userId: string | null,
+    machineKey: string | null,
+    body: Record<string, unknown>,
+    now = NOW,
+  ) {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (userId) headers.authorization = `Bearer ${await mintToken({ sub: userId, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID })}`;
+    if (machineKey) headers["x-ade-machine-key"] = machineKey;
+    return handleUpdatesRequest(
+      new Request("https://account.ade-app.dev/updates/health", { method: "POST", headers, body: JSON.stringify(body) }),
+      h.env,
+      // Tests never read GitHub: an upstream-fed check-in sees no upstream version.
+      daexUpdatesOptions(h.env, { now, resolveUpstreamVersion: async () => null }),
+    );
+  }
+
+  type BrakeRow = { platform: string; status: string; failing: number; machines: number; reason: string | null };
+  async function health(h: ReturnType<typeof makeHarness>, version: string, now = NOW) {
+    const res = await h.admin("GET", `/updates/admin/health?track=beta&version=${version}`, undefined, OWNER_TOKEN, now);
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      versions: { total: { healthy: number; rolledBack: number; failed: number; machines: number }; brakes: BrakeRow[]; topFailureReasons: { reason: string }[] }[];
+    };
+  }
+  const revocations = async (h: ReturnType<typeof makeHarness>) =>
+    ((await (await h.admin("GET", "/updates/admin/status")).json()) as { revokedReleases: { version: string; platform: string; reason: string }[] }).revokedReleases;
+
+  it("dedupes check-ins per machine with sticky failures, and auto-brakes on distinct accounts only when enabled, once, respecting a manual unrevoke", async () => {
+    const h = makeHarness();
+    const V = "1.2.170-beta.1";
+    const users = Array.from({ length: 10 }, (_, i) => `user_${i + 1}`);
+    for (const user of users) registerMachines(h, user, ["k"]);
+    registerMachines(h, "user_1", ["k2"]);
+    const report = (user: string, outcome: string, extra: Record<string, unknown> = {}, key = "k") =>
+      checkIn(h, user, key, { track: "beta", version: V, platform: "darwin", outcome, ...extra });
+    // The brake only ever revokes a version Traffic Cop pins on that track.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "default", targetVersion: V,
+      platforms: ["darwin", "win32"].map((platform) => ({ platform, manifestYml: `version: ${V}\npath: https://github.com/arul28/DAEX/releases/download/v${V}/DAEX.zip\n` })),
+    })).status).toBe(200);
+
+    // Same sign-in as /updates/policy, plus a registered machine key; bad fields are refused.
+    expect((await checkIn(h, null, "k", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(401);
+    expect((await checkIn(h, "user_1", null, { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, "user_1", "not-registered", { track: "beta", version: V, platform: "darwin", outcome: "failed" })).status).toBe(403);
+    expect((await report("user_1", "exploded")).status).toBe(400);
+    expect((await checkIn(h, "user_1", "k", { track: "beta", version: V, platform: "*", outcome: "failed" })).status).toBe(400);
+    expect((await checkIn(h, "user_1", "k", { track: "stable", version: V, platform: "darwin", outcome: "failed" })).status).toBe(400);
+    expect(h.rows("select * from update_health_reports")).toHaveLength(0);
+
+    // A crash-looping machine counts once, and a later healthy check-in never hides its failure.
+    for (let i = 0; i < 10; i += 1) expect((await report("user_1", "failed", { failureReason: "/Users/someone/secret path" })).status).toBe(200);
+    expect(await (await report("user_1", "healthy")).json()).toEqual({ ok: true, outcome: "failed" });
+    expect(h.rows("select outcome, recovered, failure_reason from update_health_reports")).toEqual([
+      { outcome: "failed", recovered: 1, failure_reason: "other" },
+    ]);
+    expect(String(h.rows("select machine_hash from update_health_reports")[0]?.machine_hash)).not.toContain("k");
+    // A second machine of the same account is a second machine but still one failing account.
+    await report("user_1", "failed", {}, "k2");
+    let view = await health(h, V);
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 0, failed: 2, machines: 2 });
+    expect(view.versions[0]?.brakes).toEqual([expect.objectContaining({ platform: "darwin", status: "ok", failing: 2, failingAccounts: 1 })]);
+
+    // Healthy first, rolled back later (a delayed quarantine): the failure wins. Observe-only: would trip, writes nothing.
+    await report("user_2", "healthy");
+    await report("user_2", "rolled_back", { failureReason: "crash_loop" });
+    view = await health(h, V);
+    expect(view.versions[0]?.total).toEqual({ healthy: 0, rolledBack: 1, failed: 2, machines: 3 });
+    expect(view.versions[0]?.brakes[0]).toMatchObject({ status: "would_trip", reason: "auto_brake:2/2_failed_on_darwin" });
+    expect(await revocations(h)).toEqual([]);
+    expect(h.rows("select * from update_auto_brakes")).toEqual([]);
+
+    // Brake on: the next failing check-in revokes the version on that platform only.
+    const policySet = await h.admin("POST", "/updates/admin/policy", { track: "beta", autoBrakeEnabled: true });
+    expect(await policySet.json()).toMatchObject({ policy: { autoBrakeEnabled: true, autoPromoteEnabled: false, brakeMinFailures: 2 } });
+    await report("user_3", "failed", { failureReason: "transaction_health" });
+    expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin", reason: "auto_brake:3/3_failed_on_darwin" })]);
+
+    // A version the account's ring never offered counts nowhere, so it can never be braked.
+    const U = "1.2.169-beta.1";
+    for (const user of ["user_1", "user_2"]) await checkIn(h, user, "k", { track: "beta", version: U, platform: "darwin", outcome: "failed" });
+    const outside = (await health(h, U)).versions[0] as unknown as { outsideAudience: number; brakes: unknown[] };
+    expect(outside).toMatchObject({ outsideAudience: 2, brakes: [] });
+    expect((await revocations(h)).map((rev) => rev.version)).toEqual([V]);
+
+    // Idempotent: more failures from machines already counted change nothing.
+    await report("user_3", "failed");
+    await report("user_1", "failed");
+    expect(h.rows("select failed_count, reason from update_auto_brakes")).toEqual([{ failed_count: 3, reason: "auto_brake:3/3_failed_on_darwin" }]);
+    expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("braked");
+
+    // The owner unrevokes: the brake holds off until a NEW account fails.
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "darwin" });
+    await report("user_1", "failed", {}, "k2");
+    for (const user of users.slice(4)) await report(user, "healthy");
+    expect(await revocations(h)).toEqual([]);
+    expect((await health(h, V)).versions[0]?.brakes[0]?.status).toBe("held_by_owner");
+    await report("user_4", "failed");
+    expect(await revocations(h)).toEqual([expect.objectContaining({ platform: "darwin", reason: "auto_brake:4/10_failed_on_darwin" })]);
+
+    // The owner's own revocation, later lifted, is not put back by the brake either.
+    await h.admin("POST", "/updates/admin/revoke", { version: V, platform: "win32", reason: "owner hold" });
+    for (const user of ["user_1", "user_2"]) await checkIn(h, user, "k", { track: "beta", version: V, platform: "win32", outcome: "failed" });
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "win32" });
+    await h.admin("POST", "/updates/admin/evaluate-rollouts", { track: "beta", dryRun: false });
+    expect((await revocations(h)).map((rev) => rev.platform)).toEqual(["darwin"]);
+
+    // One account cannot flood the table.
+    for (let minor = 0; minor < 60; minor += 1) {
+      const res = await checkIn(h, "user_10", "k", { track: "beta", version: `1.3.${minor}-beta.1`, platform: "linux-x64", outcome: "healthy" });
+      if (res.status === 429) break;
+      expect(res.status).toBe(200);
+    }
+    expect(h.rows("select count(*) as n from update_health_reports where version like '1.3.%'")).toEqual([{ n: 49 }]);
+
+    // Check-ins past 30 days are pruned by the cron (minute 23).
+    const rows = h.rows("select count(*) as n from update_health_reports")[0]?.n;
+    const later = NOW + 31 * 24 * HOUR + 23 * 60_000;
+    expect((await runUpdateRolloutCron(h.DB, later)).pruned).toBe(rows);
+    expect(h.rows("select * from update_health_reports")).toEqual([]);
+  });
+
+  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards and never with a layer offer", async () => {
+    const h = makeHarness();
+    const OLD = "1.2.170-beta.1";
+    const NEW = "1.2.171-beta.1";
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    registerMachines(h, FOUNDER, ["f1", "f2", "f3"]);
+    registerMachines(h, FRIEND, ["fr1", "fr2", "fr3", "fr4", "fr5"]);
+    registerMachines(h, REGULAR, ["r1"]);
+    const pin = (ringName: string, version: string, layerOffer?: unknown) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName,
+      targetVersion: version,
+      platforms: [
+        { platform: "darwin", manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX.zip\n` },
+        { platform: "win32", manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX.exe\n` },
+      ],
+      ...(layerOffer ? { layerOffer } : {}),
+    });
+    expect((await pin("founder", NEW, {
+      releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${NEW}/layer-release.json`,
+      signatureUrl: `https://github.com/arul28/DAEX/releases/download/v${NEW}/layer-release.json.sig`,
+      version: NEW,
+      tag: `v${NEW}`,
+      seq: 1002171001,
+      shellCompat: { minShellVersion: OLD },
+      kind: "renderer_only",
+    })).status).toBe(200);
+    expect((await pin("friends", OLD)).status).toBe(200);
+    expect((await pin("default", OLD)).status).toBe(200);
+    for (const key of ["f1", "f2"]) await checkIn(h, FOUNDER, key, { track: "beta", version: NEW, platform: "darwin", outcome: "healthy" });
+
+    type Stage = { fromRing: string; toRing: string; status: string; blockers: string[] };
+    const evaluate = async (now: number, dryRun = true) => {
+      const res = await h.admin("POST", "/updates/admin/evaluate-rollouts", { track: "beta", dryRun }, OWNER_TOKEN, now);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { promotions: Stage[] }).promotions;
+    };
+    const ringVersions = (ring: string) => h.rows("select target_version, layer_offer_json from update_rings where track = 'beta' and ring_name = ?", ring);
+
+    // Soaking, then ready; observe-only never moves a pin even when asked to apply.
+    expect((await evaluate(NOW + HOUR))[0]).toMatchObject({ status: "blocked", blockers: ["soaking"] });
+    expect((await evaluate(NOW + HOUR))[1]).toMatchObject({ status: "blocked", blockers: expect.arrayContaining(["not_newer"]) });
+    expect((await evaluate(NOW + 3 * HOUR, false))[0]).toMatchObject({ status: "ready_to_promote", blockers: [] });
+    expect(ringVersions("friends").every((row) => row.target_version === OLD)).toBe(true);
+
+    // Halts and revocations block it.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "friends", reason: "hold" });
+    expect((await evaluate(NOW + 3 * HOUR))[0]?.blockers).toContain("halted");
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "friends" });
+    await h.admin("POST", "/updates/admin/revoke", { version: NEW, platform: "win32", reason: "bad installer" });
+    expect((await evaluate(NOW + 3 * HOUR))[0]?.blockers).toContain("revoked");
+    await h.admin("POST", "/updates/admin/unrevoke", { version: NEW, platform: "win32" });
+
+    // On: founder -> friends moves every platform, drops the layer offer, and the second stage starts its own soak.
+    await h.admin("POST", "/updates/admin/policy", { track: "beta", autoPromoteEnabled: true });
+    const first = await evaluate(NOW + 3 * HOUR, false);
+    expect(first[0]).toMatchObject({ status: "promoted" });
+    expect(first[1]).toMatchObject({ status: "blocked", blockers: expect.arrayContaining(["soaking", "not_enough_healthy"]) });
+    expect(ringVersions("friends")).toEqual([
+      { target_version: NEW, layer_offer_json: null },
+      { target_version: NEW, layer_offer_json: null },
+    ]);
+
+    // friends -> default once five friends machines are healthy and six hours have passed; default never gets a layer offer.
+    for (const key of ["fr1", "fr2", "fr3", "fr4", "fr5"]) await checkIn(h, FRIEND, key, { track: "beta", version: NEW, platform: "win32", outcome: "healthy" });
+    const second = await runUpdateRolloutCron(h.DB, NOW + 10 * HOUR + 3 * 60_000);
+    expect(second.evaluated).toBe(1);
+    expect(ringVersions("default")).toEqual([
+      { target_version: NEW, layer_offer_json: null },
+      { target_version: NEW, layer_offer_json: null },
+    ]);
+
+    // Never backwards: an older founder pin is not newer than friends.
+    expect((await pin("founder", OLD)).status).toBe(200);
+    expect((await evaluate(NOW + 20 * HOUR))[0]?.blockers).toContain("not_newer");
+
+    // A late crash report from a ring that has since moved past the version still counts.
+    const LATE = "1.2.171-beta.2";
+    expect((await pin("founder", LATE)).status).toBe(200);
+    const late = await checkIn(h, FOUNDER, "f3", { track: "beta", version: NEW, platform: "darwin", outcome: "rolled_back", failureReason: "crash_loop" });
+    expect(late.status).toBe(200);
+    expect(h.rows("select in_audience from update_health_reports where version = ? and outcome = 'rolled_back'", NEW)).toEqual([{ in_audience: 1 }]);
+    await h.exec("delete from update_health_reports where version = ? and outcome = 'rolled_back'", NEW);
+
+    // A failure from someone never offered the version is ignored; one from its ring blocks it.
+    const NEXT = "1.2.172-beta.1";
+    expect((await pin("founder", NEXT)).status).toBe(200);
+    for (const key of ["f1", "f2"]) await checkIn(h, FOUNDER, key, { track: "beta", version: NEXT, platform: "darwin", outcome: "healthy" });
+    await checkIn(h, REGULAR, "r1", { track: "beta", version: NEXT, platform: "darwin", outcome: "rolled_back", failureReason: "layer_quarantined" });
+    expect((await evaluate(NOW + 30 * HOUR))[0]).toMatchObject({ status: "ready_to_promote" });
+    await checkIn(h, FOUNDER, "f3", { track: "beta", version: NEXT, platform: "win32", outcome: "rolled_back", failureReason: "crash_loop" });
+    const blocked = await evaluate(NOW + 30 * HOUR, false);
+    expect(blocked[0]).toMatchObject({ status: "blocked", blockers: ["failures_reported"] });
+    expect(ringVersions("friends").every((row) => row.target_version === NEW)).toBe(true);
   });
 });

@@ -116,6 +116,25 @@ export function useWorkToolCatalogState(args: {
       kind,
       machine: machine.isCloudIphone ? "cloud" : machine.isChat ? null : { key: machine.key, name: machine.name },
     }).then((kept) => {
+      if (kept && kind === "ios") {
+        const prefValue = machine.isCloudIphone
+          ? "cloud-iphone"
+          : machine.isChat
+            ? "local-mac"
+            : machine.adeCloud
+              ? `cloud-mac:${machine.key}`
+              : `peer-mac:${machine.key}`;
+        void window.ade?.iosSimulator?.setPlanPreference?.(
+          {
+            slot: "sim_target",
+            value: prefValue,
+            laneId: session?.laneId ?? null,
+            label: machine.name,
+            writer: "device-picker",
+          },
+          chatPinRef.current,
+        )?.catch(() => undefined);
+      }
       setUnkeptCloudPicks((current) => {
         if (!kept && machine.isCloudIphone) return { ...current, [kind]: machine };
         if (!(kind in current)) return current;

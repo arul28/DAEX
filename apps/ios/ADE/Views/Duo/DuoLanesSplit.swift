@@ -10,7 +10,7 @@ extension LanesTabView {
   @ViewBuilder
   var duoLanesSplitBody: some View {
     DuoSplitScaffold(
-      preferredListWidth: 320,
+      preferredListWidth: 344,
       minimumDetailWidth: 420,
       adaptive: true,
       selection: duoSelectedLaneId
@@ -53,7 +53,21 @@ extension LanesTabView {
         }
         if !openLaneSnapshots.isEmpty {
           openLanesTray
-            .adeFlatRow(insets: EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16), separator: .hidden)
+            .padding(.vertical, duoLayout.isWide ? 12 : 0)
+            .padding(.horizontal, duoLayout.isWide ? 10 : 0)
+            .background {
+              if duoLayout.isWide {
+                RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
+                  .fill(ADEColor.surfaceBackground)
+                  .strokeBorder(ADEKit.rule, lineWidth: 0.75)
+              }
+            }
+            .adeFlatRow(
+              insets: duoLayout.isWide
+                ? EdgeInsets(top: 8, leading: 12, bottom: 12, trailing: 12)
+                : EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16),
+              separator: .hidden
+            )
         }
         // A New computer for one of this project's kept ADE Cloud lanes while
         // it comes up (the kept lanes are rows below), and the reads that
@@ -150,6 +164,14 @@ extension LanesTabView {
   /// and which machines' lanes show.
   @ViewBuilder
   private var duoLaneFilterMenuContent: some View {
+    Section("View") {
+      Picker("Group by", selection: $laneGroupByRaw) {
+        ForEach(LaneListGroupBy.allCases) { option in
+          Text(option.title).tag(option.rawValue)
+        }
+      }
+      .pickerStyle(.inline)
+    }
     Picker("Show", selection: $quickFilter) {
       ForEach(LaneQuickFilter.allCases) { filter in
         let count = laneQuickFilterCount(filter)
@@ -232,7 +254,7 @@ extension LanesTabView {
       DuoSplitPlaceholder(
         symbol: "square.stack.3d.up",
         title: "Select a lane",
-        message: "Pick a lane to see its overview, changes, commits and git actions.",
+        message: "Choose a lane to review changes, browse commits, and run Git actions.",
         includesUtilities: !duoLayout.hasEdgeBar
       )
     }
@@ -268,7 +290,7 @@ struct LaneHeaderSearchField<MenuContent: View>: View {
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
         .accessibilityHidden(true)
-      TextField(prompt, text: $searchText)
+      TextField(prompt, text: $searchText, prompt: Text(prompt).foregroundStyle(ADEColor.textSecondary))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .font(.subheadline)

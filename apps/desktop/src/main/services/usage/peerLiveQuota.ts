@@ -34,6 +34,12 @@ const MIN_REFRESH_INTERVAL_MS = 60_000;
  * is a backstop, not the freshness rule.
  */
 const MAX_AGE_MS = 6 * 60 * 60 * 1000;
+/**
+ * A peer that answered `pending` started a read it could not finish inside the
+ * call (Antigravity runs agy, about 2 s per command). One forced pull this long
+ * after collects it.
+ */
+export const PENDING_FOLLOW_UP_MS = 8_000;
 
 type HeldQuota = PeerLiveQuota & { fetchedAtMs: number };
 
@@ -53,6 +59,9 @@ export function createPeerLiveQuota({
   let fetcher: AccountLiveQuotaFetcher | null = null;
   let inFlight: Promise<void> | null = null;
   let lastStartedAtMs = 0;
+  /** The one follow-up pull a `pending` answer scheduled; never stacked. */
+  let followUpTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
   // Bumped on every real change, so a cached view knows when to rebuild.
   let version = 0;
   let memo: {
@@ -73,6 +82,9 @@ export function createPeerLiveQuota({
     if (incoming.machineKey === localMachineKey()) return false;
     const quota = withoutSpentCredits(incoming, nowMs);
     const previous = byMachine.get(quota.machineKey);
+    // An older pull (e.g. a desktop push that started before the brain's own
+    // pull finished) must never overwrite a fresher reading already stored.
+    if (previous && nowMs < previous.fetchedAtMs) return false;
     const changed = !previous
       || JSON.stringify(previous.windows) !== JSON.stringify(quota.windows)
       || JSON.stringify(previous.accounts) !== JSON.stringify(quota.accounts);
@@ -171,13 +183,24 @@ export function createPeerLiveQuota({
     return pooled;
   }
 
+  const MAX_PENDING_FOLLOW_UPS = 3;
+
   /**
    * Pull every reachable machine's live quota in the background. Never awaited
    * by a read: the current view returns at once and a change lands through
    * `onChanged`.
    */
-  function refresh({ force = false }: { force?: boolean } = {}): void {
-    if (!fetcher || inFlight) return;
+  function scheduleFollowUp(nextFollowUpCount: number): void {
+    if (followUpTimer || disposed || nextFollowUpCount > MAX_PENDING_FOLLOW_UPS) return;
+    followUpTimer = setTimeout(() => {
+      followUpTimer = null;
+      refresh({ force: true, followUpCount: nextFollowUpCount });
+    }, PENDING_FOLLOW_UP_MS);
+    followUpTimer.unref?.();
+  }
+
+  function refresh({ force = false, followUpCount = 0 }: { force?: boolean; followUpCount?: number } = {}): void {
+    if (!fetcher || inFlight || disposed) return;
     const startedAtMs = Date.now();
     if (!force && startedAtMs - lastStartedAtMs < MIN_REFRESH_INTERVAL_MS) return;
     lastStartedAtMs = startedAtMs;
@@ -187,10 +210,13 @@ export function createPeerLiveQuota({
     inFlight = fetcher({ timeoutMs, signal: controller.signal })
       .then((results) => {
         let changed = false;
+        let pending = false;
         for (const result of results) {
           if (set(result, startedAtMs)) changed = true;
+          if (result.pending?.length) pending = true;
         }
         if (changed) onChanged();
+        if (pending) scheduleFollowUp(followUpCount + 1);
       })
       .catch((error) => {
         logger.warn("usage.account.live_quota_refresh_failed", { error: getErrorMessage(error) });
@@ -220,6 +246,11 @@ export function createPeerLiveQuota({
     forgetResetCredits,
     setFetcher: (next: AccountLiveQuotaFetcher | null): void => {
       fetcher = next;
+    },
+    dispose(): void {
+      disposed = true;
+      if (followUpTimer) clearTimeout(followUpTimer);
+      followUpTimer = null;
     },
   };
 }

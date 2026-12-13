@@ -518,6 +518,39 @@ describe("mapDroidSdkMessageToChatEvents — web tools", () => {
     expect(failed[0]).not.toHaveProperty("sources");
     expect(grep[0]).not.toHaveProperty("sources");
   });
+
+  it("settles shell commands as command events with the same itemId instead of leaving them running", () => {
+    const state = createDroidSdkEventMapperState();
+    const meta = { turnId: "turn-1", cwd: "/work", state };
+    const started = mapDroidSdkMessageToChatEvents({
+      type: "tool_call",
+      toolUseId: "cmd-1",
+      name: "Execute",
+      input: { command: "git status", cwd: "/work/repo" },
+    }, meta);
+    const progress = mapDroidSdkMessageToChatEvents({
+      type: "tool_progress",
+      toolUseId: "cmd-1",
+      toolName: "Execute",
+      content: "On branch main",
+    }, meta);
+    const finished = mapDroidSdkMessageToChatEvents({
+      type: "tool_result",
+      toolUseId: "cmd-1",
+      toolName: "Execute",
+      content: "On branch main\nnothing to commit",
+    }, meta);
+    expect(started).toEqual([expect.objectContaining({ type: "command", itemId: "cmd-1", status: "running", command: "git status" })]);
+    expect(progress).toEqual([expect.objectContaining({ type: "command", itemId: "cmd-1", status: "running", output: "On branch main" })]);
+    expect(finished).toEqual([expect.objectContaining({
+      type: "command",
+      itemId: "cmd-1",
+      status: "completed",
+      command: "git status",
+      cwd: "/work/repo",
+      output: "On branch main\nnothing to commit",
+    })]);
+  });
 });
 
 describe("mapDroidSdkRunResultToDoneEvent", () => {

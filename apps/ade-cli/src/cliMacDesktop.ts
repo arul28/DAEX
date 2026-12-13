@@ -809,7 +809,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
                 backendStyle: "manual",
                 backendName: MAC_DESKTOP_PROOF_BACKEND_NAME,
                 toolName: "mac-desktop proof",
-                callerRoot: process.cwd(),
+                ...proofCallerRootArgs(),
                 // The lane and the calling chat are named explicitly rather
                 // than inferred from the caller's cwd: a display is lane-scoped
                 // and `--lane` may point somewhere the shell is not, so

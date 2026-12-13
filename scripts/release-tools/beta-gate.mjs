@@ -22,6 +22,13 @@
 //      not also log. (`window.console` is renderer console noise, never
 //      counted.)
 //
+// Two populations run a beta: machines that installed the full v<version>
+// shell, and machines where the signed v<version> JS layers run on an older,
+// compatible shell. Both report Sentry release `ade@<version>` (a layer
+// process reports its effective version), so every check above covers both;
+// the "ran" note splits the launches by the `layerApplied` log attribute
+// (`app.started`, main.ts).
+//
 // Exit 0: PASS. Exit 1: FAIL (the reasons are printed). Exit 2: the gate
 // could not run (no token, Sentry unreachable, unknown version): never read
 // that as a pass.
@@ -233,6 +240,17 @@ export async function evaluateBetaGate({
     return { rows: items, truncated };
   }
 
+  /** Splits launches into full-shell and layer-applied; a failed split only drops the note. */
+  async function launchPopulations(launchCount) {
+    try {
+      const { rows } = await logs(ids, `release:${release} message:[app.started,brain.started] layerApplied:true`, ["count()"]);
+      const layered = Math.min(launchCount, rows.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0));
+      return { layered, note: ` (${launchCount - layered} full-shell, ${layered} layer-applied)` };
+    } catch {
+      return { layered: null, note: "" };
+    }
+  }
+
   async function projectIssues(projectId, query, windowPeriod) {
     const { items, truncated } = await getPaginated(
       `/organizations/${org}/issues/`,
@@ -263,8 +281,9 @@ export async function evaluateBetaGate({
   const logLines = ran.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
   const launchCount = launches.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
   const systems = [...new Set([...ran, ...launches].map((row) => row["os.name"]).filter(Boolean))];
+  const populations = await launchPopulations(launchCount);
   if (logLines === 0) failures.push(`no machine has run ${normalizedTag} yet (no Sentry logs from it)`);
-  else notes.push(`ran: ${launchCount} launch${launchCount === 1 ? "" : "es"} logged, ${logLines} log lines, on ${systems.join(", ") || "unknown systems"}`);
+  else notes.push(`ran: ${launchCount} launch${launchCount === 1 ? "" : "es"} logged, ${logLines} log lines, on ${systems.join(", ") || "unknown systems"}${populations.note}`);
 
   const regressionIssues = [];
   const knownStableIssues = [];

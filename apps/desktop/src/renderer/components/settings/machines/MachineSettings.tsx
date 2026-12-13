@@ -582,9 +582,11 @@ function TrackRow({ scope, fact, reach, onOpen }: { scope: SettingsMachinePage; 
       icon={<GitBranch size={14} />}
       title="Update track"
       value={scope.isThisMachine && snapshot.installMode === "manual" ? "Manual package" : track ? updateTrackLabel(track) : "Unknown"}
-      // A switch checks this machine's databases and installs here, so it is
-      // made on the machine itself.
-      control={scope.isThisMachine ? <RowLink label="Change" onClick={onOpen} /> : <RowHint />}
+      // Update track is account-wide and controlled from Settings › General
+      // when this install manages its own updates.
+      control={snapshot.installMode === "manual"
+        ? (scope.isThisMachine ? null : <RowHint />)
+        : <RowLink label={scope.isThisMachine ? "Change" : "Change in General"} onClick={onOpen} />}
     />
   );
 }

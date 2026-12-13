@@ -30,6 +30,7 @@ import {
   tmpHomeRoot,
   tmpRoot,
   waitFor,
+  waitForEvent,
   writeTestTranscriptEnvelopes,
   zlib,
   dedicatedTranscriptPath,
@@ -46,6 +47,7 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sessionPermissionLevel } from "../../../shared/permissionLadder";
 import { SIDE_CHAT_PROVIDERS } from "../../../shared/sideChat";
 import { sideChatReadOnlySettings } from "./sideChatService";
+import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 
 const HANDOFF_TEST_SHA = "1234567890abcdef1234567890abcdef12345678";
 
@@ -290,6 +292,43 @@ async function startClaudeThread(service: { runSessionTurn: (args: { sessionId: 
 
 describe("createAgentChatService", () => {
   describe("handoffSession", () => {
+    it("forks a stopped child from saved history without reviving its old provider or changing the source", async () => {
+      installRealTranscriptParser();
+      const { service, sessionService, laneService } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      const source = await service.createSession({
+        laneId: parent.laneId, provider: "codex", model: "gpt-5.5", reasoningEffort: "high", codexSandbox: "danger-full-access",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      await service.dispose({ sessionId: source.id });
+      const args = {
+        sourceSessionId: source.id, mode: "fork" as const, targetModelId: "openai/gpt-5.5",
+        reasoningEffort: "low", permissionMode: "plan" as const,
+      };
+      await expect(service.handoffSession(args)).rejects.toThrow(/no saved conversation/i);
+      service.forceDisposeAll();
+      const restarted = createService({ sessionService, laneService }).service;
+      writeTestTranscriptEnvelopes(source.id, [{
+        sessionId: source.id, timestamp: new Date().toISOString(),
+        event: { type: "user_message", text: "Continue the interrupted migration.", turnId: "limited" },
+      }]);
+      const before = { ...sessionService.get(source.id) };
+      const metadata = readPersistedChatState(source.id);
+      const { session } = await restarted.handoffSession(args);
+      expect(session.id).not.toBe(source.id);
+      expect(session).toMatchObject({
+        provider: "codex", laneId: parent.laneId, reasoningEffort: "low", codexSandbox: "read-only",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      expect(readPersistedChatState(session.id).pendingTranscriptReplay).toContain("Continue the interrupted migration.");
+      expect(sessionService.get(source.id)).toEqual(before);
+      expect(readPersistedChatState(source.id)).toEqual(metadata);
+      expect(mockState.codexRequestPayloads.some((request) => request.method === "thread/fork")).toBe(false);
+      mockState.sessions.get(source.id).archivedAt = new Date().toISOString();
+      await expect(restarted.handoffSession(args)).rejects.toThrow(/unavailable/i);
+      restarted.forceDisposeAll();
+    });
+
     it("rejects handoff while the source chat is still outputting", async () => {
       const { service } = createService();
       const source = await service.createSession({
@@ -2835,6 +2874,63 @@ describe("createAgentChatService", () => {
       await getMachineProviderInstanceStore().refreshAccounts(provider);
     }
 
+    it("discards a bundled model list on a refused Codex login and recovers only that account", async () => {
+      const store = getMachineProviderInstanceStore();
+      const work = store.create({ provider: "codex", label: "Work" }).instance;
+      const personal = store.create({ provider: "codex", label: "Personal" }).instance;
+      await signIn("codex", work.configHome, "work@example.com");
+      await signIn("codex", personal.configHome, "personal@example.com");
+      store.setDefault(work.id);
+      const { service } = createService();
+      try {
+        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-5.5" }] });
+        mockState.codexResponseOverrides.set("account/read", {
+          error: { code: -32603, message: "Your access token could not be refreshed because your refresh token was revoked." },
+        });
+        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
+        expect(store.get(work.id)?.loginBroken).toBe(true);
+        expect(store.get(personal.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
+        mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
+        const restored = await service.getAvailableModels({ provider: "codex" });
+        expect(restored.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
+        expect(store.get(work.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Network unreachable" } });
+        await service.getAvailableModels({ provider: "codex" });
+        expect(store.get(work.id)?.signedIn).toBe(true);
+
+        mockState.codexResponseOverrides.set("model/list", { error: { code: -32603, message: "Discovery failed" } });
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token has expired" } });
+        expect(await service.getAvailableModels({ provider: "codex" })).toEqual([]);
+        expect(store.get(work.id)?.loginBroken).toBe(true);
+
+        mockState.codexResponseOverrides.set("account/read", { account: { type: "apiKey" } });
+        await service.getAvailableModels({ provider: "codex" });
+        expect(store.get(work.id)?.signedIn).toBe(true);
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
+
+    it("re-reads the current Codex login if it changed while the old runtime was listing models", async () => {
+      const { service } = createService();
+      try {
+        mockState.codexResponseOverrides.set("account/read", { error: { code: -32603, message: "Refresh token was revoked" } });
+        mockState.codexResponseOverrides.set("model/list", () => {
+          noteProviderModelsChanged("codex");
+          mockState.codexResponseOverrides.set("account/read", { account: { type: "chatgpt" } });
+          mockState.codexResponseOverrides.set("model/list", { data: [{ id: "gpt-6.3-astra" }] });
+          return { data: [{ id: "gpt-5.5" }] };
+        });
+        const models = await service.getAvailableModels({ provider: "codex" });
+        expect(models.map((model) => model.id)).toEqual(["gpt-6.3-astra"]);
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
+
     function writeCodexRollout(configHome: string, threadId: string): string {
       const relative = path.join("sessions", "2026", "10", "05", `rollout-2026-10-05T00-00-00-${threadId}.jsonl`);
       fs.mkdirSync(path.dirname(path.join(configHome, relative)), { recursive: true });
@@ -4326,6 +4422,18 @@ describe("createAgentChatService", () => {
         model: "custom:claude-sonnet-5-thinking-32000",
         modelId: "droid/custom:claude-sonnet-5-thinking-32000",
       });
+      // The chat holds a card the person answered; the answer was held behind a limit.
+      const asked = service.requestChatInput({
+        chatSessionId: original.id,
+        title: "Flag name",
+        body: "Which flag name?",
+        questions: [{ id: "name", header: "Flag", question: "Which flag name?", allowsFreeform: true }],
+      }).catch(() => null);
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request");
+      await service.respondToInput({ sessionId: original.id, itemId: card.event.itemId, decision: "decline" });
+      await asked;
       seedContinuedCrossMachineMove(values, original.id);
       const capsule = makeReturnBriefCapsule({
         handoffId: "return-carries-1",
@@ -4339,7 +4447,9 @@ describe("createAgentChatService", () => {
         { ...watch, id: "watch-readable", githubPrNumber: 7 },
         { ...watch, id: "watch-unreadable", githubPrNumber: 9 },
       ];
-      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green." }];
+      // A card's answer the source held: its card is in this chat, so it stays
+      // hidden here as it was there (`pendingInputAnswer`).
+      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green.", pendingInputAnswerItemId: card.event.itemId }];
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
       const deliveries = () => events.filter((event) =>
         event.event.type === "system_notice"
@@ -4357,6 +4467,10 @@ describe("createAgentChatService", () => {
       // The held message goes as the next turn, after the return prompt.
       await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(2));
       expect(JSON.stringify(mockState.droidPromptCalls[1])).toContain("Also rename the flag once CI is green.");
+      const heldRows = events.filter((event) => event.event.type === "user_message" && event.event.steerId === "held-steer-1");
+      expect(heldRows.length).toBeGreaterThan(0);
+      expect(heldRows.every((event) => event.event.type === "user_message"
+        && event.event.metadata?.pendingInputAnswer?.itemId === card.event.itemId)).toBe(true);
       await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
 
       // A resend answers the same ids and queues nothing again: a message

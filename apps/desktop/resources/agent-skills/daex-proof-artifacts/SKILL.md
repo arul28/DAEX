@@ -156,13 +156,22 @@ daex proof record --seconds 20 --caption "Retry flow recovers" --text  # the lan
 daex help proof
 ```
 
-Each surface files its own proof. Use the one you worked on:
+Each surface files its own proof. For Apple use the screenshot route in
+`daex apple plan share --ask`. Launch the intended app and verify its screen
+with `daex apple snapshot` on the same target. Stop for a failed launch,
+blank screen or another app. Repeat the peer’s `--machine "<Mac>"` or the cloud
+phone’s `--machine cloud` and optional `--slot` throughout. Review this capture’s
+own artifact ID. Never substitute the first result in the proof list.
 
 ```bash
-# Apple device (daex apple)
+# Mac simulator
 daex apple proof --caption "Onboarding shows the new step" --text
 daex apple record-start --text
 daex apple record-stop --keep --text
+# Cloud iPhone
+daex apple screenshot --machine cloud --caption "Onboarding shows the new step" --text
+daex apple record start --machine cloud --text
+daex apple record stop --machine cloud --caption "Onboarding flow" --text
 # The lane's own screen (daex screen)
 daex screen proof --caption "Preferences shows the new key" --text
 daex screen record start --caption "Note saved in TextEdit" --text
@@ -202,8 +211,9 @@ when the user asks for proof of their own screen. To pick a surface, see the
 worktree, `.ade/artifacts`, `.ade/cache`, `.ade/tmp`, the OS temp dir
 (`$TMPDIR`, which on macOS resolves under `/var/folders`), the conventional temp
 dir `/tmp` (`/private/tmp` on macOS), and `~/.agent-browser`. Anywhere else —
-`~/Desktop`, `~/Downloads` — is rejected; copy the file into one of the roots
-first. `.ade/secrets` is denied even though it sits inside the project root, and
+`~/Desktop`, `~/Downloads`, a scratch folder such as `/Volumes/Dev/scratch` — is
+rejected. Save captures straight into `.ade/cache` (or the OS temp dir:
+`$TMPDIR`, or `%TEMP%` / `$env:TEMP` on Windows) so they never need copying. `.ade/secrets` is denied even though it sits inside the project root, and
 both sides of that check are resolved through symlinks, so a link pointing into
 it is refused too.
 
@@ -232,11 +242,13 @@ so you can see whether you are looking at your own lane and chat.
 
 ## What counts as proof — and what does not
 
-Only a proof-named command files a drawer entry. Taking a screenshot is not the same as filing proof:
+Apple screenshots and kept recordings file proof by default. Other surfaces
+can have distinct capture and filing commands.
 
 - `daex proof capture --caption "…"`, `daex proof record`, `daex proof attach <path> --caption "…"`, `daex apple proof`, `daex app-control proof`, `daex browser proof`, `daex screen proof --caption "…"`, a captioned `daex screen record` and a captioned `daex app-control record` **do** file.
 - `daex proof capture` and `daex proof record` never take the user's real screen unless you pass `--real-screen`. For desktop app work on a Mac, work on the lane's own screen (see the **daex-computer-use** skill) and record there.
 - A scratch screenshot (`daex screen observe`, `daex browser screenshot`, `daex apple screenshot --no-proof`) **does not**: it gives you a file for your own look. Promote one with `daex proof attach <that path> --caption "…"` when a reviewer should see it.
+- An app in a folder outside your lane (the person's own `/tmp/x/my-app`) still files proof into your chat's lane: the device is the lane's. Run `daex apple proof` from your chat as usual and name the app with the command's own `--project-root`. `Computer-use ingestion requires an authorized lane worktree` means the call reached no lane of yours (a chat with no lane, or a shell outside every lane): take `daex apple screenshot --no-proof --out /tmp/shot.png`, then `daex proof attach /tmp/shot.png` from your lane's chat.
 
 Artifacts worth filing:
 

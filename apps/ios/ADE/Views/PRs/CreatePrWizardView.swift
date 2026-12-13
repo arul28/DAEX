@@ -258,48 +258,50 @@ struct CreatePrWizardView: View {
   }
 
   private var formScroll: some View {
-      ScrollView {
-        VStack(spacing: 0) {
-          if let errorMessage, !syncService.connectionState.isHostUnreachable {
-            ADENoticeCard(
-              title: "Create PR failed",
-              message: errorMessage,
-              icon: "exclamationmark.triangle.fill",
-              tint: ADEColor.danger,
-              actionTitle: nil,
-              action: nil
-            )
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-          }
-          branchesSection
-          detailsSection
-          strategySection
-          stanceSection
-          reviewersSection
-          labelsSection
-          finalReviewSection
-          Color.clear.frame(height: 72)
+    ScrollView {
+      VStack(spacing: 10) {
+        if let errorMessage, !syncService.connectionState.isHostUnreachable {
+          ADENoticeCard(
+            title: "Create PR failed",
+            message: errorMessage,
+            icon: "exclamationmark.triangle.fill",
+            tint: ADEColor.danger,
+            actionTitle: nil,
+            action: nil
+          )
+          .padding(.horizontal, 16)
+          .padding(.top, 8)
+          .lineLimit(nil)
         }
+        branchesSection
+        detailsSection
+        strategySection
+        stanceSection
+        reviewersSection
+        labelsSection
+        finalReviewSection
       }
-      .scrollIndicators(.hidden)
-      .adeScreenBackground()
-      .adeNavigationGlass()
-      .onChange(of: selectedLaneId) { oldLaneId, newLaneId in
-        // Reset base-branch default when lane changes so the target picker
-        // tracks the new lane's recommended base instead of a stale one.
-        clearLaneScopedDetailsIfChangingSource(from: oldLaneId, to: newLaneId)
-        baseBranch = defaultTargetBranch
-        applyDefaultTitleIfUntouched()
-        errorMessage = nil
-      }
-      .onChange(of: baseBranch) { _, _ in
-        applyDefaultTitleIfUntouched()
-      }
-      .sheet(isPresented: $editPresented) {
-        editorSheet
-      }
+      .frame(maxWidth: 672)
+      .frame(maxWidth: .infinity)
+      .padding(.bottom, 44)
+    }
+    .scrollIndicators(.hidden)
+    .adeAtmosphericBackground(.sheet)
+    .adeNavigationGlass()
+    .onChange(of: selectedLaneId) { oldLaneId, newLaneId in
+      // Reset base-branch default when lane changes so the target picker
+      // tracks the new lane's recommended base instead of a stale one.
+      clearLaneScopedDetailsIfChangingSource(from: oldLaneId, to: newLaneId)
+      baseBranch = defaultTargetBranch
+      applyDefaultTitleIfUntouched()
+      errorMessage = nil
+    }
+    .onChange(of: baseBranch) { _, _ in
+      applyDefaultTitleIfUntouched()
+    }
+    .sheet(isPresented: $editPresented) {
+      editorSheet
+    }
   }
 
   private func seedSelection() {
@@ -360,7 +362,6 @@ struct CreatePrWizardView: View {
       .padding(14)
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -385,7 +386,7 @@ struct CreatePrWizardView: View {
         comparisonStat(
           label: "Status",
           value: dirty ? "Dirty" : "Clean",
-          tint: dirty ? ADEColor.warning : ADEColor.success
+          tint: dirty ? ADEColor.warningText : ADEColor.successText
         )
       }
     }
@@ -435,10 +436,9 @@ struct CreatePrWizardView: View {
           Spacer(minLength: 0)
         }
       }
-      .padding(12)
+      .padding(14)
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -447,7 +447,7 @@ struct CreatePrWizardView: View {
       ? "Edit the description to summarize the change."
       : bodyText
     return Text(previewText)
-      .font(.system(size: 11.5))
+      .font(.system(size: 13))
       .foregroundStyle(bodyText.isEmpty ? ADEColor.textMuted : ADEColor.textSecondary)
       .lineSpacing(2)
       .multilineTextAlignment(.leading)
@@ -478,7 +478,6 @@ struct CreatePrWizardView: View {
       }
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -488,8 +487,7 @@ struct CreatePrWizardView: View {
     VStack(spacing: 0) {
       PrSectionHdr(title: "Stance")
       ADEKitSegmented(selection: $draft, options: [(value: true, title: "Draft"), (value: false, title: "Ready for review")])
-      .padding(.horizontal, 16)
-      .padding(.bottom, 10)
+        .padding(.horizontal, 16)
     }
   }
 
@@ -510,14 +508,13 @@ struct CreatePrWizardView: View {
           .padding(.vertical, 12)
           .contentShape(Rectangle())
         Text("Comma-separated GitHub usernames (without @)")
-          .font(.system(size: 10, design: .monospaced))
+          .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
           .padding(.horizontal, 14)
           .padding(.bottom, 10)
       }
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -538,14 +535,13 @@ struct CreatePrWizardView: View {
           .padding(.vertical, 12)
           .contentShape(Rectangle())
         Text("Comma-separated label names")
-          .font(.system(size: 10, design: .monospaced))
+          .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
           .padding(.horizontal, 14)
           .padding(.bottom, 10)
       }
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -565,7 +561,6 @@ struct CreatePrWizardView: View {
       }
       .wizardCard()
       .padding(.horizontal, 16)
-      .padding(.bottom, 8)
     }
   }
 
@@ -684,12 +679,14 @@ struct CreatePrWizardView: View {
             .padding(10)
             .adeKitCard(padding: nil)
         }
+        .frame(maxWidth: 640, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
         .padding(.top, 12)
-        .padding(.bottom, 24)
+        .padding(.bottom, 40)
       }
       .scrollContentBackground(.hidden)
-      .adeScreenBackground()
+      .adeAtmosphericBackground(.sheet)
       .navigationTitle("Edit draft")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -709,7 +706,7 @@ fileprivate struct PrRowSeparator: View {
     Rectangle()
       .fill(ADEKit.rule)
       .frame(height: 0.75)
-      .padding(.leading, 14)
+      .padding(.leading, 42)
   }
 }
 
@@ -760,14 +757,14 @@ fileprivate struct StrategyRow: View {
         radio
         VStack(alignment: .leading, spacing: 2) {
           Text(choice.title)
-            .font(.system(size: 12, weight: .bold))
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text(choice.subtitle)
-            .font(.system(size: 11.5))
+            .font(.system(size: 13))
             .foregroundStyle(ADEColor.textSecondary)
             .lineSpacing(2)
           Text(choice.helper)
-            .font(.system(size: 10, design: .monospaced))
+            .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
             .padding(.top, 2)
         }
@@ -806,7 +803,7 @@ fileprivate struct NextStepRow: View {
   let step: NextStepItem
 
   var body: some View {
-    HStack(spacing: 10) {
+    HStack(alignment: .top, spacing: 10) {
       Image(systemName: "checkmark")
         .font(.system(size: 10, weight: .bold))
         .foregroundStyle(ADEColor.textMuted)
@@ -814,13 +811,13 @@ fileprivate struct NextStepRow: View {
 
       VStack(alignment: .leading, spacing: 2) {
         Text(step.label)
-          .font(.system(size: 12.5))
+          .font(.subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
 
         if let note = step.note {
           Text(note)
-            .font(.system(size: 10.5))
+            .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -828,7 +825,7 @@ fileprivate struct NextStepRow: View {
       Spacer(minLength: 0)
     }
     .padding(.horizontal, 14)
-    .padding(.vertical, 10)
+    .padding(.vertical, 12)
   }
 }
 

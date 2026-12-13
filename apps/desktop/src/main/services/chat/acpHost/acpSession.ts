@@ -249,6 +249,13 @@ export type AcpSession = {
   readonly initialConfigOptions: AcpSessionConfigOption[];
   readonly initialModeId: string | null;
   /**
+   * Each model's effort levels, from the entry call's own model catalog
+   * (`models.availableModels`), for a dialect with `modelEfforts`
+   * (Antigravity's `thought_level` only describes the current model). Absent
+   * when the dialect has none or the entry call reported no catalog.
+   */
+  readonly modelEfforts?: ReadonlyMap<string, string[]>;
+  /**
    * The system-prompt text the entry call carried (`systemPromptAppend`), or
    * null when the dialect has no such channel or there was none to send.
    */
@@ -848,6 +855,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
   let initialConfigOptions: AcpSessionConfigOption[] = [];
   let initialModeId: string | null = null;
+  /** The entry response's `models` field (`models.availableModels`), for `dialect.modelEfforts`. */
+  let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
   // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
@@ -874,9 +883,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     }));
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
+    entrySessionModels = response.models ?? null;
     initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
     initialModeId = response.modes?.currentModeId ?? null;
-    for (const notification of dialect.postSessionNewNotifications({ sessionId })) {
+    for (const notification of dialect.postSessionNewNotifications({ sessionId, permissionMode: args.permissionMode ?? undefined })) {
       connection.notify(notification.method, { sessionId, ...notification.params });
     }
   };
@@ -907,6 +917,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         const response = await connection.request<AcpNewSessionResponse>(call.method, withEntryMeta(call.params));
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
+        entrySessionModels = response.models ?? null;
         initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
         initialModeId = response.modes?.currentModeId ?? null;
         break;
@@ -994,6 +1005,16 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);
+  // The entry call's model catalog, read once: `thought_level` covers only the
+  // current model, while the catalog names every model's own levels (see
+  // `AcpDialect.modelEfforts`). A rejoin that reports no catalog leaves the
+  // map empty and the caller keeps the efforts it learned earlier.
+  const entryModelIds = (initialConfigOptions
+    .find((option) => option.id === (dialect.modelConfigOptionId ?? "model"))
+    ?.options ?? []).map((entry) => entry.id);
+  const modelEfforts = dialect.modelEfforts && entryModelIds.length
+    ? dialect.modelEfforts({ models: entryModelIds, sessionModels: entrySessionModels })
+    : null;
   const localUsageBehavior = behaviorOf(dialect.localUsage);
   const localUsage: AcpLocalUsageReader | null = localUsageBehavior
     ? localUsageBehavior({ sessionId, env: args.spawnPlan.env })
@@ -1036,6 +1057,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection,
     initialConfigOptions,
     initialModeId,
+    ...(modelEfforts?.size ? { modelEfforts } : {}),
     systemPromptAppended: entryMeta ? systemPromptAppend : null,
     get unsupervised() {
       return supervision.unsupervised;
@@ -1116,7 +1138,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
-            response = await midTurn.followSteers(await sendPromptWithMediaFallback());
+            try {
+              response = await midTurn.followSteers(await sendPromptWithMediaFallback());
+            } catch (primaryError) {
+              // If a concurrent prompt-style steer is still running on the agent,
+              // cancel and wait for it to settle before clearing turn state so it
+              // cannot keep streaming orphaned chunks into the next turn.
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the primary prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw primaryError;
+            }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
             // accounting: an agent can report `end_turn` for a turn ADE cancelled,
@@ -1147,13 +1182,29 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           && isInterrupted?.() !== true
         ) {
           try {
+            // Re-snapshot the session log baseline before sending the 404
+            // `continue` prompt so we do not re-read the first prompt's error step.
+            const resumedOutcomeCheck = dialect.turnOutcome
+              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+              : null;
             permissionBridge.setTurnId(turnId);
             turnPhase = "prompting";
-            const resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
-              ACP_METHOD.sessionPrompt,
-              { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
-              { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
-            ));
+            let resumed: AcpPromptResponse;
+            try {
+              resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
+                ACP_METHOD.sessionPrompt,
+                { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
+                { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
+              ));
+            } catch (resumeError) {
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the resumed prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw resumeError;
+            }
             turnPhase = "answered";
             interrupted = cancelRequested || resumed?.stopReason === "cancelled" || isInterrupted?.() === true;
             // The resumed prompt's tokens belong to the same turn.
@@ -1161,8 +1212,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
               ...resumed,
               usage: mergeAcpPromptUsage(response?.usage, resumed?.usage),
             };
-            failure = outcomeCheck && !interrupted
-              ? await outcomeCheck(resumed).catch(() => null)
+            failure = resumedOutcomeCheck && !interrupted
+              ? await resumedOutcomeCheck(resumed).catch(() => null)
               : null;
           } finally {
             if (turnPhase === "prompting") turnPhase = "idle";
@@ -1275,6 +1326,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         return;
       }
       permissionBridge.cancelAll(reason);
+      if (turnPhase === "prompting" && !cancelRequested) {
+        cancelRequested = true;
+        await sendSessionCancel().catch(() => undefined);
+      }
       const closeBehavior = hasAcpSessionCapability(agentCapabilities, "close")
         ? behaviorOf(dialect.closeSession)
         : null;

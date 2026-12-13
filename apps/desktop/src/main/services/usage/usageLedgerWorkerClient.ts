@@ -5,6 +5,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { CostSnapshot, UsageProvider } from "../../../shared/types";
 import { isRecord } from "../shared/utils";
 import { isEmbeddedAdeRuntime, terminateProcessTree } from "../shared/processExecution";
+import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { extraProviderHomesEnvName } from "./ledgers/localUsageLedgers";
 
 /**
@@ -360,12 +361,22 @@ export function scanUsageLedgersInWorker(
     }
     let child: ChildProcessWithoutNullStreams;
     try {
-      const workerArgs = embeddedRuntime
-        ? [INTERNAL_LEDGER_WORKER_ARG]
-        : [
-            ...(!options.workerPath && workerPath?.endsWith(".ts") ? process.execArgv : []),
-            workerPath!,
-          ];
+      let workerArgs: string[];
+      if (embeddedRuntime) {
+        workerArgs = [INTERNAL_LEDGER_WORKER_ARG];
+      } else if (!options.workerPath && workerPath && !workerPath.endsWith(".ts")) {
+        const target = resolveVerifiedWorkerForkTarget({
+          entryName: "usageLedgerWorker.cjs",
+          fallbackWorkerPath: workerPath,
+          workerArgs: [],
+        });
+        workerArgs = [target.modulePath, ...target.args];
+      } else {
+        workerArgs = [
+          ...(!options.workerPath && workerPath?.endsWith(".ts") ? process.execArgv : []),
+          workerPath!,
+        ];
+      }
       child = spawnWorker(process.execPath, workerArgs, {
         env,
         stdio: ["pipe", "pipe", "pipe"],

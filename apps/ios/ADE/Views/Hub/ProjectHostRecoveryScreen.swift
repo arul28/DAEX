@@ -287,24 +287,37 @@ struct ProjectHostRecoveryScreen: View {
     let snapshot = syncService.projectHostSnapshot
     let recovering = syncService.projectHostPhase == .recovering
 
-    ZStack {
-      ADEColor.pageBackground.opacity(0.96)
-        .ignoresSafeArea()
-      VStack(alignment: .leading, spacing: 18) {
+    // HubCenteredPage gives each occupied display its own centered ScrollView.
+    HubCenteredPage(maxWidth: 516, spacing: 18) {
+      VStack(alignment: .leading, spacing: 16) {
         header
-        Spacer(minLength: 12)
-        Group {
-          if recovering {
-            progressCard
-          } else {
-            conflictCard(snapshot)
+        if recovering {
+          ADELoadingStateView(title: "Fixing the connection…")
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.title2)
+              .foregroundStyle(ADEColor.warning)
+              .accessibilityHidden(true)
+            Text(snapshot?.headline ?? "Couldn't use this machine")
+              .font(.title2.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text(snapshot?.body ?? "This machine's project connection isn't ready yet.")
+              .font(.subheadline)
+              .foregroundStyle(ADEColor.textSecondary)
           }
+          .fixedSize(horizontal: false, vertical: true)
         }
-        Spacer(minLength: 12)
       }
-      .padding(20)
-      .frame(maxWidth: 560)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    } actions: {
+      if recovering {
+        progressCard
+      } else {
+        conflictCard(snapshot)
+      }
     }
+    .adeAtmosphericBackground(.ambient)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(
       recovering ? "Fixing the connection" : (snapshot?.headline ?? "Couldn't use this machine")
@@ -318,9 +331,11 @@ struct ProjectHostRecoveryScreen: View {
       } label: {
         Label("Machines", systemImage: "chevron.left")
           .font(.subheadline.weight(.semibold))
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .foregroundStyle(ADEColor.accent)
+      .foregroundStyle(ADEColor.accentText)
 
       Text(syncService.machineDisplayName)
         .font(.footnote.weight(.semibold))
@@ -335,14 +350,6 @@ struct ProjectHostRecoveryScreen: View {
     let guidance = projectHostIneligibleGuidance(snapshot)
 
     VStack(alignment: .leading, spacing: 10) {
-      Text(snapshot?.headline ?? "Couldn't use this machine")
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(snapshot?.body ?? "This machine's project connection isn't ready yet.")
-        .font(.subheadline)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-
       if let conflict {
         VStack(alignment: .leading, spacing: 2) {
           Text(conflict.ownerLabel)
@@ -365,7 +372,7 @@ struct ProjectHostRecoveryScreen: View {
         Button("Fix connection") {
           Task { await syncService.recoverProjectHost() }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         .padding(.top, 4)
       } else if let guidance {
         Text(guidance)
@@ -378,28 +385,15 @@ struct ProjectHostRecoveryScreen: View {
       // With no Fix connection button there is no primary action on the card,
       // so Retry becomes it. Otherwise Retry stays the quieter second choice.
       if canFix {
-        HStack(spacing: 16) {
-          Button("Retry") {
-            Task { await syncService.retryProjectHost() }
-          }
-          Button("Connect a computer") {
-            syncService.settingsPresented = true
-          }
-        }
-        .font(.subheadline.weight(.semibold))
-        .padding(.top, 2)
+        retryAndConnect
       } else {
         Button("Retry") {
           Task { await syncService.retryProjectHost() }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         .padding(.top, 4)
 
-        Button("Connect a computer") {
-          syncService.settingsPresented = true
-        }
-        .font(.subheadline.weight(.semibold))
-        .padding(.top, 2)
+        connectButton
       }
 
       // A redacted detail says the same thing the guidance above already does,
@@ -418,14 +412,6 @@ struct ProjectHostRecoveryScreen: View {
     let rows = projectHostRecoveryStepRows(syncService.projectHostRecovery?.steps ?? [])
 
     return VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 8) {
-        ProgressView()
-          .controlSize(.small)
-        Text("Fixing the connection…")
-          .font(.headline)
-          .foregroundStyle(ADEColor.textPrimary)
-      }
-
       if !rows.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
           ForEach(rows) { row in
@@ -436,31 +422,56 @@ struct ProjectHostRecoveryScreen: View {
 
       // Retry stays live during the repair. A restart that never comes back
       // would otherwise leave this screen an inert spinner with no way out.
-      HStack(spacing: 16) {
-        Button("Retry") {
-          Task { await syncService.retryProjectHost() }
-        }
-        Button("Connect a computer") {
-          syncService.settingsPresented = true
-        }
-      }
-      .font(.subheadline.weight(.semibold))
+      retryAndConnect
     }
     .adeKitCard()
+  }
+
+  private var retryAndConnect: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 20) { secondaryActions }
+      VStack(alignment: .leading, spacing: 4) { secondaryActions }
+    }
+  }
+
+  @ViewBuilder private var secondaryActions: some View {
+    Button {
+      Task { await syncService.retryProjectHost() }
+    } label: {
+      Text("Retry")
+        .font(.subheadline.weight(.semibold))
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+    connectButton
+  }
+
+  private var connectButton: some View {
+    Button {
+      syncService.settingsPresented = true
+    } label: {
+      Text("Connect a computer")
+        .font(.subheadline.weight(.semibold))
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
   }
 }
 
 private struct ProjectHostRecoveryStepRowView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   let row: ProjectHostRecoveryStepRow
   @State private var pulsing = false
+
+  private var canAnimate: Bool { ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) }
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
       Image(systemName: row.mark.symbol)
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(tint)
-        .opacity(row.mark == .active && pulsing ? 0.45 : 1)
+        .opacity(pulsing ? 0.45 : 1)
         .frame(width: 16)
       Text(row.label)
         .font(.subheadline)
@@ -468,12 +479,17 @@ private struct ProjectHostRecoveryStepRowView: View {
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
     }
-    .onAppear {
-      guard row.mark == .active, let pulse = ADEMotion.pulse(reduceMotion: reduceMotion) else { return }
-      withAnimation(pulse) { pulsing = true }
-    }
+    .onChange(of: row.mark, initial: true) { _, _ in updatePulse() }
+    .onChange(of: canAnimate) { _, _ in updatePulse() }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(row.label), \(row.mark.spokenStatus)")
+  }
+
+  private func updatePulse() {
+    let active = row.mark == .active && canAnimate
+    withAnimation(active ? ADEMotion.pulse(reduceMotion: reduceMotion) : nil) {
+      pulsing = active
+    }
   }
 
   private var tint: Color {

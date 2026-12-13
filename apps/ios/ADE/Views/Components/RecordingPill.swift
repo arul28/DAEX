@@ -148,7 +148,7 @@ private struct DictationWaveform: View {
             displayed = targets
           }
       } else {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
           bars(displayed)
             .onChange(of: timeline.date) { _, date in
               advance(at: date.timeIntervalSinceReferenceDate)

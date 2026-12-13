@@ -267,6 +267,12 @@ describe("RuntimeRpcClient", () => {
       await vi.advanceTimersByTimeAsync(25);
 
       await timeoutAssertion;
+      // The brain is told to stop the reads the expired call started.
+      expect(JSON.parse(transport.writes[3]!.trim())).toEqual({
+        jsonrpc: "2.0",
+        method: "ade/requests/cancel",
+        params: { ids: [timedOutId] },
+      });
       expect(client.isClosed()).toBe(false);
       expect(onDisconnect).not.toHaveBeenCalled();
       expect(transport.closed).toBe(false);
@@ -293,7 +299,7 @@ describe("RuntimeRpcClient", () => {
       const subsequent = client.call("runtime/info", {});
       transport.emitData({
         jsonrpc: "2.0",
-        id: requestId(transport.writes[3]!),
+        id: requestId(transport.writes[4]!),
         result: { version: "1.0.0" },
       });
       await expect(subsequent).resolves.toEqual({ version: "1.0.0" });

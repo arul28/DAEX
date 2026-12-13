@@ -146,6 +146,7 @@ const REASONING_LABELS: Record<string, string> = {
   max: "Max",
   ultra: "Ultra",
   ultracode: "Ultracode",
+  persistent: "Persistent",
 };
 
 /**

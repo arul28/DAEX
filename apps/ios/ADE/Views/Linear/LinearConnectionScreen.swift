@@ -10,6 +10,7 @@ struct LinearConnectionScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var scheme
 
   @StateObject private var runner = LinearOAuthRunner()
   @State private var showDisconnectConfirm = false
@@ -51,13 +52,13 @@ struct LinearConnectionScreen: View {
         if isConnected {
           connectedCard
         } else {
-          disconnectedCard
+          connectHero
         }
 
         if let confirmation {
           Label(confirmation, systemImage: "checkmark.circle.fill")
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.success)
+            .foregroundStyle(ADEColor.successText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .transition(.opacity)
         }
@@ -65,14 +66,18 @@ struct LinearConnectionScreen: View {
         if let actionError {
           Text(actionError)
             .font(.footnote)
-            .foregroundStyle(ADEColor.danger)
+            .foregroundStyle(ADEColor.dangerText)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
       .padding(20)
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
     }
+    .defaultScrollAnchor(isConnected ? .top : .center, for: .alignment)
+    .scrollDismissesKeyboard(.interactively)
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground)
+    .adeAtmosphericBackground(isConnected ? .subtle : .ambient, accent: LinearBrand.primary)
     .navigationTitle("Linear")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
@@ -136,7 +141,7 @@ struct LinearConnectionScreen: View {
             }
             .frame(maxWidth: .infinity)
           }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, brand: LinearBrand.primary))
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: LinearBrand.primaryDeep))
           .disabled(runner.isRunning || disconnecting)
         }
 
@@ -152,10 +157,11 @@ struct LinearConnectionScreen: View {
               }
               Text("Disconnect")
                 .fontWeight(.semibold)
+                .foregroundStyle(ADEColor.dangerText)
             }
             .frame(maxWidth: .infinity)
           }
-          .buttonStyle(ADEKitButtonStyle(tone: .crit))
+          .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
           .disabled(runner.isRunning || disconnecting)
         }
 
@@ -173,29 +179,45 @@ struct LinearConnectionScreen: View {
 
   // MARK: Disconnected
 
-  private var disconnectedCard: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      HStack(spacing: 12) {
-        LinearMark(size: 26)
-          .foregroundStyle(LinearBrand.primaryBright)
-        VStack(alignment: .leading, spacing: 3) {
-          Text("Connect Linear")
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-          Text("Sign in to browse and launch Linear issues from \(machineName).")
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
+  private var connectHero: some View {
+    VStack(spacing: 26) {
+      // ADEStateMedallion is private to the design system. Keep its circular
+      // light treatment here with the provider mark in place of an SF Symbol.
+      let tint = scheme == .dark ? LinearBrand.primaryBright : LinearBrand.primaryDeep
+      LinearMark(size: 38)
+        .foregroundStyle(tint)
+        .frame(width: 80, height: 80)
+        .background(tint.opacity(0.05), in: Circle())
+        .overlay(ADEKitRim(shape: Circle(), tint: tint))
+        .background {
+          RadialGradient(
+            colors: [tint.opacity(0.18), tint.opacity(0)],
+            center: .center, startRadius: 0, endRadius: 60
+          )
+          .padding(-20)
         }
-        Spacer(minLength: 0)
+        .accessibilityHidden(true)
+
+      VStack(spacing: 10) {
+        Text("Connect Linear")
+          .font(.title.bold())
+          .foregroundStyle(ADEColor.textPrimary)
+          .accessibilityAddTraits(.isHeader)
+        Text("Browse issues in \(Brand.name), link them to lanes, and launch agents on \(machineName).")
+          .font(.body)
+          .lineSpacing(3)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
+      .multilineTextAlignment(.center)
 
       LinearConnectActions(store: store) { status in
         ADEHaptics.success()
         withAnimation { confirmation = "Connected to \(status.organizationName ?? orgName)" }
       }
     }
-    .adeKitCard(padding: 20)
+    .frame(maxWidth: 420)
+    .padding(.vertical, 24)
   }
 
   // MARK: Derived copy
@@ -296,7 +318,7 @@ struct LinearConnectActions: View {
           }
           .frame(maxWidth: .infinity)
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: LinearBrand.primary))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: LinearBrand.primaryDeep))
         .disabled(busy)
       }
 
@@ -316,7 +338,7 @@ struct LinearConnectActions: View {
           }
           .foregroundStyle(ADEColor.textSecondary)
         }
-        .buttonStyle(ADEKitButtonStyle())
+        .buttonStyle(ADEKitButtonStyle(wide: true))
         .disabled(busy)
       }
 
@@ -335,15 +357,20 @@ struct LinearConnectActions: View {
       if let errorMessage {
         Text(errorMessage)
           .font(.footnote)
-          .foregroundStyle(ADEColor.danger)
+          .foregroundStyle(ADEColor.dangerText)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
+    .frame(maxWidth: 420)
+    .frame(maxWidth: .infinity)
   }
 
   private var apiKeyForm: some View {
     VStack(alignment: .leading, spacing: 10) {
-      SecureField("Linear API key", text: $apiKey)
+      SecureField(
+        "Linear API key", text: $apiKey,
+        prompt: Text("Linear API key").foregroundStyle(ADEColor.textSecondary)
+      )
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled(true)
         .focused($apiKeyFocused)
@@ -359,8 +386,9 @@ struct LinearConnectActions: View {
               Text("Create a key")
               Image(systemName: "arrow.up.right")
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(LinearBrand.primaryBright)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
+            .frame(minHeight: 44)
           }
         }
         Spacer()
@@ -371,9 +399,9 @@ struct LinearConnectActions: View {
             if submitting { ProgressView().controlSize(.small).tint(.white) }
             Text("Connect").fontWeight(.semibold)
           }
+          .frame(minWidth: 72, minHeight: 44)
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: LinearBrand.primary))
-        .controlSize(.small)
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: LinearBrand.primaryDeep))
         .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
       }
     }
@@ -495,11 +523,5 @@ func linearTokenExpiryText(_ iso: String?) -> String? {
 }
 
 func linearParseISODate(_ iso: String?) -> Date? {
-  guard let iso, !iso.isEmpty else { return nil }
-  let withFraction = ISO8601DateFormatter()
-  withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  if let date = withFraction.date(from: iso) { return date }
-  let plain = ISO8601DateFormatter()
-  plain.formatOptions = [.withInternetDateTime]
-  return plain.date(from: iso)
+  issueISODate(iso)
 }

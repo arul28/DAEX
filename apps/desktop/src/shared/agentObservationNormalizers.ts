@@ -176,6 +176,17 @@ export function agentDomEffectFingerprint(
 }
 
 /**
+ * Ephemeral, keyed digest of one editable input before an action. Lives only
+ * in memory on {@link AgentActionEffectTracker} and is discarded as soon as
+ * the post-action boolean comparison completes — never written to observations,
+ * fingerprints, or traces.
+ */
+export type AgentPrivateInputState = {
+  elementKey: string;
+  valueDigest: string;
+};
+
+/**
  * What one browser / App Control action learned before it sent input.
  *
  * The first locate wins both fields, so a drag reports its source element and
@@ -191,10 +202,44 @@ export type AgentActionEffectTracker = {
    * (off screen, clipped by a list, or covered). A click there is not a hit.
    */
   targetUnreachable: boolean;
+  /** Per-action ephemeral salt for private before/after input-value equality. */
+  inputProbeSalt: string | null;
+  /** Memory-only pre-action input digest, cleared once post-action check runs. */
+  beforeInputState: AgentPrivateInputState | null;
+  /** Boolean transition cue derived privately from before vs after input state. */
+  inputChanged: boolean;
 };
 
-export function createAgentActionEffectTracker(): AgentActionEffectTracker {
-  return { resolved: null, before: null, ignoreLayout: false, targetUnreachable: false };
+function createEphemeralInputProbeSalt(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function parsePrivateInputState(value: unknown): AgentPrivateInputState | null {
+  if (!isRecord(value)) return null;
+  const elementKey = stringOrNull(value.elementKey);
+  const valueDigest = stringOrNull(value.valueDigest);
+  if (!elementKey || !valueDigest) return null;
+  return { elementKey, valueDigest };
+}
+
+export function createAgentActionEffectTracker(
+  options: { inputProbeSalt?: string | null } = {},
+): AgentActionEffectTracker {
+  return {
+    resolved: null,
+    before: null,
+    ignoreLayout: false,
+    targetUnreachable: false,
+    inputProbeSalt: options.inputProbeSalt === undefined
+      ? createEphemeralInputProbeSalt()
+      : options.inputProbeSalt,
+    beforeInputState: null,
+    inputChanged: false,
+  };
 }
 
 /** Actions whose input goes to the target's center point, so they miss when it cannot be reached. */
@@ -221,7 +266,30 @@ export function noteAgentActionBaseline(
   }
   if (record.scrolledIntoView === true) tracker.ignoreLayout = true;
   if (record.targetReachable === false) tracker.targetUnreachable = true;
+  tracker.beforeInputState = parsePrivateInputState(record.inputState);
   tracker.before = fingerprint;
+}
+
+/**
+ * Compare the post-action collector's private input digest against the
+ * pre-action digest stored on `tracker`, record only the boolean transition
+ * flag, and immediately discard the digest from memory.
+ */
+export function noteAgentActionAfterInputState(
+  tracker: AgentActionEffectTracker | null | undefined,
+  collectorResult: unknown,
+): boolean {
+  if (!tracker) return false;
+  const before = tracker.beforeInputState;
+  // Clear regardless of outcome so ephemeral digests never linger in memory.
+  tracker.beforeInputState = null;
+  if (!before) return tracker.inputChanged;
+  const record = isRecord(collectorResult) ? collectorResult : {};
+  const after = parsePrivateInputState(record.inputState);
+  if (after && before.elementKey === after.elementKey && before.valueDigest !== after.valueDigest) {
+    tracker.inputChanged = true;
+  }
+  return tracker.inputChanged;
 }
 
 /**
@@ -245,7 +313,7 @@ export function noteAgentActionResolved(
  */
 export function agentActionEffect(
   tracker: AgentActionEffectTracker,
-  input: { action: string; observed: boolean; after: AgentDomSnapshot | null | undefined },
+  input: { action: string; observed: boolean; after: AgentDomSnapshot | null | undefined; inputChanged?: boolean },
 ): ComputerUseActionEffect {
   if (input.action === "wait") return notCheckedEffect("a wait checks a condition; it does not act");
   if (!input.observed) return notCheckedEffect("no observation was taken after the action");
@@ -261,6 +329,7 @@ export function agentActionEffect(
   return compareAgentEffectFingerprints(tracker.before, agentDomEffectFingerprint(input.after), {
     ignoreLayout: tracker.ignoreLayout,
     missingReason: "DAEX could not read the page before the action",
+    inputChanged: input.inputChanged === true || tracker.inputChanged === true,
   });
 }
 

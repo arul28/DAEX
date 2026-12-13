@@ -86,6 +86,7 @@ import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { BRAND } from "../../../../shared/brand";
+import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
 /** The dashboard's element id. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
@@ -148,8 +149,15 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
     const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
-    return () => window.clearTimeout(timer);
-  }, [hash, navigationKey]);
+    // A link to one lane (`?lane=`) ends on its row (`selectRow`), not the card's top.
+    const stopSettling = new URLSearchParams(search).has("lane")
+      ? () => undefined
+      : keepCardInViewWhileSettling(element, document.getElementById(CLOUD_DASHBOARD_ID));
+    return () => {
+      window.clearTimeout(timer);
+      stopSettling();
+    };
+  }, [hash, navigationKey, search]);
   // The size dialog for one lane: every size, or (`disk`) its disk at the size it has.
   const [sizing, setSizing] = useState<{ lane: DashLane; mode: CloudSizeDialogMode } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);

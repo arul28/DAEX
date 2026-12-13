@@ -630,8 +630,11 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       const body = await api("GET", `${instancePath(id, "metrics")}?hours=1`) as Record<string, unknown> | null;
       const series = body?.series && typeof body.series === "object" ? body.series as Record<string, unknown> : {};
       const limits = body?.limits && typeof body.limits === "object" ? body.limits as Record<string, unknown> : {};
-      const rawCpu = series.cpu_percent ?? series.cpu ?? series.cpu_usage;
-      const cpuHistory = downsampleSeries(rawCpu);
+      const cpuCores = num(limits.cpu_cores) ?? num(limits.cpu) ?? num(limits.vcpu);
+      // Agent 37 sends CPU as cores in use (`cpu_cores`): read as a percent of the computer's cores.
+      const cpuHistory = series.cpu_cores !== undefined && cpuCores
+        ? downsampleSeries(series.cpu_cores).map((point) => ({ ...point, value: (point.value / cpuCores) * 100 }))
+        : downsampleSeries(series.cpu_percent ?? series.cpu ?? series.cpu_usage);
       const memoryHistory = downsampleSeries(series.memory_bytes);
       return {
         diskBytes: parseSeries(series.disk_bytes).at(-1) ?? null,
@@ -642,7 +645,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         limits: {
           diskBytes: num(limits.disk_bytes),
           memoryBytes: num(limits.memory_bytes),
-          cpuCores: num(limits.cpu_cores) ?? num(limits.cpu) ?? num(limits.vcpu),
+          cpuCores,
         },
       };
     },

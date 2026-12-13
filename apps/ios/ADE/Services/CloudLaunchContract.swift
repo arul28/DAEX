@@ -557,6 +557,7 @@ func cloudServerFailureMessage(_ error: Error) -> String {
   case .unauthorized: return "Sign in to \(Brand.name) again, then try again."
   case .refused(let code, let message): return cloudFreeGithubHoldRefusal(code: code) ?? message
   case .computerLimit(let limit): return limit.headline
+  case .inviteRefused(_, let message): return message
   case .server(_, let message?): return message
   case .server(let status, nil): return "\(Brand.cloudName) answered with an error (\(status)). Try again soon."
   case .transport: return "\(Brand.cloudName) didn't answer. Check the connection, then try again."

@@ -77,6 +77,7 @@ import { BRAND } from "../../../../shared/brand";
 import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { usePageKeydown } from "../../app/usePageKeydown";
 import { useGatedReadEffect } from "../../app/pageReadGate";
+import { GithubRateLimitNotice } from "../shared/GithubRateLimitNotice";
 import {
   deleteAccountOwnedKeys,
   isReadStillOwned,
@@ -1932,6 +1933,9 @@ function PrDetailPaneOnMachine({
         unmappedAffordance={unmappedAffordance}
         switcher={prSwitcher}
       />
+
+      {/* GitHub refusing or the quota reserve: what is shown is what was read last. */}
+      <GithubRateLimitNotice pin={runtimePin ?? null} style={{ margin: "8px 20px 0", flexShrink: 0 }} />
 
       {/* ===== ERROR BAR ===== */}
       {actionError && (

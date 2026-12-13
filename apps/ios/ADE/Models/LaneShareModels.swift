@@ -636,10 +636,14 @@ private struct LaneShareLossyEntry: Decodable {
 
 /// The directory's answer to an invite (`LaneShareInviteDirectoryBody`).
 struct LaneShareInviteDirectoryBody: Decodable, Equatable {
+  struct GrantState: Decodable, Equatable {
+    var state: String?
+  }
   var refreshed: Bool?
   var emailSent: Bool?
   var emailNotSentReason: String?
   var link: String?
+  var grant: GrantState?
 }
 
 struct LaneShareCreateResult: Decodable {
@@ -759,8 +763,8 @@ enum LaneShareQuickEnd: String, CaseIterable, Identifiable {
 
 /// A short line about the invite email of a create or re-send (`laneShareEmailNote`).
 func laneShareEmailNote(_ directory: LaneShareInviteDirectoryBody?) -> String? {
-  guard let directory, directory.emailSent == false else { return nil }
-  switch directory.emailNotSentReason {
+  guard let directory, directory.emailSent == false, let reason = directory.emailNotSentReason else { return nil }
+  switch reason {
   case "not_configured":
     return "No email went out: invite emails are not set up yet. Copy the link and send it yourself."
   case "rate_limited":

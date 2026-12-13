@@ -29,6 +29,16 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/runtime/simulatorMemoryReclaimer.ts` | The brain's memory guard: warnings and idle shutdowns. |
 | `.../ios/appleSimulatorCatalog.ts`, `appleRuntimeManager.ts`, `shared/appleRuntimeVersions.ts` | `simctl` parsing and picks; runtime list/install/delete; the "newest runtime that runs this model" rule. |
 | `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`. |
+| `apps/desktop/src/main/services/expo/expoProjectDetect.ts` | Static Expo detection: SDK major, dev client, native folders, bundle ID, `likelyNeedsDevBuild` (an `ios/` that `.gitignore` lists is prebuild output and does not count). |
+| `.../expo/expoGoCache.ts` | Expo Go for the iOS Simulator, per SDK, under `<DAEX home>/cache/expo-go`: from `sdkVersions["N.0.0"].iosClientUrl` (never the legacy top-level `iosUrl`), the flat archive unpacked into `ExpoGo-<ver>.app`, staged + renamed with a `.complete` sentinel, newest cached release used offline. |
+| `.../expo/expoNodeRuntime.ts`, `expoMetroService.ts` | Headless `expo start` per key on DAEX's pinned Node 24 (PATH Node `^22.13 \|\| >=24.3` next). Stdin closed and `CI` removed so Fast Refresh stays on; no `--tunnel` (an optional `packagerProxyUrl` becomes `EXPO_PACKAGER_PROXY_URL`); readiness and the URL to open come from `GET /_expo/open?platform=ios` (`availableRuntimes` says Expo Go vs a dev build); stop ends the process group. |
+| `.../expo/expoPreviewService.ts` | `daex expo preview` / `daex apple expo` (`ios_simulator.expoPreview`, `expoPreviewStatus`, `expoPreviewStop`): finds the Expo app (the lane, else its one app in a top folder, `apps/*`, `packages/*`; `--path`), optional `--install` by lockfile, Metro on loopback (`REACT_NATIVE_PACKAGER_HOSTNAME=127.0.0.1`) keyed by lane + folder and reused. Expo Go route: `launch` with the cached `.app`, `reuseInstalledBuild` (no `simctl install` when the device has the same version and build number) `codeFromDevServer` (not reported as a stale build) and `--initialUrl <exp://…>`, which Expo Go reads at launch, so iOS never shows "Open in Expo Go?". Dev-build route (static `likelyNeedsDevBuild`, Metro's `availableRuntimes` without `expo`, or `--build`): `expo prebuild --no-install` (missing or generated `ios/` only), `pod install` after a prebuild or when `Pods/Manifest.lock` differs from `Podfile.lock` (`needs_cocoapods` when CocoaPods is missing), xcodebuild into `<lane>/.ade/cache/ios-simulator/ExpoDerivedData` with `RCT_METRO_PORT`, then `launch`; a dev client gets Metro's link by `openUrl` and the alert is tapped at the point the first read found. A failed call stops Metro when no other call uses it and no preview ever succeeded on it; `stop`, `stopForLane` (lane archive/delete, released work copy) and `dispose` stop the rest, including one still starting. |
+| `.../expo/expoProjectSkills.ts` | Expo's framework skills (github.com/expo/skills, commit pinned in `.../skills/pinnedSkillRepos.json`, MIT) cached once per machine under `<DAEX home>/cache/expo-skills/<commit>` and copied into `<project>/.daex/skills/` on the first preview or `daex expo skills`; each folder goes into the repository's `info/exclude`; a same-named folder the project already has is skipped. |
+| `.../expo/cloudExpoPreview.ts` | `daex expo preview --machine cloud` finds the app, opens a reverse tunnel for Metro, and starts Expo Go with Fast Refresh. |
+| `.../apple/appDropShareService.ts` (account pinning, lane fence, badges), `.../apple/appDropShareProvider.ts` (AppDrop HTTP), `.../apple/appDropVault.ts` (key storage), `.../apple/unsignedIpaBuilder.ts`, `apps/ade-cli/src/cliAppleShare.ts`, `apps/ade-cli/src/cliStrictFlags.ts` | `daex apple share` ($0 AppDrop link from an unsigned `.ipa`). The parser is strict: an unknown flag or a misplaced `crashes`/`revoke` exits 2 and never uploads. `--dry-run` reads the project or `.ipa` and the saved link and sends nothing; `share revoke` asks AppDrop to delete the link (`DELETE /api/drops/<id>`) and drops DAEX's saved key only when that worked or with `--forget`. Manage keys live in the account vault under an origin-keyed scope (same link from every computer; the older path key is read once and moved), else this computer's encrypted store; they are never in a result. The `.ipa` is read once and its ZIP directory parsed once; a clean archive is uploaded from the read bytes, and a cleaned one is never rebuilt whole (each request copies at most its own part: 90 MB single PUT, 50 MB chunks). `--dry-run` is its own read-only action (`shareDryRun`), so an older runtime refuses it instead of publishing. Saved links are read merged from both stores and every key; any unreadable store stops the share. A share whose lane is archived or whose account switches stops before its next request to AppDrop. Links are scoped by the lane that ran the share; a share run through `--machine` uses that machine's work-copy lane, so revoke and crashes for it run there too. |
+| `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
+| `apps/ade-cli/src/services/sync/expoMetroTunnelHost.ts` | The relay link DAEX Mobile opens in Expo Go. A simulator preview publishes it only with `--phone` (`physicalPreview`, Expo Go route only); `apple expo-tunnel-start` asks for it outright. Each link closes after 4 hours; an agent's result carries `phonePreview` (ready, SDK fit) and never the URL or token, which only the controller-only `apple.previewLink` returns. A Metro that `expo-tunnel-start` started is stopped again if the tunnel does not open. A person can also publish it for a lane's running preview: DAEX Mobile's **Open on this iPhone** (`apple.sendPreviewToPhone`, controller-only, never queued, no device lock; `apple.status` reports `expoPreview.running`) and the desktop iOS tool's **Send to my iPhone** (`AppleExpoPhoneBar.tsx`, also on a non-Mac lane's machine picker) both call the person-only `expoSendToPhone` with the `previewId` they saw (a restart since is refused, not published). Concurrent asks for one preview share one publish. It never starts a Metro, checks `expoGoPhysicalCompat` (and Metro's own `supportsExpoGo`) before and after opening, takes the link down if the final verdict is a development build, keeps a live link for the same Metro, opens a new one through `expoTunnelStart` (its generation tokens) otherwise, and returns no link: the phone then fetches it with `apple.previewLink`. `expoPreview` and `expoTunnelStart` results never carry the link for any caller; a lane's `expoPreviewStop` closes only the stopped Metros' link. |
+| `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
 | `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
 | `.../ios/recording/simRecordingService.ts`, `appleRecordingsStore.ts` | Recording rules (auto-record, caps, orphans, proof filing); the on-disk layout. |
@@ -49,6 +59,10 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 
 ## Gotchas / fragile areas
+
+- **Cloud phone ports.** Cloud Expo preview sets `EXPO_PACKAGER_PROXY_URL`
+  before starting Metro so bundle and Fast Refresh traffic use the phone's
+  loopback port. See [Cloud iPhone tunnels and Expo](./ade-cloud-iphone.md#reverse-tunnel-and-expo).
 
 - **Nothing downloads by itself.** Creating a device never downloads; a runtime
   downloads only when the person asks in the Runtimes section.
@@ -117,7 +131,28 @@ before evicting another chat.
 
 **Build root.** Commands default to the caller's lane worktree; `--project-root`
 wins. Target ids are validated against it (`IOS_SIMULATOR_TARGET_ROOT_MISMATCH`).
-A `--lane` with no worktree fails (`IOS_SIMULATOR_LANE_NOT_RESOLVED`). A
+A `--lane` with no worktree fails (`IOS_SIMULATOR_LANE_NOT_RESOLVED`).
+
+**A folder outside the lane.** The person's own app folder (`/tmp/x/my-app`,
+`%TEMP%\my-app`) is a normal case for `apple plan` and `expo preview`: run
+from it, or name it with `--project-root`. One rule decides
+(`resolveAppleNamedFolder` in `apple/appleWorkspace.ts`): the folder must
+exist and is judged by its real path; another lane's worktree, the primary
+checkout, another git worktree of this repository, any folder in another
+DAEX project, a filesystem root and the home folder are refused. Temp roots
+and home never count as a project (a beta registered `/private/tmp` once).
+Only a person, or an agent the brain marks `localCaller` (not a chat on
+another machine, not an outside AI app through DAEX MCP), may name one; the
+brain sets the mark and strips any caller copy. A plan of such a folder
+offers only this Mac's simulator routes (preview, test, launch), each with
+`--project-root`; AppDrop, a phone, a release and another machine read the
+lane's checkout, so they are left out and the plan says to open the folder
+as its own project. `launch`, `test`, `run --on` and `expo preview` check an
+agent's root with the same rule; `release` refuses one outside the lane and
+takes one inside it as the app's `--path`. From a lane shell, a leading `daex --project-root
+<folder> apple|expo …` that is in no DAEX project becomes the command's own
+`--project-root` (the app), never a project to open, so nothing is
+registered. A
 `project.yml` with no tracked `.xcodeproj` beside it is generated by XcodeGen
 before a launch, install, test or target listing; a tracked `.xcodeproj` is
 never rewritten.
@@ -476,7 +511,7 @@ daex apple tap-element --label "Sign in" --text
 daex apple fill-element --identifier email-field --value ada@example.com --text
 daex apple wait-for-element --label "Welcome" --timeout-ms 8000 --text
 daex apple proof-bundle --caption "Sign-in works" --text
-daex apple test [--only ids] --text
+daex apple test [--only Target/Class/test] --text   # exits 1 on a failure or when no test ran
 ```
 
 Behavior worth knowing:

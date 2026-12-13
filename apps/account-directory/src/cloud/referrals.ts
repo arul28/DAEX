@@ -183,8 +183,12 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   if (!owner || await isCloudBlocked(env, owner.user_id)) return refused(env, userId, "unknown_code", ctx);
   if (owner.user_id === userId) return refused(env, userId, "own_code", ctx);
   const account = await loadAccount(env, userId, ctx.now);
-  if (await env.DB.prepare("select 1 as taken from cloud_referrals where friend_user_id = ?").bind(userId).first()) {
-    return refused(env, userId, "already_referred", ctx);
+  const taken = await env.DB.prepare("select referrer_user_id from cloud_referrals where friend_user_id = ?").bind(userId).first<{ referrer_user_id: string }>();
+  if (taken) {
+    // The same code again (an app retrying after a lost answer) is the invite it already has: accepted, nothing written.
+    if (taken.referrer_user_id !== owner.user_id) return refused(env, userId, "already_referred", ctx);
+    const repeat: CloudInviteRedeemResult = { result: "accepted", rewarded: false, referral: await referralSummary(env, account, ctx.now) };
+    return json(repeat);
   }
   // Two accounts can't refer each other: that would pay each of them twice.
   if (await env.DB.prepare("select 1 as mutual from cloud_referrals where friend_user_id = ? and referrer_user_id = ?").bind(owner.user_id, userId).first()) {

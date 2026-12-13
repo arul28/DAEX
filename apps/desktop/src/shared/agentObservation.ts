@@ -202,6 +202,9 @@ function(inputArg) {
   const shouldSelect = input.select === true;
   const shouldClear = input.clear === true;
   const editableRequired = input.editableRequired === true;
+  const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
+    ? input.inputProbeSalt
+    : null;
   const interactiveSelector = [
     "a[href]",
     "button",
@@ -392,11 +395,10 @@ function(inputArg) {
     return node.matches(interactiveSelector) ? node : node.closest(interactiveSelector) || node;
   };
   // The deepest focused element, through open shadow roots and same-origin
-  // frames, as a short key. The action-effect check only asks whether focus
-  // moved, so this names the element; it does not describe it.
-  const focusKeyNow = () => {
+  // frames. Shared by focusKeyNow and the private editable-input probe.
+  const deepActiveElement = () => {
     let node = document.activeElement;
-    for (let depth = 0; node && depth < 8; depth += 1) {
+    for (let depth = 0; node && depth < 16; depth += 1) {
       if (node.shadowRoot && node.shadowRoot.activeElement) {
         node = node.shadowRoot.activeElement;
         continue;
@@ -416,6 +418,9 @@ function(inputArg) {
       }
       break;
     }
+    return node && node.nodeType === Node.ELEMENT_NODE ? node : null;
+  };
+  const focusKeyForNode = (node) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
     const doc = node.ownerDocument || document;
     if (node === doc.body || node === doc.documentElement) return null;
@@ -426,6 +431,111 @@ function(inputArg) {
       normalizeText(node.getAttribute("aria-label")).slice(0, 80),
       selectorFor(node)
     ].join("|");
+  };
+  const focusKeyNow = () => focusKeyForNode(deepActiveElement());
+  const NON_VALUE_INPUT_TYPES = { button: 1, submit: 1, reset: 1, image: 1, hidden: 1 };
+  const resolveEditableNode = (node) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    if (node.isContentEditable) {
+      let current = node;
+      for (let depth = 0; current.parentElement && current.parentElement.isContentEditable && depth < 64; depth += 1) {
+        current = current.parentElement;
+      }
+      return current;
+    }
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    if (tag === "textarea" || tag === "select") return node;
+    if (tag === "input") {
+      const type = String(node.type || (typeof node.getAttribute === "function" && node.getAttribute("type")) || "text").toLowerCase();
+      return NON_VALUE_INPUT_TYPES[type] ? null : node;
+    }
+    return null;
+  };
+  const inputElementIdentity = (node) => {
+    const base = focusKeyForNode(node);
+    if (!base) return null;
+    const prefixes = [];
+    let current = node;
+    for (let depth = 0; current && depth < 16; depth += 1) {
+      const rootNode = typeof current.getRootNode === "function" ? current.getRootNode() : null;
+      if (rootNode && rootNode.host && rootNode.host.nodeType === Node.ELEMENT_NODE) {
+        prefixes.unshift("shadow:" + selectorFor(rootNode.host));
+        current = rootNode.host;
+        continue;
+      }
+      const ownerDoc = current.ownerDocument || document;
+      if (ownerDoc !== document) {
+        let frameEl = null;
+        try {
+          frameEl = ownerDoc.defaultView ? ownerDoc.defaultView.frameElement : null;
+        } catch {
+          frameEl = null;
+        }
+        if (frameEl && frameEl.nodeType === Node.ELEMENT_NODE) {
+          prefixes.unshift("frame:" + selectorFor(frameEl));
+          current = frameEl;
+          continue;
+        }
+      }
+      break;
+    }
+    return prefixes.length ? prefixes.join(">>") + ">>" + base : base;
+  };
+  const privateEditableValue = (el) => {
+    if (el.isContentEditable) return String(el.textContent || "");
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (tag === "select") {
+      if (el.multiple && el.selectedOptions) {
+        return Array.from(el.selectedOptions).map((opt) => String(opt.value || "")).join("\u001f");
+      }
+      return String(el.value || "");
+    }
+    if (tag === "input") {
+      const type = String(el.type || "text").toLowerCase();
+      if (type === "checkbox" || type === "radio") return el.checked ? "1" : "0";
+    }
+    return String(el.value || "");
+  };
+  // Per-action keyed 64-bit hash so before/after input equality can be checked
+  // for redacted/password/isolated inputs without returning the value or its
+  // length in plaintext. Streams every character directly without duplicating
+  // large strings, so middle edits in huge inputs are detected too. The salt
+  // is ephemeral per action and never persisted.
+  const keyedInputHash = (salt, rawValue) => {
+    const value = String(rawValue == null ? "" : rawValue);
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let pos = 0;
+    const feed = (str) => {
+      for (let index = 0; index < str.length; index += 1) {
+        const code = str.charCodeAt(index);
+        h1 ^= code;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= (code + (pos & 0xff)) & 0xffff;
+        h2 = Math.imul(h2, 0x85ebca6b);
+        pos += 1;
+      }
+    };
+    feed(salt);
+    feed("\u0000" + value.length + "\u0000");
+    feed(value);
+    feed("\u0000");
+    feed(salt);
+    h2 ^= h2 >>> 13;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+    h2 ^= h2 >>> 16;
+    return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+  };
+  const privateInputStateFor = (node, salt) => {
+    if (!salt) return undefined;
+    const editable = resolveEditableNode(node);
+    if (!editable) return null;
+    const elementKey = inputElementIdentity(editable);
+    if (!elementKey) return null;
+    return {
+      elementKey,
+      valueDigest: keyedInputHash(salt, privateEditableValue(editable)),
+    };
   };
   const contexts = [];
   const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth) => {
@@ -803,6 +913,12 @@ function(inputArg) {
     scrolledIntoView = true;
   }
   if (target && !isDisplayed(target, targetContext)) target = null;
+  // Capture the private pre-action input digest BEFORE focus/clear mutates the
+  // element, so fill and clear compare the true before-action value against
+  // the post-action value. Never placed on snapshot (disk/agent-visible).
+  const inputState = inputProbeSalt
+    ? privateInputStateFor(resolveEditableNode(target) || deepActiveElement(), inputProbeSalt)
+    : undefined;
   if (target && shouldFocus) {
     const tagName = target.tagName ? target.tagName.toLowerCase() : "";
     const editable = target.isContentEditable
@@ -840,6 +956,7 @@ function(inputArg) {
     // After any scroll: false when input at the target's center would still
     // miss it, so a click there cannot be called a hit.
     targetReachable: describedTarget ? centerReachable(target, targetContext) : undefined,
+    ...(inputProbeSalt ? { inputState } : {}),
     error: locate && !describedTarget ? "No matching element was found." : null
   };
 }
@@ -1098,14 +1215,17 @@ function describeElementDiff(added: AgentEffectElementKey[], removed: AgentEffec
  * Compare the state before an action with the state after it.
  *
  * Returns the first difference in a fixed order — URL, title, windows, scroll,
- * elements, element count, focus, frame — as one plain sentence, so the answer
- * is deterministic for the same pair. `ignoreLayout` drops scroll and frames:
- * set it when ADE itself scrolled the target into view before acting.
+ * elements, element count, page text, private input-value transition, focus,
+ * frame — as one plain sentence, so the answer is deterministic for the same
+ * pair. `ignoreLayout` drops scroll and frames: set it when ADE itself scrolled
+ * the target into view before acting. `inputChanged` is a boolean transition
+ * flag computed privately in the observation layer for redacted/password/
+ * isolated inputs whose values are intentionally omitted from DOM snapshots.
  */
 export function compareAgentEffectFingerprints(
   before: AgentEffectFingerprint | null | undefined,
   after: AgentEffectFingerprint | null | undefined,
-  options: { ignoreLayout?: boolean; missingReason?: string } = {},
+  options: { ignoreLayout?: boolean; missingReason?: string; inputChanged?: boolean } = {},
 ): ComputerUseActionEffect {
   if (!before || !after) {
     return {
@@ -1129,6 +1249,7 @@ export function compareAgentEffectFingerprints(
     return observed(`the element count changed from ${before.elementCount ?? 0} to ${after.elementCount ?? 0}`);
   }
   if (differs(before.text, after.text)) return observed("the page text changed");
+  if (options.inputChanged === true) return observed("the input value changed");
   if (differs(before.focus, after.focus)) return observed("the focused element changed");
   if (differs(before.frameHash, after.frameHash)) return observed("the screen image changed");
   return { status: "unconfirmed", reason: "nothing on screen changed" };

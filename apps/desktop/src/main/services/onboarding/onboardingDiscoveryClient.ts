@@ -66,6 +66,8 @@ export function terminateOnboardingDiscoveryWorkers(): number {
   return terminateJsonChildProcesses(liveWorkers);
 }
 
+const ONBOARDING_DISCOVERY_WORKER_FILE = "onboardingDiscoveryWorker.cjs";
+
 type WorkerOutcome =
   | { kind: "answered"; response: OnboardingDiscoveryResponse }
   /** The child could not run at all: the request has not been read anywhere. */
@@ -78,9 +80,10 @@ async function runInChild(request: OnboardingDiscoveryRequest): Promise<WorkerOu
     workerPath: resolveJsonChildWorkerPath({
       envVar: "ADE_ONBOARDING_DISCOVERY_WORKER_PATH",
       baseDir: __dirname,
-      bundledName: "onboardingDiscoveryWorker.cjs",
+      bundledName: ONBOARDING_DISCOVERY_WORKER_FILE,
       sourceEntryName: "onboardingDiscoveryWorkerEntry.ts",
     }),
+    verifiedEntryName: ONBOARDING_DISCOVERY_WORKER_FILE,
     request,
     live: liveWorkers,
     timeoutMs: WORKER_TIMEOUT_MS[request.kind],

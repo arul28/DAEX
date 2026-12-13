@@ -247,16 +247,29 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
   let state: React.ReactNode;
   if (isDev) state = "Dev build — updates are off";
   else if (ready && manual) state = `${snapshot.version} is available to download`;
+  else if (ready && action.via !== "restart" && !action.switchTo) state = `${snapshot.version} is ready`;
   else if (ready) {
     state = action.switchTo
       ? `${updateTrackLabel(action.switchTo)} ${snapshot.version} is downloaded`
       : `${snapshot.version} is downloaded`;
+  } else if (snapshot.status === "installing") {
+    state = action.via === "reload"
+      ? "Reloading to apply the update…"
+      : action.via === "apply"
+        ? "Applying update…"
+        : `${BRAND.NAME} is restarting to apply the update…`;
   } else if (snapshot.status === "downloading") {
     state = `Downloading ${snapshot.version ?? "the update"}${snapshot.progressPercent != null ? ` — ${Math.round(snapshot.progressPercent)}%` : ""}`;
   } else if (snapshot.status === "checking" || checking) state = "Checking for updates…";
   else if (snapshot.status === "error") state = "Can't check for updates right now";
   else if (snapshot.lastCheckedAt) state = `Up to date — checked ${formatCheckTime(snapshot.lastCheckedAt)}`;
   else state = "Up to date";
+
+  const applyingLabel = action.via === "reload"
+    ? "Reloading…"
+    : action.via === "apply"
+      ? "Applying update…"
+      : "Restarting…";
 
   return (
     <section className="ade-gen-ade" id="about" data-settings-anchor="about">
@@ -278,10 +291,15 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
               <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled={!snapshot.downloadUrl} onClick={() => openExternalUrl(snapshot.downloadUrl)}>
                 Download update
               </button>
+            ) : snapshot.status === "installing" ? (
+              <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled>
+                <CircleNotch size={13} className="animate-spin" />
+                {applyingLabel}
+              </button>
             ) : ready ? (
-              <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled={restartRequested} onClick={restart}>
+              <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled={restartRequested} title={action.title} onClick={restart}>
                 {restartRequested ? <CircleNotch size={13} className="animate-spin" /> : <ArrowClockwise size={13} weight="bold" />}
-                {restartRequested ? "Restarting…" : action.label}
+                {restartRequested ? applyingLabel : action.label}
               </button>
             ) : (
               <button

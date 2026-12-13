@@ -154,7 +154,7 @@ The `ade runtime install-service`, `uninstall-service`, `service-status` and `st
 
 ## Project registry
 
-The brain owns the machine's project catalog at `$ADE_HOME/projects.json` (`ProjectRegistry`, `src/services/projects/projectRegistry.ts`). A record has a stable `projectId` (`project_<sha256(rootPath)[..24]>`), root path, display name, `addedAt`, `lastOpenedAt`, the git origin URL, a `catalogVisibility` and a `registrationSource`. `ade projects add` and `ade init` register `recent`/`cli-explicit`; a runtime auto-registration (an agent running a project command) registers `system`/`runtime-auto`, which is not a recent project. `ade projects list --text` shows a `visibility` column.
+The brain owns the machine's project catalog at `$ADE_HOME/projects.json` (`ProjectRegistry`, `src/services/projects/projectRegistry.ts`). A record has a stable `projectId` (`project_<sha256(rootPath)[..24]>`), root path, display name, `addedAt`, `lastOpenedAt`, the git origin URL, a `catalogVisibility` and a `registrationSource`. `ade projects add` and `ade init` register `recent`/`cli-explicit`, the same settings as Add project in the app. No other command adds a project: a project command's own lookup sends `projects.add` with `requireRegistered: true`, and the brain answers only a folder already registered (a lane worktree folds into its project) and refuses any other with `project_not_registered` (`src/services/projects/projectRegistrationRefusal.ts`), registering nothing. The CLI prints how to add the folder and never retries in-process. Projects registered earlier as `system`/`runtime-auto` keep working. `ade projects list --text` shows a `visibility` column.
 
 ```bash
 ade projects list --text           # hides projects whose folder is gone; --include-missing shows them
@@ -422,6 +422,7 @@ ade jira issue PROJ-123 --text
 ade jira transition PROJ-123 --to Done
 ade linear attach --this-session --issue-id ENG-431   # attach to the current CLI session ($ADE_CHAT_SESSION_ID)
 ade linear comment "Pushed a fix; CI running"          # write back through the attached runtime
+ade linear comment ENG-431 "Done" --allow-public       # needed when the issue syncs to GitHub (linear issue shows github sync)
 ade linear set-state ENG-431 <state-id>
 ade linear archive ENG-431                             # also restore, delete (Linear's trash), cancel, reopen, duplicate --of <id>
 ade linear comment-edit <comment-id> "New text"        # and comment-delete <comment-id>
@@ -448,10 +449,13 @@ ade search "login redirect" --text                          # active-project sea
 ade search "flaky test" --kind chat,terminal --lane fix-login --text  # exit 1 when nothing matches
 ade search --status --text                                  # index doc counts, backfill state, index path
 ade prs create --lane lane-id --base main --title "Fix checkout flow" --text  # prints GitHub + ADE PR URLs
+ade prs create --title "Fix checkout flow" --text      # inside a lane's worktree --lane is optional
 ade prs create --lane lane-id --base main --close-linear-issue-on-merge
 ade prs create --lane lane-id --base main --allow-dirty   # open it even with uncommitted files; the PR has the lane's commits only
 ade prs create --lane lane-id --title "Fix checkout flow" --body-file pr.md --text  # uploads proof the text cites; prints what a reader will miss
-ade prs body 123 --body-file pr.md --text                                        # replace the PR text; same upload and notes
+ade prs body 123 --body-file pr.md --text                                        # replace the PR text; same upload and notes (--file too)
+ade prs create --lane lane-id --label ready --label ship                         # label the new PR once it exists
+ade prs labels add 123 ready-to-merge                                            # add labels, keep the rest (set replaces; set --clear removes all)
 ade prs list-open --text
 ade prs github-snapshot --include-external-closed --history-page-limit 4
 ade prs github-snapshot --include-state-counts --no-revalidate
@@ -476,6 +480,7 @@ ade devices --text                                                 # every devic
 ade devices use ios@"Mac mini"                                      # keep this chat's iPhone on that machine; device commands follow it as --machine does (use ios@here to undo)
 ade devices current                                                # this chat's choice per kind
 ade devices use ios@cloud                                          # the ADE Cloud iPhone (any machine; when the account has it), then ade apple … drives it
+ade apple release --machine cloud [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; paid plans; the account's App Store Connect key
 ade terminal list --lane lane-id --text
 ade terminal resume --terminal session-id --text
 ade terminal write --terminal session-id --data "y" --submit   # type keys, then Enter; --data reads \n, \r, \t, \\ and \xNN (\x03 is Ctrl+C); --raw sends the text as given
@@ -571,6 +576,8 @@ The device and app commands have their own docs; `ade help <command>` lists ever
 | Commands | Doc |
 | --- | --- |
 | `ade ios-sim …`, `ade apple …` (simulators, live view, per-lane device, iPhone Duo, device log, semantic actions) | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex expo …` (`init` an offline Expo starter, `preview` in Expo Go with Fast Refresh or as a compiled build, `status`, `stop`, `skills`). Preview, status, and stop accept `--machine cloud`. `daex apple scaffold --template expo\|swiftui` scaffolds either starter. | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex apple tunnel <port> --machine cloud`, `tunnel status`, `tunnel stop [port]` | [Cloud iPhone reverse tunnel](../../docs/features/apple-device/ade-cloud-iphone.md#reverse-tunnel-and-expo) |
 | `ade android …` (one emulator per lane, previews, instrumentation tests, SDK images) | [Android device](../../docs/features/android-device/README.md) |
 | `ade mac-desktop …`, `ade screen …` (the lane's own desktop) | [Mac desktop](../../docs/features/mac-desktop/README.md), [Windows desktop](../../docs/features/windows-desktop/README.md) |
 | `ade app-control …` | [App Control](../../docs/features/computer-use/app-control.md) |
@@ -585,6 +592,8 @@ ade sync web --open                                # also open the pairing link 
 ade sync web --no-clipboard                        # print only; don't copy the link to the clipboard
 ade secrets list --text
 ade secrets exec -- npm run deploy                 # run a command with the secrets in its env, output masked
+ade secrets exec --env STRIPE_API_KEY -- ./deploy.sh  # only those secrets; any other option before -- is refused
+ade secrets exec --raw --cwd apps/web -- npm run cfg  # masked stdout only (stderr to stderr), run in a folder of this project
 ade secrets set STRIPE_API_KEY --value sk_...      # this project, on every computer
 ade secrets set LOCAL_TOKEN --value local-value --storage device   # this computer only
 printf %s "$TOKEN" | ade secrets set TOKEN --stdin
@@ -616,7 +625,7 @@ ade usage stats --scope account --force --text     # skip the account fan-out ra
 ade usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z --text
 ade usage turns --days 14 --text                   # per-turn ledger (action usage.getTurnUsageSummary): cost and cache by provider, account, model, plus quota burn rates
 ade usage turns --group-by provider --recent 20 --text  # group by provider (default provider_account_model); add this project's 20 newest turns
-ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  # top chats/scouts/subagents/automations with 2x-context flags and cross-machine split (also accepts --account)
+ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  # top chats/scouts/subagents/automations by title and project, fresh vs cached tokens, helper calls, 2x-context flags and cross-machine split (also accepts --account)
 ade router routes --provider codex --limit 20 --text  # rated routes (harness × model × effort) with score, cost, and who bills it
 ade router pick "fix the parser bug" --provider codex --model gpt-6-sol --kind light_edit --text  # dry-run the route the router would pick for one task
 ade router shadow --days 7 --text                     # what the shadow router would have changed for recent subagents (changes no turn)
@@ -760,6 +769,8 @@ Step 3 waits, it does not write. The brain's account-machine publisher posts to 
 - **Credentials** — whether the shared credential store (`$ADE_HOME/secrets/credentials.json.enc`) can be read, and whether an unreadable one was set aside earlier. `fail` when it cannot be read, naming the next step: a store sealed with a key this process cannot obtain is unlocked by opening the ADE app on this computer, while anything else needs a fresh sign-in. `warn` when a quarantined file is still waiting to be restored. Unlike every other row, this one is read **straight from disk** rather than through the brain — the failure it exists for is a brain that cannot start, so a check that needed a running brain would be silent exactly when it matters. It is non-creating: it never mints a machine key or OS key material, so running the diagnostic cannot change the state it reports. `ade brain repair-credentials` acts on the same reading.
 - **Storage** — where this machine's ADE home and its most recently opened project actually live, and whether their bytes are on the disk. `fail` when a root cannot be read at all, or when sampled files are not downloaded *and* this computer's background service is not allowed to download them; `warn` when files are not downloaded but the service may fetch them, or when a root sits on cloud storage that the service may not download from. Both facts come from a bounded `fs` walk (at most 120 files, 24 directories, and 250 ms per root) plus one read of the installed launch agent, so this row — like **Credentials** — works on the machine where the brain will not start. That is the point of it: an evicted iCloud Drive project read by a background service macOS will not let hydrate returns `EDEADLK` ("Unknown system error -11") and leaves every other row green. The remedy the row names, `ade runtime install-service`, rewrites the launch agent with the `MaterializeDatalessFiles` key. The row reports locations and counts only, never a path or a file name. `ade report-issue` prints the same facts in full under "Storage environment".
 - **Diagnostics sharing** — whether ADE may send a redacted diagnostic report by itself when something fails, and how much of today's ceiling has been spent (`on · 1 of 3 automatic reports sent today` / `off`). Read straight from the ledger both senders account against (`$ADE_HOME/secrets/diagnostics-autosend.json`), which is why the count covers the whole computer rather than one process. Always `ok`: it is a preference, not a health check. An absent or unreadable ledger reports the default the next auto-send would act on — on, nothing spent. The setting itself is toggled in the desktop app; there is no CLI flag for it.
+
+`ade doctor --machine <name>` reads another machine instead (one at a time, read-only, no wake; `src/cliCloudHealth.ts`): for a DAEX Cloud computer its state and the provider's status (`cloud.health`), and for any machine whether its brain answers over sync (`machine.bootIdentity` through `machines.call`), with its build and whether it kept its memory through the last sleep or booted cold. It exits non-zero when that brain does not answer. `ade cloud health <machine>` is the same read (exit 0), and `ade cloud wake <machine> --wait [--timeout 5m]` wakes, then reads until the brain answers.
 
 Default doctor calls no provider, GitHub or Linear network. **Brain**, **Sync port**, **Publish health**, **Relay** and **Account** come from the brain's socket. **App**, **Wedge history**, **Credentials**, **Storage** and **Diagnostics sharing** read local files, so they answer while the brain is down (Wedge history reads the on-disk breadcrumb first). No row prints a secret or a project path. `--online` is the one network read.
 

@@ -366,6 +366,8 @@ export type DroidSdkPermissionRequest = {
   title: string;
   summary: string;
   toolName: string;
+  /** All tool names in a batched permission request (in arrival order). */
+  toolNames?: string[];
   toolInput?: unknown;
   toolUseIds: string[];
   options: Array<{

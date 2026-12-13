@@ -44,7 +44,9 @@ import { summarizeRuntimeActivity } from "./runtimeWorkSummary";
  * and every dropped piece rebuilds on its next use. Stage 2 waits while a
  * chat runs, so a running turn never pays for rebuilt caches; it checks again
  * every 15 s until it runs or a client returns. It runs at most every ten
- * minutes, apart from the first time after a window left.
+ * minutes, apart from the first time after a window left. On a DAEX Cloud
+ * computer, every release here also waits two minutes after a wake
+ * (`holdIdleReleaseAfterWake`).
  */
 
 export type IdleMemorySources = {
@@ -65,14 +67,26 @@ const RETRY_WHILE_BUSY_MS = 15_000;
 const MIN_IDLE_RELEASE_INTERVAL_MS = 10 * 60_000;
 /**
  * How long a finished chat keeps its provider process once nobody is
- * connected. Long enough for a window reload or a phone reconnect to come back
- * first; short enough that 60 s after the app quits, no idle agent is left.
+ * connected. Long enough for a window reload, rapid desktop relaunch, or phone
+ * reconnect to come back first; short enough that idle 150-500 MB provider
+ * processes are reclaimed promptly once unattended.
  */
-const UNATTENDED_AGENT_IDLE_MS = 30_000;
+const UNATTENDED_AGENT_IDLE_MS = 15_000;
 /** How often the unattended release looks again while a chat still runs. */
-const UNATTENDED_AGENT_RECHECK_MS = 15_000;
+const UNATTENDED_AGENT_RECHECK_MS = 10_000;
 /** `ADE_BRAIN_IDLE_MEMORY_RELEASE=0` turns stage 2 off, for a comparison run. */
 const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
+
+/**
+ * After a DAEX Cloud computer wakes, its links from before the sleep close
+ * (dead in the sleep), so the brain reads "nobody is connected" while the
+ * person who woke it reconnects or their queued message comes in. Its memory
+ * also comes back slowly at first: a full collection that walks the heap took
+ * 17.9 s right after a wake, and the released provider process had to start
+ * cold for that message. Every release here (history, stage 2, unattended
+ * agents) waits this long after a wake.
+ */
+const WAKE_HOLD_MS = 2 * 60_000;
 
 let desktopClients = 0;
 let remoteClients = 0;
@@ -81,7 +95,23 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
+let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
+let wakeHoldUntilMs = 0;
+
+/**
+ * A cloud computer woke (or shows a sign of it): no idle release for
+ * {@link WAKE_HOLD_MS}. Measured on the monotonic clock: a wake often steps
+ * the wall clock, and a step back must not stretch the hold.
+ */
+export function holdIdleReleaseAfterWake(): void {
+  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, performance.now() + WAKE_HOLD_MS);
+}
+
+/** How long a release due now waits for a wake's hold; 0 when none holds. */
+function wakeHoldLeftMs(): number {
+  return Math.max(0, wakeHoldUntilMs - performance.now());
+}
 
 export type UserClientKind = "desktop" | "remote";
 
@@ -110,8 +140,12 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
-  if (kind === "desktop" && desktopClients === 0) {
+  if (kind === "desktop" && desktopClients === 0 && Date.now() - desktopQuitReleasedAtMs >= 10_000) {
     desktopLeftSinceIdleRelease = true;
+  }
+  // Right after a wake the window that left is a link that died in the sleep: the
+  // held unattended and stage 2 releases give these back later if it does not return.
+  if (kind === "desktop" && desktopClients === 0 && wakeHoldLeftMs() === 0) {
     // Draft warmups exist only for an open desktop composer and hold no
     // conversation state; release them immediately when the last window leaves
     // so an app quit never leaves idle provider processes behind.
@@ -126,15 +160,73 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
       }
     }
   }
-  if (kind === "desktop" && desktopClients === 0 && !historyTimer) {
-    historyTimer = setTimeout(() => {
-      historyTimer = null;
-      if (desktopClients === 0 && latestSources) releaseHistory(latestSources);
-    }, RELEASE_DELAY_MS);
-    historyTimer.unref?.();
-  }
+  if (kind === "desktop" && desktopClients === 0 && !historyTimer) scheduleHistoryRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !idleTimer) scheduleIdleRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !agentTimer) scheduleUnattendedAgentRelease(RELEASE_DELAY_MS);
+}
+
+export type DesktopQuittingReleaseResult = {
+  releasedAgents: number;
+  keptAgents: number;
+  releasedMemory: boolean;
+};
+
+/**
+ * The last desktop window is explicitly quitting (Cmd+Q / File -> Exit, never
+ * a window reload). Immediately reclaim idle provider runtimes (0 ms grace
+ * instead of waiting `UNATTENDED_AGENT_IDLE_MS`), draft warmups, desktop
+ * helpers, retained history, SQLite caches, and V8 heap pages when no other
+ * client or sync peer is connected. Active turns, pending approvals, provider
+ * schedules, CLI sessions, and connected sync peers remain untouched.
+ */
+export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
+  if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+  latestSources = sources;
+  const runtimes = safeList(sources);
+  for (const runtime of runtimes) {
+    try {
+      runtime.agentChatService?.releaseAllDraftWarmups?.("desktop_quit");
+    } catch {
+      // Best-effort cleanup on explicit desktop quit.
+    }
+    releaseDesktopHelpers(runtime);
+  }
+  if (anySyncDeviceConnected(runtimes)) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+
+  let releasedAgents = 0;
+  let keptAgents = 0;
+  for (const runtime of runtimes) {
+    try {
+      const result = runtime.agentChatService?.releaseUnattendedRuntimes?.(0);
+      releasedAgents += result?.released ?? 0;
+      keptAgents += result?.kept ?? 0;
+    } catch {
+      keptAgents += 1;
+    }
+  }
+  if (releasedAgents > 0) {
+    machineLogger()?.info("brain.desktop_quit_agents_released", {
+      released: releasedAgents,
+      kept: keptAgents,
+    });
+  }
+
+  releaseHistory(sources);
+
+  let releasedMemory = false;
+  if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
+    const now = Date.now();
+    lastIdleReleaseAtMs = now;
+    desktopQuitReleasedAtMs = now;
+    desktopLeftSinceIdleRelease = false;
+    releaseIdleMemory(runtimes);
+    releasedMemory = true;
+  }
+  return { releasedAgents, keptAgents, releasedMemory };
 }
 
 /**
@@ -164,6 +256,11 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
   agentTimer = setTimeout(() => {
     agentTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleUnattendedAgentRelease(holdMs);
+      return;
+    }
     const runtimes = safeList(latestSources);
     if (anySyncDeviceConnected(runtimes)) {
       scheduleUnattendedAgentRelease(UNATTENDED_AGENT_RECHECK_MS);
@@ -181,7 +278,14 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
         kept += 1;
       }
     }
-    if (released > 0) machineLogger()?.info("brain.unattended_agents_released", { released, kept });
+    if (released > 0) {
+      machineLogger()?.info("brain.unattended_agents_released", { released, kept });
+      // Provider teardown frees runtime closures/buffers after Stage 2 may
+      // already have run at t=3s; reclaim SQLite/V8 pages when completely idle.
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
+        releaseIdleMemory(runtimes);
+      }
+    }
     // Look again while a project can still run a chat: the pass above also
     // frees a shared provider process (an OpenCode server, an ACP agent) that
     // the released chats held, and one released at the end of its hold goes at
@@ -191,11 +295,30 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
   agentTimer.unref?.();
 }
 
+function scheduleHistoryRelease(delayMs: number): void {
+  historyTimer = setTimeout(() => {
+    historyTimer = null;
+    if (desktopClients > 0 || !latestSources) return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleHistoryRelease(holdMs);
+      return;
+    }
+    releaseHistory(latestSources);
+  }, delayMs);
+  historyTimer.unref?.();
+}
+
 function scheduleIdleRelease(delayMs: number): void {
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
     if (process.env[IDLE_RELEASE_ENV]?.trim() === "0") return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleIdleRelease(holdMs);
+      return;
+    }
     // The history goes first when both are due at once.
     if (historyTimer) {
       clearTimeout(historyTimer);

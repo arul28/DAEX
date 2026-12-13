@@ -7,6 +7,7 @@ struct BotRoutinesPage: View {
   let bot: BotSummary
   let home: BotHomeView
   @ObservedObject var model: BotPageModel
+  @Environment(\.settingsClose) private var closeSettings
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   /// Per row: a row whose call is still running ignores a second tap (a test starts an agent turn).
@@ -28,37 +29,47 @@ struct BotRoutinesPage: View {
     )
   }
 
-  private var chatPaused: Bool {
-    upcoming.contains { $0.status == "paused" && !ctoRoutineRowPaused($0) }
-  }
-
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.routines.title, subtitle: BotSettingsRoute.routines.subtitle) {
+    ADESettingsPage(title: BotSettingsRoute.routines.title, subtitle: BotSettingsRoute.routines.subtitle, backdrop: .subtle) {
       if let line = botHomePartsLine(bot, home: home) {
-        ADESettingsNotice(message: line, tone: .neutral)
+        ADEEmptyStateView(
+          symbol: "calendar", title: "Routines unavailable", message: line, tint: bot.look.tintColor
+        )
       } else if home.resting {
         BotWakeLine(bot: bot) { await model.loadRoutines(bot, sync: syncService) }
       } else if model.routines.isEmpty, let readError = model.errors["routines"] {
         BotReadFailedLine(what: "routines", error: readError) { await model.loadRoutines(bot, sync: syncService) }
       } else {
-        if chatPaused {
-          ADESettingsNotice(
-            message: "All routines for \(bot.name) are currently paused.",
-            tone: .warn,
-            actionTitle: "Resume all",
-            action: { Task { await resumeAll() } }
+        let upcoming = upcoming
+        let finished = finished
+        if upcoming.contains(where: { $0.status == "paused" && !ctoRoutineRowPaused($0) }) {
+          ADENoticeCard(
+            title: "Routines paused", message: "All routines for \(bot.name) are currently paused.",
+            icon: "pause.circle", tint: ADEColor.warning,
+            actionTitle: "Resume all", action: { Task { await resumeAll() } }
           )
         }
 
-        ADESettingsSection("Scheduled routines", hint: "Ask \(bot.name) in chat to add one") {
-          if upcoming.isEmpty {
-            Text(model.loading.contains("routines") ? "Loading…" : "Nothing scheduled yet.")
-              .font(.system(size: 13.5))
-              .foregroundStyle(ADEColor.textMuted)
-              .padding(14)
-              .frame(maxWidth: .infinity, alignment: .leading)
+        if upcoming.isEmpty {
+          if model.loading.contains("routines") {
+            ADELoadingStateView(title: "Loading routines…")
               .adeKitCard(padding: nil)
           } else {
+            ADEEmptyStateView(
+              symbol: "calendar.badge.clock", title: "Nothing scheduled yet",
+              message: "Ask \(bot.name) in chat to check in at a specific time or repeat a task.",
+              tint: bot.look.tintColor
+            ) {
+              if let closeSettings {
+                Button(action: closeSettings) {
+                  Label("Back to chat", systemImage: "bubble.left").frame(minHeight: 44)
+                }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+              }
+            }
+          }
+        } else {
+          ADESettingsSection("Scheduled routines", hint: "Ask \(bot.name) in chat to add one") {
             ADESettingsRows {
               ForEach(upcoming) { item in
                 routineRow(item)
@@ -89,7 +100,11 @@ struct BotRoutinesPage: View {
       }
 
       if let error {
-        ADESettingsNotice(message: error, tone: .crit)
+        ADENoticeCard(
+          title: "Routine error", message: error,
+          icon: "exclamationmark.triangle", tint: ADEColor.danger,
+          actionTitle: nil, action: nil, onDismiss: { self.error = nil }
+        )
       }
     }
     .refreshable {
@@ -152,7 +167,9 @@ struct BotRoutinesPage: View {
           Button("Delete trigger", systemImage: "trash", role: .destructive) { deletingTrigger = trigger }
         } label: {
           Image(systemName: "ellipsis")
-            .frame(width: 32, height: 32)
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 36, height: 36)
+            .background(ADEKit.track, in: Circle())
             .contentShape(Rectangle())
         }
         .disabled(!writable || busyIds.contains(trigger.id))

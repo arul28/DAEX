@@ -55,13 +55,14 @@ one Mac — manages the seven **Mac apps** per Mac.
     `composio_apps` with the 45-second bounded approval wait and delayed
     wake-on-approve.
   - `main/services/composio/composioMcpCompact.ts`: `mcpCall` shrinks
-    Composio's three meta tools in `tools/list` (about 12.5 KB down to 2.3 KB,
-    each about 900 B or less) while keeping each parameter shape and
-    permission hint exactly, and moves their usage guidance into the
-    `initialize` result's `instructions`. The search tool keeps Composio's
-    list of the person's connected apps (capped at 80 characters). Unknown
-    tools pass through untouched. Every harness saves the prompt bytes, and
-    the tools fit Antigravity's smallest-first eager budget.
+    Composio's three meta tools in `tools/list` (about 12.5 KB down to ~1.7 KB,
+    each at most 670 UTF-8 bytes) while keeping every usable parameter (names,
+    types, enums, `required`) and non-default MCP permission hints, and moves
+    their usage guidance into the `initialize` result's `instructions`. The
+    search tool keeps as many whole connected app names as fit within the 670 B
+    UTF-8 budget (with a `, +N` suffix when truncated). Unknown tools pass
+    through untouched. Every harness saves the prompt bytes, and the tools stay
+    under Antigravity's smallest-first eager cutoff (~717 B).
   - `main/services/macApps/macAppsService.ts`, `macAppsDomain.ts`: all seven
     macOS native apps (Messages, Contacts, Notes, Reminders, Calendar, Mail,
     Location), reachable remotely through each Mac's `mac_apps` machine route.
@@ -113,6 +114,9 @@ one Mac — manages the seven **Mac apps** per Mac.
   account and vendor/custom connector whose `Where` scope includes that computer
   (computed purely from account data without waking a cloud computer), plus its
   connected Mac apps if it is a Mac. Each row links directly to the app's page.
+- **App Store Connect** is a built-in, account-wide row too: one team key in
+  the account vault, with its own computers picker
+  ([app-store-connect.md](./app-store-connect.md)).
 - **Built-in GitHub, Linear, and Jira without a top switcher.** GitHub shows an
   "On each computer" status list when the account has two or more computers,
   while Linear and Jira show the active project context ("Connected for
@@ -153,14 +157,15 @@ one Mac — manages the seven **Mac apps** per Mac.
   at 50%, 80%, and 95% of the monthly managed-call cap. Account erasure deletes
   all connections, policies, approvals, sessions, and daily usage rows.
 
-## Mac native apps
+## Apple apps
 
-Whenever the account has at least one Mac (even when viewing from Windows,
-Linux, or hosted web), Settings › Integrations includes a **Mac apps** category
-listing seven native apps: **Messages**, **Contacts**, **Notes**,
-**Reminders**, **Calendar**, **Mail**, and **Location**. Opening any Mac app
-shows one card per paired Mac (this Mac first, then online Macs, then offline
-Macs), naming each Mac explicitly and routing reads and edits over that Mac's
-`mac_apps` machine route. Each app has its own Read / Write / Delete policy and
-uses the same user-only approval card (`mac_apps` domain). On accounts with no
-Macs, the **Mac apps** category is hidden.
+Settings › Integrations includes an **Apple apps** category with **App Store
+Connect** alongside seven Mac native apps (**Messages**, **Contacts**,
+**Notes**, **Reminders**, **Calendar**, **Mail**, and **Location**) whenever
+the account has at least one Mac (even when viewing from Windows, Linux, or
+hosted web). Opening any Mac app shows one card per paired Mac (this Mac first,
+then online Macs, then offline Macs), naming each Mac explicitly and routing
+reads and edits over that Mac's `mac_apps` machine route. Each app has its own
+Read / Write / Delete policy and uses the same user-only approval card
+(`mac_apps` domain). On accounts with no Macs, **Apple apps** still lists **App
+Store Connect**.

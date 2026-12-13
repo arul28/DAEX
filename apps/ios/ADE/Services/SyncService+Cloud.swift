@@ -870,26 +870,6 @@ extension SyncService {
     return account.currentPlanId != "free"
   }
 
-  /// The account's invite summary (`cloud.read referral`); nil without ADE
-  /// Cloud, on an older machine, or when it can't be read.
-  func readCloudReferral() async -> CloudPhoneReferral? {
-    guard cloudAvailable, cloudSupported else { return nil }
-    return try? await cloudRead("referral", as: CloudPhoneReferral.self)
-  }
-
-  /// Enters someone's invite (a pasted link, an `ade://` link or the bare
-  /// code) for this account. Logs the funnel with no code in it.
-  func redeemCloudInvite(_ code: String) async -> CloudPhoneInviteOutcome {
-    do {
-      let outcome = try await cloudWrite("invite_redeem", args: ["code": code], as: CloudPhoneInviteOutcome.self)
-      ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted" : "refused_\(outcome.reason ?? "unavailable")")
-      return outcome
-    } catch {
-      ProductAnalytics.shared.captureInvite(.codeEntered, outcome: "refused_unavailable")
-      return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: "unavailable", message: "\(Brand.name) couldn't check that code. Try again in a moment.")
-    }
-  }
-
   /// Whether ADE Cloud exists for this account: the connected machine's answer
   /// from the server. Off the list, on an older machine, or with no answer,
   /// it's no, and every cloud entry on the phone is gone.
@@ -1562,6 +1542,7 @@ extension SyncService {
       // The server said no and why (blocked, out of hours, too many awake): its sentence.
       case .refused(_, let message): return .failed(message)
       case .computerLimit(let limit): return .failed(limit.headline)
+      case .inviteRefused(_, let message): return .failed(message)
       case .transport: return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
       case .unreadable: return .failed("\(Brand.cloudName) sent an answer this app can't read.")
       case .server(let status, let message):

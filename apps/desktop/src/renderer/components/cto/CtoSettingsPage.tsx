@@ -25,6 +25,8 @@
  *   fallbackChain / fallbackChainState   the CTO chat's chain, from its session.
  *   onFallbackChainSaved?(view)          the chain editor saved; the page
  *                           patches its copy of the session.
+ *   onFallbackChainRead?(view)           a live read of the chain (not a
+ *                           save); without it the save callback takes it.
  *   onFastModeChange?(on)   toggle Fast on the thread.
  *   currentAutoTier         the thread's Copilot Auto (Fusion) profile.
  *   onAutoTierChange?(tier) Copilot Auto's Fusion profile for the main model
@@ -158,6 +160,8 @@ export type CtoSettingsPageProps = {
   fallbackChainState?: AgentChatFallbackChainState | null;
   /** The chain editor saved or removed the chain; the host's answer. */
   onFallbackChainSaved?: (view: AgentChatFallbackChainView) => void;
+  /** A live read of the chain, which is not a save: an older session read still counts. */
+  onFallbackChainRead?: (view: AgentChatFallbackChainView) => void;
   /** Which signed-in account runs the main model; null is the provider's default. */
   onAccountChange?: (instanceId: string | null) => void | Promise<void>;
   onFastModeChange?: (enabled: boolean) => void | Promise<void>;
@@ -224,6 +228,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
     fallbackChain,
     fallbackChainState,
     onFallbackChainSaved,
+    onFallbackChainRead,
   } = props;
   const fastModeAllowed = useFastModeEnabled();
   const [refresh, setRefresh] = useState<{ kind: "idle" | "busy" | "done" | "error"; message?: string }>({ kind: "idle" });
@@ -279,7 +284,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
         const view = await window.ade.agentChat.getFallbackChain({ sessionId }, pin);
         steps = view.fallbackChain?.steps.length ?? 0;
         liveModelId = view.modelId ?? currentModelId;
-        onFallbackChainSaved?.(view);
+        (onFallbackChainRead ?? onFallbackChainSaved)?.(view);
       } catch {
         // Not readable now: ask anyway rather than drop a chain unasked,
         // whatever this page's (maybe stale) copy says the thread runs.

@@ -1,4 +1,7 @@
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
+import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
+import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
 import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
@@ -49,6 +52,7 @@ import { fileURLToPath } from "node:url";
 import {
   AGENT_CHAT_DROID_PERMISSION_MODE_VALUES,
   AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES,
+  MODEL_CATALOG_REFRESH_PROVIDERS,
   droidPermissionModeFromLegacyPermissionMode,
   isAgentChatDevinPermissionMode,
   isAgentChatDroidPermissionMode,
@@ -458,6 +462,10 @@ import type { createLaneService } from "../../../../desktop/src/main/services/la
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
+import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
+import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
+import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
+import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
@@ -698,6 +706,8 @@ type SyncRemoteCommandServiceArgs = {
   accountSettingsStore?: AccountSettingsStore | null;
   productAnalyticsService?: ProductAnalyticsService | null;
   projectRoot?: string;
+  /** Local database project ID, which can differ from the registry alias. */
+  runtimeProjectId?: string | null;
   laneService: ReturnType<typeof createLaneService>;
   prService: ReturnType<typeof createPrService>;
   ptyService: ReturnType<typeof createPtyService>;
@@ -709,6 +719,8 @@ type SyncRemoteCommandServiceArgs = {
   gitService?: ReturnType<typeof createGitOperationsService>;
   githubService?: ReturnType<typeof createGithubService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  /** The account's App Store Connect key on this brain; the commands never return it. */
+  getAppStoreConnectService?: () => AppStoreConnectService | null;
   diffService?: ReturnType<typeof createDiffService>;
   conflictService?: ReturnType<typeof createConflictService>;
   operationService?: ReturnType<typeof createOperationService> | null;
@@ -3693,34 +3705,13 @@ function parseChatModelsArgs(value: Record<string, unknown>): {
   };
 }
 
-/**
- * Providers a remote caller may ask the host to re-enumerate. Typed as the
- * shared union so a provider added there is accepted here too, instead of being
- * silently dropped from the request and leaving the phone's refresh a no-op.
- */
-const MODEL_CATALOG_REFRESH_PROVIDERS = new Set<AgentChatModelCatalogRefreshProvider>([
-  "opencode",
-  "pi",
-  "muse",
-  "cursor",
-  "droid",
-  "lmstudio",
-  "ollama",
-  "qwen",
-  "kimi",
-  "grok",
-  "copilot",
-  "devin",
-  "antigravity",
-]);
-
 function parseChatModelCatalogArgs(value: Record<string, unknown>): AgentChatModelCatalogArgs {
   const mode = asTrimmedString(value.mode) as AgentChatModelCatalogMode | null;
   const refreshProvider = asTrimmedString(value.refreshProvider) as AgentChatModelCatalogRefreshProvider | null;
   const cursorSource = parseCursorModelSource(value.cursorSource);
   return {
     ...(mode === "cached" || mode === "refresh-stale" || mode === "force" ? { mode } : {}),
-    ...(refreshProvider && MODEL_CATALOG_REFRESH_PROVIDERS.has(refreshProvider) ? { refreshProvider } : {}),
+    ...(refreshProvider && MODEL_CATALOG_REFRESH_PROVIDERS.includes(refreshProvider) ? { refreshProvider } : {}),
     ...(cursorSource ? { cursorSource } : {}),
     ...(value.userRefresh === true ? { userRefresh: true } : {}),
   };
@@ -5972,6 +5963,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").runScheduledWorkNow({
       sessionId: requireString(payload.sessionId, "chat.runScheduledWorkNow requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.runScheduledWorkNow requires scheduleId."),
+      // A paired phone or web client is the person.
+      requestedBy: "person",
     }));
   register("chat.getChatEventHistory", { viewerAllowed: true, observesAbort: true }, async (payload, context): Promise<AgentChatEventHistorySnapshot> => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
@@ -6017,11 +6010,22 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const sessionsPromise = includeSessions && typeof agentChatService.listSessions === "function"
       ? Promise.resolve().then(() => agentChatService.listSessions(laneId)).catch(() => undefined)
       : Promise.resolve(undefined);
+    const OPEN_BUNDLE_AI_STATUS_BUDGET_MS = 200;
     const aiStatusPromise = includeAiStatus && args.aiIntegrationService
-      ? runAiStatusWithTimeout(
-        () => buildAiSettingsStatus(args.aiIntegrationService, { force: false }),
-        context.signal,
-      ).catch(() => undefined)
+      ? (() => {
+        const statusRead = runAiStatusWithTimeout(
+          () => buildAiSettingsStatus(args.aiIntegrationService, { force: false }),
+          context.signal,
+        ).catch(() => undefined);
+        let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+        const budget = new Promise<undefined>((resolve) => {
+          budgetTimer = setTimeout(() => resolve(undefined), OPEN_BUNDLE_AI_STATUS_BUDGET_MS);
+          budgetTimer.unref?.();
+        });
+        return Promise.race([statusRead, budget]).finally(() => {
+          if (budgetTimer) clearTimeout(budgetTimer);
+        });
+      })()
       : Promise.resolve(undefined);
     const projectConfigPromise = includeProjectConfig && args.projectConfigService
       ? Promise.resolve()
@@ -7668,6 +7672,34 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
 }
 
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  // Always registered (even on Windows/Linux where `appleDeviceService` is null)
+  // so Web/remote device-picker picks persist into the synced CRR preference table.
+  register("apple.clearSpendConsent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const resource = payload.resource;
+    const projectId = args.runtimeProjectId;
+    if (!isAppleSpendConsentResource(resource) || !projectId) throw new Error("Unknown project or cloud resource.");
+    const laneId = payload.laneId === null ? null : requireString(payload.laneId, "Choose a lane.");
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return revokeAppleSpendGrant(store, { projectId, laneId, resource }, { writer: "plan-ask-card" });
+  });
+  register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`apple.setPlanPreference requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error("apple.setPlanPreference requires a human writer.");
+    }
+    const value = requireString(record.value, "apple.setPlanPreference requires value.");
+    const laneId = asTrimmedString(record.laneId) ?? null;
+    const label = asTrimmedString(record.label) ?? null;
+    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
+  });
+
   const service = args.appleDeviceService;
   if (!service) return;
   const entries = createAppleRemoteCommandHandlers({
@@ -8512,6 +8544,22 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
   register("jira.disconnect", { viewerAllowed: false }, async () => jira().disconnect());
+  // The account's App Store Connect key: account-wide, so no project. The
+  // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
+  const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
+  const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
+  register("appStoreConnect.connect", appStoreCheck, async (payload) => {
+    const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
+    return appStoreConnect().connect(safePayload);
+  }, "runtime");
+  register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
+  register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {
@@ -9747,6 +9795,16 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     return await args.usageTrackingService.forceRefresh({ allowInteractiveAuth: false });
   }, "runtime");
 
+  // A hosted web or phone limits screen is on screen: the same demand lease a
+  // desktop surface notes, so this machine's on-screen-only readers
+  // (Antigravity) read while someone looks. Returns the current display
+  // snapshot at once (matching `usage.getQuotaSnapshot`) while any triggered
+  // poll finishes in the background.
+  register("usage.noteQuotaDemand", { viewerAllowed: true }, async () => {
+    if (!args.usageTrackingService) throw new Error("Usage quota is not available in this runtime.");
+    return args.usageTrackingService.noteQuotaDemand();
+  }, "runtime");
+
   // Spending a credit changes the ACCOUNT's limits, not just this machine's
   // view of them, so it is not viewer-allowed the way reading the meter is.
   register("usage.consumeResetCredit", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
@@ -9984,7 +10042,14 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         scope: handler.descriptor.scope,
         policy: handler.descriptor.policy,
       });
-      const run = () => handler.handler(commandArgs, context);
+      // A read stops its GitHub requests when the peer stops waiting (its
+      // budget lapsed, it disconnected): `callerScope.ts`. A write never
+      // takes the signal, so it runs to its real outcome. Either way a
+      // person's command is not background work.
+      const run = () => runClientRequest(
+        handler.observesAbort ? context.signal ?? null : null,
+        () => handler.handler(commandArgs, context),
+      );
       const result = handler.observesAbort
         ? await runWithAbortSignal(
             run,

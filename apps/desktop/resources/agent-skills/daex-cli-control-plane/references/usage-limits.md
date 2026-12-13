@@ -71,8 +71,9 @@ between steps rather than in a loop. Common requests:
   An offline machine answers with an error and can't take chats either.
 
 The same login on two machines is one quota; `--all-machines` says so under the
-table. Providers without a limits source (Droid, Qwen, Pi, Devin, Antigravity,
-generic ACP) are not listed.
+table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
+are not listed. Antigravity is listed once the machine has a reading: its quota
+is read only while a usage surface is on screen or during its turns.
 
 ## Continuing on another account
 
@@ -131,7 +132,8 @@ daex chat fallback clear --text
 - The CTO's chat carries one too (its settings call it Fallback chain); its
   steps must be Claude, Codex, Cursor, OpenCode or Copilot models. A chain
   migrated from the CTO's old backup list has every trigger on.
-- Not for subagents, side chats, or provider CLIs in a terminal. "Don't
+- A chat that reports back to another chat carries its own chain.
+- Not for side chats or provider CLIs in a terminal. "Don't
   continue" does not stop a chain.
 
 | Provider | Can fall from | Can fall to | Account rule |

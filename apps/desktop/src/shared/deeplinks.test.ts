@@ -85,17 +85,31 @@ describe("parseDeeplink — ade:// scheme", () => {
   });
 
   it("rejects partial destination ownership instead of routing ambiguously", () => {
-    const result = parseDeeplink(
-      "ade://session/session-123?accountMachineKey=machine-b",
-    );
-    expect(result).toEqual({
+    const rawUrl = `ade://lane/${UUID}?accountMachineKey=machine-b`;
+    expect(parseDeeplink(rawUrl)).toEqual({
       ok: false,
       error: {
         kind: "malformed",
         reason: "accountMachineKey and projectId must be provided together",
       },
-      rawUrl: "ade://session/session-123?accountMachineKey=machine-b",
+      rawUrl,
     });
+    // A session link naming a project but no computer is still broken.
+    expect(parseDeeplink("ade://session/session-123?projectId=project_a&accountMachineKey=").ok).toBe(false);
+  });
+
+  it("reads a session link's lone accountMachineKey as the computer of a chat no project owns, as the phone does", () => {
+    for (const rawUrl of [
+      "ade://session/session-123?accountMachineKey=machine-b",
+      "https://ade-app.dev/open?type=session&id=session-123&accountMachineKey=machine-b",
+    ]) {
+      const target = expectOk(parseDeeplink(rawUrl));
+      expect(target).toEqual({ kind: "session", sessionId: "session-123", accountMachineKey: "machine-b" });
+      expect(parseDeeplink(buildDeeplink(target, { form: "ade" }))).toMatchObject({ ok: true, target });
+    }
+    // Never beside a pair: the pair is the owner.
+    const owned = { kind: "session" as const, sessionId: "s1", ownership: { accountMachineKey: "machine-a", projectId: "project_a" }, accountMachineKey: "machine-b" };
+    expect(buildDeeplink(owned, { form: "ade" })).not.toContain("machine-b");
   });
 
   it("parses session anchors and envelope params", () => {

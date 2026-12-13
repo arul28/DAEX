@@ -279,10 +279,24 @@ extension MachineConnection: ProviderAccountsHost {
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
     guard phase == .live else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "\(hostName ?? "This machine") is not connected right now."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "\(hostName ?? "This machine") is not connected right now.",
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     guard supportsAction(action) else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "\(hostName ?? "This machine") runs a \(Brand.name) that cannot do this from the phone yet."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "\(hostName ?? "This machine") runs a \(Brand.name) that cannot do this from the phone yet.",
+          "ADEErrorCode": "unsupported_action",
+        ]
+      )
     }
     return try await sendCommand(
       action: action,
@@ -291,6 +305,230 @@ extension MachineConnection: ProviderAccountsHost {
       projectRootPath: nil,
       timeoutNanoseconds: providerAccountsCommandTimeout
     )
+  }
+}
+
+/// Whether a failed sign-in command lost its phone↔machine transport rather
+/// than receiving a real refusal from the host (for example, iOS backgrounded
+/// the app into Safari, the WebSocket is reconnecting, a poll timed out while
+/// suspended, or the host connection restarted).
+///
+/// Host-answered application rejections (`isRemoteCommandApplicationError`,
+/// e.g. "no longer running" or an invalid code) and permanent capability errors
+/// (`unsupported_action`, `unpaired`) always return `false`.
+func isTransientSignInTransportError(_ error: Error) -> Bool {
+  if error is CancellationError || error is QueuedRemoteCommandError { return true }
+  if isSyncHostUnavailableError(error)
+    || isSyncRequestTimeoutError(error)
+    || isSyncWriteStillRunningError(error)
+    || isSyncConnectionRetiredError(error) {
+    return true
+  }
+  let nsError = error as NSError
+  if nsError.domain == NSURLErrorDomain {
+    switch nsError.code {
+    case NSURLErrorNotConnectedToInternet,
+         NSURLErrorNetworkConnectionLost,
+         NSURLErrorTimedOut,
+         NSURLErrorCannotConnectToHost,
+         NSURLErrorCannotFindHost,
+         NSURLErrorDNSLookupFailed,
+         NSURLErrorInternationalRoamingOff,
+         NSURLErrorDataNotAllowed,
+         NSURLErrorCancelled:
+      return true
+    default:
+      return false
+    }
+  }
+  guard nsError.domain == "ADE" else { return false }
+  if isRemoteCommandApplicationError(error) { return false }
+  if let adeCode = nsError.userInfo["ADEErrorCode"] as? String {
+    switch adeCode {
+    case "not_connected": return true
+    case "unsupported_action", "unpaired": return false
+    default: break
+    }
+  }
+  // MachineConnection teardown / unreachable (14), dial unreachable (19),
+  // SyncService socket-close (24), and socket-open timeout (25).
+  if nsError.code == 14 || nsError.code == 19 || nsError.code == 24 || nsError.code == 25 { return true }
+  // Fallback for legacy code-15 offline errors without an ADEErrorCode tag.
+  if nsError.code == 15 {
+    let lower = nsError.localizedDescription.lowercased()
+    return lower.contains("not connected") || lower.contains("live connection")
+  }
+  return false
+}
+
+/// Whether a failed sign-in write never executed on the host (socket was
+/// offline, host restarting, dial failed, or queued locally), so retrying the
+/// write cannot duplicate a pasted code or consume a one-time OAuth exchange.
+func isPreDispatchSignInTransportError(_ error: Error) -> Bool {
+  guard isTransientSignInTransportError(error) else { return false }
+  if error is QueuedRemoteCommandError || isSyncHostUnavailableError(error) { return true }
+  if error is CancellationError
+    || isSyncRequestTimeoutError(error)
+    || isSyncWriteStillRunningError(error)
+    || isSyncConnectionRetiredError(error) {
+    return false
+  }
+  let nsError = error as NSError
+  if nsError.domain == NSURLErrorDomain {
+    switch nsError.code {
+    case NSURLErrorNotConnectedToInternet,
+         NSURLErrorCannotConnectToHost,
+         NSURLErrorCannotFindHost,
+         NSURLErrorDNSLookupFailed,
+         NSURLErrorInternationalRoamingOff,
+         NSURLErrorDataNotAllowed:
+      return true
+    default:
+      return false
+    }
+  }
+  guard nsError.domain == "ADE" else { return false }
+  if (nsError.userInfo["ADEErrorCode"] as? String) == "not_connected" { return true }
+  if nsError.code == 19 || nsError.code == 25 { return true }
+  if nsError.code == 15 {
+    let lower = nsError.localizedDescription.lowercased()
+    return lower.contains("not connected") || lower.contains("live connection")
+  }
+  return false
+}
+
+/// Waits between tries when submitting a pasted code or completing OAuth right
+/// after returning from Safari while the phone↔machine socket reconnects.
+let signInSubmitReconnectRetryNanoseconds: [UInt64] = [
+  500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000,
+]
+
+/// User-facing failure copy for a sign-in RPC: transport/wake failures get the
+/// plain sync sentence; host refusals keep the machine's own message.
+func signInFailureMessage(_ error: Error) -> String {
+  isTransientSignInTransportError(error) ? SyncUserFacingError.message(for: error) : error.localizedDescription
+}
+
+/// Retries `body` across pre-dispatch transport / reconnect failures while
+/// waiting for `host.providerAccountsConnected` to recover. Outcome-unknown
+/// errors (mid-flight socket teardown or timeout) are NOT retried by default
+/// so a write that may already have executed on the host is never repeated.
+@MainActor
+func retryTransientSignInTransport<T>(
+  host: ProviderAccountsHost?,
+  waits retryWaits: [UInt64] = signInSubmitReconnectRetryNanoseconds,
+  shouldRetry: (Error) -> Bool = isPreDispatchSignInTransportError,
+  isCancelled: () -> Bool = { false },
+  onReconnecting: () -> Void = {},
+  _ body: () async throws -> T
+) async throws -> T {
+  var waits = retryWaits[...]
+  while true {
+    if isCancelled() { throw CancellationError() }
+    if let host, !host.providerAccountsConnected, !waits.isEmpty {
+      onReconnecting()
+      let wait = waits.removeFirst()
+      if wait > 0 { try await Task.sleep(nanoseconds: wait) }
+      if isCancelled() { throw CancellationError() }
+      continue
+    }
+    do {
+      return try await body()
+    } catch let error where shouldRetry(error) && !waits.isEmpty && !isCancelled() {
+      onReconnecting()
+      let wait = waits.removeFirst()
+      if wait > 0 { try await Task.sleep(nanoseconds: wait) }
+      if isCancelled() { throw error }
+    }
+  }
+}
+
+/// Scene-aware status poll loop shared by iOS sign-in controllers. Pauses while
+/// the app leaves the foreground (e.g. approving in Safari), resumes immediately
+/// on return, and keeps polling through transient transport/reconnect errors
+/// until the host reports a terminal state or a non-transient refusal.
+@MainActor
+final class SignInPollLoop {
+  private let intervalNanoseconds: UInt64
+  private let reconnectIntervalNanoseconds: UInt64
+  private var task: Task<Void, Never>?
+  private(set) var sceneActive = true
+
+  init(
+    intervalNanoseconds: UInt64 = 1_000_000_000,
+    reconnectIntervalNanoseconds: UInt64 = 1_500_000_000
+  ) {
+    self.intervalNanoseconds = intervalNanoseconds
+    self.reconnectIntervalNanoseconds = reconnectIntervalNanoseconds
+  }
+
+  func stop() {
+    task?.cancel()
+    task = nil
+  }
+
+  /// Updates foreground state. Returns `true` when transitioning back to active
+  /// so the caller can restart polling immediately if its flow is still live.
+  func setSceneActive(_ active: Bool) -> Bool {
+    guard sceneActive != active else { return false }
+    sceneActive = active
+    if !active {
+      stop()
+      return false
+    }
+    return true
+  }
+
+  func start(
+    immediate: Bool = false,
+    host: ProviderAccountsHost?,
+    isLive: @escaping () -> Bool,
+    onReconnecting: @escaping (Bool) -> Void,
+    poll: @escaping () async throws -> Void,
+    onFatalError: @escaping (Error) -> Void
+  ) {
+    stop()
+    guard sceneActive, isLive(), let host else { return }
+    let interval = intervalNanoseconds
+    let reconnectInterval = reconnectIntervalNanoseconds
+    task = Task { [weak self] in
+      var nextDelay: UInt64 = immediate ? 0 : interval
+      while !Task.isCancelled {
+        if nextDelay > 0 {
+          try? await Task.sleep(nanoseconds: nextDelay)
+        } else {
+          await Task.yield()
+        }
+        guard let self, !Task.isCancelled, self.sceneActive, isLive() else { return }
+        if !host.providerAccountsConnected {
+          onReconnecting(true)
+          nextDelay = reconnectInterval
+          continue
+        }
+        do {
+          try await poll()
+          guard !Task.isCancelled else { return }
+          onReconnecting(false)
+          if !isLive() { return }
+          nextDelay = interval
+        } catch {
+          guard !Task.isCancelled, isLive() else { return }
+          guard self.sceneActive else { return }
+          if isTransientSignInTransportError(error) || !host.providerAccountsConnected {
+            onReconnecting(true)
+            nextDelay = reconnectInterval
+            continue
+          }
+          onReconnecting(false)
+          onFatalError(error)
+          return
+        }
+      }
+    }
+  }
+
+  deinit {
+    task?.cancel()
   }
 }
 

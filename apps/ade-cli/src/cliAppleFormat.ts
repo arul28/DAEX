@@ -1,5 +1,5 @@
 /**
- * `ade apple` text output: the window, install, lease, test, device start,
+ * `daex apple` text output: the window, install, lease, test, device start,
  * stop and delete formatters, the lease answer shapers and the element-miss
  * exit code the plan builder uses.
  *
@@ -12,7 +12,7 @@ import { asString, isRecord, renderKeyValues, unwrapActionEnvelope } from "./cli
 import { describeAppleWindowOffScreen } from "../../desktop/src/main/services/ios/appleWindowLayout";
 import { BRAND } from "../../desktop/src/shared/brand";
 
-/** The answer inside an `ade apple lease` result, however it was wrapped. */
+/** The answer inside an `daex apple lease` result, however it was wrapped. */
 export function appleLeaseAnswer(result: unknown): unknown {
   let value = unwrapActionEnvelope(result);
   if (
@@ -25,14 +25,14 @@ export function appleLeaseAnswer(result: unknown): unknown {
   return value;
 }
 
-/** True when an `ade apple lease` answer says the lease was not granted. */
+/** True when an `daex apple lease` answer says the lease was not granted. */
 export function appleLeaseNotAcquired(result: unknown): boolean {
   const value = appleLeaseAnswer(result);
   return isRecord(value) && value.acquired === false;
 }
 
 /**
- * An `ade apple lease` answer, checked against an older brain (before
+ * An `daex apple lease` answer, checked against an older brain (before
  * per-device, token-only turns; every current brain names the `device`).
  * Such a brain ignores `--device` and leases the lane's own device, and it
  * renews by holder name, so a second agent of one chat would be told "renewed"
@@ -148,7 +148,7 @@ export function formatAppleInstall(value: unknown): string {
 }
 
 /*
- * The lease sentences `ade apple lease` and `ade android lease` share. Each
+ * The lease sentences `daex apple lease` and `ade android lease` share. Each
  * caller passes its device's name (`deviceName` in a sentence, `DeviceName`
  * at its start) and, for a grant, its own renew and release commands.
  */
@@ -268,11 +268,12 @@ export function formatAppleTests(value: unknown): string {
   const count = (field: unknown) => (typeof field === "number" ? String(field) : "?");
   const passed = result.passed === true;
   const executed = typeof result.testsExecuted === "number" ? result.testsExecuted : null;
+  const reason = asString(result.reason);
   const head = result.timedOut === true
     ? "Tests timed out."
     : passed
       ? "Tests passed."
-      : executed === null ? "Tests failed (the build may not have finished)." : "Tests failed.";
+      : executed === null && !reason ? "Tests failed (the build may not have finished)." : "Tests failed.";
   const counts = executed === null
     ? "No test totals in the log."
     : `${count(result.testsExecuted)} run, ${count(result.testsFailed)} failed, ${count(result.testsSkipped ?? 0)} skipped`
@@ -282,6 +283,7 @@ export function formatAppleTests(value: unknown): string {
   const lines: string[] = [
     ...(generated ? [generated] : []),
     `${head} ${counts}`,
+    ...(!passed && reason ? [`Reason: ${reason}`] : []),
     `${asString(result.scheme) ?? "?"} on ${asString(result.deviceName) ?? "the lane's device"} (${asString(result.deviceUdid) ?? "?"}).`,
   ];
   const failures = Array.isArray(result.failures) ? result.failures.filter(isRecord) : [];
@@ -301,6 +303,32 @@ export function formatAppleTests(value: unknown): string {
   lines.push("");
   if (asString(result.logPath)) lines.push(`log: ${asString(result.logPath)}`);
   if (asString(result.resultBundlePath)) lines.push(`result bundle: ${asString(result.resultBundlePath)}`);
+  return lines.join("\n");
+}
+
+/**
+ * `expo preview --text`: where the app runs and why, each reason on its own
+ * line in full. The generic table cut them at its column width
+ * (`package.json pi…`).
+ */
+export function formatExpoPreviewText(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const metro = isRecord(result.metro) ? result.metro : null;
+  const phone = isRecord(result.phonePreview) ? result.phonePreview : null;
+  const route = asString(result.route) === "expo-go" ? "Expo Go" : asString(result.route) ? "its own build" : null;
+  const lines = [
+    `${asString(result.projectDir) ?? "The Expo app"} is open${route ? ` in ${route}` : ""} on ${asString(result.deviceName) ?? asString(result.deviceUdid) ?? "the lane's device"}.`,
+  ];
+  if (metro) lines.push(`Metro: ${asString(metro.url) ?? `port ${String(metro.port ?? "?")}`}${metro.reused === true ? " (already running)" : ""}`);
+  if (asString(result.openedUrl)) lines.push(`Opened: ${asString(result.openedUrl)}`);
+  if (asString(result.dependenciesInstalledIn)) lines.push(`Installed dependencies in ${asString(result.dependenciesInstalledIn)}.`);
+  if (phone) {
+    lines.push(phone.ready === true
+      ? `Phone preview: ${asString(phone.expUrl) ?? asString(phone.url) ?? "ready"}`
+      : `Phone preview: not published. ${asString(phone.reason) ?? ""}`.trim());
+  }
+  const reasons = Array.isArray(result.reasons) ? result.reasons.filter((reason): reason is string => typeof reason === "string" && reason.trim().length > 0) : [];
+  if (reasons.length) lines.push("", "Why:", ...reasons.map((reason) => `- ${reason}`));
   return lines.join("\n");
 }
 
@@ -333,7 +361,7 @@ export function formatAppleDeviceDelete(value: unknown): string {
 }
 
 /**
- * `ade apple start --text`: which device the lane drives and whether ADE made
+ * `daex apple start --text`: which device the lane drives and whether ADE made
  * it (the Mac's sentence, `note`), then the live view. An older Mac sends no
  * note; its answer names the device only.
  */
@@ -349,7 +377,7 @@ export function formatAppleDeviceStart(value: unknown): string {
   return [note, live].filter(Boolean).join("\n");
 }
 
-/** `ade apple stop --text`: powered off, and what happens to the device (it stays registered there). */
+/** `daex apple stop --text`: powered off, and what happens to the device (it stays registered there). */
 export function formatAppleDeviceStop(value: unknown): string {
   const record = unwrapActionEnvelope(value);
   const result = isRecord(record) ? record : {};
@@ -364,4 +392,42 @@ export function formatAppleDeviceStop(value: unknown): string {
 export function appleElementMissExitCode(result: unknown): number {
   const value = unwrapActionEnvelope(result);
   return isRecord(value) && value.ok === false ? 1 : 0;
+}
+
+// ---- `daex apple scaffold` / `daex expo init` and `daex expo skills` --text: every name, untruncated ----
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+/** `--text` for `daex apple scaffold` / `daex expo init`: every file, untruncated. */
+export function formatAppleScaffoldText(value: unknown): string {
+  const rec = isRecord(value) ? value : null;
+  if (!rec) return String(value ?? "");
+  const written = stringList(rec.written);
+  const skipped = stringList(rec.skipped);
+  const lines = [
+    `${String(rec.template ?? "starter") === "expo" ? "Expo" : "SwiftUI"} starter "${String(rec.displayName ?? "")}" in ${String(rec.targetDir ?? "")}`,
+    ...(rec.bundleIdentifier ? [`  Bundle ID: ${String(rec.bundleIdentifier)}`] : []),
+  ];
+  if (written.length) lines.push(`  Wrote ${written.length} file${written.length === 1 ? "" : "s"}:`, ...written.map((file) => `    ${file}`));
+  if (skipped.length) lines.push(`  Kept ${skipped.length} existing file${skipped.length === 1 ? "" : "s"}:`, ...skipped.map((file) => `    ${file}`));
+  return lines.join("\n");
+}
+
+/** `--text` for `daex expo skills`: every skill name, untruncated. */
+export function formatExpoSkillsText(value: unknown): string {
+  const rec = isRecord(value) ? value : null;
+  if (!rec) return String(value ?? "");
+  const installed = stringList(rec.installed);
+  const skipped = stringList(rec.skipped);
+  const lines = [
+    rec.alreadyCurrent === true
+      ? `Expo skills already current in ${String(rec.skillsDir ?? "")} (${String(rec.commit ?? "").slice(0, 12)}).`
+      : `Expo skills in ${String(rec.skillsDir ?? "")} (${String(rec.commit ?? "").slice(0, 12)}).`,
+  ];
+  if (installed.length) lines.push(`  Installed ${installed.length}: ${installed.join(", ")}`);
+  if (skipped.length) lines.push(`  Left the project's own ${skipped.length}: ${skipped.join(", ")}`);
+  lines.push(rec.gitExcluded === true ? "  Listed in .git/info/exclude (not committed)." : "  Not in a git repository: nothing excluded.");
+  return lines.join("\n");
 }

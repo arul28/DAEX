@@ -21,12 +21,15 @@ type DoneEvent = Extract<AgentChatEvent, { type: "done" }>;
 /**
  * A finished turn chimes when it completed, or failed (Activity alerts on a
  * failure by default). Never a turn the person stopped, a quiet CTO ending
- * (`noReply`, a reaction only, the hidden review), or a subagent's turn the
- * person does not have open.
+ * (`noReply`, a reaction only, the hidden review), a turn a restart closed
+ * while it waited on the person, or a subagent's turn the person does not
+ * have open.
  */
 export function doneEventChimes(event: DoneEvent, options: { open: boolean }): boolean {
   if (event.status !== "completed" && event.status !== "failed") return false;
   if (event.quiet) return false;
+  // A restart closed a turn that waits on the person's answer: nothing finished.
+  if (event.waitedOnPerson) return false;
   if (event.subagent && !options.open) return false;
   return true;
 }

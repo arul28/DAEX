@@ -127,12 +127,14 @@ final class MobileUsageQuotaStore: ObservableObject {
     #endif
     guard let hostIdentity = currentHostIdentity(syncService) else {
       loadGeneration += 1
+      demandFollowUpTask?.cancel()
       bind(to: nil)
       refreshing = false
       return
     }
     let hostChanged = loadedHostIdentity != hostIdentity
     if hostChanged {
+      demandFollowUpTask?.cancel()
       bind(to: hostIdentity)
     }
     let action = refresh ? "usage.refreshQuota" : "usage.getQuotaSnapshot"
@@ -154,15 +156,69 @@ final class MobileUsageQuotaStore: ObservableObject {
       let next = try await syncService.fetchUsageQuotaSnapshot(refresh: refresh)
       guard generation == loadGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
-      snapshot = next
-      errorMessage = nil
-      if let data = try? JSONEncoder().encode(next) {
-        UserDefaults.standard.set(data, forKey: cacheKey(for: hostIdentity))
-      }
+      apply(next, hostIdentity: hostIdentity)
     } catch {
       guard generation == loadGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
       errorMessage = error.localizedDescription
+      return
+    }
+    // A Refresh already polls every provider; a plain read is a usage surface
+    // appearing, which is what the host's demand lease is for.
+    if !refresh {
+      await noteDemand(using: syncService, hostIdentity: hostIdentity, generation: generation)
+    }
+  }
+
+  private static let noteDemandTimeoutNanoseconds: UInt64 = 8_000_000_000
+  private static let demandFollowUpNanoseconds: UInt64 = 8_000_000_000
+  private var demandFollowUpTask: Task<Void, Never>?
+
+  deinit {
+    demandFollowUpTask?.cancel()
+  }
+
+  /// Tells the host a usage surface is on screen, so its adaptive poller reads
+  /// the providers it only reads while someone watches (Antigravity). Best
+  /// effort: a host that predates the command does not advertise it, and any
+  /// failure leaves the snapshot already shown in place. Schedules one bounded
+  /// follow-up read so the background poll's result reaches the phone.
+  private func noteDemand(using syncService: SyncService, hostIdentity: String, generation: Int) async {
+    let action = "usage.noteQuotaDemand"
+    guard syncService.supportsRemoteAction(action) else { return }
+    let demanded = try? await syncService.sendDecodableCommand(
+      action: action,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: Self.noteDemandTimeoutNanoseconds,
+      queueWhenOffline: false,
+      as: MobileUsageQuotaSnapshot.self
+    )
+    guard generation == loadGeneration,
+          currentHostIdentity(syncService) == hostIdentity else { return }
+    if let next = demanded {
+      apply(next, hostIdentity: hostIdentity)
+    }
+    demandFollowUpTask?.cancel()
+    demandFollowUpTask = Task { [weak self, weak syncService] in
+      try? await Task.sleep(nanoseconds: Self.demandFollowUpNanoseconds)
+      guard !Task.isCancelled,
+            let self,
+            let syncService,
+            self.loadGeneration == generation,
+            self.currentHostIdentity(syncService) == hostIdentity else { return }
+      guard let fresh = try? await syncService.fetchUsageQuotaSnapshot(refresh: false),
+            !Task.isCancelled,
+            self.loadGeneration == generation,
+            self.currentHostIdentity(syncService) == hostIdentity else { return }
+      self.apply(fresh, hostIdentity: hostIdentity)
+    }
+  }
+
+  private func apply(_ next: MobileUsageQuotaSnapshot, hostIdentity: String) {
+    snapshot = next
+    errorMessage = nil
+    if let data = try? JSONEncoder().encode(next) {
+      UserDefaults.standard.set(data, forKey: cacheKey(for: hostIdentity))
     }
   }
 

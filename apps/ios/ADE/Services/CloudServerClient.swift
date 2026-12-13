@@ -684,6 +684,10 @@ struct CloudServerClient {
     /// A new computer past the plan's computers (`computer_limit`, 403):
     /// what the limit card shows, with the server's sentence.
     case computerLimit(CloudComputerLimit)
+    /// An invite code the server would not add (`invite_refused`): its
+    /// `CloudInviteRefusalReason` and the sentence to show. Checked before the
+    /// status, since `unknown_code` answers 404.
+    case inviteRefused(reason: String, message: String)
     case server(Int, message: String?)
     case transport
     case unreadable
@@ -761,6 +765,30 @@ struct CloudServerClient {
       return try decode(Bootstrap.self, from: try await send("GET", "cloud/bootstrap", query: query, conditional: true))
     } catch Failure.noAccess {
       return nil
+    }
+  }
+
+  /// The account's invite summary (`GET /cloud/referrals`).
+  func referral() async throws -> CloudPhoneReferral {
+    try decode(CloudPhoneReferral.self, from: try await send("GET", "cloud/referrals"))
+  }
+
+  /// Enters an invite for the account (`POST /cloud/referrals/redeem`, a
+  /// pasted link or the bare code): accepted, or the server's refusal and why.
+  /// Throws only when there was no answer to read.
+  func redeemInvite(_ code: String) async throws -> CloudPhoneInviteOutcome {
+    struct Accepted: Decodable {
+      let result: String
+      let rewarded: Bool?
+      let referral: CloudPhoneReferral?
+    }
+    do {
+      let body = try JSONSerialization.data(withJSONObject: ["code": code])
+      let accepted = try decode(Accepted.self, from: try await send("POST", "cloud/referrals/redeem", body: body))
+      guard accepted.result == "accepted" else { throw Failure.unreadable }
+      return CloudPhoneInviteOutcome(ok: true, rewarded: accepted.rewarded ?? false, referral: accepted.referral, reason: nil, message: nil)
+    } catch Failure.inviteRefused(let reason, let message) {
+      return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: reason, message: message)
     }
   }
 
@@ -1283,12 +1311,16 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
     struct Detail: Decodable {
       let code: String?
       let message: String?
+      let reason: String?
     }
     let error: Detail?
   }
   let detail = (try? JSONDecoder().decode(ErrorBody.self, from: body))?.error
   let code = detail?.code.flatMap { nonEmptyTrimmed($0) }
   let message = detail?.message.flatMap { nonEmptyTrimmed($0) }
+  if code == "invite_refused" {
+    return .inviteRefused(reason: detail?.reason.flatMap { nonEmptyTrimmed($0) } ?? "refused", message: message ?? "That invite code can't be added.")
+  }
   if status == 401 { return .unauthorized }
   if status == 404 { return .noAccess }
   if code == CloudComputerLimit.code {

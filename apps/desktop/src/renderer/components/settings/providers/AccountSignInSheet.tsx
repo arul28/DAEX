@@ -16,6 +16,7 @@ import { pinnedProviderInstances } from "./accounts/useProviderInstances";
 import { providerActionMessage } from "./providerErrorMessage";
 import { linkHost, signInAccountMismatch, type SignInStage } from "./signInSheetParts";
 import { isCheckingCode, SignInSheetFrame, STATUS_POLL_MS, useSuccessHold, verifyingHintFor, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";
+import { retryTransientSignInCall, useSignInPoll } from "./signInTransport";
 import { SignInQueueContext, useSignInQueue } from "./signInQueue";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { UseItOn, whereWithout } from "./computers/AccountComputersMenu";
@@ -73,6 +74,7 @@ function AccountSignInSheet({
   const [login, setLogin] = useState<ProviderLoginStatus | null>(null);
   const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [signedInAs, setSignedInAs] = useState<string | null>(null);
   const [notOn, setNotOn] = useState<ReadonlySet<string>>(new Set());
 
@@ -123,11 +125,14 @@ function AccountSignInSheet({
   }, [api]);
 
   // A sign-in left running behind a closed sheet would hold the CLI open on
-  // the account's machine until its timeout. Stop it.
+  // the account's machine until its timeout. Stop it ONLY on actual unmount
+  // (never when `api` / `pin` identity rebuilds mid-flow).
+  const apiRef = useRef(api);
+  apiRef.current = api;
   useEffect(() => () => {
     const open = loginRef.current;
-    if (open && isProviderLoginLive(open)) void api?.loginCancel?.({ loginId: open.loginId }).catch(() => undefined);
-  }, [api]);
+    if (open && isProviderLoginLive(open)) void apiRef.current?.loginCancel?.({ loginId: open.loginId }).catch(() => undefined);
+  }, []);
 
   const close = useCallback(() => {
     if (closedRef.current) return;
@@ -145,6 +150,7 @@ function AccountSignInSheet({
       void api.loginCancel?.({ loginId: previous.loginId }).catch(() => undefined);
     }
     setError(null);
+    setReconnecting(false);
     setCode("");
     setLogin(null);
     loginRef.current = null;
@@ -178,21 +184,26 @@ function AccountSignInSheet({
     });
   }, [startLogin]);
 
-  // Poll the host's sign-in while it runs.
-  useEffect(() => {
-    if (!api?.loginStatus || !login || !isProviderLoginLive(login)) return;
-    const loginId = login.loginId;
-    const timer = window.setTimeout(() => {
-      void api.loginStatus({ loginId })
-        .then(applyLogin)
-        .catch((err) => {
-          if (!aliveRef.current) return;
-          setError(providerActionMessage(err, "Lost track of that sign-in."));
-          setPhase("failed");
-        });
-    }, STATUS_POLL_MS);
-    return () => window.clearTimeout(timer);
-  }, [api, applyLogin, login]);
+  // Poll the host's sign-in while it runs. Pauses while the tab is hidden and
+  // survives transient reconnects without collapsing the paste box.
+  const pollLoginId = login && isProviderLoginLive(login) ? login.loginId : null;
+  useSignInPoll({
+    active: phase === "signing" && Boolean(api?.loginStatus && pollLoginId),
+    intervalMs: STATUS_POLL_MS,
+    onReconnecting: setReconnecting,
+    onError: (err) => {
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      loginRef.current = null;
+      setError(providerActionMessage(err, "Lost track of that sign-in."));
+      setPhase("failed");
+    },
+    poll: async () => {
+      if (!api?.loginStatus || !pollLoginId) return;
+      const next = await api.loginStatus({ loginId: pollLoginId });
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      applyLogin(next);
+    },
+  });
 
   // The account list reads the new login on close; the usage poll is asked
   // for its first reading by naming the account. Once: the refresh publishes
@@ -252,13 +263,29 @@ function AccountSignInSheet({
   const submitCode = useCallback(async () => {
     const current = loginRef.current;
     if (!api?.loginSubmitCode || !current || !code.trim()) return;
+    const loginId = current.loginId;
+    const trimmed = code.trim();
     setSubmitting(true);
     setError(null);
     try {
-      applyLogin(await api.loginSubmitCode({ loginId: current.loginId, code: code.trim() }));
+      const next = await retryTransientSignInCall(
+        () => api.loginSubmitCode!({ loginId, code: trimmed }),
+        {
+          isCancelled: () => !aliveRef.current || loginRef.current?.loginId !== loginId,
+          onRetry: () => {
+            if (aliveRef.current) setReconnecting(true);
+          },
+        },
+      );
+      if (!aliveRef.current || loginRef.current?.loginId !== loginId) return;
+      setReconnecting(false);
+      applyLogin(next);
       setCode("");
     } catch (err) {
-      if (aliveRef.current) setError(providerActionMessage(err, "That code was not accepted."));
+      if (aliveRef.current) {
+        setReconnecting(false);
+        setError(providerActionMessage(err, "That code was not accepted."));
+      }
     } finally {
       if (aliveRef.current) setSubmitting(false);
     }
@@ -311,6 +338,7 @@ function AccountSignInSheet({
     expectedAccount,
     account: signedInEmail,
     error: phase === "failed" && !login ? null : error,
+    reconnecting,
     failure: phase === "failed"
       ? {
           title: !login && error ? "The sign-in could not start." : login?.state === "cancelled" ? "The sign-in was stopped." : "Sign-in did not complete.",

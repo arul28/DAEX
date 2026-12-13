@@ -167,13 +167,15 @@ struct ADEUsageAccountDetailSheet: View {
     NavigationStack {
       List {
         Section {
-          row("Plan", segment.account?.plan ?? "Unknown")
+          if let plan = segment.account?.plan?.trimmingCharacters(in: .whitespacesAndNewlines), !plan.isEmpty {
+            row("Plan", plan)
+          }
           if segment.account?.notSignedInHere == true {
             row("Signed in", "Only on \(segment.account?.readingFrom?.label ?? "another computer")")
           } else if segment.account?.login == "signed_out" {
             row("Signed in", "Not signed in on this computer")
           }
-          row("Read on", segment.account?.machines.map(\.label).joined(separator: " · ") ?? "Your primary machine")
+          row("Read on", readOnValue)
           row("Left", "\(Int(segment.percentLeft.rounded()))%")
           if let resetsValue {
             row("Resets", resetsValue)
@@ -204,6 +206,17 @@ struct ADEUsageAccountDetailSheet: View {
       }
     }
     .presentationDetents([.medium])
+  }
+
+  /// Each machine with the age of its reading ("Mac Studio · 2m ago"), so an
+  /// old reading from another computer says so.
+  private var readOnValue: String {
+    guard let machines = segment.account?.machines, !machines.isEmpty else { return "Your primary machine" }
+    return machines.map { machine in
+      guard adeUsageParseISODate(machine.checkedAt) != nil else { return machine.label }
+      return "\(machine.label) · \(adeUsageRelativeTime(machine.checkedAt))"
+    }
+    .joined(separator: ", ")
   }
 
   private var resetsValue: String? {

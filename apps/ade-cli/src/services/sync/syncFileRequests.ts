@@ -38,6 +38,7 @@ export function syncFileRequestWorkspaceId(payload: SyncFileRequest): string | n
     case "listTreeChildren":
     case "refreshGitDecorations":
     case "readFile":
+    case "readHarnessArtifact":
     case "readFileRange":
     case "gitBlame":
     case "writeText":
@@ -105,6 +106,8 @@ export async function runSyncFileServiceRequest(
       return fileContentToBlob(payload.args.path, await fileService.readFile(payload.args));
     case "readFileRange":
       return await fileService.readFileRange(payload.args);
+    case "readHarnessArtifact":
+      return await fileService.readHarnessArtifact(payload.args);
     case "gitBlame":
       return await fileService.blame(payload.args);
     case "writeText":

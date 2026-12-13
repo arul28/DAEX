@@ -23,6 +23,8 @@ struct ConnectionSettingsView: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var signInPresented = false
+  /// The invite result that arrived while the sign-in sheet showed.
+  @State private var heldInviteToast: ADEToastMessage?
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
   @State private var ownOpenPage: String?
@@ -75,7 +77,6 @@ struct ConnectionSettingsView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 36)
                 }
-                .background(ADEColor.pageBackground.ignoresSafeArea())
               } else {
                 settingsList
                   .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
@@ -132,6 +133,18 @@ struct ConnectionSettingsView: View {
     }
     .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .adeToast($machineController.toast)
+    // Settings is a sheet over the app root, which hides the root's toast: a
+    // sign-up from Settings › Account says what happened to its invite here.
+    // Held while the sign-in sheet covers this page, so it is seen.
+    .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+      guard let outcome else { return }
+      if signInPresented { heldInviteToast = .inviteAtSignIn(outcome) } else { machineController.toast = .inviteAtSignIn(outcome) }
+    }
+    .onChange(of: signInPresented) { _, presented in
+      guard !presented, let held = heldInviteToast else { return }
+      heldInviteToast = nil
+      machineController.toast = held
+    }
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: connectToAccountMachine)
     }
@@ -182,6 +195,7 @@ struct ConnectionSettingsView: View {
   /// the Duo's list column, whose page column has it.
   private func settingsRootBar<Content: View>(_ content: Content) -> some View {
     content
+      .adeAtmosphericBackground(.ambient)
       .adeNavigationGlass()
       .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
       // Inline, as on every settings page: a large title spent ~90pt on the name.
@@ -242,7 +256,6 @@ struct ConnectionSettingsView: View {
         grouped: { groupedCardList(grouped) }
       )
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 
   /// The split view's list column: flat rows, no cards.
@@ -275,10 +288,8 @@ struct ConnectionSettingsView: View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       // A build with no account directory draws no header at all, so the
       // card would be an empty box.
-      if account.isConfigured {
+      if accountHeaderShows {
         accountHeader
-          // Apple's own profile row stands taller than the rows under it.
-          .padding(.vertical, 3)
           .adeKitCard(padding: nil)
       }
       ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
@@ -501,13 +512,25 @@ struct ConnectionSettingsView: View {
       switch account.phase {
       case .signedIn:
         if let identity = account.identity {
-          SettingsAccountHeaderLink(identity: identity) {
+          SettingsAccountHeaderLink(
+            identity: identity,
+            plan: syncService.cloudSettingsOffered ? rowValue(.adeCloud) : nil
+          ) {
             accountPage
           }
         }
       case .loading:
-        ProgressView()
-          .frame(maxWidth: .infinity, minHeight: 64)
+        HStack(spacing: 12) {
+          ADESkeletonView(width: 50, height: 50, cornerRadius: 25)
+          VStack(alignment: .leading, spacing: 8) {
+            ADESkeletonView(height: 15).frame(maxWidth: 112)
+            ADESkeletonView(height: 11).frame(maxWidth: 164)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Checking your account…")
       default:
         Button {
           signInPresented = true

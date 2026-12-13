@@ -20,7 +20,7 @@ brain's project scope, and by desktop main when it hosts a project):
 | File | Owns |
 |---|---|
 | `automationService.ts` | Rule CRUD, dispatch, cron, file watching, queue, run history, confidence, ingress cursors, deferred lane cleanup, `lane.merged`. Scheduled fires claim a row in machine-local `automation_schedule_occurrences`, so runtimes sharing a database elect one executor. |
-| `automationRunawayGuard.ts` | Self-loop/echo suppression and default emergency rolling hourly/daily/per-entity ceilings for event-triggered automation runs. |
+| `automationRunawayGuard.ts` | Self-loop/echo suppression and default emergency rolling hourly/daily/per-entity ceilings for event-triggered automation runs. An agent's Run now, test run or webhook replay (`requestedBy`, stamped by the host) counts as an event: it is held to the ceilings and refused from a chat the rule's runs made or worked in, or any chat under one (parent chain). Only a person's desktop Run now/test stays unguarded; `daex automations run` from a terminal counts as an agent request, so the limits apply. A step of a rule that starts a rule is always an agent request, and a refused agent request names the guard that refused it. A cloud-homed rule's agent Run now is held to the same ceilings here before the server starts it. Run footprints are kept 24 hours in the project kv (`automations.run-footprints.v1`); echoes still count only within 3 minutes of a run's end. |
 | `automationRuleAccountStore.ts`, `automationRuleAccountSync.ts` | Rules that follow the account. |
 | `automationCloudRegistrar.ts` | Sends DAEX Cloud-homed rules to the server. |
 | `automationPlannerService.ts` | Natural-language authoring through a Claude or Codex planner subprocess. |

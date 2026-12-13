@@ -23,11 +23,13 @@ import {
   buildLimitCards,
   orderLimitCards,
   selectPrimaryAndSecondaryCards,
+  soonestRestoreMs,
 } from "./usageLimitModel";
 import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
 import { resetGroupsOf } from "./UsageResetCredits";
 import { formatCountdown, formatUpdatedAge, paceVisual } from "./usageWindowFormat";
+import { UsageWindowMarks, usageWindowFamily, usageWindowFamilyName, usageWindowShortKind } from "./usageWindowMarks";
 
 export function openProviderSettings(provider: UsageProvider, onNavigate?: () => void): void {
   onNavigate?.();
@@ -103,6 +105,8 @@ function TileHeadroomRing({
   );
 }
 
+type TileStatusPill = { label: string; tone: "hot" | "warn" };
+
 function summarizeRows(
   rows: readonly AccountLimitRow[],
   machineName: (machineKey: string, label: string) => string,
@@ -111,6 +115,12 @@ function summarizeRows(
   let readyResets = 0;
   let hotPaceLabel: string | null = null;
   let remoteMachineLabel: string | null = null;
+  // Accounts with a reading that can be read as headroom, and how many of
+  // them are out. "Limit hit" is for every one of them; one exhausted login
+  // beside one with room reads "1 of 2 at limit" in amber, never a red
+  // "Limit hit" next to a pooled "50% left".
+  let activeCount = 0;
+  let atLimitCount = 0;
 
   for (const row of rows) {
     const groups = resetGroupsOf(row.account?.resetCredits);
@@ -123,19 +133,30 @@ function summarizeRows(
     }
     if (row.account?.login === "signed_out") continue;
     const tightest = accountTightestCell(row.cells);
-    const atLimit = tightest != null && tightest.segment.percentLeft <= 0;
-    if (atLimit && groups.some((group) => !group.blocked)) {
-      readyResets += 1;
-    }
+    if (!tightest) continue;
+    activeCount += 1;
+    const atLimit = tightest.segment.percentLeft <= 0;
     if (atLimit) {
-      hotPaceLabel = "Limit hit";
+      atLimitCount += 1;
+      if (groups.some((group) => !group.blocked)) readyResets += 1;
     } else if (!hotPaceLabel) {
-      const pace = paceVisual(tightest?.segment.window.pacing);
+      const pace = paceVisual(tightest.segment.window.pacing);
       if (pace?.tone === "hot") hotPaceLabel = pace.label;
     }
   }
 
-  return { totalResets, readyResets, hotPaceLabel, remoteMachineLabel };
+  let statusPill: TileStatusPill | null = null;
+  if (atLimitCount > 0 && atLimitCount >= activeCount) {
+    statusPill = { label: "Limit hit", tone: "hot" };
+  } else if (atLimitCount > 0) {
+    statusPill = { label: `${atLimitCount} of ${activeCount} at limit`, tone: "warn" };
+  } else if (hotPaceLabel) {
+    statusPill = { label: hotPaceLabel, tone: "hot" };
+  }
+
+  // True when the partial-limit pill already names the full row count, so the footer can skip "N accounts".
+  const pillNamesEveryRow = atLimitCount > 0 && atLimitCount < activeCount && activeCount === rows.length;
+  return { totalResets, readyResets, statusPill, pillNamesEveryRow, remoteMachineLabel };
 }
 
 function renderEmptyStat(dim: boolean, status: UsageProviderStatus | null) {
@@ -194,31 +215,56 @@ export function ProviderBentoTile({
     [provider, windows, accounts, nowMs],
   );
 
-  const { primary, secondary } = selectPrimaryAndSecondaryCards(cards);
+  const { primary } = selectPrimaryAndSecondaryCards(cards);
   const left = primary ? Math.round(primary.percentLeft) : null;
   const level = primary ? usageLeftLevel(primary.percentLeft) : undefined;
-  const soonestResetMs = primary
-    ? primary.segments.reduce(
-        (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
-        Number.POSITIVE_INFINITY,
-      )
-    : Number.POSITIVE_INFINITY;
+  // The reset that gives something back first: an unused account's 100%
+  // bucket reports a placeholder reset that would otherwise beat the
+  // exhausted account's real one. Any reset when nothing restores.
+  const soonestResetMs = soonestRestoreMs(primary);
 
-  const { totalResets, readyResets, hotPaceLabel, remoteMachineLabel } = useMemo(
+  /**
+   * The windows the hero does not show, at a glance: the 5-hour of the hero's
+   * own family (the hourly the user asked to see without opening the tile),
+   * then another family's weekly (Antigravity's Claude & GPT beside Gemini),
+   * then a monthly. Two fit on a half-width tile; a third would wrap.
+   */
+  const secondaryWindows = useMemo(() => {
+    if (!primary) return [];
+    const others = cards.filter((card) => card !== primary);
+    const familyOf = (card: (typeof cards)[number]) => usageWindowFamily({ label: card.label });
+    const primaryFamily = familyOf(primary);
+    const tightest = (pick: (card: (typeof cards)[number]) => boolean) =>
+      others.filter(pick).sort((a, b) => a.percentLeft - b.percentLeft)[0];
+    // Select by the stored window type, not the display label: a short window
+    // with its own duration reads "1-hour" or "1.5-hour", not "5-hour".
+    const typeOf = (card: (typeof cards)[number]) => card.segments[0]?.window.windowType;
+    const isShort = (card: (typeof cards)[number]) => typeOf(card) === "five_hour";
+    const isWeekly = (card: (typeof cards)[number]) => typeOf(card) === "weekly";
+    const isMonthly = (card: (typeof cards)[number]) => typeOf(card) === "monthly";
+    const sameFamilyShort = primaryFamily ? tightest((card) => isShort(card) && familyOf(card) === primaryFamily) : undefined;
+    const short = sameFamilyShort ?? tightest(isShort);
+    const otherFamilyWeekly = primaryFamily
+      ? tightest((card) => isWeekly(card) && familyOf(card) !== primaryFamily)
+      : undefined;
+    const weekly = otherFamilyWeekly ?? tightest(isWeekly);
+    const monthly = tightest(isMonthly);
+    return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
+  }, [cards, primary]);
+
+  const { totalResets, readyResets, statusPill, pillNamesEveryRow, remoteMachineLabel } = useMemo(
     () => summarizeRows(rows, machineName),
     [rows, machineName],
   );
 
   const footerBits: string[] = [];
   if (rows.length > 1) {
-    footerBits.push(`${rows.length} accounts`);
+    // "1 of 2 at limit" already says how many accounts there are.
+    if (!pillNamesEveryRow || readyResets > 0) footerBits.push(`${rows.length} accounts`);
   } else if (remoteMachineLabel) {
     footerBits.push(remoteMachineLabel);
   } else if (totalResets > 0 && readyResets === 0) {
     footerBits.push(`${totalResets} ${totalResets === 1 ? "reset" : "resets"}`);
-  }
-  if (secondary && (!hotPaceLabel || wide)) {
-    footerBits.unshift(`${secondary.label} ${Math.round(secondary.percentLeft)}%`);
   }
 
   const handleOpenSettings = useCallback(
@@ -287,7 +333,16 @@ export function ProviderBentoTile({
         onClick={onToggle}
         aria-expanded={expanded}
         aria-controls={expanded ? trayId : undefined}
-        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}`}
+        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}${
+          secondaryWindows.length > 0
+            ? ` · ${secondaryWindows
+              .map((card) => {
+                const family = usageWindowFamilyName({ label: card.label });
+                return `${usageWindowShortKind({ label: card.label })}${family ? ` ${family}` : ""} ${Math.round(card.percentLeft)}%`;
+              })
+              .join(" · ")}`
+            : ""
+        }`}
       >
         <div className="usage-bento-hero">
           <div className="usage-bento-stat">
@@ -309,19 +364,52 @@ export function ProviderBentoTile({
           <TileHeadroomRing percentLeft={primary?.percentLeft ?? null} brandColor={brandColor} />
         </div>
 
+        {!wide || secondaryWindows.length > 0 ? (
+          <div className="usage-bento-windows">
+            {secondaryWindows.length > 0 ? (
+              secondaryWindows.map((card) => {
+                const kindLabel = usageWindowShortKind({ label: card.label });
+                const familyName = usageWindowFamilyName({ label: card.label });
+                const pct = Math.round(card.percentLeft);
+                return (
+                  <span
+                    key={card.key}
+                    className="usage-bento-window"
+                    data-level={usageLeftLevel(card.percentLeft) ?? undefined}
+                    title={`${kindLabel}${familyName ? ` · ${familyName}` : ""} · ${pct}% left`}
+                  >
+                    <UsageWindowMarks window={{ label: card.label }} size={11} />
+                    <span className="usage-bento-window-kind">{kindLabel}</span>
+                    <b>{pct}%</b>
+                  </span>
+                );
+              })
+            ) : left != null ? (
+              // Only claim a single window when it is really the only one:
+              // `cards` also holds windows the strip does not pick (another
+              // app's weekly, cowork), and the tray still lists those.
+              <span className="usage-bento-windows-quiet">
+                {cards.length === 1
+                  ? "Single window"
+                  : `${cards.length - 1} more ${cards.length === 2 ? "window" : "windows"}`}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="usage-bento-foot">
           <span className="usage-bento-meta">
             {readyResets > 0 ? (
               <span className="usage-bento-pill" data-tone="ok">Reset ready</span>
-            ) : hotPaceLabel ? (
-              <span className="usage-bento-pill" data-tone="hot">
+            ) : statusPill ? (
+              <span className="usage-bento-pill" data-tone={statusPill.tone}>
                 <i aria-hidden="true" />
-                {hotPaceLabel}
+                {statusPill.label}
               </span>
             ) : null}
             {footerBits.length > 0 ? (
               <span className={cn("truncate", USAGE_NUMERIC_CLASS)}>{footerBits.join(" · ")}</span>
-            ) : left != null && !hotPaceLabel && readyResets === 0 ? (
+            ) : left != null && !statusPill && readyResets === 0 ? (
               <span className="truncate">
                 {rows[0]?.account?.email ?? status?.accountEmail ?? "This machine"}
               </span>

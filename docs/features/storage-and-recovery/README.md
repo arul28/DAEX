@@ -205,7 +205,9 @@ mid-turn), and `runtime/live-turns/<endpoint>.<pid>.stopped.json` (≤50
 projects). The next brain takes each record once by rename (ignored after 6 h,
 `RESTART_RESUME_MAX_AGE_MS`), reopens CLIs and continues chats by id
 (`continueChatsAfterPlannedStop`), skipping chats closed on purpose or touched by
-the user since.
+the user since. A recorded root is a registered project or the bots scope's state
+folder, which boots the bots scope so a scout cut off mid-turn continues too
+(`apps/ade-cli/src/services/runtime/liveTurnProjectsOpen.ts`).
 
 The stop's reason, written first as `runtime/live-turns/stop-intent.<endpoint>.json`
 (`noteBrainStopIntent`), decides what is kept:
@@ -403,6 +405,11 @@ confirmed; the brain refuses an unconfirmed or agent-requested one.
 Cleanup is preview-confirmed and re-checks path, inode, size, ownership, age and
 safety before deleting; links are never followed. Node compile caches prune
 themselves outside the ledger.
+
+The brain's GitHub ETag cache (`<ade home>/cache/github-conditional-requests.db`,
+see [pull requests › rate limits](../pull-requests/README.md)) is this
+computer's only, never synced, and prunes itself (a week, 4,000 entries, 64 MB).
+Removing it costs one counted read per resource; a damaged file is recreated.
 
 ### Lane lifecycle rules
 

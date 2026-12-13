@@ -137,12 +137,13 @@ export const CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS = 5 * 60_000;
  * computer slept (`readSleepState`):
  * - a late look: the monotonic clock moved more than {@link FREEZE_WATCH_MS}
  *   plus {@link FREEZE_WAKE_DRIFT_MS} since the last one. The DAEX Cloud Linux
- *   provider pauses the VM with its clocks still counting: measured live
+ *   provider has paused the VM with its clocks still counting: measured live
  *   (2026-11-29, a dev computer), a 34 s sleep read wallStep 33.964 s and
  *   monoStep 33.964 s, and a 92 s sleep wallStep 91.628 s and monoStep
- *   91.628 s. So the wall clock never runs ahead of the monotonic one at a
- *   real wake there; the late look is what shows it. A long stall of the
- *   event loop is late too, and costs one server read, never a lift into a stop.
+ *   91.628 s. Then the late look is what shows the wake. It has also stopped
+ *   the monotonic clock (2026-12-10: wallStep 170 s, monoStep 17 s); then the
+ *   drift below shows it. A long stall of the event loop is late too, and
+ *   costs one server read, never a lift into a stop.
  * - a drift: the wall clock ran ahead of the monotonic one by more than
  *   {@link FREEZE_WAKE_DRIFT_MS}, as a sleep that stops the monotonic clock
  *   or a step of the wall clock (a time correction) does.
@@ -168,7 +169,7 @@ const FREEZE_RECHECK_MS = 30_000;
 const FREEZE_BACKSTOP_SLACK_MS = 60_000;
 /** The longest the ask may stay open (the account client's lifecycle timeout): the backstop waits for its answer. */
 const FREEZE_ASK_TIMEOUT_MS = 3 * 60_000;
-/** The monotonic clock, in milliseconds. It moves while a DAEX Cloud Linux computer sleeps (see {@link FREEZE_WATCH_MS}). */
+/** The monotonic clock, in milliseconds. A DAEX Cloud Linux computer's sleep may or may not stop it (see {@link FREEZE_WATCH_MS}). */
 const monotonicNow = (): number => performance.now();
 /**
  * A DAEX Cloud Mac's idle stop ends its session, and with it a chat's live
@@ -469,6 +470,15 @@ export type CloudKeepAwakeOptions = {
    */
   onWoke?: () => void;
   /**
+   * The first sign of a wake, before `onWoke`: a late look or a clock drift in
+   * the idle sleep's freeze (which can be only a stall), a gap between
+   * checks, and always just before `onWoke` (also after an idle sleep that
+   * did not happen). The freeze lifts only after the server confirms, which a
+   * slow first minute awake can delay; what must wait for a wake waits from
+   * here. Never throws.
+   */
+  onWakeSign?: () => void;
+  /**
    * This computer's relay link (`syncTunnelClientService.ts`): closed once
    * the idle sleep's freeze holds and nothing came, just before the ask, so
    * other devices stop reaching it directly and use the account (its queue,
@@ -644,11 +654,20 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   } | null = null;
   const freezeLimitMs = onMac ? CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS : CLOUD_IDLE_SLEEP_FREEZE_LIMIT_MS;
 
+  const wakeSign = (): void => {
+    try {
+      options.onWakeSign?.();
+    } catch (error) {
+      options.logger?.warn("cloud.on_wake_sign_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
   /**
    * A wake (or the end of an idle sleep that did not happen): a fresh stretch
    * awake with its full idle wait, and `onWoke` (messages queued meanwhile, timers).
    */
   const woke = (at: number): void => {
+    wakeSign();
     lastBusyAt = at;
     awakeSince = at;
     askedToSleep = false;
@@ -662,12 +681,6 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
-   * Ends the idle sleep's freeze, once: lifted, the relay link open again.
-   * `came_work`: work came before the ask, which never went out. Every other
-   * end is after the ask (refused, failed, did not sleep, woke) and counts
-   * as a wake.
-   */
-  /**
    * Someone's use while the freeze holds and the ask has not gone out: the
    * last look would cancel the sleep for it anyway, so the freeze ends now,
    * before the door that runs right after the use is noted refuses that same
@@ -677,6 +690,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     if (freeze && freeze.askedAt == null) endFreeze("came_work");
   };
 
+  /**
+   * Ends the idle sleep's freeze, once: lifted, the relay link open again.
+   * `came_work`: work came before the ask, which never went out. Every other
+   * end is after the ask (refused, failed, did not sleep, woke) and counts
+   * as a wake.
+   */
   const endFreeze = (why: "came_work" | "refused" | "did_not_sleep" | "woke"): void => {
     const current = freeze;
     if (!current) return;
@@ -761,6 +780,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       current.awakeMs += late ? FREEZE_WATCH_MS : monoStep;
       if (late || drift > FREEZE_WAKE_DRIFT_MS) {
         options.logger?.info(late ? "cloud.idle_sleep_late_look" : "cloud.idle_sleep_clock_drift", { wallStepMs: wallStep, monoStepMs: monoStep });
+        wakeSign();
         if (!options.readSleepState) {
           endFreeze("woke");
           return;
@@ -1154,6 +1174,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   const tick = async (): Promise<void> => {
     if (!enabled || ticking || disposed) return;
     ticking = true;
+    // A gap is a sign of a wake now, before the awaits below, which a slow first minute awake stretches.
+    if (lastTickAt != null && now() - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS) wakeSign();
     reportBoot();
     try {
       const url = readWakeUrl(paths.wakeUrl, instanceId);

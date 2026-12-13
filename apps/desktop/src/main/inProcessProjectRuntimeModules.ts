@@ -15,6 +15,7 @@ export {
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
+  stopCloudExpoForLane,
 } from "./services/adeActions/registry";
 export { createSyncService } from "./services/sync/syncService";
 export { openKvDb } from "./services/state/kvDb";

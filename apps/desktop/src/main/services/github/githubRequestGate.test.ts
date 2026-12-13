@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { GITHUB_MAX_REQUESTS_IN_FLIGHT, acquireGithubRequestSlot } from "./githubRequestGate";
+import { GITHUB_MAX_REQUESTS_IN_FLIGHT, acquireGithubRequestSlot, githubRequestSignal } from "./githubRequestGate";
+import { runInCallerScope } from "../runtime/callerScope";
 
 describe("acquireGithubRequestSlot", () => {
   const releases: Array<() => void> = [];
@@ -32,5 +33,26 @@ describe("acquireGithubRequestSlot", () => {
 
     // With the slot returned, a new caller is served without waiting.
     releases.push(await acquireGithubRequestSlot());
+  });
+});
+
+describe("githubRequestSignal", () => {
+  it("stops a caller's reads when it stops waiting, never its writes", () => {
+    const caller = new AbortController();
+    caller.abort(new Error("caller went away"));
+    const graphql = (query: string): RequestInit => ({ method: "POST", body: JSON.stringify({ query }) });
+    const signalFor = (url: string, init: RequestInit) => runInCallerScope(
+      { signal: caller.signal, background: () => false },
+      () => githubRequestSignal(url, init),
+    );
+
+    // Reads: a GET and a GraphQL query (github.com and Enterprise Server).
+    expect(signalFor("https://api.github.com/repos/o/r/pulls", { method: "GET" })?.aborted).toBe(true);
+    expect(signalFor("https://api.github.com/graphql", graphql("query { viewer { login } }"))?.aborted).toBe(true);
+    expect(signalFor("https://ghe.example.com/api/graphql", graphql("{ viewer { login } }"))?.aborted).toBe(true);
+    // Writes run to their real outcome: a GraphQL mutation and a REST write.
+    expect(signalFor("https://api.github.com/graphql", graphql("mutation { resolveReviewThread(input: {}) { thread { id } } }"))).toBeNull();
+    expect(signalFor("https://api.github.com/graphql", graphql("  mutation Resolve { x }"))).toBeNull();
+    expect(signalFor("https://api.github.com/repos/o/r/pulls/1/merge", { method: "PUT" })).toBeNull();
   });
 });

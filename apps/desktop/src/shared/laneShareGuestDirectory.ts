@@ -263,6 +263,9 @@ export function createLaneShareGuestDirectory(options: {
         ...(record as unknown as LaneShareLinkVisitResponse),
         request: requestOf(record.request),
         grantId: typeof record.grantId === "string" && LANE_SHARE_GRANT_ID_PATTERN.test(record.grantId) ? record.grantId : null,
+        // The owner's own link only: where the lane lives, so their click opens it.
+        ownerLaneId: record.isOwner === true ? str(record.ownerLaneId) : null,
+        ownerMachineKey: record.isOwner === true ? str(record.ownerMachineKey) : null,
       };
     },
 

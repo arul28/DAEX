@@ -419,6 +419,9 @@ function appCliEnv(plan: WindowsDesktopRescuePlan, env: NodeJS.ProcessEnv): Node
     ADE_DESKTOP_APP_NAME: path.win32.basename(plan.appExe, ".exe"),
     ADE_DISABLE_CLI_AUTO_INSTALL: "1",
     ELECTRON_RUN_AS_NODE: "1",
+    // The app's own service is what this child registers; an inherited "do not
+    // manage a login service" hint must not make that a no-op.
+    ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "0",
     NODE_PATH: [
       path.win32.join(resources, "app.asar.unpacked", "node_modules"),
       path.win32.join(resources, "app.asar", "node_modules"),

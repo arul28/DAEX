@@ -153,7 +153,7 @@ export function VoiceConversationSection() {
         </ModernRow>
         <ModernRow
           title="Voice"
-          hint="The voice Codex speaks with."
+          hint="The voice Codex speaks with. Updates your ChatGPT account voice setting."
           control={(
             <SettingsSelect<CodexVoiceName>
               ariaLabel="Voice"

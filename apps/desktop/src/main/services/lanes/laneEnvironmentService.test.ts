@@ -204,4 +204,26 @@ describe("lane setup CPU throttling", () => {
     expect(laneSetupGroupConcurrency(8, { phase: "background", isCloud: false })).toBe(4);
     expect(laneSetupGroupConcurrency(8, { phase: "blocking", isCloud: true })).toBe(4);
   });
+
+  it("blocks symlinks pointing outside sourceRoot in secureCopyPathIntoRoot", async () => {
+    const { secureCopyPathIntoRoot } = await import("../shared/utils");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sec-copy-"));
+    try {
+      const sourceRoot = path.join(root, "repo");
+      const destRoot = path.join(root, "worktree");
+      const outside = path.join(root, "outside-secret.txt");
+      fs.mkdirSync(sourceRoot, { recursive: true });
+      fs.mkdirSync(destRoot, { recursive: true });
+      fs.writeFileSync(outside, "TOP_SECRET", "utf8");
+      const linkPath = path.join(sourceRoot, ".env");
+      fs.symlinkSync(outside, linkPath);
+
+      await expect(
+        secureCopyPathIntoRoot(destRoot, ".env", linkPath, { sourceRoot }),
+      ).rejects.toThrow(/escapes/i);
+      expect(fs.existsSync(path.join(destRoot, ".env"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

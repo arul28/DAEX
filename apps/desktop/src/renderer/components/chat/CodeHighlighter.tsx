@@ -2,11 +2,12 @@ import React, { Suspense, useEffect, useMemo, useState, useRef, type CSSProperti
 import { CopySimple, Checks } from "@phosphor-icons/react";
 import { useAppStore, type CodeBlockCopyButtonPosition } from "../../state/appStore";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { codeThemeFingerprint, shikiThemeData, shikiThemeName, usesStockChatCodeColors, type ShikiThemeData } from "../../theme/codeTheme";
+import type { ShikiThemeData } from "../../theme/codeTheme";
+import { codeThemeFingerprint, shikiThemeData, shikiThemeName, usesStockChatCodeColors } from "../../theme/codeTheme";
 import { useActiveResolvedTheme } from "../../theme/useActiveTheme";
-import type { Element as HastElement, Root as HastRoot } from "hast";
-import type { BundledLanguage, GrammarState as ShikiGrammarState } from "shiki";
 import { captureError } from "../../../shared/sentry/capture";
+import { createShikiHighlightEngine } from "./codeHighlighterEngine";
+import type { CodeHighlightWorkerRequest, CodeHighlightWorkerResponse } from "./codeHighlighter.worker";
 import { LRUCache } from "./lruCache";
 import { ShellCodeBlockRunButton, ShellCodeBlockRunStatus, shellBlockHasRun } from "./ChatCodeBlockRun";
 import { shellBlockDialect } from "./shellCodeBlockRun";
@@ -15,26 +16,6 @@ import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "
 /* ── LRU cache for highlighted HTML ── */
 
 const highlightCache = new LRUCache<string, string>(300);
-
-/* ── Shiki highlighter (lazy singleton) ── */
-
-const SUPPORTED_LANGUAGES: readonly BundledLanguage[] = [
-  "typescript", "javascript", "jsx", "tsx", "python", "rust", "go",
-  "java", "bash", "shell", "json", "yaml", "html", "css", "sql",
-  "markdown", "diff", "c", "cpp", "ruby", "php", "swift", "kotlin",
-];
-
-const THEME = "github-dark-dimmed";
-
-type ShikiHighlighter = {
-  codeToHtml(code: string, options: { lang: string; theme: string }): string;
-  codeToHast(code: string, options: { lang: string; theme: string; grammarState?: ShikiGrammarState }): HastRoot;
-  getLastGrammarState(element: HastRoot): ShikiGrammarState | undefined;
-  loadTheme(theme: ShikiThemeData): Promise<void>;
-  loadLanguage(...langs: BundledLanguage[]): Promise<void>;
-  /** Shiki's serializer, carried with the highlighter that produced the trees. */
-  hastToHtml(node: HastRoot | HastElement): string;
-};
 
 /**
  * The colours a block is highlighted with. Stock dark keeps Shiki's
@@ -48,142 +29,145 @@ type CodeTheme = { key: string; data: ShikiThemeData | null };
 const STOCK_CODE_THEME: CodeTheme = { key: "stock", data: null };
 const codeThemeCache = new LRUCache<string, CodeTheme>(32);
 
-const loadedThemeNames = new Set<string>();
+/* ── Lazy module Web Worker (auto-terminates after 15 s idle) ── */
 
-let highlighterPromise: Promise<ShikiHighlighter> | null = null;
+const WORKER_IDLE_TERMINATE_MS = 15_000;
 
-/**
- * The highlighter starts with no grammar, and each language's grammar loads
- * the first time a block asks for it. Compiling all of `SUPPORTED_LANGUAGES`
- * up front was a 60-70 ms task at the first code block of a reply, inside the
- * stream.
- */
-const languageLoads = new Map<string, Promise<void>>();
+let workerInstance: Worker | null = null;
+let workerLoadPromise: Promise<Worker | null> | null = null;
+let workerDisabled = false;
+let workerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let workerReqSeq = 0;
+const pendingWorkerRequests = new Map<number, (html: string) => void>();
+const inFlightHighlights = new Map<string, Promise<string>>();
 
-function isSupportedLanguage(language: string): language is BundledLanguage {
-  return (SUPPORTED_LANGUAGES as readonly string[]).includes(language);
-}
-
-function ensureLanguage(highlighter: ShikiHighlighter, lang: BundledLanguage): Promise<void> {
-  let load = languageLoads.get(lang);
-  if (!load) {
-    load = highlighter.loadLanguage(lang).catch((error: unknown) => {
-      // The next block tries again; the block shows as plain code meanwhile.
-      languageLoads.delete(lang);
-      captureError(error, { fingerprint: ["code-highlighter", "grammar-load"], tags: { lang }, level: "warning", handled: true });
-      throw error;
-    });
-    languageLoads.set(lang, load);
-  }
-  return load;
-}
-
-function getHighlighter(): Promise<ShikiHighlighter> {
-  if (!highlighterPromise) {
-    highlighterPromise = import("shiki").then(async (shiki) => {
-      const highlighter = await shiki.createHighlighter({
-        themes: [THEME],
-        langs: [],
-        engine: shiki.createJavaScriptRegexEngine(),
-      });
-      return Object.assign(highlighter, { hastToHtml: shiki.hastToHtml });
-    }).catch((error) => {
-      highlighterPromise = null;
-      throw error;
+let fallbackEngine: ReturnType<typeof createShikiHighlightEngine> | null = null;
+function getFallbackEngine() {
+  if (!fallbackEngine) {
+    fallbackEngine = createShikiHighlightEngine({
+      onGrammarLoadError: (error, lang) => {
+        captureError(error, { fingerprint: ["code-highlighter", "grammar-load"], tags: { lang }, level: "warning", handled: true });
+      },
     });
   }
-  return highlighterPromise;
+  return fallbackEngine;
 }
 
-/* ── Incremental highlighting for a growing block ── */
-
-/*
- * A streaming code block re-renders with a longer string every frame, and
- * highlighting each string from scratch re-tokenizes every earlier line: a
- * block costs O(lines²) over its stream. TextMate tokenization runs line by line
- * with a carried rule stack, so the HTML of the complete lines and the grammar
- * state after them can be kept, and only the new lines tokenized. The output is
- * byte-identical to `codeToHtml` (checked frame by frame across languages);
- * CRLF text and plain text take the whole-block path.
- */
-type StreamingHighlight = {
-  lang: string;
-  themeName: string;
-  /** The complete lines already tokenized, each ending in "\n". */
-  settled: string;
-  /** Pre-joined HTML of all settled lines so each streamed token appends in O(1). */
-  settledHtml: string;
-  state: ShikiGrammarState | undefined;
-};
-
-const MAX_STREAMING_HIGHLIGHTS = 4;
-const streamingHighlights: StreamingHighlight[] = [];
-
-function findCodeElement(root: HastRoot): HastElement | null {
-  const pre = root.children.find((node): node is HastElement => node.type === "element" && node.tagName === "pre");
-  const code = pre?.children.find((node): node is HastElement => node.type === "element" && node.tagName === "code");
-  return code ?? null;
+function clearWorkerIdleTimer(): void {
+  if (workerIdleTimer !== null) {
+    clearTimeout(workerIdleTimer);
+    workerIdleTimer = null;
+  }
 }
 
-function lineElements(root: HastRoot): HastElement[] | null {
-  const code = findCodeElement(root);
-  return code ? code.children.filter((node): node is HastElement => node.type === "element") : null;
-}
-
-function renderHighlightedHtml(highlighter: ShikiHighlighter, code: string, lang: string, themeName: string): string {
-  if (lang !== "text" && !code.includes("\r")) {
+function terminateHighlightWorker(): void {
+  clearWorkerIdleTimer();
+  const active = workerInstance;
+  workerInstance = null;
+  workerLoadPromise = null;
+  if (active) {
+    active.onmessage = null;
+    active.onerror = null;
     try {
-      const html = renderIncrementally(highlighter, code, lang, themeName);
-      if (html !== null) return html;
+      active.terminate();
     } catch {
-      // Incremental output is only a faster route to the same HTML; start over.
-      streamingHighlights.length = 0;
+      // ignore teardown errors
     }
   }
-  return highlighter.codeToHtml(code, { lang, theme: themeName });
 }
 
-/** The same HTML as `codeToHtml`, or null when Shiki's tree is not the expected shape. */
-function renderIncrementally(highlighter: ShikiHighlighter, code: string, lang: string, themeName: string): string | null {
-  const lastNewline = code.lastIndexOf("\n");
-  const settled = code.slice(0, lastNewline + 1);
-  const tail = code.slice(lastNewline + 1);
+function scheduleWorkerIdleTerminate(): void {
+  clearWorkerIdleTimer();
+  if (!workerInstance || pendingWorkerRequests.size > 0) return;
+  workerIdleTimer = setTimeout(() => {
+    workerIdleTimer = null;
+    if (pendingWorkerRequests.size === 0) {
+      terminateHighlightWorker();
+    }
+  }, WORKER_IDLE_TERMINATE_MS);
+}
 
-  let base: StreamingHighlight | null = null;
-  for (const entry of streamingHighlights) {
-    if (entry.lang !== lang || entry.themeName !== themeName || !settled.startsWith(entry.settled)) continue;
-    if (!base || entry.settled.length > base.settled.length) base = entry;
+function failHighlightWorker(error?: unknown): void {
+  const firstFailure = !workerDisabled;
+  workerDisabled = true;
+  terminateHighlightWorker();
+  if (firstFailure && error !== undefined) {
+    captureError(error, {
+      fingerprint: ["code-highlighter", "worker-init"],
+      tags: { area: "code_highlighter" },
+      level: "warning",
+      handled: true,
+    });
   }
+  const waiters = Array.from(pendingWorkerRequests.values());
+  pendingWorkerRequests.clear();
+  for (const resolve of waiters) resolve("");
+}
 
-  let settledHtml = base?.settledHtml ?? "";
-  let state = base?.state;
-  const fresh = settled.slice(base?.settled.length ?? 0);
-  if (fresh) {
-    const hast = highlighter.codeToHast(fresh.slice(0, -1), { lang, theme: themeName, grammarState: state });
-    const lines = lineElements(hast);
-    if (!lines) return null;
-    state = highlighter.getLastGrammarState(hast);
-    const freshHtml = lines.map((line) => highlighter.hastToHtml(line)).join("\n");
-    settledHtml = settledHtml ? `${settledHtml}\n${freshHtml}` : freshHtml;
+function canUseHighlightWorker(): boolean {
+  return !workerDisabled
+    && import.meta.env.MODE !== "test"
+    && typeof window !== "undefined"
+    && typeof Worker !== "undefined";
+}
+
+function acquireHighlightWorker(): Promise<Worker | null> {
+  if (!canUseHighlightWorker()) return Promise.resolve(null);
+  if (workerInstance) {
+    clearWorkerIdleTimer();
+    return Promise.resolve(workerInstance);
   }
+  if (!workerLoadPromise) {
+    workerLoadPromise = import("./codeHighlighter.worker?worker")
+      .then(({ default: CodeHighlighterWorker }) => {
+        if (!canUseHighlightWorker()) return null;
+        const worker = new CodeHighlighterWorker();
+        worker.onmessage = (event: MessageEvent<CodeHighlightWorkerResponse>) => {
+          const { id, html } = event.data;
+          const resolve = pendingWorkerRequests.get(id);
+          if (resolve) {
+            pendingWorkerRequests.delete(id);
+            resolve(html);
+          }
+          if (pendingWorkerRequests.size === 0) scheduleWorkerIdleTerminate();
+        };
+        worker.onerror = (event: ErrorEvent) => {
+          failHighlightWorker(event.error ?? new Error(event.message || "Code highlighter worker failed"));
+        };
+        workerInstance = worker;
+        return worker;
+      })
+      .catch((error: unknown) => {
+        failHighlightWorker(error);
+        return null;
+      });
+  }
+  return workerLoadPromise;
+}
 
-  if (base) streamingHighlights.splice(streamingHighlights.indexOf(base), 1);
-  streamingHighlights.push({ lang, themeName, settled, settledHtml, state });
-  if (streamingHighlights.length > MAX_STREAMING_HIGHLIGHTS) streamingHighlights.shift();
-
-  const tailHast = highlighter.codeToHast(tail, { lang, theme: themeName, grammarState: state });
-  const tailLine = lineElements(tailHast)?.[0];
-  const codeElement = findCodeElement(tailHast);
-  if (!tailLine || !codeElement) return null;
-  // The <pre>/<code> wrapper carries the theme colours; serialize it empty and
-  // splice the lines in where its children go.
-  const tailLineHtml = highlighter.hastToHtml(tailLine);
-  codeElement.children = [];
-  const shell = highlighter.hastToHtml(tailHast);
-  const closeAt = shell.lastIndexOf("</code>");
-  if (closeAt < 0) return null;
-  const bodyHtml = settledHtml ? `${settledHtml}\n${tailLineHtml}` : tailLineHtml;
-  return `${shell.slice(0, closeAt)}${bodyHtml}${shell.slice(closeAt)}`;
+async function runHighlightInWorkerOrFallback(
+  code: string,
+  language: string,
+  themeData: ShikiThemeData | null,
+): Promise<string> {
+  const worker = await acquireHighlightWorker();
+  if (worker && workerInstance === worker) {
+    clearWorkerIdleTimer();
+    const id = ++workerReqSeq;
+    const html = await new Promise<string>((resolve) => {
+      pendingWorkerRequests.set(id, resolve);
+      const request: CodeHighlightWorkerRequest = { id, code, language, themeData };
+      try {
+        worker.postMessage(request);
+      } catch (error: unknown) {
+        pendingWorkerRequests.delete(id);
+        failHighlightWorker(error);
+        resolve("");
+      }
+    });
+    if (html || !workerDisabled) return html;
+  }
+  return getFallbackEngine().highlight(code, language, themeData);
 }
 
 /* ── Highlight function ── */
@@ -231,45 +215,22 @@ async function highlightCode(
   const cached = highlightCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  let highlighter: ShikiHighlighter;
-  try {
-    highlighter = await getHighlighter();
-  } catch {
-    if (!skipCacheWrite) highlightCache.set(cacheKey, "");
-    return "";
-  }
-  const lang = isSupportedLanguage(language) ? language : "text";
-  if (lang !== "text") {
-    try {
-      await ensureLanguage(highlighter, lang);
-    } catch {
-      if (!skipCacheWrite) highlightCache.set(cacheKey, "");
-      return "";
-    }
+  const existing = inFlightHighlights.get(cacheKey);
+  if (existing) {
+    const html = await existing;
+    if (html && !skipCacheWrite) highlightCache.set(cacheKey, html);
+    return html;
   }
 
-  let themeName = THEME;
-  if (codeTheme.data) {
-    themeName = codeTheme.data.name;
-    if (!loadedThemeNames.has(themeName)) {
-      try {
-        await highlighter.loadTheme(codeTheme.data);
-        loadedThemeNames.add(themeName);
-      } catch {
-        if (!skipCacheWrite) highlightCache.set(cacheKey, "");
-        return "";
+  const job = runHighlightInWorkerOrFallback(code, language, codeTheme.data)
+    .finally(() => {
+      if (inFlightHighlights.get(cacheKey) === job) {
+        inFlightHighlights.delete(cacheKey);
       }
-    }
-  }
+    });
+  inFlightHighlights.set(cacheKey, job);
 
-  let html: string;
-  try {
-    html = renderHighlightedHtml(highlighter, code, lang, themeName);
-  } catch {
-    // If highlighting fails for the language, render as plain text
-    html = "";
-  }
-
+  const html = await job;
   if (html && !skipCacheWrite) {
     highlightCache.set(cacheKey, html);
   }

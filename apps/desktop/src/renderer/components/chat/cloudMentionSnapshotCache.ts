@@ -1,6 +1,7 @@
 import type { CloudMentionSnapshot } from "../../../shared/cloudMentionSnapshot";
 import { runAccountCall } from "../../lib/adeCloudAccountRead";
-import { accountScopeGeneration } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 
 /**
@@ -21,6 +22,9 @@ const FIRST_READ_WAIT_MS = 800;
 type Entry = { snapshot: CloudMentionSnapshot | null; checkedAt: number; inFlight: Promise<CloudMentionSnapshot | null> | null };
 
 const entries = new Map<string, Entry>();
+registerAccountOwnedCache("cloudMentionSnapshotCache", () => {
+  entries.clear();
+});
 
 /** Where a resting chat's saved menu is: its computer, project and lane, from its saved copy. */
 export function restingMentionAddress(sessionId: string): { machineKey: string; projectKey: string; laneId: string | null } | null {
@@ -47,8 +51,8 @@ export async function restingMentionSnapshot(
   const address = restingMentionAddress(sessionId);
   if (!address) return null;
   // Another account in this window starts empty: it never sees the last one's file names.
-  const generation = accountScopeGeneration();
-  const key = `${generation}\n${address.machineKey}\n${address.projectKey}\n${address.laneId ?? ""}`;
+  const stamp = accountReadStamp();
+  const key = `${stamp.scope ?? "signed-out"}\n${stamp.generation}\n${address.machineKey}\n${address.projectKey}\n${address.laneId ?? ""}`;
   const entry = entries.get(key) ?? { snapshot: null, checkedAt: 0, inFlight: null };
   entries.set(key, entry);
   if (Date.now() - entry.checkedAt >= RECHECK_MS) {
@@ -75,6 +79,6 @@ export async function restingMentionSnapshot(
   const pending = entry.inFlight;
   const snapshot = entry.snapshot ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
   // The account changed during the wait: the answer is the last account's.
-  if (accountScopeGeneration() !== generation) return null;
+  if (!isAccountReadCurrent(stamp)) return null;
   return snapshot ? { snapshot, laneId: address.laneId } : null;
 }

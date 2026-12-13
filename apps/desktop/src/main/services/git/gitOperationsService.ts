@@ -271,15 +271,21 @@ function parseForEachRefUpstreamOutput(stdout: string): Map<string, ForEachRefUp
 }
 
 function ensureRelativeRepoPath(relPath: string): string {
-  const normalized = relPath.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
-  if (!normalized.length) throw new Error("File path is required");
-  if (normalized.includes("\0")) throw new Error("Invalid file path");
-  if (path.isAbsolute(normalized)) throw new Error("Path must be repo-relative");
-  if (normalized.startsWith(":")) throw new Error("Pathspec magic is not allowed");
-  if (normalized.startsWith("../") || normalized === ".." || normalized.includes("/../")) {
+  const raw = relPath.trim().replace(/\\/g, "/");
+  if (!raw.length) throw new Error("File path is required");
+  if (raw.includes("\0")) throw new Error("Invalid file path");
+  if (path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) throw new Error("Path must be repo-relative");
+  if (raw.startsWith(":")) throw new Error("Pathspec magic is not allowed");
+  const segments = raw.split("/").filter((segment) => segment.length > 0);
+  if (segments.some((segment) => segment === "..")) {
     throw new Error("Path escapes lane root");
   }
-  if (normalized === ".") throw new Error("Path must point to a file");
+  const normalized = path.posix.normalize(raw).replace(/^\.\/+/, "").replace(/\/+$/, "");
+  if (!normalized.length || normalized === ".") throw new Error("Path must point to a file");
+  if (normalized.startsWith(":")) throw new Error("Pathspec magic is not allowed");
+  if (normalized === ".." || normalized.startsWith("../")) {
+    throw new Error("Path escapes lane root");
+  }
   return normalized;
 }
 
@@ -1807,8 +1813,9 @@ export function createGitOperationsService({
               // times longer on a repository with thousands of branches.
               // FETCH_HEAD then names only this branch, which is how a
               // launch's freshness check tells it from a full fetch.
+              // `--no-tags`: tags come with a full fetch, not every launch.
               await runGitWithGithubAuthFallbackOrThrow(
-                ["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+                ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
                 { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS, signal: args.signal },
               );
               return;

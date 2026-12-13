@@ -31,7 +31,7 @@ struct PasswordsListPage: View {
     ADESettingsPage(route: .passwords) {
       content
     }
-    .searchable(text: $query, prompt: "Search logins and secrets")
+    .searchable(text: $query, prompt: Text("Search logins and secrets").foregroundStyle(ADEColor.textSecondary))
     .refreshable { await vault.refresh() }
     .toolbar {
       if !needsSignIn {
@@ -72,98 +72,126 @@ struct PasswordsListPage: View {
   @ViewBuilder
   private var content: some View {
     if needsSignIn {
-      PasswordsEmptyState(
+      ADEEmptyStateView(
+        symbol: "lock.shield",
         title: "Sign in to see them",
         message: "Your logins and secrets live on your \(Brand.name) account. Sign in on this \(UIDevice.current.model) to read them here."
       )
     } else {
       switch vault.phase {
       case .inactive:
-        ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
+        loadingVault
       case .loading where vault.items.isEmpty:
-        ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
+        loadingVault
       case .notSetUp:
-        PasswordsEmptyState(
-          title: "Nothing here yet",
-          message: "Save logins and API secrets to your \(Brand.name) vault. They encrypt on this \(UIDevice.current.model) and sync to every computer.",
-          actionTitle: "Add login",
-          retry: { addDraft = .login }
-        )
+        if vault.unopenableCount > 0 {
+          vaultError(unopenableMessage)
+        } else {
+          ADEEmptyStateView(
+            symbol: "key",
+            title: "Nothing here yet",
+            message: "Save logins and API secrets to your \(Brand.name) vault. They encrypt on this \(UIDevice.current.model) and sync to every computer."
+          ) {
+            HStack(spacing: 10) {
+              Button("Add login") { addDraft = .login }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+              Button("Add secret") { addDraft = .secret }
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
         vaultActivitySection
       case .failed(let message) where vault.items.isEmpty:
-        PasswordsEmptyState(title: "Couldn't open Passwords & Secrets", message: message, retry: { Task { await vault.refresh() } })
+        vaultError(message)
       default:
         lists
       }
     }
   }
 
+  private var loadingVault: some View {
+    ADELoadingStateView(title: "Opening Passwords & Secrets…").adeKitCard(padding: nil)
+  }
+
+  private func vaultError(_ message: String) -> some View {
+    SettingsReadErrorCard(title: "Couldn't open Passwords & Secrets", message: message, retryTitle: "Try again") {
+      Task { await vault.refresh() }
+    }
+  }
+
+  private var unopenableMessage: String {
+    vault.unopenableCount == 1
+      ? "1 saved item couldn't be opened on this \(UIDevice.current.model)."
+      : "\(vault.unopenableCount) saved items couldn't be opened on this \(UIDevice.current.model)."
+  }
+
   @ViewBuilder
   private var lists: some View {
-    let logins = vault.logins.filter { matches(login: $0.login) }
-    let secrets = vault.secrets.filter { matches(secret: $0.secret) }
+    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let logins = needle.isEmpty ? vault.logins : vault.logins.filter { matches(needle, login: $0.login) }
+    let secrets = needle.isEmpty ? vault.secrets : vault.secrets.filter { matches(needle, secret: $0.secret) }
     if case .failed(let message) = vault.phase {
-      ADESettingsNotice(message: message, tone: .warn)
+      SettingsReadErrorCard(title: "Couldn't refresh your vault", message: message) {
+        Task { await vault.refresh() }
+      }
     }
     if logins.isEmpty && secrets.isEmpty {
-      PasswordsEmptyState(title: "No results", message: "Nothing saved matches “\(query)”.")
+      ADEEmptyStateView(symbol: "magnifyingglass", title: "No results", message: "Nothing saved matches “\(query)”.") {
+        Button("Clear search") { query = "" }
+          .buttonStyle(ADEKitButtonStyle())
+      }
     }
     if !logins.isEmpty {
       ADESettingsSection("Logins", symbol: "person.badge.key", tint: .blue) {
-        ADESettingsRows {
-          ForEach(logins, id: \.id) { entry in
-            NavigationLink {
-              PasswordDetailPage(itemId: entry.id)
-            } label: {
-              ADESettingsRow(
-                title: PasswordsDisplay.title(entry.login),
-                hint: PasswordsDisplay.loginHint(entry.login),
-                symbol: "globe",
-                tint: .blue
-              ) {
-                HStack(spacing: 6) {
-                  if entry.login.totpUri.flatMap(PasswordTotp.parse) != nil {
-                    Image(systemName: "clock.badge.checkmark")
-                      .font(.system(size: 12, weight: .semibold))
-                      .foregroundStyle(ADEColor.textMuted)
-                      .accessibilityLabel("Has authenticator codes")
-                  }
-                  ADESettingsChevron()
+        SettingsLazyRows(items: logins, id: \.id) { entry in
+          NavigationLink {
+            PasswordDetailPage(itemId: entry.id)
+          } label: {
+            SettingsIconRow(
+              title: PasswordsDisplay.title(entry.login),
+              hint: PasswordsDisplay.loginHint(entry.login),
+              symbol: "globe",
+              tint: .blue
+            ) {
+              HStack(spacing: 6) {
+                if entry.login.totpUri.flatMap(PasswordTotp.parse) != nil {
+                  Image(systemName: "clock.badge.checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ADEColor.textMuted)
+                    .accessibilityLabel("Has authenticator codes")
                 }
+                ADESettingsChevron()
               }
             }
-            .buttonStyle(ADEKitRowButtonStyle())
           }
+          .buttonStyle(ADEKitRowButtonStyle())
         }
       }
     }
     if !secrets.isEmpty {
       ADESettingsSection("Secrets", symbol: "curlybraces", tint: .violet) {
-        ADESettingsRows {
-          ForEach(secrets, id: \.id) { entry in
-            NavigationLink {
-              PasswordDetailPage(itemId: entry.id)
-            } label: {
-              ADESettingsRow(
-                title: entry.secret.name,
-                hint: PasswordsDisplay.projectLabel(entry.secret.projectScope),
-                symbol: "curlybraces",
-                tint: .violet
-              ) {
-                ADESettingsChevron()
-              }
+        SettingsLazyRows(items: secrets, id: \.id) { entry in
+          NavigationLink {
+            PasswordDetailPage(itemId: entry.id)
+          } label: {
+            SettingsIconRow(
+              title: entry.secret.name,
+              hint: PasswordsDisplay.projectLabel(entry.secret.projectScope),
+              symbol: "curlybraces",
+              tint: .violet,
+              titleFont: .system(.subheadline, design: .monospaced).weight(.medium)
+            ) {
+              ADESettingsChevron()
             }
-            .buttonStyle(ADEKitRowButtonStyle())
           }
+          .buttonStyle(ADEKitRowButtonStyle())
         }
       }
     }
     if vault.unopenableCount > 0 {
-      Text(vault.unopenableCount == 1
-        ? "1 saved item couldn't be opened on this \(UIDevice.current.model)."
-        : "\(vault.unopenableCount) saved items couldn't be opened on this \(UIDevice.current.model).")
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textMuted)
+      ADESettingsNotice(message: unopenableMessage, tone: .warn, actionTitle: "Retry", action: {
+        Task { await vault.refresh() }
+      })
     }
     vaultActivitySection
   }
@@ -174,7 +202,7 @@ struct PasswordsListPage: View {
         NavigationLink {
           PasswordsKeyActivityPage()
         } label: {
-          ADESettingsRow(
+          SettingsIconRow(
             title: "Key access activity",
             hint: "Devices and computers that unlocked your vault",
             symbol: "clock.arrow.circlepath",
@@ -188,52 +216,15 @@ struct PasswordsListPage: View {
     }
   }
 
-  private func matches(login: PasswordItemSecret.PasswordLogin) -> Bool {
-    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !needle.isEmpty else { return true }
-    return ([login.title, login.username] + login.origins.map(PasswordsDisplay.site))
-      .contains { $0.localizedCaseInsensitiveContains(needle) }
+  private func matches(_ needle: String, login: PasswordItemSecret.PasswordLogin) -> Bool {
+    login.title.localizedCaseInsensitiveContains(needle)
+      || login.username.localizedCaseInsensitiveContains(needle)
+      || login.origins.contains { PasswordsDisplay.site($0).localizedCaseInsensitiveContains(needle) }
   }
 
-  private func matches(secret: PasswordItemSecret.PasswordSecret) -> Bool {
-    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !needle.isEmpty else { return true }
-    return [secret.name, secret.projectScope ?? ""].contains { $0.localizedCaseInsensitiveContains(needle) }
-  }
-}
-
-private struct PasswordsEmptyState: View {
-  let title: String
-  let message: String
-  var actionTitle: String = "Try again"
-  var retry: (() -> Void)?
-
-  var body: some View {
-    VStack(spacing: 10) {
-      Image(systemName: "key")
-        .font(.system(size: 24, weight: .medium))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(width: 56, height: 56)
-        .background(ADEKit.track, in: Circle())
-        .accessibilityHidden(true)
-      Text(title)
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(message)
-        .font(.system(size: 14))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-      if let retry {
-        Button(actionTitle, action: retry)
-          .buttonStyle(ADEKitButtonStyle())
-          .padding(.top, 2)
-      }
-    }
-    .padding(.horizontal, 22)
-    .padding(.vertical, 24)
-    .frame(maxWidth: .infinity)
-    .adeKitCard(padding: nil)
+  private func matches(_ needle: String, secret: PasswordItemSecret.PasswordSecret) -> Bool {
+    secret.name.localizedCaseInsensitiveContains(needle)
+      || secret.projectScope?.localizedCaseInsensitiveContains(needle) == true
   }
 }
 
@@ -306,7 +297,7 @@ struct PasswordDetailPage: View {
         }
       } else {
         ADESettingsPage(title: "Passwords") {
-          PasswordsEmptyState(title: "Not available", message: "This item is no longer on this \(UIDevice.current.model).")
+          ADEEmptyStateView(symbol: "key.slash", title: "Not available", message: "This item is no longer on this \(UIDevice.current.model).")
         }
       }
     }
@@ -334,24 +325,26 @@ struct PasswordDetailPage: View {
       ADESettingsNotice(message: deleteError, tone: .warn)
     }
     ADESettingsRows {
-      ADESettingsActionRow(title: "Edit", symbol: "pencil") {
+      Button {
         Task {
           guard await unlock() else { return }
           editingItem = current
         }
+      } label: {
+        SettingsIconRow("Edit", symbol: "pencil", tint: .accent, titleColor: ADEColor.accentText)
       }
-      ADESettingsActionRow(
-        title: deleting ? "Deleting…" : "Delete",
-        symbol: "trash",
-        destructive: true
-      ) {
+      .buttonStyle(ADEKitRowButtonStyle())
+      Button {
         let rev = current.revision
         Task {
           guard await unlock() else { return }
           deleteRevision = rev
           confirmDelete = true
         }
+      } label: {
+        SettingsIconRow(deleting ? "Deleting…" : "Delete", symbol: "trash", tint: .red, titleColor: ADEColor.dangerText)
       }
+      .buttonStyle(ADEKitRowButtonStyle())
       .disabled(deleting)
     }
   }
@@ -387,17 +380,18 @@ struct PasswordDetailPage: View {
   private func loginContent(_ login: PasswordItemSecret.PasswordLogin) -> some View {
     ADESettingsSection("Sign-in", symbol: "person.badge.key", tint: .blue) {
       ADESettingsRows {
-        ADESettingsRow(title: "Username", hint: login.username.isEmpty ? "None saved" : nil, sizesControlFirst: false) {
+        credentialRow("Username", symbol: "person", tint: .blue) {
+          if login.username.isEmpty {
+            Text("None saved")
+          } else {
+            Text(login.username)
+              .lineLimit(2)
+              .truncationMode(.middle)
+              .textSelection(.enabled)
+          }
+        } actions: {
           if !login.username.isEmpty {
-            HStack(spacing: 10) {
-              Text(login.username)
-                .font(.system(size: 14))
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-              copyButton(field: "username", label: "Copy username", needsUnlock: false) { login.username }
-            }
+            copyButton(field: "username", label: "Copy username", needsUnlock: false) { login.username }
           }
         }
         secretValueRow(title: "Password", field: "password", value: login.password)
@@ -413,7 +407,8 @@ struct PasswordDetailPage: View {
       ADESettingsSection("Sites", symbol: "globe", tint: .slate) {
         ADESettingsRows {
           ForEach(login.origins, id: \.self) { origin in
-            ADESettingsRow(PasswordsDisplay.site(origin), hint: origin == "https://\(PasswordsDisplay.site(origin))" ? nil : origin)
+            let site = PasswordsDisplay.site(origin)
+            SettingsIconRow(site, hint: origin == "https://\(site)" ? nil : origin, symbol: "globe")
           }
         }
       }
@@ -427,18 +422,16 @@ struct PasswordDetailPage: View {
   private func secretContent(_ secret: PasswordItemSecret.PasswordSecret) -> some View {
     ADESettingsSection("Secret", symbol: "curlybraces", tint: .violet) {
       ADESettingsRows {
-        ADESettingsRow(title: "Name", sizesControlFirst: false) {
-          HStack(spacing: 10) {
-            Text(secret.name)
-              .font(.adeMono(12.5))
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
-            copyButton(field: "name", label: "Copy name", needsUnlock: false) { secret.name }
-          }
+        credentialRow("Name", symbol: "curlybraces", tint: .violet) {
+          Text(secret.name)
+            .font(.system(.subheadline, design: .monospaced).weight(.medium))
+            .fixedSize(horizontal: false, vertical: true)
+        } actions: {
+          copyButton(field: "name", label: "Copy name", needsUnlock: false) { secret.name }
         }
         secretValueRow(title: "Value", field: "value", value: secret.value)
-        ADESettingsValueRow(title: "Project", value: PasswordsDisplay.projectLabel(secret.projectScope))
+        SettingsIconRow("Project", hint: PasswordsDisplay.projectLabel(secret.projectScope), symbol: "folder")
+          .accessibilityElement(children: .combine)
       }
     }
     if let unlockProblem {
@@ -449,83 +442,99 @@ struct PasswordDetailPage: View {
 
   // MARK: Pieces
 
-  /// A hidden value shows dots beside its title; revealed, it gets its own
-  /// line under the row, so a long value never squeezes the title.
+  private func credentialRow<Value: View, Actions: View>(
+    _ title: String, symbol: String, tint: ADESettingsTint,
+    @ViewBuilder value: () -> Value, @ViewBuilder actions: () -> Actions
+  ) -> some View {
+    HStack(spacing: 12) {
+      ADESettingsIconTile(symbol: symbol, tint: tint, size: 36)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+        value()
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      HStack(spacing: 2) { actions() }
+        .fixedSize()
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+  }
+
+  /// Keep the revealed value on a full line so long keys wrap below both controls.
   private func secretValueRow(title: String, field: String, value: String) -> some View {
     let shown = revealed && unlocked
     return VStack(alignment: .leading, spacing: 0) {
-      ADESettingsRow(title: title, hint: value.isEmpty ? "None saved" : nil, sizesControlFirst: false) {
+      credentialRow(title, symbol: "key", tint: .accent) {
+        if value.isEmpty {
+          Text("None saved")
+        } else if !shown {
+          Text(String(repeating: "•", count: 10))
+            .font(.adeMono(14))
+            .lineLimit(1)
+            .accessibilityLabel("\(title) hidden")
+        }
+      } actions: {
         if !value.isEmpty {
-          HStack(spacing: 10) {
-            if !shown {
-              Text(String(repeating: "•", count: 10))
-                .font(.adeMono(13))
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-                .accessibilityLabel("\(title) hidden")
+          Button {
+            if revealed {
+              revealed = false
+            } else {
+              Task { if await unlock() { revealed = true } }
             }
-            Button {
-              if revealed {
-                revealed = false
-              } else {
-                Task { if await unlock() { revealed = true } }
-              }
-            } label: {
-              Image(systemName: shown ? "eye.slash" : "eye")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(shown ? "Hide \(title.lowercased())" : "Reveal \(title.lowercased())")
-            copyButton(field: field, label: "Copy \(title.lowercased())", needsUnlock: true) { value }
+          } label: {
+            actionGlyph(shown ? "eye.slash" : "eye")
           }
+          .buttonStyle(.plain)
+          .accessibilityLabel(shown ? "Hide \(title.lowercased())" : "Reveal \(title.lowercased())")
+          copyButton(field: field, label: "Copy \(title.lowercased())", needsUnlock: true) { value }
         }
       }
       if shown {
         Text(value)
-          .font(.adeMono(14))
+          .font(.system(.subheadline, design: .monospaced))
           .foregroundStyle(ADEColor.textPrimary)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(12)
+          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
           .padding(.horizontal, ADEKit.inset)
-          .padding(.bottom, 12)
+          .padding(.bottom, ADEKit.inset)
       }
     }
   }
 
-  @ViewBuilder
   private func authenticatorRow(_ params: PasswordTotpParams) -> some View {
-    ADESettingsRow(title: "Authenticator code", sizesControlFirst: false) {
-      HStack(spacing: 10) {
-        if unlocked {
-          // Ticks only while a code is on screen.
-          TimelineView(.periodic(from: .now, by: 1)) { context in
-            let current = PasswordTotp.code(params, at: context.date)
-            HStack(spacing: 8) {
-              Text(PasswordsDisplay.groupedCode(current.code))
-                .font(.adeMono(16, weight: .semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-                .monospacedDigit()
-              Text("\(current.secondsLeft)s")
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(current.secondsLeft <= 5 ? ADEColor.warning : ADEColor.textMuted)
-                .frame(minWidth: 26, alignment: .trailing)
-                .accessibilityLabel("\(current.secondsLeft) seconds left")
-            }
+    credentialRow("Authenticator code", symbol: "clock.badge.checkmark", tint: .teal) {
+      if unlocked {
+        // Ticks only while a code is on screen.
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          let current = PasswordTotp.code(params, at: context.date)
+          HStack(spacing: 8) {
+            Text(PasswordsDisplay.groupedCode(current.code))
+              .font(.adeMono(16, weight: .semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(1)
+              .minimumScaleFactor(0.8)
+            Text("\(current.secondsLeft)s")
+              .font(.system(size: 12, weight: .medium).monospacedDigit())
+              .foregroundStyle(current.secondsLeft <= 5 ? ADEColor.warningText : ADEColor.textSecondary)
+              .frame(minWidth: 26, alignment: .trailing)
+              .accessibilityLabel("\(current.secondsLeft) seconds left")
           }
-        } else {
-          Button {
-            Task { _ = await unlock() }
-          } label: {
-            Text("Show")
-          }
+        }
+      }
+    } actions: {
+      if !unlocked {
+        Button("Show") { Task { _ = await unlock() } }
           .buttonStyle(ADEKitButtonStyle())
-        }
-        copyButton(field: "code", label: "Copy code", needsUnlock: true) {
-          PasswordTotp.code(params).code
-        }
+      }
+      copyButton(field: "code", label: "Copy code", needsUnlock: true) {
+        PasswordTotp.code(params).code
       }
     }
   }
@@ -545,7 +554,7 @@ struct PasswordDetailPage: View {
               .padding(.horizontal, ADEKit.inset)
               .padding(.vertical, 12)
           } else {
-            ADESettingsRow(title: "Hidden", hint: "Reveal the password or code to show notes.") {
+            SettingsIconRow(title: "Hidden", hint: "Reveal the password or code to show notes.", symbol: "lock") {
               Button("Show") { Task { _ = await unlock() } }
                 .buttonStyle(ADEKitButtonStyle())
             }
@@ -553,6 +562,16 @@ struct PasswordDetailPage: View {
         }
       }
     }
+  }
+
+  private func actionGlyph(_ symbol: String, tint: Color = ADEColor.accentText) -> some View {
+    Image(systemName: symbol)
+      .font(.system(size: 16, weight: .semibold))
+      .foregroundStyle(tint)
+      .frame(width: 36, height: 36)
+      .background(tint.opacity(0.09), in: Circle())
+      .frame(width: 44, height: 44)
+      .contentShape(Rectangle())
   }
 
   private func copyButton(field: String, label: String, needsUnlock: Bool, value: @escaping () -> String) -> some View {
@@ -565,12 +584,12 @@ struct PasswordDetailPage: View {
         if copied == field { copied = nil }
       }
     } label: {
-      Image(systemName: copied == field ? "checkmark" : "doc.on.doc")
-        .font(.system(size: 13, weight: .semibold))
-        .frame(width: 28, height: 28)
-        .contentShape(Rectangle())
+      actionGlyph(
+        copied == field ? "checkmark" : "doc.on.doc",
+        tint: copied == field ? ADEColor.successText : ADEColor.accentText
+      )
     }
-    .buttonStyle(.borderless)
+    .buttonStyle(.plain)
     .accessibilityLabel(copied == field ? "Copied. Clears in 90 seconds." : label)
   }
 
@@ -728,15 +747,17 @@ private struct PasswordEditorSheet: View {
           Section {
             Text(errorMessage)
               .font(.system(size: 13))
-              .foregroundStyle(ADEColor.danger)
+              .foregroundStyle(ADEColor.dangerText)
           }
         }
         if isSecret {
           Section("Secret") {
             TextField("Name (e.g. OPENAI_API_KEY)", text: $titleText)
+              .font(.system(.body, design: .monospaced))
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
             SecureField("Value", text: $passwordText)
+              .font(.system(.body, design: .monospaced))
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
             Picker("Project", selection: $scopeText) {
@@ -768,6 +789,11 @@ private struct PasswordEditorSheet: View {
             .lineLimit(3...6)
         }
       }
+      .scrollContentBackground(.hidden)
+      .contentMargins(.bottom, 36, for: .scrollContent)
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+      .frame(maxWidth: .infinity)
+      .adeAtmosphericBackground(.subtle)
       .navigationTitle(sheetTitle)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -848,38 +874,42 @@ private struct PasswordsKeyActivityPage: View {
   var body: some View {
     ADESettingsPage(title: "Key access activity") {
       if let error = vault.keyReleasesError {
-        ADESettingsNotice(message: error, tone: .warn)
-      }
-      if vault.isLoadingKeyReleases && vault.keyReleases.isEmpty {
-        ADESettingsRows {
-          ADESettingsLoadingRow(title: "Loading key activity…")
+        SettingsReadErrorCard(title: "Key access activity unavailable", message: error) {
+          Task { await vault.refreshKeyReleases() }
         }
-      } else if vault.keyReleases.isEmpty {
-        PasswordsEmptyState(
+      }
+      if !vault.keyReleases.isEmpty {
+        activityRows
+      } else if vault.isLoadingKeyReleases {
+        ADELoadingStateView(title: "Loading key activity…").adeKitCard(padding: nil)
+      } else if vault.keyReleasesError == nil {
+        ADEEmptyStateView(
+          symbol: "key.viewfinder",
           title: "No key activity yet",
           message: "When a computer, phone, or \(Brand.cloudName) machine unlocks your vault, it appears here."
         )
-      } else {
-        ADESettingsSection("Recent key releases", symbol: "key.viewfinder", tint: .blue) {
-          ADESettingsRows {
-            ForEach(vault.keyReleases) { release in
-              ADESettingsRow(
-                title: Self.kindLabel(release.machineKind),
-                hint: Self.deviceLabel(release.deviceId),
-                symbol: Self.kindSymbol(release.machineKind),
-                tint: .slate
-              ) {
-                Text(Self.relativeTime(release.at))
-                  .font(.system(size: 13))
-                  .foregroundStyle(ADEColor.textMuted)
-              }
-            }
-          }
-        }
       }
     }
     .refreshable { await vault.refreshKeyReleases() }
     .task { await vault.refreshKeyReleases() }
+  }
+
+  private var activityRows: some View {
+    ADESettingsSection("Recent key releases", symbol: "key.viewfinder", tint: .blue) {
+      SettingsLazyRows(items: vault.keyReleases, id: \.id) { release in
+        SettingsIconRow(
+          title: Self.kindLabel(release.machineKind),
+          hint: Self.deviceLabel(release.deviceId),
+          symbol: Self.kindSymbol(release.machineKind),
+          tint: .slate,
+          hintFont: .system(.footnote, design: .monospaced)
+        ) {
+          Text(Self.relativeTime(release.at))
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+      }
+    }
   }
 
   private static func kindLabel(_ kind: String) -> String {

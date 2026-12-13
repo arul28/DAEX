@@ -149,6 +149,7 @@ export type LaneShareInviteDirectoryBody = {
   emailSent?: boolean;
   emailNotSentReason?: "not_configured" | "rate_limited" | "failed" | null;
   link?: string;
+  grant?: { state?: string };
 };
 
 export type LaneShareCreateResult = {

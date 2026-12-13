@@ -12,6 +12,7 @@ struct HubHeaderRow<Title: View>: View {
   @ViewBuilder var title: () -> Title
   @EnvironmentObject private var drawer: ActivityDrawerModel
   @Environment(\.hubHeaderInline) private var inline
+  @Environment(\.horizontalSizeClass) private var widthClass
 
   var body: some View {
     if inline {
@@ -27,6 +28,14 @@ struct HubHeaderRow<Title: View>: View {
       }
     } else {
       row(.full)
+        .background {
+          // The wide Hub places its header above both navigation stacks,
+          // on a separate surface from the projects scroll view.
+          if widthClass == .regular {
+            ADEAtmosphericBackdrop(style: .ambient)
+              .containerRelativeFrame(.horizontal)
+          }
+        }
     }
   }
 
@@ -44,8 +53,8 @@ struct HubHeaderRow<Title: View>: View {
           .padding(.trailing, 2)
           .glassEffect(.regular.interactive(), in: .capsule)
         } else {
-          // On a narrow phone the machine's name truncates; the icons have
-          // fixed frames and keep theirs.
+          // Reserve the controls first, then give the menu the remaining
+          // width before the spacer takes any surplus.
           titleView(tier)
             .padding(.horizontal, tier.titlePadding)
             .glassEffect(.regular.interactive(), in: .capsule)
@@ -126,11 +135,14 @@ struct HubHeaderRow<Title: View>: View {
           if badge > 0 {
             Text(badge > 99 ? "99+" : "\(badge)")
               .font(.caption2.weight(.semibold).monospacedDigit())
+              .dynamicTypeSize(...DynamicTypeSize.large)
+              .fixedSize()
               .foregroundStyle(.white)
               .padding(.horizontal, 5)
               .frame(minWidth: 18, minHeight: 18)
               .background(Color.red, in: Capsule())
               .offset(tier.badgeOffset)
+              .allowsHitTesting(false)
               .accessibilityHidden(true)
           }
         }
@@ -165,13 +177,12 @@ enum HubHeaderTier: Equatable {
 
   /// The narrowest an icon gets in this tier: the width the tier is measured
   /// at when the row picks one.
-  var iconWidth: CGFloat {
-    switch self {
-    case .full: return 48
-    case .inlineBrand, .inline: return 40
-    case .inlineGrouped, .inlineTight: return 36
-    case .inlineTightest: return 34
-    }
+  var iconWidth: CGFloat { height }
+
+  /// The three icon targets, the machine menu (including its spinner),
+  /// capsule padding and the 16 + 8 point margins beside the clock.
+  static var minimumInlineBand: CGFloat {
+    3 * inlineTightest.iconWidth + 48 + 6 + 24
   }
 
   /// The widest an icon grows into spare room beside it. Wider than this and
@@ -187,31 +198,29 @@ enum HubHeaderTier: Equatable {
   }
 
   var spacing: CGFloat {
-    self == .full ? 12 : 6
+    self == .full ? 8 : 6
   }
 
-  var titlePadding: CGFloat {
-    self == .full ? 10 : 6
-  }
+  var titlePadding: CGFloat { 6 }
 
   var iconGroupPadding: CGFloat {
     self == .full ? 4 : 0
   }
 
   /// Beside the clock the title keeps its size first, then the icons take
-  /// the band's spare width before any gap does. A row of its own has room
-  /// for all of them.
+  /// the band's spare width before any gap does. In the full row the menu
+  /// adapts to the space left by the fixed controls.
   var titlePriority: Double {
-    self == .full ? 0 : 2
+    self == .full ? 1 : 2
   }
 
   var iconsPriority: Double {
-    self == .full ? 0 : 1
+    self == .full ? 2 : 1
   }
 
   /// Where an icon's badge sits on its corner.
   var badgeOffset: CGSize {
-    self == .full ? CGSize(width: -2, height: 4) : CGSize(width: 2, height: 0)
+    CGSize(width: 4, height: self == .full ? -6 : -8)
   }
 
   var addPlacement: AddPlacement {

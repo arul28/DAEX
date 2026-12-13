@@ -30,7 +30,7 @@
  * `utm_campaign` are kept the same way, first one wins, as slugs only.
  */
 import { resolveReleaseChannel } from "../../shared/packageChannel";
-import type { ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
 
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
@@ -263,8 +263,24 @@ let pointerMoves = 0;
 let lastPointer = "";
 let currentUserId: string | null = null;
 let identityGeneration = 0;
+let activeWebReplaySessionId: string | null = null;
 const pendingIdentifyPairs = new Set<string>();
 const stateListeners = new Set<() => void>();
+
+/** Updates the active hosted-web PostHog replay `$session_id`, or clears it when replay stops/opts out. */
+export function setActiveWebReplaySessionId(sessionId: string | null): void {
+  if (!allowed() || isReplayOptedOut()) {
+    activeWebReplaySessionId = null;
+    return;
+  }
+  activeWebReplaySessionId = normalizeReplaySessionId(sessionId);
+}
+
+/** Active hosted-web PostHog replay `$session_id`, or null when replay is off/opted out. */
+export function getActiveWebReplaySessionId(): string | null {
+  if (!allowed() || isReplayOptedOut()) return null;
+  return activeWebReplaySessionId;
+}
 
 function identifyPairKey(userHash: string, anonId: string): string {
   return `${userHash}:${anonId}`;
@@ -290,6 +306,7 @@ export function onWebClientAnalyticsStateChange(listener: () => void): () => voi
 
 /** Notifies web analytics/replay listeners after a browser-local opt-out toggle. */
 export function notifyWebClientAnalyticsPreferenceChanged(): void {
+  if (!allowed() || isReplayOptedOut()) activeWebReplaySessionId = null;
   notifyStateListeners();
 }
 
@@ -403,6 +420,17 @@ function flush(): void {
     clearPendingIdentify();
     return;
   }
+  // If replay initialized between enqueue and flush for the same signed-in state,
+  // attach its active `$session_id` to queued events that don't have one yet.
+  const activeReplayId = getActiveWebReplaySessionId();
+  if (activeReplayId) {
+    const isCurrentlySignedIn = currentUserId != null;
+    for (const item of batch) {
+      if (item.properties.$session_id == null && item.properties.signed_in === isCurrentlySignedIn) {
+        item.properties.$session_id = activeReplayId;
+      }
+    }
+  }
   try {
     void fetch(url, {
       method: "POST",
@@ -449,12 +477,14 @@ function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
   const version = webClientVersion();
   const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
   const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent.slice(0, 512);
+  const replaySessionId = getActiveWebReplaySessionId();
   queue.push({
     event: entry.event,
     uuid: crypto.randomUUID(),
     timestamp: new Date(entry.nowMs).toISOString(),
     properties: {
       distinct_id: distinctId,
+      ...(replaySessionId ? { $session_id: replaySessionId } : {}),
       surface: "web",
       client: "web",
       interactive: true,
@@ -552,6 +582,7 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
   if (normalized !== currentUserId) {
     identityGeneration += 1;
     currentUserId = normalized;
+    activeWebReplaySessionId = null;
     notifyStateListeners();
   }
   if (!normalized) return Promise.resolve();
@@ -588,6 +619,7 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
     for (const anonId of unstitched) {
       if (!reserve(`identify:${userHash}:${anonId}`, 60_000, Date.now())) continue;
       pendingIdentifyPairs.add(identifyPairKey(userHash, anonId));
+      const replaySessionId = getActiveWebReplaySessionId();
       queue.push({
         event: "$identify",
         uuid: crypto.randomUUID(),
@@ -595,6 +627,7 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
         properties: {
           distinct_id: userHash,
           $anon_distinct_id: anonId,
+          ...(replaySessionId ? { $session_id: replaySessionId } : {}),
           surface: "web",
           client: "web",
           interactive: true,
@@ -627,6 +660,7 @@ export function resetWebClientAnalyticsIdentity(): void {
   identityGeneration += 1;
   currentUserId = null;
   accountHash = null;
+  activeWebReplaySessionId = null;
   pendingIdentifyPairs.clear();
   queue = queue.filter((item) => item.event !== "$identify");
   try {

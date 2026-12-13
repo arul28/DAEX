@@ -21,8 +21,6 @@ struct CloudDashboardScreen: View {
   /// The account server's own read wins for a tester's provider pick: a save lands there first.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
-  /// Two columns once the page is this wide (points); one below it.
-  private static let twoColumnWidth: CGFloat = 720
   @State private var wide = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -96,11 +94,11 @@ struct CloudDashboardScreen: View {
           switch store.phase {
           case .loading where store.machines.isEmpty && store.account == nil:
             // Nothing known yet: the page's own shape, so nothing jumps when it fills.
-            CloudPageSkeleton()
+            CloudPageSkeleton(wide: wide)
           case .failed(let message):
-            ADESettingsNotice(message: "Couldn't read \(Brand.cloudName). \(message)", actionTitle: "Try again") {
+            ADESettingsNotice(message: "Couldn't read \(Brand.cloudName). \(message)", actionTitle: "Try again", action: {
               Task { await store.reload() }
-            }
+            })
           default:
             if wide {
               // A wide page (the open inner display): money on the left, the
@@ -126,6 +124,8 @@ struct CloudDashboardScreen: View {
             }
           }
         }
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 36)
@@ -134,8 +134,8 @@ struct CloudDashboardScreen: View {
       .onChange(of: store.syncService.settingsRequestedAnchor) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: store.phase) { _, _ in scrollIfRequested(proxy) }
     }
-    .onGeometryChange(for: Bool.self) { $0.size.width >= Self.twoColumnWidth } action: { wide = $0 }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .onGeometryChange(for: Bool.self) { $0.size.width >= ADESettingsPageLayout.readingWidth } action: { wide = $0 }
+    .adeAtmosphericBackground(onClose == nil ? .subtle : .sheet, accent: CloudBrandColor.mark)
     .refreshable { await store.refresh() }
     .onAppear { observePlan(store.account) }
     .onChange(of: store.account) { _, account in observePlan(account) }
@@ -238,8 +238,14 @@ struct CloudPlanMomentCard: View {
 /// narrow width or a large text size.
 struct CloudHero: View {
   @ObservedObject var store: CloudPaneStore
-  /// A plan that just landed ("You're on Plus"): its name glows.
+  /// A plan that just landed ("You're on Plus"): highlight its name.
   var celebrating = false
+  /// The hero is the whole page: no payment notice below it, so it says a
+  /// failed payment itself.
+  var showsBillingNotice = false
+  /// The hero is the whole page: the lanes card is absent, so the hero owns
+  /// the computer capacity meter.
+  var showsCapacityMeter = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The phone's own account read carries `pricing` (the ad price) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
@@ -256,7 +262,7 @@ struct CloudHero: View {
         if accountStore.account?.pricing != nil {
           // Pricing v3, each fact once: the computers header has the count and
           // Sizes the hours at each size; what happens at zero is one line here.
-          if let line = runOutSentence(account, words: words) {
+          if !account.outOfHours, let line = runOutSentence(account, words: words) {
             Text(line)
               .font(.system(size: 12))
               .foregroundStyle(CloudBrandColor.skyText2)
@@ -267,11 +273,11 @@ struct CloudHero: View {
         }
       }
       .padding(16)
-      .padding(.bottom, 6)
+      // Keep the last line above the cloud bank.
+      .padding(.bottom, 34)
       .background { CloudSky() }
       .clipShape(shape)
       .overlay(shape.strokeBorder(CloudBrandColor.violetLight.opacity(0.18), lineWidth: 0.75))
-      .shadow(color: CloudBrandColor.violet.opacity(0.25), radius: 18, y: 10)
       .environment(\.colorScheme, .dark)
     }
   }
@@ -286,7 +292,9 @@ struct CloudHero: View {
         .foregroundStyle(CloudBrandColor.skyText)
         .fixedSize()
       CloudPlanWord(text: cloudPlanLabel(account.currentPlanId))
-        .shadow(color: celebrating ? CloudBrandColor.lamp.opacity(0.8) : .clear, radius: 14)
+        .background {
+          if celebrating { Capsule().fill(CloudBrandColor.lamp.opacity(0.14)).padding(.horizontal, -6) }
+        }
         .fixedSize()
     }
     let period = periodLine(account).map { line in
@@ -320,13 +328,14 @@ struct CloudHero: View {
     }
   }
 
-  /// "Renews Dec 13", "Ends Dec 13", "Plus from Dec 13", "Payment failed", "Resets Dec 13".
+  /// Scheduled changes live here. The dashboard's payment notice explains the consequences.
   private func periodLine(_ account: CloudPhoneAccount) -> (String, PeriodTone)? {
     guard let billing = account.billing else { return nil }
     let end = cloudDate(billing.periodEnd)
-    if billing.notice == "past_due" { return ("Payment failed", .crit) }
-    if billing.cancelAtPeriodEnd == true { return ("Ends \(end)", .warn) }
+    if showsBillingNotice && billing.notice == "past_due" { return ("Payment failed", .crit) }
+    if billing.cancelAtPeriodEnd == true { return ("Ends \(end), then Free", .warn) }
     if let next = billing.nextPlanId, next != account.currentPlanId { return ("\(cloudPlanLabel(next)) from \(end)", .plain) }
+    if billing.notice == "past_due" { return nil }
     return (account.plan == "paid" ? "Renews \(end)" : "Resets \(end)", .plain)
   }
 
@@ -369,14 +378,15 @@ struct CloudHero: View {
       // invites' (`hoursLeftMilli`), as the sizes list does; the big number stays the plan's own.
       // Pricing v3 with ads on: the time it lasts on a Medium, at both prices ("Time on a plan").
       // Ads off or not offered: today's line below.
-      if let adWords = CloudAdPriceWords(account), adWords.pricing.showsTwoPrices, adWords.pricing.ads.on,
+      if account.hoursLeftMilli > 0,
+         let adWords = CloudAdPriceWords(account), adWords.pricing.showsTwoPrices, adWords.pricing.ads.on,
          let medium = store.tiers.first(where: { $0.id == "medium" }),
          let line = adWords.timeOn(account.hoursLeftMilli, tier: medium) {
         Text(cloudCapitalized(line) + ".")
           .font(.system(size: 12.5))
           .foregroundStyle(CloudBrandColor.skyText)
           .fixedSize(horizontal: false, vertical: true)
-      } else if let line = words.leftBuys(
+      } else if account.hoursLeftMilli > 0, let line = words.leftBuys(
         account.hoursLeftMilli,
         medium: store.tiers.first { $0.id == "medium" },
         phoneOn: account.phoneOn
@@ -386,8 +396,10 @@ struct CloudHero: View {
           .foregroundStyle(CloudBrandColor.skyText)
           .fixedSize(horizontal: false, vertical: true)
       }
+      // Keep the zero-balance explanation and the safety of running work together.
+      let held = account.freeRulesApply && (account.freePlan?.state == "refused" || cloudFreeGithubLine(account) != nil)
       ForEach(notes.filter { $0.tone == .warn }, id: \.self) { note in
-        Text(note.text)
+        Text(account.outOfHours && !held ? "\(note.text) Running work is saved before computers stop." : note.text)
           .font(.system(size: 12))
           .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
           .fixedSize(horizontal: false, vertical: true)
@@ -408,15 +420,15 @@ struct CloudHero: View {
     }
   }
 
-  /// The computers and Small, side by side; one over the other at the
-  /// accessibility text sizes.
+  /// The lanes card owns capacity unless it is absent or its list is unread.
   @ViewBuilder
   private func meters(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
     let layout = dynamicTypeSize.isAccessibilitySize
       ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
       : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
     layout {
-      if let computers = account.computers {
+      if showsCapacityMeter || (store.machines.isEmpty && store.instancesError != nil),
+         let computers = account.computers {
         // The plan's computer limit, asleep or not.
         let limit = account.computerLimit
         CloudMiniMeter(
@@ -429,7 +441,7 @@ struct CloudHero: View {
       }
       // Small shows only when it uses the balance (Free, sponsored cards off);
       // an unlimited Small is the plan's fact, not a meter.
-      if let small = cloudSmallTierUsingHours(account) {
+      if !account.outOfHours, let small = cloudSmallTierUsingHours(account) {
         CloudMiniMeter(
           label: "Small computers",
           value: small.atPriceNow(cloudPricing()).hoursLeftLabel(account.hoursLeftMilli),
@@ -442,7 +454,7 @@ struct CloudHero: View {
             : account.sponsored?.smallUsesHoursWithoutCards == true ? "Left at this size. Sponsored cards make it unlimited." : "Left at this size"
         )
       }
-      if let past = pastYourPlan(account, words: words) {
+      if !account.outOfHours, let past = pastYourPlan(account, words: words) {
         CloudMiniMeter(label: "When credits run out", value: past.value, of: nil, fraction: nil, note: past.note)
       }
     }
@@ -468,7 +480,7 @@ struct CloudHero: View {
     }
     guard account.freeRulesApply else { return nil }
     if freeHoursHeld(account) {
-      let wait = "cloud computers wait until the free plan's check clears, or you pick a plan."
+      let wait = "cloud computers wait until the free plan's check clears."
       return (account.earnedHours?.leftMilli ?? 0) > 0
         ? "\(lead) \(words.title.lowercased()) from invites run them first; then \(wait)"
         : "\(lead) \(wait)"
@@ -487,7 +499,7 @@ struct CloudHero: View {
     if account.freeRulesApply {
       // Held free credits (GitHub check, or refused here) don't come back at the reset: say what clears the hold.
       if freeHoursHeld(account) {
-        let wait = "cloud computers wait until the free plan's check clears, or you pick a plan"
+        let wait = "cloud computers wait until the free plan's check clears"
         return ("Pause", (account.earnedHours?.leftMilli ?? 0) > 0 ? "\(words.title) from invites run them first; then \(wait)" : "C" + wait.dropFirst())
       }
       // Free with sponsored cards off rates Small too: then every computer pauses.
@@ -620,7 +632,7 @@ struct CloudMiniMeter: View {
 
 // MARK: Notices
 
-/// Out of hours, a failed payment, a full disk, what a cheaper plan will
+/// A failed payment, a GitHub action, a full disk, what a cheaper plan will
 /// free and what it freed, cancelled timed wakes, and the last action's
 /// failure (the desktop's `PlanNotices`, in its words).
 struct CloudNotices: View {
@@ -648,36 +660,35 @@ struct CloudNotices: View {
       if let account = store.account {
         if account.billing?.notice == "past_due" {
           ADESettingsNotice(message: "A payment didn't go through, so your plan follows the free plan's limits until it's paid.", tone: .crit)
-        } else if account.outOfHours, cloudFreeGithubHoldLine(account) != nil {
-          // The GitHub rule holds the free credits, and the hero says why:
-          // never "out of credits" here. With no GitHub, its one action.
-          if account.freePlan?.github?.state == "no_github" {
-            ADESettingsNotice(
-              message: "Connect GitHub to start your \(CloudBalanceWords(account).free).",
-              tone: .neutral,
-              actionTitle: github.connecting ? "Connecting…" : "Connect GitHub"
-            ) {
-              Task { @MainActor in
-                await github.connect(forCloudLaunch: true)
-                if github.state.isConnected { await store.refresh() }
-              }
+        } else if account.outOfHours, cloudFreeGithubHoldLine(account) != nil,
+                  account.freePlan?.github?.state == "no_github" {
+          // The hero explains the GitHub hold. Keep just the action here.
+          Button(github.connecting ? "Connecting…" : "Connect GitHub") {
+            Task { @MainActor in
+              await github.connect(forCloudLaunch: true)
+              if github.state.isConnected { await store.refresh() }
             }
           }
-        } else if account.outOfHours {
-          ADESettingsNotice(message: CloudBalanceWords(account).outNotice(smallUsesBalance: cloudSmallTierUsingHours(account) != nil), tone: .warn)
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+          .disabled(github.connecting)
         }
         if account.atComputerLimit, let limit = account.computerLimit {
           // Every computer of the plan is taken: a new lane would be refused.
-          ADESettingsNotice(message: "\(CloudComputerLimit.headline(limit: limit)) A new lane needs a computer of its own.", tone: .neutral, actionTitle: "Make room") {
-            CloudLaneActions.shared.showComputerLimit(CloudComputerLimit(
-              message: CloudComputerLimit.headline(limit: limit),
-              planId: account.currentPlanId,
-              limit: limit,
-              total: account.computers?.total,
-              lanes: [],
-              nextPlan: account.computers?.nextPlan
-            ))
-          }
+          ADESettingsNotice(
+            message: "\(CloudComputerLimit.headline(limit: limit)) A new lane needs a computer of its own.",
+            tone: .neutral,
+            actionTitle: "Make room",
+            action: {
+              CloudLaneActions.shared.showComputerLimit(CloudComputerLimit(
+                message: CloudComputerLimit.headline(limit: limit),
+                planId: account.currentPlanId,
+                limit: limit,
+                total: account.computers?.total,
+                lanes: [],
+                nextPlan: account.computers?.nextPlan
+              ))
+            }
+          )
         }
         if let cleanup = account.planCleanup, let message = cloudPlanCleanupMessage(cleanup) {
           ADESettingsNotice(message: message, tone: .warn)
@@ -808,27 +819,34 @@ struct CloudLanesCard: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   private var hint: String? {
-    guard let computers = store.account?.computers else { return nil }
-    return "\(computers.total) \(computers.total == 1 ? "computer" : "computers") · \(computers.awake) awake"
+    guard let account = store.account, let computers = account.computers else { return nil }
+    let capacity = account.computerLimit.map { "\(computers.total) of \($0) computers" }
+      ?? "\(computers.total) \(computers.total == 1 ? "computer" : "computers")"
+    return "\(capacity) · \(computers.awake) awake"
   }
 
   var body: some View {
     // An unread list is not an empty one: the server's sentence, no count.
     let unread = store.machines.isEmpty ? store.instancesError : nil
-    ADEKitCard(title: "Lanes and computers", symbol: "desktopcomputer", count: unread == nil ? "\(store.machines.count)" : nil, hint: unread == nil ? hint : nil, flush: true) {
+    let capacity = unread == nil ? hint : nil
+    let count = unread == nil && capacity == nil ? "\(store.machines.count)" : nil
+    ADEKitCard(title: "Lanes and computers", symbol: "desktopcomputer", count: count, hint: capacity, flush: true) {
       if let unread {
-        ADESettingsNotice(message: unread, tone: .warn, actionTitle: "Try again") {
+        ADESettingsNotice(message: unread, tone: .warn, actionTitle: "Try again", action: {
           Task { await store.reload() }
-        }
+        })
         .padding(.horizontal, ADEKit.inset)
         .padding(.bottom, ADEKit.inset)
         // Every branch keeps the block: it shows nothing when empty, and its pull and first-look reads live in it.
         keptLanes
       } else if store.machines.isEmpty, cloudStore.lanesWithoutComputer.isEmpty, cloudStore.lanesWithoutComputerUnread {
         // The kept lanes couldn't be read: an empty list says nothing.
-        ADESettingsNotice(message: "\(Brand.name) couldn't read your cloud lanes without a computer.", tone: .warn, actionTitle: "Try again") {
-          Task { await cloudStore.refreshLanesWithoutComputer(using: store.syncService, force: true) }
-        }
+        ADESettingsNotice(
+          message: "\(Brand.name) couldn't read your cloud lanes without a computer.",
+          tone: .warn,
+          actionTitle: "Try again",
+          action: { Task { await cloudStore.refreshLanesWithoutComputer(using: store.syncService, force: true) } }
+        )
         .padding(.horizontal, ADEKit.inset)
         .padding(.bottom, ADEKit.inset)
         keptLanes
@@ -1209,10 +1227,9 @@ struct CloudInviteCard: View {
             })
           }
         }
-        HStack(spacing: 8) {
-          stat("Friends joined", "\(referral.friendsJoined)")
-          stat("\(words.title) from invites", words.number(referral.hoursEarnedMilli))
-          stat("Rewards left", "\(referral.rewardsLeft) of \(referral.rewardLimit)")
+        ViewThatFits(in: .horizontal) {
+          HStack(alignment: .top, spacing: 8) { stats(inRow: true) }
+          VStack(alignment: .leading, spacing: 8) { stats(inRow: false) }
         }
         if referral.offersCodeBox {
           VStack(alignment: .leading, spacing: 6) {
@@ -1239,19 +1256,24 @@ struct CloudInviteCard: View {
     }
   }
 
-  private func stat(_ label: String, _ value: String) -> some View {
+  @ViewBuilder
+  private func stats(inRow: Bool) -> some View {
+    stat("Friends joined", "\(referral.friendsJoined)", inRow: inRow)
+    stat("\(words.title) from invites", words.number(referral.hoursEarnedMilli), inRow: inRow)
+    stat("Rewards left", "\(referral.rewardsLeft) of \(referral.rewardLimit)", inRow: inRow)
+  }
+
+  private func stat(_ label: String, _ value: String, inRow: Bool) -> some View {
     VStack(alignment: .leading, spacing: 3) {
       Text(label)
-        .font(.system(size: 11.5))
+        .font(.caption)
         .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(2)
-        .fixedSize(horizontal: false, vertical: true)
       Text(value)
-        .font(.system(size: 16, weight: .medium, design: .monospaced))
+        .font(.system(.body, design: .monospaced, weight: .medium))
         .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
     }
+    // Measure full labels in the row. The stacked version can wrap at any text size.
+    .fixedSize(horizontal: inRow, vertical: true)
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(ADEKit.track.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1274,7 +1296,8 @@ struct CloudInviteCodeBox: View {
   @State private var error: String?
   @State private var accepted: String?
 
-  private var canWrite: Bool { syncService.canInvokeRemoteAction("cloud.write") }
+  /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
+  private var canWrite: Bool { AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -1309,6 +1332,19 @@ struct CloudInviteCodeBox: View {
         }
       }
     }
+    // An invite link opened signed in (`daex://invite/<CODE>`) fills the box, also one opened while it shows.
+    .onAppear { takeOpenedInvite() }
+    .onChange(of: syncService.openedInviteCode) { _, _ in takeOpenedInvite() }
+    // A link opened while a code was being checked waits for the check to end.
+    .onChange(of: busy) { _, isBusy in if !isBusy { takeOpenedInvite() } }
+  }
+
+  /// Moves an opened invite link's code into the box; Add invite enters it.
+  private func takeOpenedInvite() {
+    // After an added invite, a second one waits for a later visit, which says why it can't be added.
+    guard !busy, accepted == nil, let opened = syncService.openedInviteCode else { return }
+    code = opened
+    syncService.openedInviteCode = nil
   }
 
   private func submit() async {
@@ -1321,9 +1357,11 @@ struct CloudInviteCodeBox: View {
     if outcome.ok {
       ADEHaptics.success()
       let reward = words.number(outcome.referral?.rewardMilli ?? rewardMilli)
-      accepted = outcome.rewarded == true
-        ? "You both got \(reward) \(words.freeCloud). They never expire."
-        : "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      switch outcome.rewardState {
+      case "rewarded": accepted = "You both got \(reward) \(words.freeCloud). They never expire."
+      case "refused": accepted = "Invite added. It can't give credits on this account."
+      default: accepted = "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      }
       onDone(outcome.referral)
     } else {
       ADEHaptics.error()
@@ -1334,6 +1372,27 @@ struct CloudInviteCodeBox: View {
 
 // MARK: Agents
 
+struct CloudReadingRow: View {
+  let title: String
+  var showsChevron = false
+
+  var body: some View {
+    HStack(spacing: 9) {
+      ProgressView().controlSize(.mini).accessibilityHidden(true)
+      Text(title)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+      if showsChevron { ADESettingsChevron() }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .frame(minHeight: 46)
+    .accessibilityElement(children: .combine)
+  }
+}
+
 struct CloudAgentsCard: View {
   @ObservedObject var store: CloudPaneStore
 
@@ -1342,11 +1401,15 @@ struct CloudAgentsCard: View {
       NavigationLink {
         CloudLimitsScreen(store: store)
       } label: {
-        ADESettingsRow(
-          title: store.limits.map(cloudLimitsPresetName) ?? "…",
-          hint: store.limits.map { cloudLimitsSummary($0, words: CloudBalanceWords(store.account)) } ?? store.limitsError ?? "Reading…"
-        ) {
-          ADESettingsChevron()
+        if let limits = store.limits {
+          ADESettingsRow(
+            title: cloudLimitsPresetName(limits),
+            hint: cloudLimitsSummary(limits, words: CloudBalanceWords(store.account))
+          ) { ADESettingsChevron() }
+        } else if let error = store.limitsError {
+          ADESettingsRow(title: "Agent limits", hint: error) { ADESettingsChevron() }
+        } else {
+          CloudReadingRow(title: "Reading agent limits…", showsChevron: true)
         }
       }
       .buttonStyle(ADEKitRowButtonStyle())
@@ -1356,74 +1419,103 @@ struct CloudAgentsCard: View {
 
 // MARK: Loading
 
-/// The page before anything is known: the credits card, the Ads card and a
-/// few computer rows in their real places and sizes, so nothing jumps when
-/// the account arrives. Still: no animation, no timer.
+/// Match the dashboard's columns. The sky stays still while the shared
+/// skeleton bars follow Reduce Motion and the scene's active state.
 struct CloudPageSkeleton: View {
+  var wide = false
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      // The credits card: its dusk sky, the label, the big number and the bar.
-      VStack(alignment: .leading, spacing: 14) {
-        HStack(spacing: 8) {
-          CloudLogo(size: 18, glow: false)
-          bar(width: 120, height: 12, on: true)
-          Spacer()
-          bar(width: 72, height: 10, on: true)
-        }
-        bar(width: 130, height: 10, on: true)
-        bar(width: 170, height: 34, on: true)
-        Capsule().fill(Color.white.opacity(0.12)).frame(height: 8)
-        HStack(spacing: 24) {
-          ForEach(0..<3, id: \.self) { _ in
-            VStack(alignment: .leading, spacing: 6) {
-              bar(width: 56, height: 9, on: true)
-              bar(width: 44, height: 13, on: true)
-            }
+    let columns = wide
+      ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+      : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+    columns {
+      VStack(alignment: .leading, spacing: 16) {
+        credits
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(spacing: 10) {
+            ADESkeletonView(width: 28, height: 28, cornerRadius: 7)
+            ADESkeletonView(height: 13).frame(maxWidth: 86)
+            Spacer()
+            ADESkeletonView(width: 52, height: 28, cornerRadius: 14)
           }
+          ADESkeletonView(height: 13)
+          ADESkeletonView(height: 10)
+          ADESkeletonView(height: 10).frame(maxWidth: 180)
         }
-        bar(width: 230, height: 10, on: true)
+        .adeKitCard()
       }
-      .padding(16)
-      .padding(.bottom, 6)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background { CloudSky() }
-      .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-      .environment(\.colorScheme, .dark)
-      // The Ads card and the computers: rows where they will be.
-      card(rows: 1, tall: true)
-      card(rows: 3, tall: false)
+      computers
     }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Reading \(Brand.cloudName)")
   }
 
-  private func bar(width: CGFloat, height: CGFloat, on sky: Bool) -> some View {
-    RoundedRectangle(cornerRadius: height / 2, style: .continuous)
-      .fill(sky ? Color.white.opacity(0.16) : ADEKit.track)
-      .frame(width: width, height: height)
+  private var credits: some View {
+    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+    return VStack(alignment: .leading, spacing: 16) {
+      HStack(spacing: 8) {
+        CloudLogo(size: 18, glow: false)
+        ADESkeletonView(height: 14).frame(maxWidth: 120)
+        Spacer()
+        ADESkeletonView(width: 64, height: 10)
+      }
+      ADESkeletonView(height: 10).frame(maxWidth: 130)
+      ADESkeletonView(height: 38).frame(maxWidth: 162)
+      ADESkeletonView(height: 8)
+      HStack(spacing: 18) {
+        ForEach(0..<3, id: \.self) { _ in
+          VStack(alignment: .leading, spacing: 6) {
+            ADESkeletonView(height: 9).frame(maxWidth: 60)
+            ADESkeletonView(height: 14).frame(maxWidth: 44)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+      ADESkeletonView(height: 10).frame(maxWidth: 212)
+    }
+    .padding(16)
+    .padding(.bottom, 34)
+    .background { CloudSky(moon: false) }
+    .clipShape(shape)
+    .overlay(shape.strokeBorder(CloudBrandColor.violetLight.opacity(0.18), lineWidth: 0.75))
+    .environment(\.colorScheme, .dark)
   }
 
-  private func card(rows: Int, tall: Bool) -> some View {
+  private var computers: some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack(spacing: 10) {
-        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(ADEKit.track).frame(width: 28, height: 28)
-        bar(width: 110, height: 12, on: false)
-        Spacer()
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 12)
-      ForEach(0..<rows, id: \.self) { index in
-        if index > 0 || !tall { ADESettingsHairline() }
-        VStack(alignment: .leading, spacing: 7) {
-          bar(width: tall ? 250 : 150, height: 11, on: false)
-          bar(width: tall ? 210 : 110, height: 9, on: false)
-          if tall { bar(width: 230, height: 9, on: false) }
+      ADESkeletonView(height: 13).frame(maxWidth: 144).padding(ADEKit.inset)
+      ForEach(0..<3, id: \.self) { _ in
+        ADESettingsHairline()
+        HStack(spacing: 12) {
+          ADESkeletonView(width: 28, height: 28, cornerRadius: 7)
+          VStack(alignment: .leading, spacing: 6) {
+            ADESkeletonView(height: 12).frame(maxWidth: 128)
+            ADESkeletonView(height: 10).frame(maxWidth: 88)
+          }
+          Spacer()
+          ADESkeletonView(width: 48, height: 10)
         }
         .padding(.horizontal, ADEKit.inset)
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 13)
       }
     }
     .adeKitCard(padding: nil)
+  }
+}
+
+extension ADEToastMessage {
+  /// The toast for the invite entered right after sign-in (`SyncService.signInInviteOutcome`).
+  static func inviteAtSignIn(_ outcome: CloudPhoneInviteOutcome) -> ADEToastMessage {
+    guard outcome.ok else {
+      return ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
+    }
+    switch outcome.rewardState {
+    case "rewarded":
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both got free \(Brand.cloudName) credits.")
+    case "refused":
+      return ADEToastMessage(text: "Your invite is added", kind: .info, detail: "It can't give credits on this account.")
+    default:
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there.")
+    }
   }
 }

@@ -264,14 +264,18 @@ function SwitchAccountButton({ onClick, open }: { onClick: () => void; open?: bo
   );
 }
 
-/** Antigravity asks which kind of account first, so its sign-in opens under the button. */
+/** Antigravity asks which kind of account first, so its sign-in opens cleanly below the strip. */
 function AntigravitySwitch({ ctx }: { ctx: ProvidersViewContext }) {
   const [open, setOpen] = useState(false);
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
+    <>
       <SwitchAccountButton open={open} onClick={() => setOpen((value) => !value)} />
-      {open ? <AntigravitySignIn ctx={ctx} /> : null}
-    </div>
+      {open ? (
+        <div className="ade-pv-signin-drawer">
+          <AntigravitySignIn ctx={ctx} />
+        </div>
+      ) : null}
+    </>
   );
 }
 

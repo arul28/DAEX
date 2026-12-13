@@ -31,7 +31,16 @@ import type {
   AppleDeviceListArgs,
   AppleRunTestsArgs,
   AppleRunTestsResult,
+  AppleLocalReleaseArgs,
+  AppleLocalReleaseResult,
+  AppleExpoPreviewArgs,
+  AppleExpoPreviewStopArgs,
   AppleInstallAppArgs,
+  AppleExpoPreviewStatusArgs,
+  AppleExpoSendToPhoneResult,
+  AppleExpoPreviewServer,
+  AppleExpoSkillsArgs,
+  AppleScaffoldStarterArgs,
   AppleInstallAppResult,
   AppleWindowLayoutArgs,
   AppleWindowLayoutResult,
@@ -154,6 +163,8 @@ import {
   APPLE_NAMED_KEY_USAGES,
   appleKeyUsage,
   isAdeOwnedLaneDevice,
+  expoPreviewId,
+  newestExpoServer,
   APPLE_LONG_PRESS_DEFAULT_MS,
   APPLE_LONG_PRESS_MAX_MS,
   APPLE_LONG_PRESS_MIN_MS,
@@ -188,6 +199,20 @@ import { readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { appleAppOnDevice, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import { runXcodebuildTests } from "./appleTestRun";
+import { createExpoPreviewService, resolveExpoAppDir, type ExpoPreviewService } from "../expo/expoPreviewService";
+import { phoneSendReady, phoneSendRefusal, type PhonePreviewFacts } from "../expo/expoPhoneSend";
+import { runAppleLocalRelease } from "../apple/appleLocalRelease";
+import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
+import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
+import {
+  discoverPhysicalDevices,
+  runOnPhysicalDevice as runPhysicalDeviceFastPath,
+} from "../apple/applePhysicalDevice";
+import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
+import type { AppDropVaultStore } from "../apple/appDropShareProvider";
+import { createAppDropShareService } from "../apple/appDropShareService";
+import { scaffoldStarterForAgent } from "../projects/templates/scaffoldProjectTemplate";
 import { generateXcodeGenProjects, type XcodeGenOptions } from "./xcodeGenProjects";
 import type { LaneDeviceStore } from "./laneDeviceRows";
 import {
@@ -401,7 +426,7 @@ function describeClaimAge(claimedAt: string | null | undefined): string | null {
  *
  * These messages are read by the drawer, the daemon action log, the iOS app,
  * and the CLI, and only the CLI knows the reader is at a terminal — so the
- * "now run `ade ios-sim ...`" half lives in `iosSimulatorErrorHint` in
+ * "now run `daex ios-sim ...`" half lives in `iosSimulatorErrorHint` in
  * apps/ade-cli/src/cli.ts, keyed off the code. Embedding a command here made
  * every other surface print a shell line its user could not run.
  */
@@ -430,14 +455,14 @@ export class IosSimulatorOwnedBySessionError extends Error {
  *
  * The message names the device and the one way on, because it reaches agents
  * as text: an agent that called `stream-start` without meaning to boot reads
- * it and runs `ade apple start`.
+ * it and runs `daex apple start`.
  */
 export class AppleDeviceOffError extends Error {
   readonly code: typeof APPLE_DEVICE_OFF_CODE = APPLE_DEVICE_OFF_CODE;
   readonly udid: string;
 
   constructor(device: { udid: string; name: string }) {
-    super(`${APPLE_DEVICE_OFF_CODE}: ${device.name} is off. Watching a device never boots it; start it with \`ade apple start\` or the pane's Start button.`);
+    super(`${APPLE_DEVICE_OFF_CODE}: ${device.name} is off. Watching a device never boots it; start it with \`daex apple start\` or the pane's Start button.`);
     this.name = "AppleDeviceOffError";
     this.udid = device.udid;
   }
@@ -463,6 +488,39 @@ export class IosSimulatorTargetRootMismatchError extends Error {
   }
 }
 
+/** What the relay and the phone are told about a published Expo preview (no secrets). */
+function phonePreviewFacts(
+  compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null,
+  projectDir: string | null,
+  sdkMajor: number | null,
+) {
+  // The offline fallback can be an expired SDK. Only a current comparison
+  // or a known native build requirement should disable the phone link.
+  const verified = compat !== null && (compat.likelyNeedsDevBuild || (!compat.offline && compat.projectSdk != null && compat.appStoreSdk != null));
+  return {
+    projectName: projectDir ? path.basename(projectDir) : null,
+    sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
+    compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
+    mismatchReason: verified && !compat.compatible ? compat.reason : null,
+  };
+}
+
+/**
+ * A published phone preview, as any caller's result says it: ready, and
+ * whether App Store Expo Go can open it. The link carries its own bearer token
+ * and only DAEX Mobile's controller-only `apple.previewLink` returns it.
+ */
+function withPhoneLinks(facts: ReturnType<typeof phonePreviewFacts>) {
+  const phonePreview = {
+    ready: true as const,
+    ...facts,
+    openOn: `${BRAND.NAME} on your iPhone: open this lane's mobile tools and tap Open on this iPhone. The link stops working after 4 hours or when the preview stops.`,
+  };
+  // No caller gets the link: automations and terminals pass no agent marker,
+  // and their results land in run history. DAEX Mobile fetches it itself.
+  return { phonePreview };
+}
+
 /**
  * A lane was named but no worktree resolved for it. Falling back to the primary
  * checkout builds and screenshots code the lane agent never wrote, and every
@@ -473,7 +531,9 @@ export class IosSimulatorLaneUnresolvedError extends Error {
   readonly laneId: string;
 
   constructor(laneId: string) {
-    super(`${IOS_SIMULATOR_LANE_NOT_RESOLVED_CODE}: no worktree resolved for lane ${laneId}, so there is no build root to use. Pass an explicit --project-root for the checkout you want.`);
+    super(`${IOS_SIMULATOR_LANE_NOT_RESOLVED_CODE}: no worktree resolved for lane ${laneId}, so there is no build root or device to use. `
+      + `Check the lane id with \`${BRAND.CLI} lanes list --text\`, run from that lane's worktree with no --lane, `
+      + "or pass --project-root <folder> to build that folder instead.");
     this.name = "IosSimulatorLaneUnresolvedError";
     this.laneId = laneId;
   }
@@ -558,12 +618,66 @@ type CreateIosSimulatorServiceArgs = {
    * service built for one call does not.
    */
   backgroundMaintenance?: boolean | null;
+  /** Read this computer's bound multi-team App Store Connect key for local/peer Mac releases. */
+  readAppStoreConnectCredential?: (options: {
+    teamSelector: string | null;
+    projectKeys: readonly string[];
+  }) => AppStoreConnectCredentialHere | Promise<AppStoreConnectCredentialHere>;
+  /** Encrypted vault adapter for persisting AppDrop `manageKey` per project/lane. */
+  appDropVault?: AppDropVaultStore | null;
+  /**
+   * This computer's encrypted credential store, for a manage key the account
+   * vault cannot take (signed out, `--no-sync`, refused). Keys are scoped to the
+   * signed-in account here, so another account on this computer never reuses them.
+   */
+  appDropDeviceVault?: AppDropVaultStore | null;
+  /** Returns the currently signed-in account ID so async AppDrop shares never save across an account switch. */
+  getAppDropAccountId?: () => string | null;
+  /** Cloud unsigned ARM64 `.ipa` builder (used on Windows/Linux or `--cloud`). */
+  cloudUnsignedIpa?: ((args: {
+    root: string;
+    laneId?: string | null;
+    path?: string | null;
+    scheme?: string | null;
+    configuration?: string | null;
+    clean?: boolean;
+    xcode?: string | null;
+    outPath?: string | null;
+    chatSessionId?: string | null;
+  }) => ReturnType<CloudUnsignedIpaFn>) | null;
+  /** Ephemeral Expo Metro preview tunnel + AppDrop lane share publisher for DAEX Mobile. */
+  expoTunnelBridge?: {
+    openTunnel(args: {
+      laneId: string;
+      port: number;
+      metroPid?: number | null;
+      sdkMajor?: number | null;
+      projectName?: string | null;
+      compatibleWithAppStoreExpoGo?: boolean | null;
+      mismatchReason?: string | null;
+    }): { url: string; expUrl: string; token: string } | null;
+    closeLane(laneId: string): boolean;
+    closeLaneIfPid?(laneId: string, pid: number): boolean;
+    /** The Metro the lane's live link serves, without the link. */
+    getLaneTunnelTarget?(laneId: string): { port: number; metroPid: number | null } | null;
+    closeAll?(): void;
+    setLaneAppDropShare(laneId: string, share: { shareUrl: string; dropId: string; appName: string | null; version: string | null; updatedAt: string }): void;
+    clearLaneAppDropShare?(laneId: string): void;
+  } | null;
 };
 
 type RootScope = {
   projectRoot?: string | null;
   laneId?: string | null;
 };
+
+/** A planner can send a peer an app directory relative to its work copy.
+ * Keep ordinary --project Xcode paths on the existing container path. */
+function nativeAppFolder(root: string, projectPath?: string | null): string | null {
+  const folder = projectPath?.trim();
+  if (!folder?.endsWith("/") || /\.(?:xcodeproj|xcworkspace)\/+$/i.test(folder)) return null;
+  return appleWorkspacePath(root, folder);
+}
 
 type ResolvedLaunchTarget = {
   target: IosSimulatorLaunchTarget;
@@ -980,6 +1094,18 @@ const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
   };
 };
 
+/** A path's real form when it exists, else the path as given. */
+function realpathOrSelf(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+/** Marks the root `agentExpoPreviewRoot` checked; a symbol, so no wire call can claim it. */
+const AGENT_CHECKED_PROJECT_ROOT: unique symbol = Symbol("agentCheckedProjectRoot");
+
 let run: RunCommand = defaultRunCommand;
 let spawnProcess: SpawnProcess = spawn;
 // Machine-wide and off the event loop once answered: every project's service
@@ -1023,7 +1149,7 @@ export function __testSetIosSimulatorProcessHooks(hooks: {
 
 /**
  * Simulator.app opens for a launch only when the caller asks for it by name
- * (`keepSimulatorInBackground: false`: `ade apple launch --foreground`).
+ * (`keepSimulatorInBackground: false`: `daex apple launch --foreground`).
  * Once it runs, every booted simulator gets a window, so a caller that said
  * nothing (an MCP bot's raw action call, the pane's Launch) stays inside ADE:
  * a headless boot and ADE's own stream.
@@ -1263,6 +1389,27 @@ async function readPlistValue(plistPath: string, key: string): Promise<string | 
   } catch {
     return null;
   }
+}
+
+/**
+ * The device's copy of `bundleId` is the same build as `appBundle`: same
+ * version and build number. Any failure to read either answers no, so the
+ * caller installs.
+ */
+async function installedAppMatchesBundle(udid: string, bundleId: string, appBundle: string, logger: Logger): Promise<boolean> {
+  let container: string;
+  try {
+    container = (await run("xcrun", ["simctl", "get_app_container", udid, bundleId, "app"], { timeoutMs: 30_000 })).stdout.trim();
+  } catch (error) {
+    // Usually "not installed"; either way the caller installs.
+    logger.debug("ios_simulator.installed_build_unreadable", { udid, bundleId, error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+  if (!container) return false;
+  const keys = ["CFBundleShortVersionString", "CFBundleVersion"];
+  const read = (bundle: string) => Promise.all(keys.map((key) => readPlistValue(path.join(bundle, "Info.plist"), key)));
+  const [installed, candidate] = await Promise.all([read(container), read(appBundle)]);
+  return installed.every((value, index) => value !== null && value === candidate[index]);
 }
 
 function targetId(parts: Array<string | null | undefined>): string {
@@ -2604,6 +2751,26 @@ function recoverStaleLaunchTarget(
 }
 
 /**
+ * `--target MyApp`: a scheme, product or target name instead of an id, when
+ * exactly one buildable target under the root answers to it.
+ */
+function launchTargetByName(
+  name: string,
+  targets: IosSimulatorLaunchTarget[],
+  projectRoot: string,
+): IosSimulatorLaunchTarget | null {
+  const wanted = name.trim().toLowerCase();
+  if (!wanted) return null;
+  const matches = targets.filter((candidate) => (
+    targetPathWithinRoot(projectRoot, candidate)
+    && [candidate.scheme, candidate.productName, candidate.name].some((value) => value?.trim().toLowerCase() === wanted)
+  ));
+  // Buildable targets only: an installed app of the same name would run old code.
+  const buildable = matches.filter((candidate) => candidate.kind === "project");
+  return buildable.length === 1 ? buildable[0]! : null;
+}
+
+/**
  * Target ids are stable across roots by design (project ids carry a relative
  * path), so a drawer id from another checkout looks valid here. Reject the two
  * shapes that provably point outside the resolved root before any build runs.
@@ -2638,8 +2805,8 @@ function deviceStartNote(device: AppleLaneDevice, action: AppleDeviceStartDevice
 
 /** What an agent hears when its lane has no device and the action needs one. */
 const AGENT_NO_LANE_DEVICE_MESSAGE =
-  "This lane has no Apple device yet. Run `ade apple start` to give it its own (it makes a new device and boots it), "
-  + "or `ade apple device-create`.";
+  "This lane has no Apple device yet. Run `daex apple start` to give it its own (it makes a new device and boots it), "
+  + "or `daex apple device-create`.";
 
 /**
  * Actions that drive or read a device: for an agent they run on the lane's own
@@ -2653,11 +2820,11 @@ const AGENT_DEVICE_DRIVING_ACTIONS = [
   "clearLocation", "setPermission", "sendPushNotification", "openUrl", "relaunchApp", "terminateApp",
   "uninstallApp", "setStatusBar", "clearStatusBar", "getAppState", "getForegroundApp", "startEventLog",
   "findElement", "tapElement", "fillElement", "waitForElement", "assertVisible", "captureProofBundle",
-  "runTests", "installApp", "windowLayout",
+  "runTests", "installApp", "windowLayout", "expoPreview",
 ] as const;
 
 /** Driving actions that give a lane with no device its own device first, instead of refusing. */
-const AGENT_DEVICE_CREATING_ACTIONS = new Set<string>(["launch", "openDevice", "runTests", "installApp"]);
+const AGENT_DEVICE_CREATING_ACTIONS = new Set<string>(["launch", "openDevice", "runTests", "installApp", "expoPreview"]);
 
 /**
  * Actions that may name a device but need none: an agent's explicit udid must
@@ -2676,7 +2843,7 @@ const AGENT_DEVICE_CHECKED_ACTIONS = [
 const AGENT_EXTRA_DEVICE_REFUSED_ACTIONS = new Set<string>([
   "launch", "runTests", "startStream", "stopStream", "closeDevice", "deviceStop",
   "recordStart", "startEventLog", "stopEventLog", "getEventLog", "selectPoint", "duoAppStoreScreenshots", "getInspectorSnapshot",
-  "frame",
+  "frame", "expoPreview",
 ]);
 
 /** A result an extra note can ride on: a plain object, not an array, a Buffer or a class instance. */
@@ -2689,7 +2856,7 @@ function isPlainResultObject(value: unknown): value is Record<string, unknown> {
 /** `installApp` met another xcodebuild in the lane's DerivedData (or a launch or test met an install). */
 const APPLE_BUILD_BUSY_CODE = "APPLE_BUILD_BUSY";
 
-/** The lane setting (`ade apple auto-record off`), in the project's KV. */
+/** The lane setting (`daex apple auto-record off`), in the project's KV. */
 function appleAutoRecordKey(laneKey: string): string {
   return `apple.autoRecord.lane.${laneKey}`;
 }
@@ -2711,7 +2878,7 @@ function extraIsNotLaneDeviceError(extra: Pick<AppleLaneDevice, "name" | "udid">
   return new AdeExpectedError(
     `${APPLE_DEVICE_IS_EXTRA_CODE}: ${extra.name} is one of this lane's extra devices, not its own device, so it `
     + "cannot stream, record or launch builds. To make it the lane's device (the old one stays installed), run: "
-    + `ade apple device-promote --device ${extra.udid}`,
+    + `daex apple device-promote --device ${extra.udid}`,
     "user",
   );
 }
@@ -2947,9 +3114,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     await (runtime ? serializeDeviceLifecycle(runtime, releaseDevice) : releaseDevice());
   };
   const offWorkCopyReleased = onRemoteWorkCopyReleased(args.projectRoot, (laneId) => {
+    bumpExpoTunnelGeneration(laneId);
+    bumpExpoLaneCleanupGeneration(laneId);
     void releaseWorkCopyDevice(laneId).catch((error: unknown) => {
       args.logger.warn("apple.work_copy_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
+    // A Metro serving the released copy would keep its port for a deleted folder.
+    void expoPreviewService?.stopForLane(laneId).catch((error: unknown) => {
+      args.logger.warn("apple.expo_stop_for_lane_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+    });
+    args.expoTunnelBridge?.closeLane(laneId);
+    ownedExpoTunnelLanes.delete(laneId);
   });
 
   const runtimeForKey = (key: string): LaneRuntime => {
@@ -3032,7 +3207,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /*
      * The lane the caller is STANDING IN, before any guess about what is busy.
      *
-     * `ade apple` sends the caller's workspace as `projectRoot` when it has no
+     * `daex apple` sends the caller's workspace as `projectRoot` when it has no
      * lane id to send — which is always, for an agent whose shell carries no
      * `ADE_LANE_ID`: a shared `opencode serve` cannot hold a per-chat
      * environment, so every OpenCode agent is in that position. The service
@@ -3501,7 +3676,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!extra) {
       throw new AdeExpectedError(
         `${APPLE_DEVICE_NOT_LANE_OWNED_CODE}: ${value} is neither this lane's device nor one of its extra devices, so there is no lease to take on it. `
-          + "Run ade apple device-list to see the lane's devices.",
+          + "Run daex apple device-list to see the lane's devices.",
         "user",
       );
     }
@@ -4073,6 +4248,117 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (explicit) return resolveProjectRoot(explicit);
     const laneRoot = await resolveLaneRoot(scope.laneId);
     return laneRoot ?? resolveProjectRoot(null);
+  };
+
+  const resolveAgentProjectRoot = async (scope: RootScope & { agentCaller?: boolean }): Promise<string> => {
+    if (!scope.agentCaller) return resolveScopedRoot(scope);
+    const workspace = await resolveScopedRoot({ laneId: scope.laneId });
+    return appleWorkspacePath(workspace, scope.projectRoot ?? ".");
+  };
+
+  /**
+   * A folder an agent named outside its lane's worktree: the one rule in
+   * `resolveAppleNamedFolder` (its own lane, or a standalone folder outside
+   * this project; never another lane, the primary checkout or another DAEX
+   * project). `write` also refuses a subfolder of an unrelated repository.
+   */
+  const resolveAgentNamedRoot = async (
+    requested: string,
+    laneId: string | null,
+    mode: "read" | "write" = "write",
+  ): Promise<{ path: string; insideLane: boolean; repoTop: string | null }> => resolveAppleNamedFolder({
+    requested,
+    // A lane with no worktree has nothing to be inside: the folder is judged on its own.
+    laneRoot: laneId ? await resolveLaneRoot(laneId).catch(() => null) : null,
+    projectRoot: args.projectRoot,
+    mode,
+    gitRead: async (cwd, gitArgs) => {
+      try {
+        const { stdout } = await run("git", ["-C", cwd, ...gitArgs], { timeoutMs: 5_000, env: APPLE_GIT_ENV });
+        const value = stdout.trim();
+        if (!value) return null;
+        const resolved = path.resolve(cwd, value);
+        try {
+          return fs.realpathSync.native(resolved);
+        } catch {
+          return resolved;
+        }
+      } catch (error) {
+        // "No repository" is an answer; any other failure means git could not be asked.
+        const detail = error && typeof error === "object"
+          ? `${String((error as { stderr?: unknown }).stderr ?? "")} ${error instanceof Error ? error.message : ""}`
+          : String(error);
+        return isNotAGitRepository(detail) ? null : undefined;
+      }
+    },
+  });
+
+  /**
+   * The root an agent's `expo preview --project-root <dir>` runs from.
+   *
+   * No root: the lane's worktree. A relative one: inside the lane's worktree.
+   * An absolute one from an agent on this computer (`localCaller`, set by the
+   * brain): its own lane, or a standalone app folder outside this project
+   * (`resolveAgentNamedRoot`, read mode), so a person's own `expo init` app
+   * previews on the lane's simulator. A chat on another computer or an outside
+   * AI app keeps the lane's worktree, as before: a path from its machine means
+   * nothing here, and it may not read this one's folders.
+   */
+  const agentExpoPreviewRoot = async (
+    callArgs: Record<string, unknown>,
+    laneId: string,
+  ): Promise<{ projectRoot: null; [AGENT_CHECKED_PROJECT_ROOT]?: string }> => {
+    const requested = typeof callArgs.projectRoot === "string" ? callArgs.projectRoot.trim() : "";
+    if (!requested) return { projectRoot: null };
+    // A chat on another computer or an outside AI app keeps the lane's worktree, as before.
+    if (path.isAbsolute(requested) && callArgs.localCaller !== true) return { projectRoot: null };
+    // Write mode: a preview syncs Expo's skills into the folder and may install packages there.
+    const root = await agentCheckedRoot(callArgs, laneId, "write");
+    if (!isPathInside(root, await resolveScopedRoot({ laneId }))) {
+      // The app folder the preview runs in (and may install into), checked
+      // too: an allowed folder can hold another project in a subfolder.
+      const appDir = await resolveExpoAppDir(root, typeof callArgs.path === "string" ? callArgs.path : null);
+      if (appDir !== root) await resolveAgentNamedRoot(appDir, laneId, "read");
+    }
+    return { projectRoot: null, [AGENT_CHECKED_PROJECT_ROOT]: root };
+  };
+
+  /**
+   * The root an agent's device action builds or reads from (`launch
+   * --project-root`, `test`, `expo preview`): a relative one inside the lane's
+   * worktree; an absolute one only from an agent on this computer
+   * (`localCaller`) and only where `resolveAgentNamedRoot` allows it. A build
+   * may name an app folder inside an unrelated repository (read mode: its
+   * cache is DAEX's own `.ade/cache`, as in a lane); a preview may not. Before
+   * this, `launch` and `test` built whatever folder an agent named, the
+   * primary checkout included.
+   */
+  const agentCheckedRoot = async (
+    callArgs: Record<string, unknown>,
+    laneId: string,
+    mode: "read" | "write" = "read",
+  ): Promise<string> => {
+    const requested = String(callArgs.projectRoot ?? "").trim();
+    // Before the first disk access below (`realpathOrSelf`).
+    if (isNetworkPath(requested)) throw new AdeExpectedError(appleNetworkPathRefusal(requested), "user");
+    const laneRoot = await resolveScopedRoot({ laneId });
+    if (!path.isAbsolute(requested)) return appleWorkspacePath(laneRoot, requested);
+    // The hot path: a shell with no chat sends its own worktree with every tap.
+    // Inside the lane and outside its `.ade` / `.daex` (where other lanes'
+    // worktrees nest) needs no git: it is the lane's own tree.
+    const realLane = realpathOrSelf(laneRoot);
+    const realRequested = realpathOrSelf(requested);
+    const below = path.relative(realLane, realRequested);
+    if (isPathInside(realRequested, realLane) && !below.split(path.sep).some((part) => part === ".ade" || part === ".daex")) {
+      return appleWorkspacePath(laneRoot, requested);
+    }
+    if (callArgs.localCaller !== true) {
+      throw new AdeExpectedError(
+        `${requested} is outside this lane, and a chat on another computer uses only its own lane here. Leave out --project-root.`,
+        "user",
+      );
+    }
+    return (await resolveAgentNamedRoot(requested, laneId, mode)).path;
   };
 
   /**
@@ -4700,9 +4986,39 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       .sort((a, b) => b.score - a.score)[0]?.window ?? windows[0] ?? null;
   };
 
+  /**
+   * The Xcode project previews render from: DAEX's own when this is the DAEX
+   * repository, else the app's first workspace or project within three
+   * folders of the root (a workspace beats a project). The setup steps named
+   * DAEX's `apps/ios/ADE.xcodeproj` for every app before.
+   */
   const previewWorkspaceOpenPath = (projectRoot: string): string => {
-    const projectPath = path.join(projectRoot, ADE_IOS_PROJECT);
-    return fs.existsSync(projectPath) ? projectPath : path.join(projectRoot, "apps", "ios");
+    const own = path.join(projectRoot, ADE_IOS_PROJECT);
+    if (fs.existsSync(own)) return own;
+    const skip = new Set(["node_modules", "Pods", "build", "DerivedData", ".git", ".ade", ".daex", ".build"]);
+    let level = [projectRoot];
+    for (let depth = 0; depth <= 3 && level.length; depth += 1) {
+      const next: string[] = [];
+      let project: string | null = null;
+      for (const dir of level) {
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+          if (!entry.isDirectory()) continue;
+          const full = path.join(dir, entry.name);
+          if (entry.name.endsWith(".xcworkspace")) return full;
+          if (entry.name.endsWith(".xcodeproj")) project ??= full;
+          else if (!skip.has(entry.name) && !entry.name.startsWith(".")) next.push(full);
+        }
+      }
+      if (project) return project;
+      level = next;
+    }
+    return projectRoot;
   };
 
   const getPreviewCapability = async (previewArgs: IosSimulatorListPreviewsArgs = {}): Promise<IosSimulatorPreviewCapability> => {
@@ -4726,10 +5042,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (process.platform !== "darwin") setupSteps.push("Use macOS for Xcode Preview rendering.");
     if (!xcodeVersion) setupSteps.push("Install Xcode 26.3 or newer.");
     if (!mcpbridgeAvailable) setupSteps.push("Install or select an Xcode that provides `xcrun mcpbridge`.");
-    if (!xcodeRunning) setupSteps.push("Open apps/ios/ADE.xcodeproj in Xcode before rendering previews.");
+    const projectLabel = path.relative(projectRoot, previewWorkspaceOpenPath(projectRoot)) || path.basename(projectRoot);
+    if (process.platform !== "darwin") {
+      setupSteps.push(`Or render it on a Mac: ${BRAND.CLI} apple preview-render --source <swift-file> --machine "<Mac>".`);
+    }
+    if (!xcodeRunning) setupSteps.push(`Open ${projectLabel} in Xcode before rendering previews.`);
     if (error) setupSteps.push("If Xcode shows an \"Allow\" prompt for ADE Preview Lab, click Allow and keep DAEX open until the retry finishes.");
     if (error) setupSteps.push("If no prompt appears, open Xcode > Settings > Intelligence and enable \"Allow external agents to use Xcode tools\" under Model Context Protocol.");
-    if (xcodeRunning && !error && !selectedWindow) setupSteps.push("Bring the Xcode window for apps/ios/ADE.xcodeproj forward, then retry.");
+    if (xcodeRunning && !error && !selectedWindow) setupSteps.push(`Bring the Xcode window for ${projectLabel} forward, then retry.`);
     return {
       platform: process.platform,
       supported: process.platform === "darwin" && Boolean(xcodeVersion) && mcpbridgeAvailable && xcodeRunning && Boolean(selectedWindow) && !error,
@@ -4996,7 +5316,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const previewDefinitionIndexInFile = Math.max(0, Math.round(Number(renderArgs.previewDefinitionIndexInFile ?? 0)));
     const rawSourceFilePath = typeof renderArgs.sourceFilePath === "string" ? renderArgs.sourceFilePath.trim() : "";
     if (!rawSourceFilePath) {
-      throw new Error("Xcode Preview rendering requires sourceFilePath. Run `ade ios-sim previews --source <swift-file> --text` to find a renderable preview, then pass that file to `ade ios-sim preview-render --source <swift-file>`.");
+      throw new Error("Xcode Preview rendering requires sourceFilePath. Run `daex ios-sim previews --source <swift-file> --text` to find a renderable preview, then pass that file to `daex ios-sim preview-render --source <swift-file>`.");
     }
     const resolvedSourceFile = resolveSwiftSourceFile(projectRoot, rawSourceFilePath);
     if (!resolvedSourceFile) {
@@ -5125,12 +5445,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       assertTargetIdWithinRoot(launchArgs.targetId, projectRoot);
       target = targets.find((candidate) => candidate.id === launchArgs.targetId) ?? null;
       target ??= recoverStaleLaunchTarget(launchArgs.targetId, targets, projectRoot);
+      target ??= launchTargetByName(launchArgs.targetId, targets, projectRoot);
       if (!target) {
         const decoded = decodeTargetId(launchArgs.targetId);
         if (decoded[0] === "project" && decoded[1]) {
           throw new IosSimulatorTargetRootMismatchError(`no Xcode project ${decoded[1]} exists under the build root ${projectRoot}.`);
         }
-        throw new Error(`Launch target ${launchArgs.targetId} was not found. Refresh launchable iOS apps and try again.`);
+        throw new AdeExpectedError(
+          `Launch target ${launchArgs.targetId} was not found. Pass a target id or a scheme name from \`daex apple apps\`.`,
+          "user",
+        );
       }
       if (!targetPathWithinRoot(projectRoot, target)) {
         throw new IosSimulatorTargetRootMismatchError(`launch target ${target.name} resolves outside the build root ${projectRoot}.`);
@@ -5405,7 +5729,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // The same cooperative single-owner rule `launch` and `shutdown` enforce.
     // Claim overwrites `runtime.activeSession.chatSessionId` outright, so without this
     // it was the cheapest eviction of all: a foreign chat ran
-    // `ade ios-sim claim --lane <anything>` (the CLI defaults the chat id to its
+    // `daex ios-sim claim --lane <anything>` (the CLI defaults the chat id to its
     // own $ADE_CHAT_SESSION_ID), became the owner, and a plain `shutdown` was
     // then accepted — no --force, no impersonation.
     //
@@ -5454,7 +5778,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (runtime.activeLaunchId) throw markExpected(new IosSimulatorLaunchInProgressError(runtime.activeLaunchId), "user");
     if (laneAppInstalls.has(runtime.key)) {
       throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`ade apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
+        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
         "user",
       );
     }
@@ -5488,7 +5812,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     });
     let currentStep: IosSimulatorLaunchStepId = "resolve-device";
     try {
-      const projectRoot = await resolveScopedRoot(launchArgs);
+      const scopeRoot = await resolveScopedRoot(launchArgs);
+      const folder = nativeAppFolder(scopeRoot, launchArgs.projectPath);
+      const projectRoot = folder ?? scopeRoot;
+      if (folder) launchArgs = { ...launchArgs, projectRoot, projectPath: null };
       // Validate before evicting: a force launch that cannot find its device or
       // target must not leave the user with no simulator session at all.
       let preflightDevice: IosSimulatorDevice | null = null;
@@ -5588,8 +5915,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       currentStep = "build-app";
       // Nothing is compiled on this path, so the app that runs can be older
       // than the caller's edits. Say so instead of reporting a clean build.
-      const usedInstalledBinary = !target.shouldBuild;
-      const staleBinaryDetail = "previously installed build — current code changes are not included";
+      // An app whose code comes from a dev server (Expo) runs the current code without a build.
+      const usedInstalledBinary = !target.shouldBuild && launchArgs.codeFromDevServer !== true;
+      const buildSkippedDetail = usedInstalledBinary
+        ? "previously installed build — current code changes are not included"
+        : "code from the dev server — current changes are included";
       // buildRoot rides every build-app step as data. The stepper UI used to
       // recover it by regexing "root <tail>" back out of this detail string,
       // which broke the moment the copy changed.
@@ -5597,7 +5927,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (target.shouldBuild) {
         emitLaunchProgress(launchId, "build-app", "running", `Building iOS app in ${abbreviatePathTail(projectRoot)}...`, target.target.detail, buildStepExtra);
       } else {
-        emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", staleBinaryDetail, buildStepExtra);
+        emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", buildSkippedDetail, buildStepExtra);
       }
       const appBundle = target.shouldBuild || target.shouldInstall
         ? await buildProjectApp(target, device, projectRoot, buildConfiguration, Boolean(launchArgs.configuration?.trim()))
@@ -5609,7 +5939,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         target.shouldBuild ? `${buildConfiguration} build complete.` : "Using a previously built app.",
         target.shouldBuild
           ? [relativeToRoot(projectRoot, appBundle ?? projectRoot), `root ${abbreviatePathTail(projectRoot)}`].join(" · ")
-          : staleBinaryDetail,
+          : buildSkippedDetail,
         buildStepExtra,
       );
 
@@ -5625,7 +5955,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw new Error(`Could not determine the bundle identifier for ${target.target.name}. Select a built app bundle or pass --bundle-id.`);
       }
       currentStep = "install-app";
-      if (target.shouldInstall) {
+      // `reuseInstalledBuild`: the device already has this exact build, so the
+      // install would change nothing (Expo Go, warm previews).
+      const sameBuildInstalled = target.shouldInstall && launchArgs.reuseInstalledBuild === true && appBundle
+        ? await installedAppMatchesBundle(device.udid, bundleId, appBundle, args.logger)
+        : false;
+      if (target.shouldInstall && !sameBuildInstalled) {
         emitLaunchProgress(launchId, "install-app", "running", "Installing app on simulator...", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
         if (!appBundle) {
           throw new Error(`Could not find ${target.target.name}.app after building. Try launching with build=true from the project root.`);
@@ -5635,7 +5970,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
         emitLaunchProgress(launchId, "install-app", "complete", "App installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       } else {
-        emitLaunchProgress(launchId, "install-app", "skipped", "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
+        emitLaunchProgress(launchId, "install-app", "skipped", sameBuildInstalled ? "This build is already installed." : "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       }
 
       const launchEnvironment = normalizeLaunchEnvironment(launchArgs.environment);
@@ -5711,6 +6046,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         usedInstalledBinary,
         capabilities: currentCapabilities(),
         ...(target.generatedXcodeProjects ? { generatedXcodeProjects: target.generatedXcodeProjects } : {}),
+        ...(sameBuildInstalled ? { installSkippedSameBuild: true } : {}),
       };
     } catch (error) {
       emitLaunchProgress(
@@ -5767,7 +6103,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const filePath = requestedOutPath
       ? path.resolve(root, requestedOutPath)
       : path.join(cacheDirectory, `shot-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
-    // `outPath` reaches here from an agent's tool call and from `ade ios-sim
+    // `outPath` reaches here from an agent's tool call and from `daex ios-sim
     // screenshot --out`, so an absolute path or a `../..` tail would otherwise
     // let a capture write anywhere the ADE process can — over a source file, a
     // dotfile, or another lane's worktree. Containment is checked after
@@ -5851,7 +6187,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * File a captured still in the proof drawer, and never fail the capture.
    *
    * Round 5 §S3: a recording has filed itself since round 3, but a screenshot
-   * had to be promoted by a second command — `ade apple proof`, which wraps
+   * had to be promoted by a second command — `daex apple proof`, which wraps
    * `screenshot` in an `ingest_computer_use_artifacts` step. Agents took the
    * still and skipped the promotion, and the rail's Screenshot button never
    * promoted anything at all: it wrote a PNG into a cache directory under the
@@ -5884,9 +6220,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      * The broker links an artifact to its owners and derives the lane from
      * them. With a chat owner only, a capture taken by the CLI — where there is
      * no chat session — arrived with an EMPTY owner list, so it belonged to
-     * nobody: `ade proof list` returned it under no scope, project-wide
+     * nobody: `daex proof list` returned it under no scope, project-wide
      * included, while `screenshot` still handed back a real artifact id. It
-     * looked filed and was unreachable. `ade proof attach` never had the bug
+     * looked filed and was unreachable. `daex proof attach` never had the bug
      * because it claims both owners.
      */
     const owners: Array<{ kind: "chat_session" | "lane"; id: string }> = [
@@ -6517,7 +6853,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(shutdownArgs);
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
-    // Without it, `ade apple shutdown` — a step in every chat's own
+    // Without it, `daex apple shutdown` — a step in every chat's own
     // instructions — silently evicted whichever other chat was mid-verify.
     //
     // Cooperative, not enforced: it separates callers that say who they are, so
@@ -7092,7 +7428,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     logger: args.logger,
   });
 
-  /** Lay out the front app's window on an iPad (`ade apple window`); see `appleWindowControl.ts`. */
+  /** Lay out the front app's window on an iPad (`daex apple window`); see `appleWindowControl.ts`. */
   const windowLayout = async (layoutArgs: AppleWindowLayoutArgs = {}): Promise<AppleWindowLayoutResult> => {
     assertDarwin();
     const runtime = resolveRuntime(layoutArgs);
@@ -7791,7 +8127,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         device.name,
         device.extra
           ? "the next --device command boots it again."
-          : "ade apple start boots it again.",
+          : "daex apple start boots it again.",
       ));
   };
 
@@ -7876,8 +8212,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         laneDevice = await laneDevices.ensure({ laneId });
       } else {
         throw new AdeExpectedError(
-          "This lane has no Apple device yet. Run `ade apple device-create` to give it its own, "
-            + "or `ade apple start --udid <udid>` to attach an installed simulator.",
+          "This lane has no Apple device yet. Run `daex apple device-create` to give it its own, "
+            + "or `daex apple start --udid <udid>` to attach an installed simulator.",
           "user",
         );
       }
@@ -8010,9 +8346,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       released: released.released,
       stillRegistered: Boolean(laneDevice),
       note: laneDevice && laneDevice.udid === udid
-        ? `${laneDevice.name} is ${poweredOff ? "powered off" : "off"} and stays registered on the Mac as this lane's device: the next ade apple start boots it again. `
+        ? `${laneDevice.name} is ${poweredOff ? "powered off" : "off"} and stays registered on the Mac as this lane's device: the next daex apple start boots it again. `
           + (isAdeOwnedLaneDevice(laneDevice.origin)
-            ? "It is deleted with the lane (or now: ade apple device-delete)."
+            ? "It is deleted with the lane (or now: daex apple device-delete)."
             : `It is an installed simulator ${BRAND.NAME} did not make, so the lane releases it when it ends; it is never deleted.`)
         : null,
     };
@@ -8069,7 +8405,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   /**
-   * The cleanup pass, now: the storage view's "Clean up" and `ade apple
+   * The cleanup pass, now: the storage view's "Clean up" and `daex apple
    * device-cleanup`. The same pass the background timer runs, plus (with
    * `powerOffIdle`) powering off every ADE device nothing is using.
    *
@@ -8121,6 +8457,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const stopForLane = async (laneId: string): Promise<void> => {
     const key = laneKey(laneId);
     if (!key) return;
+    // Invalidate any in-flight `expoTunnelStart` / `expoPreview` tunnel opens AND
+    // mark lane cleanup so a pending `startMetroOnly` cannot leave Metro or a tunnel
+    // running after archive/delete completes.
+    bumpExpoTunnelGeneration(key);
+    bumpExpoLaneCleanupGeneration(key);
+    args.expoTunnelBridge?.closeLane(key);
+    // Its AppDrop badge goes, and a share still building for it stops before uploading.
+    appDrop.onLaneRemoved(key);
+    ownedExpoTunnelLanes.delete(key);
+    await expoPreviewService?.stopForLane(key).catch((error: unknown) => {
+      args.logger.warn("apple.expo_stop_for_lane_failed", { laneId: key, error: error instanceof Error ? error.message : String(error) });
+    });
     const device = laneDevices.get(key);
     if (!device) return;
     await lifecycle.releaseLaneHold(device).catch((error: unknown) => {
@@ -8159,7 +8507,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (wanted && !extra && wanted !== laneDevice?.udid && wanted !== laneDevice?.name) {
       throw new AdeExpectedError(
         `${APPLE_DEVICE_NOT_LANE_OWNED_CODE}: ${wanted} is neither this lane's device nor one of its extra devices. `
-          + "Run ade apple device-list to see them; device-create --extra adds one.",
+          + "Run daex apple device-list to see them; device-create --extra adds one.",
         "user",
       );
     }
@@ -8200,7 +8548,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }, device.udid, projectRoot);
       if (target.target.kind === "installed") {
         throw new AdeExpectedError(
-          `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (ade apple apps lists them).`,
+          `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (daex apple apps lists them).`,
           "user",
         );
       }
@@ -8263,7 +8611,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * `xcodebuild test` on the lane's own device (`appleTestRun.ts` runs it).
    *
    * One run at a time in this ADE runtime (`APPLE_TEST_RUN_BUSY`): agents'
-   * `ade apple` calls all reach the brain, so that is one queue per Mac in
+   * `daex apple` calls all reach the brain, so that is one queue per Mac in
    * practice.
    */
   const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleRunTestsResult> => {
@@ -8280,7 +8628,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // same DerivedData, which broke package resolution for both.
     if (laneAppInstalls.has(runtime.key)) {
       throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`ade apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
+        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
         "user",
       );
     }
@@ -8306,7 +8654,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const target = targets.find((candidate) => candidate.id === testArgs.targetId)
         ?? recoverStaleLaunchTarget(testArgs.targetId, targets, projectRoot);
       if (!target?.projectPath || !target.scheme) {
-        throw new Error(`Launch target ${testArgs.targetId} was not found under ${projectRoot}. Run \`ade apple apps\` and pass one of its ids.`);
+        throw new Error(`Launch target ${testArgs.targetId} was not found under ${projectRoot}. Run \`daex apple apps\` and pass one of its ids.`);
       }
       ({ projectPath, scheme, bundleId } = target);
     } else if (testArgs.projectPath?.trim()) {
@@ -8338,7 +8686,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleRunTestsResult> => {
-    const projectRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
+    const projectRoot = folder ?? scopeRoot;
+    if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
@@ -8483,8 +8834,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       deleted: recordArgs.id,
       proofArtifactId,
       note: proofArtifactId
-        ? `Deleted recording ${recordArgs.id}. The proof record-stop filed from it stays: ade proof rm ${proofArtifactId} removes it.`
-        : `Deleted recording ${recordArgs.id}. Any proof record-stop filed from it stays in the proof drawer: ade proof list names it, ade proof rm <id> removes it.`,
+        ? `Deleted recording ${recordArgs.id}. The proof record-stop filed from it stays: daex proof rm ${proofArtifactId} removes it.`
+        : `Deleted recording ${recordArgs.id}. Any proof record-stop filed from it stays in the proof drawer: daex proof list names it, daex proof rm <id> removes it.`,
     };
   };
 
@@ -8635,11 +8986,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return await withMemoryNotice(actionArgs, mode, () => guardedCall(actionArgs, rest));
       };
       const guardedCall = async (actionArgs: Record<string, unknown>, rest: unknown[]): Promise<unknown> => {
-        const { agentCaller: _agent, ...callArgs } = actionArgs;
-        const runtime = resolveRuntime(callArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
+        const { agentCaller: _agent, ...rawCallArgs } = actionArgs;
+        const runtime = resolveRuntime(rawCallArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
         if (!runtime.key) {
-          throw new Error(`ios_simulator.${action} needs a lane: run ade from a lane worktree, or pass --lane <lane-id>.`);
+          throw new Error(`ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`);
         }
+        // `expoPreview` runs on the lane's device, from the lane's worktree or
+        // from a folder the agent named that `agentExpoPreviewRoot` allowed.
+        // It keeps the agent marker: its result leaves out the relay's bearer links for agents.
+        // Every other action builds or reads the root it names: the same rule,
+        // and the checked real path replaces what the agent sent.
+        const callArgs =
+          action === "expoPreview"
+            ? {
+                ...rawCallArgs,
+                laneId: runtime.key,
+                ...(await agentExpoPreviewRoot(rawCallArgs, runtime.key)),
+                agentCaller: true,
+              }
+            : typeof rawCallArgs.projectRoot === "string" && rawCallArgs.projectRoot.trim()
+              ? { ...rawCallArgs, projectRoot: await agentCheckedRoot(rawCallArgs, runtime.key) }
+              : rawCallArgs;
         const explicit = [callArgs.deviceUdid, callArgs.udid]
           .map((value) => (typeof value === "string" ? value.trim() : ""))
           .find(Boolean) ?? null;
@@ -8654,9 +9021,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
               + `recordings, app log and builds), not on the extra device ${extra.name}. On an extra, use screenshot, snapshot, tap, `
               + "rotate, relaunch and the other per-device commands with --device; delete it with device-delete --device <udid>. "
               + (action === "launch"
-                ? `To build and install the lane's app on ${extra.name} (and start it), run: ade apple install --device ${extra.udid} --launch. `
+                ? `To build and install the lane's app on ${extra.name} (and start it), run: daex apple install --device ${extra.udid} --launch. `
                 : "")
-              + `To make ${extra.name} the lane's device, run: ade apple device-promote --device ${extra.udid}`,
+              + `To make ${extra.name} the lane's device, run: daex apple device-promote --device ${extra.udid}`,
               "user",
             );
           }
@@ -8704,7 +9071,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /**
      * What the machine's low-memory pass left for this lane's devices
      * (`takeLaneMemoryNotices`), added to the answer as `deviceNotice`, which
-     * `ade apple` prints. A call that fails keeps the warning for the next one.
+     * `daex apple` prints. A call that fails keeps the warning for the next one.
      */
     const withMemoryNotice = async (
       actionArgs: Record<string, unknown>,
@@ -8766,7 +9133,124 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return guarded as T;
   };
 
-  return guardAgentDeviceActions({
+  /* ───────────────────────── Expo ───────────────────────── */
+
+  /** Lanes whose Expo relay link this project's service opened (closed on dispose, never another project's). */
+  const ownedExpoTunnelLanes = new Set<string>();
+  /** In-flight `expoSendToPhone` publishes, by lane and preview. */
+  const expoPhoneSends = new Map<string, Promise<AppleExpoSendToPhoneResult>>();
+  /** The last publish queued per lane: a lane publishes one preview at a time. */
+  const expoPhoneLaneTail = new Map<string, Promise<unknown>>();
+
+  /**
+   * Publishes one running preview for the person's phone. Checks Expo Go fit
+   * before and after (the tunnel's own check can be the conclusive one), keeps
+   * a live link for the same Metro, and gives up when a stop or a restart
+   * lands while it works. Never starts a Metro; never returns the link.
+   */
+  const publishPreviewToPhone = async (laneKey: string, server: AppleExpoPreviewServer): Promise<AppleExpoSendToPhoneResult> => {
+    const previewId = expoPreviewId(server);
+    const bridge = args.expoTunnelBridge;
+    if (!bridge) return phoneSendRefusal("unavailable", previewId);
+    const tunnelGen = expoTunnelGeneration(laneKey);
+    const compat = await checkExpoGoPhysicalCompatibility({
+      projectDir: server.projectDir,
+      forceNeedsDevBuild: server.supportsExpoGo === false,
+    }).catch(() => null);
+    const facts = phonePreviewFacts(compat, server.projectDir, null);
+    // Still the newest Metro of the lane, and no stop since: else this request is stale.
+    const current = (): boolean => {
+      if (expoTunnelGeneration(laneKey) !== tunnelGen) return false;
+      const newest = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);
+      return newest !== null && expoPreviewId(newest) === previewId;
+    };
+    if (!current()) return phoneSendRefusal("stopped", previewId, facts);
+    /** Takes down this Metro's link (only its own), when it must not stay on the phone. */
+    const closeLinkOf = (pid: number): void => {
+      if (bridge.closeLaneIfPid) bridge.closeLaneIfPid(laneKey, pid);
+      else if (bridge.getLaneTunnelTarget?.(laneKey)?.metroPid === pid) bridge.closeLane(laneKey);
+      if (!bridge.getLaneTunnelTarget?.(laneKey)) ownedExpoTunnelLanes.delete(laneKey);
+    };
+    if (facts.compatibleWithAppStoreExpoGo === false) {
+      // An earlier link to it (an agent's `--phone`) cannot open in Expo Go either.
+      closeLinkOf(server.pid);
+      return phoneSendRefusal("needs-dev-build", previewId, facts);
+    }
+    const live = bridge.getLaneTunnelTarget?.(laneKey) ?? null;
+    if (live && live.port === server.port && live.metroPid === server.pid && ownedExpoTunnelLanes.has(laneKey)) {
+      args.captureAnalytics?.("expo_sent_to_phone");
+      return phoneSendReady(previewId, facts);
+    }
+    let opened: { phonePreview?: PhonePreviewFacts };
+    try {
+      opened = await api.expoTunnelStart({ laneId: laneKey, port: server.port, metroPid: server.pid, requireRunning: true });
+    } catch (error) {
+      args.logger.warn("apple.expo_send_to_phone_failed", { laneId: laneKey, error: error instanceof Error ? error.message : String(error) });
+      // The relay's own wording names internals; the person gets one plain sentence.
+      return phoneSendRefusal(current() ? "unavailable" : "stopped", previewId, facts);
+    }
+    const finalFacts = opened.phonePreview ?? facts;
+    if (finalFacts.compatibleWithAppStoreExpoGo === false || !current()) {
+      // Published for a Metro that turned out unfit or stale: take it down again.
+      closeLinkOf(server.pid);
+      return finalFacts.compatibleWithAppStoreExpoGo === false
+        ? phoneSendRefusal("needs-dev-build", previewId, finalFacts)
+        : phoneSendRefusal("stopped", previewId, finalFacts);
+    }
+    args.captureAnalytics?.("expo_sent_to_phone");
+    return phoneSendReady(previewId, finalFacts);
+  };
+  /** `daex apple share`: the lane's AppDrop link (build, publish, dry run, revoke, crashes). */
+  const appDrop = createAppDropShareService({
+    projectRoot: args.projectRoot,
+    logger: args.logger,
+    // An agent's folder is resolved inside its lane's worktree; a person's as given.
+    resolveRoot: (scope) => resolveAgentProjectRoot(scope),
+    vault: args.appDropVault ?? null,
+    deviceVault: args.appDropDeviceVault ?? null,
+    getAccountId: () => args.getAppDropAccountId?.() ?? null,
+    cloudUnsignedIpa: args.cloudUnsignedIpa ?? null,
+    badges: args.expoTunnelBridge ?? null,
+    captureAnalytics: (outcome) => args.captureAnalytics?.(outcome),
+  });
+  /** Monotonic per-lane tokens to cancel pending tunnel opens on `expoTunnelStop` / `expoPreviewStop` / `stopForLane`. */
+  const expoTunnelGenerationByLane = new Map<string, number>();
+  const expoLaneCleanupGenerationByLane = new Map<string, number>();
+  const expoTunnelGeneration = (laneId: string): number => expoTunnelGenerationByLane.get(laneId) ?? 0;
+  const bumpExpoTunnelGeneration = (laneId: string): void => {
+    expoTunnelGenerationByLane.set(laneId, expoTunnelGeneration(laneId) + 1);
+  };
+  const expoLaneCleanupGeneration = (laneId: string): number => expoLaneCleanupGenerationByLane.get(laneId) ?? 0;
+  const bumpExpoLaneCleanupGeneration = (laneId: string): void => {
+    expoLaneCleanupGenerationByLane.set(laneId, expoLaneCleanupGeneration(laneId) + 1);
+  };
+
+  /** Made on first use: a project with no Expo app never starts a Metro service. */
+  let expoPreviewService: ExpoPreviewService | null = null;
+  const expo = (): ExpoPreviewService => {
+    expoPreviewService ??= createExpoPreviewService({
+      logger: args.logger,
+      resolveRoot: resolveScopedRoot,
+      launch,
+      openUrl: (urlArgs) => api.openUrl(urlArgs),
+      waitForElement: (elementArgs) => api.waitForElement(elementArgs),
+      findElement: (elementArgs) => api.findElement(elementArgs),
+      tap: (point) => api.tap(point),
+      run: (command, commandArgs, options) => run(command, commandArgs, options),
+      // Beside the lane's own DerivedData, so a compiled Expo build never races `launch`'s.
+      derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ExpoDerivedData"),
+      onMetroExit: ({ laneId: exitedLaneId, pid }) => {
+        if (args.expoTunnelBridge?.closeLaneIfPid) {
+          args.expoTunnelBridge.closeLaneIfPid(exitedLaneId, pid);
+        } else {
+          args.expoTunnelBridge?.closeLane(exitedLaneId);
+        }
+      },
+    });
+    return expoPreviewService;
+  };
+
+  const api = guardAgentDeviceActions({
     getStatus,
     getControlOwner,
     getClaimedDevice,
@@ -8799,7 +9283,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     capLiveStream,
     frame,
     tap,
-    /** A press held at one point: context menus (`ade apple long-press`). */
+    /** A press held at one point: context menus (`daex apple long-press`). */
     longPress,
     /** A live finger's begin/move/end, for a person driving from a viewer. */
     touch,
@@ -8865,8 +9349,389 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** The lane is being archived or deleted: let go of its device in this process. */
     stopForLane,
 
+    /* Expo: preview in Expo Go (or a compiled build), its Metro, and the offline starters. */
+    // The preview runs the app on a simulator: macOS only, refused before any install, download or Metro.
+    expoPreview: async (previewArgs?: AppleExpoPreviewArgs & { agentCaller?: boolean }) => {
+      assertDarwin();
+      // An agent's root is the one `agentExpoPreviewRoot` checked (marked by a
+      // symbol no wire call can carry); any other root it sent is dropped.
+      const checkedRoot = previewArgs?.agentCaller
+        ? (previewArgs as { [AGENT_CHECKED_PROJECT_ROOT]?: string })[AGENT_CHECKED_PROJECT_ROOT] ?? null
+        : null;
+      const safePreviewArgs: AppleExpoPreviewArgs = previewArgs?.agentCaller
+        ? { ...previewArgs, projectRoot: checkedRoot }
+        : (previewArgs ?? {});
+      const laneKey = previewArgs?.laneId?.trim() || null;
+      // Taken before the preview runs: a tunnel stop during it must also stop this call's late publish.
+      const tunnelGenAtStart = laneKey ? expoTunnelGeneration(laneKey) : 0;
+      const result = await expo().preview(safePreviewArgs);
+      args.captureAnalytics?.(result.route === "expo-go" ? "expo_go_preview" : "expo_dev_build_preview");
+      // The relay link is published only when a phone preview was asked for,
+      // and only for an Expo Go route a phone can open. A plain simulator
+      // preview never puts this Metro on the internet.
+      if (previewArgs?.physicalPreview !== true) return result;
+      // `--phone` always answers whether the phone link exists, so an agent never
+      // tells the person to open a preview that was not published.
+      const notPublished = (reason: string) => ({ ...result, phonePreview: { ready: false as const, reason } });
+      if (result.route !== "expo-go") return notPublished("This app needs a compiled build, which App Store Expo Go cannot open; use daex apple share for the phone.");
+      if (!laneKey || !result.metro?.port) return notPublished("No lane-owned Metro server is running for this preview.");
+      if (!args.expoTunnelBridge) return notPublished(`${BRAND.NAME}'s relay is not connected on this computer; sign in and turn on Relay.`);
+      const expectedPid = result.metro.pid;
+      const expectedPort = result.metro.port;
+      const compat = await checkExpoGoPhysicalCompatibility({
+        projectSdkMajor: result.sdkMajor ?? null,
+        projectDir: result.projectDir ?? null,
+        forceNeedsDevBuild: false,
+      }).catch(() => null);
+      // Re-verify the exact Metro server is still alive AND no stop/cleanup ran since the preview started.
+      const stillAlive = expoTunnelGeneration(laneKey) === tunnelGenAtStart
+        && (expoPreviewService?.status({ laneId: laneKey }).servers.some(
+          (server) => server.port === expectedPort && server.pid === expectedPid,
+        ) ?? false);
+      if (!stillAlive) return notPublished("The preview was stopped before its phone link could be published.");
+      const facts = phonePreviewFacts(compat, result.projectDir ?? null, result.sdkMajor ?? null);
+      const tunnel = args.expoTunnelBridge.openTunnel({ laneId: laneKey, port: expectedPort, metroPid: expectedPid, ...facts });
+      if (!tunnel) return notPublished(`${BRAND.NAME}'s relay is unavailable; sign in and turn on Relay to open this preview on a phone.`);
+      ownedExpoTunnelLanes.add(laneKey);
+      return { ...result, ...withPhoneLinks(facts), physicalCompat: compat };
+    },
+    expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
+    expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => {
+      if (stopArgs?.all) {
+        for (const key of new Set([...ownedExpoTunnelLanes, ...expoTunnelGenerationByLane.keys()])) {
+          bumpExpoTunnelGeneration(key);
+        }
+      } else if (stopArgs?.laneId) {
+        bumpExpoTunnelGeneration(stopArgs.laneId);
+      }
+      const stopped = await (expoPreviewService?.stop(stopArgs ?? {}) ?? Promise.resolve({ stopped: [] }));
+      if (stopArgs?.all) {
+        for (const laneKey of [...ownedExpoTunnelLanes]) {
+          args.expoTunnelBridge?.closeLane(laneKey);
+          ownedExpoTunnelLanes.delete(laneKey);
+        }
+      } else if (stopArgs?.laneId && ownedExpoTunnelLanes.has(stopArgs.laneId)) {
+        // Only the stopped Metros' link: a preview started while this stop
+        // waited keeps the link it published meanwhile.
+        // With nothing stopped there is no link of its own to close (an exited
+        // Metro's link already closed with it).
+        const bridge = args.expoTunnelBridge;
+        if (bridge?.closeLaneIfPid) {
+          for (const server of stopped.stopped) bridge.closeLaneIfPid(stopArgs.laneId, server.pid);
+          if (!bridge.getLaneTunnelTarget?.(stopArgs.laneId)) ownedExpoTunnelLanes.delete(stopArgs.laneId);
+        } else {
+          bridge?.closeLane(stopArgs.laneId);
+          ownedExpoTunnelLanes.delete(stopArgs.laneId);
+        }
+      } else {
+        for (const server of stopped.stopped) {
+          if (server.laneId) bumpExpoTunnelGeneration(server.laneId);
+          if (server.laneId && ownedExpoTunnelLanes.has(server.laneId)) {
+            args.expoTunnelBridge?.closeLane(server.laneId);
+            ownedExpoTunnelLanes.delete(server.laneId);
+          }
+        }
+      }
+      return stopped;
+    },
+    expoCheckPhysicalCompat: async (compatArgs?: { laneId?: string | null; projectRoot?: string | null; path?: string | null; projectSdkMajor?: number | null; agentCaller?: boolean }) => {
+      const effectiveProjectRoot = compatArgs?.agentCaller ? null : (compatArgs?.projectRoot ?? null);
+      const root = await resolveScopedRoot({ laneId: compatArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const projectDir = compatArgs?.path?.trim()
+        ? resolvePathWithinRoot(root, compatArgs.path.trim(), { allowMissing: false })
+        : root;
+      return checkExpoGoPhysicalCompatibility({
+        projectSdkMajor: typeof compatArgs?.projectSdkMajor === "number" ? compatArgs.projectSdkMajor : null,
+        projectDir,
+      });
+    },
+    expoTunnelStart: async (tunnelArgs?: { laneId?: string | null; port?: number; projectRoot?: string | null; path?: string | null; agentCaller?: boolean; requireRunning?: boolean; metroPid?: number | null }) => {
+      const laneKey = tunnelArgs?.laneId?.trim();
+      if (!laneKey) {
+        throw new Error("expoTunnelStart requires a laneId bound to an active Expo Metro server.");
+      }
+      if (!args.expoTunnelBridge) {
+        throw new Error("Outbound tunnel relay is not connected on this machine.");
+      }
+      const requestedPort = tunnelArgs?.port !== undefined && tunnelArgs?.port !== null ? Number(tunnelArgs.port) : null;
+      if (requestedPort !== null && (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 65535)) {
+        throw new Error("expoTunnelStart requires a valid Metro port (1-65535).");
+      }
+      const tunnelGen = expoTunnelGeneration(laneKey);
+      const cleanupGen = expoLaneCleanupGeneration(laneKey);
+      const requestedPath = tunnelArgs?.path?.trim() || null;
+      // An agent's root through the same check as `expo preview` (Windows and
+      // Linux turn `expo preview --phone` into this): never dropped for the lane's.
+      const effectiveProjectRoot = tunnelArgs?.agentCaller
+        ? (await agentExpoPreviewRoot(tunnelArgs as Record<string, unknown>, laneKey))[AGENT_CHECKED_PROJECT_ROOT] ?? null
+        : (tunnelArgs?.projectRoot ?? null);
+      const scopedRoot = await resolveScopedRoot({ laneId: laneKey, projectRoot: effectiveProjectRoot });
+      const expectedAppDir = requestedPath
+        ? resolvePathWithinRoot(scopedRoot, requestedPath, { allowMissing: false })
+        : null;
+      const activeServers = expoPreviewService?.status({ laneId: laneKey }).servers ?? [];
+      const canonicalPathKey = (dir: string): string => {
+        const resolved = (() => {
+          try {
+            return (fs.realpathSync.native ?? fs.realpathSync)(dir);
+          } catch {
+            return path.resolve(dir);
+          }
+        })();
+        return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+      };
+      const scopedRootKey = canonicalPathKey(scopedRoot);
+      const isInsideCanonicalRoot = (candidateKey: string, rootKey: string): boolean => {
+        if (candidateKey === rootKey) return true;
+        const prefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
+        return candidateKey.startsWith(prefix);
+      };
+      const expectedAppKey = expectedAppDir ? canonicalPathKey(expectedAppDir) : null;
+      const matchingPathServers = expectedAppKey
+        ? activeServers.filter((server) => canonicalPathKey(server.projectDir) === expectedAppKey)
+        : activeServers.filter((server) => isInsideCanonicalRoot(canonicalPathKey(server.projectDir), scopedRootKey));
+      /** Set when this call started the Metro: it is stopped again if the tunnel then does not open. */
+      let startedHere = false;
+      let matched: { projectDir: string; port: number; pid: number; supportsExpoGo?: boolean } | undefined =
+        requestedPort !== null
+          ? matchingPathServers.find((server) => server.port === requestedPort
+            // A pinned Metro (a phone request): a replacement on the same port is not it.
+            && (typeof tunnelArgs?.metroPid !== "number" || server.pid === tunnelArgs.metroPid))
+          : matchingPathServers.length === 1
+            ? matchingPathServers[0]
+            : undefined;
+
+      // Cross-platform parity (Windows, Linux, macOS): when no simulator preview
+      // started Metro yet for this target app, start a lane-scoped headless Metro
+      // server directly so 1-tap Expo Go preview over the relay works on every OS.
+      if (!matched && matchingPathServers.length === 0 && tunnelArgs?.requireRunning !== true) {
+        if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
+          throw new Error("Expo preview tunnel start was cancelled.");
+        }
+        const started = await expo().startMetroOnly({
+          laneId: laneKey,
+          port: requestedPort,
+          projectRoot: scopedRoot,
+          path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
+          shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,
+        });
+        matched = {
+          projectDir: started.projectDir,
+          port: started.port,
+          pid: started.pid,
+          supportsExpoGo: started.supportsExpoGo,
+        };
+        startedHere = !started.reused;
+      }
+      if (!matched) {
+        throw new Error(
+          requestedPort !== null
+            ? `No active lane-owned Expo Metro server is running on port ${requestedPort}. Start Expo preview first (${BRAND.CLI} expo preview) before opening a tunnel.`
+            : `No active Expo Metro server is running for this lane. Start Expo preview first (${BRAND.CLI} expo preview).`,
+        );
+      }
+      const matchedServer = matched;
+      let compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null;
+      try {
+        compat = await checkExpoGoPhysicalCompatibility({
+          projectDir: matched.projectDir,
+          forceNeedsDevBuild: matched.supportsExpoGo === false,
+        }).catch(() => null);
+        if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
+          throw new Error("Expo preview tunnel start was cancelled.");
+        }
+        const stillAlive = expoPreviewService?.status({ laneId: laneKey }).servers.some(
+          (server) => server.port === matched.port && server.pid === matched.pid,
+        ) ?? false;
+        if (!stillAlive) {
+          throw new Error("The lane's Expo Metro server stopped before the preview tunnel could open.");
+        }
+        const tunnel = args.expoTunnelBridge.openTunnel({
+          laneId: laneKey,
+          port: matched.port,
+          metroPid: matched.pid,
+          ...phonePreviewFacts(compat, matched.projectDir, null),
+        });
+        if (!tunnel) {
+          throw new Error(`Relay endpoint is unavailable; sign in to ${BRAND.NAME} and enable Relay to open remote Expo Go preview.`);
+        }
+      } catch (error) {
+        // A Metro this call started, alone on the lane, stops with the failed
+        // tunnel; a server that was already running is left as it was.
+        if (startedHere) {
+          await expoPreviewService?.stopServer({ laneId: laneKey, projectDir: matchedServer.projectDir, pid: matchedServer.pid }).catch((stopError: unknown) => {
+            args.logger.warn("apple.expo_tunnel_metro_stop_failed", { laneId: laneKey, error: stopError instanceof Error ? stopError.message : String(stopError) });
+          });
+        }
+        throw error;
+      }
+      ownedExpoTunnelLanes.add(laneKey);
+      const links = withPhoneLinks(phonePreviewFacts(compat, matched.projectDir, null));
+      return { laneId: laneKey, port: matched.port, ...links, physicalCompat: compat };
+    },
+    /**
+     * The person asked for the lane's running preview on their phone (DAEX
+     * Mobile's "Open on this iPhone", the desktop's "Send to my iPhone").
+     * Person-only (`APPLE_USER_ONLY_ACTIONS`); it never starts a Metro, and its
+     * result never carries the link: the phone fetches that through the
+     * controller-only `apple.previewLink` when the person opens it.
+     */
+    expoSendToPhone: async (sendArgs?: { laneId?: string | null; previewId?: string | null }): Promise<AppleExpoSendToPhoneResult> => {
+      const laneKey = sendArgs?.laneId?.trim();
+      if (!laneKey) throw new Error("Choose a lane.");
+      const server = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);
+      const previewId = server ? expoPreviewId(server) : null;
+      const askedFor = sendArgs?.previewId?.trim() || null;
+      // The person asked about the preview they saw. A restart since then is a
+      // different app, possibly: they look again rather than get it unasked.
+      if (!server || (askedFor && askedFor !== previewId)) {
+        return phoneSendRefusal(server ? "stopped" : "not-running", previewId);
+      }
+      // Two taps (phone and desktop, or a double tap) share one publish, so
+      // neither gets a link the other just replaced.
+      const key = `${laneKey}\u0000${previewId}`;
+      const pending = expoPhoneSends.get(key);
+      if (pending) return pending;
+      // One preview at a time per lane: an older preview's request waits for a
+      // newer one's and is then refused as stale, never replacing its link.
+      const before = expoPhoneLaneTail.get(laneKey) ?? Promise.resolve();
+      const send = before.catch(() => undefined).then(() => publishPreviewToPhone(laneKey, server)).finally(() => {
+        if (expoPhoneSends.get(key) === send) expoPhoneSends.delete(key);
+        if (expoPhoneLaneTail.get(laneKey) === send) expoPhoneLaneTail.delete(laneKey);
+      });
+      expoPhoneSends.set(key, send);
+      expoPhoneLaneTail.set(laneKey, send);
+      return send;
+    },
+    expoTunnelStop: async (tunnelArgs?: { laneId?: string | null }) => {
+      const laneKey = tunnelArgs?.laneId?.trim();
+      if (!laneKey) {
+        throw new Error("expoTunnelStop requires a laneId.");
+      }
+      // Always invalidate any in-flight `expoTunnelStart` / `expoPreview` tunnel open
+      // for this lane even if no tunnel was registered yet.
+      bumpExpoTunnelGeneration(laneKey);
+      if (!ownedExpoTunnelLanes.has(laneKey)) {
+        return { laneId: laneKey, closed: false };
+      }
+      const closed = args.expoTunnelBridge?.closeLane(laneKey) ?? false;
+      ownedExpoTunnelLanes.delete(laneKey);
+      return { laneId: laneKey, closed };
+    },
+
+    /* Physical iPhone (`devicectl`): discover, build, install & launch over USB or same Wi-Fi. */
+    listPhysicalDevices: async () => discoverPhysicalDevices(),
+    runOnPhysicalDevice: async (runArgs?: {
+      path?: string | null;
+      target?: string | null;
+      appPath?: string | null;
+      bundleId?: string | null;
+      projectRoot?: string | null;
+      projectPath?: string | null;
+      scheme?: string | null;
+      configuration?: string | null;
+      teamId?: string | null;
+      installOnly?: boolean;
+      rememberDevice?: boolean;
+      laneId?: string | null;
+      agentCaller?: boolean;
+    }) => {
+      // An agent's root through the folder rule, never dropped for the lane's:
+      // that built and installed the lane's app in place of the one asked for.
+      const agentRoot = runArgs?.agentCaller && runArgs.laneId && runArgs.projectRoot?.trim()
+        ? await agentCheckedRoot(runArgs as Record<string, unknown>, runArgs.laneId)
+        : null;
+      const effectiveProjectRoot = runArgs?.agentCaller ? agentRoot : (runArgs?.projectRoot ?? null);
+      const workspace = await resolveScopedRoot({ laneId: runArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const scopedRoot = runArgs?.path ? appleWorkspacePath(workspace, runArgs.path) : workspace;
+      const safeAppPath = runArgs?.appPath?.trim()
+        ? resolvePathWithinRoot(scopedRoot, runArgs.appPath.trim(), { allowMissing: false })
+        : null;
+      const safeProjectPath = runArgs?.projectPath?.trim()
+        ? resolvePathWithinRoot(scopedRoot, runArgs.projectPath.trim(), { allowMissing: false })
+        : null;
+      return runPhysicalDeviceFastPath({
+        target: runArgs?.target ?? "my-iphone",
+        appPath: safeAppPath,
+        bundleId: runArgs?.bundleId ?? null,
+        projectRoot: scopedRoot,
+        projectPath: safeProjectPath,
+        scheme: runArgs?.scheme ?? null,
+        configuration: runArgs?.configuration ?? null,
+        teamId: runArgs?.teamId ?? null,
+        installOnly: runArgs?.installOnly ?? false,
+        rememberDevice: runArgs?.rememberDevice,
+      });
+    },
+
+    /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client (`appDropShareService.ts`). */
+    // A caller that still sends `dryRun` to `shareApp` gets the dry run, never a publish.
+    shareApp: (shareArgs?: Parameters<typeof appDrop.share>[0] & { dryRun?: boolean }) =>
+      shareArgs?.dryRun ? appDrop.dryRun(shareArgs) : appDrop.share(shareArgs),
+    /** `daex apple share --dry-run`: what a share would do; reads only, never builds or uploads. */
+    shareDryRun: (dryRunArgs?: Parameters<typeof appDrop.dryRun>[0]) => appDrop.dryRun(dryRunArgs),
+    shareRevoke: (revokeArgs?: Parameters<typeof appDrop.revoke>[0]) => appDrop.revoke(revokeArgs),
+    shareCrashes: (crashArgs?: Parameters<typeof appDrop.crashes>[0]) => appDrop.crashes(crashArgs),
+    shareCrashesDownload: (crashArgs?: Parameters<typeof appDrop.crashesDownload>[0]) => appDrop.crashesDownload(crashArgs),
+    expoSkillsSync: async (skillsArgs?: AppleExpoSkillsArgs & { agentCaller?: boolean }) => {
+      if (!skillsArgs?.agentCaller) return expo().skills(skillsArgs ?? {});
+      const explicit = typeof skillsArgs.projectRoot === "string" ? skillsArgs.projectRoot.trim() : "";
+      if (!explicit || !path.isAbsolute(explicit)) {
+        // No folder, or one relative to the lane: resolved inside the lane's worktree.
+        const projectRoot = await resolveAgentProjectRoot(skillsArgs);
+        const appPath = skillsArgs.path != null ? appleWorkspacePath(projectRoot, skillsArgs.path) : null;
+        return expo().skills({ ...skillsArgs, projectRoot, path: appPath });
+      }
+      // An agent naming a folder (`daex expo skills <dir>`, `--path`, `--project-root`):
+      // its own lane's worktree, or a standalone folder outside this project. Never
+      // another lane's worktree or the primary checkout, which belong to other chats.
+      const root = await resolveAgentNamedRoot(explicit, skillsArgs.laneId ?? null);
+      return expo().skills({ ...skillsArgs, projectRoot: root.path, laneId: root.insideLane ? skillsArgs.laneId ?? null : null });
+    },
+    scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
+      const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
+      args.captureAnalytics?.("starter_scaffolded");
+      return result;
+    },
+
     /* Tests on the lane's own device, DerivedData in the lane's cache. */
     runTests,
+
+    /* Signed App Store / TestFlight release on this Mac (or a peer Mac via --machine). */
+    release: async (releaseArgs: AppleLocalReleaseArgs & { agentCaller?: boolean } = {}): Promise<AppleLocalReleaseResult> => {
+      // A lane-bound agent always signs its pinned lane's worktree. A root it
+      // named outside that worktree is refused, never swapped for the lane's:
+      // the lane's own app would be signed and uploaded in its place.
+      if (releaseArgs.agentCaller && releaseArgs.laneId && typeof releaseArgs.projectRoot === "string" && releaseArgs.projectRoot.trim()) {
+        const named = releaseArgs.projectRoot.trim();
+        if (isNetworkPath(named)) throw new AdeExpectedError(appleNetworkPathRefusal(named), "user");
+        const laneRoot = realpathOrSelf(await resolveScopedRoot({ laneId: releaseArgs.laneId }));
+        const target = realpathOrSelf(path.isAbsolute(named) ? named : path.resolve(laneRoot, named));
+        if (!isPathInside(target, laneRoot)) {
+          throw new AdeExpectedError(
+            `apple release signs this lane's checkout (${laneRoot}); ${named} is outside it, so nothing was built or uploaded. `
+              + `Release that app from its own ${BRAND.NAME} project, or move it into this lane.`,
+            "user",
+          );
+        }
+        if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+          throw new AdeExpectedError(`There is no folder ${named} in this lane, so nothing was built or uploaded.`, "user");
+        }
+        // A folder inside the lane is the app to release: its --path, never dropped for the lane's root.
+        const sub = path.relative(laneRoot, target).split(path.sep).join("/");
+        if (sub) releaseArgs = { ...releaseArgs, path: releaseArgs.path ? path.posix.join(sub, releaseArgs.path.replace(/\\/g, "/")) : sub };
+      }
+      const effectiveArgs: AppleLocalReleaseArgs = releaseArgs.agentCaller && releaseArgs.laneId
+        ? { ...releaseArgs, projectRoot: null }
+        : releaseArgs;
+      return await runAppleLocalRelease(effectiveArgs, {
+        logger: args.logger,
+        resolveRoot: resolveScopedRoot,
+        derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
+        run: (command, commandArgs, options) => run(command, commandArgs, options),
+        readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
+      });
+    },
 
     /* Recording (unit 2C owns the implementation). */
     recordStart,
@@ -9003,7 +9868,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      */
     deviceLeaseRelease: async (leaseArgs: { laneId?: string | null; chatSessionId?: string | null; token?: string | null; deviceUdid?: string | null } = {}) => {
       const token = leaseArgs.token?.trim();
-      if (!token) throw new AdeExpectedError("A lease release needs the token `apple lease` printed: ade apple lease release --token <t>.", "user");
+      if (!token) throw new AdeExpectedError("A lease release needs the token `apple lease` printed: daex apple lease release --token <t>.", "user");
       const runtime = resolveRuntime(leaseArgs);
       const ownKey = appleDeviceLeaseKey(runtime.key, null);
       const key = deviceLeases.keyOfToken(token, (candidate) => candidate === ownKey || candidate.startsWith(`${ownKey}\u0000`));
@@ -9012,7 +9877,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           released: false,
           device: null,
           reason: "This token holds no lease on this lane's devices. It was released already, it lapsed (a lease lasts its --ttl unless renewed), "
-            + "or it is from another lane. Run ade apple lease status to see who has the device.",
+            + "or it is from another lane. Run daex apple lease status to see who has the device.",
         };
       }
       deviceLeases.release({ key, token });
@@ -9040,7 +9905,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     /*
      * Whether agent input on this lane starts an automatic recording. On by
-     * default; `ade apple auto-record off` turns it off for the lane, in the
+     * default; `daex apple auto-record off` turns it off for the lane, in the
      * project's KV, so it outlasts a restart. The machine-wide switch is the
      * "Record agent input" setting (Settings ▸ Apple Development).
      */
@@ -9095,7 +9960,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       /*
        * File the bundle's own screen as the artifact.
        *
-       * `ade apple proof-bundle` is documented as a proof verb — the skill
+       * `daex apple proof-bundle` is documented as a proof verb — the skill
        * lists it beside `screenshot` under "proof is automatic" — and it filed
        * NOTHING. It wrote a directory and returned. An agent that ran it and
        * reported proof was wrong, and the only reason that was ever noticed is
@@ -9156,6 +10021,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         xcodeMcpBridge = null;
         disposeXcodeMcpBridge(bridge, new Error("iOS simulator service disposed."));
       }
+      if (expoPreviewService) {
+        const preview = expoPreviewService;
+        expoPreviewService = null;
+        void preview.dispose().catch((error: unknown) => {
+          args.logger.warn("apple.expo_dispose_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
+      }
+      // Only tear down lanes owned by THIS project's service — never wipe another
+      // project's live Expo tunnels or AppDrop badges on the shared tunnel host.
+      for (const laneKey of [...ownedExpoTunnelLanes]) {
+        args.expoTunnelBridge?.closeLane(laneKey);
+        ownedExpoTunnelLanes.delete(laneKey);
+      }
+      appDrop.dispose();
     },
   });
+  return api;
 }

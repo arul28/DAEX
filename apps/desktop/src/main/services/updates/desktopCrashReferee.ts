@@ -6,15 +6,18 @@ import { captureError } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
-import { readMacAppBundleInfo } from "../native/nativeHelperPaths";
-import { spawnAsync } from "../shared/utils";
-import { recordWentBackInUpdatePolicy, updatePolicyFilePath } from "../startupRecovery/updatePolicyFile";
+// The boot shim bundles this module, so its imports stay on small modules
+// (see the note in bootShimEntry.ts).
+import { readMacAppBundleInfo } from "../native/macAppBundleInfo";
+import { spawnAsync } from "../shared/childProcessTree";
+import { recordWentBackInUpdatePolicy, updatePolicyFilePath } from "../startupRecovery/updatePolicyCore";
 import { readDiskSpace } from "./autoUpdateErrors";
 import {
   createCrashReferee,
   createNodeCrashEvidenceScanner,
   type BeginBootDecision,
   type CrashReferee,
+  type CrashRollbackRequest,
 } from "./crashReferee";
 import {
   computeFileSha512Base64,
@@ -302,6 +305,13 @@ export function createDesktopCrashReferee(args: {
   logger: Logger;
   stopService: () => Promise<{ ok: boolean; message?: string }>;
   onTelemetry?: (event: CrashRefereeTelemetryEvent) => void;
+  /**
+   * Optional layer-first guard invoked before full-shell `externalCrashRescue`
+   * rollback. Returning `{ handledByLayerQuarantine: true }` quarantines the
+   * active layer and triggers a clean relaunch instead of rolling back the
+   * immutable shell binary.
+   */
+  onBeforeNativeRollback?: (request: CrashRollbackRequest) => Promise<{ handledByLayerQuarantine: boolean }>;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -336,11 +346,37 @@ export function createDesktopCrashReferee(args: {
     logger: args.logger,
   });
 
+  const shellRollbackRunner = createCrashRefereeRollbackRunner(externalRescue);
+  const rollbackRunner = args.onBeforeNativeRollback
+    ? {
+      async executeRollback(request: CrashRollbackRequest) {
+        const layerDecision = await args.onBeforeNativeRollback!(request);
+        if (layerDecision.handledByLayerQuarantine) {
+          return {
+            ok: true,
+            rolledBack: true,
+            reason: "layer_quarantined_relaunch",
+            restoredVersion: null,
+          };
+        }
+        return await shellRollbackRunner.executeRollback(request);
+      },
+    }
+    : shellRollbackRunner;
+
   const crashReferee = createCrashReferee({
     stateDir: rescueDir,
     updatePolicyPath: updatePolicyFilePath(env),
     crashEvidenceScanner: scanner,
-    rollbackRunner: createCrashRefereeRollbackRunner(externalRescue),
+    rollbackRunner,
+    // Compare composite layer boot keys (`shellVersion#layerId`) as opaque
+    // identities so `1.2.100#layerA` never compares equal to builtin `1.2.100`.
+    versionsEqual: (left, right) => {
+      if (left.includes("#") || right.includes("#")) {
+        return left.trim() === right.trim();
+      }
+      return left.trim().replace(/^v/i, "") === right.trim().replace(/^v/i, "");
+    },
     quarantineWriter: {
       quarantineVersion: ({ version, fallbackVersion, strikeCount, reason }) => {
         try {

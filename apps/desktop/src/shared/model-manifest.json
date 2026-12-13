@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-20T08:00:00Z",
+  "updatedAt": "2026-12-11T16:30:00Z",
   "defaults": {
     "free": [
       {
@@ -20,15 +20,59 @@
       ],
       "codex": [
         {
-          "model": "openai/gpt-6.2-sol"
+          "model": "openai/gpt-6.3-astra"
         }
       ]
     }
   },
   "models": [
     {
-      "id": "openai/gpt-6.2-sol",
+      "id": "openai/gpt-6.3-astra",
       "after": "anthropic/claude-opus-5",
+      "fields": {
+        "shortId": "gpt-6.3-astra",
+        "aliases": [
+          "astra",
+          "gpt-6.3-astra"
+        ],
+        "displayName": "GPT-6.3 Astra",
+        "family": "openai",
+        "authTypes": [
+          "cli-subscription"
+        ],
+        "contextWindow": 1050000,
+        "maxOutputTokens": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true
+        },
+        "reasoningTiers": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "defaultReasoningEffort": "medium",
+        "serviceTiers": [
+          "fast"
+        ],
+        "color": "#10A37F",
+        "providerRoute": "codex-cli",
+        "providerModelId": "gpt-6.3-astra",
+        "cliCommand": "codex",
+        "isCliWrapped": true,
+        "inputPricePer1M": 8,
+        "outputPricePer1M": 40,
+        "costTier": "very_high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.2-sol",
+      "after": "openai/gpt-6.3-astra",
       "fields": {
         "shortId": "gpt-6.2-sol",
         "aliases": [
@@ -76,7 +120,6 @@
       "fields": {
         "shortId": "gpt-6.2-astra",
         "aliases": [
-          "astra",
           "gpt-6.2-astra"
         ],
         "displayName": "GPT-6.2 Astra",

@@ -379,7 +379,7 @@ export function AutoUpdateControl() {
             + (downloadStillLocal
               ? "Try again — the download is already on this machine."
               : `Try again — ${BRAND.NAME} will download it again first.`)
-          : `${restartAction.label} — ${versionLabel(snapshot.version)}. ${BRAND.NAME} quits and reopens on its own.`;
+          : restartAction.title;
     }
   }
 
@@ -467,7 +467,13 @@ export function AutoUpdateControl() {
             </span>
           ) : null}
           {effectiveStatus === "installing" ? (
-            <span>{BRAND.NAME} will quit and reopen</span>
+            <span>
+              {restartAction.via === "reload"
+                ? "Reloading…"
+                : restartAction.via === "apply"
+                  ? "Applying update…"
+                  : `${BRAND.NAME} will quit and reopen`}
+            </span>
           ) : null}
         </button>
       ) : null}

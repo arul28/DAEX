@@ -8,6 +8,7 @@ import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { parseRangeHeader, resolveByteRange } from "../computerUse/artifactStreamProtocol";
 import type { Logger } from "../logging/logger";
+import { resolveLayerEntryRelativePath } from "../shared/layers/layerVerifier";
 import { isPathInside } from "../shared/pathCompare";
 
 export const DAEX_UI_SCHEME = "daex-ui";
@@ -45,6 +46,8 @@ export type DaexVerifiedAssetReader =
  */
 export interface DaexBootGlobal {
   getVerifiedReader?: (layerName: string) => DaexVerifiedAssetReader | null | undefined;
+  /** Renderer reader, swapped at runtime by a renderer-only fast layer update. */
+  getRendererReader?: () => DaexVerifiedAssetReader | null | undefined;
   markHealthy?: () => void;
 }
 
@@ -243,10 +246,42 @@ export function resolveDaexUiRelativePath(rawUrl: string): ResolvedDaexUiPath {
   };
 }
 
+type SignedLayerAssetReader = {
+  manifest: { entry?: string };
+  hasFile: (relativePath: string) => boolean;
+};
+
+function isSignedLayerAssetReader(reader: DaexVerifiedAssetReader): reader is DaexVerifiedAssetReader & SignedLayerAssetReader {
+  if (typeof reader !== "object" || reader === null) return false;
+  const candidate = reader as Partial<SignedLayerAssetReader>;
+  return typeof candidate.hasFile === "function"
+    && typeof candidate.manifest === "object"
+    && candidate.manifest !== null;
+}
+
+/**
+ * The manifest path of a renderer asset in a signed desktop layer, or null
+ * when the layer does not declare it. `main.ts` serves
+ * `path.join(__dirname, "../renderer")`, so the asset sits at
+ * `../renderer/<asset>` from the layer entry: `dist/renderer/<asset>` for the
+ * entry `dist/main/main.cjs`. Only a layer with a root entry keeps it at the
+ * root, so the renderer origin never reads `dist/main` or `dist/preload`.
+ */
+function signedLayerRendererPath(reader: SignedLayerAssetReader, relativePath: string): string | null {
+  const entryAtRoot = !reader.manifest.entry?.includes("/");
+  return resolveLayerEntryRelativePath(reader, entryAtRoot ? relativePath : `../renderer/${relativePath}`);
+}
+
 async function readFromVerifiedReader(
   reader: DaexVerifiedAssetReader,
-  relativePath: string,
+  requestedPath: string,
 ): Promise<Uint8Array | null> {
+  let relativePath = requestedPath;
+  if (isSignedLayerAssetReader(reader)) {
+    const layerPath = signedLayerRendererPath(reader, requestedPath);
+    if (!layerPath) return null;
+    relativePath = layerPath;
+  }
   const raw = typeof reader === "function"
     ? await reader(relativePath)
     : typeof reader.readFile === "function"
@@ -365,7 +400,9 @@ export function createDaexUiProtocolHandler(
   const getRealRoot = (): string => {
     if (cachedRealRoot) return cachedRealRoot;
     try {
-      cachedRealRoot = fs.realpathSync(resolvedRootFallback);
+      // Use `realpathSync.native` so Windows 8.3 short paths (e.g. `RUNNER~1`)
+      // expand identically to `fsp.realpath(candidatePath)` below.
+      cachedRealRoot = (fs.realpathSync.native ?? fs.realpathSync)(resolvedRootFallback);
       return cachedRealRoot;
     } catch {
       return resolvedRootFallback;
@@ -402,9 +439,12 @@ export function createDaexUiProtocolHandler(
     const rangeHeader = request.headers.get("Range");
 
     // 1. Prefer verified in-memory layer reader when installed by the boot shim.
+    const bootGlobal = options.getVerifiedReader ? null : getDaexBootGlobal();
     const verifiedReader = options.getVerifiedReader
       ? options.getVerifiedReader()
-      : getDaexBootGlobal()?.getVerifiedReader?.("desktop");
+      : bootGlobal?.getRendererReader
+        ? bootGlobal.getRendererReader()
+        : bootGlobal?.getVerifiedReader?.("desktop");
 
     if (verifiedReader) {
       try {

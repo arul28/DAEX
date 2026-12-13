@@ -10,6 +10,7 @@ import { wireBrainFrames, type RuntimeActionReplyError } from "../../../shared/r
 import { RPC_LIVENESS_PROBE_TIMEOUT_MS } from "../../../shared/rpcLiveness";
 import {
   readRunningRequestIds,
+  REQUEST_CANCEL_METHOD,
   REQUEST_STATUS_METHOD,
   requestDeliveryAllowanceMs,
   MAX_REQUEST_STATUS_IDS,
@@ -417,11 +418,31 @@ export class RuntimeRpcClient {
       }
     }
     this.takePending(id);
+    this.sendCancel([id]);
     pending.reject(
       pending.giveUpAt != null && now >= pending.giveUpAt
         ? runtimeRpcTimeoutError(pending, now - pending.sentAt, "it was still running there")
         : runtimeRpcTimeoutError(pending, pending.budgetMs),
     );
+  }
+
+  /**
+   * Tells the other end this side stopped waiting on `ids`
+   * (`REQUEST_CANCEL_METHOD`), so the reads they started stop spending
+   * GitHub's quota for an answer nobody reads. A notification: nothing waits
+   * on it, an older brain ignores it, and a failed write changes nothing for
+   * the caller, who already has its timeout.
+   */
+  private sendCancel(ids: number[]): void {
+    if (this.closedError || ids.length === 0) return;
+    const line = `${JSON.stringify({ jsonrpc: "2.0", method: REQUEST_CANCEL_METHOD, params: { ids } })}
+`;
+    try {
+      this.bytesOut += Buffer.byteLength(line);
+      this.transport.write(line);
+    } catch {
+      // The connection is failing; its close aborts the requests on the other end.
+    }
   }
 
   /**
@@ -478,6 +499,8 @@ export class RuntimeRpcClient {
           const failure = overdueFailure(pending, running?.has(id) ?? null, now);
           if (failure) {
             this.takePending(id);
+            // Still running there (no answer to the check): stop it.
+            if (running?.has(id) !== false) this.sendCancel([id]);
             pending.reject(failure);
             continue;
           }

@@ -108,6 +108,8 @@ export type WorkToolCatalogInputs = {
   appControlSession: AppControlSession | null;
   iosSession: IosSimulatorSession | null;
   browserStatus: BuiltInBrowserStatus | null;
+  /** Main's live browser presence for this chat (stays warm between short CLI calls). */
+  browserAgentPresenceActive?: boolean;
   /** The tool the person took over from the agent, if any (`WorkToolPanelBar`). */
   heldTool: WorkSidebarTab | null;
 };
@@ -144,6 +146,7 @@ export function useWorkToolCatalog(inputs: WorkToolCatalogInputs): CatalogCardVi
     appControlSession,
     iosSession,
     browserStatus,
+    browserAgentPresenceActive = false,
     heldTool,
   } = inputs;
   return useMemo(() => {
@@ -165,7 +168,7 @@ export function useWorkToolCatalog(inputs: WorkToolCatalogInputs): CatalogCardVi
       const availability = workToolAvailability(tool, context);
       const activityTool = ACTIVITY_TOOL[card];
       const act = activityTool ? activity.byTool[activityTool] ?? null : null;
-      const agentNow = Boolean(act?.running);
+      const agentNow = Boolean(act?.running || (card === "browser" && browserAgentPresenceActive));
 
       let running = false;
       let line: string | null = availability.available ? status?.line ?? definition?.hint ?? null : availability.reason;
@@ -211,6 +214,9 @@ export function useWorkToolCatalog(inputs: WorkToolCatalogInputs): CatalogCardVi
         // "No shells" under it would only contradict it.
         detail = card === "terminal" && !running ? "In the agent's own shell" : line;
         line = agentActivityLine(act);
+      } else if (agentNow && card === "browser") {
+        detail = line;
+        line = "Agent: using the browser";
       }
 
       return {
@@ -239,6 +245,7 @@ export function useWorkToolCatalog(inputs: WorkToolCatalogInputs): CatalogCardVi
     activity,
     appControlSession,
     browserStatus,
+    browserAgentPresenceActive,
     context,
     deviceMachines,
     hasSideChat,

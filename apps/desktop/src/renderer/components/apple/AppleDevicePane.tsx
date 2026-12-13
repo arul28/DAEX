@@ -10,13 +10,11 @@ import React, {
 } from "react";
 import { PaneMessage } from "./PaneMessage";
 import type {
-  AppleDeviceCleanupResult,
   AppleNewDeviceSpec,
   AppleDeviceOrientation,
   AppleDeviceStartArgs,
   AppleHardwareButtonName,
   AppleLaneDevice,
-  AppleRuntimeDeleteResult,
   AppleRuntimeSimulatorDisposition,
   IosElementContextItem,
   IosSimulatorStatus,
@@ -39,7 +37,12 @@ import {
 } from "./appleDuo";
 import { AppleDeviceLoadingCard, type AppleLoadingStage } from "./AppleDeviceLoadingCard";
 import { AppleDevicePicker } from "./AppleDevicePicker";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { showToast } from "../app/toast/toastStore";
+import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
+import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { AppleDeviceConfirmBar } from "./AppleDeviceConfirmBar";
 import { AppleDeviceRail } from "./AppleDeviceRail";
 import { DEVICE_RAIL_WIDTH } from "../device/DeviceRail";
@@ -70,7 +73,8 @@ import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
-import { isAppleDeviceOffError } from "./appleErrors";
+import { AppleExpoPhoneBar } from "./AppleExpoPhoneBar";
+import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
 import { useAppleDeviceStartTracker, useAppleLoadingWatchdog } from "./useAppleDeviceStartTracker";
 import { useAppleLaneDeviceList } from "./useAppleLaneDeviceList";
@@ -182,6 +186,18 @@ function helperAvailable(status: IosSimulatorStatus | null): boolean {
  * machine (`useDeviceMachinePin`). With no machine at all (no computer online
  * for this project) it shows one line and makes no call.
  */
+function rawErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+/** Why the list read failed, in words about the list (not the video stream). */
+function listFailureDetail(error: unknown): string {
+  const described = describeAppleError(error);
+  return described.action === "reconnect" && /fetch|connect|refused|load failed/i.test(described.detail)
+    ? `${BRAND.NAME} couldn't reach this lane's computer. Check that it's online.`
+    : described.sentence;
+}
+
 export function AppleDevicePane(props: AppleDevicePaneProps) {
   const pin = useDeviceMachinePin(props.runtimePin);
   if (!pin) return <WorkToolEmptyLine title="No computer with this project is online" testId="apple-pane-no-computer" />;
@@ -307,7 +323,7 @@ function AppleDevicePaneOnMachine({
   statusRef.current = status;
   /**
    * A stream failure, held until a status read after it says the device is
-   * still on. A device turned off on purpose (`ade apple stop`, here or from
+   * still on. A device turned off on purpose (`daex apple stop`, here or from
    * another machine) breaks its stream first, and the relay answers that with
    * a bare 502 before any "off" news arrives: shown at once, it read as a red
    * error over a phone already marked Off.
@@ -862,12 +878,98 @@ function AppleDevicePaneOnMachine({
     onError: setError,
   });
 
+  const wakePendingRef = useRef(false);
+  const wakePinKeyRef = useRef(runtimePin.key);
+  const wakeSeqRef = useRef(0);
+  const [wakeRefusal, setWakeRefusal] = useState<Error | null>(null);
+  const [wakingCloud, setWakingCloud] = useState(false);
+
+  // Another pane may have woken this computer. A fresh successful read or
+  // a live stream supersedes a sleep notice, never an unrelated failure.
+  const clearWakeFeedback = useCallback(() => {
+    setError((current: unknown) => current && describeAppleError(current).action === "wake" ? null : current);
+    setWakeRefusal(null);
+  }, []);
+  useEffect(() => {
+    if (status) clearWakeFeedback();
+  }, [status, clearWakeFeedback]);
+  useEffect(() => {
+    if (streamLive) clearWakeFeedback();
+  }, [streamLive, clearWakeFeedback]);
+
+  // Reset machine-scoped wake state whenever the pane switches to another runtime pin
+  // and bump the monotonic wake sequence so an A -> B -> A race never lets an older A
+  // wake response clear or overwrite a newer A wake request.
+  useEffect(() => {
+    wakeSeqRef.current += 1;
+    wakePinKeyRef.current = runtimePin.key;
+    wakePendingRef.current = false;
+    setWakingCloud(false);
+    setWakeRefusal(null);
+  }, [runtimePin.key]);
+
   const handleStripAction = useCallback((action: AppleErrorAction) => {
-    setError(null);
-    if (action === "start") restart();
-    else if (action === "reconnect") stream.reconnect();
+    if (action === "wake" && wakePendingRef.current) return;
+    setWakeRefusal(null);
+    if (action !== "wake") setError(null);
+    if (action === "start") {
+      restart();
+    } else if (action === "reconnect") {
+      stream.reconnect();
+    } else if (action === "wake") {
+      const pin = runtimePinRef.current;
+      const pinKey = pin.key;
+      let instanceId: string | null = null;
+      if (pin.kind === "remote") {
+        const ref = { targetId: pin.targetId, hostname: pin.hostname };
+        instanceId = adeCloudLaneComputerForMachine(ref)?.instanceId ?? null;
+        if (!instanceId) {
+          const hostLower = pin.hostname?.trim().toLowerCase() ?? "";
+          const key = savedChatsMachineKey(pin.targetId) ?? cloudConnectionMachineKey(pin.targetId);
+          instanceId = adeCloudCloudComputersNow().find((c) => (
+            (hostLower !== "" && c.instanceId.toLowerCase() === hostLower)
+            || (key != null && c.machineKey?.toLowerCase() === key.toLowerCase())
+          ))?.instanceId ?? null;
+        }
+      }
+      const machineAction = window.ade.cloud?.machineAction;
+      if (instanceId && machineAction) {
+        const seq = ++wakeSeqRef.current;
+        wakePendingRef.current = true;
+        wakePinKeyRef.current = pinKey;
+        setWakingCloud(true);
+        const isCurrentWake = () =>
+          wakeSeqRef.current === seq
+          && runtimePinRef.current.key === pinKey
+          && wakePinKeyRef.current === pinKey;
+        void noteCloudPersonStart(instanceId)
+          .then(() => machineAction({ instanceId, action: "wake" }))
+          .then((result) => {
+            refreshCloudMachines();
+            if (!isCurrentWake()) return;
+            if (result && !result.ok) {
+              setWakeRefusal(makeAppleWakeRefusalError(result.message || "Could not wake this environment."));
+              return;
+            }
+            setError(null);
+            refreshList();
+          })
+          .catch((cause: unknown) => {
+            if (isCurrentWake()) setWakeRefusal(makeAppleWakeRefusalError(cause instanceof Error ? cause.message : "Couldn’t wake the computer just now."));
+          })
+          .finally(() => {
+            if (isCurrentWake()) {
+              wakePendingRef.current = false;
+              setWakingCloud(false);
+            }
+          });
+      } else {
+        setError(null);
+        refreshList();
+      }
+    }
     // `reinstall` has nothing to press: the sentence IS the instruction.
-  }, [restart, stream]);
+  }, [refreshList, restart, stream]);
 
   /* ── viewport ──────────────────────────────────────────────────────────── */
 
@@ -972,9 +1074,9 @@ function AppleDevicePaneOnMachine({
                     id: "apple-device-list",
                     tone: "error",
                     title: "Couldn't load this lane's simulators.",
-                    detail: describeAppleError(listError).sentence,
+                    detail: listFailureDetail(listError),
                     busy: refreshing,
-                    actions: [{ label: "Retry", onClick: refreshList, disabled: refreshing }],
+                    actions: [{ label: "Try again", onClick: refreshList, disabled: refreshing }],
                   }}
                 />
               </div>
@@ -1222,16 +1324,32 @@ function AppleDevicePaneOnMachine({
     }
   }
 
-  const stripError = error ?? shownStreamError;
+  // A rejected wake temporarily overlays the sleeping state. Dismiss just
+  // that response, keeping the original recovery action and its details.
+  const underlyingError = error ?? shownStreamError;
+  const showWakeRefusal = wakeRefusal && underlyingError && describeAppleError(underlyingError).action === "wake";
+  // A failed list read already has its own banner with one button; the same
+  // error in the strip above it said it twice with a second button.
+  const listBannerShown = state === "no-device" && !listLoaded && listFailed;
+  const stripError = showWakeRefusal
+    ? wakeRefusal
+    : listBannerShown && underlyingError === error && error != null && (error === listError || rawErrorText(error) === rawErrorText(listError))
+      ? null
+      : underlyingError;
   const strip = stripError != null
     ? (
       <AppleDeviceStatusStrip
         error={stripError}
+        busyAction={wakingCloud ? "wake" : null}
         onAction={(action) => {
-          setStreamError(null);
+          if (action !== "wake") setStreamError(null);
           handleStripAction(action);
         }}
         onDismiss={() => {
+          if (showWakeRefusal) {
+            setWakeRefusal(null);
+            return;
+          }
           setError(null);
           setStreamError(null);
         }}
@@ -1258,7 +1376,7 @@ function AppleDevicePaneOnMachine({
             onSecondaryAction={chooseAnotherDevice}
           />
         )
-        /* ANOTHER agent on another machine (`ade apple … --machine`) holds
+        /* ANOTHER agent on another machine (`daex apple … --machine`) holds
            this device: said here, so the simulator moving on its own has a
            reason; taking it back asks first. Never for this pane's own chat. */
         : otherAgentHolds && state !== "no-device"
@@ -1289,6 +1407,7 @@ function AppleDevicePaneOnMachine({
       className={cn("relative flex h-full min-h-0 min-w-0 flex-col bg-surface", className)}
     >
       {strip}
+      <AppleExpoPhoneBar laneId={laneId} pinRef={runtimePinRef} pinKey={runtimePin.key} hidden={hidden} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
         {/* §B3: the device sits on the tools grid's page, not on pure black.
             The STATIC gradient, never the shader — a 30 fps WebGL mesh behind

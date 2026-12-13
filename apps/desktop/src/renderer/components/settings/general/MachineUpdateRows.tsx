@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowRight, CircleNotch } from "@phosphor-icons/react";
 import type { ProjectMachine } from "../../../state/projectMachines";
 import { openExternalUrl } from "../../../lib/openExternal";
+import { relativeWhen } from "../../../lib/format";
 import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
 import { requestDownloadedUpdateInstall } from "../../app/autoUpdateInstallAction";
 import { updateRestartAction } from "../../app/updateRestartAction";
@@ -9,7 +10,9 @@ import { UpdateTrackChip } from "../../app/ChannelBadge";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import {
   canUpdateOtherMachines,
+  cancelCanaryRollout,
   isMachineUpdateBusy,
+  machineCanaryLine,
   requestMachineUpdates,
   useKnownAdeVersions,
   useMachineUpdates,
@@ -182,6 +185,12 @@ function MachineUpdateRow({
       target = snapshot.version;
       action = <span className="kit-tag">Downloading</span>;
     }
+    // One quiet line when a signed fast layer runs; no switch (zero setup).
+    const fastLayer = snapshot.activeFastLayer;
+    if (fastLayer && !status) {
+      const when = fastLayer.appliedAt ? relativeWhen(new Date(fastLayer.appliedAt).toISOString()) : null;
+      status = { ok: true, message: [fastLayer.version, "fast update", ...(when ? [when] : [])].join(" · ") };
+    }
   } else if (machine.online && fact?.connected) {
     const connected = fact.connected;
     const attempt = updates.attempts[machine.machineId] ?? null;
@@ -210,7 +219,30 @@ function MachineUpdateRow({
       );
     }
   }
-  if (!action) {
+  // Canary-first "Update all": the canary's step (also while it is offline,
+  // restarting), or the canary this one waits for.
+  const canary = machine.isThisMachine || cloudBox ? null : machineCanaryLine(updates, machine.machineId);
+  if (canary) {
+    status = { ok: true, message: canary.text };
+    // Its update is already under way: no Update button beside the step.
+    action = null;
+  }
+  if (canary?.waitingFor) {
+    const { canaryId, cancelLabel } = canary.waitingFor;
+    action = (
+      <button
+        type="button"
+        className="ade-modern-btn"
+        data-size="sm"
+        aria-label={cancelLabel}
+        title={cancelLabel}
+        onClick={() => cancelCanaryRollout(canaryId)}
+      >
+        Cancel
+      </button>
+    );
+  }
+  if (!action && !canary) {
     action = !machine.online && !machine.isThisMachine
       ? <span className="kit-tag">Offline</span>
       : fact?.connected && !target && machineBehindVersion(fact.connected, known)
@@ -219,6 +251,16 @@ function MachineUpdateRow({
           ? <span className="kit-tag" data-tone="ok">Up to date</span>
           : null;
   }
+
+  const manualUpdates = !cloudBox && (
+    machine.isThisMachine
+      ? snapshot.automaticInstall === false || snapshot.installMode === "manual"
+      : machine.online && fact?.connected != null
+        && (fact.connected.automaticInstall === false || machineUpdateIsManual(fact.connected, updates.attempts[machine.machineId]))
+  );
+  const manualUpdatesTag = manualUpdates
+    ? <span className="kit-tag ade-gen-mup-manual" title="Automatic updates are turned off on this computer">Manual updates</span>
+    : null;
 
   const versionLine = (
     <span className="ade-gen-mup-version">
@@ -235,6 +277,7 @@ function MachineUpdateRow({
     return (
       <div className="ade-gen-mup-bare">
         <span className="ade-gen-mup-bare-row">
+          {manualUpdatesTag}
           {versionLine}
           {action}
         </span>
@@ -255,6 +298,7 @@ function MachineUpdateRow({
         />
         <span className="ade-gen-mup-name">{name}</span>
         <UpdateTrackChip track={track} />
+        {manualUpdatesTag}
       </button>
       {versionLine}
       <span className="ade-gen-mup-action">{action}</span>

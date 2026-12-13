@@ -231,7 +231,7 @@ export function laneShareProblem(error: unknown, options: { pin?: OpenProjectBin
 
 /** A short line about the invite email of a create or re-send. */
 export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSentReason?: string | null } | null | undefined): string | null {
-  if (!directory || directory.emailSent !== false) return null;
+  if (!directory || directory.emailSent !== false || directory.emailNotSentReason == null) return null;
   switch (directory.emailNotSentReason) {
     case "not_configured":
       return "No email went out: invite emails are not set up yet. Copy the link and send it yourself.";

@@ -34,6 +34,11 @@ export type IntegrationConnectionState = {
   offer?: ConnectMethodId[];
   /** What already works, in a few words, for the card. */
   current?: string | null;
+  /**
+   * Why a card cannot help here (App Store Connect's key is kept off this
+   * computer): the request ends at once with this sentence, no card.
+   */
+  blocked?: string | null;
 };
 
 /**
@@ -51,6 +56,8 @@ export type IntegrationConnectAdapter = {
    * narrower than the full connection.
    */
   checkSignIn?(method: ConnectMethodId): Promise<IntegrationConnectionState>;
+  /** Right before the card opens (never on a status read): start slow setup the save will need. */
+  beforeCard?(): void;
 };
 
 export type IntegrationConnectDeps = {
@@ -64,9 +71,21 @@ export type IntegrationConnectDeps = {
  */
 const inFlight = new Map<string, Promise<IntegrationConnectRequestResult>>();
 
-/** `integration_connect.status`: every integration this runtime knows, never a credential. */
-export async function listIntegrationConnections(deps: Pick<IntegrationConnectDeps, "adapters">): Promise<IntegrationConnectionSummary[]> {
-  return await Promise.all(CONNECT_PROVIDER_IDS.map(async (provider): Promise<IntegrationConnectionSummary> => {
+/**
+ * `integration_connect.status`: every integration this runtime knows, or the
+ * one `provider` names, never a credential.
+ */
+export async function listIntegrationConnections(
+  deps: Pick<IntegrationConnectDeps, "adapters">,
+  rawArgs?: unknown,
+): Promise<IntegrationConnectionSummary[]> {
+  const named = readCardArgs(rawArgs).provider;
+  const only = typeof named === "string" ? named.trim().toLowerCase() : "";
+  if (only && !isConnectProviderId(only)) {
+    throw new Error(`Unknown integration "${only}". Use one of: ${CONNECT_PROVIDER_IDS.join(", ")}.`);
+  }
+  const providers = only ? CONNECT_PROVIDER_IDS.filter((provider) => provider === only) : CONNECT_PROVIDER_IDS;
+  return await Promise.all(providers.map(async (provider): Promise<IntegrationConnectionSummary> => {
     const label = connectProviderSpec(provider).label;
     const adapter = deps.adapters[provider];
     if (!adapter) return { provider, label, connected: false, account: null, detail: "Not available on this machine." };
@@ -128,6 +147,8 @@ async function askToConnect(
   if (before?.connected) {
     return { provider, connected: true, method: "already", account: before.account, next: CONNECT_NEXT_STEP[provider] };
   }
+  if (before?.blocked) throw new Error(before.blocked);
+  adapter.beforeCard?.();
 
   const savedNote = before?.storedOnThisMachine?.trim();
   const current = before?.current?.trim();

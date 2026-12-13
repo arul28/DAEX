@@ -14,7 +14,19 @@ import { focusedProjectWindow, focusedWindowExceptPopup, isProjectWindow, livePr
 import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../shared/parentAgentEnv";
 import { createLocalPasswordsAccess, registerBrowserTabPasswordsIpc } from "./services/passwords/localPasswordsBridge";
 import { createMessagesIntegrationService } from "./services/messagesIntegration/messagesIntegrationService";
-import { readMessagesInWorker, sendMessage, terminateMessagesReadWorkers } from "./services/messages";
+// `./services/messages` is loaded lazily on first macOS Messages read/send so
+// non-Messages launches never evaluate the worker client at boot.
+let messagesMod: typeof import("./services/messages") | null = null;
+let messagesModPromise: Promise<typeof import("./services/messages")> | null = null;
+async function loadMessagesMod(): Promise<typeof import("./services/messages")> {
+  if (messagesMod) return messagesMod;
+  const pending = (messagesModPromise ??= import("./services/messages").catch((error: unknown) => {
+    messagesModPromise = null;
+    throw error;
+  }));
+  messagesMod = await pending;
+  return messagesMod;
+}
 import { startMachineWipeWatch } from "./services/account/machineWipeDesktop";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
 import { initMainSentry, isMainSentryStarted } from "./sentry/initMain";
@@ -61,9 +73,13 @@ for (const stream of [process.stdout, process.stderr]) {
 // report from a machine where no project ever opened had no main-process log at
 // all. Machine-scoped by construction (`~/.ade/runtime/desktop-main.jsonl`), so
 // a headless `ade report-issue` finds it too. See `machineLogger.ts`.
+const RELAUNCH_FOREGROUND_ARG = "--daex-relaunch-foreground";
+let relaunchForegroundPending = process.argv.includes(RELAUNCH_FOREGROUND_ARG);
+
 logMachineEvent("info", "desktop.main_started", {
   pid: process.pid,
-  version: app.getVersion(),
+  version: effectiveAppVersion(app.getVersion()),
+  ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
   isPackaged: app.isPackaged,
   packageChannel: process.env.ADE_PACKAGE_CHANNEL ?? null,
   platform: process.platform,
@@ -224,7 +240,7 @@ import { appControlFrameEventLaneId } from "../shared/appControlFrameDemand";
 import { createProcessRegistryService } from "./services/runtime/processRegistryService";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
 import type { createConflictService } from "./services/conflicts/conflictService";
-import { recoverOrphanedAdeAgentProcesses } from "./services/processes/orphanedAgentProcessReaper";
+// `./services/processes/orphanedAgentProcessReaper` is loaded lazily in deferred startup.
 import type { createTestService } from "./services/tests/testService";
 import type { createGitOperationsService } from "./services/git/gitOperationsService";
 import { readHeadShaViaFs } from "./services/git/gitHeadFs";
@@ -257,15 +273,14 @@ import {
   type ShellConfigEnv,
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
-import { disposeAllCursorSdkConnections } from "./services/chat/cursorSdkPool";
-import { recoverCursorSdkWorkerOrphans } from "./services/chat/cursorSdkWorkerOrphans";
+// `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
 import { createChatRuntimeBudget } from "./services/chat/chatRuntimeBudget";
 import { createGithubService } from "./services/github/githubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
 import { consumeFirstOpenStabilityMarker } from "./services/projects/projectLocalDatabase";
 import type { createPrService } from "./services/prs/prService";
-import { uploadHostedPrProofFile } from "./services/prs/prBodyProofStaging";
+// `./services/prs/prBodyProofStaging` is loaded lazily when a PR proof upload runs.
 import type { createPrPollingService } from "./services/prs/prPollingService";
 import { createTerminalWatchService } from "./services/pty/terminalWatchService";
 import { openExternalUrl } from "./services/shared/externalLinks";
@@ -309,7 +324,7 @@ import { localLinkOwnership } from "../../../ade-cli/src/services/projects/local
 import { projectRegistryDiagnosticAttachment } from "../../../ade-cli/src/services/projects/projectRegistryJournal";
 import { isRemoteMachineEvent } from "./sentry/desktopDiagnostics";
 import { buildRosterSnapshot } from "../../../ade-cli/src/services/sync/rosterBuilder";
-import { activeCompileCacheDir, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
+import { activeCompileCacheDir, flushActiveCompileCache, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
 import {
   detectDefaultBaseRef,
   hasGitEntryAbove,
@@ -322,7 +337,7 @@ import {
   readGitOriginUrl,
   type RecentProjectInspection,
 } from "./services/projects/recentProjectSummary";
-import { browseProjectDirectories } from "./services/projects/projectBrowserService";
+// `./services/projects/projectBrowserService` is loaded lazily when browsing directories.
 import { resolveWindowTabRoots } from "./services/projects/windowTabRootAuthorization";
 import {
   parseSavedRemoteProjectBinding as parseSavedRemoteProjectBindingWith,
@@ -436,7 +451,12 @@ import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopE
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
 import { markAppImageDowngrade } from "./services/localRuntime/appImageRuntime";
-import { checkRuntimeServiceRemovable, installRuntimeService, uninstallRuntimeService } from "../../../ade-cli/src/serviceManager";
+import {
+  checkRuntimeServiceRemovable,
+  installRuntimeService,
+  kickstartRuntimeServiceImmediateAsync,
+  uninstallRuntimeService,
+} from "../../../ade-cli/src/serviceManager";
 import {
   deferToRunningWindowsInstall,
   startWindowsInstallProgress,
@@ -471,8 +491,10 @@ import { flushStagedBoardMoves } from "./services/adeActions/sessionBoardMove";
 import {
   createUsageTrackingService,
   isUsageSnapshot,
+  type AccountLiveQuotaFetcher,
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
+import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import { createBudgetCapService } from "./services/usage/budgetCapService";
@@ -523,6 +545,12 @@ import {
 import { createArtifactMediaServer } from "./services/computerUse/artifactMediaServer";
 import { respondToSceneProtocolRequest } from "./services/scenes/sceneDocumentStore";
 import { createIosSimulatorService } from "./services/ios/iosSimulatorService";
+// `./services/appStoreConnect/ascProcess` is loaded lazily when reading ASC credentials.
+import {
+  APP_STORE_CONNECT_VAULT_KEY,
+  APP_STORE_CONNECT_VAULT_KIND,
+  APP_STORE_CONNECT_VAULT_SCOPE,
+} from "../shared/appStoreConnect";
 import { createMacDesktopService } from "./services/macDesktop/macDesktopService";
 import { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
 import { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";
@@ -546,7 +574,7 @@ import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBr
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
-import { renderScenePreview } from "./services/scenes/scenePreviewRenderer";
+// `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
 import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
@@ -554,10 +582,9 @@ import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
-import {
-  createDesktopCrashReferee,
-  type CrashRefereeTelemetryEvent,
-  type DesktopCrashReferee,
+import type {
+  CrashRefereeTelemetryEvent,
+  DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
 import {
   DAEX_UI_INDEX_URL,
@@ -571,7 +598,14 @@ import {
   runLegacyOriginMigration,
   type OriginMigrationAnalyticsOutcome,
 } from "./services/uiProtocol/legacyOriginMigration";
-import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
+import type { DesktopBootHandle } from "./bootShimEntry";
+import {
+  effectiveAppVersion,
+  isLayerApplied,
+  shellAppVersion,
+} from "./services/updates/effectiveAppVersion";
+import { flushLayerBootTelemetry } from "./services/updates/layerTelemetry";
+import { createAutoUpdateService, shouldShowInstalledNotice, updateHasRunningAgents, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
   type PowerSuspendResumeSource,
@@ -593,6 +627,11 @@ import {
   runNativeUpdateInstall,
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
+import {
+  createFileSentKeysStore,
+  createUpdateHealthReporter,
+  runLaunchHealthCheckIns,
+} from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
@@ -626,19 +665,34 @@ import {
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
-import { followRenamedProject } from "../../../ade-cli/src/services/projects/renamedFolder";
+// `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
+let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
+function loadRenamedFolderModule() {
+  renamedFolderModPromise ??= import("../../../ade-cli/src/services/projects/renamedFolder").catch((error: unknown) => {
+    renamedFolderModPromise = null;
+    throw error;
+  });
+  return renamedFolderModPromise;
+}
 import { createQuitPrompt } from "./services/runtime/quitPrompt";
 import { createUpdateImpactProbe, settledWithin } from "./services/runtime/updateImpactProbe";
 import { registerBackgroundServiceControls } from "./services/runtime/backgroundServiceControls";
 import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/liveTurnProjects";
+import { createDesktopFastLayerHost } from "./services/updates/desktopFastLayerHost";
+import {
+  desktopShellCompatCandidates,
+  isFastLayerSupportedPlatform,
+  resolveLayerRuntime,
+  resolveLayersRootDir,
+} from "./services/shared/layers";
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
-import { collectDiagnosticReport } from "./services/diagnostics/diagnosticReportService";
+// `./services/diagnostics/diagnosticReportService` and `./services/runtime/tempCleanupService` are loaded lazily on demand.
 import { createAgentToolsCacheService } from "./services/tools/agentToolsCacheService";
 import { enablePinnedToolFetch } from "../../../ade-cli/src/services/tools/onDemand";
 import { DEFAULT_RELEASE_REPOSITORY } from "./services/updates/autoUpdateVersions";
-import { cleanupStaleTempArtifacts } from "./services/runtime/tempCleanupService";
+
 import type { Logger } from "./services/logging/logger";
 import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./desktopUserDataPath";
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
@@ -1285,9 +1339,9 @@ function adeWindowWebPreferences(): WebPreferences {
     additionalArguments: [
       `${PACKAGE_CHANNEL_ARGV_PREFIX}${normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)}`,
       // Same reason: the "Beta" label next to the logo is drawn at first paint.
-      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(app.getVersion())}`,
+      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(effectiveAppVersion(app.getVersion()))}`,
       // The boot splash plays its full reveal once per version, decided at first paint.
-      `${APP_VERSION_ARGV_PREFIX}${app.getVersion()}`,
+      `${APP_VERSION_ARGV_PREFIX}${effectiveAppVersion(app.getVersion())}`,
       ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
       ...(originMigrationPending ? [ORIGIN_MIGRATION_PENDING_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
@@ -1424,6 +1478,19 @@ async function createWindow(args: {
       revealHardCapTimer = null;
     }
   };
+  const consumeRelaunchForeground = (): void => {
+    if (!relaunchForegroundPending) return;
+    relaunchForegroundPending = false;
+    if (process.platform === "darwin") {
+      void app.dock?.show();
+      app.focus({ steal: true });
+    } else {
+      app.focus();
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
   const showWindowOnce = (): void => {
     if (revealed) return;
     revealed = true;
@@ -1442,7 +1509,11 @@ async function createWindow(args: {
     } else if (shouldRestoreMaximized && process.platform === "linux") {
       win.maximize();
     }
-    if (!win.isFocused()) win.focus();
+    if (relaunchForegroundPending) {
+      consumeRelaunchForeground();
+    } else if (!win.isFocused()) {
+      win.focus();
+    }
   };
 
   if (deferRevealUntilRendererReady) {
@@ -1454,12 +1525,14 @@ async function createWindow(args: {
       pendingWindowRevealByWebContentsId.delete(wcId);
       if (win.isDestroyed()) return;
       // An external path (e.g. deeplink / capture / second-instance) showed
-      // the window before `IPC.appRendererReady`: still restore saved state.
+      // the window before `IPC.appRendererReady`: still restore saved state
+      // and foreground if this launch came from a user-initiated relaunch.
       if (shouldRestoreFullScreen) {
         win.setFullScreen(true);
       } else if (shouldRestoreMaximized) {
         win.maximize();
       }
+      consumeRelaunchForeground();
     });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;
@@ -2220,12 +2293,16 @@ app.whenReady().then(async () => {
       });
     }
   });
-  // Pre-window crash referee (PR #3166): evaluates evidenced pre-window crashes
-  // before creating any BrowserWindow. Rolls back cleanly to the verified external
-  // rescue fallback payload on 2 consecutive evidenced crashes of the same build.
+  // Unified pre-window crash referee (owned by bootShimEntry.ts on globalThis.__daexBoot):
+  // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
+  // zero double-counting between JS layer strikes and native shell rollback.
+  const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  const runningAppVersion = effectiveAppVersion(app.getVersion());
+  const runningShellVersion = shellAppVersion(app.getVersion());
+  const runningLayerApplied = isLayerApplied();
   const pendingCrashRefereeTelemetry: CrashRefereeTelemetryEvent[] = [];
   let desktopCrashReferee: DesktopCrashReferee | null = null;
-  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL)) {
+  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) && bootHandle?.beginUnifiedCrashReferee) {
     const bootLogger = getMachineMainLogger();
     const earlyGlobalStatePath = path.join(app.getPath("userData"), "ade-state.json");
     let previousVersionForReferee: string | null = null;
@@ -2246,12 +2323,8 @@ app.whenReady().then(async () => {
       crashDumpsDir = null;
     }
     try {
-      desktopCrashReferee = createDesktopCrashReferee({
-        version: app.getVersion(),
+      const bootDecision = await bootHandle.beginUnifiedCrashReferee({
         previousVersion: previousVersionForReferee,
-        adeHome: resolveMachineAdeDir(),
-        channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-        execPath: process.execPath,
         crashDumpsDir,
         logger: bootLogger,
         stopService: async () => {
@@ -2262,18 +2335,16 @@ app.whenReady().then(async () => {
           pendingCrashRefereeTelemetry.push(event);
         },
       });
-      if (desktopCrashReferee) {
-        const bootDecision = await desktopCrashReferee.beginBoot(process.pid);
-        if (bootDecision.action === "rolled_back") {
-          bootLogger.warn("crashReferee.exiting_after_rollback", {
-            brokenVersion: app.getVersion(),
-            restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
-          });
-          await flushSentry(1_500).catch(() => undefined);
-          bootLogger.flushSync?.();
-          app.exit(0);
-          return;
-        }
+      desktopCrashReferee = bootHandle.desktopCrashReferee ?? null;
+      if (bootDecision?.action === "rolled_back") {
+        bootLogger.warn("crashReferee.exiting_after_rollback", {
+          brokenVersion: runningAppVersion,
+          restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
+        });
+        await flushSentry(1_500).catch(() => undefined);
+        bootLogger.flushSync?.();
+        app.exit(0);
+        return;
       }
     } catch (error) {
       bootLogger.warn("crashReferee.begin_boot_failed", {
@@ -2487,12 +2558,31 @@ app.whenReady().then(async () => {
   let saved = readGlobalState(globalStatePath);
   // A project whose folder the person renamed while the app was closed: the
   // clean-up below would drop it from the list, so its new folder goes in first.
-  for (const recent of saved.recentProjects ?? []) {
-    if (recent.remote || !recent.rootPath || fs.existsSync(recent.rootPath)) continue;
-    const renamed = await followRenamedProject(recent.rootPath).catch(() => null);
-    if (!renamed) continue;
-    saved = remapGlobalStateForMove(saved, renamed, normalizeProjectRootPath);
-    writeGlobalState(globalStatePath, saved);
+  // Keep `renamedFolder` lazy so normal launches (where every local recent path
+  // exists) never evaluate the module at startup.
+  const missingLocalRecentProjects = (saved.recentProjects ?? []).filter(
+    (recent) => !recent.remote && Boolean(recent.rootPath) && !fs.existsSync(recent.rootPath),
+  );
+  if (missingLocalRecentProjects.length > 0) {
+    try {
+      const { followRenamedProject } = await loadRenamedFolderModule();
+      for (const recent of missingLocalRecentProjects) {
+        const renamed = await followRenamedProject(recent.rootPath).catch((error: unknown) => {
+          logMachineEvent("warn", "desktop.renamed_recent_reconcile_failed", {
+            projectRoot: recent.rootPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        if (!renamed) continue;
+        saved = remapGlobalStateForMove(saved, renamed, normalizeProjectRootPath);
+        writeGlobalState(globalStatePath, saved);
+      }
+    } catch (error: unknown) {
+      logMachineEvent("warn", "desktop.renamed_recent_module_load_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const fallbackProjectRoot = path.resolve(
     app.getPath("userData"),
@@ -2808,7 +2898,10 @@ app.whenReady().then(async () => {
   const messagesIntegration = createMessagesIntegrationService({
     userDataDir: app.getPath("userData"),
     reader: process.platform === "darwin"
-      ? { read: (request) => readMessagesInWorker(request), send: (input) => sendMessage(input) }
+      ? {
+          read: async (request) => (await loadMessagesMod()).readMessagesInWorker(request),
+          send: async (input) => (await loadMessagesMod()).sendMessage(input),
+        }
       : null,
     logger: { info: (event, data) => localRuntimeLogger.info(event, data), warn: (event, data) => localRuntimeLogger.warn(event, data) },
   });
@@ -3029,11 +3122,14 @@ app.whenReady().then(async () => {
       }),
       // `ade scene preview`: a hidden, isolated window per render. The fonts
       // come from the packaged renderer's assets, or the packages in a dev run.
-      scenePreview: (request) => renderScenePreview(request, {
-        appPath: app.getAppPath(),
-        rendererDir: path.join(__dirname, "../renderer"),
-        logger: builtInBrowserBridgeLogger,
-      }),
+      scenePreview: async (request) => {
+        const { renderScenePreview } = await import("./services/scenes/scenePreviewRenderer");
+        return renderScenePreview(request, {
+          appPath: app.getAppPath(),
+          rendererDir: path.join(__dirname, "../renderer"),
+          logger: builtInBrowserBridgeLogger,
+        });
+      },
       // Windows: an elevated desktop's pipe refuses the background service.
       // A lasting state, so the renderer docks a banner for it.
       onElevatedDesktop: () => {
@@ -3101,6 +3197,11 @@ app.whenReady().then(async () => {
     if (reveal) reveal();
   });
   let layerHealthyReported = false;
+  // Settles once the renderer reports a healthy boot (update health check-ins wait on it).
+  let markLayerHealthySeen: () => void = () => {};
+  const layerHealthySeen = new Promise<void>((resolve) => {
+    markLayerHealthySeen = resolve;
+  });
   const trustedLayerHealthyHandle = createTrustedIpcHandle(getMachineMainLogger());
   trustedLayerHealthyHandle(IPC.layerHealthy, () => {
     if (!layerHealthyReported) {
@@ -3113,6 +3214,7 @@ app.whenReady().then(async () => {
         throw new Error("Failed to persist boot health marker");
       }
       layerHealthyReported = true;
+      markLayerHealthySeen();
       if (desktopCrashReferee) {
         const refereeForGc = desktopCrashReferee;
         setTimeout(() => {
@@ -3359,18 +3461,27 @@ app.whenReady().then(async () => {
   };
   const productAnalyticsStateFile = defaultProductAnalyticsStateFile(machineAdeLayout.adeDir);
   // As Sentry decides it: a package that did not come from a release workflow is `development`.
-  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: app.getVersion() });
+  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: runningAppVersion });
   const productAnalyticsService = getSharedProductAnalyticsService(productAnalyticsStateFile, () =>
     createProductAnalyticsService({
       stateFilePath: productAnalyticsStateFile,
       logger: localRuntimeLogger,
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
+      shellVersion: runningShellVersion,
+      layerApplied: runningLayerApplied,
       runtimeMode: app.isPackaged ? "desktop_packaged" : "desktop_development",
       releaseChannel: analyticsReleaseChannel,
       machineId: machineTelemetryIdReader(telemetryAdeDir),
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  if (bootHandle) {
+    flushLayerBootTelemetry({
+      events: bootHandle.drainBootEvents(),
+      analytics: productAnalyticsService,
+      surface: "desktop",
+    });
+  }
   // Flush any pre-window crash referee telemetry recorded during early boot
   // (plus the most recent durable rollback audit so an immediate-exit rollback
   // reports on the very next launch without losing its PostHog event).
@@ -3501,7 +3612,7 @@ app.whenReady().then(async () => {
   // Set once the diagnostics service exists, which is created after the pool.
   let reportAppFallback: ((reason: string) => void) | null = null;
   let reportedAppFallbackSince: string | null = null;
-  const localRuntimePool = new LocalRuntimeConnectionPool(app.getVersion(), localRuntimeLogger, {
+  const localRuntimePool = new LocalRuntimeConnectionPool(runningAppVersion, localRuntimeLogger, {
     // A dev app's brain must never compete for the machine-wide sync host
     // lease: on 2026-09-21 a lane dev brain on a custom socket took the lease
     // from the installed ADE twice, and the agents running under that brain
@@ -4471,10 +4582,20 @@ app.whenReady().then(async () => {
   // week old, so nothing this launch creates is at stake.
   afterFirstLoadStarts.push({
     name: "temp_cleanup",
-    run: () => cleanupStaleTempArtifacts({
-      tempRoot: app.getPath("temp"),
-      logger: updateLogger,
-    }),
+    run: () => {
+      void import("./services/runtime/tempCleanupService")
+        .then(({ cleanupStaleTempArtifacts }) =>
+          cleanupStaleTempArtifacts({
+            tempRoot: app.getPath("temp"),
+            logger: updateLogger,
+          }),
+        )
+        .catch((error: unknown) => {
+          updateLogger.warn("runtime.temp_cleanup_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    },
   });
   let runtimeServiceUninstalledForUpdate = false;
   let autoUpdateInstallRollbackReason: string | null = null;
@@ -4563,6 +4684,24 @@ app.whenReady().then(async () => {
     // directory at once if it is already listening.
     await clearUpdateAnnouncement();
   };
+  const readUpdateActivity = async () => {
+    if (!shouldUseInProcessProjectRuntime()) return localRuntimePool.activitySummary();
+    const activeAgentTurns = [...projectContexts.values()].some((ctx) => ctx.agentChatService?.hasActiveWorkloads()) ? 1 : 0;
+    return { activeAgentTurns, idle: activeAgentTurns === 0, activeAgentCliSessions: 0 };
+  };
+  const confirmAutomaticStop = async (): Promise<void> => {
+    const activity = await readUpdateActivity().catch((error: unknown) => {
+      updateLogger.warn("autoUpdate.activity_before_stop_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!activity || updateHasRunningAgents(activity)) {
+      throw new InstallOnQuitDeferredError({
+        action: "defer",
+        version: autoUpdateService.getSnapshot().version ?? "",
+        reason: activity ? "agents_running" : "work_unknown",
+      });
+    }
+  };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
     { closeAfterInstall, automaticInstall }: { closeAfterInstall: boolean; automaticInstall?: boolean },
@@ -4628,6 +4767,7 @@ app.whenReady().then(async () => {
       });
     }
     if (!shouldRepairRuntimeServiceOnFallback) {
+      if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
       updateLogger.info("autoUpdate.prepare_quit_and_install_done", {
         serviceManaged: false,
       });
@@ -4636,7 +4776,6 @@ app.whenReady().then(async () => {
     // The brain this uninstall stops keeps its chats and CLIs at work for the
     // next start, with the continue cap starting again: the update was accepted.
     const brainIntentTarget = { runtimeDir: machineAdeLayout.runtimeDir, socketPath: machineAdeLayout.socketPath };
-    noteBrainStopIntent("accepted_update", brainIntentTarget);
     // Before the brain stops: every device and the account directory learn
     // this is an update, not a lost machine. Same on Windows, before NSIS.
     updateInstallAnnouncedToBrain = true;
@@ -4645,6 +4784,10 @@ app.whenReady().then(async () => {
       targetVersion: autoUpdateService.getSnapshot().version ?? null,
       budgetMs: 2_000,
     });
+    // A turn may have started during draft saves or the device announcement.
+    // An aborted install must leave no stop intent on the running brain.
+    if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
+    noteBrainStopIntent("accepted_update", brainIntentTarget);
     const result = await uninstallRuntimeService();
     if (!result.ok) {
       clearBrainStopIntent(brainIntentTarget);
@@ -4779,10 +4922,112 @@ app.whenReady().then(async () => {
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
+  // macOS & Windows fast signed-layer updates (Chapter 3 Waves 3-4): only
+  // packaged builds with a release feed; dev builds have no shell-compat.json
+  // and stay off.
+  const fastLayerRuntime = isFastLayerSupportedPlatform(process.platform) && hasUpdateFeed
+    ? resolveLayerRuntime({
+        isPackaged: app.isPackaged,
+        env: process.env,
+        shellVersion: app.getVersion(),
+        resourcesDir: process.resourcesPath ?? null,
+        candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
+      })
+    : null;
+  if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
+    // Without the stamped contract no layer can be trusted: full updates only.
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+  }
+  const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
+    await saveWindowDraftsBeforeQuit(
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      (event, meta) => logMachineEvent("warn", event, meta),
+    );
+    try {
+      session.defaultSession.flushStorageData();
+    } catch (error) {
+      updateLogger.warn("autoUpdate.storage_flush_failed", {
+        phase: "fast_layer_relaunch",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // Multi-window + SSH tabs come back after the relaunch (Wave 1).
+    persistUpdateWorkspace();
+    return resumeChats
+      ? (await updateImpactProbe.liveChats()).filter((chat) => chat.resumable !== false)
+      : [];
+  };
+  const fastLayerHost = fastLayerRuntime
+    ? createDesktopFastLayerHost({
+        logger: updateLogger,
+        platform: process.platform,
+        shellVersion: app.getVersion(),
+        effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
+        bootHandle: bootHandle ?? null,
+        layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
+        layerRuntime: fastLayerRuntime,
+        trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+        productAnalyticsService,
+        brainIsManagedService: () => shouldRepairRuntimeServiceOnFallback && localRuntimePool.getStatus().appFallback === null,
+        // The updater saves drafts for both apply and rollback before its
+        // last activity check. Don't open another await on draft saves here.
+        prepareRelaunch: async () => [],
+        noteBrainUpdateStop: () => {
+          noteBrainStopIntent("accepted_update", {
+            runtimeDir: machineAdeLayout.runtimeDir,
+            socketPath: machineAdeLayout.socketPath,
+          });
+          // A launchd Brain restarts on its own; the pool must not "repair" it meanwhile.
+          if (shouldRepairRuntimeServiceOnFallback) localRuntimePool.beginUpdateWindow("fast_layer_brain_restart", 30_000);
+        },
+        clearBrainUpdateStop: () => {
+          clearBrainStopIntent({ runtimeDir: machineAdeLayout.runtimeDir, socketPath: machineAdeLayout.socketPath });
+          localRuntimePool.endUpdateWindow("fast_layer_brain_restart_failed");
+        },
+        kickstartBrain: kickstartRuntimeServiceImmediateAsync,
+        reloadWindows: () => {
+          for (const win of adeWindows()) {
+            if (win.isDestroyed()) continue;
+            try {
+              win.webContents.reloadIgnoringCache();
+            } catch (error) {
+              updateLogger.warn("autoUpdate.fast_layer_reload_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        },
+        hasVisibleWindow: () => adeWindows().some((win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized()),
+        markRestoreWorkspaceOnLaunch: () => {
+          writeGlobalState(globalStatePath, {
+            ...readGlobalState(globalStatePath),
+            restoreUpdateWorkspaceOnLaunch: true,
+          });
+        },
+        relaunchApp: (options) => {
+          const foreground = options?.foreground ?? false;
+          bootHandle?.reportCleanQuit();
+          updateLogger.flushSync?.();
+          // Release Electron's single-instance lock before spawning the
+          // replacement process so Windows never drops the relaunch on a
+          // transient lock-holder race.
+          try {
+            app.releaseSingleInstanceLock();
+          } catch {
+            // Best-effort lock release.
+          }
+          const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_FOREGROUND_ARG);
+          app.relaunch({ args: foreground ? [...baseArgs, RELAUNCH_FOREGROUND_ARG] : baseArgs });
+          app.exit(0);
+        },
+      })
+    : undefined;
   const autoUpdateService = createAutoUpdateService({
+    fastLayer: fastLayerHost ? { ...fastLayerHost, prepare: prepareFastLayerRelaunch } : undefined,
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
-    currentVersion: app.getVersion(),
+    currentVersion: runningAppVersion,
+    shellVersion: app.getVersion(),
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -4827,7 +5072,7 @@ app.whenReady().then(async () => {
             syncAccountTrackPolicy({
               policy,
               auth,
-              runningVersion: app.getVersion(),
+              runningVersion: runningAppVersion,
               trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
               readSavedTrack: () => readSavedUpdateTrack(),
               writeSavedTrack: (track) => writeSavedUpdateTrack(track),
@@ -4856,7 +5101,13 @@ app.whenReady().then(async () => {
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
     onBeforeInstallHandoff: crashRefereeForHooks
-      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate(handoff)
+      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate({
+          ...handoff,
+          // Always record the immutable shell binary's version for fallback rescue
+          // staging (not the desktop JS layer's effective version), so rescue
+          // archives match the `.app` / installer actually on disk.
+          currentVersion: app.getVersion(),
+        })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
@@ -4875,7 +5126,7 @@ app.whenReady().then(async () => {
     // The remedy for a wedged updater session. Same quit warnings as any quit,
     // so running agents are never ended without the user seeing them.
     relaunchApp: () => requestQuitAfterWarnings(null, "relaunch"),
-    getRuntimeActivitySummary: () => localRuntimePool.activitySummary(),
+    getRuntimeActivitySummary: readUpdateActivity,
     osUserActiveProvider: () => updaterUserActivityProbe.read(),
     suspendResumeSource: updaterPowerSuspendResumeSource,
     criticalAutoApplyBlockers: [
@@ -4937,7 +5188,7 @@ app.whenReady().then(async () => {
   markMainBoot("updateServiceMs");
   startupRecovery = createDesktopStartupRecovery({
     logger: getMachineMainLogger(),
-    runningVersion: app.getVersion(),
+    runningVersion: runningAppVersion,
     globalStatePath,
     releaseRepository: packagedReleaseRepository,
     install: !app.isPackaged ? "dev_build" : hasUpdateFeed ? "supported" : "unsupported",
@@ -4966,8 +5217,10 @@ app.whenReady().then(async () => {
   // Once per launch, to Sentry Logs: how many machines run a build is what
   // the beta gate reads before a beta becomes stable.
   updateLogger.info("app.started", {
-    version: app.getVersion(),
-    runningTrack: updateTrackOfVersion(app.getVersion()),
+    version: runningAppVersion,
+    shellVersion: runningShellVersion,
+    layerApplied: runningLayerApplied,
+    runningTrack: updateTrackOfVersion(runningAppVersion),
     selectedTrack: hasUpdateFeed ? readSavedUpdateTrack()?.track ?? null : null,
     packageChannel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) ?? "stable",
     platform: process.platform,
@@ -5019,7 +5272,7 @@ app.whenReady().then(async () => {
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
-      runningVersion: app.getVersion(),
+      runningVersion: runningAppVersion,
       deps: {
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
         trafficCopAuth: await getTrafficCopAuthContext(),
@@ -5093,15 +5346,16 @@ app.whenReady().then(async () => {
    */
   const autoDiagnosticsService = createAutoDiagnosticsService({
     stateFilePath: resolveAutoDiagnosticsStateFile(machineAdeLayout.adeDir),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     logger: localRuntimeLogger,
     capture: (input) => productAnalyticsService.capture(input),
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
+      const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
       const result = await collectDiagnosticReport(
         {
-          appVersion: app.getVersion(),
+          appVersion: runningAppVersion,
           packageChannel: normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           releaseChannel: analyticsReleaseChannel,
           isPackaged: app.isPackaged,
@@ -5218,6 +5472,7 @@ app.whenReady().then(async () => {
     const registry = new ProjectRegistry();
     registry.setFolderReadSkip(() => true);
     if (registry.findByRootPath(root) && fs.existsSync(root)) return null;
+    const { followRenamedProject } = await loadRenamedFolderModule();
     const renamed = await followRenamedProject(root).catch((error: unknown) => {
       localRuntimeLogger.warn("project.renamed_folder_follow_failed", { projectRoot: root, error: error instanceof Error ? error.message : String(error) });
       return null;
@@ -5321,7 +5576,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     argv: process.argv,
     env: process.env,
-    version: app.getVersion(),
+    version: runningAppVersion,
     // Read on every packaged Windows launch, so a note never outlives the
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
@@ -5349,7 +5604,7 @@ app.whenReady().then(async () => {
     // this transaction is already reinstalling and restarting.
     localRuntimePool.beginUpdateWindow("post_update_transaction");
     postUpdateTransactionDone = runUpdateTransaction({
-      installedVersion: app.getVersion(),
+      installedVersion: runningAppVersion,
       expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
         // Read who is serving this machine BEFORE the service is replaced. A
@@ -5463,6 +5718,29 @@ app.whenReady().then(async () => {
       });
   }
 
+  // Update health check-ins (`updateHealthReporter.ts`): once this launch's
+  // boot is healthy and its update transaction has finished, tell Traffic Cop
+  // how the running version went, plus any recent crash rollback or install
+  // that did not land. One send per version and outcome; signed out, offline
+  // or a development build sends nothing. Never waits on startup.
+  if (app.isPackaged && hasUpdateFeed) {
+    const healthReporter = createUpdateHealthReporter({
+      store: createFileSentKeysStore(path.join(app.getPath("userData"), "update-health-reports.json")),
+      getBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+      getAuth: getTrafficCopAuthContext,
+      logger: updateLogger,
+    });
+    void runLaunchHealthCheckIns({
+      reporter: healthReporter,
+      ready: Promise.all([layerHealthySeen, postUpdateTransactionDone ?? Promise.resolve()]),
+      delayMs: DEFERRED_LAUNCH_JOBS_DELAY_MS,
+      getSnapshot: () => autoUpdateService.getSnapshot(),
+      readQuarantined: () => desktopCrashReferee?.crashReferee.readState().quarantinedVersions ?? [],
+      running: { version: runningAppVersion, shellVersion: runningShellVersion, layerApplied: runningLayerApplied },
+      logger: updateLogger,
+    });
+  }
+
   // Only the in-process runtime reaches this (see __ADE_IN_PROCESS_PROJECT_RUNTIME__);
   // a build without it keeps a stub, and its service graph is not bundled.
   const initContextForProjectRoot = !(typeof __ADE_IN_PROCESS_PROJECT_RUNTIME__ !== "boolean" || __ADE_IN_PROCESS_PROJECT_RUNTIME__)
@@ -5498,6 +5776,7 @@ app.whenReady().then(async () => {
         createProjectConfigService,
         createAutomationAdeActionLookup,
         getAdeActionDomainServices,
+        stopCloudExpoForLane,
         requestSessionAttentionForRuntime,
         createSyncService,
         openKvDb,
@@ -5657,6 +5936,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -6066,7 +6346,7 @@ app.whenReady().then(async () => {
       logger,
       projectConfigService,
       projectRoot,
-      modelManifest: { adeVersion: app.getVersion(), fetchRemote: true },
+      modelManifest: { adeVersion: runningAppVersion, fetchRemote: true },
     });
 
     const onboardingService = createOnboardingService({
@@ -6191,6 +6471,7 @@ app.whenReady().then(async () => {
       uploadHostedProofFile: async (filePath, contentType) => {
         const baseUrl = getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir })?.trim() || "";
         if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
+        const { uploadHostedPrProofFile } = await import("./services/prs/prBodyProofStaging");
         return await uploadHostedPrProofFile(filePath, contentType, {
           baseUrl,
           getAccessToken: () => getAccountAccessToken(),
@@ -7355,14 +7636,40 @@ app.whenReady().then(async () => {
         emitProjectEvent(projectRoot, IPC.iosSimulatorEvent, payload),
       // Lane-device cleanup and idle power-off for this project.
       backgroundMaintenance: true,
+      readAppStoreConnectCredential: async ({ teamSelector, projectKeys }) => {
+        const listed = await accountVaultBridge.list(APP_STORE_CONNECT_VAULT_SCOPE).catch(() => null);
+        const fetched = listed?.ok
+          ? await accountVaultBridge.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY).catch(() => null)
+          : null;
+        const vault = listed?.ok
+          ? {
+            list: () => listed.value,
+            get: (_scope: string, _kind: typeof APP_STORE_CONNECT_VAULT_KIND, _key: string) =>
+              fetched?.ok ? (fetched.value ?? null) : null,
+          }
+          : null;
+        const { readAppStoreConnectCredentialHere } = await import("./services/appStoreConnect/ascProcess");
+        return readAppStoreConnectCredentialHere({
+          vault,
+          device: {
+            getSync: (key) => new EncryptedFileCredentialStore({
+              secretsDir: resolveMachineAdeLayout().secretsDir,
+              credentialChangePollIntervalMs: null,
+            }).getSync(key),
+          },
+          teamSelector,
+          projectKeys,
+          warn: (event, data) => logger.warn(event, data),
+        });
+      },
     });
-    // An archived or deleted lane lets go of its Apple device session here;
-    // the device itself goes in `releaseLaneAppleDevice`.
-    if (iosSimulatorService) {
-      laneTeardownDeps.iosSimulatorService = {
-        stopForLane: (laneId: string) => iosSimulatorService.stopForLane(laneId),
-      };
-    }
+    // An archived or deleted lane lets go of its local and cloud previews.
+    // The local device itself goes in `releaseLaneAppleDevice`.
+    laneTeardownDeps.iosSimulatorService = {
+      stopForLane: async (laneId) => {
+        await Promise.all([iosSimulatorService?.stopForLane(laneId), stopCloudExpoForLane(laneId)]);
+      },
+    };
     /**
      * Brain-side video forwarder for this embedded host.
      *
@@ -7826,8 +8133,10 @@ app.whenReady().then(async () => {
         listProjects: listMobileSyncProjects,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
-        browseDirectories: async (input: ProjectBrowseInput) =>
-          browseProjectDirectories(input),
+        browseDirectories: async (input: ProjectBrowseInput) => {
+          const { browseProjectDirectories } = await import("./services/projects/projectBrowserService");
+          return browseProjectDirectories(input);
+        },
         getDefaultParentDir: async () =>
           projectScaffoldService.getDefaultParentDir(readLocalRecentProjects()),
         openProject: openMobileSyncProject,
@@ -8733,6 +9042,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -9076,6 +9386,86 @@ app.whenReady().then(async () => {
       }
     });
     machineAccountRollupRefreshInFlight = task;
+  };
+
+  /**
+   * The quota-only twin of the rollup push: the window pulls the other
+   * machines' live quota (`usage.getLiveQuota`) and hands it to the brain's
+   * tracker (`usage.applyPeerLiveQuota`). The brain's own pull rides its agent
+   * connections, which may not reach a machine the window is paired with, and
+   * waits out a 90 s idle; this runs when a limits surface notes demand (60 s
+   * floor) or a person presses Refresh (`force`). A peer that answers
+   * `pending` started a read it could not finish in the call (agy), so one
+   * forced push follows {@link PENDING_FOLLOW_UP_MS} later, never chained.
+   */
+  const MAX_LIVE_QUOTA_FOLLOW_UPS = 3;
+  let machineAccountLiveQuotaFetcher: AccountLiveQuotaFetcher | null = null;
+  let machineLiveQuotaPushInFlight: Promise<void> | null = null;
+  let machineLiveQuotaPushedAtMs = 0;
+  let machineLiveQuotaFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const pushPeerLiveQuotaToBrain = (
+    rootPath: string,
+    { force = false, followUpCount = 0 }: { force?: boolean; followUpCount?: number } = {},
+  ): void => {
+    const fetcher = machineAccountLiveQuotaFetcher;
+    if (!fetcher) return;
+    if (machineLiveQuotaPushInFlight) {
+      // A follow-up that fires while another push is running must not be
+      // silently dropped, or the peer's pending reading is never collected.
+      if (followUpCount > 0 && followUpCount <= MAX_LIVE_QUOTA_FOLLOW_UPS) {
+        const running = machineLiveQuotaPushInFlight;
+        void running.finally(() => {
+          if (machineLiveQuotaPushInFlight === null) {
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount });
+          }
+        });
+      }
+      return;
+    }
+    const startedAtMs = Date.now();
+    if (!force && startedAtMs - machineLiveQuotaPushedAtMs < MACHINE_ACCOUNT_ROLLUP_MIN_INTERVAL_MS) return;
+    machineLiveQuotaPushedAtMs = startedAtMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MACHINE_ACCOUNT_ROLLUP_TIMEOUT_MS);
+    timer.unref?.();
+    const task = (async () => {
+      try {
+        const quotas = await fetcher({ timeoutMs: MACHINE_ACCOUNT_ROLLUP_TIMEOUT_MS, signal: controller.signal });
+        if (quotas.length === 0) return;
+        await localRuntimePool.callActionForRoot(rootPath, {
+          domain: "usage",
+          action: "applyPeerLiveQuota",
+          args: { quotas, startedAtMs },
+        });
+        const nextFollowUp = followUpCount + 1;
+        if (nextFollowUp <= MAX_LIVE_QUOTA_FOLLOW_UPS && !machineLiveQuotaFollowUpTimer && quotas.some((quota) => quota.pending?.length)) {
+          machineLiveQuotaFollowUpTimer = setTimeout(() => {
+            machineLiveQuotaFollowUpTimer = null;
+            pushPeerLiveQuotaToBrain(rootPath, { force: true, followUpCount: nextFollowUp });
+          }, PENDING_FOLLOW_UP_MS);
+          machineLiveQuotaFollowUpTimer.unref?.();
+        }
+      } catch (error) {
+        // Best effort, like the rollup push: the brain's own pull still runs.
+        dormantContext?.logger?.debug("usage.peer_live_quota_push_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    })().finally(() => {
+      if (machineLiveQuotaPushInFlight === task) machineLiveQuotaPushInFlight = null;
+    });
+    machineLiveQuotaPushInFlight = task;
+  };
+
+  /** A limits surface asked: push into whichever booted scope the brain answers usage from. */
+  const pushPeerLiveQuotaForDemand = ({ force = false }: { force?: boolean }): void => {
+    // The in-process tracker pulls its peers itself (its fetcher is set in registerIpc).
+    if (shouldUseInProcessProjectRuntime()) return;
+    const root = bootedUsageScopeRoot([...projectContexts.values()]);
+    if (root) pushPeerLiveQuotaToBrain(root, { force });
   };
 
   const syncMachineUsageEventBridge = (): void => {
@@ -10447,7 +10837,8 @@ app.whenReady().then(async () => {
     mainExitRecorded = true;
     logMachineEvent("info", "desktop.main_exiting", {
       pid: process.pid,
-      version: app.getVersion(),
+      version: effectiveAppVersion(app.getVersion()),
+      ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
       isPackaged: app.isPackaged,
       reason,
       exitCode,
@@ -10495,7 +10886,7 @@ app.whenReady().then(async () => {
     }
     // A Messages read has its own 20 s limit; quitting cuts it short too.
     try {
-      terminateMessagesReadWorkers();
+      messagesMod?.terminateMessagesReadWorkers();
     } catch {
       // nothing running
     }
@@ -10637,7 +11028,15 @@ app.whenReady().then(async () => {
     // Chat disposal above leaves the shared Cursor one-shot workers, which
     // belong to no session. The IPC dispose goes out now; the workers also
     // exit on their own once this process is gone.
-    void disposeAllCursorSdkConnections().catch(() => {});
+    if (shouldUseInProcessProjectRuntime()) {
+      void import("./services/chat/cursorSdkPool")
+        .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
+        .catch((error: unknown) => {
+          localRuntimeLogger.warn("agent_chat.cursor_sdk_dispose_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
   };
@@ -10880,6 +11279,9 @@ app.whenReady().then(async () => {
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
           finalPart("runtime_drain_and_stop", async () => {
+            if (!autoUpdateService.isInstallQuitArmed()) {
+              await settledWithin(localRuntimePool.notifyDesktopQuitting(500), 600, undefined);
+            }
             await localRuntimePool.drain({ timeoutMs: 1_000 });
             await localRuntimePool.stopOwnedRuntimeCooperatively();
           }),
@@ -11243,6 +11645,7 @@ app.whenReady().then(async () => {
     listConnectedPhones: collectConnectedPhones,
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
+    isVoiceDictationActive: hasActiveVoiceDictation,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -11493,16 +11896,20 @@ app.whenReady().then(async () => {
       }
       // Cursor SDK workers a dead brain or a crashed main left behind. Only
       // workers whose owner is dead are touched.
-      void recoverCursorSdkWorkerOrphans({ logger: getActiveContext().logger }).catch((error: unknown) => {
-        getActiveContext().logger.warn("agent_chat.cursor_sdk_worker_orphan_sweep_failed", {
-          error: error instanceof Error ? error.message : String(error),
+      void import("./services/chat/cursorSdkWorkerOrphans")
+        .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: getActiveContext().logger }))
+        .catch((error: unknown) => {
+          getActiveContext().logger.warn("agent_chat.cursor_sdk_worker_orphan_sweep_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
-      void recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }).catch((error: unknown) => {
-        getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
-          error: error instanceof Error ? error.message : String(error),
+      void import("./services/processes/orphanedAgentProcessReaper")
+        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
+        .catch((error: unknown) => {
+          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
     },
   });
   autoUpdateService.onStateChange((snapshot) => {
@@ -11515,7 +11922,7 @@ app.whenReady().then(async () => {
   // "Update ADE to keep working" screen from it. Dev and channel builds have
   // no minimum of their own, but still read it to judge other machines.
   const clientUpdateGate = createClientUpdateGateService({
-    currentVersion: app.isPackaged && hasReleaseChannel ? app.getVersion() : null,
+    currentVersion: app.isPackaged && hasReleaseChannel ? runningAppVersion : null,
     canSelfUpdate: hasUpdateFeed,
     platform: process.platform,
     arch: process.arch,
@@ -12667,8 +13074,11 @@ app.whenReady().then(async () => {
         reason: "no-copy",
         sessionId: saved.chatId,
         laneId,
+        ...(target.event != null ? { event: target.event } : {}),
+        ...(target.offset != null ? { offset: target.offset } : {}),
         savedCopy: true,
         projectKey,
+        ...(saved.machineKey ? { accountMachineKey: saved.machineKey } : {}),
       },
     };
     host.win.webContents.send(IPC.appNavigate, adeCloudRequest);
@@ -13006,7 +13416,7 @@ app.whenReady().then(async () => {
   registerSessionReplayIpc({
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     releaseChannel: analyticsReleaseChannel,
   });
   // The home page's clipboard, machine-health and weather widgets.
@@ -13233,6 +13643,10 @@ app.whenReady().then(async () => {
     onAccountRollupFetcherReady: (fetcher) => {
       machineAccountRollupFetcher = fetcher;
     },
+    onAccountLiveQuotaFetcherReady: (fetcher) => {
+      machineAccountLiveQuotaFetcher = fetcher;
+    },
+    pushPeerLiveQuota: pushPeerLiveQuotaForDemand,
     autoDiagnosticsService,
     createWindow: openAdeWindow,
     projectTabDrag,
@@ -13473,9 +13887,16 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
-  // Boot health (`markDaexBootHealthy` + external crash rescue GC) is deferred
-  // until the renderer sends `daex:layer-healthy` after React mounts cleanly,
-  // so a broken bundle that loads a blank window never counts as healthy.
+  // Persist the main process's V8 compile cache right after the first window
+  // finishes loading instead of waiting for normal exit, so crashes, updates,
+  // or fast relaunches (A2) always hit warm bytecode.
+  setImmediate(() => {
+    flushActiveCompileCache();
+  });
+  // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`
+  // + `desktopCrashReferee.markBootHealthy` + external crash rescue GC) is
+  // deferred until the renderer sends `daex:layer-healthy` after React mounts
+  // cleanly, so a broken bundle that loads a blank window never counts as healthy.
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();
@@ -13645,8 +14066,12 @@ app.whenReady().then(async () => {
   });
 
   app.on("before-quit", (event) => {
-    if (shutdownFinalized) return;
+    if (shutdownFinalized) {
+      bootHandle?.reportCleanQuit();
+      return;
+    }
     if (autoUpdateService.isInstallQuitArmed()) {
+      bootHandle?.reportCleanQuit();
       // This quit goes ahead with no shutdown flow; a quit the user can still
       // cancel clears the retry in `requestAppShutdown` instead.
       clearUpdateResumeRetry();

@@ -3,6 +3,7 @@ import type {
   AppNavigationTarget,
 } from "../../../shared/types";
 import { isAccountProjectId, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import {
   resolveAccountProjectLink,
   type AccountProjectListResult,
@@ -87,7 +88,7 @@ export async function dispatchOwnerAwareNavigation(
 
   const ownedProjectRoot = ownership.projectRoot?.trim() || null;
 
-  if (ownership.accountMachineKey === deps.getLocalMachineKey().trim()) {
+  if (sameMachineKey(ownership.accountMachineKey, deps.getLocalMachineKey())) {
     const projectRoot = deps.resolveLocalProjectRoot(
       ownership.projectId,
       ownedProjectRoot,

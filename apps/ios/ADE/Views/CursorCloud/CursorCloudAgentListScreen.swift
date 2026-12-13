@@ -12,14 +12,20 @@ struct CursorCloudAgentListScreen: View {
   @ObservedObject var store: CursorCloudPaneStore
   var onClose: () -> Void = {}
 
-  private enum ListContent { case skeletons, failure(String), connectPrompt, empty, archivedOnly, agents }
+  private enum ListContent { case loading, failure(String), connectPrompt, empty, archivedOnly(Int) }
 
   private var contentMode: ListContent {
     if store.keyMissing { return .connectPrompt }
-    if !store.visibleEntries.isEmpty { return .agents }
-    if store.archivedCount > 0 { return .archivedOnly }
+    // Only offer to reveal archived agents if that will produce results.
+    if !store.showArchived {
+      let count = store.entries.count { entry in
+        entry.agent.isArchived && store.statusPreset.matches(entry)
+          && (store.laneFilterId == nil || entry.ownership.laneId == store.laneFilterId)
+      }
+      if count > 0 { return .archivedOnly(count) }
+    }
     switch store.phase {
-    case .idle, .loading: return .skeletons
+    case .idle, .loading: return .loading
     case .failed(let message): return .failure(message)
     case .loaded: return .empty
     }
@@ -27,27 +33,24 @@ struct CursorCloudAgentListScreen: View {
 
   var body: some View {
     List {
-      switch contentMode {
-      case .skeletons:
-        skeletons
-      case .failure(let message):
-        failureCard(message)
-      case .connectPrompt:
-        connectPrompt
-      case .empty:
-        emptyState
-      case .archivedOnly:
-        archivedOnlyState
-      case .agents:
+      if !store.keyMissing && !store.visibleEntries.isEmpty {
         agentSections
+      } else {
+        listState
+          .padding(.top, 24)
+          .listRowBackground(Color.clear)
+          .listRowSeparator(.hidden)
       }
     }
     .listStyle(.plain)
+    .listSectionSpacing(.compact)
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
     .safeAreaInset(edge: .top, spacing: 0) {
       CursorCloudFilterChipsBar(store: store)
     }
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
+    .adeAtmosphericBackground(.subtle, accent: CursorCloudBrand.primary)
     .refreshable {
       await store.reload()
     }
@@ -65,7 +68,7 @@ struct CursorCloudAgentListScreen: View {
         if !store.relayLive {
           Image(systemName: "clock.arrow.circlepath")
             .font(.system(size: 12))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(ADEColor.textSecondary)
             .accessibilityLabel("Live updates not configured; list shows last refresh")
         }
       }
@@ -82,118 +85,76 @@ struct CursorCloudAgentListScreen: View {
           NavigationLink(value: CursorCloudRoute.agent(entry)) {
             CursorCloudAgentRow(entry: entry)
           }
+          .buttonStyle(ADEPressableCardStyle())
+          .navigationLinkIndicatorVisibility(.hidden)
+          .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
           .listRowBackground(Color.clear)
+          .listRowSeparator(.hidden)
         }
       } header: {
         CursorCloudGroupHeader(group: group)
+          .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
       }
     }
     if !store.relayLive {
       Section {
         Text("Live updates aren't configured on your machine yet — pull to refresh.")
           .font(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(ADEColor.textSecondary)
+          .listRowSeparator(.hidden)
           .listRowBackground(Color.clear)
       }
     }
   }
 
-  private var skeletons: some View {
-    Section {
-      ForEach(0..<4, id: \.self) { _ in
-        VStack(alignment: .leading, spacing: 8) {
-          RoundedRectangle(cornerRadius: 4)
-            .fill(ADEKit.track)
-            .frame(width: 180, height: 12)
-          RoundedRectangle(cornerRadius: 4)
-            .fill(ADEKit.track)
-            .frame(width: 120, height: 10)
+  @ViewBuilder
+  private var listState: some View {
+    switch contentMode {
+    case .loading:
+      ADELoadingStateView(title: "Loading cloud agents")
+    case .failure(let message):
+      ADEEmptyStateView(
+        symbol: "exclamationmark.triangle", title: "Couldn't load cloud agents",
+        message: message, tint: ADEColor.warning
+      ) { retryButton }
+    case .connectPrompt:
+      ADEEmptyStateView(
+        symbol: "key", title: "Connect Cursor first",
+        message: "On your machine, open Settings → AI connections and sign in to Cursor or add an API key.",
+        tint: CursorCloudBrand.primary
+      ) { retryButton }
+    case .empty:
+      let filtered = store.statusPreset != .all || store.laneFilterId != nil
+      ADEEmptyStateView(
+        symbol: filtered ? "line.3.horizontal.decrease.circle" : "cloud",
+        title: filtered ? "No matching agents" : "No cloud agents",
+        message: filtered
+          ? "Try another status or lane."
+          : "Agents you launch from \(Brand.name) or cursor.com appear here for this Cursor account.",
+        tint: CursorCloudBrand.primary
+      ) {
+        if filtered {
+          Button("Clear filters") {
+            store.statusPreset = .all
+            store.laneFilterId = nil
+          }
+          .buttonStyle(ADEKitButtonStyle())
         }
-        .listRowBackground(Color.clear)
+      }
+    case .archivedOnly(let count):
+      ADEEmptyStateView(
+        symbol: "archivebox", title: "All matching agents are archived",
+        message: "Reveal archived agents to inspect or unarchive them.", tint: CursorCloudBrand.primary
+      ) {
+        Button("Show archived (\(count))") { store.showArchived = true }
+          .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
       }
     }
   }
 
-  private func failureCard(_ message: String) -> some View {
-    Section {
-      VStack(spacing: 12) {
-        Image(systemName: "exclamationmark.triangle")
-          .font(.system(size: 22))
-          .foregroundStyle(.orange)
-        Text("Couldn't load cloud agents")
-          .font(.headline)
-        Text(message)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-        Button("Retry") {
-          Task { await store.reload() }
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(CursorCloudBrand.primary)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 24)
-      .listRowBackground(Color.clear)
-    }
-  }
-
-  private var connectPrompt: some View {
-    Section {
-      VStack(spacing: 12) {
-        CursorCloudMark(size: 28)
-        Text("Connect Cursor first")
-          .font(.headline)
-        Text("Add a Cursor API key or log in via Settings → AI connections on your machine, then come back.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 24)
-      .listRowBackground(Color.clear)
-    }
-  }
-
-  private var emptyState: some View {
-    Section {
-      VStack(spacing: 10) {
-        CursorCloudMark(size: 26)
-        Text("No cloud agents")
-          .font(.headline)
-        Text("Agents launched from \(Brand.name) or anywhere on cursor.com appear here for this Cursor account.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 24)
-      .listRowBackground(Color.clear)
-    }
-  }
-
-  private var archivedOnlyState: some View {
-    Section {
-      VStack(spacing: 10) {
-        Image(systemName: "archivebox")
-          .font(.system(size: 24))
-          .foregroundStyle(CursorCloudBrand.primaryBright)
-        Text("All matching agents are archived")
-          .font(.headline)
-        Text("Reveal archived agents to inspect or unarchive them.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-        Button("Show archived (\(store.archivedCount))") {
-          store.showArchived = true
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(CursorCloudBrand.primary)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 24)
-      .listRowBackground(Color.clear)
-    }
+  private var retryButton: some View {
+    Button("Retry") { Task { await store.reload() } }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
   }
 }
 
@@ -203,87 +164,122 @@ struct CursorCloudGroupHeader: View {
   let group: CursorCloudAgentGroup
 
   var body: some View {
-    HStack(spacing: 6) {
+    HStack(spacing: 8) {
       if group.id == "active" {
         Circle()
-          .fill(CursorCloudBrand.primaryBright)
-          .frame(width: 6, height: 6)
+          .fill(ADEColor.workingText)
+          .frame(width: 7, height: 7)
       }
-      Text(group.title.uppercased())
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(.secondary)
+      Text(group.title)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(2)
+        .truncationMode(.middle)
       if let issue = group.issueIdentifier {
         Text(issue)
-          .font(.caption2.weight(.medium))
-          .foregroundStyle(CursorCloudBrand.primaryBright)
+          .font(.caption.monospaced().weight(.semibold))
+          .foregroundStyle(ADEColor.accentText)
       }
       Text("\(group.entries.count)")
-        .font(.caption2.monospacedDigit())
-        .foregroundStyle(.tertiary)
+        .font(.caption.weight(.semibold).monospacedDigit())
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(ADEKit.track, in: Capsule())
+        .fixedSize()
     }
+    .textCase(nil)
+    .frame(minHeight: 36)
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isHeader)
   }
 }
 
 struct CursorCloudStatusChip: View {
   let status: String
 
-  private var tint: Color {
+  private var presentation: (title: String, symbol: String, ink: Color) {
     switch status {
-    case "running": return CursorCloudBrand.primaryBright
-    case "creating": return Color(red: 0.49, green: 0.83, blue: 0.99)
-    case "finished": return .green
-    case "error", "expired": return .red
-    default: return .secondary
+    case "running": return ("Running", "play.fill", ADEColor.workingText)
+    case "creating": return ("Creating", "clock", ADEColor.workingText)
+    case "finished": return ("Finished", "checkmark", ADEColor.successText)
+    case "error", "failed": return ("Failed", "exclamationmark.circle", ADEColor.dangerText)
+    case "expired": return ("Expired", "clock.badge.exclamationmark", ADEColor.dangerText)
+    case "archived": return ("Archived", "archivebox", ADEColor.textSecondary)
+    case "idle", "": return ("Idle", "pause.fill", ADEColor.textSecondary)
+    default: return (status.adeSentenceCased, "circle", ADEColor.textSecondary)
     }
   }
 
   var body: some View {
-    Text(status.adeSentenceCased)
-      .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-      .foregroundStyle(tint)
-      .padding(.horizontal, 5)
-      .padding(.vertical, 2)
-      .overlay(
-        Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 1)
-      )
+    let badge = presentation
+    HStack(spacing: 5) {
+      Image(systemName: badge.symbol)
+        .font(.caption2.weight(.semibold))
+        .accessibilityHidden(true)
+      Text(badge.title)
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(badge.ink)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 4)
+    .background(badge.ink.opacity(0.06), in: Capsule())
+    .background(ADEColor.recessedBackground, in: Capsule())
   }
 }
 
 struct CursorCloudAgentRow: View {
   let entry: CursorCloudFleetEntry
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
+    VStack(alignment: .leading, spacing: 9) {
       HStack(spacing: 8) {
-        Text(entry.agent.name.isEmpty ? String(entry.agent.agentId.prefix(12)) : entry.agent.name)
-          .font(.subheadline.weight(.semibold))
-          .lineLimit(1)
         CursorCloudStatusChip(status: entry.displayStatus)
-        Spacer(minLength: 4)
+        Spacer(minLength: 0)
         if let age = cursorCloudRelativeAge(entry.agent.lastActivityDate) {
           Text(age)
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.tertiary)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(ADEColor.textSecondary)
         }
+        Image(systemName: "chevron.right")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textMuted)
+          .accessibilityHidden(true)
       }
-      HStack(spacing: 8) {
-        if let branch = entry.branch {
-          Label(branch, systemImage: "arrow.triangle.branch")
-            .lineLimit(1)
-        } else if let repo = entry.agent.repos?.first {
-          Text(repo).lineLimit(1)
-        }
-        if let lane = entry.ownership.laneName {
-          Text(lane)
-            .lineLimit(1)
-            .foregroundStyle(.secondary)
-        }
-        Spacer(minLength: 0)
+      Text(entry.agent.name.isEmpty ? String(entry.agent.agentId.prefix(12)) : entry.agent.name)
+        .font(.headline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+        .multilineTextAlignment(.leading)
+      let repo = entry.agent.repos?.first.map { CursorCloudPaneStore.unlinkedLabel(repo: $0, branch: nil) }
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 14) { metadata(repo: repo) }
+        VStack(alignment: .leading, spacing: 6) { metadata(repo: repo) }
       }
-      .font(.caption2)
-      .foregroundStyle(.secondary)
+      .labelStyle(.titleAndIcon)
+      .font(.caption)
+      .foregroundStyle(ADEColor.textSecondary)
+      .lineLimit(1)
+      .truncationMode(.middle)
     }
-    .padding(.vertical, 2)
+    .adeKitCard()
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+  }
+
+  @ViewBuilder
+  private func metadata(repo: String?) -> some View {
+    if let repo {
+      Label(repo, systemImage: "folder")
+    }
+    if let branch = entry.branch, !branch.isEmpty {
+      Label(branch, systemImage: "arrow.triangle.branch")
+        .font(.caption.monospaced())
+    }
+    if let lane = entry.ownership.laneName, !lane.isEmpty {
+      Label(lane, systemImage: "square.stack.3d.up")
+    }
   }
 }
 
@@ -312,10 +308,10 @@ struct CursorCloudFilterChipsBar: View {
           store.showArchived.toggle()
         }
       }
-      .padding(.horizontal, 12)
+      .padding(.horizontal, 16)
       .padding(.vertical, 7)
     }
-    .background(ADEColor.pageBackground)
+    .background(ADEColor.pageBackground.opacity(0.92))
   }
 
   private func chip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -323,15 +319,16 @@ struct CursorCloudFilterChipsBar: View {
       Text(title)
         .font(.caption.weight(selected ? .semibold : .regular))
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.vertical, 7)
         .background(
           Capsule().fill(selected ? CursorCloudBrand.primary.opacity(0.18) : ADEKit.track)
         )
         .overlay(
-          Capsule().strokeBorder(selected ? CursorCloudBrand.primaryBright.opacity(0.55) : Color.clear, lineWidth: 1)
+          Capsule().strokeBorder(selected ? CursorCloudBrand.primary.opacity(0.65) : Color.clear, lineWidth: 1)
         )
         .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
     }
     .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

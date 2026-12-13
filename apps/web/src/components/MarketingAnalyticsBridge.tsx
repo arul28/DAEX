@@ -1,4 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
+
+/** A layout effect in the browser; nothing during the prerender (`entry-server.tsx`). */
+const useBrowserLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 import { useLocation } from "react-router-dom";
 
 import {
@@ -15,6 +18,7 @@ import {
   captureWindowError,
   installMarketingAnalyticsPreferenceApi,
   isMarketingAnalyticsEnabled,
+  isMarketingVisitorVerified,
   onMarketingAnalyticsPreferenceChange,
   onMarketingVisitorVerified,
 } from "../lib/marketingAnalyticsBrowser";
@@ -23,12 +27,12 @@ import { LINKS } from "../lib/links";
 import { decorateWebClientLink } from "../lib/signupSource";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
-function whenIdle(run: () => void): () => void {
+function whenIdle(run: () => void, timeout = 5_000): () => void {
   if (typeof window.requestIdleCallback === "function") {
-    const id = window.requestIdleCallback(run, { timeout: 5_000 });
+    const id = window.requestIdleCallback(run, { timeout });
     return () => window.cancelIdleCallback(id);
   }
-  const id = window.setTimeout(run, 2_000);
+  const id = window.setTimeout(run, Math.min(timeout, 2_000));
   return () => window.clearTimeout(id);
 }
 
@@ -38,7 +42,9 @@ export function MarketingAnalyticsBridge() {
 
   useEffect(() => {
     installMarketingAnalyticsPreferenceApi();
-    const cancelReplayStart = whenIdle(syncMarketingReplay);
+    // Returning visitors are already human-verified, so start replay promptly after
+    // first paint while opening events wait briefly for `$session_id`.
+    const cancelReplayStart = whenIdle(syncMarketingReplay, isMarketingVisitorVerified() ? 500 : 5_000);
     const offPreference = onMarketingAnalyticsPreferenceChange(() => {
       syncMarketingReplay();
     });
@@ -75,7 +81,7 @@ export function MarketingAnalyticsBridge() {
 
   // A layout effect, so /open and /pair are marked for text masking before the
   // recorder sees their content.
-  useLayoutEffect(() => {
+  useBrowserLayoutEffect(() => {
     markMarketingReplayRoute(location.pathname);
   }, [location.pathname]);
 

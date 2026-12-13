@@ -12,6 +12,8 @@ import {
   requestMachineUpdates,
   useKnownAdeVersions,
   useMachineUpdates,
+  cancelCanaryRollout,
+  machineCanaryLine,
   machineUpdateIsManual,
 } from "../remoteTargets/machineUpdates";
 import {
@@ -163,6 +165,8 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
             : null;
           const updating = machineUpdates.updatingIds.has(machine.id) || status?.inFlight === true;
           const checking = machineUpdates.checkingIds.has(machine.id);
+          // Canary-first "Update all": the canary's step, or the canary this one waits for.
+          const canary = machineCanaryLine(machineUpdates, machine.id);
           const track = machineUpdateTrack(machine);
           const targetVersion = targetById.get(machine.id) ?? null;
           const manual = machineUpdateIsManual(machine, attempt);
@@ -181,11 +185,21 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
               onChange={(next) => { void requestMachineTrackSwitch(machine, next); }}
             />
           ) : null;
-          const updateControl = targetVersion ? (
+          const updateControl = canary?.waitingFor ? (
             <button
               type="button"
               className="ade-modern-btn"
-              disabled={updating || checking || (manual && !downloadUrl)}
+              aria-label={canary.waitingFor.cancelLabel}
+              title={canary.waitingFor.cancelLabel}
+              onClick={() => cancelCanaryRollout(canary.waitingFor!.canaryId)}
+            >
+              Cancel
+            </button>
+          ) : targetVersion ? (
+            <button
+              type="button"
+              className="ade-modern-btn"
+              disabled={updating || checking || Boolean(canary) || (manual && !downloadUrl)}
               onClick={() => manual ? openExternalUrl(downloadUrl) : void requestMachineUpdates([{ ...machine, targetVersion }])}
             >
               <ArrowsClockwise size={13} weight="bold" className={updating ? "animate-spin" : undefined} />
@@ -224,7 +238,11 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
               )}
               control={trackSwitch || updateControl ? <>{trackSwitch}{updateControl}</> : undefined}
             >
-              {status?.ok ? (
+              {canary ? (
+                <div role="status" className="ade-ap-rowhint">
+                  {canary.text}
+                </div>
+              ) : status?.ok ? (
                 <div role="status" className="ade-ap-rowhint">
                   {status.message}
                 </div>

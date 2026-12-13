@@ -238,20 +238,24 @@ export function createApplyPass(s: SyncShared) {
    * Every present file of this bundle is one apply wrote, unchanged (Kimi's
    * config, where apply adds only a section, is left out of the check). Read
    * only for a bundle that is still settling, so only just after an apply.
+   * Returns the matching `AppliedEntry.source` (or null when not applied).
    */
-  function isAppliedBundle(provider: ProviderLoginProvider, bundle: CarryBundle): boolean {
+  function appliedBundleSource(provider: ProviderLoginProvider, bundle: CarryBundle): string | null {
     const entries = Object.values(s.appliedCache?.applied ?? {}).filter((entry) => entry.provider === provider);
     // OpenCode's store: the row apply wrote is the one in use and nobody changed it.
     const openCode = entries.find((entry) => entry.openCode);
     if (openCode?.openCode && bundle.files.some((spec) => spec.store)) {
       const inUse = readOpenCodeCarryMark(openCode.openCode.dbPath);
-      return inUse !== "unreadable" && inUse?.id === openCode.openCode.id && appliedEntryUnchanged({ ...openCode, files: [] });
+      return inUse !== "unreadable" && inUse?.id === openCode.openCode.id && appliedEntryUnchanged({ ...openCode, files: [] })
+        ? openCode.source
+        : null;
     }
-    const files = entries.flatMap((entry) => entry.files);
-    if (!files.length) return false;
+    const files = entries.flatMap((entry) => entry.files.map((file) => ({ ...file, source: entry.source })));
+    if (!files.length) return null;
     // Files apply only adds a part to (Kimi's config, Antigravity's settings) are left out.
     const kimiConfigs = new Set(entries.flatMap((entry) => [entry.kimiConfig?.path, entry.antigravity?.path].filter((abs): abs is string => Boolean(abs))));
     let present = 0;
+    let matchedSource: string | null = null;
     for (const spec of bundle.files) {
       // A database (OpenCode's store) is never read whole; its row has no file entry here.
       if (kimiConfigs.has(spec.abs) || spec.store) continue;
@@ -263,9 +267,11 @@ export function createApplyPass(s: SyncShared) {
       }
       present += 1;
       const hash = shortHash(bytes);
-      if (!files.some((file) => file.abs === spec.abs && file.hash === hash)) return false;
+      const hit = files.find((file) => file.abs === spec.abs && file.hash === hash);
+      if (!hit) return null;
+      matchedSource ??= hit.source;
     }
-    return present > 0;
+    return present > 0 ? matchedSource : null;
   }
 
   function afterApplyChange(provider: string, switched?: ProviderLoginRestartOptions["switched"]): void {
@@ -388,6 +394,15 @@ export function createApplyPass(s: SyncShared) {
         continue;
       }
       const pick = picked.signIn;
+      // When the person explicitly chose one account for this computer, never
+      // silently substitute a different account while that key is still syncing.
+      const chosenKey = policy.down ? state.chosen?.[place] : undefined;
+      if (chosenKey && pick.row.key !== chosenKey) {
+        const chosenRow = rows.find((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && row.key === chosenKey);
+        const chosenIdentity = chosenRow ? accountIdentityOf(picked.provider, metaFor(vault, chosenRow)?.account ?? null) : null;
+        const pickIdentity = accountIdentityOf(picked.provider, pick.meta.account);
+        if (!chosenIdentity || chosenIdentity !== pickIdentity) continue;
+      }
       const parsedKey = parseProviderLoginKey(pick.row.key)!;
       // This computer's own copy is its own sign-in, or one the person signed out of here: never written back down.
       // After it was turned off here, its copy comes from the account like any other.
@@ -680,6 +695,10 @@ export function createApplyPass(s: SyncShared) {
         const { owned, accountHash: whose, source: key } = have;
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
+        if (!(await s.clearMirroredKeyring(provider, place))) {
+          applyStates.set(place, { state: "failed", key: have.source });
+          continue;
+        }
         try {
           if ((await removeApplied(have)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
@@ -792,6 +811,12 @@ export function createApplyPass(s: SyncShared) {
         }
         continue;
       }
+      if (want.kind === "signin" && have) {
+        if (!(await s.clearMirroredKeyring(provider, place))) {
+          applyStates.set(place, { state: "failed", key: want.key });
+          continue;
+        }
+      }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
         result = want.provider === "qwen"
@@ -838,7 +863,7 @@ export function createApplyPass(s: SyncShared) {
       ownerOff.delete(place);
       applyStates.set(place, { state: want.kind === "key" ? "key" : "applied", key: want.kind === "key" ? "key" : want.key });
       // Until the next pass reads the file back, the status says whose it is.
-      if (want.kind === "signin") setLocal(provider, `applied:${place}`, "from_account", null);
+      if (want.kind === "signin") setLocal(provider, `applied:${place}`, "from_account", deps.cloudComputer ? null : want.key);
       changed.add(provider);
       noteSwitch(provider, pickedBefore, want.kind === "key" ? "key" : want.key);
       deps.logger.info("provider_login.applied", {
@@ -937,5 +962,5 @@ export function createApplyPass(s: SyncShared) {
     return null;
   }
 
-  return { runApply, loadApplied, isAppliedBundle, ownedPlaceFor, noteOwnedCopy, forgetApplied, appliedSourceOf };
+  return { runApply, loadApplied, appliedBundleSource, ownedPlaceFor, noteOwnedCopy, forgetApplied, appliedSourceOf };
 }

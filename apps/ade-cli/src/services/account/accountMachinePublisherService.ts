@@ -168,6 +168,10 @@ export type AccountMachineRegistration = {
   updateTrack?: UpdateTrack;
   /** Live running DAEX version reported on every machine heartbeat (migration 0112). */
   runningVersion?: string;
+  /** The immutable shell (app binary) version under a signed fast layer. */
+  shellVersion?: string;
+  /** True when the running Brain executes a signed fast layer, not its built-in code. */
+  layerApplied?: boolean;
   /**
    * This machine's battery and wall power, omitted when we could not read it.
    * A machine with no battery reports a null `batteryPercent`, never a zero.
@@ -759,6 +763,13 @@ function withMachinePowerPublication(
   };
 }
 
+/** Shell version + `layerApplied` from the permanent Brain stub (absent outside it). */
+function readBrainShellIdentity(): { shellVersion: string | null; layerApplied: boolean } | null {
+  const boot = (globalThis as { __daexBrainBoot?: { shellVersion?: string; layerId?: string | null } }).__daexBrainBoot;
+  if (!boot) return null;
+  return { shellVersion: boot.shellVersion ?? null, layerApplied: Boolean(boot.layerId) };
+}
+
 export function buildAccountMachineRegistration(args: {
   machineKey: string;
   snapshot: AccountMachineRegistrationSnapshot;
@@ -771,6 +782,7 @@ export function buildAccountMachineRegistration(args: {
   install?: { channel?: AdeInstallChannel; adeHome?: string } | null;
   updateTrack?: UpdateTrack | null;
   runningVersion?: string | null;
+  shellIdentity?: { shellVersion: string | null; layerApplied: boolean } | null;
 }): AccountMachineRegistration | null {
   const machineKey = args.machineKey.trim();
   const connectInfo = args.snapshot.pairingConnectInfo;
@@ -857,6 +869,8 @@ export function buildAccountMachineRegistration(args: {
     ...(args.install?.adeHome ? { adeHome: args.install.adeHome } : {}),
     ...(args.updateTrack ? { updateTrack: args.updateTrack } : {}),
     ...(args.runningVersion?.trim() ? { runningVersion: args.runningVersion.trim() } : {}),
+    ...(args.shellIdentity?.shellVersion?.trim() ? { shellVersion: args.shellIdentity.shellVersion.trim() } : {}),
+    ...(args.shellIdentity ? { layerApplied: args.shellIdentity.layerApplied } : {}),
   }, args.powerPublication ?? null);
 }
 
@@ -1720,6 +1734,7 @@ export function createAccountMachinePublisherService(options: {
       install: readAdeInstall(),
       updateTrack: options.readUpdateTrack?.() ?? null,
       runningVersion: options.readRunningVersion?.() ?? null,
+      shellIdentity: readBrainShellIdentity(),
     });
     if (!observedRegistration) {
       outcome("machine_key_unavailable", {

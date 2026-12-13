@@ -83,15 +83,17 @@ export async function clerkProfile(env: ClerkAccountEnv, userId: string): Promis
 /** One account's Clerk reads in one UTC hour (the same budget as `budgetedClerkAccount`). */
 const clerkSubject = (userId: string, now: number) => `clerk:${new Date(now).toISOString().slice(11, 13)}:${userId}`;
 
-/** `clerkProfile` behind the per-account hourly Clerk budget. */
+/** `clerkProfile` behind the per-account hourly Clerk budget. Pass `budgetUserId` when looking up another account so the caller pays the budget. */
 export async function budgetedClerkProfile(
   env: LaneShareEnv,
   userId: string,
   now: number,
+  options: { budgetUserId?: string } = {},
 ): Promise<ClerkProfile | null | "over_budget"> {
   if (!env.CLERK_SECRET_KEY?.trim()) return null;
-  if (!(await claimDay(env, utcDayKey(now), clerkSubject(userId, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
-    logLaneShare({ event: "lane_share.refused", userId, code: "clerk_budget" });
+  const payer = options.budgetUserId ?? userId;
+  if (!(await claimDay(env, utcDayKey(now), clerkSubject(payer, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
+    logLaneShare({ event: "lane_share.refused", userId: payer, code: "clerk_budget" });
     return "over_budget";
   }
   return clerkProfile(env, userId);

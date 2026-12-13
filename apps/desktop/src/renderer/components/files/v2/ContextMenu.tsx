@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { COLORS } from "../../lanes/laneDesignTokens";
 import { useClampedFixedPosition } from "../../../hooks/useClampedFixedPosition";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 
 export type ContextMenuItem =
   | { type: "separator" }
@@ -28,10 +29,15 @@ export function ContextMenu({
   items: ContextMenuItem[];
   onClose: () => void;
 }) {
+  const pageShown = useProjectPageShown();
   const itemsKey = items.map((item) => (item.type === "separator" ? "|" : `${item.label}:${item.disabled ? "0" : "1"}`)).join("\0");
   const { ref, position } = useClampedFixedPosition({ x, y }, itemsKey);
 
   useEffect(() => {
+    if (!pageShown) {
+      onClose();
+      return undefined;
+    }
     const onDocMouseDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
@@ -46,7 +52,9 @@ export function ContextMenu({
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", onClose);
     };
-  }, [onClose]);
+  }, [onClose, pageShown, ref]);
+
+  if (!pageShown) return null;
 
   const width = 220;
 

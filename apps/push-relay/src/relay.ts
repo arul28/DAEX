@@ -1393,16 +1393,24 @@ async function routeRequest(request: Request, env: PushRelayEnv): Promise<Respon
     logEvent("budget_exceeded", { day: budget.day, count: budget.count, budget: budget.budget });
     return withAllowedAccountCors(budgetExceededResponse());
   }
-  // Per-IP gates apply on every route. On the real Cloudflare edge
-  // cf-connecting-ip is always set; when it is absent (local `wrangler dev`,
-  // service bindings) callers share one `unknown` bucket — fail-closed, so the
-  // limits are never bypassed off-edge. A dev machine never approaches them.
-  const ip = clientIp(request);
-  const ipLimit = positiveIntEnv(env.IP_RATE_LIMIT_PER_MIN, DEFAULT_IP_RATE_LIMIT_PER_MIN);
-  const ipGate = checkIpRateInMemory(ip, ipLimit, RATE_WINDOW_SECONDS);
-  if (!ipGate.allowed) {
-    logEvent("rate_limited", { scope: "ip", ip, count: ipGate.count, limit: ipLimit, path: scrubString(url.pathname) });
-    return withAllowedAccountCors(rateLimitedResponse());
+  // Per-IP gates apply on every public route. Service-binding calls from
+  // `ade-account-directory` carry no `cf-connecting-ip`, which would otherwise
+  // collapse the entire fleet into a single 120/min `"unknown"` bucket.
+  // When verified with `DIRECTORY_AUTH_SECRET`, use the directory-forwarded
+  // client IP (`x-ade-forwarded-ip`) for per-caller bucketing, or exempt
+  // internal directory control calls (revocation/erasure/re-pair) that carry none.
+  const directoryVerified = "ok" in assertDirectoryProvenance(request, env);
+  const forwardedIp = directoryVerified
+    ? request.headers.get("x-ade-forwarded-ip")?.trim() || null
+    : null;
+  const ip = directoryVerified ? forwardedIp : clientIp(request);
+  if (ip !== null) {
+    const ipLimit = positiveIntEnv(env.IP_RATE_LIMIT_PER_MIN, DEFAULT_IP_RATE_LIMIT_PER_MIN);
+    const ipGate = checkIpRateInMemory(ip, ipLimit, RATE_WINDOW_SECONDS);
+    if (!ipGate.allowed) {
+      logEvent("rate_limited", { scope: "ip", ip, count: ipGate.count, limit: ipLimit, path: scrubString(url.pathname) });
+      return withAllowedAccountCors(rateLimitedResponse());
+    }
   }
 
   const attentionAccountResponse = await handleAttentionAccountRequest(request, env, url);

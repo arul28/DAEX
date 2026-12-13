@@ -1,17 +1,29 @@
 import SwiftUI
 import UIKit
 
+private let workChatFaviconCache: NSCache<NSString, UIImage> = {
+  let cache = NSCache<NSString, UIImage>()
+  cache.countLimit = 128
+  return cache
+}()
+
 struct WorkChatSourceRowView: View {
   let source: AgentChatSourceRef
   var faviconDataURL: String? = nil
 
   private var faviconImage: UIImage? {
-    guard let faviconDataURL,
-          let comma = faviconDataURL.firstIndex(of: ","),
-          let data = Data(base64Encoded: String(faviconDataURL[faviconDataURL.index(after: comma)...])) else {
+    guard let faviconDataURL, !faviconDataURL.isEmpty else { return nil }
+    let key = faviconDataURL as NSString
+    if let cached = workChatFaviconCache.object(forKey: key) {
+      return cached
+    }
+    guard let comma = faviconDataURL.firstIndex(of: ","),
+          let data = Data(base64Encoded: String(faviconDataURL[faviconDataURL.index(after: comma)...])),
+          let image = UIImage(data: data) else {
       return nil
     }
-    return UIImage(data: data)
+    workChatFaviconCache.setObject(image, forKey: key)
+    return image
   }
 
   private var safeURL: URL? {

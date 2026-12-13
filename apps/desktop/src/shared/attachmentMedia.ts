@@ -45,6 +45,7 @@ const MEDIA_TYPE_ALIASES: Readonly<Record<string, string>> = {
   "audio/vnd.wave": "audio/wav",
   "audio/x-aiff": "audio/aiff",
   "audio/x-flac": "audio/flac",
+  "audio/opus": "audio/ogg",
   "video/x-m4v": "video/mp4",
 };
 

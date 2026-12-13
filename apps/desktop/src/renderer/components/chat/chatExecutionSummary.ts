@@ -23,6 +23,7 @@ export type ChatSubagentSnapshot = {
   /** ADE child-chat session id when this row represents a spawned chat. */
   childSessionId?: string;
   agentId?: string;
+  provider?: string | null;
   agentType?: string;
   label?: string | null;
   model?: string | null;
@@ -238,6 +239,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         taskId,
         childSessionId: mergeSubagentChildSessionId({ existing, taskId, agentId, spawnKind }),
         agentId,
+        provider: event.provider?.trim() || existing?.provider,
         agentType: event.agentType ?? existing?.agentType,
         label: event.label?.trim() || existing?.label,
         model: event.model?.trim() || existing?.model,
@@ -279,6 +281,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         taskId,
         childSessionId: mergeSubagentChildSessionId({ existing, taskId, agentId, spawnKind }),
         agentId,
+        provider: event.provider?.trim() || existing?.provider,
         agentType: event.agentType ?? existing?.agentType,
         label: event.label?.trim() || existing?.label,
         model: event.model?.trim() || existing?.model,
@@ -321,6 +324,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         taskId,
         childSessionId: mergeSubagentChildSessionId({ existing, taskId, agentId, spawnKind }),
         agentId,
+        provider: event.provider?.trim() || existing?.provider,
         agentType: event.agentType ?? existing?.agentType,
         label: event.label?.trim() || existing?.label,
         model: event.model?.trim() || existing?.model,

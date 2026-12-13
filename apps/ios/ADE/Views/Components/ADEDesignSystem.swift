@@ -97,6 +97,8 @@ enum ADEColor {
   /// unchanged. The plain tokens stay for fills, glyphs and large type.
   static let accentText = adaptiveColor(light: hex(0x066549), dark: hex(0xA78BFA))
   static let successText = adaptiveColor(light: hex(0x166534), dark: hex(0x22c55e))
+  static let warningText = adaptiveColor(light: hex(0x92400e), dark: hex(0xf59e0b))
+  static let workingText = adaptiveColor(light: hex(0x1d4ed8), darkSystem: ADESharedTheme.statusRunning)
   static let dangerText = adaptiveColor(light: hex(0x991b1b), dark: hex(0xef4444))
   static let purpleAccent = Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0)  // #A78BFA
 
@@ -216,6 +218,8 @@ enum ADEColor {
     "anthropic/claude-haiku-4-5": 0x06B6D4,
     "haiku": 0x06B6D4,
     // OpenAI / Codex
+    "openai/gpt-6.3-astra": 0x10A37F,
+    "gpt-6.3-astra": 0x10A37F,
     "openai/gpt-6.2-sol": 0x10A37F,
     "gpt-6.2-sol": 0x10A37F,
     "openai/gpt-6.2-astra": 0x10A37F,
@@ -271,10 +275,13 @@ enum ADEColor {
     }
 
     switch lower {
-    case "astra", "gpt-6.2-astra", "openai/gpt-6.2-astra":
+    case "astra", "gpt-6.3-astra", "openai/gpt-6.3-astra":
+      append("openai/gpt-6.3-astra")
+      append("gpt-6.3-astra")
+      append("astra")
+    case "gpt-6.2-astra", "openai/gpt-6.2-astra":
       append("openai/gpt-6.2-astra")
       append("gpt-6.2-astra")
-      append("astra")
     case "sol", "gpt-6.2-sol", "openai/gpt-6.2-sol":
       append("openai/gpt-6.2-sol")
       append("gpt-6.2-sol")
@@ -450,6 +457,8 @@ enum ADEColor {
     "claude-sonnet-5": ["low", "medium", "high", "max"],
     // Retired Haiku 4.5 ids canonicalize to the Haiku 5.5 tiers above.
     // OpenAI / Codex
+    "openai/gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     "openai/gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "openai/gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -458,7 +467,7 @@ enum ADEColor {
     "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "openai/gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
     "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
-    "astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     "openai/gpt-6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "gpt-6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     "sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -675,12 +684,202 @@ enum ADEColor {
   }
 }
 
+// MARK: - Page backgrounds
+
+enum ADEBackdropStyle: Sendable {
+  case hero, ambient, subtle, sheet
+}
+
+/// A fixed page plane. Put it behind the scroll view so the light stays at the top.
+struct ADEAtmosphericBackdrop: View {
+  @Environment(\.colorScheme) private var scheme
+  private let style: ADEBackdropStyle
+  private let accent: Color
+
+  init(style: ADEBackdropStyle = .ambient, accent: Color? = nil) {
+    self.style = style
+    self.accent = accent ?? ADEColor.accent
+  }
+
+  var body: some View {
+    ADEColor.pageBackground
+      .overlay(alignment: .top) {
+        switch style {
+        case .hero:
+          ADEHeroAtmosphere(accent: accent)
+        case .ambient:
+          crown(depth: 340, center: 0.24, strength: scheme == .dark ? 0.17 : 0.12)
+        case .subtle:
+          crown(depth: 210, center: 0.35, strength: scheme == .dark ? 0.08 : 0.055)
+        case .sheet:
+          crown(depth: 168, center: 0.5, strength: scheme == .dark ? 0.12 : 0.085)
+        }
+      }
+      .ignoresSafeArea()
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+
+  private func crown(depth: CGFloat, center: CGFloat, strength: Double) -> some View {
+    EllipticalGradient(
+      stops: [
+        .init(color: accent.opacity(strength), location: 0),
+        .init(color: accent.opacity(strength * 0.42), location: 0.52),
+        .init(color: accent.opacity(0), location: 1),
+      ],
+      center: UnitPoint(x: center, y: 0),
+      endRadiusFraction: 1
+    )
+    .frame(maxHeight: depth)
+  }
+}
+
+/// Shared by the welcome screen and the much quieter sign-in sheet.
+/// The lower edge stays fixed as the window changes shape.
+struct ADELandingMist: View {
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    if scheme == .dark {
+      let midnight = Color(uiColor: hex(0x090714))
+      GeometryReader { proxy in
+        let size = proxy.size
+        // The horizon is about 72% down the photograph. Leave sky above
+        // it so the brightest clouds sit below the sign-in button.
+        Image("LandingMistDark")
+          .resizable()
+          .scaledToFill()
+          .frame(width: size.width, height: size.height * 0.82, alignment: .bottom)
+          .clipped()
+          .overlay {
+            LinearGradient(
+              stops: [
+                .init(color: midnight, location: 0),
+                .init(color: midnight.opacity(0.72), location: 0.32),
+                .init(color: midnight.opacity(0.28), location: 0.59),
+                .init(color: midnight.opacity(0), location: 0.73),
+              ],
+              startPoint: .top, endPoint: .bottom
+            )
+          }
+          .frame(width: size.width, height: size.height, alignment: .bottom)
+          .background(midnight)
+      }
+    } else {
+      LinearGradient(
+        stops: [
+          .init(color: Color(uiColor: hex(0xe3eff5)), location: 0),
+          .init(color: Color(uiColor: hex(0xfafbf7)), location: 0.46),
+          .init(color: Color(uiColor: hex(0xfff0db)), location: 0.76),
+          .init(color: Color(uiColor: hex(0xe1ede7)), location: 1),
+        ],
+        startPoint: .top, endPoint: .bottom
+      )
+      .overlay {
+        EllipticalGradient(
+          colors: [.white.opacity(0.85), .white.opacity(0)],
+          center: UnitPoint(x: 0.38, y: 0.78), endRadiusFraction: 0.48
+        )
+      }
+    }
+  }
+}
+
+private struct ADEHeroAtmosphere: View {
+  let accent: Color
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some View {
+    let dark = scheme == .dark
+    ZStack {
+      ADELandingMist()
+      // Only the glow changes opacity. The photograph and star path stay put.
+      let light = RadialGradient(
+        colors: [accent.opacity(dark ? 0.13 : 0.06), accent.opacity(0)],
+        center: UnitPoint(x: 0.5, y: 0.3), startRadius: 0, endRadius: 360
+      )
+      if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+        light.phaseAnimator([false, true]) { pool, lifted in
+          pool.opacity(lifted ? 1 : 0.68)
+        } animation: { _ in .easeInOut(duration: 9) }
+      } else {
+        light.opacity(0.82)
+      }
+      starlight
+    }
+    .clipped()
+  }
+
+  private var starlight: some View {
+    let ink = scheme == .dark ? Color.white.opacity(0.25) : ADEColor.accentText.opacity(0.12)
+    return Canvas { context, size in
+      // Golden ratio and √2 steps keep the sky deterministic. One path, one fill.
+      var stars = Path()
+      let skyHeight = size.height * 0.62
+      let count = min(420, Int(size.width * skyHeight / 1_650))
+      for index in 0..<count {
+        let x = (0.5 + CGFloat(index) * 0.618033989).truncatingRemainder(dividingBy: 1) * size.width
+        let y = (0.5 + CGFloat(index) * 0.414213562).truncatingRemainder(dividingBy: 1) * skyHeight
+        let diameter: CGFloat = index.isMultiple(of: 11) ? 1.8 : 1
+        stars.addEllipse(in: CGRect(x: x, y: y, width: diameter, height: diameter))
+      }
+      context.fill(stars, with: .linearGradient(
+        Gradient(colors: [ink.opacity(0.4), ink, .clear]),
+        startPoint: .zero, endPoint: CGPoint(x: 0, y: skyHeight)
+      ))
+    }
+  }
+}
+
+/// Softened landing mist layer for sign-in and approval sheets.
+struct ADELandingMistLayer: View {
+  var darkOpacity: Double = 0.12
+  var lightOpacity: Double = 0.48
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    ADELandingMist()
+      .opacity(scheme == .dark ? darkOpacity : lightOpacity)
+      .ignoresSafeArea()
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+}
+
+/// Plain template DAEX glyph mark sized for auth, approval, and new-chat headers.
+struct ADEBrandGlyphHero: View {
+  var height: CGFloat = 40
+  var tint: Color? = nil
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    Image("BrandGlyphHero")
+      .renderingMode(.template)
+      .resizable()
+      .interpolation(.high)
+      .scaledToFit()
+      .frame(height: height)
+      .foregroundStyle(tint ?? (scheme == .dark ? Color.white : ADEColor.textPrimary))
+      .accessibilityLabel(Brand.name)
+  }
+}
+
 enum ADEListRowMetrics {
   static let cornerRadius: CGFloat = 18
   static let padding: CGFloat = 14
 }
 
 enum ADEMotion {
+  static func allowsAnimation(reduceMotion: Bool, scenePhase: ScenePhase) -> Bool {
+    !reduceMotion && scenePhase == .active
+  }
+
+  static func animation(_ animation: Animation, reduceMotion: Bool, scenePhase: ScenePhase) -> Animation? {
+    allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) ? animation : nil
+  }
+
   static func standard(reduceMotion: Bool) -> Animation {
     reduceMotion ? .easeInOut(duration: 0.18) : .smooth
   }
@@ -706,10 +905,21 @@ final class ADEImageCache {
   static let shared = ADEImageCache()
 
   private let memoryCache = NSCache<NSString, NSData>()
+  private let decodedImageCache: NSCache<NSString, UIImage> = {
+    let cache = NSCache<NSString, UIImage>()
+    cache.countLimit = 128
+    cache.totalCostLimit = 64 * 1024 * 1024
+    return cache
+  }()
   private let cacheDirectory: URL
   private let fileManager: FileManager
   /// Counts the wipes. A download that started before a wipe does not save.
   private let wipeCount = OSAllocatedUnfairLock(initialState: 0)
+
+  private static func decodedCost(_ image: UIImage) -> Int {
+    let pixels = Int(image.size.width * image.size.height * image.scale * image.scale)
+    return max(1, pixels * 4)
+  }
 
   init(cacheDirectory: URL? = nil, fileManager: FileManager = .default) {
     self.fileManager = fileManager
@@ -732,8 +942,13 @@ final class ADEImageCache {
   }
 
   func cachedImage(for key: String) -> UIImage? {
-    guard let data = cachedData(for: key) else { return nil }
-    return UIImage(data: data)
+    let nsKey = key as NSString
+    if let decoded = decodedImageCache.object(forKey: nsKey) {
+      return decoded
+    }
+    guard let data = cachedData(for: key), let image = UIImage(data: data) else { return nil }
+    decodedImageCache.setObject(image, forKey: nsKey, cost: Self.decodedCost(image))
+    return image
   }
 
   /// An account left this phone: the pictures its screens loaded (people and
@@ -741,12 +956,19 @@ final class ADEImageCache {
   func removeAll() {
     wipeCount.withLock { $0 += 1 }
     memoryCache.removeAllObjects()
+    decodedImageCache.removeAllObjects()
     let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
     for file in files { try? fileManager.removeItem(at: file) }
   }
 
   func store(_ data: Data, for key: String) {
-    memoryCache.setObject(data as NSData, forKey: key as NSString)
+    let nsKey = key as NSString
+    memoryCache.setObject(data as NSData, forKey: nsKey)
+    if let image = UIImage(data: data) {
+      decodedImageCache.setObject(image, forKey: nsKey, cost: Self.decodedCost(image))
+    } else {
+      decodedImageCache.removeObject(forKey: nsKey)
+    }
     let url = cacheDirectory.appendingPathComponent(diskFilename(for: key))
     try? data.write(to: url, options: .atomic)
   }
@@ -780,6 +1002,82 @@ final class ADEImageCache {
   }
 }
 
+// MARK: - Feedback
+
+/// A small, bounded glow behind the glyph, with a brighter arc facing the light.
+private struct ADEStateMedallion: View {
+  let tint: Color
+  let diameter: CGFloat
+  var symbol: String? = nil
+  @Environment(\.pixelLength) private var pixel
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    Circle()
+      .fill(tint.opacity(0.05))
+      .strokeBorder(
+        LinearGradient(
+          colors: [tint.opacity(0.55), tint.opacity(0.16), tint.opacity(0.28)],
+          startPoint: .topLeading, endPoint: .bottomTrailing
+        ),
+        lineWidth: pixel
+      )
+      .frame(width: diameter, height: diameter)
+      .background {
+        RadialGradient(
+          colors: [tint.opacity(0.17), tint.opacity(0)],
+          center: .center, startRadius: 0, endRadius: diameter * 0.75
+        )
+        .padding(-diameter * 0.25)
+      }
+      .overlay {
+        if let symbol {
+          Image(systemName: symbol)
+            .font(.system(size: diameter * 0.44, weight: .medium))
+            .foregroundStyle(scheme == .dark ? tint : tint.mix(with: .black, by: 0.14))
+        }
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+private struct ADENoticeHeader: View {
+  let title: String
+  let message: String?
+  let icon: String
+  let tint: Color
+  var onDismiss: (() -> Void)?
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 12) {
+      ADEStateMedallion(tint: tint, diameter: 34, symbol: icon)
+      VStack(alignment: .leading, spacing: 5) {
+        Text(title)
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+        if let message, !message.isEmpty {
+          Text(message)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+      }
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+
+      if let onDismiss {
+        Button(action: onDismiss) {
+          Image(systemName: "xmark")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .adeTapTarget(visual: 28)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Dismiss")
+      }
+    }
+  }
+}
+
 struct ADENoticeCard: View {
   let title: String
   /// Nil for a notice whose title says it all.
@@ -798,39 +1096,7 @@ struct ADENoticeCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      HStack(alignment: .top, spacing: 12) {
-        Image(systemName: icon)
-          .font(.system(size: 15, weight: .semibold))
-          .foregroundStyle(tint)
-          .frame(width: 32, height: 32)
-          .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-          .accessibilityHidden(true)
-
-        VStack(alignment: .leading, spacing: 4) {
-          Text(title)
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-          if let message {
-            Text(message)
-              .font(.subheadline)
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-        }
-
-        Spacer(minLength: 0)
-
-        if let onDismiss {
-          Button(action: onDismiss) {
-            Image(systemName: "xmark")
-              .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(ADEColor.textMuted)
-              .frame(width: 28, height: 28)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Dismiss")
-        }
-      }
+      ADENoticeHeader(title: title, message: message, icon: icon, tint: tint, onDismiss: onDismiss)
 
       if (actionTitle != nil && action != nil) || hasSecondaryAction {
         // Side by side when they fit; one above the other at large text sizes.
@@ -854,7 +1120,7 @@ struct ADENoticeCard: View {
       Button(action: action) {
         if isBusy { ProgressView().controlSize(.small) } else { Text(actionTitle) }
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true))
+      .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
       .disabled(isBusy)
     }
     if let secondaryActionTitle, let secondaryAction {
@@ -931,7 +1197,7 @@ struct ADETechnicalDetailsFold: View {
           }
           .buttonStyle(.plain)
           .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.accent)
+          .foregroundStyle(ADEColor.accentText)
           .accessibilityLabel("Copy technical details")
         }
 
@@ -984,27 +1250,11 @@ struct ADEInstructionErrorCard: View {
   var retry: (() -> Void)? = nil
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .top, spacing: 12) {
-        Image(systemName: "exclamationmark.triangle.fill")
-          .font(.system(size: 15, weight: .semibold))
-          .foregroundStyle(ADEColor.warning)
-          .frame(width: 32, height: 32)
-          .background(ADEColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        VStack(alignment: .leading, spacing: 4) {
-          Text(title)
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-          Text(message)
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        Spacer(minLength: 0)
-      }
+    VStack(alignment: .leading, spacing: 12) {
+      ADENoticeHeader(title: title, message: message, icon: "exclamationmark.triangle.fill", tint: ADEColor.warning)
       let steps = adeWhatToDoSteps(nextAction)
       if !steps.isEmpty {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 5) {
           ForEach(steps, id: \.self) { step in
             HStack(alignment: .firstTextBaseline, spacing: 6) {
               Text("•")
@@ -1014,7 +1264,7 @@ struct ADEInstructionErrorCard: View {
             }
           }
         }
-        .font(.caption)
+        .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
       }
       if let retryTitle, let retry {
@@ -1024,7 +1274,7 @@ struct ADEInstructionErrorCard: View {
       ADETechnicalDetailsFold(text: technicalDetail ?? "")
     }
     .adeKitCard()
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
     .accessibilityLabel("\(title). \(message)")
   }
 }
@@ -1387,88 +1637,149 @@ struct ADEComposerSendButton: View {
   }
 }
 
+// MARK: - Empty and loading states
+
+private struct ADEStateText: View {
+  let title: String
+  let subtitle: String?
+
+  var body: some View {
+    VStack(spacing: 6) {
+      Text(title)
+        .font(.title3.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+      if let subtitle, !subtitle.isEmpty {
+        Text(subtitle)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+    }
+    .multilineTextAlignment(.center)
+    .fixedSize(horizontal: false, vertical: true)
+    .frame(maxWidth: 420)
+  }
+}
+
 struct ADEEmptyStateView<Actions: View>: View {
   let symbol: String
   let title: String
   let message: String
+  var tint: Color
+  var centered: Bool
   let actions: Actions
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var appeared = false
 
-  init(symbol: String, title: String, message: String, @ViewBuilder actions: () -> Actions) {
+  init(
+    symbol: String, title: String, message: String,
+    tint: Color = ADEColor.accent, centered: Bool = false,
+    @ViewBuilder actions: () -> Actions
+  ) {
     self.symbol = symbol
     self.title = title
     self.message = message
+    self.tint = tint
+    self.centered = centered
     self.actions = actions()
   }
 
-  init(symbol: String, title: String, message: String) where Actions == EmptyView {
-    self.init(symbol: symbol, title: title, message: message) {
+  init(
+    symbol: String, title: String, message: String,
+    tint: Color = ADEColor.accent, centered: Bool = false
+  ) where Actions == EmptyView {
+    self.init(symbol: symbol, title: title, message: message, tint: tint, centered: centered) {
       EmptyView()
     }
   }
 
   var body: some View {
     VStack(spacing: 16) {
-      Image(systemName: symbol)
-        .font(.system(size: 24, weight: .regular))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(width: 52, height: 52)
-        .background(ADEKit.track, in: Circle())
-
-      VStack(spacing: 6) {
-        Text(title)
-          .font(.headline)
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(message)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-      }
-
+      ADEStateMedallion(tint: tint, diameter: 56, symbol: symbol)
+        .scaleEffect(appeared || reduceMotion ? 1 : 0.94)
+        .opacity(appeared || reduceMotion ? 1 : 0.6)
+        .onAppear {
+          withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) { appeared = true }
+        }
+      ADEStateText(title: title, subtitle: message)
       actions
     }
     .frame(maxWidth: .infinity)
     .adeKitCard(padding: 24)
+    .frame(maxHeight: centered ? .infinity : nil)
+  }
+}
+
+/// Shared between a centered loading state and the compact Settings row.
+struct ADELoadingIndicator: View {
+  var compact = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some View {
+    ADEStateMedallion(tint: ADEColor.accent, diameter: compact ? 28 : 52)
+      .overlay {
+        if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+          ProgressView()
+            .controlSize(compact ? .small : .regular)
+            .tint(ADEColor.accentText)
+        } else {
+          Image(systemName: "hourglass")
+            .font(compact ? .caption : .title3)
+            .foregroundStyle(ADEColor.accentText)
+        }
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+/// Centers in the height offered by a page or fits its contents in a scrolling card.
+struct ADELoadingStateView: View {
+  private let title: String
+  private let subtitle: String?
+
+  init(title: String, subtitle: String? = nil) {
+    self.title = title
+    self.subtitle = subtitle
+  }
+
+  var body: some View {
+    VStack(spacing: 16) {
+      ADELoadingIndicator()
+      ADEStateText(title: title, subtitle: subtitle)
+    }
+    .padding(24)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .accessibilityElement(children: .combine)
   }
 }
 
 struct ADESkeletonView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   var width: CGFloat? = nil
   var height: CGFloat = 14
   var cornerRadius: CGFloat = 10
 
-  @State private var shimmerOffset: CGFloat = -1.2
-
   var body: some View {
-    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-      .fill(ADEColor.surfaceBackground)
-      .frame(width: width, height: height)
-      .overlay {
-        GeometryReader { proxy in
-          LinearGradient(
-            colors: [
-              .clear,
-              Color.primary.opacity(0.12),
-              .clear,
-            ],
-            startPoint: .leading,
-            endPoint: .trailing
-          )
-          .frame(width: proxy.size.width * 0.8)
-          .offset(x: proxy.size.width * shimmerOffset)
-        }
-        .mask(
-          RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(.white)
-        )
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let ink = ADEColor.textPrimary
+    let bar = shape.fill(LinearGradient(
+      colors: [ink.opacity(0.08), ink.opacity(0.15), ink.opacity(0.07)],
+      startPoint: .leading, endPoint: .trailing
+    ))
+    Group {
+      if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+        bar.phaseAnimator([false, true]) { fill, bright in
+          fill.opacity(bright ? 1 : 0.55)
+        } animation: { _ in .easeInOut(duration: 1.1) }
+      } else {
+        bar.opacity(0.75)
       }
-      .onAppear {
-        guard !reduceMotion else { return }
-        withAnimation(.linear(duration: 1.15).repeatForever(autoreverses: false)) {
-          shimmerOffset = 1.2
-        }
-      }
+    }
+    .frame(width: width, height: height)
+    .overlay(ADEKitRim(shape: shape).opacity(0.45))
+    .accessibilityHidden(true)
   }
 }
 
@@ -1609,6 +1920,10 @@ extension View {
 
   func adeScreenBackground() -> some View {
     background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+
+  func adeAtmosphericBackground(_ style: ADEBackdropStyle = .ambient, accent: Color? = nil) -> some View {
+    background { ADEAtmosphericBackdrop(style: style, accent: accent) }
   }
 
   func adeNavigationGlass() -> some View {

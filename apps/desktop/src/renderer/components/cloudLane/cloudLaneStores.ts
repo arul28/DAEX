@@ -3,7 +3,7 @@ import { cloudLaneJobIsLive, type CloudLaneJobSnapshot, type CloudLaneWithoutCom
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { useAdeCloudLaneComputers, useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
-import { accountScopeGeneration, accountScopedCopy } from "../../state/accountScopedStorage";
+import { accountReadStamp, accountScopedCopy, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { cloudLaneLifeAvailable, listCloudLaneJobs, listCloudLanesWithoutComputer } from "./cloudLaneActions";
 
 /**
@@ -271,13 +271,13 @@ function publishWithout(next: Partial<WithoutState>): void {
 export function refreshCloudLanesWithoutComputer(): void {
   if (!cloudLaneLifeAvailable()) return;
   const current = ++withoutGeneration;
-  const account = accountScopeGeneration();
+  const account = accountReadStamp();
   publishWithout({ loading: true });
   void listCloudLanesWithoutComputer().then(
     (lanes) => {
       if (current !== withoutGeneration) return;
-      // Started before the account was known, or for the last one: ask again.
-      if (account !== accountScopeGeneration()) {
+      // Started for the last account (before a sign-out or another account): ask again.
+      if (!isAccountReadCurrent(account)) {
         refreshCloudLanesWithoutComputer();
         return;
       }
