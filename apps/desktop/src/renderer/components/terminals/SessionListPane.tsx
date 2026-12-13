@@ -1550,10 +1550,31 @@ export const SessionListPane = React.memo(function SessionListPane({
   // The one visible line of a machine being redialled, on its first lane:
   // when its list was last read, worked out now (nothing ticks; the next
   // snapshot or read renders it again). Keyed `machineId:laneId`.
-  const reconnectSlices = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  // Narrow primitive signature over `crossMachineLanesByMachineId` so routine
+  // lane/status refreshes on remote machines never re-render the 6.7k-line
+  // SessionListPane unless a reconnecting timestamp or machine filter option
+  // actually changed.
+  const crossMachineSummaryKey = useRootAppStore((state) => {
+    const slices = state.crossMachineLanesByMachineId;
+    const parts: string[] = [];
+    for (const id of reconnectingMachineIds) {
+      parts.push(`r:${id}:${sliceUpdatedAtMs(slices?.[id]) ?? ""}`);
+    }
+    for (const entry of Object.values(slices)) {
+      const readFailed = entry.online
+        && Boolean(entry.error)
+        && entry.sessions.length === 0
+        && (entry.failedReads ?? 0) >= MACHINE_READ_FAILURE_NOTICE_THRESHOLD;
+      parts.push(
+        `m:${entry.machineId}:${entry.computerGone ? 1 : 0}:${machineShowsConnected(entry) ? 1 : 0}:${entry.online ? 1 : 0}:${entry.binding?.key ?? ""}:${entry.machineName ?? ""}:${readFailed ? entry.error ?? "1" : ""}`,
+      );
+    }
+    return parts.join("|");
+  });
   const reconnectNoteByLaneKey = useMemo(() => {
     const notes = new Map<string, CloudLaneRowNote>();
     if (reconnectingMachineIds.length === 0 && updatingMachines.size === 0) return notes;
+    const reconnectSlices = useAppStore.getState().crossMachineLanesByMachineId;
     const firstRows = firstRowPerMachine(
       foreignRows,
       (row) => row.machineId,
@@ -1572,7 +1593,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       );
     }
     return notes;
-  }, [foreignRows, reconnectSlices, reconnectingMachineIds, updatingMachines]);
+    // `crossMachineSummaryKey` tracks reconnect timestamps without subscribing to the raw record.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [crossMachineSummaryKey, foreignRows, reconnectingMachineIds, updatingMachines]);
   // A listed ADE Cloud computer is watched for its sleep and its wake. A
   // deleted one has neither.
   useCloudViewOnScreen(foreignRows.some((row) => !row.computerGone && (isCloudConnectionTarget(row.machineId) || isSavedChatsMachineId(row.machineId))));
@@ -1729,7 +1752,6 @@ export const SessionListPane = React.memo(function SessionListPane({
   // The tab's own machine owns the local roster; every other machine that
   // reports this repo contributes union rows. Those are the machine choices.
   const activeMachineId = machineIdForBinding(projectBinding);
-  const crossMachineEntries = useRootAppStore((state) => state.crossMachineLanesByMachineId);
   // An ADE Cloud computer reads "ADE Cloud" in the machine filter.
   const machineLabelOf = useMachineLabelForMachine();
   const activeMachineLabel = useMachineLabelForBinding(projectBinding);
@@ -1743,6 +1765,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   const activeFilterMachineId = filterMachineIdOf(activeMachineId, projectBinding);
   const selectedFilterMachineIds = workSessionFilters.machine;
   const machineFilterOptions = useMemo<WorkFilterMachineOption[]>(() => {
+    const crossMachineEntries = useAppStore.getState().crossMachineLanesByMachineId;
     // A computer with two checkouts has two slices; the filter lists the computer once.
     const byMachine = new Map<string, WorkFilterMachineOption>();
     for (const entry of Object.values(crossMachineEntries)) {
@@ -1779,7 +1802,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       },
       ...others,
     ];
-  }, [activeFilterMachineId, activeMachineId, activeMachineLabel, crossMachineEntries, filterMachineIdOf, machineLabelOf, selectedFilterMachineIds]);
+    // `crossMachineSummaryKey` tracks machine presence/online/name without subscribing to the raw record.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFilterMachineId, activeMachineId, activeMachineLabel, crossMachineSummaryKey, filterMachineIdOf, machineLabelOf, selectedFilterMachineIds]);
   // A machine that answers the connection but refuses the chat read would
   // otherwise just contribute nothing, which reads as "no chats there". Only
   // when it has nothing retained to show: a blip on a machine whose chats are
@@ -1819,22 +1844,28 @@ export const SessionListPane = React.memo(function SessionListPane({
     // Only while this pane shows other machines' chats at all: entries can
     // outlive the sync that filled them. One failed read is usually a machine
     // still waking after a reconnect; the notice waits for a second.
-    () => (crossMachineSyncActive ? Object.values(crossMachineEntries) : []).flatMap((entry) =>
-      entry.machineId !== activeMachineId
-        && entry.online
-        && entry.error
-        && entry.sessions.length === 0
-        && (entry.failedReads ?? 0) >= MACHINE_READ_FAILURE_NOTICE_THRESHOLD
-        ? [{
-          machineId: entry.machineId,
-          machineName: entry.machineName,
-          targetId: entry.targetId,
-          // This computer's folders are read with no connection; name the folder.
-          folderName: entry.binding?.kind === "local" ? entry.binding.displayName?.trim() || null : null,
-          error: entry.error,
-        }]
-        : []),
-    [activeMachineId, crossMachineEntries, crossMachineSyncActive],
+    () => {
+      if (!crossMachineSyncActive) return [];
+      const crossMachineEntries = useAppStore.getState().crossMachineLanesByMachineId;
+      return Object.values(crossMachineEntries).flatMap((entry) =>
+        entry.machineId !== activeMachineId
+          && entry.online
+          && entry.error
+          && entry.sessions.length === 0
+          && (entry.failedReads ?? 0) >= MACHINE_READ_FAILURE_NOTICE_THRESHOLD
+          ? [{
+            machineId: entry.machineId,
+            machineName: entry.machineName,
+            targetId: entry.targetId,
+            // This computer's folders are read with no connection; name the folder.
+            folderName: entry.binding?.kind === "local" ? entry.binding.displayName?.trim() || null : null,
+            error: entry.error,
+          }]
+          : []);
+    },
+    // `crossMachineSummaryKey` tracks failure threshold transitions without subscribing to the raw record.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeMachineId, crossMachineSummaryKey, crossMachineSyncActive],
   );
   useEffect(() => {
     setDismissedMachineReadFailureIds((prev) => {

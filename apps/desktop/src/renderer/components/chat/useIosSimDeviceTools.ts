@@ -13,6 +13,7 @@ import type { IosSimToolsColumnProps } from "./IosSimToolsColumn";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { BRAND } from "../../../shared/brand";
 
 /** How often the tools column re-reads whether the app is running. */
@@ -342,6 +343,8 @@ export function useIosSimDeviceTools({
   }, [visible, activeDeviceUdid, refreshDeviceSettings]);
 
   // Whether the app is running is the one fact the column shows that changes
+  const documentVisible = useDocumentVisible();
+
   // without ADE doing anything, so it is the only thing here that polls.
   useEffect(() => {
     // The hosted web client has no simulator bridge; a poll that always rejects
@@ -350,6 +353,7 @@ export function useIosSimDeviceTools({
       setAppRunning(null);
       return;
     }
+    if (!documentVisible) return;
     let cancelled = false;
     const read = async () => {
       try {
@@ -368,13 +372,13 @@ export function useIosSimDeviceTools({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeDeviceUdid, bundleId, visible, runtimePinRef]);
+  }, [activeDeviceUdid, bundleId, documentVisible, visible, runtimePinRef]);
 
   // Log rows arrive by cursor, not by event: a busy app writes hundreds of
   // lines a second, and one event per line would cost more than the log is
   // worth. The cursor also means a poll that misses a beat loses nothing.
   useEffect(() => {
-    if (!visible || !logRunning) return;
+    if (!visible || !logRunning || !documentVisible) return;
     let cancelled = false;
     const read = async () => {
       try {
@@ -404,7 +408,7 @@ export function useIosSimDeviceTools({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeDeviceUdid, logRunning, visible, runtimePinRef]);
+  }, [activeDeviceUdid, documentVisible, logRunning, visible, runtimePinRef]);
 
   /**
    * Re-binds a running log to the device the drawer now shows.

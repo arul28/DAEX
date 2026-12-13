@@ -484,17 +484,23 @@ export function useLaneSessions(
     const requestId = ++requestRef.current;
     const key = detailKey;
     const account = accountReadStamp();
-    void Promise.all([
-      window.ade.agentChat.list({ laneId, includeArchived: true }, pin).catch(() => []),
+    void Promise.allSettled([
+      window.ade.agentChat.list({ laneId, includeArchived: true }, pin),
       // The session cache is keyed for the tab's machine only.
-      (cacheScopePin(pin)
+      cacheScopePin(pin)
         ? window.ade.sessions.list({ laneId, limit: SESSION_HISTORY_LIMIT }, pin)
-        : listSessionsCached({ laneId, limit: SESSION_HISTORY_LIMIT }, undefined, pin)
-      ).catch(() => []),
-    ]).then(([chats, terminals]) => {
+        : listSessionsCached({ laneId, limit: SESSION_HISTORY_LIMIT }, undefined, pin),
+    ]).then(([chatsResult, terminalsResult]) => {
       if (requestId !== requestRef.current) return;
       if (!isReadStillOwned(pin.key, account)) return;
-      if (key) sessionsCache.write(key, "", { chats, terminals }, account);
+      const kept = sessionsCache.read(key, "");
+      const chats = chatsResult.status === "fulfilled" ? chatsResult.value : (kept?.chats ?? []);
+      const terminals = terminalsResult.status === "fulfilled" ? terminalsResult.value : (kept?.terminals ?? []);
+      // Only cache when both reads succeeded so transient RPC failures never
+      // overwrite the cache with false empty lists.
+      if (key && chatsResult.status === "fulfilled" && terminalsResult.status === "fulfilled") {
+        sessionsCache.write(key, "", { chats, terminals }, account);
+      }
       setState({ laneId, pinKey, chats, terminals });
     });
     // `pinKey` carries the pin's identity.

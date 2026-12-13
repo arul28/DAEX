@@ -11,6 +11,8 @@ import { cacheScopePin } from "../../lib/tabBindingKey";
 import { applyIssueEdit, type LinearIssueEdit } from "../app/linearIssueBrowserModel";
 import { LINEAR_CONNECTION_CHANGED_EVENT } from "../../lib/linearConnectionEvents";
 import { createIssueEntryCache, type IssueEntry, type IssueEntryStatus } from "./issueEntryCache";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { setBounded } from "../../../shared/boundedMap";
 
 /**
  * One cache for every place that shows a single Linear issue: the Issues tab in
@@ -174,8 +176,18 @@ type CatalogEntry = {
   promise: Promise<CtoGetLinearIssuePickerDataResult | null> | null;
 };
 
+const MAX_LINEAR_STORE_ENTRIES = 64;
 const catalogs = new Map<string, CatalogEntry>();
 const EMPTY_CATALOG_ENTRY: CatalogEntry = { data: null, fetchedAt: 0, promise: null };
+
+registerAccountOwnedCache("issues: Linear issue store caches", () => {
+  catalogs.clear();
+  teamKeys.clear();
+  teamKeyReads.clear();
+  teamKeyGenerations.clear();
+  teamKeyRestartEvents.clear();
+  notify();
+});
 
 /** The catalog is the machine's Linear connection; the tab's own machine shares the unpinned entry. */
 function catalogKey(projectRoot: string | null, pin: LinearPin): string {
@@ -192,7 +204,7 @@ function loadCatalog(projectRoot: string | null, pin: OpenProjectBinding): Promi
   const generation = projectRoot ? teamKeyGeneration(projectRoot) : 0;
   const promise = read(pin)
     .then((data) => {
-      catalogs.set(key, { data, fetchedAt: Date.now(), promise: null });
+      setBounded(catalogs, key, { data, fetchedAt: Date.now(), promise: null }, MAX_LINEAR_STORE_ENTRIES);
       // A catalog asked for before Linear changed workspace names the old teams.
       if (projectRoot && teamKeyGeneration(projectRoot) === generation) {
         storeTeamKeys(projectRoot, { keys: teamKeysFromCatalog(data), checkedAt: Date.now() });
@@ -216,7 +228,7 @@ export function noteLinearPickerCatalog(
   data: CtoGetLinearIssuePickerDataResult,
 ): void {
   const key = catalogKey(projectRoot, pin);
-  catalogs.set(key, { data, fetchedAt: Date.now(), promise: catalogs.get(key)?.promise ?? null });
+  setBounded(catalogs, key, { data, fetchedAt: Date.now(), promise: catalogs.get(key)?.promise ?? null }, MAX_LINEAR_STORE_ENTRIES);
   notify();
 }
 

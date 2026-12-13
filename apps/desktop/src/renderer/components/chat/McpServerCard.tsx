@@ -19,6 +19,7 @@ import { McpRunsLine } from "../settings/mcp/McpRunsLine";
 import { SolidLogo } from "../settings/providers/ProviderHero";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { chatSettingsMachineId } from "./chatDeeplinks";
 import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
 import "./mcpServerCard.css";
@@ -83,7 +84,8 @@ export function McpServerRequestComposer({
   // A catalogue server that signs in through the browser: ADE signs in first,
   // on this computer, into the account vault, then adds it. The server finds
   // its sign-in already there on every machine.
-  const signIn = window.ade?.mcpRegistry?.signIn;
+  const rawSignIn = window.ade?.mcpRegistry?.signIn;
+  const signIn = isAdeAvailable(rawSignIn) ? rawSignIn : undefined;
   const signsIn = entry?.auth === "oauth" && server.transport !== "stdio" && Boolean(signIn);
   const [signingIn, setSigningIn] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);

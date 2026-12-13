@@ -498,26 +498,30 @@ export const ChatTerminalDrawer = memo(function ChatTerminalDrawer({
     onToggle();
   }, [creatingTab, onToggle, open, tabs.length]);
 
+  const disposeTabsOnUnmountRef = useRef(disposeTabsOnUnmount);
+  disposeTabsOnUnmountRef.current = disposeTabsOnUnmount;
+
   useEffect(() => {
     const ptyBridge = window.ade?.pty;
-    if (!ptyBridge?.onExit || !pin) return undefined;
+    const exitPin = pinRef.current;
+    if (!ptyBridge?.onExit || !exitPin) return undefined;
     const unsubscribe = ptyBridge.onExit((ev: PtyExitEvent) => {
       setTabs((prev) => prev.map((tab) => (
         tab.ptyId === ev.ptyId
           ? { ...tab, exited: true }
           : tab
       )));
-    }, pin);
+    }, exitPin);
     return unsubscribe;
-  }, [pin]);
+  }, [pinKey]);
 
   useEffect(() => () => {
-    if (!disposeTabsOnUnmount) return;
+    if (!disposeTabsOnUnmountRef.current) return;
     for (const tab of tabsRef.current) {
       if (tab.remote) continue; // Another machine's command is not this drawer's to end.
-      withChatPin(pin, (chatPin) => window.ade.pty.dispose({ ptyId: tab.ptyId, sessionId: tab.sessionId }, chatPin)).catch(() => {});
+      withChatPin(pinRef.current, (chatPin) => window.ade.pty.dispose({ ptyId: tab.ptyId, sessionId: tab.sessionId }, chatPin)).catch(() => {});
     }
-  }, [disposeTabsOnUnmount, pin]);
+  }, []);
 
   // Drop drawer tabs when their session is deleted from the sidebar so the user
   // can't keep working in a shell whose backing session no longer exists.

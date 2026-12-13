@@ -3,6 +3,9 @@ import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
 import { listModelDescriptorsForProvider } from "../../shared/modelRegistry";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { BRAND } from "../../shared/brand";
+import { accountReadStamp, accountScopedKey, isAccountReadCurrent } from "./accountScopedStorage";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "./accountOwnedCaches";
+import { isWebClientMode } from "../lib/webClientMode";
 
 /**
  * The model list for a chat on ADE Cloud before any computer exists
@@ -22,6 +25,10 @@ function set(next: CatalogState): void {
   for (const listener of listeners) listener();
 }
 
+registerAccountOwnedCache("cloud: model catalog", () => {
+  set({ catalog: null, error: null, loading: false });
+});
+
 /** ADE Web reads the account server itself; the desktop asks its main process, which holds the account sign-in. */
 function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
   if (typeof window === "undefined") return null;
@@ -34,12 +41,15 @@ function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
 async function load(): Promise<void> {
   const read = catalogReader();
   if (!read || state.loading) return;
+  const stamp = accountReadStamp();
   set({ ...state, loading: true, error: null });
   try {
     const catalog = await read();
+    if (!isAccountReadCurrent(stamp)) return;
     if (!catalog) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
     set({ catalog, error: null, loading: false });
   } catch (error) {
+    if (!isAccountReadCurrent(stamp)) return;
     set({ ...state, error: error instanceof Error ? error.message : String(error), loading: false });
   }
 }
@@ -53,20 +63,30 @@ const read = () => state;
 
 export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: () => void } {
   const snapshot = useSyncExternalStore(subscribe, read, read);
+  const dropEpoch = useAccountOwnedDropEpoch();
   useEffect(() => {
-    // Each time a reader turns on, so a list that failed (signed out, offline) is asked for again.
+    // Each time a reader turns on or an account change clears the catalog,
+    // re-fetch so mounted panels (e.g. AccountCloudProvidersPanel) recover.
     if (enabled && !state.catalog && !state.loading) void load();
-  }, [enabled]);
+  }, [dropEpoch, enabled]);
   return { ...snapshot, retry: () => void load() };
 }
 
-const LAST_MODEL_KEY = "ade.cloudChat.lastModel.v1";
+const LAST_MODEL_KEY_BASE = "ade.cloudChat.lastModel.v1";
+
+function lastModelStorageKey(): string | null {
+  const scoped = accountScopedKey("cloudChat.lastModel.v1");
+  if (scoped) return scoped;
+  return isWebClientMode() ? null : LAST_MODEL_KEY_BASE;
+}
 
 export type CloudModelPick = { provider: string; modelId: string };
 
 export function readLastCloudModel(): CloudModelPick | null {
+  const storageKey = lastModelStorageKey();
+  if (!storageKey) return null;
   try {
-    const raw = window.localStorage.getItem(LAST_MODEL_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     const parsed = raw ? (JSON.parse(raw) as Partial<CloudModelPick>) : null;
     return parsed && typeof parsed.provider === "string" && typeof parsed.modelId === "string"
       ? { provider: parsed.provider, modelId: parsed.modelId }
@@ -77,8 +97,10 @@ export function readLastCloudModel(): CloudModelPick | null {
 }
 
 export function saveLastCloudModel(pick: CloudModelPick): void {
+  const storageKey = lastModelStorageKey();
+  if (!storageKey) return;
   try {
-    window.localStorage.setItem(LAST_MODEL_KEY, JSON.stringify(pick));
+    window.localStorage.setItem(storageKey, JSON.stringify(pick));
   } catch {
     // This browser's copy only.
   }

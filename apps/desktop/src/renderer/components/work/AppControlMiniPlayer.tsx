@@ -507,7 +507,7 @@ function AppControlMiniPlayerBox({
               className={cn(
                 "h-1.5 w-1.5 rounded-full",
                 recording
-                  ? "bg-[var(--color-error)] motion-safe:animate-pulse"
+                  ? "bg-[var(--color-error)] ade-stepped-pulse"
                   : connected
                     ? "bg-emerald-400"
                     : "bg-amber-400",

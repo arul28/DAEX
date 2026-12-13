@@ -125,7 +125,7 @@ export function GitHubTab({
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const selectLane = useAppStore((s) => s.selectLane);
 
-  const initialWarmCacheRef = React.useRef<GitHubTabWarmCache | null>(readGitHubTabWarmCache(projectRoot));
+  const initialWarmCacheRef = React.useRef<GitHubTabWarmCache | null>(readGitHubTabWarmCache(projectRoot, readerPinKey));
   const [snapshot, setSnapshot] = React.useState<GitHubPrSnapshot | null>(
     () => initialWarmCacheRef.current?.snapshot ?? null,
   );
@@ -297,7 +297,7 @@ export function GitHubTab({
     projectRootRef.current = projectRoot;
     inFlightSnapshotRef.current = null;
     loadingSnapshotRequestCountRef.current = 0;
-    const warmCache = readGitHubTabWarmCache(projectRoot);
+    const warmCache = readGitHubTabWarmCache(projectRoot, readerPinKey);
     initialWarmCacheRef.current = warmCache;
     setSnapshot(warmCache?.snapshot ?? null);
     setLoading(!warmCache?.snapshot);
@@ -380,6 +380,7 @@ export function GitHubTab({
     if (!projectRoot) return;
     writeGitHubTabWarmCache({
       projectRoot,
+      bindingKey: readerPinKey,
       snapshot,
       filter,
       sort,
@@ -390,7 +391,7 @@ export function GitHubTab({
       externalHistoryLoaded,
       cachedAt: Date.now(),
     });
-  }, [externalHistoryLoaded, filter, listFilters, projectRoot, searchQuery, selectedItemId, selectedItemIdsByFilter, snapshot, sort]);
+  }, [externalHistoryLoaded, filter, listFilters, projectRoot, readerPinKey, searchQuery, selectedItemId, selectedItemIdsByFilter, snapshot, sort]);
 
   React.useEffect(() => {
     if (filter === "open" || externalHistoryLoaded) return;

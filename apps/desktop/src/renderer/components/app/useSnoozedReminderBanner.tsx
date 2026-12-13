@@ -68,6 +68,7 @@ export function useSnoozedReminderBanner<T>(config: SnoozedReminderConfig<T>): v
     if (!enabled || !projectRoot || !read) return;
     let cancelled = false;
     const check = () => {
+      if (document.visibilityState !== "visible") return;
       if (Date.now() < snoozedUntil(storageKey, projectRoot)) return;
       read()
         .then((next) => {

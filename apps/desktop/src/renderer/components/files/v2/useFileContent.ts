@@ -3,17 +3,63 @@ import { useEffect, useState } from "react";
 import type { FileContent } from "../../../../shared/types";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
+import {
+  deleteAccountOwnedKeys,
+  isReadStillOwned,
+  registerAccountOwnedCache,
+  useAccountOwnedReadEpoch,
+} from "../../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../../state/accountScopedStorage";
 
-/** Small LRU of the initial readFile payload, keyed by `${workspaceId}::${path}`. */
-const cache = new Map<string, FileContent>();
+type CachedFileEntry = {
+  content: FileContent;
+  bytes: number;
+};
+
+/** Small byte-bounded LRU of the initial readFile payload, scoped by `${scopeKey}::${workspaceId}::${path}`. */
+const cache = new Map<string, CachedFileEntry>();
 const MAX_CACHE = 48;
+const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+let totalCachedBytes = 0;
 
-function cacheKey(workspaceId: string, path: string): string {
-  return `${workspaceId}::${path}`;
+function estimateContentBytes(content: FileContent): number {
+  const strBytes = typeof content.content === "string" ? content.content.length * 2 : 0;
+  return Math.max(strBytes, typeof content.size === "number" && Number.isFinite(content.size) ? content.size : 0, 64);
 }
 
-export function invalidateFileContent(workspaceId: string, path: string): void {
-  cache.delete(cacheKey(workspaceId, path));
+function resolveScopeKey(scope: PinnedFilesApi | string | null | undefined): string {
+  if (typeof scope === "string") return scope;
+  return scope?.pin?.key ?? "local";
+}
+
+function cacheKey(scope: PinnedFilesApi | string | null | undefined, workspaceId: string, path: string): string {
+  return `${encodeURIComponent(resolveScopeKey(scope))}::${encodeURIComponent(workspaceId)}::${encodeURIComponent(path)}`;
+}
+
+function copyKeyOfFileContentKey(key: string): string | null {
+  const firstSep = key.indexOf("::");
+  if (firstSep === -1) return null;
+  try {
+    const decoded = decodeURIComponent(key.slice(0, firstSep));
+    return decoded === "local" ? null : decoded;
+  } catch {
+    return key.slice(0, firstSep);
+  }
+}
+
+function deleteCacheEntry(key: string): void {
+  const existing = cache.get(key);
+  if (!existing) return;
+  cache.delete(key);
+  totalCachedBytes = Math.max(0, totalCachedBytes - existing.bytes);
+}
+
+export function invalidateFileContent(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+): void {
+  deleteCacheEntry(cacheKey(scope, workspaceId, path));
 }
 
 /**
@@ -21,8 +67,18 @@ export function invalidateFileContent(workspaceId: string, path: string): void {
  * it to skip a round trip for a file the user just closed or previewed — on the
  * web client that read crosses the relay.
  */
-export function getCachedFileContent(workspaceId: string, path: string): FileContent | null {
-  return cache.get(cacheKey(workspaceId, path)) ?? null;
+export function getCachedFileContent(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+): FileContent | null {
+  const key = cacheKey(scope, workspaceId, path);
+  const entry = cache.get(key);
+  if (!entry) return null;
+  // LRU touch
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.content;
 }
 
 /**
@@ -39,14 +95,23 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
     && a.isPartial === b.isPartial;
 }
 
-export function primeFileContent(workspaceId: string, path: string, content: FileContent): void {
-  const key = cacheKey(workspaceId, path);
-  cache.delete(key);
-  cache.set(key, content);
-  while (cache.size > MAX_CACHE) {
+export function primeFileContent(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+  content: FileContent,
+): void {
+  const key = cacheKey(scope, workspaceId, path);
+  const bytes = estimateContentBytes(content);
+  deleteCacheEntry(key);
+  // Don't blow the entire LRU cache for a single payload larger than the budget.
+  if (bytes > MAX_CACHE_BYTES) return;
+  cache.set(key, { content, bytes });
+  totalCachedBytes += bytes;
+  while (cache.size > MAX_CACHE || (totalCachedBytes > MAX_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value;
     if (!oldest) break;
-    cache.delete(oldest);
+    deleteCacheEntry(oldest);
   }
 }
 
@@ -56,6 +121,16 @@ export function primeFileContent(workspaceId: string, path: string, content: Fil
 const savedTextListeners = new Set<(key: string, text: string) => void>();
 let savedTextVersionSeq = 0;
 const lastSavedByKey = new Map<string, { version: number; text: string }>();
+
+registerAccountOwnedCache("files: file content cache", () => {
+  for (const key of [...cache.keys()]) {
+    const copyKey = copyKeyOfFileContentKey(key);
+    if (copyKey && !copyKey.startsWith("local:") && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(copyKey)) {
+      deleteCacheEntry(key);
+    }
+  }
+  deleteAccountOwnedKeys(lastSavedByKey, copyKeyOfFileContentKey);
+});
 
 function contentAcceptsTextUpdate(content: FileContent): boolean {
   return !content.isBinary && content.encoding !== "base64" && !content.isPartial;
@@ -68,8 +143,13 @@ function contentAcceptsTextUpdate(content: FileContent): boolean {
  * during the gap before the watcher echoes the write back; the watcher-driven
  * reload remains the authoritative refresh.
  */
-export function updateCachedFileContentText(workspaceId: string, path: string, text: string): void {
-  const key = cacheKey(workspaceId, path);
+export function updateCachedFileContentText(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+  text: string,
+): void {
+  const key = cacheKey(scope, workspaceId, path);
   savedTextVersionSeq += 1;
   lastSavedByKey.delete(key);
   lastSavedByKey.set(key, { version: savedTextVersionSeq, text });
@@ -79,9 +159,9 @@ export function updateCachedFileContentText(workspaceId: string, path: string, t
     lastSavedByKey.delete(oldest);
   }
   const existing = cache.get(key);
-  if (existing && contentAcceptsTextUpdate(existing)) {
-    cache.delete(key);
-    cache.set(key, { ...existing, content: text });
+  if (existing && contentAcceptsTextUpdate(existing.content)) {
+    const updatedContent = { ...existing.content, content: text };
+    primeFileContent(scope, workspaceId, path, updatedContent);
   }
   for (const listener of savedTextListeners) listener(key, text);
 }
@@ -102,12 +182,15 @@ export function useFileContent(
   reloadToken = 0,
 ): FileContentState {
   const [state, setState] = useState<FileContentState>({ status: "loading" });
+  const scopeKey = resolveScopeKey(files);
+  const accountReadEpoch = useAccountOwnedReadEpoch(scopeKey);
 
   useEffect(() => {
     if (!path) return;
     let cancelled = false;
-    const key = cacheKey(workspaceId, path);
-    const cached = reloadToken === 0 ? cache.get(key) : undefined;
+    const stamp = accountReadStamp();
+    const key = cacheKey(scopeKey, workspaceId, path);
+    const cached = reloadToken === 0 ? cache.get(key)?.content : undefined;
     if (cached) {
       setState({ status: "ready", content: cached });
       return;
@@ -117,31 +200,31 @@ export function useFileContent(
     files
       .readFile({ workspaceId, path })
       .then((content) => {
-        if (cancelled) return;
+        if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
         // If a save completed while this read was in flight, never replace the
         // saved text with pre-save bytes returned by the earlier read.
         const latestSaved = lastSavedByKey.get(key);
         const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
           ? { ...content, content: latestSaved.text }
           : content;
-        primeFileContent(workspaceId, path, resolved);
+        primeFileContent(scopeKey, workspaceId, path, resolved);
         setState({ status: "ready", content: resolved });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
         setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`) });
       });
     return () => {
       cancelled = true;
     };
-  }, [files, workspaceId, path, reloadToken]);
+  }, [accountReadEpoch, files, scopeKey, workspaceId, path, reloadToken]);
 
   // Apply just-saved editor text directly to this hook's state so viewers stay
   // in sync with the write even when the cache was bypassed (forced reload) or
   // the LRU entry was evicted.
   useEffect(() => {
     if (!path) return;
-    const key = cacheKey(workspaceId, path);
+    const key = cacheKey(scopeKey, workspaceId, path);
     const onSavedText = (updatedKey: string, text: string) => {
       if (updatedKey !== key) return;
       setState((prev) => (
@@ -154,7 +237,7 @@ export function useFileContent(
     return () => {
       savedTextListeners.delete(onSavedText);
     };
-  }, [workspaceId, path]);
+  }, [scopeKey, workspaceId, path]);
 
   // Synchronous cache short-circuit: when the active path changes, the effect
   // hasn't updated `state` yet for the new path. If the content is already
@@ -162,7 +245,7 @@ export function useFileContent(
   // it on this render so a persistent viewer never renders the previous file's
   // content for a frame. Uncached/forced-reload paths fall through to `state`.
   if (path && reloadToken === 0) {
-    const cached = cache.get(cacheKey(workspaceId, path));
+    const cached = cache.get(cacheKey(scopeKey, workspaceId, path))?.content;
     if (cached) return { status: "ready", content: cached };
   }
   return state;

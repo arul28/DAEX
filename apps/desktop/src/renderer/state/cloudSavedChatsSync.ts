@@ -50,9 +50,19 @@ import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
 import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTerminals";
 import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
 const goneMachineKeys = new Set<string>();
+
+registerAccountOwnedCache("cloud: saved chats sync state", () => {
+  goneMachineKeys.clear();
+  deletedSince.clear();
+  hydratedSavedChatRows.clear();
+  wakeHolds.clear();
+  lastReadAtMs = 0;
+  lastReadProjectKey = null;
+});
 
 const REFRESH_DEBOUNCE_MS = 500;
 const MIN_REFRESH_INTERVAL_MS = 30_000;

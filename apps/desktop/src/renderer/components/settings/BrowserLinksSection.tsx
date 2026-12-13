@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AppWindow, Check, Globe, type Icon } from "@phosphor-icons/react";
 
 import type { BrowserLinkOpenMode } from "../../../shared/types";
@@ -25,18 +25,22 @@ const OPTIONS: ReadonlyArray<{ value: BrowserLinkOpenMode; label: string; hint: 
  */
 export function BrowserLinksSection() {
   const pin = useThisComputerCopyPin();
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [mode, setMode] = useState<BrowserLinkOpenMode>("in-app");
   const [busy, setBusy] = useState(false);
   const flash = useSavedFlash();
 
   useEffect(() => {
-    if (!pin) return undefined;
+    const activePin = pinRef.current;
+    if (!pinKey || !activePin) return undefined;
     let cancelled = false;
     // Optional: the browser-mock and hosted-web renderers reach this component
     // without an Electron config bridge, and an unreadable preference should
     // show the default rather than throw during mount.
     window.ade?.projectConfig
-      ?.get(pin)
+      ?.get(activePin)
       .then((snapshot) => {
         if (cancelled) return;
         setMode(snapshot.effective.browser?.linkOpenMode ?? "in-app");
@@ -48,7 +52,7 @@ export function BrowserLinksSection() {
     return () => {
       cancelled = true;
     };
-  }, [pin]);
+  }, [pinKey]);
 
   const handleChange = async (next: BrowserLinkOpenMode) => {
     const previous = mode;

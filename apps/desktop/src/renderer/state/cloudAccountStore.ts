@@ -3,6 +3,7 @@ import { hasCloudAccountHours, type CloudAccountState, type CloudFreeModelsState
 import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The ADE Cloud account (plan, hours, disk, referral) for the always-on
@@ -61,6 +62,15 @@ function publish(next: CloudAccountState | null): void {
   for (const listener of listeners) listener();
   publishRoutedParents(next);
 }
+
+registerAccountOwnedCache("cloud: account store", () => {
+  generation += 1;
+  lastAccountAt = 0;
+  reading = false;
+  readAgain = false;
+  readFailed = false;
+  publish(null);
+});
 
 /**
  * The chats the account server names as ones that made a lane on DAEX Cloud
