@@ -33888,7 +33888,18 @@ async function runServe(
   // Cleared first, so a start that dies before its endpoint binds never leaves
   // the old record behind to keep the watchdog away. (`--install-service`
   // returned above: an installer must still see a predecessor mid-exit.)
-  if (!embedded && readRuntimeParentPid() == null) clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+  if (!embedded && readRuntimeParentPid() == null) {
+    try {
+      clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+    } catch (error) {
+      // Left behind, it keeps the watchdog from restarting this brain if it stops.
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_idle_exit", step: "clear_record" },
+        fingerprint: ["brain_idle_exit", "clear_record_failed"],
+      });
+    }
+  }
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
   // would inherit it: whoever holds it may manage the end user's accounts and
@@ -39872,10 +39883,24 @@ async function runServe(
     ]);
     try {
       serviceSupervised = isRuntimeServiceMainProcess();
-    } catch {
+    } catch (error) {
+      // Unknown: stops still exit 75 (restarted); the idle exit stays off.
       serviceSupervised = null;
+      headlessProjectLogger.warn("brain.clean_idle_exit_supervision_unknown", { error: error instanceof Error ? error.message : String(error) });
     }
     if (serviceSupervised !== true || isAdeCloudComputer()) return () => {};
+    // A fact that cannot be read holds the brain; report each kind once per
+    // process, not on every look.
+    const reportedReadFailures = new Set<string>();
+    const reportReadFailure = (fact: string, error: unknown): void => {
+      if (reportedReadFailures.has(fact)) return;
+      reportedReadFailures.add(fact);
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_idle_exit", step: "read_fact", fact },
+        fingerprint: ["brain_idle_exit", "read_fact_failed", fact],
+      });
+    };
     const readFacts = () => readBrainCleanIdleExitFacts({
       supervised: () => serviceSupervised,
       embedded,
@@ -39904,12 +39929,25 @@ async function runServe(
         || brainAccountUserId() != null,
       scouts: () => (scouts ? scouts.registry.read().bots.length : 0),
       updateInFlight: isMachineUpdateInFlight,
+      onReadFailed: reportReadFailure,
+    }).catch((error: unknown) => {
+      reportReadFailure("facts", error);
+      throw error;
     });
     return startBrainCleanIdleExitMonitor({
       readFacts,
       onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
       readQuitNotedAtMs: () => idleMemory.readBrainClientPresence().desktopQuitNotedAtMs,
       logger: { info: (event, fields) => headlessProjectLogger.info(event, fields) },
+      // Content-free and closed; one per quit, and the same outcome at most
+      // every four hours (flushed before the process exits).
+      report: (outcome) => brainProductAnalytics.captureInternal({
+        event: "ade_feature_used",
+        surface: "cli",
+        properties: { feature: "updates", action: "brain_idle_exit", outcome, mode: "automatic" },
+        dedupeKey: `updates:brain_idle_exit:${outcome}`,
+        minimumIntervalMs: 4 * 60 * 60_000,
+      }),
       stillClear: () => {
         const presence = idleMemory.readBrainClientPresence();
         return presence.desktopQuitNotedAtMs != null

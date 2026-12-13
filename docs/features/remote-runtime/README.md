@@ -114,7 +114,8 @@ See also [internal architecture](internal-architecture.md) and
   `runtimeServiceBudgets.ts` (every start timeout in one file);
   `installLaunchdWatchdog.ts`; `windowsSupervisor.ts`.
 - `apps/ade-cli/src/services/runtime/` — `brainHeartbeat.ts`,
-  `brainWatchdogCheck.ts`, `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
+  `brainWatchdogCheck.ts`, `brainCleanIdleExit.ts` (the clean idle exit: gate,
+  exit codes, record, monitor), `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
   `awaitRuntimeServiceEndpoint.ts`, `machineUpdateAndRestart.ts`,
   `machineUpdateInFlight.ts`, `desktopAppUpdateBridge.ts`, `hostStallRecord.ts`.
 - `apps/ade-cli/src/services/projects/` — machine project registry, lazy

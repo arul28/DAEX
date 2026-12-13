@@ -96,12 +96,16 @@ export function readBrainIdleExitRecord(runtimeDir: string): BrainIdleExitRecord
   return { pid, ts, reason: "clean_idle_exit" };
 }
 
-/** A brain that starts is no longer cleanly exited: the watchdog judges it again. */
+/**
+ * A brain that starts is no longer cleanly exited: the watchdog judges it
+ * again. Absent already is fine; any other failure throws, because a record
+ * left behind keeps the watchdog from restarting this brain.
+ */
 export function clearBrainIdleExitRecord(runtimeDir: string): void {
   try {
     fs.unlinkSync(brainIdleExitPath(runtimeDir));
-  } catch {
-    // Absent already.
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
   }
 }
 
@@ -163,6 +167,30 @@ export type BrainCleanIdleExitFacts = {
 export type BrainCleanIdleExitDecision =
   | { exit: true }
   | { exit: false; blocker: BrainCleanIdleExitBlocker; retry: boolean };
+
+/**
+ * The product-analytics outcome of one quit (`brain_idle_exit`, feature
+ * "updates"): the exit, or the coarse reason that kept the brain running.
+ * Null for a transient hold (a client, a wake, an update, the grace window)
+ * and for a brain that was never a candidate (embedded, unsupervised, cloud).
+ */
+export type BrainIdleExitAnalyticsOutcome =
+  | "completed" | "hold_account" | "hold_devices" | "hold_automations" | "hold_work" | "hold_schedule";
+
+export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker): BrainIdleExitAnalyticsOutcome | null {
+  switch (blocker) {
+    case "account_signed_in": return "hold_account";
+    case "paired_devices":
+    case "sync_peer_connected": return "hold_devices";
+    case "automations":
+    case "linear_ingress":
+    case "scouts": return "hold_automations";
+    case "work_running":
+    case "remote_run": return "hold_work";
+    case "scheduled_wake": return "hold_schedule";
+    default: return null;
+  }
+}
 
 /** How long a held exit waits before it looks again. */
 function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
@@ -243,35 +271,42 @@ export type BrainCleanIdleExitFactSources = {
   accountSignedIn: () => boolean | null;
   scouts: () => number;
   updateInFlight: () => boolean;
+  /** Told when a fact could not be read (it then holds the brain). */
+  onReadFailed?: (fact: string, error: unknown) => void;
 };
 
-/** A read that throws is unknown, which the gate treats like a positive answer. */
-function readOrNull<T>(read: () => T): T | null {
-  try {
-    return read();
-  } catch {
-    return null;
-  }
-}
-
-/** Sums a per-runtime count; any runtime that cannot answer makes the total unknown. */
-function sumOrNull(runtimes: AdeRuntime[], read: (runtime: AdeRuntime) => number): number | null {
-  let total = 0;
-  for (const runtime of runtimes) {
-    const count = readOrNull(() => read(runtime));
-    if (count == null) return null;
-    total += count;
-  }
-  return total;
-}
-
 export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFactSources): Promise<BrainCleanIdleExitFacts> {
+  /** A read that throws is unknown, which the gate treats like a positive answer. */
+  const readOrNull = <T>(fact: string, read: () => T): T | null => {
+    try {
+      return read();
+    } catch (error) {
+      sources.onReadFailed?.(fact, error);
+      return null;
+    }
+  };
+  /** Sums a per-runtime count; any runtime that cannot answer makes the total unknown. */
+  const perRuntime = (fact: string, read: (runtime: AdeRuntime) => number): number | null => {
+    if (!runtimes) return null;
+    let total = 0;
+    for (const runtime of runtimes) {
+      const count = readOrNull(fact, () => read(runtime));
+      if (count == null) return null;
+      total += count;
+    }
+    return total;
+  };
   const presence = sources.presence();
-  const runtimes = await sources.bootedRuntimes().catch((): AdeRuntime[] | null => null);
-  const activity = await sources.readActivity().catch(() => null);
-  const perRuntime = (read: (runtime: AdeRuntime) => number): number | null => (runtimes ? sumOrNull(runtimes, read) : null);
-  const peers = perRuntime((runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
-  const linear = perRuntime((runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
+  const runtimes = await sources.bootedRuntimes().catch((error: unknown): AdeRuntime[] | null => {
+    sources.onReadFailed?.("runtimes", error);
+    return null;
+  });
+  const activity = await sources.readActivity().catch((error: unknown) => {
+    sources.onReadFailed?.("activity", error);
+    return null;
+  });
+  const peers = perRuntime("sync_peers", (runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
+  const linear = perRuntime("linear_ingress", (runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
   return {
     supervised: sources.supervised(),
     embedded: sources.embedded,
@@ -285,15 +320,15 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     // An idle summary always reads the schedules (a failed read reports "now");
     // no summary at all leaves them unknown.
     scheduledWakeUnknown: activity == null,
-    activeRemoteRuns: readOrNull(sources.activeRemoteRuns),
+    activeRemoteRuns: readOrNull("remote_runs", sources.activeRemoteRuns),
     commandIdle: sources.commandIdle(),
     syncPeersConnected: peers == null ? null : peers > 0,
-    pairedDevices: readOrNull(sources.pairedDevices),
-    accountSignedIn: readOrNull(sources.accountSignedIn),
-    automations: perRuntime((runtime) => (runtime.automationService?.list() ?? [])
+    pairedDevices: readOrNull("paired_devices", sources.pairedDevices),
+    accountSignedIn: readOrNull("account", sources.accountSignedIn),
+    automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,
-    scouts: readOrNull(sources.scouts),
+    scouts: readOrNull("scouts", sources.scouts),
     updateInFlight: sources.updateInFlight(),
   };
 }
@@ -321,6 +356,8 @@ export function startBrainCleanIdleExitMonitor(args: {
    */
   stillClear: () => boolean;
   logger: { info: (event: string, fields?: Record<string, unknown>) => void };
+  /** Told once per quit: the exit, or the first lasting reason it was held. */
+  report?: (outcome: BrainIdleExitAnalyticsOutcome) => void;
   recheckMs?: number;
   now?: () => number;
 }): () => void {
@@ -333,6 +370,18 @@ export function startBrainCleanIdleExitMonitor(args: {
   /** A wake-up that arrived while a look was running: look again right after it. */
   let lookAgain = false;
   let lastBlocker: string | null = null;
+  /** The quit (its timestamp) already reported, so one quit is one event. */
+  let reportedQuitAtMs: number | null = null;
+  const reportOnce = (outcome: BrainIdleExitAnalyticsOutcome | null): void => {
+    const quitAt = args.readQuitNotedAtMs();
+    if (!outcome || quitAt == null || quitAt === reportedQuitAtMs) return;
+    reportedQuitAtMs = quitAt;
+    try {
+      args.report?.(outcome);
+    } catch {
+      // Analytics never changes the exit.
+    }
+  };
   const graceLeftMs = (): number | null => {
     const notedAt = args.readQuitNotedAtMs();
     return notedAt == null ? null : Math.max(0, BRAIN_CLEAN_IDLE_EXIT_GRACE_MS - (now() - notedAt));
@@ -367,12 +416,14 @@ export function startBrainCleanIdleExitMonitor(args: {
     }
     if (decision.exit) {
       args.logger.info("brain.clean_idle_exit", {});
+      reportOnce("completed");
       if (args.onExit()) {
         exited = true;
         return;
       }
       decision = { exit: false, blocker: "exit_failed", retry: true };
     }
+    reportOnce(brainIdleExitAnalyticsOutcome(decision.blocker));
     if (decision.blocker !== lastBlocker) {
       lastBlocker = decision.blocker;
       // Once per change, so a held exit explains itself in brain.jsonl without a line every 30 s.

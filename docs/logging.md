@@ -456,6 +456,11 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
   or `failed`, one-hour dedupe.
+- `brain_idle_exit` (`mode: "automatic"`, `cli`): `completed` when the brain
+  made its clean idle exit after the app quit, or the coarse reason it stayed
+  (`hold_account`, `hold_devices`, `hold_automations`, `hold_work`,
+  `hold_schedule`) from `brainCleanIdleExit.ts`. One per quit at most, four-hour
+  dedupe per outcome; never which device, automation or account.
 - `automatic_whats_new` (`desktop`): `suppressed` (`mode: "automatic"`, full
   What's New overlay stayed quiet after an automatic install), `opened`
   (`mode: "manual"`, user clicked the quiet pill), or `dismissed`

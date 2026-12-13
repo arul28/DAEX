@@ -125,6 +125,30 @@ describe("brain clean idle exit", () => {
     expect(launcher).toContain("return ([int]$record.pid -eq $brainPid)");
   });
 
+  // The supervisor is a generated PowerShell script: a syntax slip leaves
+  // Windows with no brain at all, and only PowerShell's own parser can tell.
+  it.runIf(process.platform === "win32")("the Windows supervisor with the clean idle exit check is a valid PowerShell script", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-supervisor-"));
+    const launcherPath = path.join(dir, "brain.ps1");
+    fs.writeFileSync(launcherPath, `\uFEFF${renderWindowsServiceLauncher({ command: "C:\\daex\\node.exe", args: ["C:\\daex\\cli.cjs", "serve"] }, {
+      pidPath: path.join(dir, "supervisor.json"),
+      logPath: path.join(dir, "supervisor.log"),
+      heartbeatPath: path.join(dir, "heartbeat.json"),
+      lastFailurePath: path.join(dir, "last-failure.json"),
+      idleExitPath: path.join(dir, BRAIN_IDLE_EXIT_FILE),
+    })}`, "utf8");
+    const parse = [
+      "$errors = $null",
+      `[void][System.Management.Automation.Language.Parser]::ParseFile('${launcherPath.replace(/'/g, "''")}', [ref]$null, [ref]$errors)`,
+      "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }",
+      "exit 0",
+    ].join("; ");
+    const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", parse], { encoding: "utf8", timeout: 60_000 });
+    expect(run.error).toBeUndefined();
+    expect(run.stdout.trim()).toBe("");
+    expect(run.status).toBe(0);
+  });
+
   it.runIf(process.platform !== "win32")("the detached supervisor stops after a clean idle exit naming its brain", () => {
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-idle-exit-"));
     const record = path.join(runtimeDir, BRAIN_IDLE_EXIT_FILE);
@@ -145,7 +169,7 @@ describe("brain clean idle exit", () => {
     });
 
     /** The gate's facts with this module's live client presence; everything else clear. */
-    const startMonitor = (onExit: () => boolean) => startBrainCleanIdleExitMonitor({
+    const startMonitor = (onExit: () => boolean, report?: (outcome: string) => void) => startBrainCleanIdleExitMonitor({
       readFacts: async () => {
         const presence = readBrainClientPresence();
         return { ...CLEAR, ...presence, openConnections: false, nowMs: performance.now() };
@@ -157,6 +181,7 @@ describe("brain clean idle exit", () => {
         return presence.desktopQuitNotedAtMs != null && presence.desktopClients === 0 && presence.remoteClients === 0;
       },
       onExit,
+      report,
       logger: { info: () => {} },
     });
     const sources = { listRuntimes: () => [] };
@@ -164,7 +189,8 @@ describe("brain clean idle exit", () => {
     it("arms on a quit while the quitting app still has a second socket, and exits as soon as it drains", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
       const onExit = vi.fn(() => true);
-      const stop = startMonitor(onExit);
+      const report = vi.fn();
+      const stop = startMonitor(onExit, report);
       noteUserClientOpened("desktop"); // the app's runtime connection
       noteUserClientOpened("desktop"); // a probe of the same app, still open at Cmd+Q
       noteDesktopQuitting(sources);
@@ -177,6 +203,9 @@ describe("brain clean idle exit", () => {
       noteUserClientClosed("desktop", null);
       await vi.advanceTimersByTimeAsync(10);
       expect(onExit).toHaveBeenCalledTimes(1);
+      // One analytics fact per quit, closed and content-free; the transient
+      // "client still connected" hold before it is not reported.
+      expect(report.mock.calls).toEqual([["completed"]]);
       stop();
     });
 
