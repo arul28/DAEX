@@ -97,7 +97,6 @@ import {
 import { resolveKnownProjectRoot } from "./knownProjectRoots";
 import type { AttemptedProjectRoots } from "./knownProjectRoots";
 import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
-import { resolveAllowedHarnessArtifactPath } from "../files/harnessArtifactAccess";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
 import { redactIpcArgsForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
@@ -205,13 +204,13 @@ import type {
   CopilotShellAuthPrompt,
 } from "../../../shared/copilotShellAuth";
 import { isMeaningfulUsageAction, recordUsageInteraction, usageActionFromIpcChannel } from "../usage/usageStatsStore";
-import { createAccountRollupFetcher } from "../usage/accountUsageLiveRefresh";
+import { createAccountLiveQuotaFetcher, createAccountRollupFetcher, type AccountPeerTransport } from "../usage/accountUsageLiveRefresh";
 import {
   createAccountMachineInventoryFetcher,
   readLocalMachineInventoryDetail,
 } from "../account/accountMachineInventoryLiveRefresh";
 import { createAccountConnectionRoutesBridge } from "../account/accountConnectionRoutes";
-import { isUsageSnapshot, type AccountRollupFetcher } from "../usage/usageTrackingService";
+import { isUsageSnapshot, type AccountLiveQuotaFetcher, type AccountRollupFetcher } from "../usage/usageTrackingService";
 import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
 import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
@@ -2013,6 +2012,8 @@ export function registerIpc({
   accountAttentionClient,
   attemptedProjectRoots,
   onAccountRollupFetcherReady,
+  onAccountLiveQuotaFetcherReady,
+  pushPeerLiveQuota,
   initialLaunchGateResolved = false,
   onLaunchGateResolved,
 }: {
@@ -2069,6 +2070,14 @@ export function registerIpc({
    * push (see `syncMachineUsageEventBridge`).
    */
   onAccountRollupFetcherReady?: (fetcher: AccountRollupFetcher) => void;
+  /** The quota-only peer pull, handed to main for the same push (`pushPeerLiveQuotaToBrain`). */
+  onAccountLiveQuotaFetcherReady?: (fetcher: AccountLiveQuotaFetcher) => void;
+  /**
+   * Pull the other machines' live quota here and push it into the brain. The
+   * brain's own pull reaches only the machines its agent connections reach;
+   * the window's pool reaches the rest. `force` skips the 60 s floor.
+   */
+  pushPeerLiveQuota?: (options: { force?: boolean }) => void;
   closeCurrentProject: () => Promise<void>;
   closeProjectByPath: (projectRoot: string) => Promise<void>;
   globalStatePath: string;
@@ -4151,26 +4160,16 @@ export function registerIpc({
     });
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
-    let targetToOpen = normalized;
     if (!allowed) {
       const pi = resolvePiInstallation();
       const piConfigPaths = [pi.settingsPath, pi.authPath, pi.modelsPath].map((value) => path.resolve(value));
       allowed = piConfigPaths.some((candidate) => pathsEqual(candidate, normalized));
     }
-    // Allow read-only markdown/text harness artifacts (~/.gemini/antigravity-cli/brain/<id>/*.md,
-    // ~/.claude/plans/*.md) strictly after realpath canonicalization and dotfile/symlink validation.
-    if (!allowed) {
-      const canonicalArtifact = (await resolveAllowedHarnessArtifactPath(raw))
-        ?? (await resolveAllowedHarnessArtifactPath(normalized));
-      if (canonicalArtifact) {
-        allowed = true;
-        targetToOpen = canonicalArtifact;
-      }
-    }
+    // Home artifacts require the chat-scoped, read-only preview endpoint.
     if (!allowed) {
       throw pathOutsideAllowedDirsError();
     }
-    const errorMessage = await shell.openPath(targetToOpen);
+    const errorMessage = await shell.openPath(normalized);
     if (errorMessage) {
       throw new Error(`Failed to open path: ${errorMessage}`);
     }
@@ -8102,6 +8101,8 @@ export function registerIpc({
    * property worth depending on.
    */
   let accountRollupFetcher: AccountRollupFetcher | null = null;
+  /** The quota-only peer pull beside it, assigned in the same place. */
+  let accountLiveQuotaFetcher: AccountLiveQuotaFetcher | null = null;
 
   /**
    * A project scope the brain has already booted, for machine-level usage reads.
@@ -8187,6 +8188,7 @@ export function registerIpc({
       if (machine.handled) return machine.result;
     }
     if (accountRollupFetcher) ctx.usageTrackingService?.setAccountRollupFetcher(accountRollupFetcher);
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
     return ctx.usageTrackingService?.getAdeUsageStats(arg ?? {}) ?? null;
   });
 
@@ -8202,9 +8204,13 @@ export function registerIpc({
   });
 
   handle(IPC.usageRefresh, async (): Promise<UsageSnapshot | null> => {
+    // A person's Refresh: the other machines' readings too, now.
+    pushPeerLiveQuota?.({ force: true });
     const machine = await callMachineUsageSnapshot("forceRefresh");
     if (machine.handled) return machine.result;
-    return (await getCtx().usageTrackingService?.forceRefresh()) ?? null;
+    const ctx = getCtx();
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
+    return (await ctx.usageTrackingService?.forceRefresh()) ?? null;
   });
 
   handle(IPC.usageRefreshHistory, async (): Promise<UsageSnapshot | null> => {
@@ -8214,9 +8220,13 @@ export function registerIpc({
   });
 
   handle(IPC.usageNoteDemand, async (): Promise<UsageSnapshot | null> => {
+    // Limits are on screen: the peers' readings as well, at most once a minute.
+    pushPeerLiveQuota?.({ force: false });
     const machine = await callMachineUsageSnapshot("noteQuotaDemand");
     if (machine.handled) return machine.result;
-    return getCtx().usageTrackingService?.noteQuotaDemand() ?? null;
+    const ctx = getCtx();
+    if (accountLiveQuotaFetcher) ctx.usageTrackingService?.setAccountLiveQuotaFetcher?.(accountLiveQuotaFetcher);
+    return ctx.usageTrackingService?.noteQuotaDemand() ?? null;
   });
 
   handle(
@@ -13505,7 +13515,7 @@ export function registerIpc({
   // DAEX Cloud calls from this app name this computer (`X-ADE-Machine-Key`), so
   // a computer removed from the account is told so. The brain signs it out.
   setCloudApiMachineIdentity({ machineKey: () => readLocalAccountMachineKey() });
-  accountRollupFetcher = createAccountRollupFetcher({
+  const accountPeerTransport: AccountPeerTransport = {
     listMachines: () => accountBridge.listMachines(),
     resolveTargetIdForMachineKey: runtimeBridge.resolveTargetIdForMachineKey,
     isTargetConnected: runtimeBridge.isTargetConnected,
@@ -13515,7 +13525,9 @@ export function registerIpc({
       debug: (message, meta) => getCtx().logger.debug(message, meta),
       warn: (message, meta) => getCtx().logger.warn(message, meta),
     },
-  });
+  };
+  accountRollupFetcher = createAccountRollupFetcher(accountPeerTransport);
+  accountLiveQuotaFetcher = createAccountLiveQuotaFetcher(accountPeerTransport);
   // Each computer's routes are read and changed on that computer: this one
   // through its own brain, any other over the live paired connection to it.
   const accountConnectionRoutes = createAccountConnectionRoutesBridge({
@@ -13574,6 +13586,7 @@ export function registerIpc({
     },
   });
   onAccountRollupFetcherReady?.(accountRollupFetcher);
+  onAccountLiveQuotaFetcherReady?.(accountLiveQuotaFetcher);
 
   accountBridge.onPairMachineProgress((progress) => {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -15951,8 +15964,11 @@ export function registerIpc({
 
   handle(
     IPC.updateQuitAndInstall,
-    (_event, args?: { resumeChats?: boolean }) => {
-      return getCtx().autoUpdateService?.quitAndInstall(args?.resumeChats === true) ?? false;
+    (_event, args?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => {
+      return getCtx().autoUpdateService?.quitAndInstall(
+        args?.resumeChats === true,
+        args?.unsavedWorkConfirmed === true ? { unsavedWorkConfirmed: true } : {},
+      ) ?? false;
     },
   );
 

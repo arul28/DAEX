@@ -16,6 +16,7 @@ struct LanesRootInputs: Equatable {
   var activeLaneDeletionError: String?
   var laneDeletionsKeptIds: [String] = []
   var lanesProjectionRevision = 0
+  var rosterRevision = 0
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
   var focusedMachineKey: String?
@@ -47,6 +48,7 @@ struct LanesRootInputs: Equatable {
     activeLaneDeletionError = sync.activeLaneDeletionError
     laneDeletionsKeptIds = sync.activeLaneDeletionsKept.map(\.id)
     lanesProjectionRevision = sync.lanesProjectionRevision
+    rosterRevision = sync.rosterRevision
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
     focusedMachineKey = sync.focusedMachineKey
@@ -136,7 +138,7 @@ struct LanesTabView: View, Equatable {
   @State var refreshFeedbackToken = 0
   @State var selectedLaneTransitionId: String?
   @State private var lastLanesLocalProjectionReload = Date.distantPast
-  @State private var lastHandledLanesProjectionRevision: Int?
+  @State private var lastHandledLanesProjectionKey: String?
   /// Which machines' lanes the list shows (the filter chips).
   @State var machineFilter: LaneMachineFilter = .all
   /// Live lane actions have been waiting long enough to say so (see
@@ -206,8 +208,9 @@ struct LanesTabView: View, Equatable {
     ADEMotion.allowsMatchedGeometry(reduceMotion: reduceMotion) ? laneTransitionNamespace : nil
   }
 
-  var lanesProjectionReloadKey: Int? {
-    isActive ? syncService.lanesProjectionRevision : nil
+  var lanesProjectionReloadKey: String? {
+    guard isActive else { return nil }
+    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)"
   }
 
   var primaryBranchReloadKey: String? {
@@ -265,20 +268,23 @@ struct LanesTabView: View, Equatable {
       await refreshPrimaryBranches(force: false)
     }
     .task(id: lanesProjectionReloadKey) {
-      guard let revision = lanesProjectionReloadKey else { return }
-      guard lastHandledLanesProjectionRevision != revision || laneSnapshots.isEmpty else { return }
+      guard let reloadKey = lanesProjectionReloadKey else { return }
+      guard lastHandledLanesProjectionKey != reloadKey || laneSnapshots.isEmpty else { return }
       let now = Date()
       if !laneSnapshots.isEmpty {
         let elapsed = now.timeIntervalSince(lastLanesLocalProjectionReload)
         if elapsed < 0.35 {
           try? await Task.sleep(for: .milliseconds(max(1, Int((0.35 - elapsed) * 1_000))))
-          guard !Task.isCancelled, lanesProjectionReloadKey == revision else { return }
+          guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
         }
       }
       lastLanesLocalProjectionReload = Date()
-      await reload(refreshRemote: false)
-      guard !Task.isCancelled, lanesProjectionReloadKey == revision else { return }
-      lastHandledLanesProjectionRevision = revision
+      let needsInitialRemoteHydration = laneSnapshots.isEmpty
+        && syncService.connectionState == .connected
+        && laneStatus.phase != .ready
+      await reload(refreshRemote: needsInitialRemoteHydration)
+      guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
+      lastHandledLanesProjectionKey = reloadKey
     }
     .task(id: remoteLanesPollKey) {
       guard remoteLanesPollKey != nil else { return }
@@ -295,6 +301,7 @@ struct LanesTabView: View, Equatable {
       laneSnapshots = []
       pullRequests = []
       laneListPresentation = .empty
+      lastHandledLanesProjectionKey = nil
       openLaneIds = []
       primaryBranches = []
       primaryBranchLaneId = nil
@@ -412,7 +419,8 @@ struct LanesTabView: View, Equatable {
       }
       .cloudLaneActionsHost()
       // A lane's share sheet, asked from the lane page inside this sheet.
-      .laneShareSheetHost()
+      // Inset sheets always present as a sheet rather than applying root-window fold math.
+      .laneShareSheetHost(allowsColumn: false)
     }
     .sheet(isPresented: $batchManagePresented) {
       LaneBatchManageSheet(

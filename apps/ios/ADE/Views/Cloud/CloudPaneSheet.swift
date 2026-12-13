@@ -83,6 +83,9 @@ struct CloudPaneSheet: View {
       NavigationStack {
         if let id = store.selectedId {
           CloudMachineScreen(store: store, instanceId: id, pops: false)
+        } else if store.phase == .loading {
+          ADELoadingStateView(title: "Loading computer…")
+            .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
         } else {
           CloudPickPrompt()
         }
@@ -95,13 +98,21 @@ struct CloudPaneSheet: View {
     return VStack(spacing: 0) {
       NavigationStack {
         ScrollView {
-          if let machine = store.selected {
-            CloudMachineFacts(store: store, machine: machine).padding(16)
-          } else {
-            CloudHero(store: store).padding(16)
+          Group {
+            if let machine = store.selected {
+              CloudMachineFacts(store: store, machine: machine)
+            } else if store.phase == .loading && store.account == nil {
+              ADELoadingStateView(title: "Loading \(Brand.cloudName)…")
+                .containerRelativeFrame(.vertical) { height, _ in max(0, height - 32) }
+            } else {
+              CloudHero(store: store, showsBillingNotice: true, showsCapacityMeter: true)
+            }
           }
+          .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+          .frame(maxWidth: .infinity)
+          .padding(16)
         }
-        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
         .navigationTitle(store.selected?.displayName ?? "\(Brand.cloudName)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -124,9 +135,11 @@ struct CloudPaneSheet: View {
             ADEEyebrow("Lanes and computers")
             CloudMachineChips(store: store)
           }
+          .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+          .frame(maxWidth: .infinity)
           .padding(16)
         }
-        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
         .toolbar(.hidden, for: .navigationBar)
       }
     }
@@ -143,6 +156,7 @@ struct CloudSettingsPage: View {
   }
 
   var body: some View {
+    // The dashboard caps its content inside the full-width scroll view, including in Settings.
     CloudDashboardScreen(store: store, onClose: nil, pushes: true)
       .settingsPageClose()
       .task { await store.load() }
@@ -388,7 +402,7 @@ final class CloudPaneStore: ObservableObject {
     var instances: [CloudServerInstance]?
     if let listed = try? instancesResult.get() {
       let previous = serverInstances.isEmpty ? syncService.cloudServerInstances : Array(serverInstances.values)
-      instances = await cloudInstancesAfterList(previous: previous, listed: listed) { id in
+      instances = await cloudInstancesAfterList(previous: previous, listed: listed) { @MainActor id in
         await SyncService.cloudOwnRead(client, instanceId: id)
       }
     }

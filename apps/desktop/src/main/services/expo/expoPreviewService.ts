@@ -747,6 +747,18 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     skills,
     status: (args: AppleExpoPreviewStatusArgs = {}) => ({ servers: serversFor(keysFor(args.laneId)) }),
     stop,
+    /**
+     * A failed tunnel start's own Metro (one lane, one app folder): stopped only
+     * while it is still the server `pid` names, no other call is using it, and
+     * that tunnel start was its only use. A preview that reused it meanwhile keeps it.
+     */
+    stopServer: async (args: { laneId: string | null; projectDir: string; pid: number }): Promise<boolean> => {
+      const key = metroKey(args.laneId?.trim() || null, args.projectDir);
+      if (metro.get(key)?.pid !== args.pid) return false;
+      if ((metroActive.get(key) ?? 0) > 0 || (metroUses.get(key) ?? 0) > 1) return false;
+      await stopKeys([key]);
+      return true;
+    },
     /** An archived or deleted lane (or a released work copy) takes its Metro with it. */
     stopForLane: async (laneId: string) => {
       await stop({ laneId });

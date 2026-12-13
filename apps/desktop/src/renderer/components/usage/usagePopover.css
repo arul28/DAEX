@@ -413,7 +413,10 @@
 }
 
 .usage-bento-pill[data-tone="hot"] { color: var(--kit-crit); }
-.usage-bento-pill[data-tone="hot"] > i {
+/* Some accounts out, others with room: amber, not the all-out red. */
+.usage-bento-pill[data-tone="warn"] { color: var(--kit-warn); }
+.usage-bento-pill[data-tone="hot"] > i,
+.usage-bento-pill[data-tone="warn"] > i {
   width: 5px;
   height: 5px;
   border-radius: 999px;
@@ -473,6 +476,10 @@
 .usage-account-plan { flex: 0 0 auto; max-width: 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; color: var(--kit-text-3); white-space: nowrap; }
 .usage-account-marks { margin-left: auto; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .usage-account-marks > .kit-tag { max-width: 100%; min-width: 0; }
+/* "On Mac Studio · 2h ago": a long machine name truncates, the age stays. */
+.usage-remote-tag { gap: 4px; overflow: hidden; }
+.usage-remote-tag-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-remote-tag-age { flex: none; color: var(--kit-text-3); }
 .usage-account .usage-footnote { padding: 0 6px; color: var(--kit-text-3); }
 
 /* The pace in words with a status dot. */

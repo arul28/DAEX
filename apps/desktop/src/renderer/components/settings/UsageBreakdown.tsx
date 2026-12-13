@@ -22,6 +22,7 @@ import { triggerBrowserDownload } from "../../lib/transcriptExport";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { cn } from "../ui/cn";
 import { UsageSegmented } from "../usage/UsageSegmented";
+import { usePageKeydown } from "../app/usePageKeydown";
 import "../usage/usageSurfaces.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -194,17 +195,13 @@ export function UsageBreakdown({
   }, [lane, preset, rows, view]);
 
   // ⌘⇧E / Ctrl+Shift+E exports the view on screen, unless a field has focus.
-  React.useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.key.toLowerCase() !== "e") return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
-      event.preventDefault();
-      exportCsv();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [exportCsv]);
+  usePageKeydown((event) => {
+    if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.key.toLowerCase() !== "e") return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+    event.preventDefault();
+    exportCsv();
+  });
 
   const ledgerView = view !== "models";
   const viewOptions: Array<{ value: UsageBreakdownView; label: string }> = [

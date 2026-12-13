@@ -17,6 +17,7 @@
 //   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform darwin --auto
 //   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform win32 --auto
 //   node scripts/release-tools/rollout-rings.mjs clear-layer-offer beta founder --platform darwin --no-auto
+//   node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder 1.2.145-beta.2
 
 import fs from "node:fs";
 import path from "node:path";
@@ -74,8 +75,14 @@ Commands:
   set-layer-offer <stable|beta> <ring> <version> [--platform darwin|win32] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
       Offer the signed JS layers of GitHub tag v<version> to a ring's pin (never 'default'). Downloads
       layer-release.json and checks its Ed25519 signature against the baked keys first. --auto marks
-      the pin so the release pipeline may replace the offer with each new release; --only-if-auto
-      changes only pins already marked (what the pipeline runs).
+      the pin so the release pipeline (sync-auto-ring) moves it to each new release; --only-if-auto
+      changes only pins already marked.
+
+  sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name] [--app daex]
+      What the release pipeline runs. If the ring (never 'default') has a pin marked --auto, moves it to
+      GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
+      and its automatic layer offer. Never moves a pin to an older version. Against a server without this
+      route it falls back to set-layer-offer --only-if-auto.
 
   clear-layer-offer <stable|beta> <ring> [--platform darwin|win32] [--no-auto] [--app daex]
       Remove a ring pin's layer offer (--no-auto also clears the auto mark).
@@ -213,7 +220,9 @@ async function apiCall(origin, token, method, routePath, body) {
   }
   if (!response.ok) {
     const detail = parsed?.error?.message ?? parsed?.error ?? text ?? `HTTP ${response.status}`;
-    throw new Error(`${method} ${routePath} failed (${response.status}): ${detail}`);
+    const error = new Error(`${method} ${routePath} failed (${response.status}): ${detail}`);
+    error.status = response.status;
+    throw error;
   }
   return parsed;
 }
@@ -465,6 +474,37 @@ const COMMANDS = {
           ? `Offered layers ${layerOffer.version} (seq ${layerOffer.seq}, ${layerOffer.kind}) on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ")}).`
           : `No pin of [${track}] ring '${ringName}' is marked for automatic layer offers; nothing changed.`,
       ),
+    };
+  },
+  "sync-auto-ring": async ({ call, appId, args, flags }) => {
+    const [track, ringName, version] = args;
+    if (!track || !ringName || !version) throw new Error("Usage: sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name]");
+    if (ringName === "default") throw new Error("Automatic ring sync is ring-only; the default ring never moves on its own.");
+    const repo = flags.repo ?? DEFAULT_REPO;
+    const layerOffer = await buildLayerOffer(repo, version);
+    const platforms = await buildGithubPlatforms(repo, version);
+    let data;
+    let fellBack = false;
+    try {
+      data = await call("POST", "/updates/admin/sync-auto-ring", { appId, track, ringName, targetVersion: version, platforms, layerOffer });
+    } catch (error) {
+      // A server deployed before this route: keep at least the offer moving.
+      if (error?.status !== 404) throw error;
+      fellBack = true;
+      const offered = await call("POST", "/updates/admin/set-layer-offer", { appId, track, ringName, layerOffer, onlyIfAuto: true });
+      data = { ok: true, pinned: [], changed: offered.changed ?? [] };
+    }
+    return {
+      data: { ...data, fellBack },
+      print: () => {
+        if (fellBack) console.log("Server has no sync-auto-ring route yet; moved only the layer offer.");
+        if (!data.pinned.length && !data.changed.length) {
+          console.log(`[${track}] ring '${ringName}' has no pin marked for automatic layer offers, or is already at ${version} or newer; nothing changed.`);
+          return;
+        }
+        if (data.pinned.length) console.log(`Pinned ${version} on [${track}] ring '${ringName}' (${data.pinned.map((p) => `${p.platform} from ${p.fromVersion}`).join(", ")}).`);
+        if (data.changed.length) console.log(`Offered layers ${layerOffer.version} (seq ${layerOffer.seq}, ${layerOffer.kind}) on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ")}).`);
+      },
     };
   },
   "clear-layer-offer": async ({ call, appId, args, flags }) => {

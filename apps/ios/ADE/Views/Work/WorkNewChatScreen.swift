@@ -344,6 +344,7 @@ enum WorkNewSessionModePreferences {
 
 /// Desktop `ModeSwitcherPills` parity: compact Chat/CLI toggle for the nav bar.
 struct WorkSessionTypeSwitcher: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Binding var selection: WorkNewSessionMode
   /// Fired only on an explicit user tap that changes the selection (never on a
   /// programmatic seed/restore), so callers can persist the choice without a
@@ -358,7 +359,7 @@ struct WorkSessionTypeSwitcher: View {
         let isSelected = selection == mode
         Button {
           guard !isSelected else { return }
-          withAnimation(.snappy(duration: 0.16)) {
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
             selection = mode
           }
           onUserSelect?(mode)
@@ -608,7 +609,7 @@ enum WorkNewChatHeaderTier: Int, Comparable {
   case minimal = 1
   /// Action chips + usage carousel.
   case compact = 2
-  /// Word-mark, tagline, chips, usage carousel.
+  /// Welcome, workspace, chips and usage carousel.
   case full = 3
 
   static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
@@ -637,13 +638,10 @@ enum WorkNewChatHeaderTier: Int, Comparable {
   }
 }
 
-/// Full-screen "Start a new conversation" composer. Mirrors the desktop welcome screen: big ADE word-mark,
-/// one-line tagline, a minimal workspace pill users can change inline, and a
-/// prominent composer anchored at the bottom. Sending fires the host create
-/// call and immediately pushes the new session route on top of the current
-/// navigation path so the screen flows straight into the live chat instead
-/// of bouncing back to the sidebar.
+/// The welcome and usage panel yield space to the pinned lane picker and
+/// composer as the keyboard opens or the draft grows.
 struct WorkNewChatScreen: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
@@ -1102,16 +1100,14 @@ struct WorkNewChatScreen: View {
   }
 
   private var screenBody: some View {
-    // The header scrolls edge to edge; the lane bubble and the composer float
-    // over it in a bottom safe-area inset that draws no background of its own,
-    // so nothing paints an opaque band behind the floating controls.
+    // Keep the lane picker and composer over the same backdrop as the header.
     ScrollView {
       // Outer stack is unspaced so the collapsed carousel below contributes
       // neither height nor inter-item spacing.
       VStack(spacing: 0) {
-        VStack(spacing: 18) {
+        VStack(spacing: 12) {
           if headerTier.showsBranding {
-            brandMark
+            newChatWelcome
           }
 
           if headerTier.showsActionChips {
@@ -1138,14 +1134,16 @@ struct WorkNewChatScreen: View {
       .padding(.horizontal, 16)
       .padding(.top, headerTier.showsBranding ? 12 : 8)
       .padding(.bottom, headerTier == .compact ? 8 : 16)
+      .frame(minHeight: headerTier.showsBranding ? max(0, scrollAreaHeight - bottomControlsHeight) : nil)
     }
+    .frame(maxWidth: .infinity)
     .scrollBounceBehavior(.basedOnSize)
     .scrollDismissesKeyboard(.interactively)
     .refreshable {
       await MobileUsageQuotaStore.shared.load(using: syncService, refresh: true)
       usageRefreshRevision &+= 1
     }
-    .animation(.smooth(duration: 0.2), value: headerTier)
+    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: headerTier)
     .safeAreaInset(edge: .bottom, spacing: 0) {
       VStack(spacing: 8) {
         // Pinned: the lane picker must stay reachable no matter how tall the
@@ -1157,8 +1155,8 @@ struct WorkNewChatScreen: View {
         if let choice = cloudPick.choice {
           CloudComputerLine(choice: choice)
             .padding(.horizontal, 14)
-            .animation(.snappy(duration: 0.2), value: cloudSizeId)
-            .animation(.snappy(duration: 0.2), value: cloudMac)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: cloudSizeId)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: cloudMac)
         }
 
         if let cloudFootnote {
@@ -1208,7 +1206,10 @@ struct WorkNewChatScreen: View {
           composerBar
         }
       }
-      .animation(.smooth(duration: 0.2), value: shownModelUpgrade)
+      // Match the transcript column before the first send, including the
+      // controls above the composer: the whole column, like the thread.
+      .frame(maxWidth: .infinity)
+      .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: shownModelUpgrade)
       .padding(.bottom, 4)
       // Held landscape on the Duo, the prompt box's bottom lines up with the
       // edge bar's last capsule.
@@ -1228,7 +1229,7 @@ struct WorkNewChatScreen: View {
       scrollAreaHeight = height
       applyHeaderHeight()
     }
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.ambient)
     .adeNavigationGlass()
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
@@ -1702,16 +1703,41 @@ struct WorkNewChatScreen: View {
     applyFreeModelSelection(freeModelSelection(id))
   }
 
-  @ViewBuilder
-  private var brandMark: some View {
-    Image("BrandMark")
-      .resizable()
-      .renderingMode(.original)
-      .interpolation(.high)
-      .aspectRatio(contentMode: .fit)
-      .frame(width: 88, height: 88)
-    .padding(.top, 0)
-    .accessibilityLabel(Brand.name)
+  private var newChatWelcome: some View {
+    let project = syncService.activeProject
+    let projectName = project?.id == activeProjectId ? project?.displayName : nil
+    let laneName = isAutoCreateLane ? "New lane" : selectedConcreteLane?.displayName
+    let workspace = [projectName, laneName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  /  ")
+    let compact = scrollAreaHeight > 0 && scrollAreaHeight - bottomControlsHeight < 370
+
+    return VStack(spacing: compact ? 6 : 10) {
+      ADEBrandGlyphHero(height: compact ? 30 : 44, tint: ADEColor.textPrimary)
+
+      Text(sessionMode == .chat ? "What would you like to work on?" : "Start a CLI session")
+        .font(compact ? .headline : .title3.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+
+      if !workspace.isEmpty {
+        HStack(spacing: 6) {
+          Image(systemName: laneName == nil ? "folder" : "arrow.triangle.branch")
+            .foregroundStyle(ADEColor.accentText)
+            .accessibilityHidden(true)
+          Text(verbatim: workspace)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            .truncationMode(.middle)
+            .multilineTextAlignment(.center)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(ADEKit.track, in: Capsule())
+      }
+    }
+    .frame(maxWidth: .infinity)
   }
 
   @ViewBuilder

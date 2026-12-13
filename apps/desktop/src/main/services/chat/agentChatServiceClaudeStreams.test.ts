@@ -1484,7 +1484,9 @@ describe("createAgentChatService", () => {
       }, { timeout: 5_000 });
 
       failPermissionMode = true;
-      await settleSteppingTimeouts(() => service.runSessionTurn({ sessionId: session.id, text: "second message" })).catch(() => undefined);
+      // Switching permission mode forces `setPermissionMode` on the live query,
+      // which throws and tears down the query while `/compact` is still queued.
+      await service.updateSession({ sessionId: session.id, permissionMode: "plan" }).catch(() => undefined);
 
       await vi.waitFor(() => {
         expect(claudeNoticeMessages(events))

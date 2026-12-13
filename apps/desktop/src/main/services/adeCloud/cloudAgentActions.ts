@@ -1142,6 +1142,35 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
     },
 
+    /**
+     * One computer's health, read-only, for a person or an agent (`daex cloud
+     * health`, `daex doctor --machine`): its state and the provider's live
+     * status (since when it is awake, restarts, memory, disk). Wakes nothing
+     * and spends nothing; the CLI adds whether its brain answers over sync.
+     */
+    async health(rawArgs?: unknown) {
+      const { box } = await resolveMachine(text(record(rawArgs), "machine"));
+      const status = await deps.machines.computerStatus(box.instanceId).catch((error: unknown) => {
+        logger.warn?.("cloud.health_status_read_failed", { error: getErrorMessage(error) });
+        return null;
+      });
+      return {
+        machine: { name: box.name, instanceId: box.instanceId, machineKey: box.machineKey },
+        state: box.state,
+        computer: status
+          ? {
+              status: status.status,
+              awakeSince: status.awakeSince,
+              restarts: status.restarts,
+              outOfMemory: status.outOfMemory,
+              memory: status.memory,
+              disk: status.disk,
+              readAt: status.readAt,
+            }
+          : null,
+      };
+    },
+
     async sleep(rawArgs?: unknown) {
       const { box } = await resolveMachine(text(record(rawArgs), "machine"));
       return await runAction(box, { instanceId: box.instanceId, action: "sleep" });
@@ -1865,7 +1894,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const yes = await approve(args.approval, {
       action: "spend",
       title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
-      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops after 5 minutes idle.`,
+      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops automatically when idle (2 to 5 minutes depending on the phone).`,
       confirm: "Start the iPhone",
       newMachine: true,
       phoneStart: true,

@@ -44,6 +44,8 @@ export const AGENT_REMOTE_MACHINE_METHODS: ReadonlySet<string> = new Set([
   "ade/initialized",
   "ping",
   "runtime/info",
+  // Which brain answers and since when (`daex cloud health`, `doctor --machine`): no paths, no project.
+  "machine.bootIdentity",
   "projects.list",
   "chats.locate",
   "personalChats.call",

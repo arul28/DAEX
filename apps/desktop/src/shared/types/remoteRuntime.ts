@@ -157,6 +157,8 @@ export type RemoteRuntimeConnectResult = {
   /** What kept the machine's last update from installing (from its handshake). */
   hostUpdateBlock?: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -168,6 +170,8 @@ export type RemoteRuntimeConnectResult = {
   hostStorageWait?: RemoteRuntimeHostStorageWait | null;
   /** The machine was installing an update at connect (from its handshake). */
   hostUpdating?: RemoteRuntimeHostUpdating | null;
+  /** The machine announced it is going away (sleep, quit, drain, cloud rest). */
+  hostGoingAway?: RemoteRuntimeHostGoingAway | null;
 };
 
 /**
@@ -202,6 +206,16 @@ export type RemoteRuntimeHostUpdating = {
   targetVersion: string | null;
   startedAt: number;
   platform?: string | null;
+};
+
+/**
+ * The host announced it is going away (sleep, quit, drain, or DAEX Cloud rest)
+ * over a live `host_health` frame before its link dropped or went silent.
+ */
+export type RemoteRuntimeHostGoingAway = {
+  reason: "sleep" | "quit" | "drain" | "cloud_rest";
+  /** When the host began going away (this computer's clock, from the host's age). */
+  startedAt: number;
 };
 
 /**
@@ -409,6 +423,8 @@ export type RemoteRuntimeConnectionStatus = {
   /** See `RemoteRuntimeConnectResult.hostUpdateBlock`. Live while connected; not persisted. */
   hostUpdateBlock?: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -428,6 +444,8 @@ export type RemoteRuntimeConnectionStatus = {
   cloudResting?: true;
   /** Live: the machine said it is stopping to install an update. */
   hostUpdating?: RemoteRuntimeHostUpdating | null;
+  /** Live: the machine announced it is going away (sleep, quit, drain, cloud rest). */
+  hostGoingAway?: RemoteRuntimeHostGoingAway | null;
   /**
    * `disconnected` when the person disconnected this machine, or another ADE
    * on this computer took the connection. Calls to it are refused until

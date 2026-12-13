@@ -423,8 +423,8 @@ function askedRow(
     const isThis = computer.kind === "this";
     return row([unnamed(null, provider === "antigravity"
       ? (isThis
-          ? `Only on this computer. Allow ${BRAND.NAME} to copy it below to sync across computers.`
-          : `Only on ${here}. Allow syncing on ${here}, or assign another account to ${here} to replace it.`)
+          ? `Stored in this computer's credential store, so ${BRAND.NAME} can't read its email. Copy it below to sync across computers.`
+          : `Stored locally on ${here} without sync, so ${BRAND.NAME} can't read its email. Assign an account above to replace it, or sync it on ${here}.`)
       : `Only on ${here}.`)], null);
   }
   if (state === "from_saved_key") {
@@ -511,7 +511,7 @@ function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
 export function accountTitle(held: Pick<HeldAccount, "kind" | "name">, onlyComputer?: SignInComputer | null): string {
   if (held.kind === "github") return held.name ? `GitHub login (${held.name})` : "GitHub login";
   if (held.name) return held.name;
-  return onlyComputer ? `Local login on ${computerWords(onlyComputer)}` : "Signed in";
+  return onlyComputer ? `Unsynced login on ${computerWords(onlyComputer)}` : "Signed in";
 }
 
 export function isLocalOnlyAccount(account: Pick<ProviderAccount, "kind" | "named" | "keys" | "places">): boolean {

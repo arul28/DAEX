@@ -88,10 +88,15 @@ export type ExpoTunnelChangeEvent = {
   token: string;
 };
 
+/** How long a public Metro link lives before the host closes it (a new preview or tunnel start opens a fresh one). */
+export const EXPO_METRO_TUNNEL_MAX_AGE_MS = 4 * 60 * 60_000;
+
 export type ExpoMetroTunnelHostOptions = {
   /** Returns `{ relayHttpUrl, machineKey }` ONLY when relay is enabled & connected. */
   getRelayEndpoint?: () => { relayHttpUrl: string; machineKey: string } | null;
   now?: () => number;
+  /** Override {@link EXPO_METRO_TUNNEL_MAX_AGE_MS} (tests). */
+  maxAgeMs?: number;
   logger?: {
     info?: (event: string, meta?: Record<string, unknown>) => void;
     warn?: (event: string, meta?: Record<string, unknown>) => void;
@@ -193,7 +198,18 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
   const listeners = new Set<(event: ExpoTunnelChangeEvent) => void>();
   const inFlightHttp = new Map<string, { token: string; abort: () => void }>();
   const now = options.now ?? Date.now;
+  const maxAgeMs = options.maxAgeMs ?? EXPO_METRO_TUNNEL_MAX_AGE_MS;
+  /** When each token stops working, and the timer that closes it then (unref'd: it never keeps the process up). */
+  const expiryByToken = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
   let relayEndpointProvider = options.getRelayEndpoint ?? null;
+
+  /** Closes every tunnel past its expiry; the timers do this too, this covers a late or skipped timer. */
+  function sweepExpired(): void {
+    const at = now();
+    for (const [token, expiry] of [...expiryByToken]) {
+      if (expiry.at <= at) closeToken(token);
+    }
+  }
 
   const emit = (event: ExpoTunnelChangeEvent): void => {
     for (const listener of listeners) {
@@ -220,6 +236,11 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     const existing = byToken.get(normalized);
     if (!existing) return false;
     byToken.delete(normalized);
+    const expiry = expiryByToken.get(normalized);
+    if (expiry) {
+      clearTimeout(expiry.timer);
+      expiryByToken.delete(normalized);
+    }
     if (tokenByLane.get(existing.laneId) === normalized) {
       tokenByLane.delete(existing.laneId);
     }
@@ -294,6 +315,11 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     };
     byToken.set(token, info);
     tokenByLane.set(args.laneId, token);
+    const timer = setTimeout(() => {
+      if (closeToken(token)) options.logger?.info?.("expo_metro_tunnel.expired", { laneId: args.laneId });
+    }, maxAgeMs);
+    timer.unref?.();
+    expiryByToken.set(token, { at: now() + maxAgeMs, timer });
     emit({ action: "open", token });
     options.logger?.info?.("expo_metro_tunnel.opened", { laneId: args.laneId, port: args.port });
     return info;
@@ -301,6 +327,7 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
 
   /** Printable, secret-free availability metadata for `apple.status`. */
   function getLanePreviewStatus(laneId: string): LaneExpoPreviewStatus | null {
+    sweepExpired();
     const token = tokenByLane.get(laneId);
     if (!token) return null;
     const info = byToken.get(token);
@@ -320,6 +347,7 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     tunnelUrl: string | null;
     shareUrl: string | null;
   } {
+    sweepExpired();
     const token = tokenByLane.get(laneId);
     const info = token ? byToken.get(token) : undefined;
     const share = appDropByLane.get(laneId);
@@ -347,6 +375,7 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
   }
 
   function resolveWsTarget(pipePath: string | undefined): { token: string; wsUrl: string } | null {
+    sweepExpired();
     if (typeof pipePath !== "string" || !pipePath.startsWith("/")) return null;
     const secondSlash = pipePath.indexOf("/", 1);
     const token = (secondSlash < 0 ? pipePath.slice(1) : pipePath.slice(1, secondSlash)).toLowerCase();
@@ -370,6 +399,7 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
     request: ExpoHttpControlRequest,
     sendFrame: SendControlFrameFn,
   ): Promise<void> {
+    sweepExpired();
     const normalizedToken = request.token.toLowerCase();
     const entry = byToken.get(normalizedToken);
     if (!entry) {
@@ -601,7 +631,10 @@ export function createExpoMetroTunnelHost(options: ExpoMetroTunnelHostOptions = 
   }
 
   const tunnelHost: TunnelExpoMetroHost = {
-    activeTokens: () => [...byToken.keys()],
+    activeTokens: () => {
+      sweepExpired();
+      return [...byToken.keys()];
+    },
     onTokenChange: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);

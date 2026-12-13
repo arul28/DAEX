@@ -1,3 +1,4 @@
+import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
 import { hasLiveBackdropContext, releaseBackdropCanvas } from "./workToolPickerBackdropRenderer";
 
 /**
@@ -13,14 +14,31 @@ import { hasLiveBackdropContext, releaseBackdropCanvas } from "./workToolPickerB
  * different.
  *
  * At most two canvases wait (the top bar and the new-chat pane can each hand
- * one back), and one that waits 30 s is released, so a backdrop nobody opens
- * again holds no GPU memory.
+ * one back), and idle pooled canvases are released after 15 s or immediately
+ * on window blur, so a backdrop nobody opens again holds no GPU memory.
  */
-const IDLE_RELEASE_MS = 30_000;
+const IDLE_RELEASE_MS = 15_000;
 const MAX_IDLE = 2;
 
 type IdleCanvas = { canvas: HTMLCanvasElement; timer: number };
 const idle: IdleCanvas[] = [];
+
+/** Release every unmounted pooled canvas and its WebGL context immediately. */
+export function releaseIdleBackdropCanvases(): void {
+  for (const entry of idle.splice(0)) {
+    window.clearTimeout(entry.timer);
+    releaseBackdropCanvas(entry.canvas);
+  }
+}
+
+let focusSubscribed = false;
+function ensureFocusReleaseSubscription(): void {
+  if (focusSubscribed || typeof window === "undefined") return;
+  focusSubscribed = true;
+  subscribeWindowFocus(() => {
+    if (!isWindowFocused()) releaseIdleBackdropCanvases();
+  });
+}
 
 function freshCanvas(): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -46,14 +64,16 @@ export function acquireBackdropCanvas(): HTMLCanvasElement {
 /**
  * Take a canvas back from a backdrop that disposed its renderer with
  * `keepContext`. The canvas leaves the page at once; its context waits for
- * the next backdrop, or is released after `IDLE_RELEASE_MS`.
+ * the next backdrop, or is released after `IDLE_RELEASE_MS` (or immediately on
+ * window blur).
  */
 export function returnBackdropCanvas(canvas: HTMLCanvasElement): void {
   canvas.remove();
-  if (!hasLiveBackdropContext(canvas) || idle.length >= MAX_IDLE) {
+  if (!hasLiveBackdropContext(canvas) || idle.length >= MAX_IDLE || !isWindowFocused()) {
     releaseBackdropCanvas(canvas);
     return;
   }
+  ensureFocusReleaseSubscription();
   // A waiting canvas keeps its context, not its drawing buffers: the next
   // renderer sizes the canvas on its first draw.
   canvas.width = 1;

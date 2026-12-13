@@ -22,7 +22,7 @@ export const INSTALL_UPDATE_ARG = "--ade-install-update";
 type NativeUpdateService = {
   getSnapshot: () => AutoUpdateSnapshot;
   checkForUpdates: (options?: { userInitiated?: boolean }) => Promise<void>;
-  quitAndInstall: (resumeChats?: boolean) => Promise<boolean>;
+  quitAndInstall: (resumeChats?: boolean, options?: { unsavedWorkConfirmed?: boolean }) => Promise<boolean>;
 };
 
 function versionLabel(version: string | null): string {
@@ -115,7 +115,8 @@ export async function runNativeUpdateInstall(service: NativeUpdateService, win: 
     cancelId: 1,
   });
   if (response !== 0) return;
-  const started = await service.quitAndInstall(true).catch(() => false);
+  // The dialog above said unsaved work may be lost.
+  const started = await service.quitAndInstall(true, { unsavedWorkConfirmed: true }).catch(() => false);
   if (!started) {
     await message(win, {
       type: "warning",

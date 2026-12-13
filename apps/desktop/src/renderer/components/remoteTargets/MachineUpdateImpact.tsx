@@ -24,7 +24,7 @@ import { BRAND } from "../../../shared/brand";
 /** A machine, and what an update would stop on it. */
 export type MachineWithImpact = ConnectedMachine & { impact: UpdateImpact };
 
-function counted(count: number, one: string, many: string): string {
+export function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
@@ -66,6 +66,25 @@ function impactNote(impact: UpdateImpact): string | null {
       ? "CLI sessions close and don't reopen."
       : terminalsClose ? "Terminals close and don't reopen." : null;
   return [cliReopen ? "CLI sessions reopen after the update." : null, closeLine].filter(Boolean).join(" ");
+}
+
+/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation. */
+function windowLossLines(impact: UpdateImpact): string[] {
+  const unsaved = impact.unsavedEditors ?? 0;
+  return [
+    ...(unsaved > 0 ? [`${counted(unsaved, "file has", "files have")} unsaved edits that may be lost`] : []),
+    ...(impact.voiceDictationActive ? ["Voice dictation stops"] : []),
+  ];
+}
+
+/** Nothing on the machine that an update would interrupt or discard, as far as it could tell. */
+export function hasNoActiveWork(impact: UpdateImpact): boolean {
+  return impact.checked
+    && impact.chats.length === 0
+    && impact.cliSessions + impact.terminals === 0
+    && (impact.unsavedEditors ?? 0) === 0
+    && impact.voiceDictationActive !== true
+    && impact.busyWithoutDetail !== true;
 }
 
 /** Chats ADE can queue to continue after a restart: all but personal chats. */
@@ -146,6 +165,7 @@ export function MachineUpdateRow({
   const unlisted = impact.chats.length - listed.length;
   const resumable = resumableChatCount(impact);
   const note = impactNote(impact);
+  const lossLines = windowLossLines(impact);
   const busy = impact.chats.length > 0 || impact.cliSessions + impact.terminals > 0 || impact.busyWithoutDetail || !impact.checked;
   return (
     <div className="ade-upd-row" data-testid={`update-row-${row.thisComputer ? "this-computer" : row.key}`}>
@@ -203,6 +223,7 @@ export function MachineUpdateRow({
             </div>
           ) : null}
           {note ? <div className="ade-upd-note">{note}</div> : null}
+          {lossLines.map((line) => <div key={line} className="ade-upd-note" data-tone="warning">{line}</div>)}
           {extra}
         </div>
       </div>

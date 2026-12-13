@@ -332,6 +332,10 @@ async function startRevylPhone(
       idle_timeout_seconds: Math.max(MIN_IDLE_SECONDS, idleSeconds),
       device_model: target.model,
       os_version: target.os,
+      // Request standard diagnostics capture so live network, perf, and `device_state` samplers are enabled.
+      run_config: {
+        diagnostics_mode: "standard",
+      },
     },
     idempotencyKey: options.idempotencyKey,
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
@@ -624,6 +628,7 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   network_requests: "GET",
   accessibility_audit: "GET",
   accessibility_settings: "GET",
+  device_state: "GET",
   "device_state/list": "GET",
   tap: "POST",
   double_tap: "POST",

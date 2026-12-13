@@ -18,6 +18,7 @@ import {
   type InterfaceSansFont,
 } from "../../state/appStore";
 import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
+import { usePageKeydown } from "../app/usePageKeydown";
 import { FOCUS_GRID_MAX_CHATS_OPTIONS } from "../../state/appearanceStore";
 import type {
   ChatChromeTint,
@@ -148,33 +149,25 @@ export function AppearanceSection() {
 
   // A few single-key shortcuts while this page is open, as on a playground:
   // r = a random theme, b = shuffle the background, m = cycle the mode.
-  // Read through a ref so the listener subscribes once, not on every render.
-  const shortcutsRef = useRef({ activeMode, choose, mode, customizerOpen });
-  shortcutsRef.current = { activeMode, choose, mode, customizerOpen };
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const { activeMode, choose, mode, customizerOpen } = shortcutsRef.current;
-      if (customizerOpen) return;
-      if (event.metaKey || event.ctrlKey || event.altKey || isShortcutBlocked(event.target)) return;
-      const key = event.key.toLowerCase();
-      if (key === "r") {
-        const family = ADE_THEME_FAMILIES[Math.floor(Math.random() * ADE_THEME_FAMILIES.length)];
-        if (family) setTheme(family[mode].id);
-      } else if (key === "b") {
-        const scene = useAppStore.getState().interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES;
-        if (scene.mode !== "shuffle") setScene({ mode: "shuffle" });
-        reshuffleScene();
-      } else if (key === "m") {
-        const order: ThemeMode[] = ["system", "light", "dark"];
-        choose(order[(order.indexOf(activeMode ?? "dark") + 1) % order.length]!);
-      } else {
-        return;
-      }
-      event.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [setScene, setTheme]);
+  usePageKeydown((event) => {
+    if (customizerOpen) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || isShortcutBlocked(event.target)) return;
+    const key = event.key.toLowerCase();
+    if (key === "r") {
+      const family = ADE_THEME_FAMILIES[Math.floor(Math.random() * ADE_THEME_FAMILIES.length)];
+      if (family) setTheme(family[mode].id);
+    } else if (key === "b") {
+      const scene = useAppStore.getState().interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES;
+      if (scene.mode !== "shuffle") setScene({ mode: "shuffle" });
+      reshuffleScene();
+    } else if (key === "m") {
+      const order: ThemeMode[] = ["system", "light", "dark"];
+      choose(order[(order.indexOf(activeMode ?? "dark") + 1) % order.length]!);
+    } else {
+      return;
+    }
+    event.preventDefault();
+  }, { enabled: !customizerOpen });
 
   const resetAll = () => {
     resetThemeAndChatFontDefaults();

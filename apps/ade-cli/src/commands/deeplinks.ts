@@ -42,6 +42,15 @@ export type LinkEnvelopeContext =
   /** A session link with no `--lane`: the resolver finds the session's lane. */
   | { targetKind: "session"; laneId?: undefined; sessionId: string };
 
+/**
+ * What a link can name when no project's pair fits: the computer alone (a
+ * personal or scout chat, `accountMachineKey`), or the account project alone
+ * (a chat whose copies are one account project on several computers).
+ */
+export type DeeplinkOwnershipHint =
+  | { kind: "machine"; accountMachineKey: string }
+  | { kind: "account-project"; accountProjectId: string };
+
 export type DeeplinkCommandOptions = {
   resolveEnvelope?: (
     context: LinkEnvelopeContext,
@@ -51,7 +60,9 @@ export type DeeplinkCommandOptions = {
    * opens on the right computer and project from anywhere.
    */
   /** This project's machine and id, for a target that is this project's (null when it is not, or unknown). */
-  resolveOwnership?: (target: OwnedDeeplinkTarget) => DeeplinkOwnership | null | Promise<DeeplinkOwnership | null>;
+  resolveOwnership?: (
+    target: OwnedDeeplinkTarget,
+  ) => DeeplinkOwnership | DeeplinkOwnershipHint | null | Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null>;
   /** When true (e.g. explicit `--machine`), propagate resolution failures instead of falling back to an unowned link. */
   strictResolution?: boolean;
 };
@@ -283,7 +294,15 @@ export async function runLinkCommandAsync(
     const ownership = options.strictResolution
       ? await Promise.resolve(options.resolveOwnership(target))
       : await Promise.resolve(options.resolveOwnership(target)).catch(() => null);
-    if (ownership) {
+    if (ownership && "kind" in ownership) {
+      // No pair fits: the computer (a session link only) or the account project,
+      // never beside a pair the link carried before.
+      if (!plan.noEnvelope || options.strictResolution) {
+        const { ownership: _stale, ...unowned } = target;
+        if (ownership.kind === "machine" && unowned.kind === "session") target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        if (ownership.kind === "account-project") target = { ...unowned, accountProjectId: ownership.accountProjectId };
+      }
+    } else if (ownership) {
       // In strict mode (--machine), always overwrite any existing embedded ownership AND clear stale
       // top-level `accountProjectId` (even with --no-envelope) so machine B never emits machine A's owner (#32).
       if (!plan.noEnvelope || (options.strictResolution && (target.ownership || ("accountProjectId" in target && target.accountProjectId)))) {
@@ -351,6 +370,15 @@ function buildLinkPlan(args: string[]): LinkPlan {
   }
 
   const verb = positional[0];
+  // A word past the verb's own arguments is a mistake (a misplaced flag value,
+  // a second id): refused, never dropped while a link for the first is printed.
+  const expectedPositionals: Readonly<Record<string, number>> = {
+    lane: 2, session: 2, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
+  };
+  const expected = verb ? expectedPositionals[verb] : undefined;
+  if (expected !== undefined && positional.length > expected) {
+    throw new CliDeeplinkUsageError(`daex link ${verb}: unexpected argument "${positional[expected]}".`);
+  }
   if (verb === "lane") {
     const laneId = positional[1];
     if (!laneId) {

@@ -285,6 +285,7 @@ import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readMemoryHogs, stopProcessGroup } from "../machineStats/memoryHogs";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { parseLinearGraphQLInput } from "../cto/linearGraphQLInput";
+import { allowPublicFrom, assertLinearCommentNotMirrored } from "../cto/linearGithubSyncGuard";
 import type { CtoMemoryTags } from "../cto/ctoMemoryService";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
@@ -377,6 +378,8 @@ import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineI
 import { buildIntegrationConnectAdapters } from "../integrations/integrationConnectAdapters";
 import { createAppStoreConnectService, type AppStoreConnectService } from "../appStoreConnect/appStoreConnectService";
 import { buildApplePlanDomainMethods } from "../apple/applePlanRuntime";
+import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
+import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
@@ -395,7 +398,7 @@ import { claudePassVaultFromStore } from "../adeCloud/claudePassStore";
 import { MCP_SERVERS_SETTING_KEY } from "../../../shared/mcpRegistry";
 import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
 import { buildCloudAgentActionsBundle, CloudDeclined, type CloudApproval, type CloudChatApprovals } from "../adeCloud/cloudAgentActions";
-import { isCloudPhoneDevice, type CloudPhoneDevice } from "../../../shared/cloudPhone";
+import { CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, isCloudPhoneDevice, type CloudPhoneDevice } from "../../../shared/cloudPhone";
 import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
 import type { KeptLaneRestoreProject } from "../../../../../ade-cli/src/services/cloudChats/keptLaneRestore";
@@ -745,7 +748,7 @@ type OpaqueService = Record<string, unknown>;
  * (buildMachineAccountDomainServices).
  */
 export type AccountDomainRuntime = Pick<AdeRuntime, "logger">
-  & Partial<Pick<AdeRuntime, "accountAuthService" | "accountVaultStore" | "accountSettingsStore" | "agentChatService" | "builtInBrowserService" | "getCloudDesktop" | "productAnalyticsService" | "passwordService" | "laneService" | "sessionService" | "projectScoutId" | "projectId">>
+  & Partial<Pick<AdeRuntime, "accountAuthService" | "accountVaultStore" | "accountSettingsStore" | "agentChatService" | "builtInBrowserService" | "db" | "getCloudDesktop" | "productAnalyticsService" | "passwordService" | "laneService" | "sessionService" | "projectScoutId" | "projectId">>
   & { projectRoot?: string | null };
 
 function toService(value: unknown): OpaqueService | null {
@@ -4470,6 +4473,16 @@ function buildLinearIssueTrackerDomainService(runtime: AdeRuntime): OpaqueServic
     async getStatus() {
       return buildRuntimeLinearConnectionStatus(runtime);
     },
+    // A comment on a GitHub-synced issue posts to GitHub too: refused unless
+    // the caller opts in with `{ allowPublic: true }` (`--allow-public`).
+    async createComment(issueId: string, body: string, options?: unknown) {
+      await assertLinearCommentNotMirrored(() => tracker.fetchIssueGithubSync(issueId), allowPublicFrom(options));
+      return tracker.createComment(issueId, body);
+    },
+    async updateComment(commentId: string, body: string, options?: unknown) {
+      await assertLinearCommentNotMirrored(() => tracker.fetchCommentGithubSync(commentId), allowPublicFrom(options));
+      return tracker.updateComment(commentId, body);
+    },
     async getConnectionStatus() {
       return buildRuntimeLinearConnectionStatus(runtime);
     },
@@ -5108,6 +5121,9 @@ export function buildProviderInstancesDomainService(
  * so it is absent on a runtime without one.
  */
 
+/** What `project_secret.exec` reads; the RPC server stamps `chatSessionId` and `calledBy`. */
+const PROJECT_SECRET_EXEC_KEYS: ReadonlySet<string> = new Set(["command", "cwd", "names", "timeoutMs", "chatSessionId", "calledBy"]);
+
 function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | null {
   const projectSecretService = runtime.projectSecretService;
   if (!projectSecretService) return null;
@@ -5126,6 +5142,11 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
     // No value is ever returned.
     exec: async (args?: unknown) => {
       const input = args && typeof args === "object" ? args as Record<string, unknown> : {};
+      // An unknown field (`only`, `env`) was ignored and every secret went in: refuse it.
+      const unknownKeys = Object.keys(input).filter((key) => !PROJECT_SECRET_EXEC_KEYS.has(key));
+      if (unknownKeys.length) {
+        throw new AdeExpectedError(`secrets exec: unknown field ${unknownKeys.join(", ")}. Pick secrets with names (--env NAME).`, "user");
+      }
       const command = Array.isArray(input.command) ? input.command.filter((part): part is string => typeof part === "string") : [];
       const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : runtime.projectRoot;
       const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch((error: unknown) => {
@@ -5133,7 +5154,9 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
         return [];
       });
       const secrets = await projectSecretService.valuesForProcessFresh();
-      const only = Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string") : null;
+      const only = Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string" && name.trim().length > 0) : null;
+      // A selector that names nothing must not turn into "every secret".
+      if (input.names !== undefined && !only?.length) throw new AdeExpectedError("secrets exec: --env needs a secret name.", "user");
       const chosen = only?.length ? Object.fromEntries(Object.entries(secrets).filter(([name]) => only.includes(name))) : secrets;
       const missing = only?.filter((name) => !(name in secrets)) ?? [];
       // Names saved under an earlier address this computer can't confirm are said, never silently left out.
@@ -5368,6 +5391,7 @@ let cloudPhoneServiceSingleton: CloudPhoneService | null = null;
 export function disposeCloudPhoneService(): void {
   cloudPhoneServiceSingleton?.dispose();
   cloudPhoneServiceSingleton = null;
+  cloudPhoneCapRuntimes.clear();
 }
 
 export async function stopCloudExpoForLane(laneId: string): Promise<void> {
@@ -5383,6 +5407,124 @@ const CLOUD_PHONE_CHAT_RUNTIMES_LIMIT = 20;
 // Shared across every `run_ade_action` invocation on this brain so parallel
 // Cloud iPhone calls from the same chat serialize through a single start card.
 const cloudPhoneApprovalLocks = new Map<string, Promise<void>>();
+// Project-wide lock serializing spend-capped cloud iPhone starts/extensions across
+// all slots so concurrent slots cannot double-spend the remaining daily budget.
+const cloudPhoneSpendCapLocks = new Map<string, Promise<void>>();
+// Project runtimes that have accessed cloud_phone, used to check persistent spend caps
+// before background auto-extension even after a daemon restart/reattach.
+const cloudPhoneCapRuntimes = new Map<string, AccountDomainRuntime>();
+const CLOUD_PHONE_CAP_RUNTIMES_LIMIT = 20;
+
+function projectIdOfRuntime(runtime: AccountDomainRuntime): string {
+  return runtime.projectId ?? (runtime.projectRoot ? deriveProjectId(runtime.projectRoot) : "default");
+}
+
+function registerCloudPhoneCapRuntime(runtime: AccountDomainRuntime): void {
+  if (!runtime.db) return;
+  const key = projectIdOfRuntime(runtime);
+  cloudPhoneCapRuntimes.delete(key);
+  cloudPhoneCapRuntimes.set(key, runtime);
+  if (cloudPhoneCapRuntimes.size > CLOUD_PHONE_CAP_RUNTIMES_LIMIT) {
+    // Only evict uncapped runtimes so an active spend-capped project is never dropped from auto-extend checks.
+    for (const [candidateKey, candidateRuntime] of cloudPhoneCapRuntimes) {
+      if (candidateKey === key) continue;
+      if (!hasActiveCloudIphoneSpendCapInDb(candidateRuntime.db, candidateKey, candidateRuntime.logger)) {
+        cloudPhoneCapRuntimes.delete(candidateKey);
+        if (cloudPhoneCapRuntimes.size <= CLOUD_PHONE_CAP_RUNTIMES_LIMIT) break;
+      }
+    }
+  }
+}
+
+type SpendCapDbCheck = "active" | "none" | "closed";
+
+function checkActiveCloudIphoneSpendCapInDb(
+  db: AccountDomainRuntime["db"],
+  projectId: string,
+  logger?: AccountDomainRuntime["logger"],
+): SpendCapDbCheck {
+  if (!db) return "none";
+  try {
+    const rows = db.all(
+      "select grant_json from apple_spend_consents where project_id = ? and resource = ?",
+      [projectId, "cloud_iphone"],
+    ) as Array<{ grant_json?: unknown }>;
+    const nowMs = Date.now();
+    for (const row of rows) {
+      if (typeof row?.grant_json !== "string" || !row.grant_json.trim()) continue;
+      try {
+        const parsed = JSON.parse(row.grant_json) as { capMinutesPerDay?: unknown; expiresAt?: unknown; grantedBy?: unknown };
+        const cap = Number(parsed.capMinutesPerDay);
+        if (!Number.isFinite(cap) || cap < 1 || typeof parsed.grantedBy !== "string" || !parsed.grantedBy.trim()) continue;
+        const exp = typeof parsed.expiresAt === "string" && parsed.expiresAt.trim() ? Date.parse(parsed.expiresAt) : NaN;
+        if (Number.isFinite(exp) && exp <= nowMs) continue;
+        return "active";
+      } catch (error) {
+        logger?.warn("cloud_phone.spend_cap_row_malformed", { projectId, error: getErrorMessage(error) });
+        continue;
+      }
+    }
+    return "none";
+  } catch (error) {
+    const message = getErrorMessage(error);
+    if (/no such table/i.test(message)) return "none";
+    if (/not open|closed|SQLITE_MISUSE/i.test(message)) return "closed";
+    logger?.warn("cloud_phone.spend_cap_db_read_failed", { projectId, error: message });
+    // Fail closed on unexpected DB read errors so an active spend cap is never silently bypassed.
+    return "active";
+  }
+}
+
+function hasActiveCloudIphoneSpendCapInDb(
+  db: AccountDomainRuntime["db"],
+  projectId: string,
+  logger?: AccountDomainRuntime["logger"],
+): boolean {
+  return checkActiveCloudIphoneSpendCapInDb(db, projectId, logger) === "active";
+}
+
+function allowCloudPhoneAutoExtend(phone: { slot?: string }): boolean {
+  // First scope auto-extend to the owning chat's project when known, so a cap on project A never disables
+  // auto-extension for an unrelated uncapped project B.
+  const ownerChatId = cloudPhoneServiceSingleton?.holder(phone.slot)?.chatSessionId ?? null;
+  if (ownerChatId) {
+    const ownerRuntime = cloudPhoneChatRuntimes.get(ownerChatId);
+    if (ownerRuntime?.db) {
+      const ownerProjectId = projectIdOfRuntime(ownerRuntime);
+      const status = checkActiveCloudIphoneSpendCapInDb(ownerRuntime.db, ownerProjectId, ownerRuntime.logger);
+      if (status !== "closed") return status !== "active";
+      cloudPhoneChatRuntimes.delete(ownerChatId);
+      cloudPhoneCapRuntimes.delete(ownerProjectId);
+    }
+  }
+  // Unknown owner (e.g. post-restart reattach): conservatively check all open project runtimes,
+  // evicting any closed project DB so unloaded projects never permanently block auto-extension.
+  for (const [projectId, runtime] of [...cloudPhoneCapRuntimes]) {
+    const status = checkActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
+    if (status === "closed") {
+      cloudPhoneCapRuntimes.delete(projectId);
+      continue;
+    }
+    if (status === "active") return false;
+  }
+  return true;
+}
+
+async function acquireCloudPhoneSpendCapLock(projectId: string): Promise<() => void> {
+  while (cloudPhoneSpendCapLocks.has(projectId)) {
+    await cloudPhoneSpendCapLocks.get(projectId)!.catch(() => undefined);
+  }
+  let releaseLock!: () => void;
+  const lockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
+  cloudPhoneSpendCapLocks.set(projectId, lockPromise);
+  let unlocked = false;
+  return () => {
+    if (unlocked) return;
+    unlocked = true;
+    if (cloudPhoneSpendCapLocks.get(projectId) === lockPromise) cloudPhoneSpendCapLocks.delete(projectId);
+    releaseLock();
+  };
+}
 /**
  * A chat whose person said No to the start card: that No holds, with no new
  * card, until the person sends the chat another message (`userSeq`, from
@@ -5400,6 +5542,7 @@ function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): v
   if (cloudPhoneChatRuntimes.size > CLOUD_PHONE_CHAT_RUNTIMES_LIMIT) cloudPhoneChatRuntimes.delete(cloudPhoneChatRuntimes.keys().next().value as string);
 }
 function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService {
+  registerCloudPhoneCapRuntime(runtime);
   if (cloudPhoneServiceSingleton) return cloudPhoneServiceSingleton;
   const credentials = cloudAccessDeps(runtime);
   const auth = runtime.accountAuthService;
@@ -5415,6 +5558,8 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
     } : undefined,
     whyNoProvider: () => cloudNoProviderSentence(credentials),
     logger: runtime.logger,
+    // Never quietly auto-extend past an active daily spend cap, scoped to the phone's owning project when known.
+    allowAutoExtend: (phone) => allowCloudPhoneAutoExtend(phone),
     // Any provider's chat shows it; a terminal session (a CLI agent) is not a chat and is skipped.
     notifyChat: (chatSessionId, message) => {
       // The service catches and logs a failed notice.
@@ -5507,7 +5652,7 @@ export async function cloudPhoneKeepsComputerAwake(): Promise<boolean> {
  * sentence and never Sentry.
  */
 const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
-  "phone_credits_out", "phone_not_on_account", "phone_paused",
+  "phone_credits_out", "phone_not_on_account", "phone_paused", "spend_cap_reached",
   "phone_not_running", "phone_running", "phone_at_longest", "no_account", "declined", "bad_request", "out_path_outside_root",
   "device_build", "build_not_found", CLOUD_ACCESS_REFUSED,
   // The phone can't do what was asked (`cloudPhoneLacks`), or this DAEX is too
@@ -5630,6 +5775,47 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     deviceState: guarded(service.deviceState),
     extend: async (args) => {
       planGuard(args);
+      const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+      const rawMinutes = obj?.minutes;
+      const requestedMinutes = rawMinutes === undefined
+        ? null
+        : typeof rawMinutes === "number" && Number.isFinite(rawMinutes) && rawMinutes >= 1 && rawMinutes <= CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES
+          ? Math.round(rawMinutes)
+          : (() => {
+              throw new CloudPhoneError(`minutes must be between 1 and ${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}.`, "bad_request");
+            })();
+      const rawApproval = obj?.approval;
+      const stamp = rawApproval && typeof rawApproval === "object"
+        ? rawApproval as { by?: unknown }
+        : null;
+      // Exempt ONLY verified human callers (`stamp?.by === "person"`); unstamped/agent callers
+      // must always respect active daily spend caps.
+      if (stamp?.by !== "person" && runtime.db) {
+        const projectId = projectIdOfRuntime(runtime);
+        if (hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) {
+          const phoneSlot = typeof obj?.slot === "string" && obj.slot.trim() ? obj.slot.trim() : null;
+          const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
+          try {
+            const cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
+              slot: phoneSlot,
+              requestedMinutes,
+            });
+            if (cap.enforced) {
+              // Keep the standard 60-minute default when `minutes` is omitted; only clamp down when less than 60 min remain.
+              const targetMinutes = requestedMinutes
+                ?? (cap.maxSessionMinutes !== null ? Math.min(60, cap.maxSessionMinutes) : null);
+              return await service.extend({
+                ...(obj ?? {}),
+                ...(targetMinutes !== null ? { minutes: targetMinutes } : {}),
+                ...(cap.capMinutesPerDay !== null ? { dailyCapMinutes: cap.capMinutesPerDay } : {}),
+              });
+            }
+            return await service.extend(args);
+          } finally {
+            releaseCapLock();
+          }
+        }
+      }
       return await service.extend(args);
     },
     screenshot: guarded((args) => service.screenshot(args, proof)),
@@ -5678,22 +5864,134 @@ function cloudPhonePlanGuard(runtime: AccountDomainRuntime): (args: unknown) => 
  *   Mac), and enforces `unattendedSpend`, `machinesPerDay` and credits for
  *   full-auto chats, automations and DAEX MCP apps.
  */
+async function resolveCloudPhoneSpendCapScope(
+  runtime: AccountDomainRuntime,
+  args: unknown,
+): Promise<{ laneId: string | null; untrustedLaneId: string | null }> {
+  const chatSessionId = cloudPhoneCallerChat(args);
+  if (chatSessionId && runtime.agentChatService) {
+    const chatLaneId = await resolveFileSearchLaneId(runtime.agentChatService, chatSessionId).catch(() => null);
+    if (chatLaneId) return { laneId: chatLaneId, untrustedLaneId: null };
+  }
+  const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+  let candidate: string | null = null;
+  if (typeof obj?.root === "string" && obj.root.trim()) {
+    const resolvedRoot = path.resolve(obj.root.trim());
+    const projectRoot = runtime.projectRoot ? path.resolve(runtime.projectRoot) : null;
+    if (!projectRoot || isPathInside(resolvedRoot, projectRoot)) {
+      candidate = runtime.laneService?.getLaneIdForPath(resolvedRoot) ?? null;
+    }
+  }
+  if (!candidate && typeof obj?.laneId === "string" && obj.laneId.trim()) {
+    candidate = obj.laneId.trim();
+  }
+  // When no trusted chat lane was resolved, never let caller-supplied `root`/`laneId` override a
+  // stricter project cap: evaluate both project and candidate lane and apply the stricter cap.
+  return { laneId: null, untrustedLaneId: candidate };
+}
+
+async function enforceCloudPhoneDailySpendCap(
+  runtime: AccountDomainRuntime,
+  service: CloudPhoneService,
+  args: unknown,
+  options: { slot: string | null; requestedMinutes?: number | null; reusingLiveSlot?: boolean },
+): Promise<{ enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null }> {
+  const db = runtime.db;
+  if (!db) return { enforced: false, capMinutesPerDay: null, maxSessionMinutes: null };
+  const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+  const projectId = projectIdOfRuntime(runtime);
+  const { laneId, untrustedLaneId } = await resolveCloudPhoneSpendCapScope(runtime, args);
+  const prefs = createApplePlanPrefsStore({ db });
+  const probe = prefs.getSpendConsent({
+    projectId,
+    laneId,
+    resource: "cloud_iphone",
+    usedMinutesToday: null,
+  });
+  const untrustedProbe = untrustedLaneId
+    ? prefs.getSpendConsent({ projectId, laneId: untrustedLaneId, resource: "cloud_iphone", usedMinutesToday: null })
+    : null;
+  const projectCap = probe.consent && !probe.expired ? probe.consent.capMinutesPerDay : null;
+  const untrustedCap = untrustedProbe?.consent && !untrustedProbe.expired ? untrustedProbe.consent.capMinutesPerDay : null;
+  const strictestCapMinutes = projectCap !== null && untrustedCap !== null
+    ? Math.min(projectCap, untrustedCap)
+    : (projectCap ?? untrustedCap);
+  if (strictestCapMinutes === null) {
+    return { enforced: false, capMinutesPerDay: null, maxSessionMinutes: null };
+  }
+  const phoneStatus = await service.getStatus({
+    ...(obj?.approval ? { approval: obj.approval } : {}),
+    ...(options.slot ? { slot: options.slot } : {}),
+  }).catch((error: unknown) => {
+    runtime.logger.warn("cloud_phone.spend_cap_status_failed", { error: getErrorMessage(error) });
+    return null;
+  });
+  const check = evaluateCloudPhoneDailySpendCap({
+    prefs,
+    projectId,
+    laneId,
+    phoneStatus,
+    requestedMinutes: options.requestedMinutes ?? null,
+    reusingLiveSlot: options.reusingLiveSlot === true,
+    strictestCapMinutes,
+  });
+  if (!check.allowed) {
+    throw new CloudPhoneError(
+      check.refusalReason ?? `Today's ${BRAND.CLOUD_NAME} iPhone daily spend cap has been reached.`,
+      "spend_cap_reached",
+    );
+  }
+  return { enforced: check.enforced, capMinutesPerDay: check.capMinutesPerDay, maxSessionMinutes: check.maxSessionMinutes };
+}
+
 function cloudPhoneStartGateFor(
   runtime: AccountDomainRuntime,
   service: CloudPhoneService,
   approvePhoneStart: CloudPhoneStartApprover,
   args: unknown,
-): (({ device, slot }: { device?: CloudPhoneDevice | null; slot?: string | null }) => Promise<{ counted: () => void; release: () => void } | null>) | null {
+): (({ device, slot }: { device?: CloudPhoneDevice | null; slot?: string | null }) => Promise<{ counted: () => void; started?: () => void; release: () => void; maxMinutes?: number; dailyCapMinutes?: number } | null>) | null {
   const chats = runtime.agentChatService ?? null;
   const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
   const rawApproval = obj?.approval;
   const stamp = rawApproval && typeof rawApproval === "object"
     ? rawApproval as { by?: unknown; chatSessionId?: unknown; viaAdeMcp?: unknown; automation?: unknown }
     : null;
-  if (!stamp || stamp.by === "person") return null;
-  const chatSessionId = typeof stamp.chatSessionId === "string" && stamp.chatSessionId.trim() ? stamp.chatSessionId.trim() : null;
+  if (stamp?.by === "person") return null;
+  const projectId = projectIdOfRuntime(runtime);
   const requestedDevice = isCloudPhoneDevice(obj?.device) ? obj.device : null;
   const requestedSlot = typeof obj?.slot === "string" && obj.slot.trim() ? obj.slot.trim() : null;
+  // Unstamped callers (e.g. non-chat internal/CLI calls without an approval stamp) skip interactive
+  // approval cards, but still enforce any active daily spend cap.
+  if (!stamp) {
+    if (!runtime.db || !hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) return null;
+    return async ({ device: startDevice, slot: startSlot }) => {
+      const device = startDevice ?? requestedDevice;
+      const phoneSlot = startSlot ?? requestedSlot;
+      const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
+      try {
+        const active = await service.isSessionActive(device, phoneSlot ?? undefined);
+        const cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
+          slot: phoneSlot,
+          reusingLiveSlot: active,
+        });
+        if (!cap.enforced) {
+          releaseCapLock();
+          return null;
+        }
+        return {
+          counted: () => {},
+          started: releaseCapLock,
+          release: releaseCapLock,
+          ...(cap.maxSessionMinutes !== null ? { maxMinutes: cap.maxSessionMinutes } : {}),
+          ...(cap.capMinutesPerDay !== null ? { dailyCapMinutes: cap.capMinutesPerDay } : {}),
+        };
+      } catch (error) {
+        releaseCapLock();
+        throw error;
+      }
+    };
+  }
+  const chatSessionId = typeof stamp.chatSessionId === "string" && stamp.chatSessionId.trim() ? stamp.chatSessionId.trim() : null;
   const approval: CloudApproval = {
     by: "agent",
     chatSessionId,
@@ -5705,8 +6003,9 @@ function cloudPhoneStartGateFor(
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
     const phoneSlot = startSlot ?? requestedSlot;
-    // Already running: never ask on taps, screenshots, launches, or follow-up calls.
-    if (await service.isSessionActive(device, phoneSlot ?? undefined)) return null;
+    const hasSpendCap = hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
+    // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls.
+    if (!hasSpendCap && await service.isSessionActive(device, phoneSlot ?? undefined)) return null;
     const userSeq = (): number | null => (chatSessionId ? chats?.getUserMessageSequence?.(chatSessionId) ?? null : null);
     const heldNo = (): boolean => {
       const no = chatSessionId ? cloudPhoneDeclines.get(chatSessionId) : undefined;
@@ -5738,28 +6037,71 @@ function cloudPhoneStartGateFor(
       if (cloudPhoneApprovalLocks.get(lockKey) === lockPromise) cloudPhoneApprovalLocks.delete(lockKey);
       releaseLock();
     };
-    try {
-      if (await service.isSessionActive(device, phoneSlot ?? undefined)) {
+    let releaseCapLock: (() => void) | null = null;
+    let approvalSlot: { counted: () => void; release: () => void } | null = null;
+    const releaseAll = () => {
+      try {
+        releaseCapLock?.();
+      } finally {
         unlock();
+      }
+    };
+    try {
+      const active = await service.isSessionActive(device, phoneSlot ?? undefined);
+      if (active && !hasSpendCap) {
+        releaseAll();
         return null;
       }
       // A sibling call that waited on the lock behind a card the person just answered No.
-      if (heldNo()) throw heldNoRefusal();
-      const slot = await approvePhoneStart({ approval, device });
+      if (!active && heldNo()) throw heldNoRefusal();
+      // Fail fast before showing an approval card if today's spend cap is already exhausted.
+      if (!active && hasSpendCap) {
+        await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
+      }
+      approvalSlot = active ? null : await approvePhoneStart({ approval, device });
+      // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
+      const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
+      let cap: { enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null } = {
+        enforced: false,
+        capMinutesPerDay: null,
+        maxSessionMinutes: null,
+      };
+      if (hasSpendCapNow) {
+        // Canonical lock order: approvalLock -> spendCapLock (never inverted).
+        // Released as soon as `phoneStart` commits on the server (`started()`).
+        releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
+        cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
+          slot: phoneSlot,
+          reusingLiveSlot: active,
+        });
+        if (!cap.enforced) {
+          releaseCapLock();
+          releaseCapLock = null;
+        }
+      }
+      const heldApproval = approvalSlot;
+      approvalSlot = null;
       // Keep the lock held while `ensure()` boots the phone so a queued
       // sibling sees `isSessionActive(device) === true` when released.
       return {
-        counted: () => { slot?.counted(); },
+        counted: () => { heldApproval?.counted(); },
+        started: () => { releaseCapLock?.(); },
         release: () => {
           try {
-            slot?.release();
+            heldApproval?.release();
           } finally {
-            unlock();
+            releaseAll();
           }
         },
+        ...(cap.enforced && cap.maxSessionMinutes !== null ? { maxMinutes: cap.maxSessionMinutes } : {}),
+        ...(cap.enforced && cap.capMinutesPerDay !== null ? { dailyCapMinutes: cap.capMinutesPerDay } : {}),
       };
     } catch (error) {
-      unlock();
+      try {
+        approvalSlot?.release();
+      } finally {
+        releaseAll();
+      }
       if (error instanceof CloudDeclined && error.saidNo && chatSessionId) {
         cloudPhoneDeclines.delete(chatSessionId);
         cloudPhoneDeclines.set(chatSessionId, { at: Date.now(), userSeq: userSeq() });
@@ -6631,9 +6973,10 @@ function buildIosSimulatorDomainService(
                 : undefined,
           }
         : null,
+      getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
       getAppStoreConnectStatus: () => {
         try {
-          return appStoreConnectServiceFor(runtime).getStatus();
+          return appStoreConnectServiceFor(runtime).getPlanningStatus();
         } catch {
           return null;
         }
@@ -6786,7 +7129,19 @@ export function getAdeActionDomainServices(
     project_health: toService(buildProjectHealthDomainService(runtime)),
     archive: toService(createArchiveService(runtime)),
     budget: toService(runtime.budgetCapService),
-    update: toService(runtime.autoUpdateService),
+    // Actions start an install the plain way only: the options that skip the
+    // unsaved-work hold or pose as an automatic or remote install are for the
+    // app's own callers.
+    update: runtime.autoUpdateService
+      ? toService({
+          ...runtime.autoUpdateService,
+          // `true`, or `{ resumeChats: true }` from an automation's args object.
+          quitAndInstall: (resumeChats?: unknown) => runtime.autoUpdateService!.quitAndInstall(
+            resumeChats === true
+              || (typeof resumeChats === "object" && resumeChats !== null && (resumeChats as { resumeChats?: unknown }).resumeChats === true),
+          ),
+        })
+      : null,
     file: toService(buildFileDomainService(runtime)),
     pty: runtime.ptyService ? toService({
       ...runtime.ptyService,

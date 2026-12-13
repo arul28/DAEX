@@ -109,7 +109,13 @@ extension LanesTabView {
 
   @ViewBuilder
   func emptyStateCard(_ presentation: LaneEmptyStatePresentation) -> some View {
-    ADEEmptyStateView(symbol: presentation.symbol, title: presentation.title, message: presentation.message) {
+    ADEEmptyStateView(
+      symbol: presentation.symbol,
+      title: presentation.title,
+      message: presentation.message,
+      tint: ADEColor.warning,
+      centered: true
+    ) {
       if let actionTitle = presentation.actionTitle, let action = presentation.action {
         Button(actionTitle) {
           handleNoticeAction(action)

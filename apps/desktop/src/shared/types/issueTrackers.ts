@@ -107,7 +107,8 @@ export type IssueTrackerAdapter = {
   listIssues(args: Omit<IssueListArgs, "tracker">): Promise<IssuePage>;
   getIssue(reference: IssueRef): Promise<IssueDetail>;
   getComments(reference: IssueRef, cursor?: string | null): Promise<IssueCommentsPage>;
-  comment(reference: IssueRef, body: string): Promise<void>;
+  /** `allowPublic`: post even where the tracker mirrors comments to a public GitHub issue (Linear's GitHub sync). */
+  comment(reference: IssueRef, body: string, options?: { allowPublic?: boolean }): Promise<void>;
   update(reference: IssueRef, patch: Omit<IssueUpdateArgs, "reference">): Promise<void>;
   setState(reference: IssueRef, state: string): Promise<void>;
   create(args: Omit<IssueCreateArgs, "tracker">): Promise<IssueDetail>;
@@ -120,7 +121,7 @@ export type IssueTrackerService = {
   list(args: IssueListArgs): Promise<IssuePage>;
   get(args: { reference: string | IssueRef }): Promise<IssueDetail>;
   getComments(args: { reference: string | IssueRef; cursor?: string | null }): Promise<IssueCommentsPage>;
-  comment(args: { reference: string | IssueRef; body: string }): Promise<void>;
+  comment(args: { reference: string | IssueRef; body: string; allowPublic?: boolean }): Promise<void>;
   update(args: IssueUpdateArgs): Promise<void>;
   setState(args: { reference: string | IssueRef; state: string }): Promise<void>;
   create(args: IssueCreateArgs): Promise<IssueDetail>;

@@ -186,6 +186,12 @@ export type LayerState = {
   /** Map of native crash signature -> distinct layer IDs that hit it (for shell rollback escalation). */
   nativeCrashSignatures: Record<string, string[]>;
   updatedAtMs: number;
+  /**
+   * When `layerId` was last made current by `activate` (an applied update), as
+   * opposed to when it was staged or the state file was last written. Absent
+   * in state files written before this field existed.
+   */
+  activated?: { layerId: string; atMs: number };
 };
 
 export type LayerLaunchMarker = {

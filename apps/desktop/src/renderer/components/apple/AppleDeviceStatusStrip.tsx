@@ -37,7 +37,7 @@ export function AppleDeviceStatusStrip({
   if (action && onAction) {
     const isBusy = busyAction === action;
     actions.push({
-      label: ACTION_LABEL[action],
+      label: described.wakeRefused ? "Try again" : ACTION_LABEL[action],
       onClick: () => onAction(action),
       disabled: isBusy,
       busy: isBusy,
@@ -50,7 +50,7 @@ export function AppleDeviceStatusStrip({
         icon={<AppleLogo size={13} />}
         sentence={described.sentence}
         actions={actions}
-        onDismiss={onDismiss}
+        onDismiss={action === "wake" && !described.wakeRefused ? undefined : onDismiss}
       />
     );
   }

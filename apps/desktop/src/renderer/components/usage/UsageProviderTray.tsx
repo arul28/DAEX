@@ -13,7 +13,7 @@ import { type ThemeId, useAppStore } from "../../state/appStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { providerColor } from "./providerColors";
-import { ProviderMark, UsageAccountRow } from "./UsageAccountRow";
+import { ProviderMark, STALE_READING_MS, UsageAccountRow } from "./UsageAccountRow";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "./usageDesign";
 import {
   type AccountLimitRow,
@@ -34,8 +34,6 @@ import {
   useTurnUsageSummary,
 } from "./turnUsageRows";
 import { TurnUsageCopyLink } from "./TurnUsageCopyLink";
-
-const STALE_READING_MS = 10 * 60_000;
 
 function providerFreshness(
   status: UsageProviderStatus | null,
@@ -330,6 +328,7 @@ export function ProviderDetailTray({
   theme,
   nowMs,
   reducedMotion,
+  revealOnMount = false,
   onDismissStatus,
   onRefresh,
   onNavigate,
@@ -346,12 +345,33 @@ export function ProviderDetailTray({
   theme: ThemeId;
   nowMs: number;
   reducedMotion: boolean;
+  /**
+   * Bring the tray into view when it opens: the person expanded it, and a tile
+   * near the bottom of the popover otherwise opens its accounts off screen.
+   * Off for a tray an alert opened on its own, which must not move the popover.
+   */
+  revealOnMount?: boolean;
   onDismissStatus: () => void;
   onRefresh: () => Promise<UsageRefreshOutcome>;
   onNavigate?: () => void;
 }) {
   const providerLabel = humanizeProvider(provider);
   const brandColor = providerColor(provider, theme);
+  const trayRef = useRef<HTMLDivElement | null>(null);
+  // Read once, at mount: a later prop change is the same tray, not a new open.
+  const revealOnMountRef = useRef(revealOnMount);
+  const reducedMotionRef = useRef(reducedMotion);
+  useEffect(() => {
+    if (!revealOnMountRef.current) return undefined;
+    // After layout, so the tray's own height is known.
+    const frame = window.requestAnimationFrame(() => {
+      trayRef.current?.scrollIntoView?.({
+        block: "nearest",
+        behavior: reducedMotionRef.current ? "auto" : "smooth",
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
   const isAuthed = connection?.authAvailable !== false;
   const isUsageUnauthed = status?.state === "unauthed";
   const usageUrl = status?.accountUrl ?? usageProviderAccountUrl(provider);
@@ -399,6 +419,7 @@ export function ProviderDetailTray({
 
   return (
     <div
+      ref={trayRef}
       id={id}
       className="usage-bento-tray"
       data-provider-tray={provider}
@@ -436,7 +457,10 @@ export function ProviderDetailTray({
             pin={null}
             providerTitle={sourceLine}
             fallbackAccountUrl={usageUrl}
-            fallbackEmail={status?.accountEmail ?? null}
+            // The host's polled login names a row only when it is the one
+            // row and the host sent no account for it; with two accounts it
+            // would put one login's email on the other.
+            fallbackEmail={identityRows.length === 1 && !row.account ? status?.accountEmail ?? null : null}
             nowMs={nowMs}
             reducedMotion={reducedMotion}
             dim={dim}

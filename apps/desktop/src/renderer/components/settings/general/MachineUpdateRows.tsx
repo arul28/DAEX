@@ -227,6 +227,16 @@ function MachineUpdateRow({
           : null;
   }
 
+  const manualUpdates = !cloudBox && (
+    machine.isThisMachine
+      ? snapshot.automaticInstall === false || snapshot.installMode === "manual"
+      : machine.online && fact?.connected != null
+        && (fact.connected.automaticInstall === false || machineUpdateIsManual(fact.connected, updates.attempts[machine.machineId]))
+  );
+  const manualUpdatesTag = manualUpdates
+    ? <span className="kit-tag ade-gen-mup-manual" title="Automatic updates are turned off on this computer">Manual updates</span>
+    : null;
+
   const versionLine = (
     <span className="ade-gen-mup-version">
       {version ? <span className="kit-num">{version}</span> : <span>—</span>}
@@ -242,6 +252,7 @@ function MachineUpdateRow({
     return (
       <div className="ade-gen-mup-bare">
         <span className="ade-gen-mup-bare-row">
+          {manualUpdatesTag}
           {versionLine}
           {action}
         </span>
@@ -262,6 +273,7 @@ function MachineUpdateRow({
         />
         <span className="ade-gen-mup-name">{name}</span>
         <UpdateTrackChip track={track} />
+        {manualUpdatesTag}
       </button>
       {versionLine}
       <span className="ade-gen-mup-action">{action}</span>

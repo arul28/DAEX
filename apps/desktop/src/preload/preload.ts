@@ -4582,10 +4582,8 @@ function collectPtyDataSubscriptionIds(): string[] {
 }
 
 function syncPtyDataSubscriptions(settleBindingKey?: string | null): Promise<void> {
-  // Until the active path opts into filtering, main-process delivery is
-  // intentionally unrestricted. A pinned view must not narrow that legacy
-  // stream merely by mounting; its own filter still applies in preload.
-  if (!ptyDataSubscriptionsConfigured) return Promise.resolve();
+  // Main defaults to `ptyDataIds: []` (opt-in per visible terminal), so any
+  // active or pinned terminal registration must always push the current set.
   return ipcRenderer.invoke(IPC.ptyDataSubscriptions, {
     ptyIds: collectPtyDataSubscriptionIds(),
     ...(settleBindingKey ? { settleBindingKey } : {}),
@@ -12489,6 +12487,11 @@ const adeBridge = {
       callIosSimulatorActionOr<{ ok: boolean }>(pin, "renderComplete", { args }, () => ipcRenderer.invoke(IPC.iosSimulatorRenderComplete, args)),
     getDuoModel: (pin?: OpenProjectBinding | null): Promise<AppleDuoModelResult> =>
       callIosSimulatorActionOr<AppleDuoModelResult>(pin, "getDuoModel", {}, () => ipcRenderer.invoke(IPC.iosSimulatorGetDuoModel)),
+    clearSpendConsent: (
+      args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+      pin: OpenProjectBinding,
+    ): Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }> =>
+      callPinnedRuntimeAction(pin, "ios_simulator", "clearSpendConsent", { args: { ...args, writer: "plan-ask-card" } }),
     setPlanPreference: (
       args: {
         slot: string;
@@ -17410,7 +17413,8 @@ const adeBridge = {
       callPinnedOrBoundRuntimeActionOr(pin,
         "linear_issue_tracker",
         "createComment",
-        { argsList: [args.issueId, args.body] },
+        // The person writes in the issue itself: the GitHub-sync guard is for agents.
+        { argsList: [args.issueId, args.body, { allowPublic: true }] },
         () => ipcRenderer.invoke(IPC.ctoCreateLinearIssueComment, args),
       ),
     getLinearIssue: async (
@@ -17717,7 +17721,7 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
-  updateQuitAndInstall: (options?: { resumeChats?: boolean }): Promise<boolean> =>
+  updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateQuitAndInstall, options),
   updateCancelAutoApply: (): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateCancelAutoApply),

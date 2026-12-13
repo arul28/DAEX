@@ -7,8 +7,8 @@ import SwiftUI
 // added here rather than written as a one-off panel. See
 // docs/design/visual-language.md ("iOS").
 //
-// Everything is flat: no materials, glows, gradients or shadows, so the kit is
-// cheap inside scrolling lists. Colour only for meaning, via `ADEKitTone`.
+// Scrolling surfaces keep a solid fill and a single hairline, without
+// materials or shadows. Colour for meaning comes from `ADEKitTone`.
 
 // MARK: - Tokens
 
@@ -55,6 +55,34 @@ enum ADEKitTone: Equatable {
 
 // MARK: - Card
 
+/// One pixel of light along the upper edge, settling into a quiet outline.
+struct ADEKitRim<S: InsettableShape>: View {
+  let shape: S
+  var tint: Color? = nil
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.pixelLength) private var pixel
+
+  var body: some View {
+    let edge = tint ?? ADEColor.textPrimary
+    let top = scheme == .dark ? Color.white.opacity(0.32) : edge.opacity(0.05)
+    let strength = tint == nil ? 0.16 : 0.36
+    shape.strokeBorder(
+      LinearGradient(
+        stops: [
+          .init(color: top, location: 0),
+          .init(color: edge.opacity(strength), location: 0.16),
+          .init(color: edge.opacity(strength * 0.65), location: 0.62),
+          .init(color: edge.opacity(strength * 0.9), location: 1),
+        ],
+        startPoint: .top, endPoint: .bottom
+      ),
+      lineWidth: pixel
+    )
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
 /// The box (`.kit-card`): calm surface, hairline edge, rounded corners.
 struct ADEKitCardModifier: ViewModifier {
   var padding: CGFloat?
@@ -66,8 +94,8 @@ struct ADEKitCardModifier: ViewModifier {
       .padding(padding ?? 0)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(ADEKit.surface, in: shape)
-      .overlay(shape.strokeBorder(ADEKit.edge, lineWidth: 0.75))
       .clipShape(shape)
+      .overlay(ADEKitRim(shape: shape))
   }
 }
 
@@ -279,15 +307,14 @@ struct ADEKitMeter: View {
   var height: CGFloat = 4
 
   var body: some View {
+    let clamped = min(1.0, max(0.0, fraction))
     Capsule()
       .fill(ADEKit.track)
       .frame(height: height)
-      .overlay(alignment: .leading) {
-        GeometryReader { proxy in
-          Capsule()
-            .fill(color)
-            .frame(width: proxy.size.width * min(1, max(0, fraction)))
-        }
+      .overlay {
+        Capsule()
+          .fill(color)
+          .scaleEffect(x: clamped, y: 1, anchor: .leading)
       }
       .clipShape(Capsule())
       .accessibilityHidden(true)
@@ -350,6 +377,21 @@ struct ADEKitLegendItem: View {
 }
 
 // MARK: - Controls
+
+/// Press feedback for a whole card. Reduced Motion keeps the opacity cue.
+struct ADEPressableCardStyle: ButtonStyle {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  init() {}
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.982 : 1)
+      .opacity(configuration.isPressed ? 0.86 : 1)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: configuration.isPressed)
+      .modifier(ADEKitDisabledDim())
+  }
+}
 
 /// A segmented control (`.kit-seg`): a quiet track, the selected option raised.
 struct ADEKitSegmented<Value: Hashable>: View {
@@ -449,15 +491,20 @@ struct ADEKitButtonStyle: ButtonStyle {
   var tone: ADEKitTone = .neutral
   var wide = false
   var brand: Color? = nil
+  var adaptive = false
 
   func makeBody(configuration: Configuration) -> some View {
     let tint = tone == .neutral ? ADEColor.textPrimary : tone.color
+    let ink = tone == .warn ? ADEColor.warningText : tint
     configuration.label
-      .font(.system(size: wide ? 15 : 13, weight: .semibold))
-      .lineLimit(1)
-      .foregroundStyle(prominent ? Color.white : tint)
+      .font(adaptive ? .subheadline.weight(.semibold) : .system(size: wide ? 15 : 13, weight: .semibold))
+      .lineLimit(adaptive ? nil : 1)
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: adaptive)
+      .padding(.vertical, adaptive ? 6 : 0)
+      .foregroundStyle(prominent ? Color.white : ink)
       .padding(.horizontal, 12)
-      .frame(maxWidth: wide ? .infinity : nil, minHeight: wide ? 46 : 30)
+      .frame(maxWidth: wide ? .infinity : nil, minHeight: wide ? 46 : (adaptive ? 44 : 30))
       .background(
         prominent ? (brand ?? ADEColor.accent) : (tone == .neutral ? ADEKit.track : tone.color.opacity(0.12)),
         in: Capsule(style: .continuous)

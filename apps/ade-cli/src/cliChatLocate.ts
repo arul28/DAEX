@@ -23,6 +23,8 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { isBotId } from "../../desktop/src/shared/types/bots";
 import { parseForeignCallerSessionId } from "../../desktop/src/shared/runtimeClientNames";
+import type { DeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
+import type { DeeplinkOwnershipHint } from "./commands/deeplinks";
 
 /* ──────────────────────────────────────────────────────────────────────────
    WHERE A CHAT LIVES — a chat id given without `--machine`.
@@ -614,4 +616,58 @@ export function formatChatLocate(value: unknown): string {
     { fullColumns: ["next"] },
   );
   return `${table}\n${matches.length > 1 ? "\nThis id is on more than one machine; pass --machine <name>.\n" : ""}${unasked ? `${unasked}\n` : ""}`;
+}
+
+/** One place a chat lives, as a link tells places apart: its computer and its scope there. */
+function linkPlaceKey(match: ChatLocation, machineKey: string | null): string {
+  const where = machineKey ?? (match.isThisMachine ? "here" : match.machineName);
+  if (match.scope.kind === "project") return `${where}|project:${match.scope.projectId}`;
+  if (match.scope.kind === "bots") return `${where}|bots:${match.scope.botId ?? ""}`;
+  return `${where}|personal`;
+}
+
+/**
+ * Where a link to a chat the account found opens:
+ * - one place in a project: that computer and project (and its account project);
+ * - one place outside any project (a personal or scout chat): its computer
+ *   alone, which the app routes to;
+ * - copies in one account project on several computers: that account project,
+ *   whose copy the app picks;
+ * - else (not found, or really in two places) nothing, and the link opens
+ *   wherever it is clicked.
+ * The same place answered twice (this brain and a remembered copy) is one place.
+ */
+export function linkOwnershipForMatches(
+  matches: readonly ChatLocation[],
+  deps: {
+    localMachineKey: () => string | null;
+    accountProjectIdForCopy: (machineKey: string, projectId: string) => string | null;
+    localLinkOwnership: (projectRoot: string) => DeeplinkOwnership | null;
+  },
+): DeeplinkOwnership | DeeplinkOwnershipHint | null {
+  const machineKeyOf = (match: ChatLocation): string | null => (match.isThisMachine ? deps.localMachineKey() : match.machineKey);
+  const places = new Map<string, ChatLocation>();
+  for (const match of matches) {
+    const key = linkPlaceKey(match, machineKeyOf(match));
+    if (!places.has(key)) places.set(key, match);
+  }
+  const unique = [...places.values()];
+  if (unique.length === 1) {
+    const match = unique[0]!;
+    if (match.scope.kind !== "project") {
+      const accountMachineKey = machineKeyOf(match);
+      return accountMachineKey ? { kind: "machine", accountMachineKey } : null;
+    }
+    if (match.isThisMachine) return match.scope.rootPath ? deps.localLinkOwnership(match.scope.rootPath) : null;
+    if (!match.machineKey) return null;
+    const accountProjectId = deps.accountProjectIdForCopy(match.machineKey, match.scope.projectId);
+    return { accountMachineKey: match.machineKey, projectId: match.scope.projectId, ...(accountProjectId ? { accountProjectId } : {}) };
+  }
+  // Copies on several computers: one account project names them all.
+  const accountProjects = new Set(unique.map((match) => {
+    const machineKey = machineKeyOf(match);
+    return match.scope.kind === "project" && machineKey ? deps.accountProjectIdForCopy(machineKey, match.scope.projectId) : null;
+  }));
+  const [only] = [...accountProjects];
+  return accountProjects.size === 1 && only ? { kind: "account-project", accountProjectId: only } : null;
 }

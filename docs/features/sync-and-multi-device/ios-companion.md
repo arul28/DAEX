@@ -390,9 +390,10 @@ affected projection revision bumps.
    account, each with a fresh token.
 2. **One race** (`SyncConnectionRace.swift`): `lan` < `tailnet` < `relay`, Relay
    ~300 ms behind the lead (t=0 when it is this network's proven route), 250 ms
-   stagger, three sockets, 10 s budget; only `hello_ok` wins. Relay URLs use
-   `ready=2` (350 ms for `accepted`, 7 s for `ready`). A single-flight registry
-   refuses a second `/connect` for one machine.
+   stagger, three sockets, 14 s budget; only `hello_ok` wins. Relay URLs use
+   `ready=2` (2 s for `accepted`, 10 s for `ready` — tolerant of two-bar 5G/LTE).
+   Socket open uses 10 s on cellular/expensive links (5 s on Wi-Fi). A
+   single-flight registry refuses a second `/connect` for one machine.
 3. **Wire options**: `chunkedEnvelopes`, `binaryEnvelopes` (because
    `URLSessionWebSocketTask` has no permessage-deflate), `foldedReplay`,
    `deflate`, 32 MiB frames.
@@ -458,7 +459,16 @@ host was reached.
   back (at most once per 10 minutes per machine). Personal chats subscribe with
   `chatScope: "personal"` and call `personalChats.*`.
 - **Roster.** `roster_snapshot` then `roster_delta`; `toolType` routes chats to
-  the chat view and CLI rows to the terminal.
+  the chat view and CLI rows to the terminal. When the host advertises
+  `features.rosterFocusV1`, `roster_subscribe` carries `focusProjectId` while
+  inside a single project so steady-state `roster_delta` pushes suppress
+  background preview/timestamp churn while still delivering turn-state and
+  attention transitions for Activity and widgets; returning to the Hub clears
+  `focusProjectId` with `sinceSeq` to catch up in one delta. Fleet sockets
+  declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
+  `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
+  initial connects and retries) so foreground resume does not starve the focused
+  link.
 
 ### Offline behavior
 
@@ -518,8 +528,10 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
 
 ### Hub and machines
 
-- `HubScreen` lists projects across machines (merged by origin), each opening to
-  chats by lane from the roster.
+- `HubScreen` lists projects across machines (merged by origin), each opening
+  immediately into its project tabs on cached, roster, account, or GitHub data
+  while focus switching and desktop project handoff complete in the background
+  (never blocking project open behind a "Connecting to <machine>…" screen).
 - **Fleet.** The focused machine has the full connection; up to seven more keep
   light roster connections (`MachineFleet.liveMachineLimit` = 8). Opening a
   project connects every machine with a copy, including awake DAEX Cloud lane
@@ -541,7 +553,10 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
   focused link refreshes the affected tabs) or drops the waiter on socket
   teardown. A `bots.call` decides from its inner `method`.
 - **One list.** Lanes and Work list every machine's rows together; a dropped
-  machine's rows stay 20 s. DAEX Cloud rows always list and never wake.
+  machine's rows stay 20 s on Wi-Fi and 45 s on cellular/expensive links, and
+  automatic failover waits until fast reconnect retries exhaust. DAEX Cloud rows
+  always list and never wake. Older remote roster chats load on demand when
+  searching or filtering instead of downloading all historical chats on open.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
   merge across device identities. Bonjour matches a saved machine by device id
@@ -750,9 +765,9 @@ device. Sections receive plain snapshots from
   chat's machine and resends the last message. Before a send,
   `workProviderSignedOutBeforeSend` applies the desktop's test.
 - **Usage** (`SettingsUsagePage`, `ADEUsageDesign.swift` mirrors
-  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.refreshQuota`,
-  stats from `usage.getAdeStats`. `MobileUsageQuotaStore` keys snapshots by host
-  identity and never shows another machine's limits.
+  `usageDesign.ts`): quota from `usage.getQuotaSnapshot` / `usage.noteQuotaDemand` /
+  `usage.refreshQuota`, stats from `usage.getAdeStats`. `MobileUsageQuotaStore`
+  keys snapshots by host identity and never shows another machine's limits.
 
 ### The Work tab
 

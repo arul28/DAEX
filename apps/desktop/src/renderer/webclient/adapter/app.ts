@@ -322,7 +322,7 @@ export const webUpdateMethods = {
     // A browser installs nothing and cannot see what a machine is running.
     return { ...UNKNOWN_UPDATE_IMPACT, connectedPhones: [] };
   },
-  async updateQuitAndInstall(_options?: { resumeChats?: boolean }) {
+  async updateQuitAndInstall(_options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) {
     return false;
   },
   async updateCancelAutoApply() {

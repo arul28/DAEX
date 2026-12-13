@@ -868,7 +868,21 @@ function AppleDevicePaneOnMachine({
   const wakePendingRef = useRef(false);
   const wakePinKeyRef = useRef(runtimePin.key);
   const wakeSeqRef = useRef(0);
+  const [wakeRefusal, setWakeRefusal] = useState<Error | null>(null);
   const [wakingCloud, setWakingCloud] = useState(false);
+
+  // Another pane may have woken this computer. A fresh successful read or
+  // a live stream supersedes a sleep notice, never an unrelated failure.
+  const clearWakeFeedback = useCallback(() => {
+    setError((current: unknown) => current && describeAppleError(current).action === "wake" ? null : current);
+    setWakeRefusal(null);
+  }, []);
+  useEffect(() => {
+    if (status) clearWakeFeedback();
+  }, [status, clearWakeFeedback]);
+  useEffect(() => {
+    if (streamLive) clearWakeFeedback();
+  }, [streamLive, clearWakeFeedback]);
 
   // Reset machine-scoped wake state whenever the pane switches to another runtime pin
   // and bump the monotonic wake sequence so an A -> B -> A race never lets an older A
@@ -878,10 +892,12 @@ function AppleDevicePaneOnMachine({
     wakePinKeyRef.current = runtimePin.key;
     wakePendingRef.current = false;
     setWakingCloud(false);
+    setWakeRefusal(null);
   }, [runtimePin.key]);
 
   const handleStripAction = useCallback((action: AppleErrorAction) => {
     if (action === "wake" && wakePendingRef.current) return;
+    setWakeRefusal(null);
     if (action !== "wake") setError(null);
     if (action === "start") {
       restart();
@@ -919,14 +935,14 @@ function AppleDevicePaneOnMachine({
             refreshCloudMachines();
             if (!isCurrentWake()) return;
             if (result && !result.ok) {
-              setError(makeAppleWakeRefusalError(result.message || "Could not wake this environment."));
+              setWakeRefusal(makeAppleWakeRefusalError(result.message || "Could not wake this environment."));
               return;
             }
             setError(null);
             refreshList();
           })
           .catch((cause: unknown) => {
-            if (isCurrentWake()) setError(cause);
+            if (isCurrentWake()) setWakeRefusal(makeAppleWakeRefusalError(cause instanceof Error ? cause.message : "Couldn’t wake the computer just now."));
           })
           .finally(() => {
             if (isCurrentWake()) {
@@ -1295,7 +1311,11 @@ function AppleDevicePaneOnMachine({
     }
   }
 
-  const stripError = error ?? shownStreamError;
+  // A rejected wake temporarily overlays the sleeping state. Dismiss just
+  // that response, keeping the original recovery action and its details.
+  const underlyingError = error ?? shownStreamError;
+  const showWakeRefusal = wakeRefusal && underlyingError && describeAppleError(underlyingError).action === "wake";
+  const stripError = showWakeRefusal ? wakeRefusal : underlyingError;
   const strip = stripError != null
     ? (
       <AppleDeviceStatusStrip
@@ -1306,6 +1326,10 @@ function AppleDevicePaneOnMachine({
           handleStripAction(action);
         }}
         onDismiss={() => {
+          if (showWakeRefusal) {
+            setWakeRefusal(null);
+            return;
+          }
           setError(null);
           setStreamError(null);
         }}

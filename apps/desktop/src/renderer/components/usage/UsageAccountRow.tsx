@@ -45,6 +45,7 @@ import "./usageSurfaces.css";
 import {
   formatCountdown,
   formatResetClock,
+  formatUpdatedAge,
   paceOutlook,
   paceVisual,
   shortWindowLabel,
@@ -111,6 +112,37 @@ function popoverPosition(
  * the resolved brand colour back out of the DOM.
  */
 const FILL_VAR = "--usage-fill";
+
+/**
+ * A reading at least this old says its age. Fresh readings stay quiet; an old
+ * one from another computer (or this one) is honest about being old.
+ */
+export const STALE_READING_MS = 10 * 60_000;
+
+/** When the numbers on an account row were read: the other machine's, else the freshest. */
+function accountReadingAt(account: AccountLimitRow["account"]): string | undefined {
+  return account?.readingFrom?.checkedAt ?? account?.machines[0]?.checkedAt;
+}
+
+/** "12m ago" once a reading is stale; null while it is fresh or unknown. */
+function staleReadingAge(checkedAt: string | undefined, nowMs: number): string | null {
+  const at = checkedAt ? Date.parse(checkedAt) : Number.NaN;
+  if (!Number.isFinite(at) || nowMs - at < STALE_READING_MS) return null;
+  return formatUpdatedAge(checkedAt, nowMs);
+}
+
+/**
+ * "On Mac Studio", and its age once the reading is old: the tag a row read on
+ * another computer wears. The name truncates; the age never does.
+ */
+function RemoteMachineTag({ name, age, title }: { name: string | null; age: string | null; title: string }) {
+  return (
+    <span className="kit-tag usage-remote-tag" title={age ? `${title} Read ${age}.` : title}>
+      <span className="usage-remote-tag-name">{name ? `On ${name}` : "Other machine"}</span>
+      {age ? <span className="usage-remote-tag-age">· {age}</span> : null}
+    </span>
+  );
+}
 
 export function ProviderMark({
   provider,
@@ -207,8 +239,13 @@ export function UsageAccountRow({
   const readingFromName = account?.readingFrom
     ? machineName(account.readingFrom.machineKey, account.readingFrom.label)
     : null;
+  const remoteAge = staleReadingAge(accountReadingAt(account), nowMs);
   const notSignedInTitle = account?.notSignedInHere
-    ? `Signed in on ${readingFromName ?? "another computer"}, not on this one. These are that computer's numbers. Sign in to it here in Settings to use it for chats on this computer.`
+    ? row.provider === "antigravity"
+      // Antigravity holds a single Google login per computer, so "sign in to
+      // it here alongside" is not something the person can do.
+      ? `Signed in on ${readingFromName ?? "another computer"}. Antigravity keeps one Google login per computer — switch accounts in Settings → Providers to use it here.`
+      : `Signed in on ${readingFromName ?? "another computer"}, not on this one. These are that computer's numbers. Sign in to it here in Settings to use it for chats on this computer.`
     : "The saved login for this account no longer works. Sign in to it again in Settings. The bars show its last reading.";
 
   return (
@@ -238,21 +275,18 @@ export function UsageAccountRow({
             tag even if another machine supplied live usage bars. */}
         {signIn === "not-signed-in" ? (
           account?.notSignedInHere && row.cells.length > 0 ? (
-            <span className="kit-tag" title={notSignedInTitle}>
-              {readingFromName ? `On ${readingFromName}` : "Other machine"}
-            </span>
+            <RemoteMachineTag name={readingFromName} age={remoteAge} title={notSignedInTitle} />
           ) : (
             <>
               <span className="kit-tag" data-tone="warn" title={notSignedInTitle}>
                 Not signed in
               </span>
               {account?.readingFrom && row.cells.length > 0 ? (
-                <span
-                  className="kit-tag"
+                <RemoteMachineTag
+                  name={readingFromName}
+                  age={remoteAge}
                   title={`Usage read on ${readingFromName ?? "another computer"}. Sign in on this computer to use this account here.`}
-                >
-                  {readingFromName ? `On ${readingFromName}` : "Other machine"}
-                </span>
+                />
               ) : null}
             </>
           )
@@ -288,6 +322,7 @@ export function UsageAccountRow({
               cell={cell}
               brandColor={brandColor}
               accountLabel={email ?? "this machine"}
+              accountEmail={email}
               accountUrl={account?.url ?? fallbackAccountUrl}
               nowMs={nowMs}
               reducedMotion={reducedMotion}
@@ -348,6 +383,7 @@ function WindowMeter({
   cell,
   brandColor,
   accountLabel,
+  accountEmail,
   accountUrl,
   nowMs,
   reducedMotion,
@@ -357,6 +393,8 @@ function WindowMeter({
   cell: AccountWindowCell;
   brandColor: string;
   accountLabel: string;
+  /** The row's email, the host's fallback login included, for the details panel. */
+  accountEmail?: string;
   accountUrl?: string;
   nowMs: number;
   reducedMotion: boolean;
@@ -502,6 +540,7 @@ function WindowMeter({
           id={panelId}
           cell={cell}
           tone={fill}
+          accountEmail={accountEmail}
           accountUrl={accountUrl}
           nowMs={nowMs}
           anchorRef={anchorRef}
@@ -517,6 +556,7 @@ function WindowPopover({
   id,
   cell,
   tone,
+  accountEmail,
   accountUrl,
   nowMs,
   anchorRef,
@@ -527,6 +567,7 @@ function WindowPopover({
   cell: AccountWindowCell;
   /** The meter's own resolved colour, so the panel matches the bar it came from. */
   tone: string;
+  accountEmail?: string;
   accountUrl?: string;
   nowMs: number;
   anchorRef: React.RefObject<HTMLDivElement | null>;
@@ -578,10 +619,17 @@ function WindowPopover({
   // details are rather than competing with the number on the bar.
   const pace = paceVisual(segment.window.pacing);
   const outlook = paceOutlook(segment.window.pacing, nowMs);
+  // Each machine with the age of its reading, so an old remote number says so.
   const via = account?.machines
-    .map((machine) => (machine.label ? machineName(machine.machineKey, machine.label) : ""))
+    .map((machine) => {
+      if (!machine.label) return "";
+      const name = machineName(machine.machineKey, machine.label);
+      const age = formatUpdatedAge(machine.checkedAt, nowMs);
+      return age === "not updated" ? name : `${name} · ${age}`;
+    })
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
+  const email = account?.email ?? accountEmail;
   // A model's own weekly cap (Claude's Fable) is worth seeing at 0% too: it
   // says the cap exists and how much of it is left.
   // Older entries are lowercase ids (`opus`), newer ones display names (`Fable`).
@@ -614,7 +662,7 @@ function WindowPopover({
         <div className="usage-detail-head">
           <div className="flex min-w-0 flex-col gap-1">
             <span className="usage-detail-title">{card.label}</span>
-            <span className="usage-detail-sub truncate" title={account?.email}>{account?.email ?? "This machine"}</span>
+            <span className="usage-detail-sub truncate" title={email}>{email ?? "This machine"}</span>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
             <span className="usage-detail-big" style={{ color: tone }}>{Math.round(segment.percentLeft)}%</span>

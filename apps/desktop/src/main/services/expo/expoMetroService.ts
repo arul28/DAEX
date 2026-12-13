@@ -86,6 +86,8 @@ export class ExpoMetroError extends Error {
 }
 
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
+const READY_POLL_INITIAL_MS = 100;
+const READY_POLL_STEP_MS = 50;
 const READY_POLL_MS = 300;
 const OPEN_REQUEST_TIMEOUT_MS = 3_000;
 const STOP_GRACE_MS = 5_000;
@@ -338,6 +340,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
 
     const deadline = Date.now() + (input.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
     let open: ExpoOpenInfo | null = null;
+    let pollDelayMs = READY_POLL_INITIAL_MS;
     while (!open && !input.signal?.aborted) {
       if (state.exit) {
         killGroupLeftovers(child);
@@ -353,7 +356,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
         throw new ExpoMetroError(`Metro did not answer on port ${port} in time.`, "timeout", logs.slice(-40));
       }
       open = await readExpoOpenInfo(port, platform, fetchImpl);
-      if (!open) await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+      if (!open) {
+        await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+        pollDelayMs = Math.min(READY_POLL_MS, pollDelayMs + READY_POLL_STEP_MS);
+      }
     }
     if (!open || input.signal?.aborted) {
       await stopChild(child);

@@ -60,6 +60,10 @@ export type PhysicalAppleDevice = {
   readinessMessage: string | null;
 };
 
+/** What to tell the person when the Mac can see a paired iPhone but has no USB or Wi-Fi link to it. */
+export const PHYSICAL_DEVICE_UNKNOWN_CONNECTION_HINT =
+  "Unlock your iPhone, connect it with a USB cable, or join the same Wi-Fi as this Mac.";
+
 export type PhysicalDeviceErrorCode =
   | "unsupported_platform"
   | "devicectl_unavailable"
@@ -98,6 +102,8 @@ export type PhysicalDeviceDiscoveryResult = {
   reason?: string;
   devices: PhysicalAppleDevice[];
   preferredUdid: string | null;
+  /** `summarizePhysicalDeliveryReadiness` of this result, for callers that only need the verdict. */
+  delivery?: PhysicalDeliveryReadiness;
 };
 
 export type PhysicalDeviceRunResult = {
@@ -491,8 +497,12 @@ export function parseDevicectlListJson(raw: unknown): PhysicalAppleDevice[] {
         readinessMessage = "Paired over Wi-Fi but currently unreachable (check Wi-Fi isolation, VPN, or Tailscale, or connect via USB).";
       } else {
         readiness = "disconnected";
-        readinessMessage = "iPhone is paired but not currently reachable.";
+        readinessMessage = `iPhone is paired but not reachable right now. ${PHYSICAL_DEVICE_UNKNOWN_CONNECTION_HINT}`;
       }
+    } else if (connectionType === "unknown") {
+      // No USB or Wi-Fi link: not ready, whatever else devicectl says.
+      readiness = "disconnected";
+      readinessMessage = `iPhone is paired but not reachable right now. ${PHYSICAL_DEVICE_UNKNOWN_CONNECTION_HINT}`;
     } else if (ddiServicesAvailable === false) {
       readiness = "ddi_unavailable";
       readinessMessage = osVersion
@@ -519,6 +529,50 @@ export function parseDevicectlListJson(raw: unknown): PhysicalAppleDevice[] {
   }
 
   return devices;
+}
+
+/**
+ * One answer to "can this Mac put an app on an iPhone right now?", from a
+ * discovery result. `discoverPhysicalDevices` returns it as `delivery`, so
+ * `apple devices --physical` and anything that reads a discovery (the
+ * planner, in its own lane) share one verdict about this Mac.
+ */
+export type PhysicalDeliveryReadiness = {
+  /** `ready`: at least one phone can take a build now. `needs_attention`: phones are paired, none ready. */
+  state: "ready" | "needs_attention" | "no_devices" | "unsupported";
+  readyDevices: Array<Pick<PhysicalAppleDevice, "udid" | "name" | "connectionType" | "osVersion">>;
+  blockedDevices: Array<Pick<PhysicalAppleDevice, "udid" | "name" | "connectionType" | "readiness"> & { message: string }>;
+  /** The one next step for the person, in plain words; null when ready. */
+  hint: string | null;
+};
+
+export function summarizePhysicalDeliveryReadiness(discovery: PhysicalDeviceDiscoveryResult): PhysicalDeliveryReadiness {
+  if (!discovery.supported) {
+    return { state: "unsupported", readyDevices: [], blockedDevices: [], hint: discovery.reason ?? "This computer cannot install on an iPhone." };
+  }
+  // Discovery already marks a phone with no USB or Wi-Fi link as not ready.
+  const readyDevices = discovery.devices
+    .filter((device) => device.readiness === "ready")
+    .map(({ udid, name, connectionType, osVersion }) => ({ udid, name, connectionType, osVersion }));
+  const blockedDevices = discovery.devices
+    .filter((device) => device.readiness !== "ready")
+    .map(({ udid, name, connectionType, readiness, readinessMessage }) => ({
+      udid,
+      name,
+      connectionType,
+      readiness,
+      message: readinessMessage ?? PHYSICAL_DEVICE_UNKNOWN_CONNECTION_HINT,
+    }));
+  if (readyDevices.length > 0) return { state: "ready", readyDevices, blockedDevices, hint: null };
+  if (blockedDevices.length > 0) {
+    return { state: "needs_attention", readyDevices, blockedDevices, hint: `${blockedDevices[0]!.name}: ${blockedDevices[0]!.message}` };
+  }
+  return {
+    state: "no_devices",
+    readyDevices,
+    blockedDevices,
+    hint: discovery.reason ?? "No iPhone is paired with this Mac. Connect it with a USB cable once and tap Trust This Computer.",
+  };
 }
 
 /**
@@ -650,6 +704,13 @@ async function runDevicectlJson(
  */
 export async function discoverPhysicalDevices(
   options: PhysicalDeviceServiceOptions = {},
+): Promise<PhysicalDeviceDiscoveryResult> {
+  const result = await discoverPhysicalDevicesRaw(options);
+  return { ...result, delivery: summarizePhysicalDeliveryReadiness(result) };
+}
+
+async function discoverPhysicalDevicesRaw(
+  options: PhysicalDeviceServiceOptions,
 ): Promise<PhysicalDeviceDiscoveryResult> {
   const platform = options.platform ?? process.platform;
   const preferred = await loadPreferredPhysicalDevice(options);
@@ -812,6 +873,7 @@ export type RunOnPhysicalDeviceInput = {
   teamId?: string | null;
   /** Install only, do not launch. */
   installOnly?: boolean;
+  rememberDevice?: boolean;
 };
 
 /**
@@ -948,7 +1010,7 @@ export async function runOnPhysicalDevice(
   }
 
   // Persist preferred physical iPhone only after readiness checks pass.
-  if (selection.shouldSavePreference) {
+  if (selection.shouldSavePreference && input.rememberDevice !== false) {
     await savePreferredPhysicalDevice(
       { udid: device.udid, coreDeviceId: device.coreDeviceId, name: device.name },
       options,

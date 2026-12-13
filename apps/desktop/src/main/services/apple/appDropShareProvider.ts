@@ -4,6 +4,19 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { markExpected } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
+import {
+  latestBundleKeyOf,
+  newerRecord,
+  persistManageKey,
+  readEveryScoped,
+  readScopedEnvelope,
+  rewriteWithout,
+  scopeKeysOf,
+  type ManageKeyStorage,
+  type VaultReadResult,
+} from "./appDropVault";
+
+export { buildAppDropScopeKeys, buildAppDropVaultKey, resolveAppDropProjectIdentity } from "./appDropVault";
 
 /**
  * Native AppDrop (`github.com/expo/appdrop`, `appdrop@0.12.0` protocol) share
@@ -56,6 +69,14 @@ export type ShareIpaInput = {
   allowedRoot?: string | null;
   /** Logical vault scope key (e.g. `<projectHash>:<laneOrBranch>`) for link reuse. */
   vaultScopeKey?: string | null;
+  /** Older keys for the same scope, read when `vaultScopeKey` has nothing; a save moves them to `vaultScopeKey`. */
+  legacyVaultScopeKeys?: readonly string[] | null;
+  /**
+   * Called right before anything is sent to AppDrop; throwing stops the share
+   * with nothing uploaded (the lane was archived or the account switched
+   * while the build ran).
+   */
+  beforeUpload?: () => void;
   /** Optional build label (typically git branch name, truncated to 60 chars). */
   label?: string | null;
   /** Force creating a brand-new share link instead of updating the saved one. */
@@ -85,8 +106,8 @@ export type ShareIpaResult = {
   iphoneSetupSteps: string[];
   entitlementWarnings: EntitlementWarning[];
   vaultSaveWarning?: string | null;
-  /** Populated ONLY when vault storage is unavailable or refused the write so the caller can recover the link. */
-  recoveryManageUrl?: string | null;
+  /** Where the link's management key was saved; null when it could not be saved. The key itself is never returned. */
+  manageKeySavedIn?: "account-vault" | "this-computer" | null;
 };
 
 export type FetchCrashLogsInput = {
@@ -94,6 +115,7 @@ export type FetchCrashLogsInput = {
   linkOrId?: string | null;
   /** Vault scope key to resolve saved `{ dropId, manageKey }` when `linkOrId` is omitted. */
   vaultScopeKey?: string | null;
+  legacyVaultScopeKeys?: readonly string[] | null;
   manageKey?: string | null;
   /** Optional directory to save raw `.ips` files into. */
   outDir?: string | null;
@@ -121,11 +143,86 @@ export type ShareCrashLogsResult = {
   syncHint: string;
 };
 
+export type ShareDryRunInput = {
+  /** A prebuilt `.ipa` to inspect; without one only the project and the saved link are checked. */
+  ipaPath?: string | null;
+  manageKey?: string | null;
+  allowedRoot?: string | null;
+  projectRoot?: string | null;
+  vaultScopeKey?: string | null;
+  legacyVaultScopeKeys?: readonly string[] | null;
+  updateLink?: string | null;
+  forceNewLink?: boolean;
+};
+
+export type ShareDryRunResult = {
+  provider: string;
+  dryRun: true;
+  /**
+   * What a real share would do with the link: update the saved one (or
+   * `--update`'s), make a new one, or `unknown` when only the build can say
+   * (no `.ipa` yet, and links for apps are saved).
+   */
+  linkAction: "create" | "update" | "unknown";
+  /** Problems a real share would stop on, found without a build. */
+  blockers: string[];
+  existingShareUrl: string | null;
+  /** Saved links could not be read (a real share would stop and ask for --new). */
+  savedLinksUnreadable: boolean;
+  ipa: {
+    appName: string;
+    bundleId: string;
+    version: string;
+    shortVersion: string | null;
+    sizeBytes: number;
+    hasIcon: boolean;
+    strippedMacMetadataCount: number;
+  } | null;
+  entitlementWarnings: EntitlementWarning[];
+  transparentNotice: string;
+  iphoneSetupSteps: string[];
+};
+
+export type RevokeShareInput = {
+  linkOrId?: string | null;
+  vaultScopeKey?: string | null;
+  legacyVaultScopeKeys?: readonly string[] | null;
+  /** Every saved link of this scope, not only the latest. */
+  all?: boolean;
+  /** Drop DAEX's saved key even when AppDrop would not delete the link. */
+  forget?: boolean;
+  dryRun?: boolean;
+};
+
+export type RevokedShare = {
+  dropId: string;
+  shareUrl: string;
+  appName: string | null;
+  /** `deleted`: AppDrop removed it. `already-gone`: AppDrop no longer has it. `kept`: AppDrop refused, the link still works. */
+  remote: "deleted" | "already-gone" | "kept" | "would-delete" | "no-key";
+  httpStatus: number | null;
+  /** Why AppDrop was not reached (a network error), when it was not. */
+  reason?: string;
+  /** DAEX no longer holds this link's management key. */
+  forgotten: boolean;
+};
+
+export type RevokeShareResult = {
+  provider: string;
+  dryRun: boolean;
+  revoked: RevokedShare[];
+  note: string;
+};
+
 /** Pluggable share provider contract (AppDrop is the default `$0` provider). */
 export interface ShareProvider {
   readonly id: string;
   readonly name: string;
   share(input: ShareIpaInput): Promise<ShareIpaResult>;
+  /** `share --dry-run`: reads the `.ipa` and the saved link, sends nothing. */
+  dryRun?(input: ShareDryRunInput): Promise<ShareDryRunResult>;
+  /** `share revoke`: asks AppDrop to delete a link and drops DAEX's saved key for it. */
+  revoke?(input: RevokeShareInput): Promise<RevokeShareResult>;
   fetchCrashLogs?(input: FetchCrashLogsInput): Promise<ShareCrashLogsResult>;
 }
 
@@ -149,6 +246,12 @@ export type AppDropProviderOptions = {
   origin?: string;
   fetchImpl?: typeof fetch;
   vault?: AppDropVaultStore | null;
+  /**
+   * This computer's encrypted credential store: where a manage key goes when
+   * the account vault is missing or refuses it, instead of handing the key
+   * back in the result (where it would land in an agent's transcript).
+   */
+  deviceVault?: AppDropVaultStore | null;
   now?: () => number;
   /** Override chunking thresholds for fast contract tests. */
   singlePutMaxBytes?: number;
@@ -348,7 +451,24 @@ export function stripMacMetadataFromZip(
   buffer: Buffer,
   maxOutputBytes = APPDROP_HARD_MAX_BYTES,
 ): { buffer: Buffer; removed: string[] } {
-  const entries = listZipEntries(buffer);
+  const plan = planMacMetadataStrip(buffer, maxOutputBytes);
+  return { buffer: plan.parts ? Buffer.concat(plan.parts) : buffer, removed: plan.removed };
+}
+
+/**
+ * The sanitized archive as zero-copy pieces: kept entry data stays a view of
+ * `buffer`, only the rewritten headers and central directory are new. `parts`
+ * is null when nothing needs stripping (the archive is `buffer` itself), so a
+ * 500 MB `.ipa` is never copied a second time. `kept` are `buffer`'s own
+ * entries minus the Mac metadata, for reading the plist and entitlements
+ * without parsing the directory again.
+ */
+export function planMacMetadataStrip(
+  buffer: Buffer,
+  maxOutputBytes = APPDROP_HARD_MAX_BYTES,
+  parsedEntries?: ZipEntry[],
+): { parts: Buffer[] | null; length: number; removed: string[]; kept: ZipEntry[] } {
+  const entries = parsedEntries ?? listZipEntries(buffer);
   const removed = entries.filter((e) => isMacMetadataEntry(e.name)).map((e) => e.name);
   const kept = entries.filter((e) => !isMacMetadataEntry(e.name));
 
@@ -392,7 +512,7 @@ export function stripMacMetadataFromZip(
     }
   }
 
-  if (removed.length === 0) return { buffer, removed };
+  if (removed.length === 0) return { parts: null, length: buffer.length, removed, kept };
 
   const parts: Buffer[] = [];
   const centrals: Buffer[] = [];
@@ -445,7 +565,38 @@ export function stripMacMetadataFromZip(
   end.writeUInt16LE(kept.length, 10);
   end.writeUInt32LE(directory.length, 12);
   end.writeUInt32LE(offset, 16);
-  return { buffer: Buffer.concat([...parts, directory, end]), removed };
+  parts.push(directory, end);
+  return { parts, length: offset + directory.length + end.length, removed, kept };
+}
+
+/** Random access over an archive held as pieces; a range inside one piece is a view, never a copy. */
+type ArchiveBytes = { length: number; slice(start: number, end: number): Buffer };
+
+function archiveFromParts(parts: Buffer[]): ArchiveBytes {
+  const starts: number[] = [];
+  let length = 0;
+  for (const part of parts) {
+    starts.push(length);
+    length += part.length;
+  }
+  return {
+    length,
+    slice(start, end) {
+      const from = Math.max(0, start);
+      const to = Math.min(length, end);
+      if (to <= from) return Buffer.alloc(0);
+      const pieces: Buffer[] = [];
+      for (let index = 0; index < parts.length; index += 1) {
+        const partStart = starts[index]!;
+        const part = parts[index]!;
+        const partEnd = partStart + part.length;
+        if (partEnd <= from) continue;
+        if (partStart >= to) break;
+        pieces.push(part.subarray(Math.max(0, from - partStart), Math.min(part.length, to - partStart)));
+      }
+      return pieces.length === 1 ? pieces[0]! : Buffer.concat(pieces, to - from);
+    },
+  };
 }
 
 // ---- Pure Node binary & XML plist parser ----
@@ -856,8 +1007,12 @@ export type IpaSummary = {
   entries: ZipEntry[];
 };
 
-export function summarizeIpaBuffer(buffer: Buffer, maxIconBytes = APPDROP_MAX_ICON_BYTES): IpaSummary {
-  const entries = listZipEntries(buffer);
+export function summarizeIpaBuffer(
+  buffer: Buffer,
+  maxIconBytes = APPDROP_MAX_ICON_BYTES,
+  parsedEntries?: ZipEntry[],
+): IpaSummary {
+  const entries = parsedEntries ?? listZipEntries(buffer);
   const plistEntry = entries.find((entry) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(entry.name));
   if (!plistEntry) {
     throw new AppDropShareError("This doesn't look like an iOS .ipa: no Payload/<App>.app/Info.plist found.", "invalid_ipa");
@@ -911,7 +1066,7 @@ export function summarizeIpaBuffer(buffer: Buffer, maxIconBytes = APPDROP_MAX_IC
 
 // ---- Entitlement & IAP dependency scanner (free Apple ID warnings) ----
 
-const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { title: string; detail: string }> = {
+export const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { title: string; detail: string }> = {
   push: {
     title: "Push notifications",
     detail: "Apple Push Notification Service (aps-environment) is not available on free Apple ID signing — push notifications will not register or arrive on AppDrop installs.",
@@ -978,18 +1133,20 @@ async function collectProjectEntitlementFiles(projectRoot: string, maxDepth = 4)
     } catch {
       return;
     }
+    const subdirs: string[] = [];
     for (const entry of entries) {
       if (skip.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(full, depth + 1);
+        subdirs.push(full);
       } else if (entry.isFile() && entry.name.endsWith(".entitlements")) {
         results.push(full);
       }
     }
+    await Promise.all(subdirs.map((sub) => walk(sub, depth + 1)));
   };
   await walk(projectRoot, 0);
-  return results;
+  return results.sort();
 }
 
 /**
@@ -1029,13 +1186,19 @@ export async function scanEntitlementWarnings(args: {
   // 2. Scan project files (`.entitlements`, `package.json`, `app.json`)
   if (args.projectRoot) {
     const root = path.resolve(args.projectRoot);
-    const entitlementFiles = await collectProjectEntitlementFiles(root);
-    for (const file of entitlementFiles) {
-      const text = await readRegularFileUtf8Bounded(file, 256 * 1024);
+    // The walk and the two manifest reads are independent: run them together,
+    // then read every entitlements file at once.
+    const [entitlementFiles, pkgRaw, appJsonRaw] = await Promise.all([
+      collectProjectEntitlementFiles(root),
+      readRegularFileUtf8Bounded(path.join(root, "package.json"), 1024 * 1024),
+      readRegularFileUtf8Bounded(path.join(root, "app.json"), 512 * 1024),
+    ]);
+    const entitlementTexts = await Promise.all(entitlementFiles.map((file) => readRegularFileUtf8Bounded(file, 256 * 1024)));
+    entitlementFiles.forEach((file, index) => {
+      const text = entitlementTexts[index];
       if (text) scanEntitlementText(evidence, text, path.relative(root, file));
-    }
+    });
 
-    const pkgRaw = await readRegularFileUtf8Bounded(path.join(root, "package.json"), 1024 * 1024);
     if (pkgRaw) {
       try {
         const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
@@ -1059,7 +1222,6 @@ export async function scanEntitlementWarnings(args: {
       }
     }
 
-    const appJsonRaw = await readRegularFileUtf8Bounded(path.join(root, "app.json"), 512 * 1024);
     if (appJsonRaw) {
       scanEntitlementText(evidence, appJsonRaw, "app.json");
       if (/"usesIcloudStorage"\s*:\s*true/i.test(appJsonRaw)) {
@@ -1089,121 +1251,11 @@ export async function scanEntitlementWarnings(args: {
 export function parseAppDropLink(linkOrId: string): { id: string; key: string | null } {
   const match = /(?:^|\/d\/)([a-z0-9]{6,32})(?:\/manage)?\/?(?:#([A-Za-z0-9_-]+))?$/i.exec(linkOrId.trim());
   if (!match) {
-    throw new AppDropShareError(`"${linkOrId}" is not a valid AppDrop share link or drop ID.`, "api_error");
+    // The text after `#` is a manage key: never echoed.
+    const shown = linkOrId.trim().replace(/#.*$/s, "#…").slice(0, 120);
+    throw new AppDropShareError(`"${shown}" is not a valid AppDrop share link or drop ID.`, "api_error");
   }
   return { id: match[1]!, key: match[2] ?? null };
-}
-
-export function buildAppDropVaultKey(projectRoot: string, laneOrBranch?: string | null, bundleId?: string | null): string {
-  const resolved = path.resolve(projectRoot);
-  // Preserve path case on case-sensitive POSIX filesystems (Linux); normalize on Windows.
-  const normalizedRoot = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  const projectHash = createHash("sha256").update(normalizedRoot).digest("hex").slice(0, 16);
-  const rawScope = laneOrBranch?.trim() || "default";
-  const scopeHash = createHash("sha256").update(rawScope).digest("hex").slice(0, 16);
-  const bundleSuffix = bundleId?.trim()
-    ? `:${createHash("sha256").update(bundleId.trim()).digest("hex").slice(0, 12)}`
-    : "";
-  return `appdrop:${projectHash}:${scopeHash}${bundleSuffix}`;
-}
-
-const MAX_VAULT_BUNDLE_RECORDS = 20;
-
-type SavedAppDropVaultEnvelope = {
-  version: 2;
-  latestBundleId: string;
-  records: Record<string, SavedAppDropVaultRecord>;
-};
-
-function normalizeVaultRecord(raw: unknown): SavedAppDropVaultRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const parsed = raw as Partial<SavedAppDropVaultRecord>;
-  if (typeof parsed.dropId !== "string" || typeof parsed.manageKey !== "string" || typeof parsed.shareUrl !== "string") {
-    return null;
-  }
-  return {
-    dropId: parsed.dropId,
-    manageKey: parsed.manageKey,
-    shareUrl: parsed.shareUrl,
-    bundleId: typeof parsed.bundleId === "string" ? parsed.bundleId : "",
-    appName: typeof parsed.appName === "string" ? parsed.appName : "App",
-    revision: typeof parsed.revision === "number" ? parsed.revision : 1,
-    updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
-  };
-}
-
-type VaultReadResult =
-  | { status: "ok"; envelope: SavedAppDropVaultEnvelope }
-  | { status: "empty" }
-  | { status: "error"; detail: string };
-
-async function readVaultEnvelope(
-  vault: AppDropVaultStore | null | undefined,
-  key: string | null | undefined,
-): Promise<VaultReadResult> {
-  if (!vault || !key) return { status: "empty" };
-  let raw: string | null;
-  try {
-    raw = await vault.get(key);
-  } catch (error) {
-    return { status: "error", detail: error instanceof Error ? error.message : String(error) };
-  }
-  if (!raw) return { status: "empty" };
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    // Never include the V8 JSON.parse error message, which can echo fragments of raw vault secrets.
-    return { status: "error", detail: "Corrupt AppDrop vault record (invalid JSON)." };
-  }
-  if (parsed && parsed.version === 2 && parsed.records && typeof parsed.records === "object" && !Array.isArray(parsed.records)) {
-    const rawEntries = Object.entries(parsed.records as Record<string, unknown>);
-    const records: Record<string, SavedAppDropVaultRecord> = {};
-    for (const [bundleKey, entry] of rawEntries) {
-      const rec = normalizeVaultRecord(entry);
-      if (rec) records[bundleKey] = rec;
-    }
-    const latestBundleId = typeof parsed.latestBundleId === "string" && records[parsed.latestBundleId]
-      ? parsed.latestBundleId
-      : Object.keys(records)[0] ?? "";
-    if (Object.keys(records).length === 0) {
-      return rawEntries.length > 0
-        ? { status: "error", detail: "Corrupt AppDrop vault records." }
-        : { status: "empty" };
-    }
-    return { status: "ok", envelope: { version: 2, latestBundleId, records } };
-  }
-  const legacy = normalizeVaultRecord(parsed);
-  if (legacy) {
-    const bundleKey = legacy.bundleId || "__default__";
-    return {
-      status: "ok",
-      envelope: {
-        version: 2,
-        latestBundleId: bundleKey,
-        records: { [bundleKey]: legacy },
-      },
-    };
-  }
-  return { status: "error", detail: "Unrecognized AppDrop vault record format." };
-}
-
-function mergeVaultEnvelope(
-  existing: SavedAppDropVaultEnvelope | null,
-  record: SavedAppDropVaultRecord,
-): { ok: true; envelope: SavedAppDropVaultEnvelope } | { ok: false; capacityReached: true } {
-  const bundleKey = record.bundleId || "__default__";
-  const existingRecords = existing?.records ?? {};
-  // Never silently evict another bundle's saved manageKey when capacity is reached;
-  // leave existing records untouched and let the caller return a recoveryManageUrl.
-  if (!(bundleKey in existingRecords) && Object.keys(existingRecords).length >= MAX_VAULT_BUNDLE_RECORDS) {
-    return { ok: false, capacityReached: true };
-  }
-  const nextRecords: Record<string, SavedAppDropVaultRecord> = {
-    ...existingRecords,
-    [bundleKey]: record,
-  };
-  return { ok: true, envelope: { version: 2, latestBundleId: bundleKey, records: nextRecords } };
 }
 
 async function assertCanonicalWithinAllowedRoot(
@@ -1368,19 +1420,23 @@ async function uploadIpaBytes(args: {
   origin: string;
   dropId: string;
   uploadToken: string;
-  buffer: Buffer;
+  archive: ArchiveBytes;
+  /** Throws to stop before the next PUT (lane archived, account switched). */
+  beforeEachRequest?: () => void;
   fetchImpl: typeof fetch;
   singlePutMaxBytes: number;
   chunkBytes: number;
 }): Promise<{ name?: string; size?: number; hasIcon?: boolean }> {
-  const { origin, dropId, uploadToken, buffer, fetchImpl, singlePutMaxBytes, chunkBytes } = args;
+  const { origin, dropId, uploadToken, archive, fetchImpl, singlePutMaxBytes, chunkBytes } = args;
   const baseUrl = `${origin}/api/drops/${encodeURIComponent(dropId)}/ipa`;
   const headers: Record<string, string> = {
     authorization: `Bearer ${uploadToken}`,
     "content-type": "application/octet-stream",
   };
 
-  if (buffer.length <= singlePutMaxBytes) {
+  if (archive.length <= singlePutMaxBytes) {
+    args.beforeEachRequest?.();
+    const buffer = archive.slice(0, archive.length);
     const response = await fetchImpl(baseUrl, {
       method: "PUT",
       headers,
@@ -1391,10 +1447,11 @@ async function uploadIpaBytes(args: {
     return (await response.json().catch(() => ({}))) as { name?: string; size?: number; hasIcon?: boolean };
   }
 
-  const parts = Math.ceil(buffer.length / chunkBytes);
+  const parts = Math.ceil(archive.length / chunkBytes);
   for (let part = 1; part <= parts; part += 1) {
-    const slice = buffer.subarray((part - 1) * chunkBytes, Math.min(buffer.length, part * chunkBytes));
-    const response = await fetchImpl(`${baseUrl}?part=${part}&parts=${parts}&size=${buffer.length}`, {
+    args.beforeEachRequest?.();
+    const slice = archive.slice((part - 1) * chunkBytes, Math.min(archive.length, part * chunkBytes));
+    const response = await fetchImpl(`${baseUrl}?part=${part}&parts=${parts}&size=${archive.length}`, {
       method: "PUT",
       headers,
       body: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength) as unknown as BodyInit,
@@ -1410,13 +1467,158 @@ async function uploadIpaBytes(args: {
   return {};
 }
 
+
+type ReadIpaResult = {
+  archive: ArchiveBytes;
+  summary: IpaSummary;
+  entitlementWarnings: EntitlementWarning[];
+  strippedMacMetadataCount: number;
+};
+
+/**
+ * Reads, sanitizes and summarizes an `.ipa` once: one read, one central
+ * directory parse, and the sanitized archive as views over the read bytes
+ * (no second 500 MB copy). Shared by a real share and `share --dry-run`.
+ */
+async function readIpaForShare(
+  canonicalIpaPath: string,
+  displayPath: string,
+  projectRoot: string | null | undefined,
+  limits: { hardMaxBytes: number; maxIconBytes: number },
+): Promise<ReadIpaResult> {
+  const { hardMaxBytes, maxIconBytes } = limits;
+  const ipaPath = displayPath; // Named in errors; the canonical path is what is opened.
+  const openFlags = fs.constants.O_RDONLY
+    | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0)
+    | (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
+  let rawBuffer: Buffer;
+  const handle = await fs.promises.open(canonicalIpaPath, openFlags).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") {
+      throw new AppDropShareError(`Cannot find .ipa file at ${ipaPath}.`, "file_not_found");
+    }
+    if (error.code === "ELOOP") {
+      throw new AppDropShareError("Refusing to follow symlink while reading .ipa archive.", "invalid_ipa");
+    }
+    if (error.code === "ENXIO" || error.code === "EAGAIN" || error.code === "EWOULDBLOCK") {
+      throw new AppDropShareError(`${ipaPath} is not a regular file.`, "invalid_ipa");
+    }
+    throw error;
+  });
+  try {
+    const fileStat = await handle.stat();
+    if (!fileStat.isFile()) {
+      throw new AppDropShareError(`${ipaPath} is not a file.`, "invalid_ipa");
+    }
+    if (fileStat.size > hardMaxBytes) {
+      const mb = (fileStat.size / (1024 * 1024)).toFixed(1);
+      const limitMb = Math.round(hardMaxBytes / (1024 * 1024));
+      throw new AppDropShareError(
+        `${path.basename(ipaPath)} is ${mb} MB, which exceeds AppDrop's ${limitMb} MB hard limit.`,
+        "ipa_too_large",
+      );
+    }
+    rawBuffer = await handle.readFile();
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const plan = planMacMetadataStrip(rawBuffer, hardMaxBytes);
+  const archive = plan.parts ? archiveFromParts(plan.parts) : archiveFromParts([rawBuffer]);
+  if (archive.length > hardMaxBytes) {
+    throw new AppDropShareError("The sanitized .ipa exceeds AppDrop's 500 MB hard limit.", "ipa_too_large");
+  }
+  // The kept entries index the read bytes directly: the plist, icon and
+  // entitlements are read from there, with no re-parse of the rebuilt archive.
+  const summary = summarizeIpaBuffer(rawBuffer, maxIconBytes, plan.kept);
+  const entitlementWarnings = await scanEntitlementWarnings({
+    ipaBuffer: rawBuffer,
+    ipaEntries: plan.kept,
+    projectRoot,
+  });
+  return { archive, summary, entitlementWarnings, strippedMacMetadataCount: plan.removed.length };
+}
+
+/** Which link a share would update, decided the same way for a real share and `--dry-run`. */
+type ExistingLink = {
+  dropId: string | null;
+  manageKey: string | null;
+  shareUrl: string | null;
+  /** `unknown`: no bundle id yet (no `.ipa`) and links are saved, so only the build can say. */
+  linkAction: "create" | "update" | "unknown";
+  /** What would stop a real share before anything is sent. */
+  blocker: { message: string; code: "api_error" | "missing_manage_key" } | null;
+};
+
+function resolveExistingLink(input: {
+  vaultRead: VaultReadResult;
+  updateLink?: string | null;
+  manageKey?: string | null;
+  forceNewLink?: boolean;
+  /** The app's bundle id; null before a build. */
+  bundleId: string | null;
+  origin: string;
+}): ExistingLink {
+  const result: ExistingLink = { dropId: null, manageKey: input.manageKey?.trim() || null, shareUrl: null, linkAction: "create", blocker: null };
+  if (input.forceNewLink) return result;
+  const explicit = Boolean(input.updateLink?.trim());
+  // An explicit link is parsed BEFORE the vault matters, so a self-contained
+  // manage URL (`…/d/<id>/manage#<key>`) still works during a vault outage.
+  if (explicit) {
+    const parsed = parseAppDropLink(input.updateLink!);
+    result.dropId = parsed.id;
+    result.manageKey = result.manageKey ?? parsed.key;
+    result.shareUrl = `${input.origin}/d/${parsed.id}`;
+  }
+  if (input.vaultRead.status === "error" && !(explicit && result.manageKey)) {
+    result.linkAction = explicit ? "update" : "create";
+    result.blocker = {
+      code: "api_error",
+      message: `Could not read saved AppDrop links from the vault (${input.vaultRead.detail}). Retry once the vault is available, or pass --new-link to create a fresh share link.`,
+    };
+    return result;
+  }
+  const records = input.vaultRead.status === "ok" ? input.vaultRead.envelope.records : {};
+  if (!explicit) {
+    if (input.bundleId === null) {
+      if (Object.keys(records).length > 0) {
+        result.linkAction = "unknown";
+        result.shareUrl = records[latestBundleKeyOf(records)]?.shareUrl ?? null;
+      }
+      return result;
+    }
+    const match = records[input.bundleId]
+      ?? Object.values(records).find((rec) => !rec.bundleId || rec.bundleId === input.bundleId)
+      ?? null;
+    if (match) {
+      result.dropId = match.dropId;
+      result.manageKey = result.manageKey ?? match.manageKey;
+      result.shareUrl = match.shareUrl;
+    }
+  } else if (!result.manageKey) {
+    const match = Object.values(records).find((rec) => rec.dropId === result.dropId) ?? null;
+    if (match) {
+      result.manageKey = match.manageKey;
+      result.shareUrl = match.shareUrl;
+    }
+  }
+  if (explicit && (!result.dropId || !result.manageKey)) {
+    result.blocker = {
+      code: "missing_manage_key",
+      message: "Updating an explicit AppDrop link requires its manage key (--key or #manageKey in the manage URL). Pass --new-link to create a fresh share link instead.",
+    };
+  }
+  result.linkAction = result.dropId ? "update" : "create";
+  return result;
+}
+
 /**
  * Creates a native AppDrop `ShareProvider` speaking `appdrop@0.12.0` directly.
  */
-export function createAppDropShareProvider(options: AppDropProviderOptions = {}): ShareProvider {
+export function createAppDropShareProvider(options: AppDropProviderOptions = {}): Required<ShareProvider> {
   const origin = (options.origin ?? APPDROP_DEFAULT_ORIGIN).replace(/\/+$/, "");
   const fetchImpl = options.fetchImpl ?? fetch;
   const vault = options.vault ?? null;
+  const deviceVault = options.deviceVault ?? null;
+  const stores = { vault, deviceVault };
   const now = options.now ?? Date.now;
   const singlePutMaxBytes = options.singlePutMaxBytes ?? APPDROP_SINGLE_PUT_MAX_BYTES;
   const chunkBytes = options.chunkBytes ?? APPDROP_CHUNK_BYTES;
@@ -1442,51 +1644,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           throw error;
         });
 
-        const openFlags = fs.constants.O_RDONLY
-          | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0)
-          | (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
-        let rawBuffer: Buffer;
-        const handle = await fs.promises.open(canonicalIpaPath, openFlags).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") {
-            throw new AppDropShareError(`Cannot find .ipa file at ${ipaPath}.`, "file_not_found");
-          }
-          if (error.code === "ELOOP") {
-            throw new AppDropShareError("Refusing to follow symlink while reading .ipa archive.", "invalid_ipa");
-          }
-          if (error.code === "ENXIO" || error.code === "EAGAIN" || error.code === "EWOULDBLOCK") {
-            throw new AppDropShareError(`${ipaPath} is not a regular file.`, "invalid_ipa");
-          }
-          throw error;
-        });
-        try {
-          const fileStat = await handle.stat();
-          if (!fileStat.isFile()) {
-            throw new AppDropShareError(`${ipaPath} is not a file.`, "invalid_ipa");
-          }
-          if (fileStat.size > hardMaxBytes) {
-            const mb = (fileStat.size / (1024 * 1024)).toFixed(1);
-            const limitMb = Math.round(hardMaxBytes / (1024 * 1024));
-            throw new AppDropShareError(
-              `${path.basename(ipaPath)} is ${mb} MB, which exceeds AppDrop's ${limitMb} MB hard limit.`,
-              "ipa_too_large",
-            );
-          }
-          rawBuffer = await handle.readFile();
-        } finally {
-          await handle.close().catch(() => undefined);
-        }
-        const cleaned = stripMacMetadataFromZip(rawBuffer, hardMaxBytes);
-        const buffer = cleaned.buffer;
-        if (buffer.length > hardMaxBytes) {
-          throw new AppDropShareError("The sanitized .ipa exceeds AppDrop's 500 MB hard limit.", "ipa_too_large");
-        }
-
-        const summary = summarizeIpaBuffer(buffer, maxIconBytes);
-        const entitlementWarnings = await scanEntitlementWarnings({
-          ipaBuffer: buffer,
-          ipaEntries: summary.entries,
-          projectRoot: input.projectRoot,
-        });
+        const read = await readIpaForShare(canonicalIpaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes });
+        const { archive, summary, entitlementWarnings } = read;
 
         const label = input.label?.trim() ? input.label.trim().slice(0, 60) : null;
         const metadataPayload = JSON.stringify({
@@ -1502,53 +1661,19 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         // Resolve existing drop + manageKey from explicit link or DAEX encrypted vault
         // (keyed per bundleId inside the lane scope so multi-app lanes never clobber keys).
         const explicitUpdateLink = !input.forceNewLink && Boolean(input.updateLink?.trim());
-        let existingDropId: string | null = null;
-        let existingManageKey: string | null = input.manageKey?.trim() || null;
-        let existingShareUrl: string | null = null;
-
-        // Parse explicit updateLink BEFORE checking vault availability so a self-contained
-        // manage URL (`https://appdrop.app/d/<id>/manage#<key>`) still works during vault outages.
-        if (!input.forceNewLink && input.updateLink?.trim()) {
-          const parsed = parseAppDropLink(input.updateLink);
-          existingDropId = parsed.id;
-          existingManageKey = existingManageKey ?? parsed.key;
-        }
-
-        const vaultRead = await readVaultEnvelope(vault, input.vaultScopeKey);
-        if (vaultRead.status === "error" && !input.forceNewLink && !(explicitUpdateLink && existingManageKey)) {
-          throw new AppDropShareError(
-            `Could not read saved AppDrop links from the vault (${vaultRead.detail}). Retry once the vault is available, or pass --new-link to create a fresh share link.`,
-            "api_error",
-          );
-        }
-        const vaultEnvelope = vaultRead.status === "ok" ? vaultRead.envelope : null;
-
-        if (!input.forceNewLink) {
-          if (!existingDropId && vaultEnvelope) {
-            const matchedByBundle =
-              vaultEnvelope.records[summary.bundleId]
-              ?? Object.values(vaultEnvelope.records).find((rec) => !rec.bundleId || rec.bundleId === summary.bundleId)
-              ?? null;
-            if (matchedByBundle) {
-              existingDropId = matchedByBundle.dropId;
-              existingManageKey = existingManageKey ?? matchedByBundle.manageKey;
-              existingShareUrl = matchedByBundle.shareUrl;
-            }
-          } else if (existingDropId && !existingManageKey && vaultEnvelope) {
-            const matchedByDropId = Object.values(vaultEnvelope.records).find((rec) => rec.dropId === existingDropId) ?? null;
-            if (matchedByDropId) {
-              existingManageKey = matchedByDropId.manageKey;
-              existingShareUrl = matchedByDropId.shareUrl;
-            }
-          }
-        }
-
-        if (explicitUpdateLink && (!existingDropId || !existingManageKey)) {
-          throw new AppDropShareError(
-            "Updating an explicit AppDrop link requires its manage key (--key or #manageKey in the manage URL). Pass --new-link to create a fresh share link instead.",
-            "missing_manage_key",
-          );
-        }
+        const vaultRead = await readScopedEnvelope(stores, input.vaultScopeKey, input.legacyVaultScopeKeys ?? []);
+        const link = resolveExistingLink({
+          vaultRead,
+          updateLink: input.updateLink,
+          manageKey: input.manageKey,
+          forceNewLink: input.forceNewLink,
+          bundleId: summary.bundleId,
+          origin,
+        });
+        if (link.blocker) throw new AppDropShareError(link.blocker.message, link.blocker.code);
+        let existingDropId = link.dropId;
+        const existingManageKey = link.manageKey;
+        const existingShareUrl = link.dropId ? link.shareUrl : null;
 
         let dropId: string;
         let shareUrl: string;
@@ -1556,6 +1681,9 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         let uploadToken: string;
         let revision = 1;
         let updatedExisting = false;
+
+        // Last check before anything leaves this computer.
+        input.beforeUpload?.();
 
         if (existingDropId && existingManageKey) {
           const started = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(existingDropId)}/versions`, {
@@ -1602,6 +1730,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         }
 
         if (!updatedExisting) {
+          // Checked again before each request that publishes: the first request may have waited.
+          input.beforeUpload?.();
           const created = await fetchImpl(`${origin}/api/drops`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -1625,26 +1755,37 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           revision = 1;
         }
 
-        const uploaded = await uploadIpaBytes({
-          origin,
-          dropId,
-          uploadToken,
-          buffer,
-          fetchImpl,
-          singlePutMaxBytes,
-          chunkBytes,
-        });
+        let uploaded: Awaited<ReturnType<typeof uploadIpaBytes>>;
+        try {
+          uploaded = await uploadIpaBytes({
+            origin,
+            dropId,
+            uploadToken,
+            archive,
+            beforeEachRequest: input.beforeUpload,
+            fetchImpl,
+            singlePutMaxBytes,
+            chunkBytes,
+          });
+        } catch (error) {
+          // A link this call just made, stopped before its build was uploaded
+          // (lane archived, account switched, upload failed): delete it rather
+          // than leave a stranded drop whose key could not be saved.
+          if (!updatedExisting && manageKey) {
+            await fetchImpl(`${origin}/api/drops/${encodeURIComponent(dropId)}`, {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${manageKey}` },
+              signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
+            }).catch(() => undefined);
+          }
+          throw error;
+        }
 
         // Persist manageKey safely in DAEX's encrypted vault so future shares update the same link.
-        let vaultSaveWarning: string | null = null;
-        let recoveryManageUrl: string | null = null;
-        const makeRecoveryManageUrl = (): string | null =>
-          manageKey ? `${shareUrl.replace(/\/+$/, "")}/manage#${manageKey}` : null;
-        if (!vault && input.vaultScopeKey && manageKey) {
-          vaultSaveWarning = "AppDrop upload succeeded, but no DAEX account vault is connected (for example --no-sync), so the management key was not saved. Save recoveryManageUrl to update this share or fetch crashes later.";
-          recoveryManageUrl = makeRecoveryManageUrl();
-        } else if (vault && input.vaultScopeKey && manageKey) {
-          const record: SavedAppDropVaultRecord = {
+        // The key is never put in the result: an agent's output is kept in its transcript.
+        let storage: ManageKeyStorage = { savedIn: null, warning: null };
+        if (input.vaultScopeKey && manageKey) {
+          storage = await persistManageKey(stores, input.vaultScopeKey, input.legacyVaultScopeKeys ?? [], {
             dropId,
             manageKey,
             shareUrl,
@@ -1652,30 +1793,7 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
             appName: uploaded.name ?? summary.name,
             revision,
             updatedAt: new Date(now()).toISOString(),
-          };
-          try {
-            const latestRead = await readVaultEnvelope(vault, input.vaultScopeKey);
-            if (latestRead.status === "error") {
-              vaultSaveWarning = `AppDrop upload succeeded, but reading existing vault keys failed (${latestRead.detail}); skipped writing so other saved links are not overwritten. Save recoveryManageUrl to update this share later.`;
-              recoveryManageUrl = makeRecoveryManageUrl();
-            } else {
-              const merged = mergeVaultEnvelope(latestRead.status === "ok" ? latestRead.envelope : vaultEnvelope, record);
-              if (!merged.ok) {
-                vaultSaveWarning = `AppDrop upload succeeded, but this lane's vault already stores ${MAX_VAULT_BUNDLE_RECORDS} distinct bundle keys; skipped saving so existing keys are not evicted. Save recoveryManageUrl to update this share or fetch crashes later.`;
-                recoveryManageUrl = makeRecoveryManageUrl();
-              } else {
-                const persisted = await Promise.resolve(vault.set(input.vaultScopeKey, JSON.stringify(merged.envelope)));
-                if (persisted === false) {
-                  vaultSaveWarning = "AppDrop upload succeeded, but the vault refused to save the management key. Save recoveryManageUrl to update this share or fetch crashes later.";
-                  recoveryManageUrl = makeRecoveryManageUrl();
-                }
-              }
-            }
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            vaultSaveWarning = `AppDrop upload succeeded, but saving the management key to the vault failed (${detail}). Save recoveryManageUrl to update this share or fetch crashes later.`;
-            recoveryManageUrl = makeRecoveryManageUrl();
-          }
+          });
         }
 
         return {
@@ -1688,15 +1806,161 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           bundleId: summary.bundleId,
           version: summary.version,
           shortVersion: summary.shortVersion,
-          sizeBytes: uploaded.size ?? buffer.length,
+          sizeBytes: uploaded.size ?? archive.length,
           hasIcon: uploaded.hasIcon ?? Boolean(summary.icon),
-          strippedMacMetadataCount: cleaned.removed.length,
+          strippedMacMetadataCount: read.strippedMacMetadataCount,
           transparentNotice: APPDROP_TRANSPARENT_NOTICE,
           iphoneSetupSteps: [...APPDROP_IPHONE_SETUP_STEPS],
           entitlementWarnings,
-          ...(vaultSaveWarning ? { vaultSaveWarning } : {}),
-          ...(recoveryManageUrl ? { recoveryManageUrl } : {}),
+          ...(storage.warning ? { vaultSaveWarning: storage.warning } : {}),
+          ...(input.vaultScopeKey && manageKey ? { manageKeySavedIn: storage.savedIn } : {}),
         };
+      });
+    },
+
+    async dryRun(input: ShareDryRunInput): Promise<ShareDryRunResult> {
+      let read: ReadIpaResult | null = null;
+      if (input.ipaPath?.trim()) {
+        const ipaPath = path.resolve(input.ipaPath);
+        const canonical = await assertCanonicalWithinAllowedRoot(ipaPath, input.allowedRoot, "The .ipa file path")
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error instanceof AppDropShareError) throw error;
+            if (error.code === "ENOENT") throw new AppDropShareError(`Cannot find .ipa file at ${ipaPath}.`, "file_not_found");
+            throw error;
+          });
+        read = await readIpaForShare(canonical, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes });
+      }
+      const entitlementWarnings = read
+        ? read.entitlementWarnings
+        : await scanEntitlementWarnings({ projectRoot: input.projectRoot ?? null });
+      const vaultRead = input.forceNewLink
+        ? ({ status: "empty" } as const)
+        : await readScopedEnvelope(stores, input.vaultScopeKey, input.legacyVaultScopeKeys ?? []);
+      const link = resolveExistingLink({
+        vaultRead,
+        updateLink: input.updateLink,
+        manageKey: input.manageKey,
+        forceNewLink: input.forceNewLink,
+        bundleId: read ? read.summary.bundleId : null,
+        origin,
+      });
+      const savedLinksUnreadable = vaultRead.status === "error";
+      const linkAction = link.linkAction;
+      const blockers = link.blocker ? [link.blocker.message] : [];
+      return {
+        provider: "appdrop",
+        dryRun: true,
+        linkAction,
+        blockers,
+        existingShareUrl: link.shareUrl,
+        savedLinksUnreadable,
+        ipa: read
+          ? {
+            appName: read.summary.name,
+            bundleId: read.summary.bundleId,
+            version: read.summary.version,
+            shortVersion: read.summary.shortVersion,
+            sizeBytes: read.archive.length,
+            hasIcon: Boolean(read.summary.icon),
+            strippedMacMetadataCount: read.strippedMacMetadataCount,
+          }
+          : null,
+        entitlementWarnings,
+        transparentNotice: APPDROP_TRANSPARENT_NOTICE,
+        iphoneSetupSteps: [...APPDROP_IPHONE_SETUP_STEPS],
+      };
+    },
+
+    async revoke(input: RevokeShareInput): Promise<RevokeShareResult> {
+      return withScopeLock(input.vaultScopeKey, async () => {
+        const read = input.vaultScopeKey
+          ? await readEveryScoped(stores, scopeKeysOf(input.vaultScopeKey, input.legacyVaultScopeKeys ?? []))
+          : { status: "ok" as const, found: [] };
+        if (read.status === "error") {
+          throw new AppDropShareError(`Could not read saved AppDrop links (${read.detail}); nothing was revoked.`, "api_error");
+        }
+        const saved = read.found;
+        const allRecords = saved.flatMap((entry) => Object.values(entry.envelope.records));
+        const targets = new Map<string, { record: SavedAppDropVaultRecord | null; manageKey: string | null; shareUrl: string }>();
+        if (typeof input.linkOrId === "string" && !input.linkOrId.trim()) {
+          // A blank link is a mistake (an unset variable), never "the latest one".
+          throw new AppDropShareError("The AppDrop link to revoke is empty; nothing was revoked.", "api_error");
+        }
+        if (input.linkOrId?.trim()) {
+          const parsed = parseAppDropLink(input.linkOrId);
+          const match = allRecords.find((rec) => rec.dropId === parsed.id) ?? null;
+          targets.set(parsed.id, { record: match, manageKey: parsed.key ?? match?.manageKey ?? null, shareUrl: match?.shareUrl ?? `${origin}/d/${parsed.id}` });
+        } else {
+          // The latest is the most recently shared app across every store and key.
+          const newest = allRecords.reduce<SavedAppDropVaultRecord | undefined>((best, rec) => newerRecord(best, rec), undefined);
+          const chosen = input.all ? allRecords : newest ? [newest] : [];
+          for (const rec of chosen) targets.set(rec.dropId, { record: rec, manageKey: rec.manageKey, shareUrl: rec.shareUrl });
+        }
+        if (targets.size === 0) {
+          return {
+            provider: "appdrop",
+            dryRun: input.dryRun === true,
+            revoked: [],
+            note: "DAEX has no saved AppDrop link for this project and lane. Pass the link to revoke one shared from elsewhere.",
+          };
+        }
+        const revoked: RevokedShare[] = [];
+        for (const [dropId, target] of targets) {
+          const appName = target.record?.appName ?? null;
+          if (input.dryRun) {
+            revoked.push({ dropId, shareUrl: target.shareUrl, appName, remote: target.manageKey ? "would-delete" : "no-key", httpStatus: null, forgotten: false });
+            continue;
+          }
+          let remote: RevokedShare["remote"] = "no-key";
+          let httpStatus: number | null = null;
+          let reason: string | undefined;
+          if (target.manageKey) {
+            try {
+              const response = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(dropId)}`, {
+                method: "DELETE",
+                headers: { authorization: `Bearer ${target.manageKey}` },
+                signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
+              });
+              httpStatus = response.status;
+              remote = response.ok ? "deleted" : response.status === 404 || response.status === 410 ? "already-gone" : "kept";
+            } catch (error) {
+              remote = "kept";
+              reason = error instanceof Error ? error.message : String(error);
+            }
+          }
+          revoked.push({ dropId, shareUrl: target.shareUrl, appName, remote, httpStatus, ...(reason ? { reason } : {}), forgotten: false });
+        }
+        // Keys are dropped only for links AppDrop no longer serves (or with --forget),
+        // re-reading each place right before writing so a record saved meanwhile is kept,
+        // and reported forgotten only once every write was accepted.
+        // A dry run removes nothing, so it never reports a refused removal either.
+        const forgetIds = new Set(input.dryRun ? [] : revoked
+          .filter((item) => item.remote === "deleted" || item.remote === "already-gone" || input.forget === true)
+          .map((item) => item.dropId));
+        const failedIds = new Set<string>();
+        if (forgetIds.size > 0) {
+          for (const entry of saved) {
+            const dropping = Object.values(entry.envelope.records).filter((rec) => forgetIds.has(rec.dropId)).map((rec) => rec.dropId);
+            if (dropping.length === 0) continue;
+            const written = await rewriteWithout(entry.store, entry.key, (rec) => forgetIds.has(rec.dropId));
+            if (written === false) for (const id of dropping) failedIds.add(id);
+          }
+        }
+        for (const item of revoked) {
+          item.forgotten = forgetIds.has(item.dropId) && !failedIds.has(item.dropId) && allRecords.some((rec) => rec.dropId === item.dropId);
+        }
+        const kept = revoked.filter((item) => item.remote === "kept" || item.remote === "no-key");
+        const unsaved = failedIds.size > 0
+          ? " DAEX could not remove some saved keys (the store refused the write); run revoke again to finish."
+          : "";
+        const live = kept.length === 1 ? "this link; it still works for anyone who has it" : `${kept.length} links; they still work for anyone who has them`;
+        let note: string;
+        if (input.dryRun) note = "Dry run: nothing was sent to AppDrop and no saved key was removed.";
+        else if (kept.length === 0) note = "AppDrop no longer serves these links, and DAEX no longer holds their management keys.";
+        else if (input.forget) note = `AppDrop did not delete ${live}. DAEX dropped its saved keys anyway; delete the link on appdrop.app/account.`;
+        else note = `AppDrop did not delete ${live}. DAEX kept the saved keys so you can retry; pass --forget to drop them, or delete the link on appdrop.app/account.`;
+        note += unsaved;
+        return { provider: "appdrop", dryRun: input.dryRun === true, revoked, note };
       });
     },
 
@@ -1710,7 +1974,7 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         dropId = parsed.id;
         manageKey = manageKey ?? parsed.key;
       }
-      const vaultRead = await readVaultEnvelope(vault, input.vaultScopeKey);
+      const vaultRead = await readScopedEnvelope(stores, input.vaultScopeKey, input.legacyVaultScopeKeys ?? []);
       if (vaultRead.status === "error" && (!dropId || !manageKey)) {
         throw new AppDropShareError(
           `Could not read saved AppDrop management keys from the vault (${vaultRead.detail}).`,

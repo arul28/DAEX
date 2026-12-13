@@ -517,6 +517,7 @@ export function IntegrationConnectComposer({
 
         {card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">
+            {!canAppleIdHere && <p className="ade-asc-trust">Sign in with Apple ID on your computer, or use an existing key here.</p>}
             {methods.length > 1 ? (
               <div className="ade-icc-asc-bar">
                 <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>

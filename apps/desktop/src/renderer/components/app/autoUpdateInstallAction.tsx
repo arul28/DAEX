@@ -2,7 +2,7 @@ import { ArrowsClockwise } from "@phosphor-icons/react";
 import { useInRouterContext } from "react-router-dom";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
-import type { AutoUpdateSnapshot, UpdateInstallImpact } from "../../../shared/types";
+import type { AutoUpdateSnapshot, UpdateImpact, UpdateInstallImpact } from "../../../shared/types";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
@@ -14,6 +14,8 @@ import {
   runMachineUpdates,
 } from "../remoteTargets/machineUpdates";
 import {
+  counted,
+  hasNoActiveWork,
   MachineUpdateRow,
   PhonesLine,
   remoteMachineRowModel,
@@ -82,8 +84,75 @@ async function updateOtherMachinesFirst(
   });
 }
 
+/**
+ * Starts this computer's install. `unsavedWorkConfirmed` only when the person
+ * confirmed the dialog that says unsaved edits may be lost; without it the
+ * main process holds the apply for unsaved files and dictation.
+ */
+async function startInstall(
+  snapshot: AutoUpdateSnapshot,
+  options: { resumeChats: boolean; unsavedWorkConfirmed?: boolean },
+  onAccepted?: () => void,
+): Promise<boolean> {
+  const { resumeChats } = options;
+  onAccepted?.();
+  let started = false;
+  try {
+    started = await window.ade.updateQuitAndInstall({ resumeChats, unsavedWorkConfirmed: options.unsavedWorkConfirmed });
+  } catch {
+    // The main process logs updater failures.
+  }
+  captureUpdatePromptDecision(snapshot, started ? "accepted" : "deferred", { resumeChats });
+  return started;
+}
+
+/** An install that did not start for a reason other than unsaved work. */
+function showCouldNotUpdateToast(): void {
+  showToast({ tone: "warning", title: "Couldn't update", message: "Try again in a moment." });
+}
+
+/**
+ * The toast for unsaved files or dictation, which a reload and an unconfirmed
+ * apply wait for. False when neither is the case (or the read failed).
+ */
+async function showHeldForWorkToast(knownImpact?: UpdateImpact | null): Promise<boolean> {
+  const impact = knownImpact !== undefined
+    ? knownImpact
+    : await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
+  const unsaved = impact?.unsavedEditors ?? 0;
+  if (unsaved === 0 && !impact?.voiceDictationActive) return false;
+  showToast({
+    tone: "warning",
+    title: unsaved > 0 ? `Save ${counted(unsaved, "file", "files")} first` : "Stop dictation first",
+    message: unsaved > 0 ? "Updating now would discard unsaved edits." : "Updating now would cut dictation off.",
+  });
+  return true;
+}
+
+/**
+ * Renderer-only layer: one click, no dialog. The window reloads in place while
+ * chats, terminals and the background service keep running. A reload would
+ * discard unsaved edits and cut dictation off, so those say why it waits
+ * instead (the main process holds the reload for them too).
+ */
+async function runReloadFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
+  const impact = await Promise.resolve()
+    .then(() => window.ade.updateGetInstallImpact())
+    .catch(() => null);
+  if (await showHeldForWorkToast(impact)) {
+    captureUpdatePromptDecision(snapshot, "deferred");
+    return false;
+  }
+  const started = await startInstall(snapshot, { resumeChats: true }, onAccepted);
+  // Main refuses a reload it holds: say why, or at least that it did not run.
+  if (!started && !(await showHeldForWorkToast())) showCouldNotUpdateToast();
+  return started;
+}
+
 async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
   const action = updateRestartAction(snapshot);
+  if (action.via === "reload") return await runReloadFlow(snapshot, onAccepted);
+  const fastLayer = action.via === "apply";
   const [impact, machines, colorKey] = await Promise.all([
     Promise.resolve()
       .then(() => window.ade.updateGetInstallImpact())
@@ -94,6 +163,16 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
     readThisComputerColorKey(),
   ]);
   const { connectedPhones, ...local } = impact;
+  // A fast layer with nothing to interrupt here and no other machine to offer
+  // applies on the click: the dialog would only ask "are you sure?". Work
+  // that starts meanwhile is still covered: main holds the apply for unsaved
+  // files and dictation, and chats follow the continue setting.
+  const idle = hasNoActiveWork(local);
+  if (fastLayer && !action.switchTo && idle && machines.length === 0) {
+    const started = await startInstall(snapshot, { resumeChats: local.continueAfterRestart !== false }, onAccepted);
+    if (!started && !(await showHeldForWorkToast())) showCouldNotUpdateToast();
+    return started;
+  }
   // No choice here: the resume follows this computer's "Continue chats after
   // restarts", and on the launch that lands the update each chat is checked
   // against the same rule a crash or reboot uses (setting, open question).
@@ -117,8 +196,10 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
   const answer = await checkboxConfirmDialog({
     title: action.switchTo
       ? `${action.label}?`
-      : `${action.label} to ${snapshot.version?.trim().replace(/^v/i, "") || "the latest version"}?`,
-    message: `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
+      : `${fastLayer ? "Apply update" : action.label} to ${action.version ?? "the latest version"}?`,
+    message: fastLayer
+      ? `${BRAND.NAME} closes and reopens in ~3 seconds right where you left off. Unsaved edits may be lost.`
+      : `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
     icon: <ArrowsClockwise size={16} weight="bold" />,
     tone: "accent",
     size: "md",
@@ -148,7 +229,7 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
         ))}
       </div>
     ),
-    confirmLabel: action.label,
+    confirmLabel: fastLayer && !action.switchTo && !idle ? "Apply anyway (~3 s)" : action.label,
     cancelLabel: "Not now",
     // No visible Return hint: beside the long action name it pushed the
     // button onto its own line. Return still confirms (the button has focus).
@@ -166,14 +247,9 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
       return false;
     }
   }
-  onAccepted?.();
-  let started = false;
-  try {
-    started = await window.ade.updateQuitAndInstall({ resumeChats });
-  } catch {
-    // The main process logs updater failures.
-  }
-  captureUpdatePromptDecision(snapshot, started ? "accepted" : "deferred", { resumeChats });
+  const started = await startInstall(snapshot, { resumeChats, unsavedWorkConfirmed: true }, onAccepted);
+  // Confirmed, so nothing held it for unsaved work: some other reason.
+  if (!started) showCouldNotUpdateToast();
   return started;
 }
 
@@ -205,8 +281,11 @@ function ChangeContinueSettingLinkInRouter({ onOpen }: { onOpen: () => void }) {
 
 /**
  * Shared confirmation and install action for every manual update affordance.
- * Resolves true once the install has started; false when the person said no,
- * or it could not start. Never rejects.
+ * A renderer-only layer reloads on the click; a fast layer applies on the
+ * click when nothing here would be interrupted and no other machine is
+ * offered; everything else asks in the install dialog first. Resolves true
+ * once the install has started; false when the person said no, or it could
+ * not start. Never rejects.
  */
 export function requestDownloadedUpdateInstall(
   snapshot: AutoUpdateSnapshot,

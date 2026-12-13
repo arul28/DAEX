@@ -267,7 +267,7 @@ describe("runAppleLocalRelease", () => {
     expect(prebuildCall?.args).toEqual(expect.arrayContaining(["prebuild", "--platform", "ios", "--no-install"]));
   });
 
-  it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", () => {
+  it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", async () => {
     // Fallback diagnostic path (no fixed keyword match) must still redact raw PEM material
     const fallback = diagnoseAppleReleaseError(`Unexpected compiler error:\n${FAKE_PEM}`, "archive");
     expect(fallback).toContain("[private key]");
@@ -285,12 +285,55 @@ describe("runAppleLocalRelease", () => {
     expect(sanitized.ASC_PRIVATE_KEY).toBeUndefined();
     expect(sanitized.ASC_WEB_PASSWORD).toBeUndefined();
 
-    const keys = resolveProjectKeysForRoot("/Volumes/Dev/MyApp/.ade/worktrees/lane-123");
+    const keys = await resolveProjectKeysForRoot("/Volumes/Dev/MyApp/.ade/worktrees/lane-123");
     expect(keys).toContain("local:/volumes/dev/myapp");
     expect(keys).toContain("local:/volumes/dev/myapp/.ade/worktrees/lane-123");
 
     const plist = buildExportOptionsPlist({ destination: "upload", teamId: "TEAM123456", manageAppVersionAndBuildNumber: false });
     expect(plist).toContain("<string>app-store-connect</string>");
     expect(plist).toContain("<string>TEAM123456</string>");
+  });
+});
+
+describe("apple release --dry-run preflight", () => {
+  it("checks the whole project even when App Store Connect is not connected, and never archives", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+    const calls: string[][] = [];
+    const deps = makeBaseDeps(root, {
+      readCredential: () => ({ state: "missing" }),
+      run: async (command, args) => {
+        calls.push([command, ...args]);
+        if (args.includes("-version")) return { stdout: "Xcode 27.0\nBuild version 27A1", stderr: "" };
+        if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+        if (args.includes("-showBuildSettings")) {
+          return { stdout: "Build settings for action build and target Demo:\n    WRAPPER_EXTENSION = app\n    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo\n    MARKETING_VERSION = 1.2\n    CURRENT_PROJECT_VERSION = 7\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const result = await runAppleLocalRelease({ dryRun: true }, deps);
+    expect(result.ok).toBe(false);
+    const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry.status]));
+    expect(byId).toMatchObject({ xcode: "pass", appStoreConnect: "fail", project: "pass", scheme: "pass", bundleId: "pass", version: "pass", developmentTeam: "fail" });
+    expect(result.checks?.map((entry) => entry.id)).toEqual([
+      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "version", "developmentTeam", "infoPlist", "appIcon", "exportCompliance",
+    ]);
+    expect(calls.some((argv) => argv.includes("archive") || argv.includes("-exportArchive"))).toBe(false);
+  });
+
+  it("carries the project's bound App Store Connect team (and --team) into credential resolution", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+    const seen: Array<{ teamSelector: string | null; projectKeys: readonly string[] }> = [];
+    const readCredential: AppleLocalReleaseDeps["readCredential"] = (options) => {
+      seen.push(options);
+      return { state: "ready", credential: SAMPLE_CREDENTIAL, storage: "account" };
+    };
+    await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { readCredential }));
+    await runAppleLocalRelease({ dryRun: true, team: "Acme Mobile" }, makeBaseDeps(root, { readCredential }));
+    expect(seen[0]?.teamSelector).toBeNull();
+    expect(seen[0]?.projectKeys).toEqual(await resolveProjectKeysForRoot(root));
+    expect(seen[1]?.teamSelector).toBe("Acme Mobile");
   });
 });

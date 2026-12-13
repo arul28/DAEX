@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildCliPlan, parseCliArgs } from "./cli";
-import { assertAppleReleasePlatform, parseAppleReleaseFlags } from "./cliAppleRelease";
+import { assertAppleReleasePlatform, cloudReleaseTeamRefusal, parseAppleReleaseFlags, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { cloudMachineAppleCommand } from "./cliCloudIphone";
 import { extractMachineTargeting } from "./cliMachineTargeting";
 
@@ -64,7 +64,7 @@ describe("cliAppleRelease routing and platform contracts", () => {
 
     const err = (msg: string) => new Error(msg);
     // Malformed boolean flags & typos must NEVER silently turn into a real upload
-    expect(() => parseAppleReleaseFlags(["--dry-run=true"], { createUsageError: err })).toThrow(/boolean flag/);
+    expect(() => parseAppleReleaseFlags(["--dry-run=true"], { createUsageError: err })).toThrow(/does not take a value/);
     expect(() => parseAppleReleaseFlags(["--dryrun"], { createUsageError: err })).toThrow(/unknown flag/);
     expect(() => parseAppleReleaseFlags(["--out", "--dry-run"], { createUsageError: err })).toThrow(/requires a value/);
     expect(() => parseAppleReleaseFlags(["--workspace", "A.xcworkspace", "--project", "A.xcodeproj"], { createUsageError: err })).toThrow(/not both/);
@@ -76,5 +76,52 @@ describe("cliAppleRelease routing and platform contracts", () => {
     expect(() =>
       parseAppleReleaseFlags(["--path", "/Users/dev/mobile"], { targetMachine: "Mac Studio", createUsageError: err }),
     ).toThrow(/absolute path/);
+  });
+});
+
+describe("cloud release and peer Mac source contracts", () => {
+  const err = (msg: string) => new Error(msg);
+
+  it("parses apple release --machine cloud strictly", () => {
+    expect(() => parseCloudAppleReleaseFlags(["--dryrun"], { createUsageError: err })).toThrow(/unknown flag/);
+    expect(() => parseCloudAppleReleaseFlags(["--no-upload"], { createUsageError: err })).toThrow(/unknown flag/);
+    expect(() => parseCloudAppleReleaseFlags(["--team"], { createUsageError: err })).toThrow(/requires a value/);
+    expect(() => parseCloudAppleReleaseFlags(["--dry-run"], { createUsageError: err })).toThrow(/only supported on a local or paired Mac/);
+    expect(() => parseCloudAppleReleaseFlags(["apps/mobile"], { createUsageError: err })).toThrow(/unexpected argument/);
+    expect(() => parseCloudAppleReleaseFlags(["--team", "Acme Mobile"], { createUsageError: err })).toThrow(/not an Apple Developer team ID/);
+    expect(() => parseCloudAppleReleaseFlags(["--lane", "other"], { createUsageError: err, ownLaneId: "mine" })).toThrow(/not this shell's lane/);
+    expect(() => parseCloudAppleReleaseFlags(["--team-id", "AAAAAAAAAA", "--team", "BBBBBBBBBB"], { createUsageError: err })).toThrow(/different teams|conflicts/);
+    expect(parseCloudAppleReleaseFlags(["--team-id", "ABCDE12345", "--config", "Release", "--path", "apps/mobile", "--lane", "mine"], { createUsageError: err, ownLaneId: "mine" }))
+      .toEqual({ team: "ABCDE12345", configuration: "Release", path: "apps/mobile" });
+  });
+
+  it("refuses a cloud release when the project is bound to a non-default App Store Connect team", () => {
+    const status = {
+      connected: true,
+      teams: [{ id: "issuer-a", teamName: "Acme", isDefault: true }, { id: "issuer-b", teamName: "Client Co" }],
+      projectTeams: { "repo:github.com/client/app": "issuer-b" },
+    };
+    expect(cloudReleaseTeamRefusal(status, ["repo:github.com/client/app"])).toMatch(/bound to the App Store Connect team "Client Co"/);
+    expect(cloudReleaseTeamRefusal(status, ["repo:github.com/acme/other"])).toBeNull();
+    expect(cloudReleaseTeamRefusal({ ...status, projectTeams: { "repo:github.com/client/app": "issuer-a" } }, ["repo:github.com/client/app"])).toBeNull();
+    expect(cloudReleaseTeamRefusal(null, [])).toMatch(/Nothing was uploaded|nothing was uploaded/);
+    // Unconfirmed status is refused, never assumed to be the default team.
+    expect(cloudReleaseTeamRefusal({ connected: false }, ["repo:github.com/client/app"])).toMatch(/nothing was uploaded/);
+    expect(cloudReleaseTeamRefusal({ offHere: true }, ["repo:github.com/client/app"])).toMatch(/nothing was uploaded/);
+  });
+
+  it("treats --lane <this chat's lane> on a peer Mac build as the source and syncs the work copy", () => {
+    const saved = process.env.ADE_LANE_ID;
+    process.env.ADE_LANE_ID = "lane-src";
+    try {
+      const own = extractMachineTargeting(parseCliArgs(["apple", "release", "--machine", "Mac Studio", "--lane", "lane-src", "--path", "apps/mobile"]));
+      expect(own.options.machineWorkCopy).toEqual({ sync: null, argv: null });
+      expect(own.command).toEqual(["apple", "release", "--path", "apps/mobile"]);
+      const other = extractMachineTargeting(parseCliArgs(["apple", "release", "--machine", "Mac Studio", "--lane", "lane-there"]));
+      expect(other.options.machineWorkCopy).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.ADE_LANE_ID;
+      else process.env.ADE_LANE_ID = saved;
+    }
   });
 });

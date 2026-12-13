@@ -124,10 +124,13 @@ func prMergeLocalPullRequestSnapshot(
   )
 }
 
+// Immutable match-only regex initialized once.
+private nonisolated(unsafe) let prPatchHeaderRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+
 func parsePullRequestPatch(_ patch: String) -> [PrDiffDisplayLine] {
   guard !patch.isEmpty else { return [] }
 
-  let headerRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+  let headerRegex = prPatchHeaderRegex
   var oldLineNumber = 0
   var newLineNumber = 0
 
@@ -1004,7 +1007,10 @@ func prListGroupLabel(for date: Date, now: Date, calendar: Calendar = prMondayAn
     // Within the same calendar year, an explicit week range stays scannable.
     if calendar.component(.year, from: itemWeek.start) == calendar.component(.year, from: thisWeek.start) {
       let end = calendar.date(byAdding: .day, value: 6, to: itemWeek.start) ?? itemWeek.start
-      let key = ISO8601DateFormatter().string(from: itemWeek.start).prefix(10)
+      let y = calendar.component(.year, from: itemWeek.start)
+      let m = calendar.component(.month, from: itemWeek.start)
+      let d = calendar.component(.day, from: itemWeek.start)
+      let key = String(format: "%04d-%02d-%02d", y, m, d)
       return ("week-\(key)", "\(prDayMonthFormatter.string(from: itemWeek.start)) – \(prDayMonthFormatter.string(from: end))")
     }
   }

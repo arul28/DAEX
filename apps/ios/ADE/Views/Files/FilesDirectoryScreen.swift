@@ -248,7 +248,7 @@ extension FilesRootScreen {
 /// - Upright and flat (and an iPad): tree | editor, narrower. Where the
 ///   editor would drop under ~430pt the tree steps aside once a file opens and
 ///   the toggle brings it back.
-/// - Laptop: the tree on the top half, the editor below; two groups stack.
+/// - Laptop: the editor above the tree. A second editor replaces the tree.
 ///
 /// The tree and each group are their own navigation stacks. Held landscape,
 /// the right-most one gets the system edge bar; its bottom is the five app
@@ -283,15 +283,17 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
     DuoLocalFoldReader { fold, size, landscape in
       let narrow = !landscape && !fold.isStacked && size.width - Self.treeWidth < Self.minimumEditorWidth
       Group {
-        if landscape {
-          landscapeLayout(fold: fold, size: size)
-        } else if fold.isStacked {
+        if fold.isStacked {
           stackedLayout(fold: fold, size: size)
+        } else if landscape {
+          landscapeLayout(fold: fold, size: size)
         } else {
           uprightLayout(size: size)
         }
       }
-      .onChange(of: narrow, initial: true) { _, value in narrowUpright = value }
+      .onChange(of: narrow, initial: true) { _, value in
+        adeWithoutAnimation { narrowUpright = value }
+      }
       .environment(\.filesOpenToSide, { path in
         openToSide(path)
       })
@@ -381,31 +383,22 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
     }
   }
 
-  /// Laptop / tent: the top half and the bottom half, split at the hinge.
+  /// Keep the primary editor up and the tree within reach below the hinge.
+  /// The sidebar preference still applies when the screen goes flat again.
   @ViewBuilder
   private func stackedLayout(fold: DuoFold, size: CGSize) -> some View {
-    let treeShown = isTreeShown(fold: fold, landscape: false)
     if case .stacked(let rect) = fold {
       let top = max(0, min(rect.minY, size.height))
       VStack(spacing: 0) {
-        Group {
-          if side != nil || !treeShown {
-            group(primary, isSide: false, carriesAppTabs: true, runsUnderRail: false, fold: fold, landscape: false)
-          } else {
-            // The top page: its bar carries the app tabs menu.
-            tree(open, true)
-          }
-        }
-        .frame(height: top)
+        group(primary, isSide: false, carriesAppTabs: true, runsUnderRail: false, fold: fold, landscape: false)
+          .frame(height: top)
         DuoSeam(axis: .horizontal, foldRect: rect)
           .ignoresSafeArea()
         Group {
-          if side != nil {
+          if let side {
             group(side, isSide: true, carriesAppTabs: false, runsUnderRail: false, fold: fold, landscape: false)
-          } else if treeShown {
-            group(primary, isSide: false, carriesAppTabs: false, runsUnderRail: false, fold: fold, landscape: false)
           } else {
-            noFileStack(carriesAppTabs: false, fold: fold, landscape: false)
+            tree(open, false)
           }
         }
         .frame(maxHeight: .infinity)
@@ -477,11 +470,13 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .topBarLeading) {
-            Button {
-              toggleTree(fold: fold, landscape: landscape)
-            } label: {
-              Label(treeShown ? "Hide Files" : "Show Files", systemImage: "sidebar.left")
+          if !fold.isStacked {
+            ToolbarItem(placement: .topBarLeading) {
+              Button {
+                toggleTree(fold: fold, landscape: landscape)
+              } label: {
+                Label(treeShown ? "Hide Files" : "Show Files", systemImage: "sidebar.left")
+              }
             }
           }
           ToolbarItem(placement: .primaryAction) {
@@ -512,7 +507,7 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
       onOpenToSide: side == nil ? { openToSide(ref.path) } : nil,
       onCloseGroup: side == nil ? nil : { closeGroup(isSide: isSide) },
       onFind: onFind,
-      onToggleTree: side == nil ? { toggleTree(fold: fold, landscape: landscape) } : nil,
+      onToggleTree: side == nil && !fold.isStacked ? { toggleTree(fold: fold, landscape: landscape) } : nil,
       treeVisible: isTreeShown(fold: fold, landscape: landscape),
       runsUnderRail: runsUnderRail && duoLayout.hasEdgeBar
     )
@@ -542,15 +537,13 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
 
   // MARK: Actions
 
-  private func defaultTreeShown(fold: DuoFold, landscape: Bool) -> Bool {
+  private func isTreeShown(fold: DuoFold, landscape: Bool) -> Bool {
+    if fold.isStacked { return side == nil }
+    if let treeShownChoice { return treeShownChoice }
     if side != nil { return false }
-    if landscape || fold.isStacked { return true }
+    if landscape { return true }
     // Upright: beside the code when there is room, else until a file opens.
     return !narrowUpright || primary == nil
-  }
-
-  private func isTreeShown(fold: DuoFold, landscape: Bool) -> Bool {
-    treeShownChoice ?? defaultTreeShown(fold: fold, landscape: landscape)
   }
 
   private func toggleTree(fold: DuoFold, landscape: Bool) {

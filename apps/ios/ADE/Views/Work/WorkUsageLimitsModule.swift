@@ -229,7 +229,9 @@ struct ADEUsageLimitsProviderSection: View {
   var body: some View {
     let rows = adeUsageAccountLimitRows(cards: cards)
     VStack(alignment: .leading, spacing: density == .compact ? 8 : 10) {
-      header
+      // Every account the section lists, windowless ones included (desktop
+      // `buildAccountRows` counts them the same way).
+      header(accountCount: rows.count + accountsWithoutWindows.count)
       Rectangle()
         .fill(ADEColor.textPrimary.opacity(0.08))
         .frame(height: 0.5)
@@ -297,7 +299,7 @@ struct ADEUsageLimitsProviderSection: View {
     }
   }
 
-  private var header: some View {
+  private func header(accountCount: Int) -> some View {
     HStack(spacing: 7) {
       if let assetName = providerAssetName(provider) {
         // Tints the one-colour marks (Cursor, Grok, OpenCode…) so they read
@@ -309,7 +311,9 @@ struct ADEUsageLimitsProviderSection: View {
         .font(ADEUsageType.bodyFont(.semibold, scale: usageScale))
         .foregroundStyle(ADEColor.textPrimary)
       Spacer(minLength: 6)
-      Text(sourceLine)
+      // Two logins read "2 accounts" like the desktop tray; one keeps where its
+      // reading came from and how old it is.
+      Text(accountCount > 1 ? "\(accountCount) accounts" : sourceLine)
         .font(ADEUsageType.microFont(scale: usageScale))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
@@ -439,9 +443,11 @@ struct ADEUsageAccountCues: View {
 
   var body: some View {
     let readingLabel = account.readingFrom?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    // A remote reading says its age once it is old; fresh ones stay quiet.
+    let ageSuffix = adeUsageStaleReadingAge(account).map { " · \($0)" } ?? ""
     if account.notSignedInHere {
       let tagText = hasReadings
-        ? (readingLabel.isEmpty ? "Other machine" : "On \(readingLabel)")
+        ? (readingLabel.isEmpty ? "Other machine" : "On \(readingLabel)") + ageSuffix
         : "Not signed in here"
       ADEKitTag(text: tagText, tone: hasReadings ? .neutral : .warn)
         .accessibilityElement(children: .ignore)
@@ -450,13 +456,26 @@ struct ADEUsageAccountCues: View {
       HStack(spacing: 6) {
         ADEKitTag(text: "Not signed in", tone: .warn)
         if hasReadings && !readingLabel.isEmpty {
-          ADEKitTag(text: "On \(readingLabel)", tone: .neutral)
+          ADEKitTag(text: "On \(readingLabel)\(ageSuffix)", tone: .neutral)
         }
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(adeUsageAccountCuesSpoken(account) ?? "")
     }
   }
+}
+
+/// A reading at least this old says its age (desktop `STALE_READING_MS`).
+let adeUsageStaleReadingSeconds: TimeInterval = 10 * 60
+
+/// "12m ago" when the account's numbers are at least ten minutes old: the
+/// other machine's reading when there is one, else the freshest machine's.
+/// Nil while fresh or unknown.
+func adeUsageStaleReadingAge(_ account: ADEUsageAccountView, now: Date = Date()) -> String? {
+  let stamp = account.readingFrom?.checkedAt ?? account.machines.first?.checkedAt
+  guard let date = adeUsageParseISODate(stamp),
+        now.timeIntervalSince(date) >= adeUsageStaleReadingSeconds else { return nil }
+  return adeUsageRelativeTime(stamp)
 }
 
 /// The cue as a sentence for VoiceOver; nil for a login signed in here.

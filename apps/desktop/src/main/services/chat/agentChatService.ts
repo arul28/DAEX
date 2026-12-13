@@ -181,7 +181,7 @@ import {
   hasSplicedEnvelopeRunAsync,
   repairSplicedEnvelopeFileAsync,
 } from "./chatEnvelopeSpliceRepair";
-import { createClientSendLedger, heldSendSentAt } from "./chatClientSendLedger";
+import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
 import { createQuietTurnHandler, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
   INTERRUPTED_TURN_REASK_TEXT,
@@ -2424,6 +2424,7 @@ import {
 import {
   brainRestartCause,
   brainRestartCauseRun,
+  brainStoppingForUpdate,
   continueAfterRestartAllowed,
   noteRestartContinuation,
 } from "../runtime/brainUnplannedRestart";
@@ -3177,7 +3178,31 @@ function normalizePendingBotAsks(value: unknown): PendingBotAsk[] {
   return out;
 }
 
+type DeferredChildNote = {
+  id: string;
+  text: string;
+  fromSessionId: string;
+};
+
+function childNoteId(sender: string, key: string): string {
+  return "child-note:" + createHash("sha256").update(JSON.stringify([sender, key])).digest("hex");
+}
+
+function rememberChildNote(managed: ManagedChatSession, event: AgentChatEvent): void {
+  if (event.type !== "user_message" || !event.metadata?.agentRelay || typeof event.clientSendId !== "string"
+    || !event.clientSendId.startsWith("child-note:")) return;
+  (managed.deliveredChildNoteIds ??= new Set()).add(event.clientSendId);
+}
+
+function isDeferredChildNote(value: unknown): value is DeferredChildNote {
+  const note = asRecord(value);
+  return typeof note?.id === "string" && note.id.startsWith("child-note:")
+    && typeof note.fromSessionId === "string" && Boolean(note.fromSessionId.trim())
+    && typeof note.text === "string" && Boolean(note.text.trim());
+}
+
 type PersistedChatState = {
+  deferredChildNotes?: DeferredChildNote[];
   version: 1 | 2;
   sessionId: string;
   laneId: string;
@@ -4209,6 +4234,8 @@ type ClaudeRuntime = {
    */
   forkResumeSessionAt?: string | null;
   query: ClaudeQuery | null;
+  /** Permission mode already applied to the live/warm Claude query (avoids redundant setPermissionMode stdio round-trips). */
+  appliedPermissionMode: AgentChatClaudePermissionMode | null;
   inputPump: ClaudeInputPump | null;
   /** In-flight query start. Concurrent ensureClaudeQuery callers latch onto
    * one start — two racing starts used to spawn twin subprocesses resuming
@@ -6687,6 +6714,10 @@ const CTO_MID_TASK_REPLY_MAX = 3;
 const CTO_INTERIM_REPLY_MAX_CHARS = 600;
 
 type ManagedChatSession = {
+  deferredChildNotes?: DeferredChildNote[];
+  deliveringChildNote?: boolean;
+  retryChildNote?: boolean;
+  deliveredChildNoteIds?: Set<string>;
   /**
    * The model the chat's open copies were last told (`sessionModelKey`). Set
    * when the chat is registered; a save with another model announces it
@@ -16057,6 +16088,8 @@ export function createAgentChatService(args: {
     /** "failed": a message refused while another turn runs; it never reached that turn. */
     deliveryState?: "failed",
   ): void => {
+    // A refusal would write a user_message too, superseding a restored card.
+    assertChildNoteReady(managed, args.metadata);
     emitChatEvent(managed, {
       type: "user_message",
       text: args.text,
@@ -18436,6 +18469,7 @@ export function createAgentChatService(args: {
     // Sync ADE session state when the SDK enters plan mode mid-session so
     // the permission-mode picker in the UI stays in sync.
     if (toolName === "EnterPlanMode") {
+      runtime.appliedPermissionMode = null;
       if (managed.session.permissionMode !== "plan") {
         applyClaudePlanModeTransition(managed.session, "plan");
         persistChatState(managed);
@@ -18546,6 +18580,10 @@ export function createAgentChatService(args: {
             resolveSessionClaudePermissionMode(managed.session, "default"),
           );
         } catch { /* best-effort — the SDK's own restore path is the source of truth */ }
+        // The SDK's native ExitPlanMode handler runs after we return "allow"
+        // and restores prePlanMode internally; clear the cached mode so the
+        // next turn verifies the live SDK permission mode.
+        runtime.appliedPermissionMode = null;
 
         // Emit permission mode change notice for UI sync.
         emitChatEvent(managed, {
@@ -19343,6 +19381,11 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     if (typeof control.setPermissionMode !== "function") return;
     const effective = asRecord(await control.setPermissionMode(requested))?.mode;
+    if (managed.runtime?.kind === "claude") {
+      managed.runtime.appliedPermissionMode = typeof effective === "string"
+        ? (normalizePersistedClaudePermissionMode(effective) ?? null)
+        : requested;
+    }
     if (typeof effective !== "string" || effective === requested) {
       managed.claudeEffectiveModeNoticeKey = undefined;
       return;
@@ -19509,6 +19552,7 @@ export function createAgentChatService(args: {
     let maxEventSequence = 0;
     const transcriptEvents = readTranscriptEnvelopes(managed);
     for (const entry of transcriptEvents) {
+      if (entry.event.type === "user_message") rememberChildNote(managed, entry.event);
       if (entry.event.type === "todo_update") {
         todoItems = entry.event.items;
       }
@@ -19606,6 +19650,15 @@ export function createAgentChatService(args: {
     // includes all content.
     flushBufferedText(managed);
     flushBufferedCommandOutput(managed);
+    return boundedChatTranscript(managed, normalizedLimit, normalizedMaxChars, signal);
+  };
+
+  const boundedChatTranscript = async (
+    managed: ManagedChatSession,
+    normalizedLimit: number,
+    normalizedMaxChars: number,
+    signal?: AbortSignal,
+  ) => {
     const {
       entries: transcriptEntries,
       entryPositions,
@@ -23060,6 +23113,9 @@ export function createAgentChatService(args: {
     artifacts: HandoffArtifacts;
   }): Promise<{ brief: string; usedFallbackSummary: boolean }> => {
     const deterministicBrief = buildDeterministicHandoffBrief(args);
+    // A closed source may have stopped at its usage limit. Its saved context
+    // is sufficient, and should never cost another call on the old account.
+    if (args.managed.closed) return { brief: deterministicBrief, usedFallbackSummary: true };
     const auth = await detectAuth();
     const availableModels = await getAvailableRegistryModels(auth);
     const candidateModelIds = sessionHelperModelIds({
@@ -24431,11 +24487,13 @@ export function createAgentChatService(args: {
   /**
    * An OpenCode client for work that needs no chat runtime (export, import):
    * the chat's own server when its runtime is live, else a short lease on the
-   * shared one.
+   * shared one. `stopIfUnused`: the server stops when this call is done and
+   * nothing else holds it.
    */
   const withOpenCodeClient = async <T,>(
     managed: ManagedChatSession,
     fn: (client: OpenCodeSessionHandle["client"]) => Promise<T>,
+    options: { stopIfUnused?: boolean } = {},
   ): Promise<T> => {
     if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
     const personal = isPersonalSession(managed.session);
@@ -24456,7 +24514,7 @@ export function createAgentChatService(args: {
     try {
       return await fn(lease.client);
     } finally {
-      lease.release();
+      lease.release({ stopIfUnused: options.stopIfUnused === true });
     }
   };
 
@@ -24602,6 +24660,8 @@ export function createAgentChatService(args: {
         environment: openCodeSessionEnvironment(buildAgentRuntimeEnv(managed)),
         ownerKind: "chat",
         ownerId: managed.session.id,
+        // Teardown ends the relay key and the tool servers this config holds.
+        stopServerOnClose: Boolean(freeModelsRegistration) || opencodeMcpLeases.length > 0,
         logger,
       });
     } catch (error) {
@@ -26101,6 +26161,7 @@ export function createAgentChatService(args: {
       ...(managed.session.identityKey ? { identityKey: managed.session.identityKey } : {}),
       ...(managed.session.identityKey && managed.session.botId ? { botId: managed.session.botId } : {}),
       ...(managed.botLastReply ? { botLastReply: managed.botLastReply } : {}),
+      ...(managed.deferredChildNotes?.length ? { deferredChildNotes: managed.deferredChildNotes } : {}),
       ...(managed.pendingBotAsks?.length ? { pendingBotAsks: managed.pendingBotAsks } : {}),
       ...(managed.botAskInFlight ? { botAskInFlight: managed.botAskInFlight } : {}),
       ...(managed.session.surface ? { surface: managed.session.surface } : {}),
@@ -27047,6 +27108,9 @@ export function createAgentChatService(args: {
         ...(devinCloud ? { devinCloud } : {}),
         ...(approvalOverrides?.length ? { approvalOverrides } : {}),
         ...(pendingSteers?.length ? { pendingSteers } : {}),
+        ...(Array.isArray(record.deferredChildNotes)
+          ? { deferredChildNotes: record.deferredChildNotes.filter(isDeferredChildNote).slice(0, MAX_PENDING_STEERS) }
+          : {}),
         ...(usageLimitHeldSteers?.length ? { usageLimitHeldSteers } : {}),
         // What the next turn still owes the provider; the restore after a
         // restart reads these back.
@@ -28269,6 +28333,7 @@ export function createAgentChatService(args: {
     if (options && "idleSinceAt" in options) {
       managed.session.idleSinceAt = options.idleSinceAt ?? null;
     }
+    scheduleChildNotes(managed);
     // Every turn end passes here, including the ones that emit no `done`
     // (a failed dispatch, a stop while the turn was still opening), so a
     // restart the turn asked for (`afterTurn`) can never be left armed for a
@@ -32901,6 +32966,7 @@ export function createAgentChatService(args: {
     }
 
     commitChatEventWithCanonical(managed, normalizedEvent, options);
+    if (normalizedEvent.type === "user_message") rememberChildNote(managed, normalizedEvent);
     noteLaneBranchTurnBoundary(managed, normalizedEvent);
     if (normalizedEvent.type === "done") {
       notifyTurnSettled(managed, normalizedEvent);
@@ -35864,6 +35930,8 @@ export function createAgentChatService(args: {
       questions: readonly PendingInputQuestion[];
     },
   ): void => {
+    // Teardown releases provider waiters. It is not the person's decision.
+    if (serviceDisposed && managed.awaitingInputAtLoad) return;
     const resolution: "cancelled" | "declined" | "accepted" = (() => {
       if (args.decision === "cancel") return "cancelled";
       if (args.decision === "decline") return "declined";
@@ -35891,6 +35959,7 @@ export function createAgentChatService(args: {
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
     // Closing the card a restart left open ends the chat's wait on it.
     endLoadedWait(managed, args.itemId);
+    scheduleChildNotes(managed);
     clearWaitingOnYouAttention(managed);
     persistChatState(managed);
   };
@@ -37057,7 +37126,8 @@ export function createAgentChatService(args: {
       failOpenCodexCompactions(managed, runtime, "teardown");
       const interruptedTurnId = runtime.activeTurnId ?? runtime.startedTurnId ?? null;
       const shouldMarkInterrupted =
-        reasonAllowsPreservation
+        !(openCodeReason === "shutdown" && brainStoppingForUpdate())
+        && reasonAllowsPreservation
         && managed.session.status === "active"
         && !managed.deleted;
       runtime.suppressExitError = true;
@@ -37183,6 +37253,7 @@ export function createAgentChatService(args: {
       settleClaudeInitialInputDispatch(runtime, new Error("Claude runtime was closed before the turn input was dispatched."));
       resetClaudeProcessBackgroundLevel(runtime);
       runtime.query = null;
+      runtime.appliedPermissionMode = null;
       runtime.inputPump = null;
       runtime.warmQuery = null;
       runtime.warmupDone = null;
@@ -37210,12 +37281,13 @@ export function createAgentChatService(args: {
     }
     if (managed.runtime?.kind === "opencode") {
       const runtime = managed.runtime;
-      stopOpenCodeBackgroundWorkForTeardown(managed, runtime, openCodeReason);
+      const stoppedBackgroundWork = stopOpenCodeBackgroundWorkForTeardown(managed, runtime, openCodeReason);
       runtime.interrupted = true;
       runtime.stopListening();
-      // The OpenCode server outlives this runtime and would keep running an
-      // execution nobody listens to, so a live one is stopped here.
-      if (runtime.activeTurn) {
+      // A running turn is interrupted. Its server, and one whose background
+      // work is being killed, keeps its idle window so those requests reach it.
+      const hadActiveTurn = Boolean(runtime.activeTurn);
+      if (hadActiveTurn) {
         void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
       }
@@ -37225,7 +37297,7 @@ export function createAgentChatService(args: {
       // live session id and not from whatever the last persist happened to
       // hold.
       if (preserveProviderResumeState) persistChatState(managed);
-      try { runtime.handle.close(); } catch { /* ignore */ }
+      try { runtime.handle.close({ keepServer: hadActiveTurn || stoppedBackgroundWork }); } catch { /* ignore */ }
       // Its relay path ends with it, and any request still in flight there.
       runtime.freeModelsRegistration?.release();
       runtime.freeModelsRegistration = null;
@@ -37567,7 +37639,7 @@ export function createAgentChatService(args: {
     releaseChatBrowser(managed.session.id);
   };
 
-  const ensureManagedSession = (sessionId: string): ManagedChatSession => {
+  const ensureManagedSession = (sessionId: string, options?: { handoffSnapshot: true }): ManagedChatSession => {
     // Only an action caller (an agent's tool call, a script) can leave the id
     // out: the answer is to its call, not a defect here.
     if (typeof sessionId !== "string" || !sessionId.trim()) throw new AdeExpectedError("sessionId is required.", "user");
@@ -37582,12 +37654,16 @@ export function createAgentChatService(args: {
       throw new Error(`Session '${sessionId}' is not an agent chat session.`);
     }
 
-    const persisted = readPersistedState(sessionId) ?? reconcileThreadPointerFromRedundantSources(sessionId);
+    const persisted = options?.handoffSnapshot
+      ? readPersistedStateReadOnly(sessionId)
+      : readPersistedState(sessionId) ?? reconcileThreadPointerFromRedundantSources(sessionId);
     const provider = persisted?.provider ?? providerFromToolType(row.toolType);
-    lastPersistedPointerFingerprints.set(
-      sessionId,
-      pointerFingerprint(persisted ? persistedPointerState(persisted) : persistedPointerState({ provider })),
-    );
+    if (!options?.handoffSnapshot) {
+      lastPersistedPointerFingerprints.set(
+        sessionId,
+        pointerFingerprint(persisted ? persistedPointerState(persisted) : persistedPointerState({ provider })),
+      );
+    }
     const fallbackModel = persisted?.model ?? fallbackModelForProvider(provider);
     const hydratedModelId = persisted?.modelId
       ?? resolveModelIdFromStoredValue(fallbackModel, provider)
@@ -37831,7 +37907,18 @@ export function createAgentChatService(args: {
       claudeBackgroundLogText: persisted?.claudeBackgroundLogText ?? "",
       compactionEmitterState: createCompactionEmitterState(),
     };
+    // Reading a closed chat must never register it, repair its queue, start
+    // fallback work or reopen a detached turn as a side effect of a fork.
+    if (options?.handoffSnapshot) {
+      managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
+      return managed;
+    }
     const transcriptHydration = readTranscriptHydrationState(managed);
+    if (persisted?.deferredChildNotes?.length) {
+      // A restart between the transcript append and the queue save must
+      // not replay a note already handed to the conversation.
+      managed.deferredChildNotes = persisted.deferredChildNotes.filter((note) => !managed.deliveredChildNoteIds?.has(note.id));
+    }
     managed.todoItems = transcriptHydration.todoItems;
     // Continue this session's numbering instead of restarting at 1 — see
     // `readTranscriptHydrationState` for the failure it prevents, and
@@ -37931,6 +38018,9 @@ export function createAgentChatService(args: {
     managed.awaitingInputAtLoadItemId = managed.awaitingInputAtLoad
       ? latestPendingInputItemIdFromEvents(transcriptHydration.transcriptEvents, managed.answeredPlanApprovalItemIds)
       : null;
+    if (managed.deferredChildNotes?.length && !managed.awaitingInputAtLoad && continueAfterThisRestart()) {
+      scheduleChildNotes(managed);
+    }
     if (row.status === "detached") {
       runRestartRecoveryIfPending(managed, {
         reason: "load",
@@ -41609,32 +41699,36 @@ export function createAgentChatService(args: {
 
       let sessionControl = getClaudeQueryControl(sessionQuery);
       if (typeof sessionControl.setPermissionMode === "function") {
-        try {
-          await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
-        } catch (permErr) {
-          // Invalidate the resumed query and immediately start a fresh
-          // one. Some Claude modes, notably bypassPermissions, must be enabled
-          // when the underlying CLI session starts; resuming the old SDK id and
-          // trying to flip it in place can be rejected forever.
-          logger.warn("agent_chat.claude_set_permission_mode_failed", {
-            sessionId: managed.session.id,
-            turnPermissionMode,
-            error: String(permErr),
-          });
-          // The resume itself failed, not the mode. A fresh query here would
-          // have none of this chat's history while the chat looks continued,
-          // so the turn fails into the missing-thread recovery instead.
-          if (runtime.sdkSessionId && isClaudeStaleSessionError(permErr)) throw permErr;
-          await resetClaudeQuerySession(managed, runtime, "session_reset", {
-            clearSdkSessionId: true,
-            preserveInitialInputDispatchGate: true,
-          });
-          sessionQuery = await ensureClaudeQuery(managed, runtime);
-          sessionControl = getClaudeQueryControl(sessionQuery);
-          if (typeof sessionControl.setPermissionMode === "function") {
+        if (runtime.appliedPermissionMode !== turnPermissionMode) {
+          try {
             await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
-          } else if (turnPermissionMode === "plan") {
-            throw new Error("Claude plan mode is not available in this Claude SDK build.");
+          } catch (permErr) {
+            // Invalidate the resumed query and immediately start a fresh
+            // one. Some Claude modes, notably bypassPermissions, must be enabled
+            // when the underlying CLI session starts; resuming the old SDK id and
+            // trying to flip it in place can be rejected forever.
+            logger.warn("agent_chat.claude_set_permission_mode_failed", {
+              sessionId: managed.session.id,
+              turnPermissionMode,
+              error: String(permErr),
+            });
+            // The resume itself failed, not the mode. A fresh query here would
+            // have none of this chat's history while the chat looks continued,
+            // so the turn fails into the missing-thread recovery instead.
+            if (runtime.sdkSessionId && isClaudeStaleSessionError(permErr)) throw permErr;
+            await resetClaudeQuerySession(managed, runtime, "session_reset", {
+              clearSdkSessionId: true,
+              preserveInitialInputDispatchGate: true,
+            });
+            sessionQuery = await ensureClaudeQuery(managed, runtime);
+            sessionControl = getClaudeQueryControl(sessionQuery);
+            if (typeof sessionControl.setPermissionMode === "function") {
+              if (runtime.appliedPermissionMode !== turnPermissionMode) {
+                await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
+              }
+            } else if (turnPermissionMode === "plan") {
+              throw new Error("Claude plan mode is not available in this Claude SDK build.");
+            }
           }
         }
       } else if (turnPermissionMode === "plan") {
@@ -41951,6 +42045,7 @@ export function createAgentChatService(args: {
             ? statusMsg.permissionMode
             : null;
           if (reportedMode) {
+            runtime.appliedPermissionMode = normalizePersistedClaudePermissionMode(reportedMode) ?? null;
             const wasPlan = managed.session.permissionMode === "plan";
             const nowPlan = reportedMode === "plan";
             if (wasPlan !== nowPlan) {
@@ -48884,12 +48979,6 @@ export function createAgentChatService(args: {
     persistChatState(managed);
   };
 
-  /**
-   * Stop every background shell and running child session this runtime owns,
-   * and settle their rows. The shell's process tree is killed (OpenCode then
-   * reports the signal to the agent); a child is interrupted. Returns what it
-   * stopped.
-   */
   /** Interrupt every running child session and settle its card. Returns how many. */
   const stopOpenCodeChildren = (managed: ManagedChatSession, runtime: OpenCodeRuntime): number => {
     const children = [...runtime.subagents.entries()].filter(([, child]) => !child.settled).map(([id]) => id);
@@ -48905,12 +48994,13 @@ export function createAgentChatService(args: {
    * stops listening. OpenCode would otherwise wake the session when the work
    * ends, with nobody to hear it, and the shared server stopping later kills
    * it without a word. Stopping it now keeps the transcript truthful.
+   * Returns true when it stopped live work: those kills still ask the server.
    */
   const stopOpenCodeBackgroundWorkForTeardown = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
     reason: string,
-  ): void => {
+  ): boolean => {
     const live = {
       shells: runtime.backgroundShells.size,
       children: [...runtime.subagents.values()].filter((child) => !child.settled).length,
@@ -48922,7 +49012,7 @@ export function createAgentChatService(args: {
       backgroundShellCount: live.shells,
       runningSubagentCount: live.children,
     });
-    if (!live.shells && !live.children) return;
+    if (!live.shells && !live.children) return false;
     const cause = openCodeTeardownCause(reason);
     // A teardown cannot wait for kills to confirm: settle now, kill behind.
     const stopped = {
@@ -48931,7 +49021,7 @@ export function createAgentChatService(args: {
     };
     // The idle and budget paths only reach live work through the stale-work
     // backstop, which announces the stop itself.
-    if (reason === "idle_ttl" || reason === "budget_eviction") return;
+    if (reason === "idle_ttl" || reason === "budget_eviction") return true;
     const parts = [
       stopped.shells ? `${stopped.shells} background ${stopped.shells === 1 ? "command" : "commands"}` : null,
       stopped.children ? `${stopped.children} ${stopped.children === 1 ? "subagent" : "subagents"}` : null,
@@ -48941,6 +49031,7 @@ export function createAgentChatService(args: {
       noticeKind: "info",
       message: `${BRAND.NAME} stopped ${parts} ${cause}. Ask the agent to start ${stopped.shells + stopped.children === 1 ? "it" : "them"} again if still needed.`,
     });
+    return true;
   };
 
   /** Why ADE let go of an OpenCode session, as the end of a sentence. */
@@ -58712,6 +58803,7 @@ export function createAgentChatService(args: {
     // (effort, fast mode, directive) reuses the stale warm query.
     try { runtime.warmQuery?.close(); } catch { /* ignore */ }
     runtime.warmQuery = null;
+    if (!runtime.query) runtime.appliedPermissionMode = null;
     // Its thread was never written, so the id it was given is not resumable.
     // Drop it the way a cancelled in-flight warmup does.
     if (runtime.unwrittenWarmSessionId && runtime.sdkSessionId === runtime.unwrittenWarmSessionId) {
@@ -58751,6 +58843,7 @@ export function createAgentChatService(args: {
     try { runtime.query?.close(); } catch { /* ignore */ }
     runtime.inputPump?.close();
     runtime.query = null;
+    runtime.appliedPermissionMode = null;
     runtime.inputPump = null;
     runtime.queryGeneration += 1;
     claudePluginUi.detach(managed.session.id);
@@ -59410,6 +59503,7 @@ export function createAgentChatService(args: {
       assertCurrentStart();
     }
 
+    const usedWarm = Boolean(runtime.warmQuery);
     let sessionQuery: ClaudeQuery;
     try {
       sessionQuery = runtime.warmQuery
@@ -59424,6 +59518,15 @@ export function createAgentChatService(args: {
     }
     assertCurrentStart(sessionQuery);
     runtime.query = sessionQuery;
+    if (!usedWarm) {
+      // A resumed Claude SDK session can retain the permission mode stored in
+      // the prior session (and `setPermissionMode` is where stale-session or
+      // bypassPermissions upgrade errors surface), so only trust
+      // `options.permissionMode` as already applied for fresh sessions.
+      runtime.appliedPermissionMode = options.resume
+        ? null
+        : (normalizePersistedClaudePermissionMode(options.permissionMode) ?? null);
+    }
     runtime.inputPump = pump;
     runtime.warmQuery = null;
     claudePluginUi.attach(managed.session.id, sessionQuery);
@@ -59940,6 +60043,9 @@ export function createAgentChatService(args: {
           return;
         }
         runtime.warmQuery = warm;
+        runtime.appliedPermissionMode = options.resume
+          ? null
+          : (normalizePersistedClaudePermissionMode(options.permissionMode) ?? null);
 
         persistChatState(managed);
         logger.info("agent_chat.claude_prewarm_done", {
@@ -60004,6 +60110,7 @@ export function createAgentChatService(args: {
         });
         try { runtime.warmQuery?.close(); } catch { /* ignore */ }
         runtime.warmQuery = null;
+        if (!runtime.query) runtime.appliedPermissionMode = null;
       }
     })();
 
@@ -60290,6 +60397,7 @@ export function createAgentChatService(args: {
       forkFromSdkSessionId,
       forkResumeSessionAt: forkFromSdkSessionId ? persisted?.forkResumeSessionAt ?? null : null,
       query: null,
+        appliedPermissionMode: null,
         inputPump: null,
         queryStartPromise: null,
         pendingPostResultNext: null,
@@ -64994,7 +65102,7 @@ export function createAgentChatService(args: {
     // Only a person's choice moves the machine's defaults. A launch the
     // person did not configure (the onboarding tour's first chat on a cheap
     // model) opts out.
-    if (!runtimeActor && rememberAsLaunchDefaults !== false) rememberLaunchDefaults(managed.session);
+    if (!runtimeActor && rememberAsLaunchDefaults !== false) deferLaunchDefaults(managed.session);
     onNewSessionCommitted?.();
     return managed.session;
   };
@@ -65502,8 +65610,23 @@ export function createAgentChatService(args: {
     }
     assertChatRuntimeOwnedHere(sourceId, "hand off");
 
-    const managed = ensureManagedSession(sourceId);
-    const sourceSession = await getSessionSummary(sourceId);
+    if (!cliSource || cliSource.archivedAt || !isChatToolType(cliSource.toolType)) {
+      throw new Error("This chat is unavailable for handoff.");
+    }
+    const ended = cliSource.status !== "running";
+    const managed = ensureManagedSession(sourceId, ended ? { handoffSnapshot: true } : undefined);
+    // A regular summary reconciles missing parents and provider pointers.
+    // Leave the ended source exactly as it was.
+    const sourceSession: AgentChatSessionSummary | null = ended ? {
+      ...managed.session,
+      sessionId: sourceId,
+      title: cliSource.title,
+      startedAt: cliSource.startedAt,
+      endedAt: cliSource.endedAt,
+      lastOutputPreview: cliSource.lastOutputPreview,
+      summary: cliSource.summary,
+      nextWakeAt: null,
+    } : await getSessionSummary(sourceId);
     if (!sourceSession) {
       throw new Error(`Unable to load chat session '${sourceId}' for handoff.`);
     }
@@ -65511,9 +65634,17 @@ export function createAgentChatService(args: {
       throw new Error("Chat handoff is only available for work chats.");
     }
 
-    await recoverWedgedClaudeSessionForHandoff(managed);
-
-    ensureSessionIdleForHandoff(managed);
+    if (ended) {
+      assertChatNotMovedAway(sourceId, "turn_recovery");
+      assertChatNotMovingAway(sourceId, "turn_recovery");
+      if (!managed.closed || managed.deleted || managed.runtime || hasTurnStartInFlight(sourceId)
+        || hasLivePendingInput(managed) || managed.awaitingInputAtLoad) {
+        throw new Error("Finish the pending turn or question first.");
+      }
+    } else {
+      await recoverWedgedClaudeSessionForHandoff(managed);
+      ensureSessionIdleForHandoff(managed);
+    }
 
     const targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
     if (!targetDescriptor || targetDescriptor.deprecated) {
@@ -65546,6 +65677,9 @@ export function createAgentChatService(args: {
       resolvedTargetLaneId = requestedTargetLaneId;
     }
     const targetLaneId = resolvedTargetLaneId;
+    if (ended && targetLaneId === sourceLaneId && (await laneService.getSummary(targetLaneId))?.archivedAt) {
+      throw new Error("Pick an active lane for this handoff.");
+    }
     const sourceProvider = managed.session.provider;
     // "Fork from here": keep the conversation only through one finished turn.
     // The latest turn is an ordinary full fork. An earlier one forks natively
@@ -65556,21 +65690,27 @@ export function createAgentChatService(args: {
     if (requestedThroughTurnId && handoffMode !== "fork") {
       throw new Error("Choosing a turn to fork from only applies to a fork.");
     }
+    // A stopped provider thread may have been archived, or its account may
+    // be out of quota. Replay its saved conversation even on the same provider.
+    const savedHistory = ended && handoffMode === "fork" ? readTranscriptEnvelopes(managed, { includeBuffered: true }) : null;
+    if (cliSource.status === "detached" && deriveTranscriptTurnActive(savedHistory ?? readTranscriptEnvelopes(managed))) {
+      throw new Error("Wait for this chat to recover before handing it off.");
+    }
     const forkPoint = requestedThroughTurnId
-      ? sliceTranscriptThroughTurn(readTranscriptEnvelopes(managed, { includeBuffered: true }), requestedThroughTurnId)
+      ? sliceTranscriptThroughTurn(savedHistory ?? readTranscriptEnvelopes(managed, { includeBuffered: true }), requestedThroughTurnId)
       : null;
     if (requestedThroughTurnId && !forkPoint) {
       throw new Error("That turn isn't in this chat, or it hasn't finished. Fork from a finished turn.");
     }
     const forkFromEarlierTurn = forkPoint?.nextTurnId != null;
     let codexForkBeforeTurnId: string | null = null;
-    if (forkFromEarlierTurn && sourceProvider === "codex" && targetProvider === "codex") {
+    if (!ended && forkFromEarlierTurn && sourceProvider === "codex" && targetProvider === "codex") {
       const codexRuntime = await ensureCodexSessionRuntime(managed);
       if (codexServerSupportsForkBeforeTurn(codexRuntime.serverVersion)) {
         codexForkBeforeTurnId = forkPoint.nextTurnId;
       }
     }
-    const nativeFork = handoffMode === "fork"
+    const nativeFork = !ended && handoffMode === "fork"
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
       && (!forkFromEarlierTurn || codexForkBeforeTurnId != null || sourceProvider === "copilot" || sourceProvider === "pi");
@@ -65654,12 +65794,16 @@ export function createAgentChatService(args: {
     let brief = "";
     let usedFallbackSummary = false;
     if (handoffMode === "brief") {
-      const transcript = await getChatTranscript({
+      const transcript = ended ? await boundedChatTranscript(managed, 12, 12_000) : await getChatTranscript({
         sessionId: sourceId,
         limit: 12,
         maxChars: 12_000,
       });
       const artifacts = collectHandoffArtifacts(readTranscriptEnvelopes(managed));
+      if (ended && !transcript.entries.length && !trimLine(sourceSession.goal)
+        && !trimLine(sourceSession.summary) && !trimLine(sourceSession.completion?.summary)) {
+        throw new Error("No saved conversation to hand off.");
+      }
       const generatedBrief = await generateHandoffBrief({
         managed,
         sourceSession,
@@ -65679,12 +65823,13 @@ export function createAgentChatService(args: {
       ? buildFittedTranscriptReplay(
         forkPoint && forkFromEarlierTurn
           ? forkPoint.envelopes
-          : readTranscriptEnvelopes(managed, { includeBuffered: true }),
+          : savedHistory ?? readTranscriptEnvelopes(managed, { includeBuffered: true }),
         targetDescriptor.contextWindow,
         replayMaxCharsForProvider(targetProvider),
         compactReplayOptions(sourceId),
       )
       : null;
+    if (ended && replayFit?.turnCount === 0) throw new Error("No saved conversation to fork.");
     // The header alone always fits, so an empty string is not the signal: a
     // replay that kept none of the conversation is.
     if (replayFit && replayFit.turnCount > 0 && replayFit.keptTurnCount === 0) {
@@ -65711,10 +65856,19 @@ export function createAgentChatService(args: {
         ? args.fastTier === "ultrafast" ? "ultrafast" as const : null
         : managed.session.fastTier === "ultrafast" ? "ultrafast" as const : null
       : null;
-    // The caller's runtime actor stays for the permission ceiling. A handoff
-    // continues the source chat, so it passes no lineage field and records none.
+    // Only a stopped child is replaced. Forking a live chat should not
+    // create a second worker reporting to its parent.
+    const parentId = ended ? managed.session.orchestrationParentSessionId?.trim() : null;
+    const parent = parentId && parentId !== sourceId && !sessionService.get(parentId)?.archivedAt
+      && (parentSessionReachableHere(parentId) || externalParentReachable(parentId)) ? parentId : null;
+    const current = sessionService.get(sourceId);
+    if (!current || current.archivedAt || managed.deleted || (current.status !== "running") !== ended) {
+      throw new Error("This chat changed. Try handoff again.");
+    }
+    const inheritedAccess = ended && args.permissionMode ? undefined : managed.session;
     const created = await createSessionInternal({
       laneId: targetLaneId,
+      ...(parent ? { orchestrationParentSessionId: parent, spawnKind: managed.session.spawnKind, refuseFreeModelUnderParent: true } : {}),
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
       model: targetModel,
@@ -65726,18 +65880,18 @@ export function createAgentChatService(args: {
       ...(handoffFastTier ? { fastTier: handoffFastTier } : {}),
       // An access choice, like the sandbox below, so it follows the work.
       ...(targetProvider === "codex" && managed.session.codexDaybreak === true ? { codexDaybreak: true } : {}),
-      claudePermissionMode: args.claudePermissionMode ?? managed.session.claudePermissionMode,
-      codexApprovalPolicy: args.codexApprovalPolicy ?? managed.session.codexApprovalPolicy,
-      codexSandbox: args.codexSandbox ?? managed.session.codexSandbox,
-      codexConfigSource: args.codexConfigSource ?? managed.session.codexConfigSource,
-      opencodePermissionMode: args.opencodePermissionMode ?? managed.session.opencodePermissionMode,
-      droidPermissionMode: args.droidPermissionMode ?? managed.session.droidPermissionMode,
-      copilotPermissionMode: args.copilotPermissionMode ?? managed.session.copilotPermissionMode,
+      claudePermissionMode: args.claudePermissionMode ?? inheritedAccess?.claudePermissionMode,
+      codexApprovalPolicy: args.codexApprovalPolicy ?? inheritedAccess?.codexApprovalPolicy,
+      codexSandbox: args.codexSandbox ?? inheritedAccess?.codexSandbox,
+      codexConfigSource: args.codexConfigSource ?? inheritedAccess?.codexConfigSource,
+      opencodePermissionMode: args.opencodePermissionMode ?? inheritedAccess?.opencodePermissionMode,
+      droidPermissionMode: args.droidPermissionMode ?? inheritedAccess?.droidPermissionMode,
+      copilotPermissionMode: args.copilotPermissionMode ?? inheritedAccess?.copilotPermissionMode,
       copilotContextTier: args.copilotContextTier ?? managed.session.copilotContextTier,
       copilotAutoTier: args.copilotAutoTier !== undefined ? args.copilotAutoTier : managed.session.copilotAutoTier,
-      // Devin's own mode carries only when the caller named no generic one.
-      devinPermissionMode: args.devinPermissionMode
-        ?? (args.permissionMode ? undefined : managed.session.devinPermissionMode),
+      devinPermissionMode: args.devinPermissionMode ?? (args.permissionMode ? undefined : managed.session.devinPermissionMode),
+      musePermissionMode: args.musePermissionMode ?? inheritedAccess?.musePermissionMode,
+      acpPermissionMode: args.acpPermissionMode ?? inheritedAccess?.acpPermissionMode,
       permissionMode: args.permissionMode ?? managed.session.permissionMode,
       cursorModeId: args.cursorModeId !== undefined ? args.cursorModeId : managed.session.cursorModeId,
       cursorConfigValues: args.cursorConfigValues !== undefined
@@ -65813,7 +65967,7 @@ export function createAgentChatService(args: {
       // the new agent reads are always the same turns.
       const keptEnvelopes = forkPoint && forkFromEarlierTurn
         ? forkPoint.envelopes
-        : readTranscriptEnvelopes(managed);
+        : savedHistory ?? readTranscriptEnvelopes(managed);
       const sourceEnvelopes = keptEnvelopes.map((envelope) => ({
         ...envelope,
         sessionId: created.id,
@@ -66511,6 +66665,7 @@ export function createAgentChatService(args: {
   const packageCrossMachineForkTransport = async (
     managed: ManagedChatSession,
     laneWorktreePath: string,
+    options: { historyOnly?: boolean } = {},
   ): Promise<AgentChatCrossMachineForkTransport> => {
     const provider = managed.session.provider;
     if (provider === "droid") {
@@ -66578,7 +66733,14 @@ export function createAgentChatService(args: {
       }
       // The export API returns the session and its messages as one object;
       // `sanitize` strips secrets such as tool environment values.
-      const exported = await withOpenCodeClient(managed, (client) => client.experimental.session.export({ sessionID: sessionId, sanitize: true }));
+      // A history-only export is one-off (the ADE Cloud rest save just before
+      // the computer rests, a scout adoption): the last one out stops an
+      // unused server, which would otherwise sleep in memory.
+      const exported = await withOpenCodeClient(
+        managed,
+        (client) => client.experimental.session.export({ sessionID: sessionId, sanitize: true }),
+        { stopIfUnused: options.historyOnly === true },
+      );
       const exportedJson = Buffer.from(JSON.stringify(exported), "utf8");
       if (exportedJson.length > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) {
         throw crossMachineForkOversizeError(exportedJson.length);
@@ -66770,7 +66932,7 @@ export function createAgentChatService(args: {
     // same provider group (otherwise the replay-fork path runs: transcript
     // envelopes only, materialized onto a fresh destination thread).
     const forkTransport = mode === "fork" && targetProvider === managed.session.provider
-      ? await packageCrossMachineForkTransport(managed, lane.worktreePath).catch((error) => {
+      ? await packageCrossMachineForkTransport(managed, lane.worktreePath, { historyOnly: internal.historyOnly }).catch((error) => {
           // Fall back to the replay-fork path if a native session turns out
           // not to exist on disk (same as the legacy error, but non-fatal).
           logger.warn("agent_chat.cross_machine_fork_native_transport_unavailable", {
@@ -71308,6 +71470,9 @@ export function createAgentChatService(args: {
       );
     const agentText = relayNote ? `${relayNote}\n\n${withoutMessageSourceNote(trimmed)}` : trimmed;
 
+    // Recheck after the send's async preflight. A second question can
+    // open while a deferred note waits on lane or account setup.
+    assertChildNoteReady(managed, metadata);
     if (hasLivePendingInput(managed) && !metadata?.scheduledWake && !allowPendingInput) {
       throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
     }
@@ -72045,7 +72210,7 @@ export function createAgentChatService(args: {
 
   const emitDispatchedSendFailure = (prepared: PreparedSendMessage, error: unknown): void => {
     // The provider path already emitted this turn's error/failed/done set.
-    if (isCursorTurnAlreadyReported(error)) return;
+    if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
     emitManagedSendFailure(prepared.managed, error, prepared.turnId);
   };
 
@@ -79400,6 +79565,9 @@ export function createAgentChatService(args: {
       },
     });
     const loginOutcome = loginGate ? await loginGate : null;
+    if (loginGate && !prepared.optimisticCodexTurnStart && !prepared.optimisticCursorTurnStart && !prepared.optimisticDroidTurnStart) {
+      assertChildNoteReady(managed, metadata);
+    }
     for (const notice of loginLines ? loginOutcome?.notices ?? [] : []) {
       emitChatEvent(managed, { type: "system_notice", noticeKind: notice.severity, severity: notice.severity, status: notice.status, message: notice.message, providerLogin: notice.providerLogin });
     }
@@ -80683,7 +80851,7 @@ export function createAgentChatService(args: {
       : rawArgs;
     let args = expandedArgs;
     const throwForScheduledWakeRefusal = (reason: string, retryable = false): void => {
-      if (options?.releasingHeldSteer) throw new Error(reason);
+      if (options?.releasingHeldSteer || (args.metadata?.agentRelay && args.metadata.plainPrompt)) throw new Error(reason);
       // A card's hidden answer: its caller keeps the card open with the answer.
       if (args.metadata?.pendingInputAnswer) throw new Error(reason);
       if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
@@ -83279,6 +83447,68 @@ export function createAgentChatService(args: {
     return "message_session";
   };
 
+  const childNoteBlocked = (managed: ManagedChatSession): boolean =>
+    managed.awaitingInputAtLoad === true || Boolean(managed.awaitingInputAtLoadItemId)
+    || hasLivePendingInput(managed) || hasLiveSteeringInput(managed) || managed.asyncQuestions.size > 0
+    || (managed.runtime?.kind === "opencode" && managed.runtime.pendingForms.size > 0);
+
+  class ChildNoteDeferred extends Error {}
+  function assertChildNoteReady(managed: ManagedChatSession, metadata: AgentChatSendArgs["metadata"]): void {
+    if (managed.deliveringChildNote && metadata?.agentRelay && metadata.plainPrompt
+      && (serviceDisposed || managed.closed || managed.deleted || childNoteBlocked(managed))) {
+      throw new ChildNoteDeferred(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
+    }
+  }
+
+  // Keep these out of both the provider queue and the transcript until the
+  // answer lands. Even a queued user_message supersedes a restored card in
+  // pendingInputIsLatestWork. A busy chat releases one note at its next idle
+  // boundary, never via interrupt, steering, or the input-response path.
+  function scheduleChildNotes(managed: ManagedChatSession): void {
+    if (!managed.deferredChildNotes?.length || serviceDisposed) return;
+    setImmediate(() => {
+      void deliverChildNote(managed).catch((error: unknown) => {
+        logger.warn("agent_chat.child_note_deferred", { sessionId: managed.session.id, error: getErrorMessage(error) });
+      });
+    });
+  }
+
+  async function deliverChildNote(managed: ManagedChatSession): Promise<void> {
+    const sessionId = managed.session.id;
+    const next = managed.deferredChildNotes?.[0];
+    if (!next || serviceDisposed || managed.closed || managed.deleted || managed.deliveringChildNote
+      || managedSessions.get(sessionId) !== managed || childNoteBlocked(managed)
+      || managed.session.status !== "idle" || managed.turnAcceptedAt || runtimeMidTurn(managed)
+      || hasTurnStartInFlight(sessionId) || usageLimitHoldsQueue(managed)) return;
+    const row = sessionService.get(sessionId);
+    if (!row || row.archivedAt || row.status !== "running" || chatOwnedByAnotherBrain(sessionId)) return;
+    // A failed preflight (for example low disk space) starts no turn,
+    // so there may be no next idle event. Keep this attempt eligible for
+    // the existing service sweep until its transcript write succeeds.
+    managed.retryChildNote = true;
+    if (diskPressureMonitor?.canPerform("chat_turn").allowed === false) return;
+    assertChatNotMovingAway(sessionId, "message_session");
+    managed.deliveringChildNote = true;
+    const pendingTurnStart = claimPendingTurnStartHandle(sessionId);
+    try {
+      if (!managed.deliveredChildNoteIds?.has(next.id)) await sendMessage({
+        sessionId,
+        clientSendId: next.id,
+        text: next.text,
+        metadata: { agentRelay: { fromSessionId: next.fromSessionId }, plainPrompt: true },
+      }, { awaitDispatch: true, pendingTurnStart });
+      if (!managed.deliveredChildNoteIds?.has(next.id)) return;
+      await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${sessionId}.jsonl`), { throwOnError: true });
+      managed.retryChildNote = false;
+      managed.deferredChildNotes?.shift();
+      persistChatState(managed, { sync: true });
+      scheduleChildNotes(managed);
+    } finally {
+      if (!pendingTurnStart.handedOff) pendingTurnStart.release();
+      managed.deliveringChildNote = false;
+    }
+  }
+
   /**
    * `messageSession` (the CLI's `ade chat send`, MCP, drafts). A retry that
    * carries the client id of a message already written answers with the first
@@ -83295,7 +83525,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatMessageSessionResult> => clientSends.run(
     args.sessionId,
     clientSendId,
-    () => messageSessionOnce(args, options),
+    () => messageSessionOnce({ ...args, clientSendId }, options),
     () => ({
       sessionId: args.sessionId,
       kind: normalizeMessageSessionKind(args.kind),
@@ -83308,6 +83538,7 @@ export function createAgentChatService(args: {
 
   const messageSessionOnce = async (
     {
+      clientSendId,
       sessionId,
       text,
       kind,
@@ -83335,11 +83566,40 @@ export function createAgentChatService(args: {
     // auto-resume waiting on `providerLoginGate` or `prepareSessionLaunch`) so
     // this sender observes the active turn and queues/steers behind it instead
     // of starting a second turn that fails as `"Turn already active"`.
-    if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId);
-    const managed = ensureManagedSession(sessionId);
     const normalizedKind = normalizeMessageSessionKind(kind);
+    const sender = metadata?.agentRelay?.fromSessionId?.trim();
+    const noteSender = sender && sender !== sessionId && !options?.sentByUser
+      && (normalizedKind === "auto" || normalizedKind === "queue")
+      && !attachments.length && !contextAttachments.length && text.trim() && !leadingPromptCommandCharacter(text)
+      && (getSessionOrchestrationParentId(sender) ?? sessionService.get(sender)?.orchestrationParentSessionId) === sessionId
+      ? sender : null;
+    // A startup approval can itself be what the pending send is waiting on.
+    const live = managedSessions.get(sessionId);
+    if (hasTurnStartInFlight(sessionId) && !(noteSender && live && childNoteBlocked(live))) {
+      await waitForTurnStartInFlight(sessionId);
+    }
+    const managed = ensureManagedSession(sessionId);
     const statusBefore = managed.session.status;
-    const awaitingInputBefore = hasLivePendingInput(managed);
+    const awaitingInputBefore = hasLivePendingInput(managed) || Boolean(noteSender && childNoteBlocked(managed));
+    const key = noteSender && normalizeClientSendId(clientSendId);
+    const retryId = noteSender && key ? childNoteId(noteSender, key) : null;
+    if (retryId && managed.deliveredChildNoteIds?.has(retryId)) {
+      return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
+    }
+    if (noteSender && (awaitingInputBefore || managed.deferredChildNotes?.length) && !managed.deleted && !managed.closed) {
+      const queue = managed.deferredChildNotes ??= [];
+      const id = retryId ?? childNoteId(noteSender, randomUUID());
+      if (!queue.some((note) => note.id === id)) {
+        if (queue.length >= MAX_PENDING_STEERS) throw new Error("The child note queue is full.");
+        queue.push({ id, text, fromSessionId: noteSender });
+        if (!persistChatState(managed, { fsync: true })) {
+          queue.pop();
+          throw new Error("Could not save the child note.");
+        }
+      }
+      if (!awaitingInputBefore) scheduleChildNotes(managed);
+      return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "steer", delivery: "queued", queued: true };
+    }
     if (awaitingInputBefore && normalizedKind !== "wake") {
       throw new Error(
         `${PENDING_INPUT_SEND_BLOCKED_MESSAGE} See the pending input with \`daex chat pending ${sessionId} --text\`, `
@@ -90783,7 +91043,7 @@ export function createAgentChatService(args: {
   const hasActiveWorkloads = (): boolean => {
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
-      if (managed.session.status === "active") return true;
+      if (managed.session.status === "active" || managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
       if (hasLivePendingInput(managed)) return true;
       if (hasRuntimeActiveWorkload(managed.runtime)) return true;
     }
@@ -96115,9 +96375,18 @@ export function createAgentChatService(args: {
    * copies and every new piece of per-service state had to be remembered twice.
    */
   const beginDispose = (): void => {
-    // First, before anything in the drain can emit a turn's `done` event:
+    // A planned update continues eligible turns through the existing durable
+    // restart list. Preserve a blocking card instead of resuming past it.
+    for (const managed of managedSessions.values()) {
+      if ((brainStoppingForUpdate() || managed.deferredChildNotes?.length) && hasLivePendingInput(managed)) {
+        managed.awaitingInputAtLoad = true;
+        persistChatState(managed, { sync: true });
+      }
+    }
+    // Before anything in the drain can emit a turn's `done` event:
     // whatever the turn-settled path defers from here on must not run.
     flushAllCoalescedPersists();
+    flushPendingLaunchDefaults();
     serviceDisposed = true;
     forgetLiveTurnProject(projectRoot);
     runtimeBudget.unregister(runtimeBudgetParticipant);
@@ -96197,6 +96466,8 @@ export function createAgentChatService(args: {
     || runtimeMidTurn(managed)
     || hasRuntimeActiveWorkload(managed.runtime)
     || managed.backgroundLossWakePending === true
+    || Boolean(managed.deferredChildNotes?.length)
+    || managed.awaitingInputAtLoad === true
     || hasLivePendingInput(managed)
   );
 
@@ -96511,6 +96782,9 @@ export function createAgentChatService(args: {
       exemptionStale: boolean;
     }> = [];
     for (const [, managed] of managedSessions) {
+      // The provider might never have started. Re-enter the normal queue
+      // checks even in that case, and never bypass a new question.
+      if (managed.retryChildNote && !managed.deliveringChildNote) scheduleChildNotes(managed);
       if (!managed.runtime || managed.closed) continue;
       if (isRuntimeProtectedFromIdleReap(managed, now)) continue;
       const silentForMs = now - managed.lastActivityTimestamp;
@@ -98686,7 +98960,34 @@ export function createAgentChatService(args: {
     applySessionUpdate(args, { keepsChain: false, releasesLimit: true });
 
   const launchDefaults = createChatLaunchDefaultsStore(args.machineAdeHome);
-  const rememberLaunchDefaults = launchDefaults.remember;
+  let pendingLaunchDefaultsSession: AgentChatSession | null = null;
+  let pendingLaunchDefaultsTimer: ReturnType<typeof setImmediate> | null = null;
+  const clearPendingLaunchDefaults = (): void => {
+    if (pendingLaunchDefaultsTimer) {
+      clearImmediate(pendingLaunchDefaultsTimer);
+      pendingLaunchDefaultsTimer = null;
+    }
+    pendingLaunchDefaultsSession = null;
+  };
+  const flushPendingLaunchDefaults = (): void => {
+    const pending = pendingLaunchDefaultsSession;
+    clearPendingLaunchDefaults();
+    if (pending) launchDefaults.remember(pending);
+  };
+  const deferLaunchDefaults = (session: AgentChatSession): void => {
+    if (serviceDisposed) {
+      rememberLaunchDefaults(session);
+      return;
+    }
+    pendingLaunchDefaultsSession = { ...session };
+    if (!pendingLaunchDefaultsTimer) {
+      pendingLaunchDefaultsTimer = setImmediate(flushPendingLaunchDefaults);
+    }
+  };
+  const rememberLaunchDefaults = (session: AgentChatSession): void => {
+    clearPendingLaunchDefaults();
+    launchDefaults.remember(session);
+  };
 
   const LAUNCH_DEFAULT_UPDATE_FIELDS: ReadonlyArray<keyof AgentChatUpdateSessionArgs> = [
     "modelId", "reasoningEffort", "fastMode", "codexFastMode", "interactionMode", "permissionMode",
@@ -98714,6 +99015,7 @@ export function createAgentChatService(args: {
   };
 
   const getLaunchDefaults = (): AgentChatLaunchDefaults | null => {
+    flushPendingLaunchDefaults();
     const defaults = launchDefaults.get();
     if (!defaults) return null;
     // Every client that opens a new chat reads this, so the account's Fast

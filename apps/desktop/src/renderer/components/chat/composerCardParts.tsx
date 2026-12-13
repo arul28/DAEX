@@ -172,8 +172,8 @@ export function CardBannerButtons({
         type="button"
         className="ade-icc-close"
         disabled={responding}
-        title="Not now (Esc)"
-        aria-label="Not now"
+        title="Close request"
+        aria-label="Close request"
         data-testid={`${testIdPrefix}-decline`}
         onClick={() => {
           if (signingIn) cancelSignIn?.();

@@ -250,6 +250,8 @@ struct MobileProjectSummary: Codable, Equatable, Identifiable {
   /// of guessing from a same-named local directory.
   var repoOwner: String?
   var repoName: String?
+  /// Host-derived settings identity for non-GitHub repositories.
+  var repoScopeKey: String?
   var defaultBaseRef: String?
   var lastOpenedAt: String?
   var iconDataUrl: String?

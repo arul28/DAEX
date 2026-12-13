@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { createExpoMetroTunnelHost, rewriteExpoManifestLoopback } from "./expoMetroTunnelHost";
-import { tryBuildAppleSharePlan } from "../../cliAppleShare";
 import { tryBuildApplePhysicalDevicePlan } from "../../cliAppleDevice";
 import { firstPositional, readFlag, readNumberOption, readValue } from "../../cli";
 
@@ -48,7 +47,7 @@ describe("expoMetroTunnelHost & CLI apple helpers contract", () => {
     expect(host.getLanePreviewStatus("lane-1")).toBeNull();
   });
 
-  it("parses apple share and physical device flags before positionals and maps exit codes on failure", () => {
+  it("maps physical device run/devices failures to exit code 1", () => {
     const makeHelpers = () => ({
       readFlag,
       readValue,
@@ -57,23 +56,6 @@ describe("expoMetroTunnelHost & CLI apple helpers contract", () => {
       rootArgs: () => ({}),
       laneId: "lane-1",
     });
-
-    const schemePlan = tryBuildAppleSharePlan("share", ["--scheme", "Demo"], makeHelpers());
-    expect(schemePlan?.method).toBe("shareApp");
-    expect(schemePlan?.payload.scheme).toBe("Demo");
-    expect(schemePlan?.payload.path).toBeUndefined();
-
-    const cloudPlan = tryBuildAppleSharePlan("share", ["--label", "dev", "--cloud"], makeHelpers());
-    expect(cloudPlan?.payload.label).toBe("dev");
-    expect(cloudPlan?.payload.preferCloud).toBe(true);
-    expect(cloudPlan?.payload.path).toBeUndefined();
-
-    // Crashes read vs write split.
-    const listCrashes = tryBuildAppleSharePlan("share", ["crashes"], makeHelpers());
-    expect(listCrashes?.method).toBe("shareCrashes");
-    const dlCrashes = tryBuildAppleSharePlan("share", ["crashes", "--out", "./crashes"], makeHelpers());
-    expect(dlCrashes?.method).toBe("shareCrashesDownload");
-    expect(dlCrashes?.payload.outDir).toBe("./crashes");
 
     // Physical run/devices exit codes must return 1 on failure/unsupported.
     const runPlan = tryBuildApplePhysicalDevicePlan("run", ["--on", "my-iphone"], makeHelpers());

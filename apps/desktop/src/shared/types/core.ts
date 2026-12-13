@@ -465,7 +465,7 @@ export type AutoUpdatePreferences = {
 };
 
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
-  automaticInstall: false,
+  automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
 
@@ -473,6 +473,8 @@ export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
   /** Older brains may omit these fields; their updates use the existing in-app flow. */
   installMode?: "automatic" | "manual";
+  /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
+  automaticInstall?: boolean;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;
@@ -750,6 +752,11 @@ export type AppNavigationTarget =
       ownership?: DeeplinkOwnership | null;
       /** From a link: the account project (`ap_…`), with or without the pair. */
       accountProjectId?: string | null;
+      /**
+       * From a link with no pair: the computer that holds a chat no project
+       * owns (a personal or scout chat). Used like the pair's machine.
+       */
+      accountMachineKey?: string | null;
       /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work

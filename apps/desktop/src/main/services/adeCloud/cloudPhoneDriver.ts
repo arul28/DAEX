@@ -156,12 +156,20 @@ export type CloudPhoneRunInput = {
  * be read) only when a driver asks, each at most once. `packedDigest`: its
  * contents read again right after `packZip`, so an app rebuilt between the
  * lookup and the pack is never registered under the digest it was looked up by.
+ * `bundleName` (`MyApp.app`) and `bundleId` (its Info.plist's, when read):
+ * what a phone that unpacks the archive itself checks it installed.
  */
 export type CloudPhoneApp = {
   pack: () => Promise<CloudPhonePacked>;
   packZip: () => Promise<CloudPhonePacked>;
   digest: () => Promise<string | null>;
   packedDigest: () => Promise<string | null>;
+  /** Its contents read again right after `pack`: equal to `digest` only when the `.tar.gz` holds that app. */
+  packedTarDigest: () => Promise<string | null>;
+  /** Throws when the call that wants this app was stopped: a driver checks it before each upload and install. */
+  stillWanted?: () => void;
+  bundleName: string;
+  bundleId: string | null;
 };
 
 /** An unsigned ARM64 `.ipa` built on the runner with no Apple Developer account and no phone (`unsignedIpaOnRunner`). */
@@ -212,7 +220,7 @@ export type CloudPhoneDriver = {
    * appearance, … A launch's `args` are its launch arguments, one token each
    * (a provider that takes one string gets them joined); `env`, its env values.
    */
-  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string }): Promise<CloudPhoneToolAnswer>;
+  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string; skipSettle?: boolean }): Promise<CloudPhoneToolAnswer>;
   logs(phone: CloudPhoneHeld, input: { app?: string; since?: string; grep?: string; waitFor?: string; crashes?: boolean }): Promise<CloudPhoneToolAnswer>;
   /** `start`, then `stop`: the stop answers the video. */
   record(phone: CloudPhoneHeld, action: "start" | "stop"): Promise<{ answer: CloudPhoneToolAnswer; video: { bytes: Buffer; extension: "mp4" | "mov" } | null }>;

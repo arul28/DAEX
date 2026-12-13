@@ -3982,6 +3982,10 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AppleDevicePosture>;
         getDuoModel: (pin?: OpenProjectBinding | null) => Promise<AppleDuoModelResult>;
+        clearSpendConsent?: (
+          args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+          pin: OpenProjectBinding,
+        ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
         setPlanPreference?: (
           args: {
             slot: string;
@@ -6479,7 +6483,8 @@ declare global {
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
       updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
-      updateQuitAndInstall: (options?: { resumeChats?: boolean }) => Promise<boolean>;
+      /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
+      updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;
       updateCancelAutoApply: () => Promise<boolean>;
       updateDismissInstalledNotice: () => Promise<void>;
       /** Quits and reopens ADE after the usual quit warnings. False when unavailable. */

@@ -59,6 +59,28 @@ afterEach(() => {
 });
 
 describe("layerStore", () => {
+  it("records when a layer was applied, not when it was staged, and keeps it across later state writes", () => {
+    const root = makeTempDir("ade-layer-store-activated-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    let now = 1_000;
+    const store = createLayerStore({ layersRootDir: root, component: "desktop", nowMs: () => now });
+
+    const staged = store.stage({ ...makeSignedLayer({ id: "1-aaaaaaaaaaaa", version: "1.2.101", seq: 1 }, kp.privateKey), keySet, runtimeEnv: RUNTIME });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    now = 8 * 60 * 60_000 + 0.75; // applied hours after it was staged
+    expect(store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
+    now += 60_000;
+    store.markHealthy(staged.layerId, 1);
+
+    // A fresh store reads the persisted file, as the next launch does.
+    const reread = createLayerStore({ layersRootDir: root, component: "desktop" }).readState();
+    expect(reread.current).toBe("1-aaaaaaaaaaaa");
+    expect(reread.activated).toEqual({ layerId: "1-aaaaaaaaaaaa", atMs: 8 * 60 * 60_000 });
+    expect(reread.updatedAtMs).toBe(8 * 60 * 60_000 + 60_000.75);
+  });
+
   it("stages, activates, falls back to previousGood on quarantine, and GCs old layers", () => {
     const root = makeTempDir("ade-layer-store-");
     const kp = generateKeyPair();

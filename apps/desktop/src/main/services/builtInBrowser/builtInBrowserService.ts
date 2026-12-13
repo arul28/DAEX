@@ -174,6 +174,7 @@ import {
   agentActionEffect,
   agentActionTargetForTrace,
   createAgentActionEffectTracker,
+  noteAgentActionAfterInputState,
   noteAgentActionBaseline,
   noteAgentActionResolved,
   type AgentActionEffectTracker,
@@ -4388,6 +4389,7 @@ function createBuiltInBrowserWindowService(args: {
         tracker,
         await evaluateBrowserDom(tab.webContents, {
           maxElements: normalizeObservationMaxElements(input.maxElements),
+          ...(tracker.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
         }),
       );
     } catch (error) {
@@ -7904,9 +7906,10 @@ function createBuiltInBrowserWindowService(args: {
           err: unavailable,
         });
       }
+      const effectTracker = actionEffectTrackers.get(tab)?.tracker ?? null;
       const snapshot = input.includeDom === false
         ? null
-        : await readDomSnapshot(tab.webContents, input).catch((error) => {
+        : await readDomSnapshot(tab.webContents, input, effectTracker).catch((error) => {
             logger()?.debug("built_in_browser.observe_dom_failed", {
               err: error instanceof Error ? error.message : String(error),
             });
@@ -9150,10 +9153,13 @@ function createBuiltInBrowserWindowService(args: {
   const readDomSnapshot = async (
     wc: WebContents,
     input: BuiltInBrowserObservationArgs,
+    tracker: AgentActionEffectTracker | null = null,
   ): Promise<BuiltInBrowserDomSnapshot | null> => {
     const result = await evaluateBrowserDom(wc, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
+      ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
+    if (tracker) noteAgentActionAfterInputState(tracker, result);
     return normalizeDomSnapshot(isRecord(result) ? result.snapshot : null);
   };
 
@@ -9224,9 +9230,11 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser click requires x/y, selector, text, testId, elementIndex, or handle.");
     }
 
+    const tracker = actionEffectTrackers.get(tab)?.tracker;
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       locate: await elementLocatePayloadForInput(tab, input),
+      ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
     const error = stringOrNull(record.error);
@@ -9236,7 +9244,6 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("No matching browser element was found for click.");
     }
     if (target.disabled) throw new Error("Matching browser element is disabled.");
-    const tracker = actionEffectTrackers.get(tab)?.tracker;
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
     return {
@@ -9254,6 +9261,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!hasElementTarget(input)) {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
+    const tracker = actionEffectTrackers.get(tab)?.tracker;
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       focus: true,
@@ -9261,6 +9269,7 @@ function createBuiltInBrowserWindowService(args: {
       clear: options.clear === true,
       editableRequired: options.clear === true,
       locate: await elementLocatePayloadForInput(tab, input),
+      ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
     const error = stringOrNull(record.error);
@@ -9268,7 +9277,6 @@ function createBuiltInBrowserWindowService(args: {
     const target = normalizeElementSnapshot(record.target);
     if (!target) throw new Error("No matching browser element was found.");
     if (target.disabled) throw new Error("Matching browser element is disabled.");
-    const tracker = actionEffectTrackers.get(tab)?.tracker;
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
     return target;

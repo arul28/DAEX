@@ -28,22 +28,25 @@ struct BotProfileSheet: View {
   @State private var tab: BotProfileTab = .activity
   @State private var previewProof: BotOutputProof?
   @Environment(\.openURL) private var openURL
+  @Environment(\.dismiss) private var dismiss
 
   var body: some View {
     ScrollView {
       VStack(spacing: 0) {
         VStack(spacing: 6) {
           BotAvatarView(look: bot.look, size: 96, state: home.offline ? .still : (working ? .thinking : .still), offline: home.offline, label: "\(bot.name), \(status.lowercased())")
+            .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 210) }
           Text(bot.name)
-            .font(.system(.title3, design: .rounded).weight(.bold))
+            .font(.system(.title2, design: .rounded).weight(.bold))
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
+            .fixedSize(horizontal: false, vertical: true)
           Text(status)
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(home.offline || status == "Needs you" ? ADEColor.warningText : ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.top, 22)
+        .multilineTextAlignment(.center)
+        .padding(.top, 24)
         ADEKitSegmented(selection: $tab, options: BotProfileTab.allCases.map { ($0, $0.title) })
           .padding(.top, 16)
         VStack(alignment: .leading, spacing: 0) {
@@ -55,11 +58,14 @@ struct BotProfileSheet: View {
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 8)
-        Color.clear.frame(height: 24)
+        .padding(.top, 12)
       }
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+      .frame(maxWidth: .infinity)
       .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
+    .adeAtmosphericBackground(.sheet, accent: bot.look.tintColor)
     .scrollBounceBehavior(.basedOnSize)
     .onAppear { if let initialTab { tab = initialTab } }
     .task(id: tab) { await load(tab) }
@@ -93,30 +99,32 @@ struct BotProfileSheet: View {
   @ViewBuilder
   private var activity: some View {
     if let unreachableLine, home.offline {
-      CtoEmptyLine(symbol: "cup.and.saucer", text: unreachableLine)
+      ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine offline", message: unreachableLine, tint: bot.look.tintColor)
     } else {
       CtoSectionTitle(title: "Now")
       let open = model.children.filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
       if working {
         HStack(spacing: 10) {
-          BotAvatarView(look: bot.look, size: 20)
+          BotAvatarView(look: bot.look, size: 36)
+            .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 62) }
           Text(liveStep ?? "Working")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(minHeight: 36)
+        .adeKitCard(padding: 12)
+        .padding(.bottom, 8)
       }
       if !open.isEmpty {
         ADESettingsRows {
           ForEach(open.prefix(6), id: \.sessionId) { child in
             HStack(spacing: 10) {
               WorkProviderBareLogo(provider: child.provider, fallbackSymbol: providerIcon(child.provider), tint: providerTint(child.provider), size: 15)
-                .frame(width: 24)
+                .frame(width: 36, height: 36)
               Text(child.title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil ?? "Untitled chat")
                 .font(.subheadline)
                 .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
               Spacer(minLength: 8)
               ADEKitTag(text: child.awaitingInput == true ? "Needs you" : "Working", tone: child.awaitingInput == true ? .warn : .ok)
             }
@@ -127,7 +135,19 @@ struct BotProfileSheet: View {
       } else if let readError = model.errors["children"], !working {
         BotReadFailedLine(what: "what's running", error: readError) { await model.loadActivity(bot, sync: syncService) }
       } else if !working {
-        CtoEmptyLine(symbol: "cup.and.saucer", text: model.loading.contains("children") ? "Loading…" : "Nothing running")
+        if model.loading.contains("children") {
+          ADESettingsLoadingRow(title: "Loading activity…").adeKitCard(padding: nil)
+        } else {
+          ADEEmptyStateView(
+            symbol: "cup.and.saucer", title: "Nothing running",
+            message: "Tasks appear here as \(bot.name) works.", tint: bot.look.tintColor
+          ) {
+            if home.live || home.resting {
+              Button("Back to chat") { dismiss() }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+            }
+          }
+        }
       }
       if model.needs.isEmpty, model.errors["children"] == nil, let readError = model.errors["needs"] {
         BotReadFailedLine(what: "what's waiting on you", error: readError) { await model.loadActivity(bot, sync: syncService) }
@@ -140,11 +160,11 @@ struct BotProfileSheet: View {
               Text(need.line)
                 .font(.subheadline)
                 .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
               Text(need.childTitle)
                 .font(.footnote)
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, ADEKit.inset)
             .padding(.vertical, 9)
@@ -157,15 +177,20 @@ struct BotProfileSheet: View {
         let items = (model.memory?.openWork ?? []).filter { $0.doneAt == nil }
         if model.memory == nil, let readError = model.errors["memory"] {
           BotReadFailedLine(what: "open work", error: readError) { await model.loadMemory(bot, sync: syncService) }
+        } else if model.memory == nil && model.loading.contains("memory") {
+          ADESettingsLoadingRow(title: "Loading open work…").adeKitCard(padding: nil)
         } else if items.isEmpty {
-          CtoEmptyLine(symbol: "checklist", text: "Nothing open")
+          Label("Nothing open", systemImage: "checkmark.circle")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .adeKitCard()
         } else {
           ADESettingsRows {
             ForEach(items.prefix(6)) { item in
               Text(item.title ?? item.text)
                 .font(.subheadline)
                 .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, ADEKit.inset)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -173,7 +198,11 @@ struct BotProfileSheet: View {
           }
         }
       } else if let unreachableLine {
-        CtoEmptyLine(symbol: "cup.and.saucer", text: unreachableLine)
+        Text(unreachableLine)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 12)
       }
     }
   }
@@ -198,7 +227,7 @@ struct BotProfileSheet: View {
               detail: "\(pr.state == "draft" ? "Draft" : "Open") · #\(pr.githubPrNumber ?? 0)",
               when: pr.updatedAt)
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
           .disabled(pr.githubUrl == nil)
           .accessibilityHint("Opens the pull request")
         }
@@ -212,13 +241,13 @@ struct BotProfileSheet: View {
           Button { previewProof = item } label: {
             outputRow(symbol: item.symbol, title: item.title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil ?? item.kindWord, detail: item.kindWord, when: item.createdAt)
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEKitRowButtonStyle())
         }
       }
       if proof.count > 6 {
         Text("+\(proof.count - 6) more")
           .font(.footnote)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
           .padding(.top, 6)
       }
     }
@@ -226,25 +255,22 @@ struct BotProfileSheet: View {
 
   private func outputRow(symbol: String, title: String, detail: String, when: String?) -> some View {
     HStack(spacing: 10) {
-      Image(systemName: symbol)
-        .font(.system(size: 14, weight: .medium))
-        .foregroundStyle(ADEColor.accent)
-        .frame(width: 24)
+      ADESettingsIconTile(symbol: symbol, size: 36)
       VStack(alignment: .leading, spacing: 1) {
         Text(title)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
+          .fixedSize(horizontal: false, vertical: true)
         Text(detail)
           .font(.footnote)
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
       if let when {
         Text(relativeTimestampCompact(when))
           .font(.footnote)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       }
     }
     .padding(.horizontal, ADEKit.inset)
@@ -255,12 +281,11 @@ struct BotProfileSheet: View {
   @ViewBuilder
   private var memory: some View {
     if let unreachableLine, !home.live {
-      CtoEmptyLine(symbol: "bookmark", text: unreachableLine)
+      ADEEmptyStateView(
+        symbol: "bookmark", title: home.offline ? "Machine offline" : "Memory is resting",
+        message: unreachableLine, tint: bot.look.tintColor
+      )
     } else {
-      CtoSectionTitle(title: "Notes") {
-        Button("Edit", action: onOpenSettings)
-          .font(.footnote.weight(.semibold))
-      }
       let lines = (model.memory?.memory ?? "")
         .split(separator: "\n")
         .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -268,13 +293,22 @@ struct BotProfileSheet: View {
         .map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : $0 }
       if model.memory == nil, let readError = model.errors["memory"] {
         BotReadFailedLine(what: "notes", error: readError) { await model.loadMemory(bot, sync: syncService) }
+      } else if lines.isEmpty && model.loading.contains("memory") {
+        ADELoadingStateView(title: "Loading memory…")
       } else if lines.isEmpty {
-        CtoEmptyLine(
-          symbol: "bookmark",
-          text: model.loading.contains("memory") ? "Loading…" : "No notes yet",
-          hint: model.loading.contains("memory") ? nil : "Tell \(bot.name) something worth keeping"
-        )
+        ADEEmptyStateView(
+          symbol: "bookmark", title: "No notes yet",
+          message: "Tell \(bot.name) something worth keeping, or add a note in settings.",
+          tint: bot.look.tintColor
+        ) {
+          Button("Edit", action: onOpenSettings)
+            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+        }
       } else {
+        CtoSectionTitle(title: "Notes") {
+          Button("Edit", action: onOpenSettings)
+            .buttonStyle(ADEKitButtonStyle())
+        }
         ADESettingsRows {
           ForEach(Array(lines.prefix(30).enumerated()), id: \.offset) { _, line in
             Text(line)
@@ -287,7 +321,8 @@ struct BotProfileSheet: View {
         }
       }
       if model.memory != nil, let error = model.errors["memory"] {
-        ADESettingsNotice(message: error, tone: .crit).padding(.top, 10)
+        BotReadFailedLine(what: "notes", error: error) { await model.loadMemory(bot, sync: syncService) }
+          .padding(.top, 10)
       }
     }
   }
@@ -295,17 +330,20 @@ struct BotProfileSheet: View {
   @ViewBuilder
   private var computer: some View {
     if home.offline {
-      CtoEmptyLine(symbol: "display", text: "\(home.label) is offline.")
+      ADEEmptyStateView(
+        symbol: "display", title: "\(home.label) is offline.",
+        message: "Its windows will appear here when it reconnects.", tint: bot.look.tintColor
+      )
     } else if home.resting || model.computer?.resting == true {
       savedComputer
     } else if !home.live {
-      CtoEmptyLine(symbol: "display", text: "Nothing open", hint: "It shows what \(bot.name) has open while its computer is awake.")
+      emptyComputer
     } else if let error = model.errors["computer"] {
       BotReadFailedLine(what: "what it has open", error: error) { await model.loadComputer(bot, sync: syncService) }
     } else if let snapshot = model.computer {
       let uses = snapshot.listedUses
       if snapshot.screen == nil && uses.isEmpty {
-        CtoEmptyLine(symbol: "display", text: "Nothing open")
+        emptyComputer
       } else {
         if let screen = snapshot.screen {
           BotScreenWatchSection(
@@ -324,8 +362,16 @@ struct BotProfileSheet: View {
         }
       }
     } else {
-      CtoEmptyLine(symbol: "display", text: "Loading…")
+      ADELoadingStateView(title: "Loading computer…")
     }
+  }
+
+  private var emptyComputer: some View {
+    ADEEmptyStateView(
+      symbol: "display", title: "Nothing open",
+      message: "Windows and tools appear here when \(bot.name) uses its computer.",
+      tint: bot.look.tintColor
+    )
   }
 
   /// A resting DAEX Cloud scout: what its computer had open at its last save,
@@ -337,17 +383,15 @@ struct BotProfileSheet: View {
       toolRows(uses, saved: true)
       Text("Its live view opens while its \(Brand.cloudName) computer works.")
         .font(.footnote)
-        .foregroundStyle(ADEColor.textMuted)
+        .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.top, 8)
     } else if let readError = model.errors["saved"] {
       BotReadFailedLine(what: "what it last had open", error: readError) { await model.loadComputer(bot, sync: syncService) }
+    } else if model.savedToolUse == nil {
+      ADELoadingStateView(title: "Loading saved activity…")
     } else {
-      CtoEmptyLine(
-        symbol: "display",
-        text: model.savedToolUse == nil ? "Loading…" : "Nothing open",
-        hint: "What it opens shows here while its \(Brand.cloudName) computer works."
-      )
+      emptyComputer
     }
   }
 
@@ -364,15 +408,15 @@ struct BotProfileSheet: View {
           }
           .font(.system(size: 14))
           .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 24)
+          .frame(width: 36, height: 36)
           VStack(alignment: .leading, spacing: 1) {
             Text(sessionToolUseLabel(use))
               .font(.subheadline)
               .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
+              .fixedSize(horizontal: false, vertical: true)
             Text(!saved && use.held ? "Held now" : "Used \(relativeTimestamp(use.lastUsedAt))")
               .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
           }
           Spacer(minLength: 0)
         }
@@ -421,14 +465,13 @@ private struct BotScreenWatchSection: View {
       CtoSectionTitle(title: screen.product) {
         if canWatch {
           Button(watching ? "Stop watching" : "Watch") { toggle() }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
+            .buttonStyle(ADEKitButtonStyle())
             .accessibilityHint(watching ? "Stops the live view." : "Shows \(bot.name)'s screen live.")
         }
       }
       Text(stateLine)
         .font(.footnote)
-        .foregroundStyle(ADEColor.textMuted)
+        .foregroundStyle(ADEColor.textSecondary)
         .padding(.bottom, 8)
       if watching {
         Group {
@@ -445,7 +488,10 @@ private struct BotScreenWatchSection: View {
         .padding(.bottom, 10)
       }
       if screen.windows.isEmpty {
-        CtoEmptyLine(symbol: "macwindow", text: "No windows open")
+        ADEEmptyStateView(
+          symbol: "macwindow", title: "No windows open",
+          message: "Open windows will appear here.", tint: bot.look.tintColor
+        )
       } else {
         ADESettingsRows {
           ForEach(screen.windows) { window in
@@ -453,22 +499,21 @@ private struct BotScreenWatchSection: View {
               Image(systemName: "macwindow")
                 .font(.system(size: 14))
                 .foregroundStyle(ADEColor.textSecondary)
-                .frame(width: 24)
+                .frame(width: 36, height: 36)
               VStack(alignment: .leading, spacing: 1) {
                 Text(window.shownTitle)
                   .font(.subheadline)
                   .foregroundStyle(ADEColor.textPrimary)
-                  .lineLimit(1)
+                  .fixedSize(horizontal: false, vertical: true)
                 Text(window.minimized ? "\(window.appName), minimized" : window.appName)
                   .font(.footnote)
-                  .foregroundStyle(ADEColor.textMuted)
-                  .lineLimit(1)
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
               }
               Spacer(minLength: 0)
             }
             .padding(.horizontal, ADEKit.inset)
             .frame(minHeight: 48)
-            .opacity(window.minimized ? 0.7 : 1)
           }
         }
       }
@@ -477,7 +522,7 @@ private struct BotScreenWatchSection: View {
           ? "Its live view opens while \(homeLabel) is connected."
           : "Watching its screen from the phone needs a newer \(Brand.name) on \(homeLabel).")
           .font(.footnote)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.top, 8)
       } else if watching, !fixture {
@@ -486,7 +531,13 @@ private struct BotScreenWatchSection: View {
           .padding(.top, 10)
       }
       if let closeError {
-        Text(closeError).font(.footnote).foregroundStyle(ADEColor.danger).padding(.top, 6)
+        ADENoticeCard(
+          title: "Couldn't close the screen", message: closeError,
+          icon: "exclamationmark.triangle", tint: ADEColor.danger,
+          actionTitle: "Try again", action: { confirmClose = true },
+          onDismiss: { self.closeError = nil }
+        )
+        .padding(.top, 10)
       }
     }
     .confirmationDialog("Close \(bot.name)'s screen?", isPresented: $confirmClose, titleVisibility: .visible) {
@@ -584,7 +635,18 @@ struct BotProofPreviewSheet: View {
               .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
               .accessibilityLabel(proof.title ?? "Screenshot")
           } else if proof.isPicture && home.live && !failed {
-            ProgressView().frame(maxWidth: .infinity, minHeight: 160)
+            ADELoadingStateView(title: "Loading screenshot…")
+          } else if failed {
+            ADEEmptyStateView(
+              symbol: "photo", title: "Couldn't load the screenshot",
+              message: "The screenshot is stored on \(home.label).", tint: ADEColor.warning
+            ) {
+              Button("Try again") {
+                failed = false
+                Task { await loadPicture() }
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+            }
           } else {
             Text("\(proof.kindWord) filed on \(home.label).")
               .font(.subheadline)
@@ -593,11 +655,15 @@ struct BotProofPreviewSheet: View {
           if let description = proof.description?.nonEmptyOrNil {
             Text(description)
               .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
           }
         }
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(20)
+        .padding(.bottom, 24)
       }
+      .adeAtmosphericBackground(.sheet, accent: bot.look.tintColor)
       .navigationTitle(proof.title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil ?? proof.kindWord)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

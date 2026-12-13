@@ -55,7 +55,9 @@ export function UpdateRequiredScreen({
     const resumeChats = resumableChatCount(impact) > 0 && impact.continueAfterRestart !== false;
     let started = false;
     try {
-      started = await window.ade.updateQuitAndInstall({ resumeChats });
+      // This gate covers the app, so nothing could be saved first; the
+      // card says unsaved edits may be lost.
+      started = await window.ade.updateQuitAndInstall({ resumeChats, unsavedWorkConfirmed: true });
     } catch {
       started = false;
     }
@@ -130,7 +132,7 @@ export function UpdateRequiredScreen({
             </span>
             <h1 id="update-required-title" className="ade-glass-title">Update {BRAND.NAME} to keep working</h1>
             <p className="ade-glass-sub">
-              This version of {BRAND.NAME} is no longer supported. Your lanes, chats and work are saved. They will be here after the update.
+              This version of {BRAND.NAME} is no longer supported. Your lanes and chats are saved and will be here after the update. Unsaved edits may be lost.
             </p>
             <p className="ade-glass-sub" data-testid="update-required-versions">
               <span style={{ fontVariantNumeric: "tabular-nums" }}>{requirement.currentVersion}</span>

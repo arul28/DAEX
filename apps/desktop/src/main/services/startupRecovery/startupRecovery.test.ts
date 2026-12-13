@@ -181,6 +181,20 @@ describe("Beta -> Go back -> Stable track and policy sync", () => {
     feed.beginSwitch("beta");
     expect(feed.acceptsOffer("1.2.142-beta.3")).toBe(false);
     expect(feed.acceptsOffer("1.2.142-beta.4")).toBe(true);
+
+    // Unset autoUpdatePreferences (fresh default-ON install) also records pausedAutomaticInstall: true on rollback.
+    const freshHome = makeTempDir("ade-goback-default-on-");
+    const freshStatePath = path.join(freshHome, "ade-state.json");
+    recordMachineWentBack({
+      globalStatePath: freshStatePath,
+      fromVersion: "1.2.146",
+      toVersion: "1.2.145",
+      logger,
+      env: { ADE_HOME: freshHome },
+    });
+    const freshState = readGlobalState(freshStatePath);
+    expect(freshState.wentBackFrom?.pausedAutomaticInstall).toBe(true);
+    expect(freshState.autoUpdatePreferences?.automaticInstall).toBe(false);
   });
 });
 

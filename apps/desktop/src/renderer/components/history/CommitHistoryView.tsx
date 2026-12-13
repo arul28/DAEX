@@ -48,6 +48,7 @@ import { fgTint } from "../lanes/laneDesignTokens";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { CloudGitAsOf } from "../adeCloud/CloudGitAsOf";
+import { useGatedReadEffect } from "../app/pageReadGate";
 
 const PAGE_SIZE = 100;
 /** Search keeps reading older pages until it has this many matches… */
@@ -108,6 +109,8 @@ function useWidthClass(ref: React.RefObject<HTMLElement | null>, enabled: boolea
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? 0;
+      // Ignore 0px width reported when the kept History surface is parked (`display: none`).
+      if (width <= 0) return;
       setState((prev) => {
         const compact = prev.compact ? width < COMPACT_EXIT_PX : width < COMPACT_ENTER_PX;
         const medium = prev.medium ? width < MEDIUM_EXIT_PX : width < MEDIUM_ENTER_PX;
@@ -191,6 +194,8 @@ export function CommitHistoryView({
   }, []);
   const commitsRef = useRef(commits);
   commitsRef.current = commits;
+  const branchesRef = useRef(branches);
+  branchesRef.current = branches;
   /** Scroll anchor captured before a refresh replaces the rows. */
   const anchorRef = useRef<{ sha: string; delta: number } | null>(null);
   /** The lane whose newest commit was opened on arrival; cleared when the lane changes. */
@@ -237,19 +242,33 @@ export function CommitHistoryView({
         if (more.length === 0) break;
       }
       if (loadSeq.current !== seq) return;
-      if (opts.keepAnchor) {
-        const el = scrollRef.current;
-        if (el) {
-          const geometry = layoutRef.current;
-          let topIndex = Math.floor(el.scrollTop / COMMIT_ROW_HEIGHT);
-          while (topIndex > 0 && geometry.rowTop(topIndex) > el.scrollTop) topIndex -= 1;
-          const sha = graphRowsRef.current[topIndex]?.commit.sha;
-          if (sha) anchorRef.current = { sha, delta: el.scrollTop - geometry.rowTop(topIndex) };
-        }
-      }
+      const prevCommits = commitsRef.current;
+      const commitsUnchanged = prevCommits.length === rows.length
+        && prevCommits.every((c, idx) => c.sha === rows[idx]!.sha);
+      const prevBranches = branchesRef.current;
+      const branchesUnchanged = prevBranches.length === branchRows.length
+        && prevBranches.every((b, idx) =>
+          b.name === branchRows[idx]!.name
+          && b.lastCommitSha === branchRows[idx]!.lastCommitSha
+          && b.isCurrent === branchRows[idx]!.isCurrent
+          && b.ownedByLaneId === branchRows[idx]!.ownedByLaneId);
       rowsViewRef.current = `${laneId}\u0000${scope}`;
-      setCommits(rows);
-      setBranches(branchRows);
+      if (!commitsUnchanged) {
+        if (opts.keepAnchor) {
+          const el = scrollRef.current;
+          if (el) {
+            const geometry = layoutRef.current;
+            let topIndex = Math.floor(el.scrollTop / COMMIT_ROW_HEIGHT);
+            while (topIndex > 0 && geometry.rowTop(topIndex) > el.scrollTop) topIndex -= 1;
+            const sha = graphRowsRef.current[topIndex]?.commit.sha;
+            if (sha) anchorRef.current = { sha, delta: el.scrollTop - geometry.rowTop(topIndex) };
+          }
+        }
+        setCommits(rows);
+      }
+      if (!branchesUnchanged) {
+        setBranches(branchRows);
+      }
       setHasMore(rows.length >= target);
     } catch (err) {
       if (loadSeq.current !== seq) return;
@@ -311,15 +330,13 @@ export function CommitHistoryView({
     autoSelectedRef.current = null;
   }, [laneId]);
 
-  useEffect(() => {
-    if (!active || !laneId) return;
+  useGatedReadEffect(() => {
+    if (!laneId) return;
     void reload({ keepAnchor: commitsRef.current.length > 0 });
-    // `reload` changes with lane and scope, which the reset above already handles.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, laneId, scope, refreshToken]);
+  }, [laneId, scope, refreshToken], active, Boolean(laneId));
 
-  useEffect(() => {
-    if (!laneId || !pin) return;
+  useGatedReadEffect(() => {
+    if (!laneId || !pin) return undefined;
     let cancelled = false;
     void window.ade.git.getOriginRemote({ laneId }, pin)
       .then((remote) => {
@@ -331,7 +348,7 @@ export function CommitHistoryView({
     return () => {
       cancelled = true;
     };
-  }, [laneId, pin]);
+  }, [laneId, pin], active, Boolean(laneId && pin));
 
   /* ── Lanes, owners, colours ── */
 

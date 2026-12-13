@@ -131,6 +131,16 @@ func laneLiveActionNotice(
     return nil
   }
 
+  if connectionState == .connecting {
+    return LaneEmptyStatePresentation(
+      symbol: "arrow.triangle.2.circlepath",
+      title: "Waiting for live lane actions",
+      message: "Cached lanes are visible now. Lane actions unlock after machine connection and lane sync are ready.",
+      actionTitle: "Retry",
+      action: .retry
+    )
+  }
+
   if connectionState == .disconnected || connectionState == .error || laneStatus.phase == .disconnected {
     let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile)
     return LaneEmptyStatePresentation(
@@ -144,7 +154,7 @@ func laneLiveActionNotice(
     )
   }
 
-  if connectionState == .connecting || laneStatus.phase != .ready {
+  if laneStatus.phase != .ready {
     return LaneEmptyStatePresentation(
       symbol: "arrow.triangle.2.circlepath",
       title: "Waiting for live lane actions",

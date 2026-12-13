@@ -10,6 +10,7 @@ import type {
   RemoteRuntimeConnectResult,
   RemoteRuntimeHostStorageWait,
   RemoteRuntimeHostUpdating,
+  RemoteRuntimeHostGoingAway,
   RemoteRuntimePortForward,
   RemoteRuntimePortForwardRequest,
   RemoteRuntimeMachineProjectCapability,
@@ -29,6 +30,12 @@ import type { AdeActionRegistryEntry } from "../../../shared/types/automations";
 import type { SyncHostHealth } from "../../../shared/types/sync";
 import { hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
+import { hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
+import {
+  HEAVY_REMOTE_READ_TIMEOUT_MS,
+  remoteActionReadTimeoutMs,
+  remoteReadTimeoutMs,
+} from "../../../shared/readTimeoutPolicy";
 import {
   isRemoteRuntimeConnectionError,
   isRuntimeTransportTimeoutError,
@@ -44,7 +51,7 @@ import {
 } from "../pty/ptyDataSubscriptions";
 import { bootstrapRemoteRuntime, ensureRemoteProject } from "./remoteBootstrap";
 import type { RemoteTargetRegistry } from "./remoteTargetRegistry";
-import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
+import { actionWaitsWhileRunning, adeActionAccess, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import { checkLinkAlive, SharedLinkChecks, type LinkCheck } from "./remoteLinkLiveness";
 import { REMOTE_PENDING_SILENCE_CHECK_MS } from "../../../shared/remoteConnectionPhase";
 import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequests";
@@ -262,10 +269,12 @@ class RemoteSyncCallTimeoutError extends Error {
 }
 
 /**
- * An action with no budget of its own: a read's whole budget, and when work
- * first asks whether it still runs.
+ * An action with no budget of its own: a heavy read's whole budget, and when
+ * work first asks whether it still runs. Light/metadata reads use the shared
+ * `readTimeoutPolicy.ts` (8 s fast / 15 s slow) so a broken link never feels
+ * like a 25 s hang for a small read.
  */
-const REMOTE_ACTION_RPC_TIMEOUT_MS = 25_000;
+const REMOTE_ACTION_RPC_TIMEOUT_MS = HEAVY_REMOTE_READ_TIMEOUT_MS;
 /** `appControl.setFrameDemand` is a small write; a host that sits on it is not waited for. */
 const APP_CONTROL_FRAME_DEMAND_TIMEOUT_MS = 5_000;
 /**
@@ -273,8 +282,6 @@ const APP_CONTROL_FRAME_DEMAND_TIMEOUT_MS = 5_000;
  * check: the client default it always had, so it is not cut short.
  */
 const REMOTE_ACTION_WITHOUT_CHECK_RPC_TIMEOUT_MS = 10 * 60_000;
-/** A project list read: a registry read on the other machine, as cheap as an event read. */
-const REMOTE_RUNTIME_PROJECT_LIST_TIMEOUT_MS = REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS;
 const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   // A forced refresh waits on the other machine's ACP auth probes; see
@@ -544,12 +551,20 @@ class BackgroundJobStillRunning extends Error {}
  */
 function remoteRuntimeActionCallOptions(
   request: RemoteRuntimeActionRequest,
+  slowLink = false,
 ): { timeoutMs: number; waitWhileRunning?: true; timeoutWithoutCheckMs?: number } {
   const budgetMs = LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS.get(
     `${request.domain}.${request.action}`,
   );
   if (!actionWaitsWhileRunning(request.domain, request.action)) {
-    return { timeoutMs: budgetMs ?? REMOTE_ACTION_RPC_TIMEOUT_MS };
+    const isRead = adeActionAccess(request.domain, request.action) === "read";
+    return {
+      timeoutMs: budgetMs ?? (
+        isRead
+          ? remoteActionReadTimeoutMs(request.domain, request.action, request.args, slowLink)
+          : REMOTE_ACTION_RPC_TIMEOUT_MS
+      ),
+    };
   }
   return budgetMs !== undefined
     ? { timeoutMs: budgetMs, waitWhileRunning: true }
@@ -750,6 +765,10 @@ export class RemoteConnectionPool {
   private readonly hostUpdatingListeners = new Set<
     (targetId: string, updating: RemoteRuntimeHostUpdating | null) => void
   >();
+  private readonly hostGoingAwayListeners = new Set<
+    (targetId: string, goingAway: RemoteRuntimeHostGoingAway | null) => void
+  >();
+  private slowLinkReader: ((targetId: string) => boolean) | null = null;
   private readonly portForwardInvalidationListeners = new Set<
     (targetId: string) => void
   >();
@@ -817,6 +836,26 @@ export class RemoteConnectionPool {
     return () => {
       this.hostUpdatingListeners.delete(listener);
     };
+  }
+
+  /**
+   * A paired machine announced it is going away (sleep, quit, drain, or DAEX
+   * Cloud rest) over a live `host_health` frame, or cleared it (`null`).
+   */
+  onHostGoingAwayChange(listener: (targetId: string, goingAway: RemoteRuntimeHostGoingAway | null) => void): () => void {
+    this.hostGoingAwayListeners.add(listener);
+    return () => {
+      this.hostGoingAwayListeners.delete(listener);
+    };
+  }
+
+  /** Reads whether a target's connection is currently in slow-link mode. */
+  setSlowLinkReader(reader: ((targetId: string) => boolean) | null): void {
+    this.slowLinkReader = reader;
+  }
+
+  private isTargetSlowLink(targetId: string): boolean {
+    return this.slowLinkReader?.(targetId) === true;
   }
 
   onEntryEvicted(listener: (targetId: string, error: Error) => void): () => void {
@@ -1085,7 +1124,9 @@ export class RemoteConnectionPool {
 
   async projects(targetId: string): Promise<unknown> {
     const entry = await this.requireEntry(targetId);
-    return await entry.client.call("projects.list", {}, { timeoutMs: REMOTE_RUNTIME_PROJECT_LIST_TIMEOUT_MS });
+    return await entry.client.call("projects.list", {}, {
+      timeoutMs: remoteReadTimeoutMs("light", this.isTargetSlowLink(targetId)),
+    });
   }
 
   async projectsForTarget(
@@ -1094,7 +1135,9 @@ export class RemoteConnectionPool {
   ): Promise<unknown> {
     return await this.withEntryForTarget(
       target,
-      (entry) => entry.client.call("projects.list", {}, { timeoutMs: REMOTE_RUNTIME_PROJECT_LIST_TIMEOUT_MS }),
+      (entry) => entry.client.call("projects.list", {}, {
+        timeoutMs: remoteReadTimeoutMs("light", this.isTargetSlowLink(target.id)),
+      }),
       { retryOnConnectionError: true, phases: { onPhase: options.onPhase, operation: "list_projects" } },
     );
   }
@@ -1621,7 +1664,9 @@ export class RemoteConnectionPool {
       ? this.conditionalResults.key(entry.result.target.id, projectId, request, conditionalResultScope(entry.result.target))
       : null;
     // A followed call answers "still running" by itself within FOLLOW_WAIT_MS.
-    const callOptions = follow ? { timeoutMs: FOLLOW_CALL_RPC_TIMEOUT_MS } : remoteRuntimeActionCallOptions(request);
+    const callOptions = follow
+      ? { timeoutMs: FOLLOW_CALL_RPC_TIMEOUT_MS }
+      : remoteRuntimeActionCallOptions(request, this.isTargetSlowLink(entry.result.target.id));
     // `etag`: the hash of the copy this side kept, so the host can answer "not modified".
     const callWith = (etag: string | null): Promise<unknown> => {
       const params = {
@@ -2172,9 +2217,27 @@ export class RemoteConnectionPool {
       let lastWaitKey = waitKey(entry.result.hostStorageWait);
       // Same for an update install (`hostUpdatingChangeKey`).
       let lastUpdatingKey = hostUpdatingChangeKey(entry.result.hostUpdating);
+      let lastGoingAwayKey = hostGoingAwayChangeKey(entry.result.hostGoingAway);
       entry.pairedTransport.connection.onEnvelope((envelope) => {
         if (cleanedUp || envelope.type !== "host_health") return;
         const health = envelope.payload as SyncHostHealth | null;
+        if (health && typeof health === "object" && "goingAway" in health) {
+          const goingAway = hostGoingAwayFromHealth(health, Date.now());
+          const key = hostGoingAwayChangeKey(goingAway);
+          if (key !== lastGoingAwayKey) {
+            lastGoingAwayKey = key;
+            for (const listener of [...this.hostGoingAwayListeners]) {
+              try {
+                listener(targetId, goingAway);
+              } catch (listenerError) {
+                captureError(listenerError, {
+                  fingerprint: ["remote-pool", "host-going-away-listener"],
+                  tags: { component: "remoteConnectionPool" },
+                });
+              }
+            }
+          }
+        }
         if (health && typeof health === "object" && "updating" in health) {
           const updating = hostUpdatingFromHealth(health, Date.now());
           const key = hostUpdatingChangeKey(updating);

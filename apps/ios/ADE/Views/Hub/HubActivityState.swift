@@ -145,16 +145,26 @@ struct HubStateSummary: View {
     }
   }
 
+  private func countColor(_ column: ActivityBoardColumn) -> Color {
+    switch column {
+    case .needsYou: ADEColor.warningText
+    case .working: ADEColor.workingText
+    case .waiting: ADEColor.textMuted
+    case .done: ADEColor.successText
+    }
+  }
+
   private func row(_ entries: [HubStateCount]) -> some View {
     HStack(spacing: 6) {
       ForEach(entries) { entry in
         HStack(spacing: 2) {
           Image(systemName: entry.column.systemImage)
             .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(activityToneColor(entry.column.tone))
           Text(verbatim: String(entry.count))
             .font(.system(.caption2, design: .rounded).weight(.semibold).monospacedDigit())
+            .foregroundStyle(countColor(entry.column))
         }
-        .foregroundStyle(activityToneColor(entry.column.tone))
       }
     }
     .lineLimit(1)

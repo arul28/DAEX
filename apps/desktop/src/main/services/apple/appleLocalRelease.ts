@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
   APP_STORE_CONNECT_OFF_HERE,
@@ -14,6 +17,7 @@ import type {
   AppleLocalReleaseArgs,
   AppleLocalReleasePlan,
   AppleLocalReleaseResult,
+  AppleReleasePreflightCheck,
 } from "../../../shared/types/iosSimulator";
 import {
   redactAscOutput,
@@ -28,6 +32,7 @@ import {
 } from "../expo/expoProjectDetect";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
+import { appIconCheck, CHECK_ORDER, dryRunPreflightResult, infoPlistCheck, labeled, SKIPPED_DIRS, type PreflightEntry } from "./appleReleasePreflight";
 
 /**
  * Local & peer Mac signed App Store / TestFlight release engine
@@ -130,7 +135,6 @@ const NOT_CONNECTED_MESSAGE = [
 ].join("\n");
 
 const MONOREPO_APP_PARENTS = ["apps", "packages"];
-const SKIPPED_DIRS = new Set(["node_modules", "android", "build", "dist", ".git", ".ade", ".daex", "Pods", "DerivedData"]);
 const INSTALL_STALL_MS = 5 * 60_000;
 const PREBUILD_STALL_MS = 10 * 60_000;
 const XCODEBUILD_STALL_MS = 15 * 60_000;
@@ -560,40 +564,36 @@ export function parseApplicationBuildSettings(stdout: string, preferredScheme?: 
  * owning repository root (so a lane worktree under `<repo>/.ade/worktrees/<id>`
  * inherits the project's bound team!).
  */
-export function resolveProjectKeysForRoot(root: string): string[] {
+export async function resolveProjectKeysForRoot(root: string): Promise<string[]> {
   const keys = new Set<string>();
   const normalizedRoot = path.resolve(root).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  try {
-    const origin = execFileSync("git", ["remote", "get-url", "origin"], {
+  const [originResult, commonDirResult] = await Promise.all([
+    execFileAsync("git", ["remote", "get-url", "origin"], {
       cwd: root,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
       windowsHide: true,
-    }).trim();
+    }).catch(() => null),
+    execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 2_000,
+      windowsHide: true,
+    }).catch(() => null),
+  ]);
+  const origin = originResult?.stdout.trim();
+  if (origin) {
     const repoKey = accountRepoScopeKey(origin)?.toLowerCase();
     if (repoKey) keys.add(repoKey);
-  } catch {
-    // Not a git repo or no origin remote.
   }
   // If inside a git worktree, also include the owning primary repo root's local key.
-  try {
-    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 2_000,
-      windowsHide: true,
-    }).trim();
-    if (commonDir) {
-      const resolvedCommon = path.resolve(root, commonDir);
-      if (path.basename(resolvedCommon) === ".git") {
-        const ownerRoot = path.dirname(resolvedCommon).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-        if (ownerRoot) keys.add(`local:${ownerRoot}`);
-      }
+  const commonDir = commonDirResult?.stdout.trim();
+  if (commonDir) {
+    const resolvedCommon = path.resolve(root, commonDir);
+    if (path.basename(resolvedCommon) === ".git") {
+      const ownerRoot = path.dirname(resolvedCommon).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      if (ownerRoot) keys.add(`local:${ownerRoot}`);
     }
-  } catch {
-    // Ignore when not a git repo.
   }
   // Fallback for worktrees without git metadata: `<owner>/.ade/worktrees/<lane>` -> `local:<owner>`.
   const adeWorktreeMatch = /^(.+)\/\.ade\/worktrees\/[^/]+$/i.exec(normalizedRoot);
@@ -971,35 +971,81 @@ async function runAppleLocalReleaseSerialized(
     }
   }
 
-  const projectKeys = resolveProjectKeysForRoot(root);
+  const projectKeys = await resolveProjectKeysForRoot(root);
+
+  // `--dry-run` is a preflight checklist: each problem becomes a failed check
+  // and the run goes on to check the rest, instead of stopping at the first.
+  const checks: AppleReleasePreflightCheck[] = [];
+  const check = (entry: PreflightEntry): void => {
+    checks.push(labeled(entry));
+  };
+  /** A real release throws `error`; a dry run records it as a failed check and continues. */
+  const failOrThrow = (id: AppleReleasePreflightCheck["id"], error: AppleLocalReleaseError): void => {
+    if (!dryRun) throw error;
+    check({ id, status: "fail", detail: error.message });
+  };
+
+  if (dryRun) {
+    const xcodeVersion = await deps.run("xcodebuild", ["-version"], { cwd: root, env: sanitizeReleaseChildEnv(process.env), timeoutMs: 30_000, signal: deps.signal })
+      .then(({ stdout }) => stdout.split("\n")[0]?.trim() || "Xcode", () => null);
+    check(xcodeVersion
+      ? { id: "xcode", status: "pass", detail: xcodeVersion }
+      : { id: "xcode", status: "fail", detail: "xcodebuild did not run. Install Xcode, then run `sudo xcode-select -s /Applications/Xcode.app` and open Xcode once to finish its first launch." });
+  }
 
   // Resolve App Store Connect multi-team key BEFORE doing any heavy build work.
   const credHere = await deps.readCredential({ teamSelector, projectKeys });
-  if (credHere.state === "missing") {
-    throw new AppleLocalReleaseError(NOT_CONNECTED_MESSAGE, "not_connected");
+  const credentialError = ((): AppleLocalReleaseError | null => {
+    if (credHere.state === "missing") return new AppleLocalReleaseError(NOT_CONNECTED_MESSAGE, "not_connected");
+    if (credHere.state === "off_here") {
+      return new AppleLocalReleaseError(
+        `${APP_STORE_CONNECT_OFF_HERE}\nEnable it in ${BRAND.NAME} Settings › Integrations › App Store Connect, or run on a Mac that has it.`,
+        "off_here",
+      );
+    }
+    if (credHere.state === "unreadable") {
+      return new AppleLocalReleaseError(
+        `Your account's App Store Connect entry could not be read on this computer. Refresh or update ${BRAND.NAME} before releasing.`,
+        "not_connected",
+      );
+    }
+    if (credHere.state === "unknown_team") {
+      const detail = credHere.ambiguous
+        ? `App Store Connect team "${credHere.selector}" matches multiple teams: ${credHere.available.join(", ")}. Pass the exact team name, Key ID, or Issuer ID.`
+        : `App Store Connect team "${credHere.selector}" is not connected. Connected teams: ${credHere.available.join(", ")}.`;
+      return new AppleLocalReleaseError(detail, "unknown_team");
+    }
+    return null;
+  })();
+  if (credentialError) failOrThrow("appStoreConnect", credentialError);
+  const credential = credHere.state === "ready" ? credHere.credential : null;
+  if (credential) {
+    check({
+      id: "appStoreConnect",
+      status: "pass",
+      detail: `Signs with ${credential.teamName ? `team ${credential.teamName}` : "the connected team"} (key ${credential.keyId})${teamSelector ? `, picked by --team ${teamSelector}` : ""}.`,
+    });
   }
-  if (credHere.state === "off_here") {
-    throw new AppleLocalReleaseError(
-      `${APP_STORE_CONNECT_OFF_HERE}\nEnable it in ${BRAND.NAME} Settings › Integrations › App Store Connect, or run on a Mac that has it.`,
-      "off_here",
-    );
-  }
-  if (credHere.state === "unreadable") {
-    throw new AppleLocalReleaseError(
-      `Your account's App Store Connect entry could not be read on this computer. Refresh or update ${BRAND.NAME} before releasing.`,
-      "not_connected",
-    );
-  }
-  if (credHere.state === "unknown_team") {
-    const detail = credHere.ambiguous
-      ? `App Store Connect team "${credHere.selector}" matches multiple teams: ${credHere.available.join(", ")}. Pass the exact team name, Key ID, or Issuer ID.`
-      : `App Store Connect team "${credHere.selector}" is not connected. Connected teams: ${credHere.available.join(", ")}.`;
-    throw new AppleLocalReleaseError(detail, "unknown_team");
-  }
-  const credential = credHere.credential;
 
-  const discovered = await discoverReleaseProject(root, args);
+  let discovered: DiscoveredProject;
+  try {
+    discovered = await discoverReleaseProject(root, args);
+  } catch (error) {
+    if (!dryRun || !(error instanceof AppleLocalReleaseError)) throw error;
+    check({ id: "project", status: "fail", detail: error.message });
+    for (const id of CHECK_ORDER.filter((entry) => !checks.some((done) => done.id === entry))) {
+      check({ id, status: "skip", detail: "Needs a project." });
+    }
+    return dryRunPreflightResult({ checks, startedAt, configuration, exportOnly, projectKind: "unknown" });
+  }
   const { appDir, projectKind, explicitContainer } = discovered;
+  if (dryRun) {
+    check({
+      id: "project",
+      status: "pass",
+      detail: `${projectKind === "expo" ? "Expo app" : "Xcode project"} in ${path.relative(root, appDir) || "."}${discovered.container ? ` (${path.relative(root, discovered.container.path)})` : ""}.`,
+    });
+  }
   const warnings = collectSigningConflictWarnings(appDir, root);
   const derivedData = deps.derivedDataPath(root);
   const runId = crypto.randomBytes(4).toString("hex");
@@ -1036,10 +1082,10 @@ async function runAppleLocalReleaseSerialized(
     if (needsPrebuild) {
       const hasDynamicConfig = EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
       if (!discovered.bundleIdentifier && !hasDynamicConfig) {
-        throw new AppleLocalReleaseError(
+        failOrThrow("bundleId", new AppleLocalReleaseError(
           `app.json has no expo.ios.bundleIdentifier, which Expo prebuild needs for a release build. Add expo.ios.bundleIdentifier in app.json and retry.`,
           "needs_bundle_id",
-        );
+        ));
       }
     }
   } else {
@@ -1187,16 +1233,16 @@ async function runAppleLocalReleaseSerialized(
       });
       availableSchemes = listSchemesFromJson(stdout);
     } catch (error) {
-      throw new AppleLocalReleaseError(
+      failOrThrow("scheme", new AppleLocalReleaseError(
         diagnoseAppleReleaseError(error instanceof Error ? error.message : String(error), "archive"),
         "archive_failed",
-      );
+      ));
     }
     if (explicitScheme && availableSchemes && availableSchemes.length > 0 && !availableSchemes.includes(explicitScheme)) {
-      throw new AppleLocalReleaseError(
+      failOrThrow("scheme", new AppleLocalReleaseError(
         `Scheme "${explicitScheme}" was not found in ${path.basename(container.path)}. Available schemes: ${availableSchemes.join(", ")}.`,
         "invalid_args",
-      );
+      ));
     }
     if (!scheme && availableSchemes) {
       scheme = pickScheme(availableSchemes, container.path);
@@ -1252,8 +1298,8 @@ async function runAppleLocalReleaseSerialized(
     "-archivePath", archivePath,
     "-derivedDataPath", derivedData,
     "-authenticationKeyPath", p8Path,
-    "-authenticationKeyID", credential.keyId,
-    "-authenticationKeyIssuerID", credential.issuerId,
+    "-authenticationKeyID", credential?.keyId ?? "<not-connected>",
+    "-authenticationKeyIssuerID", credential?.issuerId ?? "<not-connected>",
     "-allowProvisioningUpdates",
     ...(args.clean ? ["clean"] : []),
     "archive",
@@ -1271,41 +1317,82 @@ async function runAppleLocalReleaseSerialized(
       archiveArgs: buildArchiveArgs("<ephemeral-archive>.xcarchive", "<ephemeral-p8>"),
       exportMethod: "app-store-connect",
       exportDestination,
-      teamKeyId: credential.keyId,
-      teamIssuerId: credential.issuerId,
-      teamName: credential.teamName ?? null,
+      teamKeyId: credential?.keyId ?? null,
+      teamIssuerId: credential?.issuerId ?? null,
+      teamName: credential?.teamName ?? null,
     };
-    const nextSteps = [
-      "Dry run succeeded — no archive was built and nothing was uploaded.",
-      exportOnly
-        ? `Re-run without --dry-run to export a signed .ipa locally.`
-        : `Re-run without --dry-run to archive, sign, and upload to App Store Connect (TestFlight).`,
-    ];
-    if (!hasExportCompliance) {
-      nextSteps.push(
-        "Export compliance (ITSAppUsesNonExemptEncryption) is not set — App Store Connect will prompt before TestFlight distribution unless you set it in Info.plist or app.json.",
-      );
+    const generatedByPrebuild = projectKind === "expo" && needsPrebuild;
+    const appJson = projectKind === "expo"
+      ? await readJsonOrNull<{ expo?: { version?: unknown; icon?: unknown; ios?: { buildNumber?: unknown; icon?: unknown; appleTeamId?: unknown } } }>(path.join(appDir, "app.json"))
+      : null;
+    if (!checks.some((entry) => entry.id === "scheme")) {
+      check(scheme
+        ? { id: "scheme", status: "pass", detail: `${scheme} (${configuration}).` }
+        : generatedByPrebuild
+          ? { id: "scheme", status: "skip", detail: "Made by expo prebuild during the release." }
+          : { id: "scheme", status: "fail", detail: `Could not determine an Xcode scheme for ${container?.path ?? appDir}. Pass --scheme <name>.` });
     }
-    return {
-      ok: true,
+    if (!checks.some((entry) => entry.id === "bundleId")) {
+      check(bundleId
+        ? { id: "bundleId", status: "pass", detail: bundleId }
+        : { id: "bundleId", status: generatedByPrebuild ? "skip" : "fail", detail: generatedByPrebuild ? "Set by app.config at prebuild." : "No PRODUCT_BUNDLE_IDENTIFIER found. Set it in Xcode or pass --bundle-id." });
+    }
+    const marketingVersion = version ?? (typeof appJson?.expo?.version === "string" ? appJson.expo.version : null);
+    const plannedBuild = buildNumber ?? (typeof appJson?.expo?.ios?.buildNumber === "string" ? appJson.expo.ios.buildNumber : null);
+    check(marketingVersion
+      ? { id: "version", status: "pass", detail: `${marketingVersion} (${plannedBuild ?? `build number picked at upload`}).` }
+      : { id: "version", status: "warn", detail: "No MARKETING_VERSION (or expo.version) found; Xcode will use its default. Set the version you want testers to see." });
+    const appleTeamId = typeof appJson?.expo?.ios?.appleTeamId === "string" ? appJson.expo.ios.appleTeamId : null;
+    const dynamicExpoConfig = generatedByPrebuild && EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
+    const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || appleTeamId || null;
+    if (!teamId && !appleTeamId && dynamicExpoConfig) {
+      // app.config.* may set the team; only prebuild can say.
+      check({ id: "developmentTeam", status: "skip", detail: "Set by app.config at prebuild; pass --team-id to pin it." });
+    } else check(teamId || appleTeamId
+      ? {
+        id: "developmentTeam",
+        status: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam ? "warn" : "pass",
+        detail: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam
+          ? `--team-id ${explicitTeamId} overrides the project's DEVELOPMENT_TEAM ${declaredTeam}; make sure the App Store Connect key belongs to ${explicitTeamId}.`
+          : `DEVELOPMENT_TEAM ${teamId ?? appleTeamId}.`,
+      }
+      : {
+        id: "developmentTeam",
+        status: "fail",
+        detail: projectKind === "expo"
+          ? "No Apple Developer team: set expo.ios.appleTeamId in app.json or pass --team-id <10-character team ID>."
+          : "No DEVELOPMENT_TEAM: automatic signing needs one. Set it in Xcode (Signing & Capabilities) or pass --team-id <10-character team ID>.",
+      });
+    check(await infoPlistCheck({
+      appDir,
+      // A relative INFOPLIST_FILE is relative to the app target's SRCROOT (its project's folder), not the workspace.
+      sourceRoot: settings.SRCROOT?.trim() || settings.PROJECT_DIR?.trim() || (container ? path.dirname(container.path) : appDir),
+      infoPlistFile,
+      generated: generatedByPrebuild || settings.GENERATE_INFOPLIST_FILE === "YES",
+    }));
+    check(await appIconCheck({ appDir, projectKind, iconName: settings.ASSETCATALOG_COMPILER_APPICON_NAME ?? "AppIcon", appJsonIcon: appJson?.expo?.ios?.icon ?? appJson?.expo?.icon ?? null }));
+    check(hasExportCompliance
+      ? { id: "exportCompliance", status: "pass", detail: "ITSAppUsesNonExemptEncryption is declared." }
+      : { id: "exportCompliance", status: "warn", detail: "ITSAppUsesNonExemptEncryption is not set: App Store Connect asks about encryption before TestFlight. Set it in Info.plist (or expo.ios.config.usesNonExemptEncryption)." });
+    return dryRunPreflightResult({
+      checks,
+      startedAt,
+      configuration,
+      exportOnly,
+      projectKind,
       appName,
       bundleId,
       version,
       buildNumber,
       scheme,
-      configuration,
-      projectKind,
       containerPath: container?.path ?? null,
-      ipaPath: null,
-      uploaded: false,
-      dryRun: true,
-      exportOnly,
       warnings,
-      nextSteps,
-      elapsedMs: Date.now() - startedAt,
       plan,
-    };
+    });
   }
+
+  // A real release threw on a credential problem above; this narrows the type.
+  if (!credential) throw credentialError ?? new AppleLocalReleaseError(NOT_CONNECTED_MESSAGE, "not_connected");
 
   // Real build & export/upload inside ephemeral 0700 key dir (guaranteed wipe in finally + signals)
   await fs.promises.mkdir(derivedData, { recursive: true });

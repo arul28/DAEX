@@ -171,7 +171,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "ingestGithubWebhook", "land", "linkToLane", "postReviewComment",
       "reactToComment", "refresh", "addGithubStackPullRequests",
       "requestReviewers", "resolveReviewThread", "retargetBase", "reopenPr", "setDraft",
-      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "setAssignees",
+      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "addLabels", "setAssignees",
       "setReviewThreadResolved",
       "preflightCreateLaneFromPrBranch", "submitReview", "syncGithubStacks",
       "unstackGithubStack", "linkChatSession", "unlinkChatSession", "linkChatStack",
@@ -405,6 +405,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   cloud: {
     read: [
       "access", "status", "list", "hours", "referral", "make_status", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
+      "health",
       "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
       "kept_lane_move_preview", "kept_lane_move_status",
     ],
@@ -524,7 +525,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getUsageLimits", "getUsageSnapshot",
     ],
     write: [
-      "applyAccountRollups", "consumeResetCredit", "forceRefresh", "noteQuotaDemand",
+      "applyAccountRollups", "applyPeerLiveQuota", "consumeResetCredit", "forceRefresh", "noteQuotaDemand",
       "refreshHistory", "poll", "previewModelRoute", "refreshModelRegistry",
       "setModelPriceOverride", "start", "stop",
     ],
@@ -672,7 +673,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
       "plan", "getPlanPreferences",
-      "listPhysicalDevices", "expoCheckPhysicalCompat", "shareCrashes",
+      "listPhysicalDevices", "expoCheckPhysicalCompat", "shareCrashes", "shareDryRun",
     ],
     write: [
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
@@ -689,7 +690,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
       "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter", "release",
       "setPlanPreference", "clearPlanPreference", "setSpendConsent", "clearSpendConsent",
-      "runOnPhysicalDevice", "expoTunnelStart", "expoTunnelStop", "shareApp", "shareCrashesDownload",
+      "runOnPhysicalDevice", "expoTunnelStart", "expoTunnelStop", "shareApp", "shareRevoke", "shareCrashesDownload",
     ],
   },
   mac_desktop: {

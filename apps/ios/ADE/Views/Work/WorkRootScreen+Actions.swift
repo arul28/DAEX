@@ -860,9 +860,9 @@ extension WorkRootListScreen {
   func goToLane(_ session: TerminalSessionSummary) {
     let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
     Task { @MainActor in
-      // Context-menu actions fire before iOS fully dismisses the menu. Publish
-      // the cross-tab request after that dismissal so Lanes can present detail.
-      try? await Task.sleep(for: .milliseconds(450))
+      // Context-menu actions fire before iOS finishes dismissing the menu. Wait
+      // briefly so Lanes can present detail without feeling sluggish.
+      try? await Task.sleep(for: .milliseconds(200))
       syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
     }
   }

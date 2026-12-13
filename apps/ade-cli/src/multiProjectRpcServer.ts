@@ -117,6 +117,7 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -238,7 +239,7 @@ import {
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
-import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
+import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
@@ -1042,6 +1043,7 @@ const RUNTIME_METHODS = new Set([
   "bots.ask",
   "botsRegistry.call",
   "machineInfo.get",
+  "machine.bootIdentity",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -3569,6 +3571,10 @@ export function createMultiProjectRpcRequestHandler(
       // What kept the last update from installing, for the Machines card on
       // other computers; null when nothing did, or that version is in since.
       lastUpdateBlock: readMachineUpdateBlock(() => desktopAppVersion),
+      ...(() => {
+        const automaticInstall = readMachineAutomaticInstall();
+        return typeof automaticInstall === "boolean" ? { automaticInstall } : {};
+      })(),
       ...readDesktopUpdateInstallMode(),
     };
   };
@@ -3860,7 +3866,11 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "ping") {
       // A freeze here is not the network: the reply says so (`hostFrozenMs`).
-      return brainPingReply(new Date().toISOString());
+      const automaticInstall = readMachineAutomaticInstall();
+      return {
+        ...brainPingReply(new Date().toISOString()),
+        ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      };
     }
 
     // Another machine's agents reach projects, `projects.list` and personal
@@ -3875,6 +3885,23 @@ export function createMultiProjectRpcRequestHandler(
         JsonRpcErrorCode.invalidRequest,
         `${method} isn't available to agents on another machine.`,
       );
+    }
+
+    // Which brain answers and since when, for `daex cloud health` / `cloud wake
+    // --wait` / `doctor --machine` on another computer. A read with nothing
+    // private in it (no paths, no project), so an agent and a paired machine's
+    // agents may ask: a brain that started before the computer woke kept its
+    // memory; one that started after booted cold.
+    if (method === "machine.bootIdentity") {
+      return {
+        version: options.serverVersion,
+        buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
+        pid: process.pid,
+        brainStartedAt: Date.now() - brainStartedAgoMs(),
+        uptimeMs: Math.max(0, Math.round(process.uptime() * 1_000)),
+        platform: process.platform,
+        readAt: Date.now(),
+      };
     }
 
     if (method === "runtime/info" || method === "machineInfo.get") {
@@ -4901,7 +4928,10 @@ export function createMultiProjectRpcRequestHandler(
     // another machine's cross-machine limits view. Same gate as the rollup:
     // percentages and reset times, no token or credential.
     if (method === "usage.getLiveQuota") {
-      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota() ?? null;
+      // `triggerDemand`: a peer looking at limits also starts this machine's
+      // on-demand reads (Antigravity); the answer names them in `pending` and
+      // never waits for them.
+      return peekSharedUsageTrackingService(resolveMachineAdeLayout().adeDir)?.getOwnLiveQuota({ triggerDemand: true }) ?? null;
     }
 
     // Another machine spends a reset banked here: it shows this machine's
@@ -5592,6 +5622,15 @@ export function createMultiProjectRpcRequestHandler(
       const botsStateRoot = options.botsScopeRuntime?.stateRoot ?? null;
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
+      }
+      // The CLI's lookup of the folder it runs in: a folder no person added is
+      // refused, never registered (`daex projects add` is the explicit way).
+      if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          `${rootPath} is not a ${BRAND.NAME} project on this computer.`,
+          { code: PROJECT_NOT_REGISTERED_CODE, rootPath },
+        );
       }
       const requestedName = readRequestedProjectDisplayName(params);
       const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);

@@ -1,3 +1,5 @@
+import path from "node:path";
+import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import {
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
@@ -17,6 +19,7 @@ export type ApplePlanParsedArgs = {
   intent: MobilePlanIntent;
   ask: boolean;
   path: string | null;
+  projectRoot?: string;
   laneId: string | null;
   planId: string | null;
   timeoutMs: number | null;
@@ -29,7 +32,10 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--path",
   "--plan",
   "--project-root",
+  "--root",
   "--machine",
+  "-m",
+  "--machine-project",
   "--timeout-ms",
 ]);
 
@@ -44,6 +50,7 @@ export function applePlanHelpText(): string {
     "Options:",
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --project-root <dir>  Plan from this project folder",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
     "  --timeout-ms <ms> How long `--ask` waits for an answer",
@@ -71,7 +78,13 @@ export function isApplePlanCommand(command: readonly string[]): boolean {
       }
       continue;
     }
-    return token.toLowerCase() === "plan";
+    const verb = token.toLowerCase();
+    // A share preview is a read-only plan as well. Refuse explicit machine
+    // selection before device routing can strip it or wake a remote host.
+    if (verb !== "plan" && !(verb === "share" && rest.includes("--dry-run"))) return false;
+    const override = rest.find((arg) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(arg));
+    if (override) throw new Error(`Apple ${verb === "plan" ? "plan" : "share preview"} runs here. Omit ${override.split("=")[0]}.`);
+    return true;
   }
   return false;
 }
@@ -129,6 +142,8 @@ export function parseApplePlanArgs(
   let intent: MobilePlanIntent | null = null;
   let ask = false;
   let appPath: string | null = null;
+  let projectRoot: string | undefined;
+  let explicitLane = false;
   let laneId: string | null = defaults.laneId ?? null;
   let planId: string | null = null;
   let timeoutMs: number | null = null;
@@ -138,11 +153,11 @@ export function parseApplePlanArgs(
     const eq = flag.indexOf("=");
     if (eq >= 0) {
       const val = flag.slice(eq + 1);
-      if (!val) throw new Error(`${flag.slice(0, eq)} requires a non-empty value.`);
+      if (!val.trim()) throw new Error(`${flag.slice(0, eq)} requires a non-empty value.`);
       return { value: val, nextIdx: idx };
     }
     const next = args[idx + 1];
-    if (next === undefined || next.startsWith("-")) {
+    if (!next?.trim() || next.startsWith("-")) {
       throw new Error(`${flag} requires a value.`);
     }
     return { value: next, nextIdx: idx + 1 };
@@ -158,7 +173,15 @@ export function parseApplePlanArgs(
       ask = true;
       continue;
     }
+    if (/^--(?:root|project-root)(?:=|$)/.test(token)) {
+      if (projectRoot) throw new Error("Pass one --project-root.");
+      const taken = takeValue(rawArgs, i, token);
+      projectRoot = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
+    }
     if (token === "--path" || token.startsWith("--path=")) {
+      if (appPath) throw new Error("Pass one --path.");
       const taken = takeValue(rawArgs, i, token);
       appPath = taken.value.trim() || null;
       i = taken.nextIdx;
@@ -166,7 +189,9 @@ export function parseApplePlanArgs(
     }
     if (token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id=")) {
       const taken = takeValue(rawArgs, i, token);
-      laneId = taken.value.trim() || null;
+      if (explicitLane) throw new Error("Pass one --lane.");
+      explicitLane = true;
+      laneId = taken.value.trim();
       i = taken.nextIdx;
       continue;
     }
@@ -204,6 +229,7 @@ export function parseApplePlanArgs(
     intent: intent ?? "preview",
     ask,
     path: appPath,
+    ...(projectRoot ? { projectRoot } : {}),
     laneId,
     planId,
     timeoutMs,
@@ -228,6 +254,10 @@ export function formatApplePlanText(raw: unknown): string {
 
   const modeTag = plan.mode ? plan.mode.toUpperCase() : "PLAN";
   lines.push(`[${modeTag}] ${plan.intent ?? "preview"} (${plan.planId ?? "unknown"})`);
+  if (plan.facts) {
+    const { host, app } = plan.facts;
+    lines.push(`Planning on ${host.machineName || host.machineKey || "this machine"} · ${app.root ?? "No project"}`);
+  }
   if (plan.why) lines.push(plan.why);
 
   if (plan.block) {
@@ -255,7 +285,7 @@ export function formatApplePlanText(raw: unknown): string {
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {
-        lines.push(`  $ ${formatArgv(step.argv)}`);
+        lines.push(`  ${step.label}`, `  $ ${formatArgv(step.argv)}`);
       }
     }
     for (const caveat of chosenOption.caveats) {
@@ -267,9 +297,38 @@ export function formatApplePlanText(raw: unknown): string {
     for (const opt of plan.options ?? []) {
       const rec = opt.recommended ? " (Recommended)" : "";
       lines.push(`  - [${opt.id}] ${opt.label}${rec} — ${opt.subtitle}`);
+      for (const caveat of opt.caveats ?? []) lines.push(`    ${caveat}`);
     }
     lines.push(`Fallback (headless): ${plan.fallbackOptionId ?? "stop"}`);
   }
 
   return lines.join("\n");
+}
+
+/** Bind paths and claims once for both the bundled read and the full CLI. */
+export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProjectRoot: string | null) {
+  const effectiveLaneId = parsedPlan.laneId ?? asString(process.env.ADE_LANE_ID) ?? null;
+  const projectRoot = parsedPlan.projectRoot ?? globalProjectRoot;
+  // Coordinator shells may inherit a lane while standing in a different
+  // checkout. Only use their cwd as a hint inside the inherited worktree.
+  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim();
+  const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
+  const inWorkspace = relativeCwd != null && relativeCwd !== ".."
+    && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
+  // Keep monorepo paths lane-relative even from inside an app. A leading
+  // dot segment explicitly selects the shell cwd unless a base was named.
+  const appPath = parsedPlan.path && /^\.{1,2}(?:[\\/]|$)/.test(parsedPlan.path) && !parsedPlan.laneId && !projectRoot
+    ? resolveCliPathArg(parsedPlan.path) : parsedPlan.path;
+  const useCwd = !appPath && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
+  const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);
+  return {
+    intent: parsedPlan.intent,
+    ask: parsedPlan.ask,
+    ...(appPath ? { path: appPath } : {}),
+    ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
+    ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
+    ...(chatSessionId ? { chatSessionId } : {}),
+    ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
+    ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
+  };
 }

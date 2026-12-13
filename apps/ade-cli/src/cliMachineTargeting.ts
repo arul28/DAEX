@@ -5,11 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
+import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTiers";
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
   asIsFailureWarning,
@@ -34,6 +36,7 @@ import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefault
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
@@ -99,6 +102,8 @@ const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set([
   "share",
   "expo",
   "expo-preview",
+  "expo-compat",
+  "expo-tunnel-start",
   "expo-skills",
   "scaffold",
   "starter",
@@ -147,6 +152,10 @@ const MACHINE_TARGETABLE_PRIMARIES: ReadonlySet<string> = new Set([
   // (`daex link … --machine <name>`): single-machine targets only.
   "asc",
   "link",
+  // Workstream Groups there (`daex groups … --machine`): a name that machine
+  // lacks takes this machine's group id (see `withSharedWorkGroupId`).
+  "groups",
+  "group",
 ]);
 
 /**
@@ -198,7 +207,7 @@ function assertMachineOnlyVerb(primary: string, typed: string, command: readonly
  * Commands whose own `--machine` flag means something else (the machine
  * `ade machines` acts on). They keep the flag.
  */
-const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help"]);
+const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help", "doctor"]);
 /**
  * Where `--clone` sets this repository up on that machine first (GitHub only,
  * `machines.cloneForAgent` there): a chat there, or a command, device or file
@@ -217,18 +226,36 @@ export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--
  */
 export function flagNamesOutsideFreeText(args: readonly string[]): Set<string> {
   const flags = new Set<string>();
+  walkWordsOutsideFreeText(args, (token) => {
+    flags.add(token.split("=")[0]!);
+  });
+  return flags;
+}
+
+/** Where `name` is typed as a word of its own (not a value, not after `--`), or -1. */
+export function wordIndexOutsideFreeText(args: readonly string[], name: string): number {
+  let found = -1;
+  walkWordsOutsideFreeText(args, (token, index) => {
+    if (token !== name) return false;
+    found = index;
+    return true;
+  });
+  return found;
+}
+
+/** Each word before `--` that is not a value flag's value; `visit` returns true to stop. */
+function walkWordsOutsideFreeText(args: readonly string[], visit: (token: string, index: number) => boolean | void): void {
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
-    if (token === "--") break;
+    if (token === "--") return;
+    if (visit(token, index) === true) return;
     const name = token.split("=")[0]!;
-    flags.add(name);
     // `--flag=value` carries its value inline; only a bare flag owns the next
     // token.
     if (!token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(name) || VALUE_CARRIER_FLAGS.has(name))) {
       index += 1;
     }
   }
-  return flags;
 }
 
 /**
@@ -319,7 +346,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
-        + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
+        + "Commands that run on another machine: chat, lanes, groups, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy; daex doctor --machine reads another machine's health.",
       );
     }
     return parsed;
@@ -366,12 +393,14 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const subArgs = parsed.command.slice(1);
   const subcommand = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
   const secondPositional = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
-  const isAppleShareCrashes = primary === "apple" && subcommand === "share" && (secondPositional === "crashes" || secondPositional === "crash");
+  // `share crashes` and `share revoke` talk to AppDrop with the saved key: no code to sync.
+  // (`share --dry-run --machine` does sync: it must check the code a real share would ship.)
+  const appleShareSkipsSourceSync = primary === "apple" && subcommand === "share" && SHARE_SUBCOMMANDS.has(secondPositional);
   // A shell start, a build, or an app launch runs your code. With --machine
   // and no --lane it runs in this chat's copy of it there: only those take
   // `--code synced|as-is|fresh` and `--no-code` (and their older spellings).
   const runsCode = (primary === "shell" && (subcommand === "start" || subcommand === "create"))
-    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand) && !isAppleShareCrashes)
+    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand) && !appleShareSkipsSourceSync)
     // `ade expo` verbs read as their `ade apple` subcommand: Metro runs on the
     // machine with the simulator, from this chat's synced copy there.
     || (primary === "expo" && APPLE_BUILD_VERBS.has(expoCommandAsApple(parsed.command.slice(1)).apple ?? ""))
@@ -391,6 +420,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const command = runsCode ? withCodeFlagAliases(parsed.command) : parsed.command;
   const commandFlags = flagNamesOutsideFreeText(command);
   const workCopyVerb = runsCode && commandFlags.has("--machine");
+  // This shell's lane (a lane on THIS machine), for the source-lane check below.
+  const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
   let codeChosen: string | null = null;
   for (let index = 0; index < command.length; index += 1) {
     const token = command[index]!;
@@ -441,6 +472,18 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       projectAlias = takeValue();
       continue;
     }
+    // `--lane <this chat's own lane>` on a build verb names the SOURCE, not a
+    // lane on the other machine (the Apple planner writes it that way). Kept,
+    // it read as a destination lane there and switched the work-copy sync off,
+    // so the other Mac built whatever stale checkout it had. Dropped, the call
+    // syncs this checkout (dirty files included) into the work copy there.
+    if (workCopyVerb && ownLaneId && (flag === "--lane" || flag === "--lane-id")) {
+      const value = inline ?? command[index + 1];
+      if (value?.trim() === ownLaneId) {
+        if (inline == null) index += 1;
+        continue;
+      }
+    }
     kept.push(token);
   }
   if (projectAlias && !machine && !allMachines) {
@@ -468,7 +511,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   }
   if (machineClone && !machine) throw new CliUsageError("--clone sets the repository up on another machine; add --machine <name>.");
   if (machineNoWake && !machine) throw new CliUsageError("--no-wake keeps a sleeping cloud computer asleep for a --machine command; add --machine <name>.");
-  const usesWorkCopy = workCopyVerb && !commandFlags.has("--lane") && !commandFlags.has("--lane-id");
+  const keptFlags = flagNamesOutsideFreeText(kept);
+  const usesWorkCopy = workCopyVerb && !keptFlags.has("--lane") && !keptFlags.has("--lane-id");
   if (codeChosen && !usesWorkCopy) {
     throw new CliUsageError(`${codeChosen} is for your code there; leave out --lane to use it.`);
   }
@@ -865,17 +909,29 @@ export async function createMachineRemoteConnection(
   };
 
   let localProjectId: string | null = null;
-  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> => {
-    if (!localProjectId) {
-      const registered = await socketClient.request(
-        "projects.add",
-        automaticProjectRegistrationParams(roots.projectRoot),
+  /**
+   * This folder's project here, where proof made there is filed. A folder
+   * that is no project here refuses with how to add it; a capture that
+   * already ran there is still answered (`fileCaptureHere` says it was not filed).
+   */
+  const ensureLocalProject = async (): Promise<string> => {
+    if (localProjectId) return localProjectId;
+    const registered = await socketClient.request(
+      "projects.add",
+      automaticProjectRegistrationParams(roots.projectRoot),
+    ).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${roots.projectRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
+        + `Run this from a project folder, add it (${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}), or pass --no-proof.`,
       );
-      localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
-      if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
-    }
-    return await socketClient.request(method, withProjectId(params, localProjectId));
+    });
+    localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
+    if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
+    return localProjectId;
   };
+  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> =>
+    await socketClient.request(method, withProjectId(params, await ensureLocalProject()));
 
   const fetchRemoteCapture = async (remotePath: string, tempDir: string, index: number): Promise<string> => {
     // The name only (the path is the other machine's, in its own separator),
@@ -1286,6 +1342,23 @@ export async function createMachineRemoteConnection(
     return withAppleActionResult(answer, { ...record, proofArtifactId });
   };
 
+  /**
+   * A group named with no id, sent to another machine: the id that machine
+   * already uses for that name, else this machine's, so the two never mint
+   * different `grp_*` ids for one workstream. Never an id that machine uses
+   * for another group. A read that fails sends the name alone, as before
+   * (both sides then derive the same id from it).
+   */
+  const withSharedWorkGroupId = async (call: NameOnlyWorkGroupCall): Promise<JsonObject> => {
+    const listCall = { name: "run_ade_action", arguments: { domain: "session", action: "listWorkGroups", args: {} } };
+    const there = await callRemote("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    if (!there || there.some((group) => group.key === call.key)) return call.params;
+    const here = await callLocalProject("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    const local = here?.find((group) => group.key === call.key);
+    if (!local || there.some((group) => group.id === local.id)) return call.params;
+    return { ...call.params, arguments: { ...call.call, args: { ...call.args, group: { ...call.group, id: local.id } } } };
+  };
+
   return {
     mode: "runtime-socket",
     projectRoot: roots.projectRoot,
@@ -1382,6 +1455,8 @@ export async function createMachineRemoteConnection(
         // review reads proof from it: this one.
         return await callLocalProject(method, params);
       }
+      const groupCall = method === "ade/actions/call" && params ? nameOnlyWorkGroupCall(params) : null;
+      if (groupCall) return await callRemote(method, await withSharedWorkGroupId(groupCall));
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
         // Lane ids are per machine, so a chat create that names none starts
         // in the primary lane there: the project's main checkout.
@@ -1391,6 +1466,36 @@ export async function createMachineRemoteConnection(
     },
     close: () => socketClient.close(),
   };
+}
+
+type NameOnlyWorkGroupCall = { params: JsonObject; call: JsonObject; args: JsonObject; group: JsonObject; key: string };
+
+/** A group's name as groups are matched (`normalizeWorkGroupName`, any case). */
+function workGroupNameKey(name: unknown): string | null {
+  return normalizeWorkGroupName(name)?.toLowerCase() ?? null;
+}
+
+/** A `session.setWorkGroup` call that names its group by name only, with its parts; else null. */
+function nameOnlyWorkGroupCall(params: JsonObject): NameOnlyWorkGroupCall | null {
+  const call = isRecord(params.arguments) ? params.arguments : null;
+  if (params.name !== "run_ade_action" || !call || call.domain !== "session" || call.action !== "setWorkGroup") return null;
+  const args = isRecord(call.args) ? call.args : null;
+  const group = args && isRecord(args.group) ? args.group : null;
+  if (!args || !group || normalizeWorkGroupId(group.id)) return null;
+  const key = workGroupNameKey(group.name);
+  return key ? { params, call, args, group, key } : null;
+}
+
+/** Each group's id and name key in a `session.listWorkGroups` answer; throws on an error answer. */
+function readWorkGroupRefs(answer: unknown): Array<{ id: string; key: string | null }> {
+  let value = unwrapToolResult(answer);
+  if (isRecord(value) && "result" in value) value = value.result;
+  if (!Array.isArray(value)) throw new Error("listWorkGroups gave no list.");
+  return value.flatMap((entry) => {
+    const group = isRecord(entry) && isRecord(entry.group) ? entry.group : null;
+    const id = group ? normalizeWorkGroupId(group.id) : null;
+    return id ? [{ id, key: workGroupNameKey(group?.name) }] : [];
+  });
 }
 
 /**
@@ -1939,7 +2044,13 @@ async function withCloudActions<T>(
   ) => Promise<T>,
 ): Promise<T> {
   return await withMachineBrain(options, async (client) => {
-    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot));
+    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot)).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${projectRoot} is not a ${BRAND.NAME} project on this computer, so ${BRAND.NAME} doesn't know which repository the lane is for. `
+        + `Run this from a project folder, or add it: ${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}`,
+      );
+    });
     const projectId = isRecord(registered) ? asString(registered.projectId) : null;
     if (!projectId) throw new Error("This machine's brain did not register the project.");
     return await run(async (action, args) => {

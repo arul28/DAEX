@@ -196,15 +196,24 @@ func workUsageLimitShowsOptOut(_ state: AgentChatUsageLimitResumeState) -> Bool 
 
 // MARK: - Time formatting
 
+private let workUsageLimitClockFormatterLock = NSLock()
+// Serialized by `workUsageLimitClockFormatterLock`.
+private nonisolated(unsafe) let workUsageLimitClockFormatter: DateFormatter = {
+  let formatter = DateFormatter()
+  formatter.locale = .autoupdatingCurrent
+  formatter.dateStyle = .none
+  formatter.timeStyle = .short
+  return formatter
+}()
+
 /// Short clock time in the *viewer's* zone. Transcript notices carry the host
 /// zone and a zone label and are rendered as-is; the pill and sheet count down
 /// against the device, so they format here.
 func workUsageLimitClockLabel(_ date: Date) -> String {
-  let formatter = DateFormatter()
-  formatter.locale = .current
-  formatter.dateStyle = .none
-  formatter.timeStyle = .short
-  return formatter.string(from: date)
+  workUsageLimitClockFormatterLock.lock()
+  defer { workUsageLimitClockFormatterLock.unlock() }
+  workUsageLimitClockFormatter.timeZone = .current
+  return workUsageLimitClockFormatter.string(from: date)
 }
 
 /// "in 3 min" / "in 4 min 20 s" / "in 2 hr 5 min" / "now".

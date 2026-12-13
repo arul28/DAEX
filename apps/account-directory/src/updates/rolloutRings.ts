@@ -245,6 +245,48 @@ function validateManifestYml(value: string | null | undefined): string | null {
   return value;
 }
 
+type ValidPinEntry = { platform: string; manifestYml: string | null; manifestJson: string | null };
+
+/**
+ * Normalizes and checks each platform's manifests for a pin of
+ * `targetVersion`: a known platform, at least one manifest, both naming the
+ * pinned version, and YAML installer URLs that are absolute.
+ */
+export function validatePinEntries(targetVersion: string, platforms: readonly PinPlatformInput[]): ValidPinEntry[] {
+  return platforms.map((entry) => {
+    const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
+    if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
+    const manifestYml = validateManifestYml(entry.manifestYml);
+    const manifestJson = serializeManifestJson(entry.manifestJson);
+    if (manifestYml === null && manifestJson === null) {
+      throw new RingValidationError(`Platform '${platform}' must include manifestYml or manifestJson.`);
+    }
+    if (manifestYml !== null) {
+      const ymlVersion = extractVersionFromYml(manifestYml);
+      if (ymlVersion && ymlVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestYml version (${ymlVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+      const urlCheck = absolutizeElectronBuilderYml(manifestYml, null);
+      if (!urlCheck.ok) {
+        throw new RingValidationError(
+          `manifestYml for platform '${platform}' must use absolute installer URLs: ${urlCheck.reason}`,
+        );
+      }
+    }
+    if (manifestJson !== null) {
+      const jsonVersion = extractVersionFromJson(manifestJson);
+      if (jsonVersion && jsonVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestJson version (${jsonVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+    }
+    return { platform, manifestYml, manifestJson };
+  });
+}
+
 function upsertRingStatement(
   db: D1Database,
   row: {
@@ -328,36 +370,7 @@ export async function pinRingReleaseBatch(
 
   const statements: D1PreparedStatement[] = [];
   const summaries: RingSummary[] = [];
-  for (const entry of args.platforms) {
-    const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
-    if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
-    const manifestYml = validateManifestYml(entry.manifestYml);
-    const manifestJson = serializeManifestJson(entry.manifestJson);
-    if (manifestYml === null && manifestJson === null) {
-      throw new RingValidationError(`Platform '${platform}' must include manifestYml or manifestJson.`);
-    }
-    if (manifestYml !== null) {
-      const ymlVersion = extractVersionFromYml(manifestYml);
-      if (ymlVersion && ymlVersion !== targetVersion) {
-        throw new RingValidationError(
-          `manifestYml version (${ymlVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
-        );
-      }
-      const urlCheck = absolutizeElectronBuilderYml(manifestYml, null);
-      if (!urlCheck.ok) {
-        throw new RingValidationError(
-          `manifestYml for platform '${platform}' must use absolute installer URLs: ${urlCheck.reason}`,
-        );
-      }
-    }
-    if (manifestJson !== null) {
-      const jsonVersion = extractVersionFromJson(manifestJson);
-      if (jsonVersion && jsonVersion !== targetVersion) {
-        throw new RingValidationError(
-          `manifestJson version (${jsonVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
-        );
-      }
-    }
+  for (const { platform, manifestYml, manifestJson } of validatePinEntries(targetVersion, args.platforms)) {
     const built = upsertRingStatement(db, {
       appId,
       track,
@@ -608,86 +621,6 @@ export async function listPinnedTags(
   });
   const { versions, tags } = summarizePinnedVersions(pins);
   return { appId: normalizedApp, versions, tags, pins };
-}
-
-export type LayerOfferChange = {
-  appId: string;
-  track: UpdateTrack;
-  ringName: string;
-  platform: string;
-  version: string | null;
-};
-
-/**
- * Sets (or with `offer: null` clears) the layer offer of existing ring pins:
- * one platform, or every platform of the ring when `platform` is omitted.
- * `onlyIfAuto` limits the change to pins marked `auto_layer_offer`; `auto`
- * sets or clears that mark. Refuses the `default` ring. A layer offer rides
- * on a pin, so a ring with no pin for the platform is an error (except for
- * `onlyIfAuto`, which then changes nothing).
- */
-export async function setRingLayerOffer(
-  db: D1Database,
-  args: {
-    appId?: string;
-    track: UpdateTrack;
-    ringName: string;
-    platform?: string | null;
-    offer: unknown;
-    auto?: boolean;
-    onlyIfAuto?: boolean;
-    now?: number;
-  },
-): Promise<{ changed: LayerOfferChange[] }> {
-  const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
-  const track = normalizeTrack(args.track);
-  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
-  const ringName = normalizeRingName(args.ringName);
-  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
-  if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
-  const hasPlatform = args.platform !== undefined && args.platform !== null && args.platform !== "";
-  const platform = hasPlatform ? normalizePlatform(args.platform) : null;
-  if (hasPlatform && !platform) throw new RingValidationError(`Invalid platform: ${String(args.platform)}`);
-  const now = args.now ?? Date.now();
-  const offer = args.offer === null ? null : normalizeLayerOffer(args.offer, now);
-
-  const query = platform
-    ? db.prepare(`
-        select platform, auto_layer_offer from update_rings
-         where app_id = ? and track = ? and ring_name = ? and platform = ?
-      `).bind(appId, track, ringName, platform)
-    : db.prepare(`
-        select platform, auto_layer_offer from update_rings
-         where app_id = ? and track = ? and ring_name = ?
-         order by platform asc
-      `).bind(appId, track, ringName);
-  const rows = (await query.all<{ platform: string; auto_layer_offer: number | null }>()).results ?? [];
-  if (rows.length === 0 && !args.onlyIfAuto) {
-    throw new RingValidationError(
-      `No release is pinned for (${appId}, ${track}, ${ringName}${platform ? `, ${platform}` : ""}); pin one first.`,
-    );
-  }
-  const selected = args.onlyIfAuto ? rows.filter((row) => row.auto_layer_offer === 1) : rows;
-  if (selected.length === 0) return { changed: [] };
-  const offerJson = offer ? JSON.stringify(offer) : null;
-  // The auto condition and the kept mark live in the UPDATE itself: an owner
-  // who clears the mark between the read above and this write wins.
-  // An automatic offer also never replaces a newer one: a late job of an older
-  // release finds a higher stored seq and changes nothing.
-  const auto = args.auto === undefined ? null : (args.auto ? 1 : 0);
-  const autoGuard = args.onlyIfAuto && offer
-    ? " and auto_layer_offer = 1 and coalesce(json_extract(layer_offer_json, '$.seq'), 0) < ?"
-    : "";
-  const results = await db.batch(selected.map((row) => db.prepare(`
-    update update_rings
-       set layer_offer_json = ?, auto_layer_offer = coalesce(?, auto_layer_offer)
-     where app_id = ? and track = ? and ring_name = ? and platform = ?${autoGuard}
-  `).bind(offerJson, auto, appId, track, ringName, row.platform, ...(autoGuard ? [offer!.seq] : []))));
-  return {
-    changed: selected
-      .filter((_row, index) => (results[index]?.meta?.changes ?? 0) > 0)
-      .map((row) => ({ appId, track, ringName, platform: row.platform, version: offer?.version ?? null })),
-  };
 }
 
 /** Fills `autoLayerOffer` from the stored marks: an upsert keeps an existing pin's mark. */

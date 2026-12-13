@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseCliArgs, runCli } from "./cli";
-import { CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, cloudIphoneCommandRefusal, runDevicesCommand } from "./cliDevices";
+import { CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, cloudIphoneCommandRefusal, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
 import { localTestSocketPath } from "./test/localSocket";
 
 /**
@@ -55,6 +55,10 @@ async function startBrain() {
     const call = method === "ade/actions/call" ? params.arguments ?? {} : {};
     if (call.domain === "cloud_phone" && call.action === "getStatus") {
       return { domain: "cloud_phone", action: "getStatus", result: { access: "on", reason: null } };
+    }
+    // A cloud release first reads which App Store Connect team the project is bound to.
+    if (call.domain === "app_store_connect" && call.action === "getStatus") {
+      return { domain: "app_store_connect", action: "getStatus", result: { connected: true, teams: [{ id: "issuer-a", isDefault: true }] } };
     }
     if (call.domain === "cloud_phone" && (call.action === "build" || call.action === "release")) {
       builds.push(call.args ?? {});
@@ -126,6 +130,18 @@ it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the 
   expect((await run(["apple", "tunnel", "stop", "8081", "--machine", "cloud"])).exitCode).toBe(0);
   expect((await run(["expo", "preview", "--machine", "cloud", "--path", "apps/mobile", "--port", "8082"])).exitCode).toBe(0);
   expect((await run(["devices", "use", "ios@cloud"])).exitCode).toBe(0);
+  for (const words of [
+    ["apple", "run", "--on", "my-iphone"],
+    ["apple", "devices", "--physical"],
+    ["apple", "share", "--path", "app"],
+    ["expo", "preview", "--phone"],
+  ]) {
+    const parsed = parseCliArgs(["--socket", brain.socketPath, ...words]);
+    expect(await withChatDeviceChoice(parsed)).toEqual({ parsed, cloudIphone: false });
+  }
+  const local = parseCliArgs(["--socket", brain.socketPath, "apple", "snapshot", "--here"]);
+  expect(await withChatDeviceChoice(local)).toMatchObject({ parsed: { command: ["apple", "snapshot"] }, cloudIphone: false });
+  await expect(withChatDeviceChoice(parseCliArgs(["apple", "snapshot", "--machine", "cloud", "--here"]))).rejects.toThrow();
   expect((await run(["expo", "preview", "--path=--mobile"])).exitCode).toBe(0);
   expect((await run(["expo", "status"])).exitCode).toBe(0);
   expect((await run(["expo", "stop"])).exitCode).toBe(0);
