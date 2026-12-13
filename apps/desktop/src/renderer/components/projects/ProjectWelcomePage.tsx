@@ -22,7 +22,6 @@ import {
   SquaresFour,
   Trash,
 } from "@phosphor-icons/react";
-import type { AccountProjectView } from "../../../shared/accountProject";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { HelpMenu } from "../onboarding/HelpMenu";
@@ -64,7 +63,6 @@ import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
   defaultHomePickerSelection,
-  type HomePickerProjectItem,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
@@ -782,7 +780,6 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
-  const [pendingAddedSelection, setPendingAddedSelection] = useState<HomePickerProjectItem | null>(null);
   const composerDraft = useHomeComposerDraftStore((state) => state.draft);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
@@ -791,31 +788,16 @@ export function ProjectWelcomePage() {
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const composerSubmittingRef = useRef(false);
 
-  // Clear optimistic just-added Cloud selection once the account list includes it
-  // (or when the signed-in account changes), so a later removal invalidates it.
-  // Also scope the persisted Home composer draft to the active account.
+  // Scope the persisted Home composer draft to the active account.
   useEffect(() => {
-    setPendingAddedSelection(null);
     syncComposerDraftOwner(accountStatus.userId ?? null);
   }, [accountStatus.userId, syncComposerDraftOwner]);
-  useEffect(() => {
-    if (!pendingAddedSelection) return;
-    const match = pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id);
-    if (match) {
-      setPendingAddedSelection(null);
-      setManualSelection(match);
-    }
-  }, [pendingAddedSelection, pickerGroups.allProjectItems]);
 
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
-    setPendingAddedSelection(null);
     setManualSelection(next);
   }, []);
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
-    if (pendingAddedSelection) {
-      return pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id) ?? pendingAddedSelection;
-    }
     if (manualSelection) {
       if (manualSelection.kind === "personal") {
         return showChatWithoutProject ? manualSelection : null;
@@ -830,7 +812,7 @@ export function ProjectWelcomePage() {
       allProjectItems: pickerGroups.allProjectItems,
       preferredRootPath: preferredFirstRunRoot,
     });
-  }, [manualSelection, pendingAddedSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
+  }, [manualSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -841,80 +823,17 @@ export function ProjectWelcomePage() {
     }
   }, [preferredFirstRunRoot, selectedComposerTarget]);
 
-  const handleAddedAccountProject = useCallback((added: AccountProjectView) => {
-    const address = added.repoKey.startsWith("repo:") ? added.repoKey.slice("repo:".length) : added.repoKey;
-    const gitOriginUrl = `https://${address}`;
-    const binding = adeCloudBinding({
-      accountProjectId: added.id,
-      displayName: added.name,
-      gitOriginUrl,
-      iconDataUrl: null,
-    });
-    const addedItem: HomePickerProjectItem = {
-      kind: "project",
-      id: `account:${added.id}`,
-      group: "cloud",
-      displayName: added.name,
-      repository: `${added.owner}/${added.name}`,
-      picks: [{ kind: "cloud", binding }],
-      place: BRAND.CLOUD_NAME,
-      online: true,
-      isLocal: false,
-      row: {
-        key: added.id,
-        kind: "account",
-        repository: `${added.owner}/${added.name}`,
-        computers: null,
-        copies: [],
-        iconDataUrl: null,
-        group: {
-          id: added.id,
-          displayName: added.name,
-          locations: [],
-          primary: {
-            summary: {
-              rootPath: "",
-              displayName: added.name,
-              lastOpenedAt: new Date(added.addedAt).toISOString(),
-              exists: true,
-              kind: "remote",
-              gitOriginUrl,
-            },
-            recentKey: null,
-            machineId: "account-no-copy",
-            machineName: BRAND.CLOUD_NAME,
-            connectionState: null,
-            reachable: false,
-          },
-          recentKeys: [],
-          pinned: false,
-          lastOpenedAt: new Date(added.addedAt).toISOString(),
-        },
-        rp: {
-          rootPath: "",
-          displayName: added.name,
-          lastOpenedAt: new Date(added.addedAt).toISOString(),
-          exists: true,
-          kind: "remote",
-          gitOriginUrl,
-        },
-      },
-    };
-    setPendingAddedSelection(addedItem);
-    setManualSelection(addedItem);
-  }, []);
-
   const handleHomeComposerSubmit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
     if (composerSubmittingRef.current) return false;
     composerSubmittingRef.current = true;
     setRowError(null);
     setComposerSubmitting(true);
     const store = useAppStore.getState();
-    const { target, text, modelId, attachments, launch } = payload;
+    const { target, text, modelId, attachments, launch, laneId } = payload;
     const { pick } = launch;
     // Seed Work with the exact machine too. A null machine would first mount
     // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, attachments, launch };
+    const prompt = { text, modelId, attachments, launch, laneId };
 
     try {
       if (target.kind === "personal") {
@@ -947,7 +866,7 @@ export function ProjectWelcomePage() {
           || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
         if (!matchesProject || !matchesBinding) return false;
         const activeBindingKey = activeBinding?.key ?? null;
-        if (!openHomeWorkDraft("", THIS_MACHINE_ID)) return false;
+        if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
           ...prompt,
           target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
@@ -972,7 +891,7 @@ export function ProjectWelcomePage() {
           const latest = useAppStore.getState();
           const activeBinding = latest.projectBinding;
           if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
-          if (!openHomeWorkDraft("", activeBinding.targetId, key)) return false;
+          if (!openHomeWorkDraft(laneId ?? "", activeBinding.targetId, key)) return false;
           queueHomePromptHandoff({
             ...prompt,
             target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
@@ -1004,7 +923,7 @@ export function ProjectWelcomePage() {
           const resolvedRootPath = matchesStore
             ? (latest.project?.rootPath ?? activeBinding.rootPath ?? null)
             : (openedBinding?.rootPath ?? null);
-          if (!openHomeWorkDraft("", expectedTargetId, resolvedBindingKey)) return false;
+          if (!openHomeWorkDraft(laneId ?? "", expectedTargetId, resolvedBindingKey)) return false;
           queueHomePromptHandoff({
             ...prompt,
             target: {
@@ -1388,7 +1307,6 @@ export function ProjectWelcomePage() {
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
-                  onAddedAccountProject={handleAddedAccountProject}
                   onProjectAction={setProjectIntent}
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
@@ -1423,7 +1341,8 @@ export function ProjectWelcomePage() {
                   <HomeEditTools onDone={() => setEditingHome(false)} />
                 </Suspense>
               </div>
-            ) : (
+            ) : homeMode === "hybrid" ? null : (
+              // Hybrid has no title: the prompt box heads the page.
               <WelcomeHero
                 headline={headline}
                 onHeadline={openHeadlineTarget}
@@ -1527,8 +1446,7 @@ export function ProjectWelcomePage() {
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
-                    onAddedAccountProject={handleAddedAccountProject}
-                    onProjectAction={setProjectIntent}
+                      onProjectAction={setProjectIntent}
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, Check, GitBranch, GitFork } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
-import type { AccountProjectView } from "../../../shared/accountProject";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
@@ -14,8 +13,9 @@ import {
   pickFreeDefaultModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
-import type { AgentChatFileRef, AgentChatLaunchDefaults, AgentChatLocalFileRef, AiSettingsStatus } from "../../../shared/types";
+import type { AgentChatFileRef, AgentChatLaunchDefaults, AgentChatLocalFileRef, AiSettingsStatus, LaneSummary } from "../../../shared/types";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
+import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import type { HomePromptLaunch } from "../../lib/homePromptHandoff";
@@ -50,7 +50,7 @@ import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/Reasoning
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
 import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicker/useProviderAuthStatus";
 import { cn } from "../ui/cn";
-import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
+import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
 import {
@@ -67,9 +67,12 @@ export type HomeComposerSubmitPayload = {
   attachments: readonly AgentChatFileRef[];
   target: HomePickerSelection;
   launch: HomePromptLaunch;
+  /** An existing lane to send into; null starts a new lane or uses Primary (`launch.laneMode`). */
+  laneId: string | null;
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
+const NO_LANES: LaneSummary[] = [];
 const noop = () => {};
 const searchNothing = async () => [];
 
@@ -80,31 +83,71 @@ const SHELF_TRIGGER_CLASS = cn(
   "hover:bg-fg/[0.06] hover:text-fg/85 data-[open=true]:bg-fg/[0.06] data-[open=true]:text-fg/85 disabled:opacity-40",
 );
 
-function LanePicker({ value, cloud, disabled, onChange }: {
-  value: "new-lane" | "primary";
+/** "new-lane", "primary", or an existing lane's id. */
+type HomeLaneChoice = "new-lane" | "primary" | { laneId: string };
+
+function laneChoiceKey(choice: HomeLaneChoice): string {
+  return typeof choice === "string" ? choice : `lane:${choice.laneId}`;
+}
+
+function LanePicker({ value, cloud, lanes, disabled, onChange }: {
+  value: HomeLaneChoice;
   cloud: boolean;
+  /** The project's other lanes on the chosen computer, newest first. */
+  lanes: readonly LaneSummary[];
   disabled: boolean;
-  onChange: (value: "new-lane" | "primary") => void;
+  onChange: (value: HomeLaneChoice) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const options = [
-    { value: "new-lane" as const, label: "New lane", detail: "Its own branch and folder", icon: GitFork },
+  const options: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null; disabled?: boolean }> = [
+    { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
     {
-      value: "primary" as const,
+      value: "primary",
       label: "Primary",
       detail: cloud ? `Each ${BRAND.CLOUD_NAME} chat starts its own lane` : "The project's current checkout",
       icon: GitBranch,
       disabled: cloud,
     },
+    ...lanes.map((lane) => {
+      const branch = lane.branchRef.replace(/^refs\/heads\//, "");
+      return {
+        value: { laneId: lane.id } as HomeLaneChoice,
+        label: lane.name,
+        // The branch, when the lane's name does not already say it.
+        detail: branch && branch !== lane.name ? branch : null,
+        icon: GitBranch,
+        color: lane.color,
+      };
+    }),
   ];
-  const current = options.find((option) => option.value === value) ?? options[0];
+  const selectedKey = laneChoiceKey(value);
+  const current = options.find((option) => laneChoiceKey(option.value) === selectedKey) ?? options[0];
   const Icon = current.icon;
+  const row = (option: (typeof options)[number]) => (
+    <DropdownMenu.Item
+      key={laneChoiceKey(option.value)}
+      disabled={option.disabled}
+      className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none data-[disabled]:opacity-45")}
+      onSelect={() => onChange(option.value)}
+    >
+      {option.color ? (
+        <span aria-hidden className="mx-[3px] h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: option.color }} />
+      ) : (
+        <option.icon size={13} aria-hidden className="shrink-0 text-muted-fg" />
+      )}
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-fg/90">{option.label}</span>
+        {option.detail ? <span className="truncate text-[11px] text-muted-fg">{option.detail}</span> : null}
+      </span>
+      <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", laneChoiceKey(option.value) === selectedKey ? "visible" : "invisible")} />
+    </DropdownMenu.Item>
+  );
   return (
     <DropdownMenu.Root open={open} onOpenChange={setOpen} modal={false}>
       <DropdownMenu.Trigger asChild>
         <button type="button" disabled={disabled} data-open={open ? "true" : "false"} aria-label={`Lane: ${current.label}`} className={SHELF_TRIGGER_CLASS}>
           <Icon size={13} aria-hidden className="shrink-0" />
-          <span className="min-w-0 truncate">{current.label}</span>
+          <span className="min-w-0 max-w-[160px] truncate">{current.label}</span>
           <CaretDown size={9} weight="bold" aria-hidden className="shrink-0 opacity-60" />
         </button>
       </DropdownMenu.Trigger>
@@ -113,26 +156,21 @@ function LanePicker({ value, cloud, disabled, onChange }: {
           align="start"
           side="bottom"
           sideOffset={6}
+          avoidCollisions={false}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, "w-[240px] p-1 font-sans")}
-          style={{ zIndex: Z_LAYERS.popover }}
+          className={cn(POPOVER_SURFACE_CLASS, "flex w-[260px] flex-col overflow-hidden p-1 font-sans")}
+          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(380px, var(--radix-dropdown-menu-content-available-height))" }}
         >
-          <DropdownMenu.Label className={MENU_LABEL_CLASS}>Lane</DropdownMenu.Label>
-          {options.map((option) => (
-            <DropdownMenu.Item
-              key={option.value}
-              disabled={option.disabled}
-              className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none data-[disabled]:opacity-45")}
-              onSelect={() => onChange(option.value)}
-            >
-              <option.icon size={13} aria-hidden className="shrink-0 text-muted-fg" />
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate text-fg/90">{option.label}</span>
-                <span className="truncate text-[11px] text-muted-fg">{option.detail}</span>
-              </span>
-              <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", option.value === value ? "visible" : "invisible")} />
-            </DropdownMenu.Item>
-          ))}
+          {options.slice(0, 2).map(row)}
+          {lanes.length > 0 ? (
+            <>
+              <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
+              <DropdownMenu.Label className={MENU_LABEL_CLASS}>Lanes</DropdownMenu.Label>
+              <div className={cn(MENU_SCROLL_CLASS, "min-h-0 flex-1 overflow-y-auto")}>
+                {options.slice(2).map(row)}
+              </div>
+            </>
+          ) : null}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -244,7 +282,6 @@ export default function HomeComposer({
   webMode,
   hasOwnComputer,
   showChatWithoutProject,
-  onAddedAccountProject,
   onProjectAction,
   onSubmit,
   draft: controlledDraft,
@@ -261,7 +298,6 @@ export default function HomeComposer({
   webMode: boolean;
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
-  onAddedAccountProject: (project: AccountProjectView) => void;
   onProjectAction: (intent: HomeProjectAction) => void;
   onSubmit: (payload: HomeComposerSubmitPayload) => Promise<boolean> | boolean;
   draft?: string;
@@ -300,7 +336,7 @@ export default function HomeComposer({
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
   const [machine, setMachine] = useState<{ project: string; key: string } | null>(null);
-  const [primary, setPrimary] = useState(false);
+  const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>("new-lane");
   const [modelChoice, setModelChoice] = useState<{
     id: string;
     options: ModelPickerSelection;
@@ -354,6 +390,36 @@ export default function HomeComposer({
   // Ignore status belonging to a previous destination while the new machine loads.
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
+
+  // The project's lanes on the chosen computer, for the lane menu. DAEX Cloud
+  // starts a lane for each chat, and a computer still to connect has none to read.
+  const [lanesEntry, setLanesEntry] = useState<{ scopeKey: string; lanes: LaneSummary[] } | null>(null);
+  const laneReadBinding = destinationBinding && !isCloudTarget && !(pick?.kind === "remote" && pick.needsConnection)
+    ? destinationBinding
+    : null;
+  useEffect(() => {
+    if (!laneReadBinding) return undefined;
+    let cancelled = false;
+    const scopeKey = laneReadBinding.key;
+    listLanesCoalesced({}, { projectRoot: laneReadBinding.rootPath ?? null, pin: laneReadBinding }).then(
+      (rows) => {
+        if (cancelled) return;
+        const others = rows
+          .filter((lane) => lane.laneType !== "primary" && !lane.archivedAt)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setLanesEntry({ scopeKey, lanes: others });
+      },
+      () => {
+        if (!cancelled) setLanesEntry({ scopeKey, lanes: [] });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [laneReadBinding]);
+  const destinationLanes = lanesEntry && laneReadBinding && lanesEntry.scopeKey === laneReadBinding.key
+    ? lanesEntry.lanes
+    : NO_LANES;
 
   // Another destination has another catalog: its own default applies again.
   useEffect(() => {
@@ -434,7 +500,13 @@ export default function HomeComposer({
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
   });
   const fastMode = fastAllowed && Boolean(modelChoice?.options.fastMode);
-  const laneMode = !selected || personal ? null : primary && !isCloudTarget ? "primary" : "new-lane";
+  const chosenLane = typeof laneChoice === "object" && !isCloudTarget
+    ? destinationLanes.find((lane) => lane.id === laneChoice.laneId) ?? null
+    : null;
+  const laneMode = !selected || personal
+    ? null
+    : chosenLane ? null : laneChoice === "primary" && !isCloudTarget ? "primary" : "new-lane";
+  const laneControlValue: HomeLaneChoice = chosenLane ? { laneId: chosenLane.id } : laneMode ?? "new-lane";
 
   // Work's chat colors and the model's accent, as the Work new-chat surface sets them.
   const surfaceStyle = useMemo(() => chatSurfaceVars("standard", chatAccentForRenderedChat({
@@ -531,6 +603,7 @@ export default function HomeComposer({
           fastTier: fastMode ? modelChoice?.fastTier ?? null : null,
           serviceTier: fastAllowed ? modelChoice?.options.serviceTier ?? (fastMode ? "fast" : null) : null,
         },
+        laneId: chosenLane?.id ?? null,
       });
       if (ok) {
         if (submittedModelId) recordRecent(submittedModelId);
@@ -678,32 +751,36 @@ export default function HomeComposer({
             disabled={locked}
             onSelect={(target) => {
               setMachine(null);
-              setPrimary(false);
+              setLaneChoice("new-lane");
               onSelectTarget(target);
             }}
             webMode={webMode}
             hasOwnComputer={hasOwnComputer}
             showChatWithoutProject={showChatWithoutProject}
-            onAddedAccountProject={onAddedAccountProject}
             onProjectAction={onProjectAction}
             onClosed={() => setFocusRequest((current) => current + 1)}
           />
-          {selected && laneMode && pick ? (
+          {selected && !personal && pick ? (
             <>
               <DraftMachinePicker
                 machines={machineOptions}
                 selectedMachineId={homePickKey(pick)}
-                onChange={(key) => setMachine({ project: selected.id, key })}
+                onChange={(key) => {
+                  setMachine({ project: selected.id, key });
+                  // Lanes belong to one computer's copy.
+                  if (typeof laneChoice === "object") setLaneChoice("new-lane");
+                }}
                 disabled={locked}
                 side="bottom"
                 menuLabel="Run on"
                 showWhenSingle
               />
               <LanePicker
-                value={laneMode}
+                value={laneControlValue}
                 cloud={isCloudTarget}
+                lanes={destinationLanes}
                 disabled={locked}
-                onChange={(next) => setPrimary(next === "primary")}
+                onChange={setLaneChoice}
               />
             </>
           ) : null}

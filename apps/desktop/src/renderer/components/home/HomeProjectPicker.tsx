@@ -1,36 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ArrowLeft,
   CaretDown,
   ChatCircleDots,
   Check,
-  CircleNotch,
   Folder,
   FolderOpen,
   FolderPlus,
-  GitBranch,
   GithubLogo,
-  Lock,
   MagnifyingGlass,
-  Plus,
 } from "@phosphor-icons/react";
-import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { isImeComposing } from "../../lib/imeComposition";
 import { extractError } from "../../lib/format";
 import { getProjectIconFromCache, setProjectIconCache } from "../../lib/projectIconCache";
-import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
-import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { showToast } from "../app/toast/toastStore";
 import { CloudMark } from "../remoteTargets/cloudBrand";
-import { expandRepoInput, isGitHubRepoUrl } from "../projects/projectCopies";
-import { addRepoToAccount } from "../projects/useAddToAccount";
 import { cn } from "../ui/cn";
-import { Banner } from "../ui/notice";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import {
@@ -90,181 +77,31 @@ function navigateProjects(event: KeyboardEvent<HTMLDivElement>) {
   else buttons[next < 0 ? buttons.length - 1 : next % buttons.length]?.focus();
 }
 
-function InlineGithubRepoPicker({
-  onBack,
-  onAdded,
+function AddAction({
+  icon,
+  label,
+  onClick,
+  testId,
 }: {
-  onBack: () => void;
-  onAdded: (project: AccountProjectView) => void;
+  icon: ReactNode;
+  label: string;
+  onClick: () => void;
+  testId?: string;
 }) {
-  const github = useGithubAccountApp();
-  const repos = useAccountGithubRepositories(github.connected);
-  const [query, setQuery] = useState("");
-  const [adding, setAdding] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const activeRef = useRef(true);
-
-  useEffect(() => {
-    activeRef.current = true;
-    inputRef.current?.focus();
-    return () => {
-      activeRef.current = false;
-    };
-  }, []);
-
-  const expandedUrl = useMemo(() => expandRepoInput(query.trim()), [query]);
-  const canAddUrl = query.trim().length > 0 && isGitHubRepoUrl(expandedUrl);
-
-  const filteredRepos = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    const list = repos.repositories;
-    if (!needle) return list.slice(0, 20);
-    return list
-      .filter((repo) => repo.fullName.toLowerCase().includes(needle) || repo.name.toLowerCase().includes(needle))
-      .slice(0, 20);
-  }, [query, repos.repositories]);
-
-  const submitUrl = useCallback(async (url: string, label: string) => {
-    if (adding) return;
-    setAdding(label);
-    setError(null);
-    try {
-      const { answer, accountChanged } = await addRepoToAccount(url);
-      if (accountChanged) return;
-      if (!answer.ok) {
-        setError(answer.message);
-        return;
-      }
-      noteAccountProjectChange({ added: answer.project });
-      // Only auto-select and close if this add subview still owns the picker interaction.
-      if (activeRef.current) onAdded(answer.project);
-    } catch (cause) {
-      if (activeRef.current) setError(extractError(cause));
-    } finally {
-      if (activeRef.current) setAdding(null);
-    }
-  }, [adding, onAdded]);
-
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
-
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-1.5 p-1" data-testid="home-project-picker-github">
-      <div className="flex items-center gap-1.5 px-1 pt-0.5">
-        <button
-          type="button"
-          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-fg transition-colors hover:bg-fg/[0.06] hover:text-fg"
-          aria-label="Back to projects"
-          onClick={onBack}
-        >
-          <ArrowLeft size={13} weight="bold" />
-        </button>
-        <span className="text-[12px] font-medium text-fg">Add GitHub repo</span>
-      </div>
-      <div className="relative px-1">
-        <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-fg/60" aria-hidden />
-        <input
-          ref={inputRef}
-          type="text"
-          value={query}
-          onChange={(event) => {
-            setQuery(event.target.value);
-            setError(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && canAddUrl) {
-              event.preventDefault();
-              void submitUrl(expandedUrl, query.trim());
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              onBack();
-            }
-          }}
-          placeholder="owner/repo or https://github.com/…"
-          aria-label="Search repositories or paste GitHub URL"
-          className="h-8 w-full rounded-md border border-fg/[0.1] bg-fg/[0.04] pl-7 pr-2.5 text-[12px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/60"
-        />
-      </div>
-      {error ? (
-        <div className="px-1">
-          <Banner
-            layout="inline"
-            model={{
-              id: "home-picker-github-error",
-              tone: "error",
-              title: error,
-              dismiss: { onDismiss: () => setError(null) },
-            }}
-          />
-        </div>
-      ) : null}
-      {canAddUrl ? (
-        <button
-          type="button"
-          disabled={adding != null}
-          className={cn(MENU_ITEM_CLASS, "text-[12px] text-fg")}
-          onClick={() => void submitUrl(expandedUrl, query.trim())}
-        >
-          {adding === query.trim() ? <CircleNotch size={13} className="shrink-0 animate-spin" /> : <Plus size={13} weight="bold" className="shrink-0 text-accent" />}
-          <span className="min-w-0 flex-1 truncate text-left">Add {query.trim()}</span>
-        </button>
-      ) : null}
-      {github.connected ? (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {repos.loading && filteredRepos.length === 0 ? (
-            <div className="flex items-center gap-2 px-2 py-2 text-[11.5px] text-muted-fg">
-              <CircleNotch size={12} className="animate-spin" />
-              Loading your repositories…
-            </div>
-          ) : filteredRepos.length === 0 ? (
-            <div className="px-2 py-2 text-[11.5px] text-muted-fg">
-              {query.trim() ? "No matches. Try owner/repo or a GitHub URL." : "No repositories found."}
-            </div>
-          ) : (
-            filteredRepos.map((repo) => (
-              <button
-                key={repo.fullName}
-                type="button"
-                disabled={adding != null}
-                className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                onClick={() => void submitUrl(repo.htmlUrl ?? `https://github.com/${repo.owner}/${repo.name}`, repo.fullName)}
-              >
-                {adding === repo.fullName ? (
-                  <CircleNotch size={13} className="shrink-0 animate-spin text-accent" />
-                ) : repo.private ? (
-                  <Lock size={13} className="shrink-0 text-muted-fg" />
-                ) : (
-                  <GithubLogo size={13} className="shrink-0 text-muted-fg" />
-                )}
-                <span className="min-w-0 flex-1 truncate text-left">{repo.fullName}</span>
-              </button>
-            ))
-          )}
-        </div>
-      ) : (
-        <div className="flex flex-col gap-1.5 px-2 py-1.5">
-          <span className="text-[11px] leading-snug text-muted-fg">
-            Paste a public repo URL or connect to browse private repos.
-          </span>
-          <button
-            type="button"
-            disabled={connecting}
-            className="inline-flex h-7 items-center justify-center gap-1.5 self-start rounded-md border border-fg/[0.12] bg-fg/[0.05] px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:bg-fg/[0.09] disabled:opacity-50"
-            onClick={() => {
-              markGithubCloudConnectIntent();
-              void startGithubAccountAppSignIn(() => void github.refresh());
-            }}
-          >
-            <GithubLogo size={13} aria-hidden />
-            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
-          </button>
-        </div>
-      )}
-    </div>
+    <button
+      type="button"
+      data-testid={testId}
+      className="flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted-fg transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg focus-visible:outline-none"
+      onClick={onClick}
+    >
+      {icon}
+      <span className="max-w-full truncate">{label}</span>
+    </button>
   );
 }
 
-export type HomeProjectAction = "project-create" | "project-clone";
+export type HomeProjectAction = "project-create" | "project-add";
 
 export function HomeProjectPicker({
   open,
@@ -275,7 +112,6 @@ export function HomeProjectPicker({
   webMode,
   hasOwnComputer,
   showChatWithoutProject,
-  onAddedAccountProject,
   onProjectAction,
   onClosed,
   disabled,
@@ -288,20 +124,15 @@ export function HomeProjectPicker({
   webMode: boolean;
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
-  onAddedAccountProject: (project: AccountProjectView) => void;
   onProjectAction: (intent: HomeProjectAction) => void;
   onClosed?: () => void;
   disabled?: boolean;
 }) {
   const [filter, setFilter] = useState("");
-  const [addingRepo, setAddingRepo] = useState(false);
 
-  // Reset subview/filter when menu closes.
+  // Reset the filter when the menu closes.
   useEffect(() => {
-    if (!open) {
-      setAddingRepo(false);
-      setFilter("");
-    }
+    if (!open) setFilter("");
   }, [open]);
 
   const totalProjects = groups.allProjectItems.length;
@@ -348,6 +179,9 @@ export function HomeProjectPicker({
   }, [onOpenChange, onSelect]);
 
   const hasRemoteMachines = groups.machineItems.some((item) => !item.isLocal);
+  // One group needs no heading, and a row needs no "This computer" when every row says it.
+  const showGroupLabels = groups.cloudItems.length > 0 && groups.machineItems.length > 0;
+  const showPlaces = hasRemoteMachines || webMode;
   const machineGroupLabel = webMode
     ? "Your online machines"
     : hasRemoteMachines
@@ -396,10 +230,9 @@ export function HomeProjectPicker({
       >
         <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
         <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-        <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg">
-          {cloud ? <CloudMark size={12} brand /> : item.online ? <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" /> : null}
-          <span className="truncate">{item.online ? item.place : "Offline"}</span>
-          {item.picks.length > 1 ? <span>+{item.picks.length - 1}</span> : null}
+        <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg/70">
+          {cloud ? <CloudMark size={12} brand /> : null}
+          {!item.online ? <span>Offline</span> : showPlaces && !cloud && item.place ? <span className="truncate">{item.place}</span> : null}
         </span>
         <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", isSelected ? "visible" : "invisible")} />
       </button>
@@ -431,130 +264,95 @@ export function HomeProjectPicker({
           side="bottom"
           align="start"
           sideOffset={6}
+          // Always under the trigger, shrunk to the room there: flipped up, it
+          // covered the greeting and the tab bar. Only the project list scrolls.
+          avoidCollisions={false}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, "flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden p-1 font-sans text-fg/85")}
-          // Fit the space the window has; only the project list scrolls.
-          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(520px, var(--radix-popover-content-available-height))" }}
+          className={cn(POPOVER_SURFACE_CLASS, "flex w-[320px] max-w-[calc(100vw-24px)] flex-col overflow-hidden p-1 font-sans text-fg/85")}
+          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(420px, var(--radix-popover-content-available-height))" }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (!openingDialog.current) onClosed?.();
             openingDialog.current = false;
           }}
         >
-          {addingRepo ? (
-            <InlineGithubRepoPicker
-              onBack={() => setAddingRepo(false)}
-              onAdded={(project) => {
-                onAddedAccountProject(project);
-                onOpenChange(false);
-              }}
-            />
-          ) : (
-            <div className="flex min-h-0 flex-1 flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
-              {showSearch ? (
-                <div className="relative mb-1 shrink-0 border-b border-fg/[0.06] px-1 pb-1">
-                  <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-[calc(50%-2px)] -translate-y-1/2 text-muted-fg/60" aria-hidden />
-                  <input
-                    type="text"
-                    value={filter}
-                    onChange={(event) => setFilter(event.target.value)}
-                    placeholder="Search projects"
-                    aria-label="Search projects"
-                    className="h-7 w-full rounded-md bg-transparent pl-6 pr-2 text-[12px] text-fg outline-none placeholder:text-muted-fg/60"
-                  />
+          <div className="flex min-h-0 flex-1 flex-col" data-testid="home-project-picker-menu" onKeyDown={navigateProjects}>
+            {showSearch ? (
+              <div className="relative mb-1 shrink-0 border-b border-fg/[0.06] px-1 pb-1">
+                <MagnifyingGlass size={12} className="pointer-events-none absolute left-3 top-[calc(50%-2px)] -translate-y-1/2 text-muted-fg/60" aria-hidden />
+                <input
+                  type="text"
+                  value={filter}
+                  onChange={(event) => setFilter(event.target.value)}
+                  placeholder="Search projects"
+                  aria-label="Search projects"
+                  className="h-7 w-full rounded-md bg-transparent pl-6 pr-2 text-[12px] text-fg outline-none placeholder:text-muted-fg/60"
+                />
+              </div>
+            ) : null}
+
+            <div className={cn(MENU_SCROLL_CLASS, "min-h-[64px] flex-1 overflow-y-auto")}>
+              {machineItems.length > 0 ? (
+                <div className="py-0.5">
+                  {showGroupLabels ? <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div> : null}
+                  {machineItems.map(projectRow)}
                 </div>
               ) : null}
 
-              <div className={cn(MENU_SCROLL_CLASS, "min-h-[72px] flex-1 overflow-y-auto")}>
-                {machineItems.length > 0 ? (
-                  <div className="py-0.5">
-                    <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div>
-                    {machineItems.map(projectRow)}
-                  </div>
-                ) : null}
-
-                {cloudItems.length > 0 ? (
-                  <div className="py-0.5">
-                    <div className={MENU_LABEL_CLASS}>{BRAND.CLOUD_NAME}</div>
-                    {cloudItems.map(projectRow)}
-                  </div>
-                ) : null}
-
-                {machineItems.length === 0 && cloudItems.length === 0 && totalProjects > 0 ? (
-                  <div className="px-2.5 py-2 text-[11.5px] text-muted-fg">No projects match "{filter.trim()}".</div>
-                ) : null}
-              </div>
-
-              {totalProjects > 0 ? <div className="my-1 h-px shrink-0 bg-fg/[0.07]" /> : (
-                <div className={MENU_LABEL_CLASS}>{webMode ? "Start with a repository" : "Start a project"}</div>
-              )}
-
-              <div className="flex shrink-0 flex-col py-0.5">
-                <div className="flex flex-col">
-                  {!webMode ? (
-                    <>
-                      <button
-                        type="button"
-                        data-testid="home-project-picker-open-folder"
-                        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                        onClick={() => void handleOpenLocalFolder()}
-                      >
-                        <FolderOpen size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                        <span className="min-w-0 flex-1 truncate text-left">Open local folder</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                        onClick={() => openProjectDialog("project-create")}
-                      >
-                        <FolderPlus size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                        <span className="min-w-0 flex-1 truncate text-left">New project</span>
-                      </button>
-                    </>
-                  ) : null}
-                  <button
-                    type="button"
-                    data-testid="home-project-picker-add-github"
-                    className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                    onClick={() => setAddingRepo(true)}
-                  >
-                    <GithubLogo size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                    <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo</span>
-                  </button>
-                  {!webMode ? (
-                    <button
-                      type="button"
-                      className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                      onClick={() => openProjectDialog("project-clone")}
-                    >
-                      <GitBranch size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                      <span className="min-w-0 flex-1 truncate text-left">Clone repo</span>
-                    </button>
-                  ) : null}
+              {cloudItems.length > 0 ? (
+                <div className="py-0.5">
+                  {showGroupLabels ? <div className={MENU_LABEL_CLASS}>{BRAND.CLOUD_NAME}</div> : null}
+                  {cloudItems.map(projectRow)}
                 </div>
-                {showChatWithoutProject ? (
-                  <>
-                    <div className="my-1 h-px bg-fg/[0.07]" />
-                    <button
-                      type="button"
-                      aria-pressed={selected?.kind === "personal"}
-                      data-testid="home-project-picker-no-project"
-                      className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                      onClick={() => {
-                        onSelect({ kind: "personal", id: "personal" });
-                        onOpenChange(false);
-                      }}
-                    >
-                      <ChatCircleDots size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                      <span className="min-w-0 flex-1 truncate text-left">No project</span>
-                      <span className="shrink-0 text-[10.5px] text-muted-fg">Personal chat</span>
-                      <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", selected?.kind === "personal" ? "visible" : "invisible")} />
-                    </button>
-                  </>
-                ) : null}
-              </div>
+              ) : null}
+
+              {machineItems.length === 0 && cloudItems.length === 0 && totalProjects > 0 ? (
+                <div className="px-2.5 py-2 text-[11.5px] text-muted-fg">No projects match "{filter.trim()}".</div>
+              ) : null}
+
+              {showChatWithoutProject && !needle ? (
+                <button
+                  type="button"
+                  aria-pressed={selected?.kind === "personal"}
+                  data-testid="home-project-picker-no-project"
+                  className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
+                  onClick={() => {
+                    onSelect({ kind: "personal", id: "personal" });
+                    onOpenChange(false);
+                  }}
+                >
+                  <ChatCircleDots size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                  <span className="min-w-0 flex-1 truncate text-left">No project</span>
+                  <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", selected?.kind === "personal" ? "visible" : "invisible")} />
+                </button>
+              ) : null}
             </div>
-          )}
+
+            {/* Adding a project: one row of buttons, not a second list. */}
+            <div className="mt-1 grid shrink-0 auto-cols-fr grid-flow-col gap-0.5 border-t border-fg/[0.06] pt-1">
+              {!webMode ? (
+                <AddAction
+                  testId="home-project-picker-open-folder"
+                  icon={<FolderOpen size={14} aria-hidden className="shrink-0" />}
+                  label="Open folder"
+                  onClick={() => void handleOpenLocalFolder()}
+                />
+              ) : null}
+              {!webMode ? (
+                <AddAction
+                  icon={<FolderPlus size={14} aria-hidden className="shrink-0" />}
+                  label="New project"
+                  onClick={() => openProjectDialog("project-create")}
+                />
+              ) : null}
+              <AddAction
+                testId="home-project-picker-add-github"
+                icon={<GithubLogo size={14} aria-hidden className="shrink-0" />}
+                label="From GitHub"
+                onClick={() => openProjectDialog("project-add")}
+              />
+            </div>
+          </div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

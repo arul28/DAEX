@@ -1,18 +1,20 @@
 /* The "Your other devices" strip and the phone QR dialog (`FirstRunFlow.tsx`). Shared frame and motion: `firstRun.css`. */
 
-/* Your other devices: two quiet cells under the list. */
+/* Your other devices: two quiet cells under the list, each one line of title
+   and one of text (never a wrap), the QR and the glyph the same square. */
 .ade-fr-devices {
-  margin-top: 12px;
+  margin-top: 16px;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 16px;
+  padding: 0;
 }
 
 .ade-fr-device {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 10px;
+  min-width: 0;
 }
 
 /* The small QR is a button: it opens the large one. */
@@ -132,9 +134,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 48px;
-  height: 48px;
-  border-radius: 10px;
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
   background: color-mix(in srgb, var(--gate-violet) 13%, transparent);
   color: var(--gate-accent-text);
 }
@@ -161,24 +163,26 @@
   color: var(--gate-text-2);
 }
 
+.ade-fr-devices :is(.ade-fr-device-title, .ade-fr-device-sub) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ade-fr-qr:focus-visible {
   outline: 2px solid var(--gate-accent-text);
   outline-offset: -2px;
 }
 
 @media (max-height: 760px) {
-  .ade-fr-device {
-    padding: 8px 10px;
-  }
-
   .ade-fr-qr svg {
-    width: 44px;
-    height: 44px;
+    width: 34px;
+    height: 34px;
   }
 
   .ade-fr-device-glyph {
-    width: 50px;
-    height: 50px;
+    width: 40px;
+    height: 40px;
   }
 }
 

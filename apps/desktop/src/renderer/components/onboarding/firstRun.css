@@ -99,8 +99,11 @@
   background: var(--gate-chip-fill);
 }
 
+/* Set off from the card's content by a rule, the same space on both sides. */
 .ade-fr-foot {
-  margin-top: 18px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--gate-rule);
   display: flex;
   align-items: center;
   gap: 12px;
@@ -153,7 +156,8 @@
   }
 
   .ade-fr-foot {
-    margin-top: 14px;
+    margin-top: 12px;
+    padding-top: 12px;
   }
 }
 

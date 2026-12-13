@@ -32,6 +32,7 @@ export function ChatSurfaceShell({
   paneReserveRight = "0px",
   canvasFill,
   dropOverlay,
+  cover,
   onDragOverCapture,
   onDropCapture,
   onDragOver,
@@ -67,6 +68,8 @@ export function ChatSurfaceShell({
   canvasFill?: string;
   /** Optional whole-surface drag/drop hooks for hosts such as Work Chat. */
   dropOverlay?: ReactNode;
+  /** Covers the whole surface (header included), above the content. */
+  cover?: ReactNode;
   onDragOverCapture?: DragEventHandler<HTMLElement>;
   onDropCapture?: DragEventHandler<HTMLElement>;
   onDragOver?: DragEventHandler<HTMLElement>;
@@ -198,6 +201,7 @@ export function ChatSurfaceShell({
         ) : (
           inner
         )}
+        {cover}
         {dropOverlay ? (
           <div className="pointer-events-none absolute inset-0 z-50">
             {dropOverlay}

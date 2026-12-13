@@ -551,6 +551,7 @@ import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_A
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
 import { useHomePromptHandoff } from "./useHomePromptHandoff";
+import { HomeSendCover } from "./HomeSendCover";
 import { matchesHomePromptProjectTarget, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 
 type StashedPreHandoffDraft = {
@@ -1858,7 +1859,7 @@ function chatLaunchLaneConfigFromDraft(config: NewLaneDraftConfig): ChatLaunchLa
 
 /** The lane menu's one-line definition of the row under the pointer or the arrow keys. */
 function describeDraftLaneRow(row: { isAutoCreate: boolean; isPrimary: boolean }): string {
-  if (row.isAutoCreate) return "A new branch and folder, so agents never collide.";
+  if (row.isAutoCreate) return "New branch and worktree";
   if (row.isPrimary) return "Your project folder, on the branch checked out now.";
   return "Keep working in this lane's folder and branch.";
 }
@@ -24367,7 +24368,17 @@ export function AgentChatPane({
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, stashed.text);
   }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, selectedSessionId, setAttachments, setDraft]);
 
-  useHomePromptHandoff({
+  const homeSendCover = useHomePromptHandoff({
+    coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
+      || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
+    chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    coverMatches: (target) => (chatScope?.kind === "personal"
+      ? target.kind === "personal"
+      : matchesHomePromptProjectTarget(target, {
+        rootPath: projectRoot,
+        bindingKey: projectBinding?.key,
+        accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+      })),
     enabled: homeHandoffWork || homeHandoffPersonal,
     ready: homeHandoffReady,
     isPersonal: homeHandoffPersonal,
@@ -27092,6 +27103,13 @@ export function AgentChatPane({
         onDrop={popupDraftLayout ? undefined : handleChatPaneDrop}
         onDropCapture={popupDraftLayout ? undefined : clearChatPaneDropActive}
         dropOverlay={chatPaneDropActive && !popupDraftLayout ? <ChatAttachmentDropOverlay variant="pane" /> : undefined}
+        cover={(
+          <AnimatePresence>
+            {homeSendCover ? (
+              <HomeSendCover key={homeSendCover.id} text={homeSendCover.text} attachments={homeSendCover.attachments} />
+            ) : null}
+          </AnimatePresence>
+        )}
         footerClassName={compactShell ? "px-0 pb-0 pt-0" : undefined}
         overlayFooter
         bodyClassName="flex min-h-0 flex-col overflow-hidden"

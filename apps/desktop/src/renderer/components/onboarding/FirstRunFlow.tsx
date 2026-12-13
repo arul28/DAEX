@@ -765,7 +765,7 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
           title="Show larger"
           onClick={onExpandQr}
         >
-          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={58} />
+          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={40} />
           <span className="ade-fr-qr-zoom" aria-hidden="true">
             <ArrowsOut size={11} weight="bold" />
           </span>
@@ -781,7 +781,7 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
         </span>
         <span className="ade-fr-device-text">
           <span className="ade-fr-device-title">Another computer</span>
-          <span className="ade-fr-device-sub">Sign in there to see its chats and lanes here.</span>
+          <span className="ade-fr-device-sub">Sign in there to sync.</span>
         </span>
       </div>
     </section>

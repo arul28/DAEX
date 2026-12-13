@@ -147,10 +147,16 @@ Renderer components are under `renderer/components/`.
   Widgets, `dashboard` Dashboard) per computer; brand-new installs default to
   `chat` while existing stored layouts stay on `dashboard`. `HomeComposer.tsx`
   renders the Work New Chat composer itself (`AgentChatComposer`) and the Work
-  launch shelf under it (project, Run on, lane). `HomeProjectPicker.tsx` and
-  `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list.
+  launch shelf under it (project, Run on, lane: New lane, Primary, or one of
+  the project's lanes on that computer). `HomeProjectPicker.tsx` and
+  `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
+  its Open folder, New project and From GitHub buttons open the same dialogs
+  as the command palette. Hybrid has no title: the prompt box heads the page.
   A send hands the text, the saved file refs and the model, permission, effort
-  and lane to Work or Personal Chats via `renderer/lib/homePromptHandoff.ts`. `homeGridPack.ts` fits widgets without
+  and lane to Work or Personal Chats via `renderer/lib/homePromptHandoff.ts`.
+  The destination pane covers its draft with the prompt as the chat's first
+  message (`chat/HomeSendCover.tsx`) until the chat starts, so the draft never
+  shows filling and sending. `homeGridPack.ts` fits widgets without
   scroll. Main side `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
   `projectCopyJobs.ts`: **Add project** puts the project on the account and

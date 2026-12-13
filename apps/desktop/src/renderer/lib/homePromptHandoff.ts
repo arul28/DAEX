@@ -84,10 +84,62 @@ export function queueHomePromptHandoff(input: {
     createdAt: Date.now(),
   };
   pendingHandoff = entry;
+  setHomeSendCover({ handoff: entry, phase: "waiting" });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
   }
   return entry;
+}
+
+/**
+ * The prompt on its way from Home, shown by its destination pane as the new
+ * chat's first message until the chat starts. Kept here, not in the pane, so a
+ * pane that remounts while it switches computer or lane keeps showing it.
+ */
+export type HomeSendCoverPhase = "waiting" | "claimed" | "submitted";
+type HomeSendCover = { handoff: HomePromptHandoff; phase: HomeSendCoverPhase };
+
+// How long the cover may stay in each phase. A send that stalls shows the
+// draft (and its reason) instead of a cover that never lifts.
+const COVER_LIMIT_MS: Record<HomeSendCoverPhase, number> = {
+  waiting: 10_000,
+  claimed: 20_000,
+  submitted: 3_000,
+};
+
+let sendCover: HomeSendCover | null = null;
+let sendCoverTimer: ReturnType<typeof setTimeout> | null = null;
+const sendCoverListeners = new Set<() => void>();
+
+function setHomeSendCover(next: HomeSendCover | null): void {
+  if (sendCoverTimer) clearTimeout(sendCoverTimer);
+  sendCoverTimer = null;
+  sendCover = next;
+  if (next) {
+    const id = next.handoff.id;
+    sendCoverTimer = setTimeout(() => clearHomeSendCover(id), COVER_LIMIT_MS[next.phase]);
+  }
+  for (const listener of sendCoverListeners) listener();
+}
+
+export function subscribeHomeSendCover(listener: () => void): () => void {
+  sendCoverListeners.add(listener);
+  return () => {
+    sendCoverListeners.delete(listener);
+  };
+}
+
+export function getHomeSendCover(): HomeSendCover | null {
+  return sendCover;
+}
+
+export function setHomeSendCoverPhase(id: string, phase: HomeSendCoverPhase): void {
+  if (sendCover?.handoff.id !== id || sendCover.phase === phase) return;
+  setHomeSendCover({ handoff: sendCover.handoff, phase });
+}
+
+export function clearHomeSendCover(id: string): void {
+  if (sendCover?.handoff.id === id) setHomeSendCover(null);
 }
 
 export function peekHomePromptHandoff(): HomePromptHandoff | null {

@@ -1190,12 +1190,13 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   outline-offset: 2px;
 }
 
-/* Hybrid mode (Prompt + Widgets): prompt box on top, widgets dim softly while typing. */
+/* Hybrid mode (Prompt + Widgets): no title, the prompt box heads the page,
+   under the corner tools, and the widgets dim softly while typing. */
 .ade-home-hybrid-prompt {
   flex: none;
   width: 100%;
-  max-width: 760px;
-  margin-inline: auto;
+  max-width: 720px;
+  margin: 40px auto 8px;
 }
 .ade-home-grid-host {
   transition: opacity 220ms ease;

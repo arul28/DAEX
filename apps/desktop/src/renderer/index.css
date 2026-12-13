@@ -2241,6 +2241,13 @@ select:focus {
   transition: border-color 150ms, box-shadow 150ms;
 }
 
+/* A prompt box is its own frame. A ring around its text field drew a line
+   between the text and the model and permission row. */
+[data-chat-composer-mode] textarea:focus {
+  border-color: transparent;
+  box-shadow: none;
+}
+
 /* The command palette search is autofocused. The global ring reads as a
    mouse-selection outline around the whole top bar. */
 input.ade-palette-search:focus,
