@@ -969,6 +969,32 @@ private struct WorkIosPhonePreviewActionsBar: View {
   }
 }
 
+#if DEBUG
+/// `-adePreviewScreen expo-phone`: the phone row's states over fixtures.
+struct WorkIosPhonePreviewActionsGallery: View {
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: false, running: true, projectName: "daily-planner"),
+          appDropShare: nil, opening: [], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: true, running: true, sdkMajor: 54, projectName: "daily-planner", compatibleWithAppStoreExpoGo: true),
+          appDropShare: nil, opening: [.expoGo], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: AppleDeviceStatusExpoPreview(active: false, running: true, sdkMajor: 51, projectName: "legacy-app", compatibleWithAppStoreExpoGo: false),
+          appDropShare: nil, opening: [], offerExpoGo: false, onOpenExpoGo: {}, onOpenAppDrop: {}
+        )
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground)
+  }
+}
+#endif
+
 /// Android view inside `WorkUnifiedToolsDrawer`: Source Switcher + Live Stage.
 struct WorkAndroidDeviceToolTabView: View {
   let laneId: String

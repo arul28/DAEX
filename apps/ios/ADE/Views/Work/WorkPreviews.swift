@@ -1698,6 +1698,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// picture. See `AppleDeviceViewerPreview`.
   case appleViewer = "apple-viewer"
   case appleViewerControl = "apple-viewer-control"
+  /// The simulator drawer's phone row: a running preview with no link yet,
+  /// one opening, and one whose Expo SDK App Store Expo Go can't run.
+  case expoPhone = "expo-phone"
   /// The lane's screen and App Control on the live stage, full screen, over
   /// drawn stand-ins. See `MacDesktopViewerPreview`, `AppControlViewerPreview`.
   case linuxDesktopCard = "linux-desktop-card"
@@ -2083,6 +2086,8 @@ struct ADEPreviewScreenHost: View {
         initialArtifactId: "proof-1",
         onLoadArtifact: { _, _ in }
       )
+    case .expoPhone:
+      WorkIosPhonePreviewActionsGallery()
     case .appleViewer, .appleViewerControl:
       AppleDeviceViewer(
         laneId: WorkProofPreviewData.laneId,
