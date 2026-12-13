@@ -52,6 +52,7 @@ const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 const WEB_CLIENT_OPEN_ORIGIN = "https://app.ade-app.dev";
 
 const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
+const ACCOUNT_PROJECT_ID_RE = /^ap_[0-9a-f]{32}$/;
 const LANE_SHARE_GRANT_ID_RE = /^ls_[0-9a-f]{32}$/;
 const LANE_SHARE_LINK_ID_RE = /^lk_[0-9a-f]{32}$/;
 const LANE_SHARE_ONCE_TOKEN_RE = /^lo_[A-Za-z0-9_-]{43}$/;
@@ -98,6 +99,7 @@ function fallbackShell(title: string, description: string, canonical: string, se
 <meta name="twitter:title" content="${esc(title)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <style>
+  * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #0a0a0f; color: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   main { max-width: 460px; width: 100%; border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; background: #12111a; padding: 28px; }
   h1 { margin: 0 0 8px; font-size: 22px; line-height: 1.25; }
@@ -141,10 +143,25 @@ function hasValidOwnership(query: VercelQuery): boolean | null {
   return true;
 }
 
+function hasSessionMachineHint(query: VercelQuery): boolean {
+  if (query.projectId !== undefined) return false;
+  const key = pickQuery(query.accountMachineKey).trim();
+  return Boolean(key) && key.length <= 128 && !CONTROL_CHAR_RE.test(key);
+}
+
+function hasValidAccountProjectId(query: VercelQuery): boolean | null {
+  if (query.accountProjectId === undefined) return false;
+  const raw = pickQuery(query.accountProjectId).trim();
+  return ACCOUNT_PROJECT_ID_RE.test(raw) ? true : null;
+}
+
 function parseTarget(query: VercelQuery): OpenTarget {
   const type = pickQuery(query.type).toLowerCase();
-  const ownership = hasValidOwnership(query);
-  if (ownership === null && (type === "lane" || type === "session" || type === "pr")) {
+  const sessionMachineHint = type === "session" && hasSessionMachineHint(query);
+  const ownership = sessionMachineHint ? false : hasValidOwnership(query);
+  const accountProject = hasValidAccountProjectId(query);
+  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run";
+  if ((ownership === null && type !== "automation-run" && owned) || (accountProject === null && owned)) {
     return { kind: "unknown" };
   }
   if (type === "lane") {
@@ -204,7 +221,7 @@ function parseTarget(query: VercelQuery): OpenTarget {
   if (type === "pr") {
     const repo = sanitizeOgSegment(pickQuery(query.repo), 80);
     const number = positiveInteger(pickQuery(query.number));
-    if (number && (repo.includes("/") || ownership === true)) {
+    if (number && (repo.includes("/") || ownership === true || accountProject === true)) {
       return repo.includes("/") ? { kind: "pr", repo, number } : { kind: "pr", number };
     }
   }

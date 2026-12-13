@@ -439,6 +439,18 @@ test("/open parses lane-share, automation-run, and ownership-only pr targets whi
     { kind: "pr", number: 99 },
   );
   assert.equal(parseOpenTarget({ type: "pr", number: "99", accountMachineKey: "mac-1" }).kind, "unknown");
+  assert.deepEqual(
+    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" }),
+    { kind: "session", sessionId: "chat-1" },
+  );
+  assert.equal(
+    describeOpenTarget(parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1" })).title,
+    "Open chat in DAEX",
+  );
+  assert.equal(
+    parseOpenTarget({ type: "session", id: "chat-1", accountMachineKey: "machine-1", projectId: "" }).kind,
+    "unknown",
+  );
 
   const longInjectedPath = `src/${"a".repeat(250)}\r\n<script>alert(1)</script>`;
   const described = describeOpenTarget(parseOpenTarget({ type: "file", path: longInjectedPath }));
