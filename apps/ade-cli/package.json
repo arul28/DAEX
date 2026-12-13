@@ -57,7 +57,7 @@
     "@muse-code/sdk": "1.4.25",
     "@opencode/client": "^2.4.3",
     "@sentry/node": "11.7.0",
-    "@types/node": "^24.19.2",
+    "@types/node": "^26.6.11",
     "@types/pngjs": "^6.0.5",
     "@types/ws": "^8.18.1",
     "esbuild": "0.27.3",
