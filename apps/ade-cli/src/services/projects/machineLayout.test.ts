@@ -163,7 +163,7 @@ describe("resolveMachineAdeLayout", () => {
     ]));
   });
 
-  (process.platform === "win32" ? it : it.skip)(
+  it.runIf(process.platform === "win32")(
     "canonicalizes existing Windows ancestor casing before ADE_HOME is created",
     () => {
       const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-layout-case-"));
@@ -305,7 +305,7 @@ describe("the machine home after a failed .ade → .daex move", () => {
     }
   }
 
-  it("keeps the .ade that holds the project list, explicit or default", () => {
+  it("keeps the .ade that holds the project list, explicit or default, and follows a home that did move", () => {
     withHome((home) => {
       fs.mkdirSync(path.join(home, ".ade"));
       fs.writeFileSync(path.join(home, ".ade", "projects.json"), '{"version":2,"projects":[]}');
@@ -314,16 +314,9 @@ describe("the machine home after a failed .ade → .daex move", () => {
       const legacy = path.join(home, ".ade");
       expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).projectsPath).toBe(path.join(legacy, "projects.json"));
       expect(resolveMachineAdeLayout({}).projectsPath).toBe(path.join(legacy, "projects.json"));
-    });
-  });
-
-  it("follows a home that did move, and stays on .ade before it does", () => {
-    withHome((home) => {
-      const legacy = path.join(home, ".ade");
-      fs.mkdirSync(legacy);
-      expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).adeDir).toBe(legacy);
+      // A home that did move (`.ade` now the link to `.daex`) is followed.
+      fs.rmSync(path.join(home, ".daex"), { recursive: true });
       fs.renameSync(legacy, path.join(home, ".daex"));
-      fs.writeFileSync(path.join(home, ".daex", "projects.json"), '{"version":2,"projects":[]}');
       fs.symlinkSync(path.join(home, ".daex"), legacy, process.platform === "win32" ? "junction" : "dir");
       forgetResolvedAdeDirs();
       expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).adeDir).toBe(path.join(home, ".daex"));
