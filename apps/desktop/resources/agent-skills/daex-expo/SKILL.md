@@ -1,6 +1,6 @@
 ---
 name: daex-expo
-description: "Expo / React Native apps: make a new Expo (or SwiftUI) app offline in milliseconds, run it on the lane's iOS simulator in Expo Go with Fast Refresh (`daex expo preview`), get a compiled build when it has custom native code, and release to TestFlight with no Expo account."
+description: "Expo/React Native: create Expo or SwiftUI app offline in milliseconds, run Expo Go with Fast Refresh on lane iOS simulator (`daex expo preview`), compiled build with custom native code, release to TestFlight without Expo account."
 ---
 
 # DAEX Expo

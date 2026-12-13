@@ -12077,16 +12077,18 @@ export function buildComputerUseDirective(
   // the proof commands, `--real-screen`, the requested-backend rule and the
   // full real-screen rule live in ade-computer-use and ade-proof-artifacts;
   // the proof pointer and the `cite:` rule are in the `## ADE` image line.
-  // The 2026-11-16 discovery bench found no loss with this short form.
+  // The 2026-11-16 discovery bench covered the original short form. Keep the
+  // skill pointer and real-screen safeguards ahead of any tool use.
   sections.push(
     [
       "## Computer Use",
+      "Before screen, app, simulator or browser work read **daex-computer-use**. Never close, quit or hide apps you didn't open. Never use `@oai/sky`.",
       ownScreen
-        ? "For any screen, app, simulator or browser work, read **daex-computer-use** first. The user's own screen and windows are not yours: never close, quit or hide an app you did not open; use `mcp__computer_use`, `osascript`, `cliclick` or `screencapture` only when asked, never `@oai/sky`."
-        : "For any screen, app, simulator or browser work, read **daex-computer-use** first. The user's own screen and windows are not yours: never close, quit or hide an app you did not open, and act on them only when asked. When the `mcp__computer_use` tools are present, they drive that screen: start with `list_apps` or `get_app_state`, honor their per-app approval prompts, and never use `@oai/sky`.",
+        ? "Only on request: user's screen, `mcp__computer_use`, `osascript`, `cliclick`, `screencapture`."
+        : "User's screen only on request. `mcp__computer_use` drives it: start with `list_apps` or `get_app_state`, honor per-app approvals.",
       // Only an external backend has a status to read.
       ...(hasExternalBackends
-        ? ["If `get_computer_use_backend_status` is exposed, call it before computer use; if it is not exposed, do not stall. Respect the backend the user requested: if it is unavailable, stop and report instead of switching."]
+        ? ["Call `get_computer_use_backend_status` first if exposed, else proceed. Honor the requested backend. If unavailable, stop and report, never switch."]
         : []),
     ].join("\n"),
   );

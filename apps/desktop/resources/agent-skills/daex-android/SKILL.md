@@ -1,6 +1,6 @@
 ---
 name: daex-android
-description: "Android app on an emulator via `daex android`: find or create the lane's emulator, boot it, build and install (Gradle or APK), drive by element query, logcat, screenshots, recordings, proof, foldables, Compose previews, instrumentation tests, Android SDK setup."
+description: "Android app emulator (`daex android`): find/create lane emulator, boot, build/install Gradle or APK, drive by element query, logcat, screenshots, recordings, proof, foldables, Compose previews, instrumentation tests, Android SDK setup."
 ---
 
 # DAEX Android Development
