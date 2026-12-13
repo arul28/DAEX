@@ -289,6 +289,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // What's New pill (`suppressed` | `opened` | `dismissed`). Closed enums only.
   "brain_kickstart_restart",
   "automatic_whats_new",
+  // Feature "updates": the brain's clean idle exit after the app quits
+  // (`brainCleanIdleExit.ts`): `completed`, or the coarse closed reason that
+  // kept it running (`hold_*`). Once per quit at most; never ids or settings.
+  "brain_idle_exit",
   // Feature "updates": Chapter 3 Wave 2 one-time `file://` -> `daex-ui://app/`
   // renderer storage migration outcomes (`migrated` | `fresh_profile` |
   // `failed` | `timed_out`). Closed enums only; never keys, paths or errors.
@@ -973,6 +977,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // macOS fast signed-layer updates (`layer_staged`, `layer_applied`,
     // `layer_fallback_to_full`, `layer_reverted`, feature "updates").
     "renderer_only", "desktop_and_brain", "brain_only",
+    // What kept the brain running after the app quit (`brain_idle_exit`,
+    // feature "updates"). Coarse and closed: never which device or automation.
+    "hold_account", "hold_devices", "hold_automations", "hold_work", "hold_schedule",
     "gate_rejected", "download_failed", "verify_failed", "stage_failed", "apply_failed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.

@@ -278,7 +278,12 @@ treat as a slow start, not a failure. On macOS the brain runs as
 launch agents an older build wrote), a signed copy of the app executable
 (`serviceManager/brainExecutable.ts`), so quitting the app leaves the brain
 serving. `brainFreshnessMonitor.ts` restarts an idle brain whose CLI entry on
-disk changed. See [remote-runtime](./features/remote-runtime/README.md).
+disk changed. After an explicit app quit, a service brain with no work, no
+client, no account, no paired device, no automation and no schedule exits 0
+(`brainCleanIdleExit.ts`); only that exit stays stopped under launchd, systemd
+and the Windows supervisor, every other orderly stop exits 75 and restarts, and
+the next app launch or `daex` command starts it again. See
+[remote-runtime](./features/remote-runtime/README.md#clean-idle-exit).
 
 **Watchdogs.** Both write `event-loop-wedge.json`; the next boot reports it
 through `runtimeInfo.lastWedge`.
@@ -289,8 +294,9 @@ through `runtimeInfo.lastWedge`.
 - External: `daex runtime watchdog-check` (`brainWatchdogCheck.ts`) reads
   `<home>/runtime/heartbeat.json` and kills only a confirmed stale beat from the
   same process incarnation, never after the machine slept. macOS runs it from
-  the `com.ade.watchdog` launch agent; on Windows the supervisor applies the
-  same rules.
+  the `com.ade.watchdog` launch agent, which also kickstarts a stopped brain
+  unless it left `brain-idle-exit.json` (the clean idle exit); on Windows the
+  supervisor applies the same rules.
 
 Details: [storage-and-recovery](./features/storage-and-recovery/README.md).
 

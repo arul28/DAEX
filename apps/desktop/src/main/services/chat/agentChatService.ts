@@ -105729,7 +105729,7 @@ ${schedule.prompt}`
     refreshScheduledWork,
     rearmScheduledWorkAfterFreeze,
     /** This machine's soonest scheduled send (ms since the epoch), so a sleeping computer wakes for it. */
-    nextScheduledDraftAt: (minAt?: number): number | null => draftScheduler.nextWakeAt(minAt),
+    nextScheduledDraftAt: (minAt?: number, options?: { strict?: boolean }): number | null => draftScheduler.nextWakeAt(minAt, options),
     /** The soonest deadline of a chat wait this brain fires (ms since the epoch). */
     nextChatWaitExpiryAt: (minAt?: number): number | null => chatWaitRegistry.nextExpiryAt(minAt),
     /** When this brain next posts a chat webhook: a queued retry or an end (ms since the epoch). */

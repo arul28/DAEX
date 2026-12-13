@@ -990,6 +990,14 @@ import {
   startBrainHeartbeat,
 } from "./services/runtime/brainHeartbeat";
 import { publishServedRuntimeSocket } from "./services/runtime/adeCliShim";
+import {
+  BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
+  brainOrderlyExitCode,
+  clearBrainIdleExitRecord,
+  readBrainCleanIdleExitFacts,
+  startBrainCleanIdleExitMonitor,
+  writeBrainIdleExitRecord,
+} from "./services/runtime/brainCleanIdleExit";
 import { type CliGlobalValueFlag, isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
 import { helpFlagBeforeTerminator, terminatorIndex } from "./cliHelpFlag";
 import { ADE_BANNER } from "./help/banner";
@@ -32644,10 +32652,12 @@ async function runRuntimeCommand(
   // is no watchdog. It reads a file and, at most, kills one pid.
   if (sub === "watchdog-check") {
     const { runBrainWatchdogCheck } = await import("./services/runtime/brainWatchdogCheck");
-    const { kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
+    const { kickstartLaunchdService, kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
     return runBrainWatchdogCheck({
       runtimeDir: resolveMachineAdeLayout().runtimeDir,
       restartService: process.platform === "darwin" ? kickstartLaunchdServiceAfterExit : undefined,
+      // launchd leaves a brain that exited 0 stopped; only the clean idle exit should.
+      startStoppedService: process.platform === "darwin" ? () => kickstartLaunchdService() : undefined,
     });
   }
 
@@ -33873,6 +33883,19 @@ async function runServe(
   // is connected.
   const runtimeProfile = parseRuntimeProfile(readValue(args, ["--profile"]));
   const embedded = runtimeProfile === "embedded";
+  // The launchd job's own brain is starting, so the clean idle exit record its
+  // predecessor left no longer describes the service. Cleared before anything
+  // that can fail, so a start that dies before its endpoint binds never leaves
+  // the record behind to keep the macOS watchdog (the record's only reader
+  // that restarts anything) away. Only that brain: a hand-run or rejected
+  // `serve` against the same home must leave the record alone, and every
+  // other brain clears it once it owns the endpoint (below).
+  // (`--install-service` returned above: an installer must still see a
+  // predecessor mid-exit.)
+  if (!embedded && process.platform === "darwin" && process.ppid === 1 && readRuntimeParentPid() == null) {
+    const { ADE_RUNTIME_SERVICE_NAME } = await import("./serviceManager/common");
+    if (process.env.XPC_SERVICE_NAME === ADE_RUNTIME_SERVICE_NAME) clearIdleExitRecordReported();
+  }
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
   // would inherit it: whoever holds it may manage the end user's accounts and
@@ -36651,6 +36674,22 @@ async function runServe(
   let resolveDone: (() => void) | null = null;
   /** Set before `finish()` when the brain stops because something failed. */
   let stoppingOnFailure = false;
+  /**
+   * Set before `finish()` by the clean idle exit only: the one stop that exits
+   * 0, which every supervisor leaves stopped (`brainCleanIdleExit.ts`).
+   */
+  let cleanIdleExitRequested = false;
+  /**
+   * Whether the channel's service started this brain, read once after the
+   * endpoint binds. Until then (and when the manager did not answer) it is
+   * null, which the exit code reads as supervised; a macOS brain whose parent
+   * is not launchd is known not to be the service's from the start.
+   */
+  let serviceSupervised: boolean | null = process.platform === "darwin" && process.ppid !== 1 ? false : null;
+  const orderlyExitCode = (): number => brainOrderlyExitCode({
+    cleanIdleExit: cleanIdleExitRequested,
+    supervised: embedded || readRuntimeParentPid() != null ? false : serviceSupervised,
+  });
 
   /**
    * `requested`: someone asked this brain to stop (a signal from the service
@@ -38279,6 +38318,7 @@ async function runServe(
       },
       disposeScopesOnDispose: false,
       onShutdown: () => finish({ requested: true }),
+      exitRequestCode: () => orderlyExitCode(),
     })), { logger: headlessProjectLogger, peerDeviceId: context?.peerDeviceId ?? null });
   clearSyncRuntimeRpcHandlerFactory = setSyncRuntimeRpcHandlerFactory(createHandler);
   // An embedded runtime belongs to the process that spawned it. On POSIX an
@@ -38977,6 +39017,8 @@ async function runServe(
     const restartCause = brainRestartCause();
     if (restartCause) headlessProjectLogger.info("brain.restart_cause", restartCauseLogFields(restartCause));
     if (writesBrainRun) enableLiveTurnProjectsRecord({ runtimeDir, socketPath: serveSocketPath });
+    // This brain owns the endpoint now: the watchdog judges it from here on.
+    if (writesBrainRun) clearIdleExitRecordReported();
   }
   // A signal means launchd/systemd or an installer wants this brain gone.
   // Graceful disposal can wedge on live agent/PTY children; a wedged brain
@@ -38984,7 +39026,9 @@ async function runServe(
   // sync singleton, so force the exit if disposal does not finish in time.
   const finishFromSignal = () => {
     finish({ requested: true });
-    const timer = setTimeout(() => process.exit(0), 10_000);
+    // Not 0 for a service brain: a supervisor restarts on any other code, and a
+    // stop it asked for itself (bootout, `systemctl stop`) is not restarted anyway.
+    const timer = setTimeout(() => process.exit(orderlyExitCode()), 10_000);
     timer.unref();
   };
   let stopSignalsHandled = false;
@@ -39845,6 +39889,124 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // The clean idle exit: after the desktop quits, a brain the service started
+  // with nothing to do and nobody who could reach it leaves (exit 0, which the
+  // service leaves stopped). The next desktop launch, `daex` command or
+  // deeplink starts it again through the service manager.
+  const stopCleanIdleExitMonitor = await (async () => {
+    if (embedded || !writesBrainRun) return () => {};
+    const [{ isRuntimeServiceMainProcess }, idleMemory, { activeRemoteRunCount }, { isMachineUpdateInFlight }] = await Promise.all([
+      import("./serviceManager"),
+      import("./services/runtime/brainIdleMemory"),
+      import("./services/remoteMcp/remoteMcpRunner"),
+      import("./services/runtime/machineUpdateInFlight"),
+    ]);
+    try {
+      serviceSupervised = isRuntimeServiceMainProcess();
+    } catch (error) {
+      // Unknown: stops still exit 75 (restarted); the idle exit stays off.
+      serviceSupervised = null;
+      headlessProjectLogger.warn("brain.clean_idle_exit_supervision_unknown", { error: error instanceof Error ? error.message : String(error) });
+    }
+    if (serviceSupervised !== true || isAdeCloudComputer()) return () => {};
+    // A fact that cannot be read holds the brain; report each kind once per
+    // process, not on every look.
+    const reportedReadFailures = new Set<string>();
+    const reportReadFailure = (fact: string, error: unknown): void => {
+      if (reportedReadFailures.has(fact)) return;
+      reportedReadFailures.add(fact);
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_idle_exit", step: "read_fact", fact },
+        fingerprint: ["brain_idle_exit", "read_fact_failed", fact],
+      });
+    };
+    const readFacts = () => readBrainCleanIdleExitFacts({
+      supervised: () => serviceSupervised,
+      embedded,
+      cloudComputer: isAdeCloudComputer,
+      presence: idleMemory.readBrainClientPresence,
+      openConnections: () => hasActiveHeadlessConnections(states),
+      // Read lazily so a scope that is not up is never started by asking.
+      bootedRuntimes: async () => {
+        const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
+        const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
+        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+      },
+      readActivity: () => readMachineRuntimeActivitySummary({
+        projectRegistry,
+        scopeRegistry,
+        personalChatScope,
+        botsScope: botsScopeForTimers,
+        includeNextScheduledWake: true,
+        freshScheduledWake: true,
+      }),
+      activeRemoteRuns: activeRemoteRunCount,
+      commandIdle: () => currentBrainLoopWatchdogCommand() === "idle",
+      pairedDevices: () => brainMachineSyncStores.pairingStore.countPairingRecords(),
+      // Ownership, not usability: an expired or unreadable session still holds
+      // the brain for the phone and the account's other computers.
+      accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
+        || brainAccountUserId() != null,
+      // `scouts` is null here only when their optional start failed: unknown, not none.
+      scouts: () => (scouts ? scouts.registry.read().bots.length : null),
+      updateInFlight: isMachineUpdateInFlight,
+      onReadFailed: reportReadFailure,
+    }).catch((error: unknown) => {
+      reportReadFailure("facts", error);
+      throw error;
+    });
+    return startBrainCleanIdleExitMonitor({
+      readFacts,
+      onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
+      readQuitNotedAtMs: () => idleMemory.readBrainClientPresence().desktopQuitNotedAtMs,
+      logger: { info: (event, fields) => headlessProjectLogger.info(event, fields) },
+      // Content-free and closed; one per quit, and the same outcome at most
+      // every four hours (flushed before the process exits).
+      report: (outcome) => brainProductAnalytics.captureInternal({
+        event: "ade_feature_used",
+        surface: "cli",
+        properties: { feature: "updates", action: "brain_idle_exit", outcome, mode: "automatic" },
+        dedupeKey: `updates:brain_idle_exit:${outcome}`,
+        minimumIntervalMs: 4 * 60 * 60_000,
+      }),
+      stillClear: () => {
+        const presence = idleMemory.readBrainClientPresence();
+        return presence.desktopQuitNotedAtMs != null
+          && presence.desktopClients === 0
+          && presence.remoteClients === 0
+          && !hasActiveHeadlessConnections(states);
+      },
+      onExit: () => {
+        // Another stop already under way (a restart request, a signal) keeps
+        // its own exit code: turning it into 0 would leave a restart stopped.
+        if (done) return false;
+        // The record goes first, before the teardown closes the endpoint: an
+        // app relaunched or a `daex` command run mid-exit finds this pid named
+        // there and waits for it to go (`awaitBrainCleanIdleExit`) instead of
+        // stopping it. Without the record every supervisor would restart the
+        // brain, so it does not leave at all.
+        try {
+          writeBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()), { pid: process.pid, ts: Date.now(), reason: "clean_idle_exit" });
+        } catch (error) {
+          headlessProjectLogger.warn("brain.clean_idle_exit_record_failed", { error: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+        cleanIdleExitRequested = true;
+        // The decision line survives a teardown that dies before the batched write.
+        try {
+          headlessProjectLogger.flushSync?.();
+        } catch {
+          // Logging only.
+        }
+        finish();
+        // Bounded like a stop signal's teardown, so an installer waiting on
+        // this pid waits BRAIN_CLEAN_IDLE_EXIT_FORCE_MS at most.
+        setTimeout(() => process.exit(orderlyExitCode()), BRAIN_CLEAN_IDLE_EXIT_FORCE_MS).unref();
+        return true;
+      },
+    });
+  })().catch(() => () => {});
   // All fatal Brain startup initialization steps completed cleanly and the
   // daemon is ready to serve: declare the active signed `brain` layer healthy
   // (clears startup strikes and ratchets floor/minSeq).
@@ -39866,6 +40028,7 @@ async function runServe(
     stopParentMonitor();
     stopIdleMonitor();
     stopUnmanagedIdleMonitor();
+    stopCleanIdleExitMonitor();
     stopSocketOwnershipMonitor();
   }
 
@@ -39894,6 +40057,7 @@ async function runServe(
     serveStarted = false;
     throw syncHostStartupFailure;
   }
+  process.exitCode = orderlyExitCode();
   return null;
   } finally {
     clearSyncRuntimeRpcHandlerFactory?.();
@@ -39957,6 +40121,20 @@ async function runServe(
     stopMachineWakeWatch?.();
     stopBrainLoopWatchdog?.();
     brainStallProfiler?.dispose();
+  }
+}
+
+/** Clears the clean idle exit record; a failure is reported, never thrown (`brainCleanIdleExit.ts`). */
+function clearIdleExitRecordReported(): void {
+  try {
+    clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+  } catch (error) {
+    // Left behind, it keeps the watchdog from restarting this brain if it stops.
+    captureError(error, {
+      level: "warning",
+      tags: { area: "brain_idle_exit", step: "clear_record" },
+      fingerprint: ["brain_idle_exit", "clear_record_failed"],
+    });
   }
 }
 
@@ -50805,7 +50983,11 @@ async function runParsedCli(
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),
-        exitCode: isFailedServiceManagerResult(result) ? 1 : 0,
+        // A brain that served and stopped set its own code (`brainOrderlyExitCode`):
+        // 75 asks its supervisor for a restart, 0 is the clean idle exit.
+        exitCode: isFailedServiceManagerResult(result)
+          ? 1
+          : result == null && typeof process.exitCode === "number" ? process.exitCode : 0,
       };
     }
     if (plan.kind === "chat-wait") {

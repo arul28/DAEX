@@ -111,6 +111,48 @@ let desktopLeftSinceIdleRelease = false;
 /** Unattended agents went since the last Stage 2: their teardown left garbage, so the next one skips the ten-minute wait. */
 let agentsReleasedSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
+/**
+ * `performance.now()` when the last desktop window said it is quitting, until
+ * any client connects again. Read by the clean idle exit
+ * (`brainCleanIdleExit.ts`), the only thing that may end the brain after a quit.
+ */
+let desktopQuitNotedAtMs: number | null = null;
+const desktopQuitListeners = new Set<() => void>();
+
+export type BrainClientPresence = {
+  desktopClients: number;
+  remoteClients: number;
+  desktopQuitNotedAtMs: number | null;
+  wakeHoldLeftMs: number;
+};
+
+/** Who uses this brain now, for the clean idle exit's gate. */
+export function readBrainClientPresence(): BrainClientPresence {
+  return { desktopClients, remoteClients, desktopQuitNotedAtMs, wakeHoldLeftMs: wakeHoldLeftMs() };
+}
+
+function notifyDesktopQuitListeners(): void {
+  for (const listener of [...desktopQuitListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener never blocks the quit's memory release or a disconnect.
+    }
+  }
+}
+
+/**
+ * Told each time a desktop says it is quitting, and again each time the last
+ * client leaves while that quit still stands (a second socket of the quitting
+ * app, a probe, or a phone closing after it), so the clean idle exit looks at
+ * once instead of at its next recheck. Returns the unsubscribe.
+ */
+export function onDesktopQuitNoted(listener: () => void): () => void {
+  desktopQuitListeners.add(listener);
+  return () => {
+    desktopQuitListeners.delete(listener);
+  };
+}
 
 /**
  * A cloud computer woke (or shows a sign of it): no idle release for
@@ -130,6 +172,8 @@ export type UserClientKind = "desktop" | "remote";
 
 export function noteUserClientOpened(kind: UserClientKind): void {
   setBrainLoopWatchdogDormant(false);
+  // Any client back (a relaunch, a reload, a phone) cancels a pending clean idle exit.
+  desktopQuitNotedAtMs = null;
   if (kind === "desktop") {
     desktopClients += 1;
     if (historyTimer) clearTimeout(historyTimer);
@@ -150,6 +194,7 @@ export function noteUserClientOpened(kind: UserClientKind): void {
 export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySources | null): void {
   if (kind === "desktop") desktopClients = Math.max(0, desktopClients - 1);
   else remoteClients = Math.max(0, remoteClients - 1);
+  if (desktopQuitNotedAtMs != null && desktopClients === 0 && remoteClients === 0) notifyDesktopQuitListeners();
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
@@ -193,6 +238,14 @@ export type DesktopQuittingReleaseResult = {
  * schedules, CLI sessions, and connected sync peers remain untouched.
  */
 export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
+  // A desktop quitting is what lets the clean idle exit consider leaving. The
+  // count is not judged here: the quitting app can hold a second socket (a
+  // probe) that closes a moment later. The exit itself needs no client at all
+  // after its grace window, so any other live client still holds the brain.
+  if (sources) {
+    desktopQuitNotedAtMs = performance.now();
+    notifyDesktopQuitListeners();
+  }
   if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
     return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
   }

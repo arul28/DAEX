@@ -443,6 +443,12 @@ export type MultiProjectRpcHandlerOptions = {
   disposeScopesOnDispose?: boolean;
   onShutdown?: (() => void) | null;
   /**
+   * The code an `exit` request ends the process with. A service brain's is 75
+   * (`brainOrderlyExitCode`): exit 0 is reserved for the clean idle exit, which
+   * its supervisor leaves stopped. Absent: 0.
+   */
+  exitRequestCode?: (() => number) | null;
+  /**
    * DAEX Scouts (`services/bots/botHostRouter.ts`): `bots.call` on a scout
    * hosted here, `bots.list`, `bots.subscribeEvents` (registry and status
    * changes, machine-level), and `bots.subscribeChatEvents` (one scout's chat
@@ -690,6 +696,12 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
    * omit this so they never run SQLite automation queries on their poll paths.
    */
   includeNextScheduledWake?: boolean;
+  /**
+   * The brain's clean idle exit: read the schedules now (no cache) and treat
+   * any failed read as a wake due now, so work created moments before a quit,
+   * or a schedule that could not be read, keeps the brain.
+   */
+  freshScheduledWake?: boolean;
 }): Promise<RuntimeActivitySummary> {
   // A scouts scope still starting has no turns yet: never wait on its startup
   // (it can queue behind a Git read), or the project reads below wait with it.
@@ -722,7 +734,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   let nextScheduledWakeAtMs: number | null = null;
   if (idle && args.includeNextScheduledWake) {
     const now = Date.now();
-    if (cachedScheduledWakeRead && now - cachedScheduledWakeRead.atMs < SCHEDULED_WAKE_CACHE_TTL_MS) {
+    if (!args.freshScheduledWake && cachedScheduledWakeRead && now - cachedScheduledWakeRead.atMs < SCHEDULED_WAKE_CACHE_TTL_MS) {
       nextScheduledWakeAtMs = cachedScheduledWakeRead.value;
     } else {
       const botsScopeCached = botsRuntime ? { bootedRuntime: async () => botsRuntime } : null;
@@ -734,6 +746,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
         personalChatScope: args.personalChatScope,
         botsScope: botsScopeCached,
         minAt: now - 10 * 60_000,
+        strict: args.freshScheduledWake === true,
       }).then(
         (value) => ({ ok: true as const, value }),
         (error: unknown) => ({ ok: false as const, error }),
@@ -821,7 +834,8 @@ export async function readMachineBusyFacts(args: BootedRuntimeSources & {
 }
 
 /** A read that must never throw: one broken source never hides the others' timers. */
-function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number | null | undefined): number | null {
+/** `strict`: a failed read throws instead of reading as "no timer" (the clean idle exit). */
+function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number | null | undefined, strict = false): number | null {
   try {
     const at = read();
     return typeof at === "number" && Number.isFinite(at) ? at : null;
@@ -831,6 +845,7 @@ function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number
       projectId: runtime.projectId,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (strict) throw error;
     return null;
   }
 }
@@ -842,14 +857,18 @@ function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number
  * the no-CI warning, a merge notice to retry). Each fires on this machine, so
  * each needs it awake.
  */
-async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promise<number[]> {
+async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number, strict = false): Promise<number[]> {
   const chat = runtime.agentChatService;
-  const items = await chat?.listScheduledWork?.({}).catch(() => []) ?? [];
+  const items = await chat?.listScheduledWork?.({}).catch((error: unknown) => {
+    if (strict) throw error;
+    return [];
+  }) ?? [];
   // Automations on a cron fire on this machine too, only when this computer is their home (`runsHere !== false`).
   let rules: Array<{ enabled?: boolean; runsHere?: boolean; nextRunAt?: string | null }> = [];
   try {
     rules = runtime.automationService?.list?.() ?? [];
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     rules = [];
   }
   return [
@@ -857,10 +876,10 @@ async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promis
       ...items.filter((item) => item.status === "scheduled").map((item) => item.nextRunAt),
       ...rules.filter((rule) => rule.enabled !== false && rule.runsHere !== false).map((rule) => rule.nextRunAt),
     ].map((at) => (at ? Date.parse(at) : Number.NaN)),
-    readTimerOrNull(runtime, "scheduled_draft", () => chat?.nextScheduledDraftAt?.(minAt)),
-    readTimerOrNull(runtime, "chat_wait", () => chat?.nextChatWaitExpiryAt?.(minAt)),
-    readTimerOrNull(runtime, "chat_webhook", () => chat?.nextChatWebhookWakeAt?.(minAt)),
-    readTimerOrNull(runtime, "pr_watch", () => runtime.prWatchService?.nextDeadlineAt?.(minAt)),
+    readTimerOrNull(runtime, "scheduled_draft", () => chat?.nextScheduledDraftAt?.(minAt, { strict }), strict),
+    readTimerOrNull(runtime, "chat_wait", () => chat?.nextChatWaitExpiryAt?.(minAt), strict),
+    readTimerOrNull(runtime, "chat_webhook", () => chat?.nextChatWebhookWakeAt?.(minAt), strict),
+    readTimerOrNull(runtime, "pr_watch", () => runtime.prWatchService?.nextDeadlineAt?.(minAt), strict),
   ].filter((at): at is number => typeof at === "number" && Number.isFinite(at) && (minAt == null || at >= minAt));
 }
 
@@ -877,15 +896,17 @@ export async function readMachineNextScheduledWakeAt(args: BootedRuntimeSources 
   /** The DAEX Scouts scope (`botScope.ts`): its scouts' routines, only while it is up. */
   botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
   minAt?: number;
+  /** A failed read throws instead of reading as "none" (the clean idle exit). */
+  strict?: boolean;
 }): Promise<number | null> {
   const personal = typeof args.personalChatScope.bootedRuntime === "function"
     ? await args.personalChatScope.bootedRuntime()
     : null;
   const bots = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
   const all = [
-    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt))).flat(),
-    ...(personal ? await scheduledWakeTimesOf(personal, args.minAt) : []),
-    ...(bots ? await scheduledWakeTimesOf(bots, args.minAt) : []),
+    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict))).flat(),
+    ...(personal ? await scheduledWakeTimesOf(personal, args.minAt, args.strict) : []),
+    ...(bots ? await scheduledWakeTimesOf(bots, args.minAt, args.strict) : []),
   ];
   return all.length ? Math.min(...all) : null;
 }
@@ -6259,6 +6280,9 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "runtime/desktopQuitting") {
+      // Only the desktop app's own connection speaks for a desktop quitting: it
+      // releases idle memory and arms the brain's clean idle exit.
+      if (!countedAsDesktop) return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
         ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
@@ -6278,7 +6302,7 @@ export function createMultiProjectRpcRequestHandler(
         } catch {
           // Best-effort cleanup before exit.
         }
-        process.exit(0);
+        process.exit(options.exitRequestCode?.() ?? 0);
       });
       return {};
     }

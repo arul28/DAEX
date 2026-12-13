@@ -149,6 +149,9 @@ describe("systemd service install", () => {
   it("writes the user unit, enables it, and waits for the replacement to answer", async () => {
     const homeDir = makeTempHome("ade-systemd-install-");
     const targetPath = systemdServicePath(homeDir);
+    // The unit is current and stopped: the relaunch after a clean idle exit.
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, installedUnit(homeDir), "utf8");
     const calls: Array<{ command: string; args: string[] }> = [];
     const spawnSync = systemdSpawn({
       calls,
@@ -171,10 +174,11 @@ describe("systemd service install", () => {
     expect(fs.readFileSync(targetPath, "utf8")).toBe(installedUnit(homeDir));
     // systemd cannot start the unit when its log folder is missing.
     expect(fs.statSync(path.join(homeDir, ".daex", "runtime")).isDirectory()).toBe(true);
+    // An unchanged stopped unit is started once by `enable --now`; restarting
+    // it as well would boot the brain twice.
     expect(systemdCallArgs(calls)).toEqual([
       ["--user", "daemon-reload"],
       ["--user", "enable", "--now", unitName],
-      ["--user", "restart", unitName],
     ]);
   });
 
@@ -395,6 +399,8 @@ describe("systemd service install", () => {
   it("surfaces restart failures after enabling the user unit", async () => {
     const homeDir = makeTempHome("ade-systemd-restart-fail-");
     const calls: Array<{ command: string; args: string[] }> = [];
+    // A changed definition is restarted even from a stopped snapshot: something
+    // may have started the old unit in the meantime.
     const spawnSync = systemdSpawn({
       calls,
       states: [INACTIVE],

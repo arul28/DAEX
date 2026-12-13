@@ -1,0 +1,254 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderDetachedSupervisorScript } from "../../serviceManager/detachedSupervisor";
+import { renderLaunchdPlist } from "../../serviceManager/installLaunchd";
+import { renderSystemdUnit } from "../../serviceManager/installSystemd";
+import { renderWindowsServiceLauncher } from "../../serviceManager/windowsSupervisor";
+import {
+  BRAIN_CLEAN_IDLE_EXIT_GRACE_MS,
+  BRAIN_IDLE_EXIT_FILE,
+  type BrainCleanIdleExitBlocker,
+  type BrainCleanIdleExitFacts,
+  brainOrderlyExitCode,
+  decideBrainCleanIdleExit,
+  startBrainCleanIdleExitMonitor,
+} from "./brainCleanIdleExit";
+import {
+  noteDesktopQuitting,
+  noteUserClientClosed,
+  noteUserClientOpened,
+  onDesktopQuitNoted,
+  readBrainClientPresence,
+} from "./brainIdleMemory";
+
+/**
+ * The clean idle exit (`brainCleanIdleExit.ts`) is the one stop after which no
+ * supervisor restarts the brain. What is pinned: it happens only when every
+ * fact is clear, a fact that could not be read holds it like a positive one,
+ * only it exits 0, and every supervisor reads exit 0 that way and no other.
+ */
+
+const QUIT_AT = 1_000;
+const CLEAR: BrainCleanIdleExitFacts = {
+  supervised: true,
+  embedded: false,
+  cloudComputer: false,
+  desktopQuitNotedAtMs: QUIT_AT,
+  nowMs: QUIT_AT + BRAIN_CLEAN_IDLE_EXIT_GRACE_MS,
+  desktopClients: 0,
+  remoteClients: 0,
+  openConnections: false,
+  wakeHoldLeftMs: 0,
+  activityIdle: true,
+  activeAgentCliSessions: 0,
+  nextScheduledWakeAtMs: null,
+  scheduledWakeUnknown: false,
+  activeRemoteRuns: 0,
+  commandIdle: true,
+  syncPeersConnected: false,
+  pairedDevices: 0,
+  accountSignedIn: false,
+  automations: 0,
+  linearIngress: false,
+  scouts: 0,
+  updateInFlight: false,
+};
+
+describe("brain clean idle exit", () => {
+  it("exits only when every fact is clear, and holds on each one, including one it could not read", () => {
+    expect(decideBrainCleanIdleExit(CLEAR)).toEqual({ exit: true });
+    const holds: Array<[Partial<BrainCleanIdleExitFacts>, BrainCleanIdleExitBlocker]> = [
+      [{ supervised: null }, "not_supervised"],
+      [{ supervised: false }, "not_supervised"],
+      [{ embedded: true }, "embedded"],
+      [{ cloudComputer: true }, "cloud_computer"],
+      [{ desktopQuitNotedAtMs: null }, "no_desktop_quit"],
+      [{ nowMs: QUIT_AT + BRAIN_CLEAN_IDLE_EXIT_GRACE_MS - 1 }, "grace"],
+      [{ desktopClients: 1 }, "client_connected"],
+      [{ remoteClients: 1 }, "client_connected"],
+      [{ openConnections: true }, "client_connected"],
+      [{ wakeHoldLeftMs: 1 }, "wake_hold"],
+      [{ updateInFlight: true }, "update_in_flight"],
+      [{ accountSignedIn: true }, "account_signed_in"],
+      [{ accountSignedIn: null }, "account_signed_in"],
+      [{ pairedDevices: 1 }, "paired_devices"],
+      [{ pairedDevices: null }, "paired_devices"],
+      [{ syncPeersConnected: true }, "sync_peer_connected"],
+      [{ syncPeersConnected: null }, "sync_peer_connected"],
+      [{ automations: 1 }, "automations"],
+      [{ automations: null }, "automations"],
+      [{ linearIngress: true }, "linear_ingress"],
+      [{ linearIngress: null }, "linear_ingress"],
+      [{ scouts: 1 }, "scouts"],
+      [{ scouts: null }, "scouts"],
+      [{ activityIdle: false }, "work_running"],
+      [{ activityIdle: null }, "work_running"],
+      [{ activeAgentCliSessions: 1 }, "work_running"],
+      [{ activeAgentCliSessions: null }, "work_running"],
+      [{ activeRemoteRuns: 1 }, "remote_run"],
+      [{ activeRemoteRuns: null }, "remote_run"],
+      [{ commandIdle: false }, "remote_run"],
+      [{ nextScheduledWakeAtMs: QUIT_AT + 3_600_000 }, "scheduled_wake"],
+      [{ scheduledWakeUnknown: true }, "scheduled_wake"],
+    ];
+    for (const [patch, blocker] of holds) {
+      expect(decideBrainCleanIdleExit({ ...CLEAR, ...patch }), JSON.stringify(patch)).toMatchObject({ exit: false, blocker });
+    }
+    // A confirmed setting stops the polling; one that could not be read is looked at again.
+    for (const [confirmed, unknown] of [
+      [{ accountSignedIn: true }, { accountSignedIn: null }],
+      [{ pairedDevices: 1 }, { pairedDevices: null }],
+      [{ automations: 1 }, { automations: null }],
+      [{ linearIngress: true }, { linearIngress: null }],
+      [{ scouts: 1 }, { scouts: null }],
+    ] as Array<[Partial<BrainCleanIdleExitFacts>, Partial<BrainCleanIdleExitFacts>]>) {
+      expect(decideBrainCleanIdleExit({ ...CLEAR, ...confirmed }), JSON.stringify(confirmed)).toMatchObject({ retry: false });
+      expect(decideBrainCleanIdleExit({ ...CLEAR, ...unknown }), JSON.stringify(unknown)).toMatchObject({ retry: true });
+    }
+  });
+
+  it("exits 0 only from the clean idle exit; every other stop of a service brain asks for a restart", () => {
+    expect(brainOrderlyExitCode({ cleanIdleExit: true, supervised: true })).toBe(0);
+    expect(brainOrderlyExitCode({ cleanIdleExit: false, supervised: true })).toBe(75);
+    // A service manager that did not answer: restarting is the safe side.
+    expect(brainOrderlyExitCode({ cleanIdleExit: false, supervised: null })).toBe(75);
+    // A hand-run or app-owned brain has no supervisor to read the code.
+    expect(brainOrderlyExitCode({ cleanIdleExit: false, supervised: false })).toBe(0);
+  });
+
+  it("every supervisor leaves only the clean idle exit stopped", () => {
+    const command = { command: "/opt/daex/node", args: ["/opt/daex/cli.cjs", "serve"] };
+    expect(renderLaunchdPlist(command, os.tmpdir()))
+      .toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/);
+    const unit = renderSystemdUnit(command);
+    expect(unit).toContain("Restart=always");
+    expect(unit).toContain("RestartPreventExitStatus=0");
+    expect(unit).toContain("SuccessExitStatus=75");
+    // Windows: exit 0 alone is not enough; the record must name the pid that exited.
+    const launcher = renderWindowsServiceLauncher(command, {
+      pidPath: "C:\\daex\\runtime\\supervisor.json",
+      idleExitPath: `C:\\daex\\runtime\\${BRAIN_IDLE_EXIT_FILE}`,
+    });
+    expect(launcher).toContain("if ($lastExitCode -eq 0 -and (Test-CleanIdleExit -brainPid $process.Id)) {");
+    expect(launcher).toContain("return ([int]$record.pid -eq $brainPid)");
+  });
+
+  // The supervisor is a generated PowerShell script: a syntax slip leaves
+  // Windows with no brain at all, and only PowerShell's own parser can tell.
+  it.runIf(process.platform === "win32")("the Windows supervisor with the clean idle exit check is a valid PowerShell script", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-supervisor-"));
+    const launcherPath = path.join(dir, "brain.ps1");
+    fs.writeFileSync(launcherPath, `\uFEFF${renderWindowsServiceLauncher({ command: "C:\\daex\\node.exe", args: ["C:\\daex\\cli.cjs", "serve"] }, {
+      pidPath: path.join(dir, "supervisor.json"),
+      logPath: path.join(dir, "supervisor.log"),
+      heartbeatPath: path.join(dir, "heartbeat.json"),
+      lastFailurePath: path.join(dir, "last-failure.json"),
+      idleExitPath: path.join(dir, BRAIN_IDLE_EXIT_FILE),
+    })}`, "utf8");
+    const parse = [
+      "$errors = $null",
+      `[void][System.Management.Automation.Language.Parser]::ParseFile('${launcherPath.replace(/'/g, "''")}', [ref]$null, [ref]$errors)`,
+      "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }",
+      "exit 0",
+    ].join("; ");
+    const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", parse], { encoding: "utf8", timeout: 60_000 });
+    expect(run.error).toBeUndefined();
+    expect(run.stdout.trim()).toBe("");
+    expect(run.status).toBe(0);
+  });
+
+  it.runIf(process.platform !== "win32")("the detached supervisor stops after a clean idle exit naming its brain", () => {
+    const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-idle-exit-"));
+    const record = path.join(runtimeDir, BRAIN_IDLE_EXIT_FILE);
+    // A "brain" that makes the clean idle exit: it writes the record with its own pid, then exits 0.
+    const brain = { command: "/bin/sh", args: ["-c", `printf '{"pid":%s,"ts":1,"reason":"clean_idle_exit"}' $$ > '${record}'; exit 0`] };
+    const scriptPath = path.join(runtimeDir, "supervisor.sh");
+    fs.writeFileSync(scriptPath, renderDetachedSupervisorScript(brain, { runtimeDir, brainPidPath: path.join(runtimeDir, "brain.pid") }));
+    // Without the stop the loop restarts the brain forever, and the timeout ends it with a signal.
+    const run = spawnSync("/bin/sh", [scriptPath], { timeout: 15_000 });
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(fs.readFileSync(path.join(runtimeDir, "systemd.err.log"), "utf8")).toContain("exited cleanly while idle");
+  });
+
+  describe("monitor", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** The gate's facts with this module's live client presence; everything else clear. */
+    const startMonitor = (onExit: () => boolean, report?: (outcome: string) => void) => startBrainCleanIdleExitMonitor({
+      readFacts: async () => {
+        const presence = readBrainClientPresence();
+        return { ...CLEAR, ...presence, openConnections: false, nowMs: performance.now() };
+      },
+      onDesktopQuitNoted,
+      readQuitNotedAtMs: () => readBrainClientPresence().desktopQuitNotedAtMs,
+      stillClear: () => {
+        const presence = readBrainClientPresence();
+        return presence.desktopQuitNotedAtMs != null && presence.desktopClients === 0 && presence.remoteClients === 0;
+      },
+      onExit,
+      report,
+      logger: { info: () => {} },
+    });
+    const sources = { listRuntimes: () => [] };
+
+    it("arms on a quit while the quitting app still has a second socket, and exits as soon as it drains", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      const onExit = vi.fn(() => true);
+      const report = vi.fn();
+      const stop = startMonitor(onExit, report);
+      noteUserClientOpened("desktop"); // the app's runtime connection
+      noteUserClientOpened("desktop"); // a probe of the same app, still open at Cmd+Q
+      noteDesktopQuitting(sources);
+      expect(readBrainClientPresence().desktopQuitNotedAtMs).not.toBeNull();
+      noteUserClientClosed("desktop", null);
+      // The probe outlives the grace window: held, not given up on.
+      await vi.advanceTimersByTimeAsync(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS + 1_000);
+      expect(onExit).not.toHaveBeenCalled();
+      // It closes: the exit follows at once, not at the next 30 s look.
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(onExit).toHaveBeenCalledTimes(1);
+      // One analytics fact per quit, closed and content-free; the transient
+      // "client still connected" hold before it is not reported.
+      expect(report.mock.calls).toEqual([["completed"]]);
+      stop();
+    });
+
+    it("counts a quit that came while the brain was still starting, before the monitor", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      noteUserClientOpened("desktop");
+      noteDesktopQuitting(sources);
+      noteUserClientClosed("desktop", null);
+      const onExit = vi.fn(() => true);
+      const stop = startMonitor(onExit);
+      await vi.advanceTimersByTimeAsync(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS + 100);
+      expect(onExit).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("never exits while a separate client stays, and a reconnect disarms it", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      const onExit = vi.fn(() => true);
+      const stop = startMonitor(onExit);
+      noteUserClientOpened("desktop"); // the quitting app
+      noteUserClientOpened("desktop"); // another app instance that keeps running
+      noteDesktopQuitting(sources);
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(onExit).not.toHaveBeenCalled();
+      // That app reloads (a new connection): the quit no longer stands.
+      noteUserClientOpened("desktop");
+      noteUserClientClosed("desktop", null);
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(onExit).not.toHaveBeenCalled();
+      stop();
+    });
+  });
+});

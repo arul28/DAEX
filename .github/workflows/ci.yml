@@ -915,6 +915,7 @@ jobs:
           src/serviceManager/installWindows.test.ts
           src/serviceManager/windowsFastRestart.test.ts
           src/serviceManager/processAncestry.test.ts
+          src/services/runtime/brainCleanIdleExit.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
           src/services/projects/machineLayout.test.ts
           src/services/projects/projectIconResolver.test.ts

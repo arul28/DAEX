@@ -892,6 +892,7 @@ describe("Windows background service helpers", () => {
       mutexName: `Global\\ade-supervisor-${createHash("sha256").update(launcherPath).digest("hex").slice(0, 12)}-${createHash("sha256").update(taskUser).digest("hex").slice(0, 12)}`,
       socketPath: machineLayout.socketPath,
       lastFailurePath: path.win32.join(machineLayout.runtimeDir, "last-failure.json"),
+      idleExitPath: path.win32.join(machineLayout.runtimeDir, "brain-idle-exit.json"),
     })}`, "utf8");
     const youngRecord = { ...readyPidRecord, runtimeStartedAtMs: Date.now() - 5_000 };
     const readinessProbe = vi.fn()
@@ -942,6 +943,7 @@ describe("Windows background service helpers", () => {
       mutexName: `Global\\ade-supervisor-${createHash("sha256").update(launcherPath).digest("hex").slice(0, 12)}-${createHash("sha256").update(taskUser).digest("hex").slice(0, 12)}`,
       socketPath: machineLayout.socketPath,
       lastFailurePath: path.win32.join(machineLayout.runtimeDir, "last-failure.json"),
+      idleExitPath: path.win32.join(machineLayout.runtimeDir, "brain-idle-exit.json"),
     })}`, "utf8");
     const oldRecord = { ...readyPidRecord, runtimeStartedAtMs: Date.now() - 10 * 60_000, sessionBound };
     fs.writeFileSync(pidPath, JSON.stringify(oldRecord), "utf8");

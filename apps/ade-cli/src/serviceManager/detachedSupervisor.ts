@@ -26,6 +26,7 @@ import {
   type ResponsivenessProbe,
   serviceHandoverSleep,
 } from "./serviceHandover";
+import { BRAIN_IDLE_EXIT_FILE } from "../services/runtime/brainCleanIdleExit";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
 
@@ -43,7 +44,8 @@ import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
  * brain when it exits the way `Restart=always` does, and writes the brain's
  * output to the same log files the unit uses, so diagnostics and log bounding
  * keep working. What it cannot do is come back after a reboot; the status
- * message says so.
+ * message says so. Like the unit, it leaves a brain stopped after the clean
+ * idle exit (`brainCleanIdleExit.ts`), and only then.
  */
 
 /** Written by `ade brain start`; read by status, stop and the main-pid lookup. */
@@ -146,6 +148,7 @@ export function renderDetachedSupervisorScript(command: AdeServiceCommand, paths
   const out = shellQuote(path.join(paths.runtimeDir, "systemd.out.log"));
   const err = shellQuote(path.join(paths.runtimeDir, "systemd.err.log"));
   const pidFile = shellQuote(paths.brainPidPath);
+  const idleExitFile = shellQuote(path.join(paths.runtimeDir, BRAIN_IDLE_EXIT_FILE));
   const exec = [command.command, ...command.args].map(shellQuote).join(" ");
   return `#!/bin/sh
 # ${BRAND.NAME} brain supervisor, written by \`daex brain start\` because this machine has
@@ -167,11 +170,19 @@ while :; do
   started=$(date +%s)
   ${exec} </dev/null >>${out} 2>>${err} &
   child=$!
+  child_pid=$child
   echo "$child" >${pidFile}
   wait "$child"
   status=$?
   child=''
   rm -f ${pidFile}
+  # The clean idle exit: status 0 and the brain's own record naming this pid
+  # (brainCleanIdleExit.ts). The supervisor leaves with it; daex brain start
+  # or the next command starts a new one. Every other exit restarts.
+  if [ "$status" -eq 0 ] && grep -q '"pid":'"$child_pid"',' ${idleExitFile} 2>/dev/null; then
+    echo "${BRAND.NAME} supervisor: brain exited cleanly while idle; stopping until the next start." >>${err}
+    exit 0
+  fi
   ran=$(( $(date +%s) - started ))
   # A brain that keeps dying straight away backs off to one start a minute,
   # as systemd's start limit would, instead of spinning.
