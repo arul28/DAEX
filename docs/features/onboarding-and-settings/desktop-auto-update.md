@@ -479,6 +479,35 @@ Beta is an update track of the normal install, not a separate app: same
   and `GET /client/minimum` are ring-aware when signed in, and every machine
   heartbeat reports `runningVersion`; DAEX Cloud `/booted` reports `dbHealthy`,
   `dbCompatLevel` and `dbHealthError`.
+- **Canary-first "Update all".** Updating two or more other machines at once
+  (Settings › General "Update all N", Every machine, or two or more ticked in
+  this computer's install dialog) no longer sends them all together
+  (`apps/desktop/src/renderer/components/remoteTargets/canaryFleetUpdate.ts`,
+  wired in `machineUpdates.ts`). One machine goes first: the lowest-impact one
+  from the confirmation's impact read (known idle, then known busy, then
+  unknown; no compatibility warning first; then name and id, so the pick is
+  stable). The rest wait (`waitingOn`, rows say "Waiting for <canary>…" with
+  Cancel) until the canary is back connected on its own `targetVersion` and
+  track. The wait listens to connection snapshots (no polling), with one
+  timeout: an install gets its platform's "still updating" window plus 30 s,
+  never under two minutes (macOS/Linux 2 min, Windows 3.5 min); a download
+  gets the 35-minute download grace. A failed update call, a canary that
+  comes back on the old build (the update cards' one-minute settle rule, or
+  an installer block report), or a timeout stops the rollout and leaves every
+  other machine untouched; a dialog says so and offers Try again (the whole
+  set, canary first) or Update remaining anyway (only the untouched
+  machines). Cancel never interrupts the canary already sent. From the
+  install dialog, this computer does not restart after a stopped or cancelled
+  rollout unless the person picks Update remaining anyway or Restart this
+  computer only; when the rollout took longer than 15 s, this computer's
+  unsaved edits and dictation are checked again, and new work stops the
+  restart with a "Save first" toast. One
+  machine updates as before. A canary already on its target counts as healthy
+  at once. With machines on different tracks, each is checked against its own
+  target, and one canary (of either track) gates the whole set. Needs
+  attention's "Update all" never reads done for a stopped rollout (the
+  stopped dialog says why). While any rollout is out, this computer's own
+  restart waits for it.
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or updates the track.
 

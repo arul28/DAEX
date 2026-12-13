@@ -10,7 +10,9 @@ import { UpdateTrackChip } from "../../app/ChannelBadge";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import {
   canUpdateOtherMachines,
+  cancelCanaryRollout,
   isMachineUpdateBusy,
+  machineCanaryLine,
   requestMachineUpdates,
   useKnownAdeVersions,
   useMachineUpdates,
@@ -217,7 +219,30 @@ function MachineUpdateRow({
       );
     }
   }
-  if (!action) {
+  // Canary-first "Update all": the canary's step (also while it is offline,
+  // restarting), or the canary this one waits for.
+  const canary = machine.isThisMachine || cloudBox ? null : machineCanaryLine(updates, machine.machineId);
+  if (canary) {
+    status = { ok: true, message: canary.text };
+    // Its update is already under way: no Update button beside the step.
+    action = null;
+  }
+  if (canary?.waitingFor) {
+    const { canaryId, cancelLabel } = canary.waitingFor;
+    action = (
+      <button
+        type="button"
+        className="ade-modern-btn"
+        data-size="sm"
+        aria-label={cancelLabel}
+        title={cancelLabel}
+        onClick={() => cancelCanaryRollout(canaryId)}
+      >
+        Cancel
+      </button>
+    );
+  }
+  if (!action && !canary) {
     action = !machine.online && !machine.isThisMachine
       ? <span className="kit-tag">Offline</span>
       : fact?.connected && !target && machineBehindVersion(fact.connected, known)
