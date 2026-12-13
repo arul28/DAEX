@@ -16182,7 +16182,8 @@ const adeBridge = {
       callAppStoreConnect("listApps", args ? { ...args } : {}),
     appStatus: (args: { appId: string; teamId?: string; fresh?: boolean }): Promise<AppStoreConnectAppStatus> =>
       callAppStoreConnect("appStatus", { ...args }),
-    activity: (): Promise<{ entries: AppStoreConnectActivityEntry[] }> => callAppStoreConnect("activity"),
+    activity: (args?: { teamId?: string }): Promise<{ entries: AppStoreConnectActivityEntry[] }> =>
+      callAppStoreConnect("activity", args ? { ...args } : {}),
   },
   composioApps: {
     catalog: (query?: string) => ipcRenderer.invoke(IPC.composioAppsCatalog, { query }),

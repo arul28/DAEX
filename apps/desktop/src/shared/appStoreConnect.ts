@@ -95,6 +95,12 @@ export type AppleIdTeamOption = {
   name: string;
 };
 
+/** The teams of an Apple ID sign-in not yet connected (issuer IDs compare case-insensitively). */
+export function appleIdTeamsLeft(teams: readonly AppleIdTeamOption[] | undefined, connectedIssuerIds: readonly string[]): AppleIdTeamOption[] {
+  const connected = new Set(connectedIssuerIds.map((id) => id.toLowerCase()));
+  return (teams ?? []).filter((team) => !connected.has(team.publicProviderId.toLowerCase()));
+}
+
 export type AppleIdPhoneOption = {
   id: number;
   number: string;

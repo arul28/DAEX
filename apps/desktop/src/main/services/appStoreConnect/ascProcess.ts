@@ -21,6 +21,7 @@ import {
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import { BRAND } from "../../../shared/brand";
+import { parseAscAppsList } from "../../../shared/appStoreConnectOverview";
 
 /**
  * Running DAEX's own `asc` (rorkai/App-Store-Connect-CLI, pinned in the tools
@@ -617,17 +618,100 @@ export function describeAscCheckFailure(stderr: string, exitCode: number | null)
 
 export type AscCheckResult = { ok: true; appsCount?: number | null } | { ok: false; failure: AppStoreConnectCheckFailure };
 
-function parseAppsCount(stdout: string): number | null {
-  try {
-    const parsed = JSON.parse(stdout) as { meta?: { paging?: { total?: unknown } }; data?: unknown[] };
-    if (typeof parsed?.meta?.paging?.total === "number" && Number.isFinite(parsed.meta.paging.total)) {
-      return parsed.meta.paging.total;
-    }
-    if (Array.isArray(parsed?.data)) return parsed.data.length;
-  } catch {
-    // Ignore non-JSON or truncated output; the exit code is the source of truth.
-  }
-  return null;
+const READ_OUTPUT_CAP = 2 * 1024 * 1024;
+const CANCELLED: AppStoreConnectCheckFailure = { kind: "unavailable", message: "Sign-in was cancelled." };
+
+export type AscReadResult = { ok: true; stdout: string } | { ok: false; failure: AppStoreConnectCheckFailure };
+
+/**
+ * One read-only `asc` command with the key: the key check and the App Store
+ * Connect home (`apps list`, `status`, `builds list`). `ASC_READ_ONLY=1`
+ * makes asc refuse any write before it is sent, so a wrong argument can never
+ * change Apple's side. The key lives only in this child's environment, with
+ * an empty config folder of its own, removed when the run ends.
+ */
+export async function runAscReadJson(
+  credential: AppStoreConnectVaultCredential,
+  args: readonly string[],
+  options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn; signal?: AbortSignal },
+): Promise<AscReadResult> {
+  if (options.signal?.aborted) return { ok: false, failure: CANCELLED };
+  const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
+  return await withAscConfigDir(async (configPath) => {
+    // Re-check after the async temp-dir creation so a cancelled run never spawns `asc`.
+    if (options.signal?.aborted) return { ok: false, failure: CANCELLED };
+    return await new Promise<AscReadResult>((resolve) => {
+      let stdout = "";
+      let stderr = "";
+      let truncated = false;
+      let settled = false;
+      let terminating: Promise<unknown> | null = null;
+      const finish = (result: AscReadResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (terminating) void terminating.finally(() => resolve(result));
+        else resolve(result);
+      };
+      const child = spawn(options.binaryPath, [...args, "--output", "json"], {
+        env: stripAscEnvVars(options.env ?? process.env, {
+          ...ascIsolationEnv(configPath),
+          ASC_KEY_TYPE: "team",
+          ASC_KEY_ID: credential.keyId,
+          ASC_ISSUER_ID: credential.issuerId,
+          ASC_PRIVATE_KEY: credential.privateKeyPem,
+          ASC_READ_ONLY: "1",
+          // asc's own limits stay under ours, so its answer arrives first.
+          ASC_TIMEOUT: `${Math.max(5, Math.floor(timeoutMs / 1000) - 5)}s`,
+          ASC_MAX_RETRIES: "1",
+          ASC_SPINNER_DISABLED: "1",
+        }),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      const onAbort = () => {
+        terminating = terminateAndWaitChild(child);
+        finish({ ok: false, failure: CANCELLED });
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        terminating = terminateAndWaitChild(child);
+        finish({
+          ok: false,
+          failure: {
+            kind: "timeout",
+            message: `Apple did not answer in ${Math.round(timeoutMs / 1000)} seconds. Check this computer's internet connection, then try again.`,
+          },
+        });
+      }, timeoutMs);
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        if (stdout.length + chunk.length <= READ_OUTPUT_CAP) stdout += chunk;
+        else truncated = true;
+      });
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        if (stderr.length < OUTPUT_CAP) stderr += chunk;
+      });
+      child.on("error", (error) => {
+        finish({ ok: false, failure: { kind: "unavailable", message: `${BRAND.NAME} could not start asc: ${error.message}` } });
+      });
+      child.on("close", (code) => {
+        if (code !== 0) {
+          finish({ ok: false, failure: describeAscCheckFailure(stderr, code) });
+          return;
+        }
+        if (truncated) {
+          finish({ ok: false, failure: { kind: "unavailable", message: "Apple's answer was too large to read." } });
+          return;
+        }
+        // asc prints one JSON document; a stray warning line before it is skipped.
+        const start = stdout.search(/^[ \t]*[[{]/m);
+        finish({ ok: true, stdout: start > 0 ? stdout.slice(start) : stdout });
+      });
+    });
+  }, options.warn);
 }
 
 /**
@@ -640,161 +724,16 @@ export async function checkAscCredential(
   credential: AppStoreConnectVaultCredential,
   options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn; signal?: AbortSignal },
 ): Promise<AscCheckResult> {
-  if (options.signal?.aborted) {
-    return { ok: false, failure: { kind: "unavailable", message: "Sign-in was cancelled." } };
+  const result = await runAscReadJson(credential, ["apps", "list", "--limit", "1"], options);
+  if (!result.ok) return result;
+  let appsCount: number | null = null;
+  try {
+    const { apps, total } = parseAscAppsList(result.stdout);
+    appsCount = total ?? apps.length;
+  } catch {
+    // Unexpected output: Apple accepted the key (exit 0), the count is unknown.
   }
-  const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
-  return await withAscConfigDir(async (configPath) => {
-    // Re-check abort after async temp-dir creation so a cancelled verification never spawns `asc`.
-    if (options.signal?.aborted) {
-      return { ok: false, failure: { kind: "unavailable", message: "Sign-in was cancelled." } };
-    }
-    return await new Promise<AscCheckResult>((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let terminating: Promise<unknown> | null = null;
-    const finish = (result: AscCheckResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      const finalize = () => resolve(result);
-      if (terminating) void terminating.finally(finalize);
-      else finalize();
-    };
-    const child = spawn(options.binaryPath, ["apps", "list", "--limit", "1", "--output", "json"], {
-      env: stripAscEnvVars(options.env ?? process.env, {
-        ...ascIsolationEnv(configPath),
-        ASC_KEY_TYPE: "team",
-        ASC_KEY_ID: credential.keyId,
-        ASC_ISSUER_ID: credential.issuerId,
-        ASC_PRIVATE_KEY: credential.privateKeyPem,
-        // asc's own limits stay under ours, so its answer arrives first.
-        ASC_TIMEOUT: `${Math.max(5, Math.floor(timeoutMs / 1000) - 5)}s`,
-        ASC_MAX_RETRIES: "1",
-        ASC_SPINNER_DISABLED: "1",
-      }),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const onAbort = () => {
-      terminating = terminateAndWaitChild(child);
-      finish({
-        ok: false,
-        failure: { kind: "unavailable", message: "Sign-in was cancelled." },
-      });
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      terminating = terminateAndWaitChild(child);
-      finish({
-        ok: false,
-        failure: {
-          kind: "timeout",
-          message: `Apple did not answer in ${Math.round(timeoutMs / 1000)} seconds. Check this computer's internet connection, then try again.`,
-        },
-      });
-    }, timeoutMs);
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      if (stdout.length < OUTPUT_CAP) stdout += chunk;
-    });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
-      if (stderr.length < OUTPUT_CAP) stderr += chunk;
-    });
-    child.on("error", (error) => {
-      finish({
-        ok: false,
-        failure: { kind: "unavailable", message: `${BRAND.NAME} could not start asc: ${error.message}` },
-      });
-    });
-    child.on("close", (code) => {
-      finish(code === 0 ? { ok: true, appsCount: parseAppsCount(stdout) } : { ok: false, failure: describeAscCheckFailure(stderr, code) });
-    });
-    });
-  }, options.warn);
-}
-
-const READ_OUTPUT_CAP = 2 * 1024 * 1024;
-
-export type AscReadResult = { ok: true; stdout: string } | { ok: false; failure: AppStoreConnectCheckFailure };
-
-/**
- * One read-only `asc` command with the key, for the App Store Connect home
- * (`apps list`, `status`, `builds list`). `ASC_READ_ONLY=1` makes asc refuse
- * any write before it is sent, so a wrong argument can never change Apple's
- * side. Same isolation as the check: the key only in this child's
- * environment, an empty config folder removed when the run ends.
- */
-export async function runAscReadJson(
-  credential: AppStoreConnectVaultCredential,
-  args: readonly string[],
-  options: { binaryPath: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; warn?: Warn },
-): Promise<AscReadResult> {
-  const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
-  return await withAscConfigDir(async (configPath) => await new Promise<AscReadResult>((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let truncated = false;
-    let settled = false;
-    let terminating: Promise<unknown> | null = null;
-    const finish = (result: AscReadResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (terminating) void terminating.finally(() => resolve(result));
-      else resolve(result);
-    };
-    const child = spawn(options.binaryPath, [...args, "--output", "json"], {
-      env: stripAscEnvVars(options.env ?? process.env, {
-        ...ascIsolationEnv(configPath),
-        ASC_KEY_TYPE: "team",
-        ASC_KEY_ID: credential.keyId,
-        ASC_ISSUER_ID: credential.issuerId,
-        ASC_PRIVATE_KEY: credential.privateKeyPem,
-        ASC_READ_ONLY: "1",
-        ASC_TIMEOUT: `${Math.max(5, Math.floor(timeoutMs / 1000) - 5)}s`,
-        ASC_MAX_RETRIES: "1",
-        ASC_SPINNER_DISABLED: "1",
-      }),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => {
-      terminating = terminateAndWaitChild(child);
-      finish({
-        ok: false,
-        failure: { kind: "timeout", message: `Apple did not answer in ${Math.round(timeoutMs / 1000)} seconds.` },
-      });
-    }, timeoutMs);
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      if (stdout.length + chunk.length <= READ_OUTPUT_CAP) stdout += chunk;
-      else truncated = true;
-    });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
-      if (stderr.length < OUTPUT_CAP) stderr += chunk;
-    });
-    child.on("error", (error) => {
-      finish({ ok: false, failure: { kind: "unavailable", message: `${BRAND.NAME} could not start asc: ${error.message}` } });
-    });
-    child.on("close", (code) => {
-      if (code !== 0) {
-        finish({ ok: false, failure: describeAscCheckFailure(stderr, code) });
-        return;
-      }
-      if (truncated) {
-        finish({ ok: false, failure: { kind: "unavailable", message: "Apple's answer was too large to read." } });
-        return;
-      }
-      // asc prints one JSON document; anything before it (a stray warning) is skipped.
-      const start = stdout.search(/[[{]/);
-      finish({ ok: true, stdout: start > 0 ? stdout.slice(start) : stdout });
-    });
-  }), options.warn);
+  return { ok: true, appsCount };
 }
 
 /** A vault row as this module reads it. */

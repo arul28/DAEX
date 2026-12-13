@@ -217,17 +217,17 @@ const NOT_CONNECTED = [
  * One line in this computer's App Store Connect activity file for a command
  * that shipped something (an upload, a TestFlight send, a review submission,
  * a release), so Settings › App Store Connect can show what agents did.
- * Only what kind of thing and the `--app` the agent named: never a path, a
- * key or other arguments. Best effort: a failed write never fails the run.
+ * Only what kind of thing, the `--app` the agent named and the team's issuer
+ * ID (not a secret): never a path, a key or other arguments. Best effort: a failed write never fails the run.
  */
-export function recordAscActivity(args: readonly string[], options?: { adeDir?: string; now?: Date }): void {
+function recordAscActivity(args: readonly string[], issuerId: string): void {
   const activity = classifyAscActivity(args);
   if (!activity) return;
   try {
-    const dir = options?.adeDir ?? resolveMachineAdeLayout().adeDir;
+    const dir = resolveMachineAdeLayout().adeDir;
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, APP_STORE_CONNECT_ACTIVITY_FILE);
-    const line = `${JSON.stringify({ at: (options?.now ?? new Date()).toISOString(), ...activity })}\n`;
+    const line = `${JSON.stringify({ at: new Date().toISOString(), ...activity, team: issuerId.toLowerCase() })}\n`;
     fs.appendFileSync(file, line, { mode: 0o600 });
     // Keep the file small: past twice the cap, rewrite it with the newest lines.
     const text = fs.readFileSync(file, "utf8");
@@ -386,7 +386,7 @@ export async function runAscCli(
       return await runChild(env);
     }, warnToStderr);
     normalExit = true;
-    if (result.exitCode === 0 && here?.state === "ready") recordAscActivity(forwardedArgs);
+    if (result.exitCode === 0 && here?.state === "ready") recordAscActivity(forwardedArgs, here.credential.issuerId);
     return result;
   } finally {
     try {

@@ -3,8 +3,10 @@
  * page. The page root (`.ade-ig-page`, also `.ade-pv-provider`) sets
  * `--ig-accent` from the maker's color; the 3D logo is the provider pages'.
  *
- * One page reads top to bottom: the banner (who you are signed in as, the
- * top-bar switch), then two cards of the same size side by side.
+ * One page reads top to bottom: the header (the maker's banner, then a solid
+ * bar with who this computer is signed in as, the main actions, the facts
+ * and the top-bar switch), the page's cards, "Connection details" folded
+ * away, and the destructive action apart at the bottom.
  */
 
 .ade-ig-page { gap: 18px; container: integrationpage / inline-size; }
@@ -604,16 +606,6 @@
 .ade-ig-dot[data-tone="crit"] { background: var(--kit-crit); box-shadow: 0 0 0 3px color-mix(in srgb, var(--kit-crit) 18%, transparent); }
 .ade-ig-dot[data-tone="checking"] { background: var(--ig-accent, #9CA3AF); animation: ade-ig-pulse 1.2s ease-in-out infinite; }
 
-/* The switch inside the account panel (nothing connected yet). */
-.ade-ig-hero-panel > .ade-ig-hero-toggle {
-  margin: 2px -14px -14px;
-  padding: 10px 14px;
-  border-left: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  justify-content: space-between;
-}
-.ade-ig-hero-panel > .ade-ig-hero-toggle:first-child { margin-top: -14px; border-top: 0; }
-.ade-ig-hero[data-light="true"] .ade-ig-hero-panel > .ade-ig-hero-toggle { border-top-color: rgba(16, 21, 28, 0.08); }
 
 /* ── Integrations home: what is connected, then what can be added ── */
 .ade-ix-search {
@@ -662,18 +654,3 @@
 .ade-ix-dialog-links { display: flex; align-items: center; gap: 14px; font-size: 11.5px; }
 .ade-ix-dialog-links .ade-ig-link[data-dim] { color: color-mix(in srgb, var(--color-fg) 50%, transparent); }
 
-/* A line inside an integration banner under the facts (a failure, what to do next). */
-.ade-ig-hero-foot {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0 14px 14px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  font-size: 12.5px;
-  line-height: 1.45;
-  background: rgba(10, 12, 22, 0.40);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-}

@@ -7,14 +7,13 @@
 import React, { useId, useState, type ReactNode } from "react";
 import { CaretRight, CircleNotch, LinkBreak } from "@phosphor-icons/react";
 import { confirmDialog } from "../../ui/dialog";
+import { captureError } from "../../../../shared/sentry/capture";
 import { SolidLogo } from "../providers/ProviderHero";
 import { SettingsToggle } from "../primitives";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
 import { integrationBrand, integrationThemeVars, type IntegrationHeroBrand, type IntegrationId } from "./integrationBrand";
 import type { IntegrationCredentialStorage } from "../../../../shared/types/integrationCredentialStorage";
-import "../providers/providerPage.css";
-import "./integrationPage.css";
-import "./connectApps.css";
+import "./integrationStyles";
 import { BRAND } from "../../../../shared/brand";
 
 /**
@@ -265,7 +264,13 @@ export function IntegrationDangerZone({
               confirmLabel: confirm.confirmLabel ?? actionLabel,
               destructive: true,
             });
-            if (ok) await onConfirm();
+            if (!ok) return;
+            try {
+              await onConfirm();
+            } catch (error) {
+              // Pages report their own failures; one that throws anyway still reaches Sentry.
+              captureError(error, { tags: { area: "integrations", step: "danger_zone" } });
+            }
           })();
         }}
       >

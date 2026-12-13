@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Check,
@@ -13,10 +13,11 @@ import {
   UsersThree,
   WarningCircle,
 } from "@phosphor-icons/react";
-import type {
-  AppStoreConnectStatus,
-  AppleIdSignInSnapshot,
-  AppleIdTwoFactorMethod,
+import {
+  appleIdTeamsLeft,
+  type AppStoreConnectStatus,
+  type AppleIdSignInSnapshot,
+  type AppleIdTwoFactorMethod,
 } from "../../../../shared/appStoreConnect";
 import { isMacPlatform } from "../../../lib/platform";
 import "./appleIdSignInFlow.css";
@@ -92,6 +93,23 @@ function SignInSteps({ current }: { current: number }) {
   );
 }
 
+/** One step of the flow: its frame, with the Settings stepper on top. */
+function FlowFrame({ variant, step, testId, phBlock, children }: {
+  variant: "card" | "settings";
+  step: number;
+  testId?: string;
+  /** Keeps typed credentials out of session replay. */
+  phBlock?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="ade-asc-flow" data-variant={variant} data-ph-block={phBlock ? "true" : undefined} data-testid={testId}>
+      {variant === "settings" ? <SignInSteps current={step} /> : null}
+      {children}
+    </div>
+  );
+}
+
 export type ManualP8Prefill = {
   keyId?: string | null;
   issuerId?: string | null;
@@ -143,12 +161,11 @@ export function AppleIdSignInFlow({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [code, setCode] = useState("");
-  const [snapshot, setSnapshot] = useState<AppleIdSignInSnapshot | null>(() => (resume ? { ...resume, phase: "needs_team" } : null));
+  const [snapshot, setSnapshot] = useState<AppleIdSignInSnapshot | null>(resume ?? null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [selectedTeam, setSelectedTeam] = useState<string | null>(() => {
     // Adding a team with one left to add: that one is already picked.
-    const connected = new Set([...(connectedIssuerIds ?? []), ...(resume?.connectedTeamIds ?? [])].map((id) => id.toLowerCase()));
-    const left = resume?.teams?.filter((team) => !connected.has(team.publicProviderId.toLowerCase())) ?? [];
+    const left = appleIdTeamsLeft(resume?.teams, [...(connectedIssuerIds ?? []), ...(resume?.connectedTeamIds ?? [])]);
     return left.length === 1 ? left[0]!.publicProviderId : null;
   });
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -369,6 +386,10 @@ export function AppleIdSignInFlow({
     const gen = opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
+    // From here the brain may list keys and mint one: record the session now, so
+    // leaving (or Cancel) during the call cancels it, also when the flow
+    // resumed a finished sign-in and never held it as live.
+    sessionIdRef.current = sessionId;
     try {
       const next = await api.appleIdSelectTeam({ sessionId, publicProviderId });
       if (!mountedRef.current || opGenRef.current !== gen) return;
@@ -463,7 +484,6 @@ export function AppleIdSignInFlow({
     </div>
   ) : null;
   const revocation = "Revoke it anytime in App Store Connect under Users and Access → Integrations.";
-  const stepper = variant === "settings" ? <SignInSteps current={stepForPhase(phase)} /> : null;
   if (!canUseAppleId) {
     return (
       <div className="ade-asc-flow" data-variant={variant}>
@@ -478,8 +498,7 @@ export function AppleIdSignInFlow({
   if (phase === "needs_2fa") {
     const cleanDigits = code.replace(/\D/g, "");
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-2fa">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-2fa" phBlock>
         <div className="ade-asc-step-head">
           <ShieldCheck size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -544,15 +563,14 @@ export function AppleIdSignInFlow({
             <ArrowLeft size={12} /> Back
           </button>
         </div>
-      </div>
+      </FlowFrame>
     );
   }
 
   // Step 2b: Choose SMS phone number when the account has multiple trusted numbers
   if (phase === "needs_phone" && snapshot?.phones?.length) {
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-phones">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-phones" phBlock>
         <div className="ade-asc-step-head">
           <DeviceMobile size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -583,18 +601,17 @@ export function AppleIdSignInFlow({
             <ArrowLeft size={12} /> Back
           </button>
         </div>
-      </div>
+      </FlowFrame>
     );
   }
 
   // Step 2c: Confirm or choose Apple Developer team before creating any key
   if (phase === "needs_team" && snapshot?.teams?.length) {
-    const connected = new Set([...(connectedIssuerIds ?? []), ...(snapshot.connectedTeamIds ?? [])].map((id) => id.toLowerCase()));
-    const isConnected = (id: string) => connected.has(id.toLowerCase());
+    const left = new Set(appleIdTeamsLeft(snapshot.teams, [...(connectedIssuerIds ?? []), ...(snapshot.connectedTeamIds ?? [])]).map((team) => team.publicProviderId));
+    const isConnected = (id: string) => !left.has(id);
     const singleTeam = snapshot.teams.length === 1 && !isConnected(snapshot.teams[0]!.publicProviderId);
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-teams">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-teams" phBlock>
         <div className="ade-asc-step-head">
           <UsersThree size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -644,7 +661,7 @@ export function AppleIdSignInFlow({
             <button type="button" className="ade-asc-link ade-asc-link-muted" disabled={submitting} onClick={reset}>Cancel sign-in</button>
           </div>
         )}
-      </div>
+      </FlowFrame>
     );
   }
 
@@ -653,8 +670,7 @@ export function AppleIdSignInFlow({
   if (phase === "existing_key" && snapshot) {
     const existing = snapshot.existingKey ?? null;
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-existing-key">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-existing-key" phBlock>
         <div className="ade-asc-step-head">
           <Key size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -700,15 +716,14 @@ export function AppleIdSignInFlow({
             Cancel sign-in
           </button>
         </div>
-      </div>
+      </FlowFrame>
     );
   }
 
   // In-flight progress state
   if (phase && BUSY_PHASES.has(phase)) {
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-busy">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-busy">
         <div className="ade-asc-progress">
           <SpinnerGap size={15} weight="bold" className="motion-safe:animate-spin ade-asc-progress-spin" />
           <span>{progressCopy(phase)} {teamName}</span>
@@ -720,29 +735,29 @@ export function AppleIdSignInFlow({
           <p className="ade-asc-step-sub">Leaving cancels sign-in. If Apple already created a key, revoke it in Users and Access → Integrations.</p>
         )}
         {alert}
-      </div>
+      </FlowFrame>
     );
   }
 
   // Completed flash (parent typically transitions immediately)
   if (phase === "completed") {
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-done">
-        {stepper}
+      <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-done">
         <div className="ade-asc-progress ade-asc-progress-ok">
           <CheckCircle size={15} weight="fill" />
           <span>Connected{snapshot?.teamName ? ` to ${snapshot.teamName}` : ""}.</span>
         </div>
-      </div>
+      </FlowFrame>
     );
   }
 
   // Step 1: Apple ID + Password (and inline error recovery if `phase === "error"`)
+  // The card has its own ".p8 key" tab; Settings offers the key as a quiet link.
+  const showManualLink = Boolean(onSwitchToManual) && variant === "settings";
   const canSubmit = !submitting && !disabled && appleId.trim().includes("@") && password.length > 0;
 
   return (
-    <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-credentials">
-      {stepper}
+    <FlowFrame variant={variant} step={stepForPhase(phase)} testId="asc-apple-credentials" phBlock>
       <div className="ade-asc-grid">
         <div className="ade-asc-field">
           <label className="ade-asc-label" htmlFor={`asc-email-${variant}`}>Apple ID</label>
@@ -832,7 +847,7 @@ export function AppleIdSignInFlow({
         <span className="ade-asc-trust">
           Your password is never saved. You’ll confirm your team before DAEX creates a key.
         </span>
-        {isMac || onSwitchToManual ? (
+        {isMac || showManualLink ? (
           <span className="ade-asc-foot-links">
             {isMac ? (
               <button
@@ -845,13 +860,13 @@ export function AppleIdSignInFlow({
                 <Usb size={12} /> Use a security key
               </button>
             ) : null}
-            {onSwitchToManual && variant === "settings" ? (
+            {showManualLink ? (
               <button
                 type="button"
                 className="ade-asc-link ade-asc-link-muted"
                 disabled={submitting}
                 data-testid="asc-settings-manual-toggle"
-                onClick={() => onSwitchToManual()}
+                onClick={() => onSwitchToManual?.()}
               >
                 <Key size={12} /> Use a .p8 key instead
               </button>
@@ -859,6 +874,6 @@ export function AppleIdSignInFlow({
           </span>
         ) : null}
       </div>
-    </div>
+    </FlowFrame>
   );
 }

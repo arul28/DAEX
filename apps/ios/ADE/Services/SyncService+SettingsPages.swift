@@ -296,7 +296,6 @@ struct SettingsAppStoreConnectStatus: Decodable, Equatable {
 struct SettingsAppStoreConnectApps: Decodable, Equatable {
   var teamName: String?
   var apps: [App]
-  var truncated: Bool?
 
   struct App: Decodable, Equatable, Identifiable {
     var id: String

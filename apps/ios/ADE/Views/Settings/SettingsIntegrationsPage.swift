@@ -1764,12 +1764,10 @@ struct SettingsAppStoreConnectCard: View {
   @State private var appStoreIssuerId = ""
   @State private var appStoreImporting = false
   /// The team's apps (the computer asks Apple), each filled in as its state arrives.
-  @State private var appList: [SettingsAppStoreConnectApps.App] = []
+  @State private var apps: AppsLoad = .idle
   @State private var appStatuses: [String: SettingsAppStoreConnectAppStatus] = [:]
-  @State private var appsLoading = false
-  @State private var appsFailed = false
-  @State private var appsLoaded = false
-  @State private var appsTeamName: String?
+  /// Each app's status read finished (with an answer or not).
+  @State private var appsAsked: Set<String> = []
   @Environment(\.openURL) private var openURL
 
   private var machine: String { syncService.machineDisplayName }
@@ -1916,10 +1914,9 @@ struct SettingsAppStoreConnectCard: View {
       guard connected else { resetAppStoreForm(); return }
       if let previewStatus {
         applyAppStore(previewStatus)
-        appList = previewApps.map(\.0)
-        appsTeamName = previewStatus.teamName
-        appsLoaded = true
+        apps = .loaded(previewApps.map(\.0), teamName: previewStatus.teamName)
         appStatuses = Dictionary(uniqueKeysWithValues: previewApps.map { ($0.0.id, $0.1) })
+        appsAsked = Set(previewApps.map(\.0.id))
       } else {
         await loadAppStore()
         if appStoreStatus?.connected == true { await loadApps() }
@@ -1927,35 +1924,43 @@ struct SettingsAppStoreConnectCard: View {
     }
   }
 
+  /// The team's apps on the connected computer: nothing asked yet, asking, failed, or the list.
+  enum AppsLoad: Equatable {
+    case idle, loading, failed
+    case loaded([SettingsAppStoreConnectApps.App], teamName: String?)
+  }
+
   /// One row per app in the team: where it stands with Apple, and Apple's next step when there is one.
   @ViewBuilder private var appRows: some View {
     if previewStatus != nil || syncService.supportsRemoteAction("appStoreConnect.listApps") {
-      if appList.isEmpty && appsLoading {
+      switch apps {
+      case .idle:
+        EmptyView()
+      case .loading:
         SettingsIconRow("Your apps", hint: "Asking Apple…", symbol: "square.grid.2x2", tint: .blue)
-      } else if appList.isEmpty && appsFailed {
+      case .failed:
         SettingsInlineNotice(message: "Couldn't load your apps from Apple.", actionTitle: "Retry", action: {
           Task { await loadApps() }
         })
-      } else if !appsLoading && !appsFailed && appList.isEmpty && appsLoaded {
+      case .loaded(let list, _) where list.isEmpty:
         SettingsIconRow("No apps in this team yet", hint: "Create one in App Store Connect, or ask an agent to set up your app.", symbol: "square.grid.2x2", tint: .slate)
-      } else if !appList.isEmpty {
-        Text(appsTeamName.map { "Apps in \($0)" } ?? "Your apps")
+      case .loaded(let list, let teamName):
+        Text(teamName.map { "Apps in \($0)" } ?? "Your apps")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.horizontal, ADEKit.inset)
           .padding(.top, 12)
           .padding(.bottom, 2)
-        ForEach(appList) { app in
-          let status = appStatuses[app.id]
-          SettingsIconRow(app.name, hint: appHint(status), symbol: "app.badge", tint: appTint(status))
+        ForEach(list) { app in
+          SettingsIconRow(app.name, hint: appHint(app.id), symbol: "app.badge", tint: appTint(appStatuses[app.id]))
         }
       }
     }
   }
 
-  private func appHint(_ status: SettingsAppStoreConnectAppStatus?) -> String {
-    guard let status else { return appsLoading ? "Checking…" : "Couldn't check this app." }
+  private func appHint(_ appId: String) -> String {
+    guard let status = appStatuses[appId] else { return appsAsked.contains(appId) ? "Couldn't check this app." : "Checking…" }
     let store = Self.appStoreWords(status.appStore?.state)
     var line = "\(store) · TestFlight: \(Self.testflightWords(status.testflight?.state))"
     // Apple's next step, unless it only says the state again ("Waiting for App Review.").
@@ -1981,65 +1986,82 @@ struct SettingsAppStoreConnectCard: View {
     return words.prefix(1).uppercased() + words.dropFirst()
   }
 
-  /// Apple's App Store version states, in the words the desktop page uses.
+  /// Apple's App Store version states, in the words the desktop page uses
+  /// (`appStoreStateLabel` in AppStoreConnectHome.tsx).
   static func appStoreWords(_ state: String?) -> String {
     switch state {
     case "READY_FOR_DISTRIBUTION", "READY_FOR_SALE": return "Live on the App Store"
     case "PENDING_APPLE_RELEASE", "PROCESSING_FOR_DISTRIBUTION": return "Approved, going live"
-    case "PENDING_DEVELOPER_RELEASE": return "Approved, waiting for you"
+    case "PENDING_DEVELOPER_RELEASE": return "Approved, waiting for you to release"
     case "PREPARE_FOR_SUBMISSION": return "Getting ready to submit"
     case "READY_FOR_REVIEW": return "Ready to submit for review"
     case "WAITING_FOR_REVIEW": return "Waiting for App Review"
     case "IN_REVIEW": return "In App Review"
     case "REJECTED", "METADATA_REJECTED", "INVALID_BINARY": return "Rejected by App Review"
     case "DEVELOPER_REJECTED": return "Pulled from review"
+    case "WAITING_FOR_EXPORT_COMPLIANCE": return "Needs export compliance"
+    case "REPLACED_WITH_NEW_VERSION": return "Replaced by a newer version"
+    case "REMOVED_FROM_SALE", "DEVELOPER_REMOVED_FROM_SALE": return "Removed from sale"
     case nil: return "No version yet"
     case let other?: return sentence(other)
     }
   }
 
+  /// TestFlight states, in the desktop page's words (`testflightStateLabel`).
   static func testflightWords(_ state: String?) -> String {
     switch state {
     case "IN_BETA_TESTING": return "Testing"
     case "READY_FOR_BETA_TESTING", "READY_FOR_BETA_SUBMISSION": return "Ready to test"
-    case "BETA_APPROVED": return "Approved"
-    case "WAITING_FOR_BETA_REVIEW": return "Waiting for review"
-    case "IN_BETA_REVIEW": return "In review"
-    case "BETA_REJECTED": return "Rejected"
+    case "BETA_APPROVED": return "Approved for testing"
+    case "WAITING_FOR_BETA_REVIEW": return "Waiting for beta review"
+    case "IN_BETA_REVIEW": return "In beta review"
+    case "BETA_REJECTED": return "Rejected in beta review"
     case "EXPIRED": return "Expired"
     case "MISSING_EXPORT_COMPLIANCE": return "Needs export compliance"
-    case nil: return "None"
+    case "PROCESSING": return "Processing"
+    case "PROCESSING_EXCEPTION": return "Processing failed"
+    case nil: return "Not in TestFlight"
     case let other?: return sentence(other)
     }
   }
 
   private func loadApps() async {
     guard previewStatus == nil, syncService.supportsRemoteAction("appStoreConnect.listApps") else { return }
-    appsLoading = true
-    appsFailed = false
-    defer { appsLoading = false }
+    apps = .loading
+    appsAsked = []
+    let result: SettingsAppStoreConnectApps
     do {
-      let result = try await syncService.fetchAppStoreConnectApps()
-      guard !Task.isCancelled else { return }
-      appList = result.apps
-      appsTeamName = trimmedNonEmpty(result.teamName)
-      appsLoaded = true
-      let sync = syncService
-      // The computer runs at most three Apple reads at once; each row fills in as its answer lands.
-      await withTaskGroup(of: (String, SettingsAppStoreConnectAppStatus?).self) { group in
-        for app in result.apps {
-          group.addTask { @MainActor in
-            (app.id, try? await sync.fetchAppStoreConnectAppStatus(appId: app.id))
-          }
-        }
-        for await (id, status) in group {
-          if let status { appStatuses[id] = status }
-        }
-      }
+      result = try await syncService.fetchAppStoreConnectApps()
     } catch {
       guard !Task.isCancelled else { return }
-      appsFailed = true
+      apps = .failed
       settingsIntegrationsLog.warning("App Store Connect apps read failed: \(error.localizedDescription, privacy: .public)")
+      return
+    }
+    guard !Task.isCancelled else { return }
+    apps = .loaded(result.apps, teamName: trimmedNonEmpty(result.teamName))
+    let sync = syncService
+    // Four at a time (the computer runs three Apple reads at once), so no row
+    // waits out its whole timeout in the queue; each fills in as it lands.
+    var queue = result.apps.map(\.id)[...]
+    await withTaskGroup(of: (String, SettingsAppStoreConnectAppStatus?).self) { group in
+      func askNext() {
+        guard let appId = queue.popFirst() else { return }
+        group.addTask { @MainActor in
+          do {
+            return (appId, try await sync.fetchAppStoreConnectAppStatus(appId: appId))
+          } catch {
+            settingsIntegrationsLog.warning("App Store Connect app status read failed: \(error.localizedDescription, privacy: .public)")
+            return (appId, nil)
+          }
+        }
+      }
+      for _ in 0..<4 { askNext() }
+      for await (appId, status) in group {
+        appsAsked.insert(appId)
+        if let status { appStatuses[appId] = status }
+        askNext()
+      }
     }
   }
 

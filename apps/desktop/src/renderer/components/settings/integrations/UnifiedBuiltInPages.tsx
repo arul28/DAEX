@@ -31,10 +31,7 @@ import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
 import { settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useMachineFacts } from "../machines/machineFacts";
-// Opened straight from a link, a page must not rely on the grid having loaded these.
-import "../providers/providerPage.css";
-import "./integrationPage.css";
-import "./connectApps.css";
+import "./integrationStyles";
 
 type ComputerGitHubRead =
   | { phase: "loading" }

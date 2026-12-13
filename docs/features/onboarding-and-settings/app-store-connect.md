@@ -59,12 +59,16 @@ remote sync so Apple ID passwords never travel over a relay):
    vault (revalidating sign-in identity), and wipes `<tmp>` in `finally`.
 6. **Adding another team without a second sign-in.** When the Apple ID has
    other teams not yet connected, a completed session stays signed in
-   ("warm") until `addTeamUntil`: at most 10 minutes after it finished and
-   never past 15 minutes from the start of the sign-in. Its 2FA bridge closes
-   at once; only the `0o700` folder with Apple's web session is kept. Settings
-   reads it with `appleIdWarmSession` and `appleIdSelectTeam` on that session
-   runs the same key steps for the next team. Cancel, quit, the deadline, or
-   connecting the last team wipes the folder. After that, adding a team asks
+   ("warm") until `addTeamUntil`: at most 10 minutes after it finished, and
+   always 4 minutes before the sign-in's 15-minute limit so a picked team's
+   key steps are never cut off. Teams the account already had do not count as
+   left. Its 2FA bridge closes at once; only the `0o700` folder with Apple's
+   web session is kept. Settings reads it with `appleIdWarmSession` (the team
+   step, `needs_team`; never shown to another DAEX account) and
+   `appleIdSelectTeam` on that session runs the same key steps for the next
+   team, after emptying the last team's key folder. Cancel, a DAEX account
+   change, the brain exiting, the deadline, or connecting the last team wipes
+   the folder. After that, adding a team asks
    for a new sign-in, and the page says why in one line.
 
 ## Running `daex asc`

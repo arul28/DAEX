@@ -8564,7 +8564,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
   register("appStoreConnect.appStatus", appStoreRead, async (payload) => appStoreConnect().appStatus(payload), "runtime");
-  register("appStoreConnect.activity", { viewerAllowed: true }, async () => appStoreConnect().activity(), "runtime");
+  register("appStoreConnect.activity", { viewerAllowed: true }, async (payload) => appStoreConnect().activity(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {

@@ -27,10 +27,7 @@ import { ActionTierControl, ReadTierControl } from "./TierControls";
 import type { IntegrationStatusTone } from "./integrationAppShared";
 import { MacAppIcon } from "./appIcons";
 import type { AllMacAppsState, MacHostEntry } from "./useAllMacApps";
-// Opened straight from a link, a page must not rely on the grid having loaded these.
-import "../providers/providerPage.css";
-import "./integrationPage.css";
-import "./connectApps.css";
+import "./integrationStyles";
 
 function describeMacHostStatus(
   host: MacHostEntry,

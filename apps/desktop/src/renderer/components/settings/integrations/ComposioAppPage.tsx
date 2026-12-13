@@ -32,10 +32,7 @@ import {
   useNewAccountDraft,
   type IntegrationStatusTone,
 } from "./integrationAppShared";
-// Opened straight from a link, a page must not rely on the grid having loaded these.
-import "../providers/providerPage.css";
-import "./integrationPage.css";
-import "./connectApps.css";
+import "./integrationStyles";
 
 const CONNECTION_STATUS_VIEW: Record<ComposioConnectionStatus, { tone: IntegrationStatusTone; text: string }> = {
   active: { tone: "ok", text: "Connected" },

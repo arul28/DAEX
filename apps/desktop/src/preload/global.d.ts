@@ -5966,7 +5966,7 @@ declare global {
         /** The App Store Connect home: the team's apps, one app's state, and what DAEX agents shipped. */
         listApps?: (args?: { teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppsResult>;
         appStatus?: (args: { appId: string; teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppStatus>;
-        activity?: () => Promise<{ entries: import("../shared/appStoreConnectOverview").AppStoreConnectActivityEntry[] }>;
+        activity?: (args?: { teamId?: string }) => Promise<{ entries: import("../shared/appStoreConnectOverview").AppStoreConnectActivityEntry[] }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {

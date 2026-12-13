@@ -1,33 +1,25 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  ArrowLeft,
   ArrowSquareOut,
   ArrowsClockwise,
   CircleNotch,
   CloudArrowUp,
   FolderSimple,
   Key,
-  Plus,
   RocketLaunch,
-  Star,
   TestTube,
-  Trash,
-  UsersThree,
 } from "@phosphor-icons/react";
 import {
   APP_STORE_CONNECT_OFF_HERE,
   appStoreConnectSummary,
   normalizeAppStoreConnectProjectKey,
   type AppStoreConnectStatus,
-  type AppStoreConnectTeamSummary,
-  type AppleIdSignInSnapshot,
 } from "../../../shared/appStoreConnect";
 import { DEFAULT_WHERE_SCOPE, formatWhereLabel, type WhereScope } from "../../../shared/whereScope";
 import { relativeWhen } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
-import { confirmDialog } from "../ui/dialog";
 import {
   IntegrationCard,
   IntegrationDangerZone,
@@ -37,14 +29,17 @@ import {
   type IntegrationFact,
   type IntegrationTone,
 } from "./integrations/IntegrationChrome";
-import { AppleIdSignInFlow, type ManualP8Prefill } from "./integrations/AppleIdSignInFlow";
-import { AppStoreConnectP8Form } from "./integrations/AppStoreConnectP8Form";
+import {
+  AppStoreConnectConnectFlow,
+  AppStoreConnectTeamsCard,
+  teamDisplayTitle,
+  type AppStoreConnectRun,
+} from "./integrations/AppStoreConnectTeams";
 import { AppStoreConnectHome } from "./integrations/AppStoreConnectHome";
 import { WhereScopePicker } from "./integrations/WhereScopePicker";
 import { useIntegrationScopes } from "./integrations/useIntegrationScopes";
 import { settingsErrorMessage, useSettingsAction } from "./useSettingsAction";
 import "./IntegrationsSettings.css";
-import "./integrations/appStoreConnectHome.css";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -65,10 +60,6 @@ function shortIssuer(issuerId: string | null): string {
   return issuerId.length > 13 ? `${issuerId.slice(0, 8)}…${issuerId.slice(-4)}` : issuerId;
 }
 
-function teamDisplayTitle(team: Pick<AppStoreConnectTeamSummary, "teamName" | "keyName" | "keyId">): string {
-  return team.teamName?.trim() || team.keyName?.trim() || `Key ${team.keyId}`;
-}
-
 function heroStatus(status: AppStoreConnectStatus | null, loading: boolean): { tone: IntegrationTone; label: string } {
   if (!status) return loading ? { tone: "checking", label: "Checking…" } : { tone: "neutral", label: "Couldn't check" };
   const summary = appStoreConnectSummary(status);
@@ -82,13 +73,6 @@ export function AppStoreConnectSection() {
   const [status, setStatus] = useState<AppStoreConnectStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [addingTeam, setAddingTeam] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
-  const [pendingCancels, setPendingCancels] = useState(0);
-  const [manualOpen, setManualOpen] = useState(false);
-  const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
-  /** A finished Apple sign-in that can still add a team, read when "Add a team" opens. */
-  const [warm, setWarm] = useState<AppleIdSignInSnapshot | null | "checking">(null);
 
   const canAppleId = Boolean(api?.appleIdStart);
 
@@ -112,34 +96,17 @@ export function AppStoreConnectSection() {
     void load();
   }, [load]);
 
-  const closeAddTeam = () => {
-    setAddingTeam(false);
-    setManualOpen(false);
-    setP8Prefill(null);
-    setWarm(null);
-  };
-
-  const run = async (
-    key: "connect" | "verify" | "disconnect" | "where" | "team",
-    call: () => Promise<AppStoreConnectStatus>,
-    done?: string,
-  ) => {
-    if (action.busy) return;
+  const run: AppStoreConnectRun = async (key, call, done) => {
+    if (action.busy) return null;
     const next = await action.run(key, call);
-    if (!next) return;
+    if (!next) return null;
     setStatus(next);
-    if (key === "connect") closeAddTeam();
     if (done) showToast({ tone: "success", title: done });
+    return next;
   };
-
-  const openAddTeam = () => {
-    setAddingTeam(true);
-    setManualOpen(!canAppleId);
-    setWarm(api?.appleIdWarmSession ? "checking" : null);
-    void api?.appleIdWarmSession?.().then(
-      (snapshot) => setWarm(snapshot ?? null),
-      () => setWarm(null),
-    );
+  const connectedBySignIn = (added: boolean) => (next: AppStoreConnectStatus) => {
+    setStatus(next);
+    showToast({ tone: "success", title: added ? "Team added." : "App Store Connect connected." });
   };
 
   if (!api) {
@@ -179,60 +146,7 @@ export function AppStoreConnectSection() {
   const activeTeam = boundTeamId ? teams.find((team) => team.id === boundTeamId) : defaultTeam;
   const accountName = status?.teamName?.trim() || status?.keyName?.trim() || "App Store Connect";
   const activeName = activeTeam ? teamDisplayTitle(activeTeam) : boundTeamId ? "Team unavailable" : accountName;
-  const connectedIssuerIds = teams.map((team) => team.issuerId);
   const verifiedAt = activeTeam?.verifiedAt ?? status?.verifiedAt ?? null;
-  const warmSnapshot = warm && warm !== "checking" ? warm : null;
-  const warmHasTeamLeft = Boolean(warmSnapshot?.teams?.some((team) => !connectedIssuerIds.some((id) => id.toLowerCase() === team.publicProviderId.toLowerCase())));
-
-  const signInFlow = (options: { resume?: AppleIdSignInSnapshot | null }) => (
-    <AppleIdSignInFlow
-      variant="settings"
-      resume={options.resume}
-      connectedIssuerIds={connectedIssuerIds}
-      onSigningInChange={setSigningIn}
-      onCancelStarted={(promise) => {
-        setPendingCancels((count) => count + 1);
-        void promise.finally(() => setPendingCancels((count) => count - 1));
-      }}
-      disabled={busy != null || pendingCancels > 0}
-      onConnected={(nextStatus) => {
-        setStatus(nextStatus);
-        closeAddTeam();
-        showToast({ tone: "success", title: addingTeam ? "Team added." : "App Store Connect connected." });
-      }}
-      onSwitchToManual={(prefill) => {
-        if (prefill) setP8Prefill(prefill);
-        setManualOpen(true);
-      }}
-    />
-  );
-
-  const p8Form = (
-    <div className="ade-asc-settings-stack">
-      <AppStoreConnectP8Form
-        variant="settings"
-        busy={busy === "connect" || pendingCancels > 0}
-        submitLabel={addingTeam ? "Verify and add team" : "Verify and connect"}
-        prefill={p8Prefill}
-        showTeamName={addingTeam || multiTeam}
-        onSubmit={(args) => void run(
-          "connect",
-          () => api.connect({ ...args, addTeam: addingTeam }),
-          addingTeam ? "Team added to App Store Connect." : "App Store Connect connected.",
-        )}
-      />
-      {canAppleId ? (
-        <button
-          type="button"
-          className="ade-asc-link ade-asc-link-muted ade-asc-back-link"
-          disabled={busy != null || pendingCancels > 0 || signingIn}
-          onClick={() => { setManualOpen(false); setP8Prefill(null); }}
-        >
-          <ArrowLeft size={12} /> Sign in with Apple ID instead
-        </button>
-      ) : null}
-    </div>
-  );
 
   const detailRows: IntegrationFact[] = connected && status ? [
     { label: "Team", value: activeName },
@@ -263,7 +177,7 @@ export function AppStoreConnectSection() {
 
   const projectTeamPicker = multiTeam && currentProject ? (
     <label className="ade-asch-project-bind">
-      <span><FolderSimple size={14} weight="bold" aria-hidden /> {currentProject.name} uses</span>
+      <span title={currentProject.name}><FolderSimple size={14} weight="bold" aria-hidden /> This project uses</span>
       <select
         className="ade-asc-project-select"
         aria-label={`App Store Connect team for ${currentProject.name}`}
@@ -374,7 +288,15 @@ export function AppStoreConnectSection() {
           actions={loading ? <CircleNotch size={14} className="motion-safe:animate-spin" /> : null}
           tone="focus"
         >
-          {canAppleId && !manualOpen ? signInFlow({}) : p8Form}
+          <AppStoreConnectConnectFlow
+            api={api}
+            addTeam={false}
+            multiTeam={multiTeam}
+            connectedIssuerIds={[]}
+            busy={busy}
+            run={run}
+            onConnected={connectedBySignIn(false)}
+          />
         </IntegrationCard>
       ) : null}
 
@@ -402,122 +324,7 @@ export function AppStoreConnectSection() {
         <>
           <AppStoreConnectHome teamId={activeTeam?.id ?? null} teamName={activeTeam ? teamDisplayTitle(activeTeam) : null} />
 
-          <IntegrationCard
-            anchor="appstore-teams"
-            span="full"
-            icon={<UsersThree size={15} />}
-            title={multiTeam ? "Apple Developer teams" : "Apple Developer team"}
-            hint={multiTeam ? "Agents use the default team unless a project picks another." : "Agents act for this team. Add another if you publish under more than one."}
-            actions={addingTeam ? null : (
-              <button type="button" className="ade-modern-btn" data-size="sm" disabled={busy != null} onClick={openAddTeam}>
-                <Plus size={12} /> Add a team
-              </button>
-            )}
-          >
-            <div className="ade-asch-teams">
-              {teams.map((team) => (
-                <div key={team.id} className="ade-asch-team">
-                  <span className="ade-asch-team-avatar" aria-hidden>{teamDisplayTitle(team).charAt(0).toUpperCase()}</span>
-                  <div className="ade-asch-team-text">
-                    <b>
-                      <span>{teamDisplayTitle(team)}</span>
-                      {team.isDefault && multiTeam ? <span className="ade-asch-default">Default</span> : null}
-                    </b>
-                    <small>
-                      {team.verifiedAt ? `Checked with Apple ${relativeWhen(team.verifiedAt)}` : "Not checked yet"}
-                    </small>
-                  </div>
-                  <div className="ade-asch-team-actions">
-                    {multiTeam ? (
-                      <>
-                        <button
-                          type="button"
-                          className="ade-modern-btn"
-                          data-size="sm"
-                          data-variant="ghost"
-                          disabled={busy != null}
-                          title="Check this team's key with Apple"
-                          onClick={() => void run("verify", () => api.verify({ teamId: team.id }), `Apple accepted ${teamDisplayTitle(team)}.`)}
-                        >
-                          <ArrowsClockwise size={12} /> Check
-                        </button>
-                        {!team.isDefault ? (
-                          <button
-                            type="button"
-                            className="ade-modern-btn"
-                            data-size="sm"
-                            data-variant="ghost"
-                            disabled={busy != null}
-                            onClick={() => void run("team", () => api.setDefaultTeam(team.id), `${teamDisplayTitle(team)} is now the default team.`)}
-                          >
-                            <Star size={12} /> Make default
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="ade-modern-btn"
-                          data-size="sm"
-                          data-variant="ghost"
-                          data-icon="true"
-                          disabled={busy != null}
-                          aria-label={`Remove ${teamDisplayTitle(team)}`}
-                          title={`Remove ${teamDisplayTitle(team)}`}
-                          onClick={() => {
-                            void (async () => {
-                              const ok = await confirmDialog({
-                                title: `Remove ${teamDisplayTitle(team)}?`,
-                                message: "Agents stop using this team. Projects that picked it use your default team instead.",
-                                confirmLabel: "Remove",
-                                destructive: true,
-                              });
-                              if (ok) await run("team", () => api.removeTeam(team.id), `Removed ${teamDisplayTitle(team)}.`);
-                            })();
-                          }}
-                        >
-                          <Trash size={13} />
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-
-            {addingTeam ? (
-              <div className="ade-asch-add-team">
-                <div className="ade-asch-add-team-head">
-                  <div>
-                    <b>Add a team</b>
-                    <span>
-                      {manualOpen
-                        ? "Connect another team with its .p8 key."
-                        : warm === "checking"
-                          ? "Checking your Apple sign-in…"
-                          : warmHasTeamLeft
-                            ? "You're still signed in to Apple, so just pick the team."
-                            : "Apple ends each sign-in after 15 minutes, so sign in once more to pick another team."}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="ade-modern-btn"
-                    data-size="sm"
-                    data-variant="ghost"
-                    disabled={busy === "connect"}
-                    onClick={closeAddTeam}
-                  >
-                    Cancel
-                  </button>
-                </div>
-                {manualOpen || !canAppleId
-                  ? p8Form
-                  : warm === "checking"
-                    ? <CircleNotch size={16} className="motion-safe:animate-spin" />
-                    : signInFlow({ resume: warmHasTeamLeft ? warmSnapshot : null })}
-              </div>
-            ) : null}
-          </IntegrationCard>
+          <AppStoreConnectTeamsCard api={api} teams={teams} busy={busy} run={run} onConnected={connectedBySignIn(true)} />
 
           <IntegrationDetails anchor="appstore-details" rows={detailRows} summary={activeTeam?.keyId ? `Key ${activeTeam.keyId}` : undefined}>
             {computersPicker}
@@ -535,7 +342,7 @@ export function AppStoreConnectSection() {
                 ? `This removes every App Store Connect team from your ${BRAND.NAME} account.`
                 : `This removes your App Store Connect key from your ${BRAND.NAME} account.`,
             }}
-            onConfirm={() => run("disconnect", () => api.disconnect(), "App Store Connect disconnected.")}
+            onConfirm={async () => { await run("disconnect", () => api.disconnect(), "App Store Connect disconnected."); }}
           />
         </>
       ) : null}

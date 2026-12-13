@@ -69,6 +69,8 @@ export type AppStoreConnectActivityEntry = {
   title: string;
   /** What the agent passed as `--app` (an ID, bundle ID or name), when it did. */
   app: string | null;
+  /** The team's issuer ID (lowercase; not a secret), so each team's page shows its own work. */
+  team?: string | null;
 };
 
 export const APP_STORE_CONNECT_ACTIVITY_FILE = "app-store-connect-activity.jsonl";
@@ -170,6 +172,9 @@ export function parseAscAppStatus(appId: string, stdout: string, iconUrl: string
   };
 }
 
+/** asc's root flags that take a separate value (`asc --help`: `--profile`, `--report`, …). */
+const ASC_ROOT_VALUE_FLAGS = new Set(["--profile", "--report", "--report-file", "--error-format", "--output"]);
+
 /** The value after `--app` / `--app=` in an asc command line. */
 function appFlag(args: readonly string[]): string | null {
   for (let i = 0; i < args.length; i += 1) {
@@ -185,9 +190,24 @@ function appFlag(args: readonly string[]): string | null {
  * App Store Connect home, and in what words. Reads, dry runs and plans are
  * never activity.
  */
-export function classifyAscActivity(args: readonly string[]): Omit<AppStoreConnectActivityEntry, "at"> | null {
+export function classifyAscActivity(args: readonly string[]): Omit<AppStoreConnectActivityEntry, "at" | "team"> | null {
   if (args.some((arg) => arg === "--dry-run" || arg === "--read-only" || arg === "--help" || arg === "-h")) return null;
-  const words = args.filter((arg) => !arg.startsWith("-")).map((word) => word.toLowerCase());
+  // The command is its leading words: skip asc's root flags that take a value
+  // (`--profile x`), then stop at the first flag, so a flag's value
+  // (`--name submit`) is never read as a command word.
+  const words: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (ASC_ROOT_VALUE_FLAGS.has(arg) && words.length === 0) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      if (words.length === 0) continue;
+      break;
+    }
+    words.push(arg.toLowerCase());
+  }
   const [group, sub, third] = words;
   const app = appFlag(args);
   if (group === "publish" && sub === "testflight") return { kind: "upload", title: "Uploaded a build and sent it to TestFlight", app };
@@ -224,7 +244,13 @@ export function parseAscActivityLines(text: string, limit = 30): AppStoreConnect
       const kind = row.kind;
       if (!at || !title || Number.isNaN(Date.parse(at))) continue;
       if (kind !== "upload" && kind !== "testflight" && kind !== "review" && kind !== "release" && kind !== "listing") continue;
-      out.push({ at, kind, title: title.slice(0, 120), app: str(row.app)?.slice(0, 120) ?? null });
+      out.push({
+        at,
+        kind,
+        title: title.slice(0, 120),
+        app: str(row.app)?.slice(0, 120) ?? null,
+        team: str(row.team)?.toLowerCase() ?? null,
+      });
     } catch {
       // A torn last line from a crash is skipped, never fatal.
     }

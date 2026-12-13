@@ -13451,7 +13451,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         appleIdWarmSession: async () => (browserMockFlag("mockAscWarm")
           ? {
               sessionId: "mock-apple-session",
-              phase: "completed" as const,
+              phase: "needs_team" as const,
               method: "auto" as const,
               teams: [
                 { publicProviderId: teamA.issuerId, name: teamA.teamName },

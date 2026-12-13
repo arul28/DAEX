@@ -18,15 +18,18 @@ import type {
   AppStoreConnectActivityKind,
   AppStoreConnectApp,
   AppStoreConnectAppStatus,
+  AppStoreConnectHealth,
   AppStoreConnectAppsResult,
 } from "../../../../shared/appStoreConnectOverview";
 import { BRAND } from "../../../../shared/brand";
+import { addSentryBreadcrumb } from "../../../../shared/sentry/capture";
 import { relativeWhen } from "../../../lib/format";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { showToast } from "../../app/toast/toastStore";
 import { useGoTo } from "../../onboarding/spotlight/useGoTo";
 import { settingsErrorMessage } from "../useSettingsAction";
-import { IntegrationCard, IntegrationSection } from "./IntegrationChrome";
+import { Banner } from "../../ui/notice";
+import { IntegrationCard, IntegrationColumns, IntegrationSection } from "./IntegrationChrome";
 import "./appStoreConnectHome.css";
 
 /**
@@ -58,7 +61,16 @@ const overviewMemory = new Map<string, Overview>();
 
 const EMPTY: Overview = { apps: null, appsError: null, loadingApps: true, statuses: {}, activity: [] };
 
-function useAppStoreConnectOverview(teamId: string | null, enabled: boolean) {
+/** At most this many app cards ask at once; the brain runs three Apple reads at a time. */
+const STATUS_REQUESTS_AT_ONCE = 4;
+
+function loadError(error: unknown): string {
+  // An older computer has no App Store Connect home yet.
+  if ((error as { code?: unknown } | null)?.code === "unsupported_action") return `Update ${BRAND.NAME} on that computer to see your apps here.`;
+  return settingsErrorMessage(error);
+}
+
+function useAppStoreConnectOverview(teamId: string | null) {
   const api = window.ade.appStoreConnect;
   const key = teamId ?? "default";
   const [overview, setOverview] = useState<Overview>(() => overviewMemory.get(key) ?? EMPTY);
@@ -73,18 +85,19 @@ function useAppStoreConnectOverview(teamId: string | null, enabled: boolean) {
   }, [key]);
 
   const load = useCallback(async (fresh: boolean) => {
-    if (!api?.listApps || !enabled) return;
+    if (!api?.listApps) return;
     const gen = ++generation.current;
+    const team = teamId ? { teamId } : {};
     update((prev) => ({ ...prev, loadingApps: true, appsError: null }));
-    void api.activity?.().then(
+    void api.activity?.(team).then(
       (result) => { if (gen === generation.current) update((prev) => ({ ...prev, activity: result.entries })); },
-      () => undefined,
+      (error: unknown) => addSentryBreadcrumb("app_store_connect", "activity read failed", { message: settingsErrorMessage(error) }, "warning"),
     );
     let apps: AppStoreConnectAppsResult;
     try {
-      apps = await api.listApps({ ...(teamId ? { teamId } : {}), ...(fresh ? { fresh: true } : {}) });
+      apps = await api.listApps({ ...team, ...(fresh ? { fresh: true } : {}) });
     } catch (error) {
-      if (gen === generation.current) update((prev) => ({ ...prev, loadingApps: false, appsError: settingsErrorMessage(error) }));
+      if (gen === generation.current) update((prev) => ({ ...prev, loadingApps: false, appsError: loadError(error) }));
       return;
     }
     if (gen !== generation.current) return;
@@ -95,25 +108,31 @@ function useAppStoreConnectOverview(teamId: string | null, enabled: boolean) {
       // Keep each card's last answer on screen while its fresh one loads.
       statuses: Object.fromEntries(apps.apps.map((app) => [app.id, prev.statuses[app.id]?.state === "ok" ? prev.statuses[app.id]! : { state: "loading" as const }])),
     }));
-    for (const app of apps.apps) {
-      if (!api.appStatus) break;
-      void api.appStatus({ appId: app.id, ...(teamId ? { teamId } : {}), ...(fresh ? { fresh: true } : {}) }).then(
-        (status) => {
-          if (gen === generation.current) update((prev) => ({ ...prev, statuses: { ...prev.statuses, [app.id]: { state: "ok", status } } }));
-        },
-        (error) => {
+    const appStatus = api.appStatus;
+    if (!appStatus) return;
+    // A few at a time, so no card waits out its whole budget in the brain's queue.
+    const queue = [...apps.apps];
+    const worker = async () => {
+      for (let app = queue.shift(); app && gen === generation.current; app = queue.shift()) {
+        const appId = app.id;
+        try {
+          const status = await appStatus({ appId, ...team, ...(fresh ? { fresh: true } : {}) });
+          if (gen === generation.current) update((prev) => ({ ...prev, statuses: { ...prev.statuses, [appId]: { state: "ok", status } } }));
+        } catch (error) {
           if (gen !== generation.current) return;
           update((prev) => ({
             ...prev,
             statuses: {
               ...prev.statuses,
-              [app.id]: prev.statuses[app.id]?.state === "ok" ? prev.statuses[app.id]! : { state: "error", message: settingsErrorMessage(error) },
+              // A failed refresh keeps the last answer; its "Checked …" time says how old it is.
+              [appId]: prev.statuses[appId]?.state === "ok" ? prev.statuses[appId]! : { state: "error", message: loadError(error) },
             },
           }));
-        },
-      );
-    }
-  }, [api, enabled, teamId, update]);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(STATUS_REQUESTS_AT_ONCE, queue.length) }, worker));
+  }, [api, teamId, update]);
 
   useEffect(() => {
     setOverview(overviewMemory.get(key) ?? EMPTY);
@@ -135,7 +154,7 @@ function titleCase(raw: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-export function appStoreStateLabel(state: string | null): { label: string; tone: Tone } {
+function appStoreStateLabel(state: string | null): { label: string; tone: Tone } {
   switch (state) {
     case "READY_FOR_DISTRIBUTION":
     case "READY_FOR_SALE":
@@ -173,7 +192,7 @@ export function appStoreStateLabel(state: string | null): { label: string; tone:
   }
 }
 
-export function testflightStateLabel(state: string | null): { label: string; tone: Tone } {
+function testflightStateLabel(state: string | null): { label: string; tone: Tone } {
   switch (state) {
     case "IN_BETA_TESTING":
       return { label: "Testing", tone: "ok" };
@@ -239,9 +258,10 @@ function monogramHue(name: string): number {
 }
 
 function AppIcon({ app, iconUrl }: { app: AppStoreConnectApp; iconUrl: string | null }) {
-  const [broken, setBroken] = useState(false);
-  if (iconUrl && !broken) {
-    return <img className="ade-asch-icon" src={iconUrl} alt="" draggable={false} loading="lazy" onError={() => setBroken(true)} />;
+  // The URL that failed, so a refresh that brings a new icon shows it.
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  if (iconUrl && iconUrl !== brokenUrl) {
+    return <img className="ade-asch-icon" src={iconUrl} alt="" draggable={false} loading="lazy" onError={() => setBrokenUrl(iconUrl)} />;
   }
   const hue = monogramHue(app.name);
   const letter = app.name.replace(/[^\p{L}\p{N}]/gu, "").charAt(0).toUpperCase() || "?";
@@ -267,12 +287,46 @@ function StateRow({ icon, label, value, detail, tone }: { icon: ReactNode; label
   );
 }
 
+/** App Store, TestFlight and the latest build, each in Apple's state in plain words. */
+function AppStates({ status }: { status: AppStoreConnectAppStatus }) {
+  const appStore = appStoreStateLabel(status.appStore?.state ?? null);
+  const testflight = testflightStateLabel(status.testflight?.state ?? null);
+  const build = status.latestBuild ? buildStateLabel(status.latestBuild) : null;
+  return (
+    <div className="ade-asch-states">
+      <StateRow
+        icon={<Storefront size={13} />}
+        label="App Store"
+        detail={status.appStore?.version ?? undefined}
+        value={appStore.label}
+        tone={appStore.tone}
+      />
+      <StateRow
+        icon={<TestTube size={13} />}
+        label="TestFlight"
+        detail={status.testflight && status.latestBuild ? versionText(status.latestBuild.version, status.latestBuild.buildNumber) : undefined}
+        value={testflight.label}
+        tone={testflight.tone}
+      />
+      <StateRow
+        icon={<Package size={13} />}
+        label="Latest build"
+        detail={status.latestBuild?.uploadedAt ? relativeWhen(status.latestBuild.uploadedAt) : undefined}
+        value={build?.label ?? "None yet"}
+        tone={build?.tone ?? "neutral"}
+      />
+    </div>
+  );
+}
+
+/** A shimmering placeholder line while Apple answers. */
+function Skeleton({ width, height }: { width: number | string; height?: number }) {
+  return <span className="ade-asch-skeleton" style={{ width, height }} />;
+}
+
 function AppCard({ app, load }: { app: AppStoreConnectApp; load: AppLoad | undefined }) {
   const status = load?.state === "ok" ? load.status : null;
   const health = status ? healthLabel(status) : null;
-  const appStore = status ? appStoreStateLabel(status.appStore?.state ?? null) : null;
-  const testflight = status ? testflightStateLabel(status.testflight?.state ?? null) : null;
-  const build = status?.latestBuild ? buildStateLabel(status.latestBuild) : null;
   const ascLink = status?.links.appStoreConnect ?? `https://appstoreconnect.apple.com/apps/${app.id}`;
   return (
     <article className="ade-asch-app" data-health={status?.health ?? undefined} aria-busy={!status && load?.state !== "error"}>
@@ -286,29 +340,7 @@ function AppCard({ app, load }: { app: AppStoreConnectApp; load: AppLoad | undef
       </header>
 
       {status ? (
-        <div className="ade-asch-states">
-          <StateRow
-            icon={<Storefront size={13} />}
-            label="App Store"
-            detail={status.appStore?.version ?? undefined}
-            value={appStore!.label}
-            tone={appStore!.tone}
-          />
-          <StateRow
-            icon={<TestTube size={13} />}
-            label="TestFlight"
-            detail={status.testflight && status.latestBuild ? versionText(status.latestBuild.version, status.latestBuild.buildNumber) : undefined}
-            value={testflight!.label}
-            tone={testflight!.tone}
-          />
-          <StateRow
-            icon={<Package size={13} />}
-            label="Latest build"
-            detail={status.latestBuild?.uploadedAt ? relativeWhen(status.latestBuild.uploadedAt) : undefined}
-            value={build?.label ?? "None yet"}
-            tone={build?.tone ?? "neutral"}
-          />
-        </div>
+        <AppStates status={status} />
       ) : load?.state === "error" ? (
         <p className="ade-asch-app-error">
           <WarningCircle size={13} weight="fill" aria-hidden />
@@ -318,8 +350,8 @@ function AppCard({ app, load }: { app: AppStoreConnectApp; load: AppLoad | undef
         <div className="ade-asch-states" aria-hidden>
           {[0, 1, 2].map((i) => (
             <div key={i} className="ade-asch-state">
-              <span className="ade-asch-skeleton" style={{ width: 84 }} />
-              <span className="ade-asch-skeleton" style={{ width: 120 + i * 14 }} />
+              <Skeleton width={84} />
+              <Skeleton width={120 + i * 14} />
             </div>
           ))}
         </div>
@@ -334,7 +366,7 @@ function AppCard({ app, load }: { app: AppStoreConnectApp; load: AppLoad | undef
           </span>
         </div>
       ) : !status && load?.state !== "error" ? (
-        <div className="ade-asch-next" aria-hidden><span className="ade-asch-skeleton" style={{ width: "70%" }} /></div>
+        <div className="ade-asch-next" aria-hidden><Skeleton width="70%" /></div>
       ) : null}
 
       <footer className="ade-asch-app-links">
@@ -435,7 +467,7 @@ function ActivityCard({ rows, loading }: { rows: ActivityRow[]; loading: boolean
         </ol>
       ) : loading ? (
         <div className="ade-asch-activity" aria-hidden>
-          {[0, 1, 2].map((i) => <span key={i} className="ade-asch-skeleton" style={{ height: 30, width: "100%" }} />)}
+          {[0, 1, 2].map((i) => <Skeleton key={i} width="100%" height={30} />)}
         </div>
       ) : (
         <p className="ade-asch-empty">Nothing yet. When an agent uploads a build or submits a release, it shows up here.</p>
@@ -456,7 +488,7 @@ function NextStepsCard({ apps, statuses }: { apps: AppStoreConnectApp[]; statuse
     });
     const rejected = apps.find((app) => {
       const load = statuses[app.id];
-      return load?.state === "ok" && (load.status.health === "red" || /REJECTED/.test(load.status.appStore?.state ?? ""));
+      return load?.state === "ok" && (load.status.health === "red" || appStoreStateLabel(load.status.appStore?.state ?? null).tone === "crit");
     });
     const list = [`Ship an update of ${first} to TestFlight`];
     if (rejected) list.push(`Find out why ${rejected.name} was rejected and fix it`);
@@ -497,8 +529,10 @@ function NextStepsCard({ apps, statuses }: { apps: AppStoreConnectApp[]; statuse
 
 // ── The home ──
 
+const HEALTH_RANK: Record<AppStoreConnectHealth, number> = { red: 0, yellow: 1, green: 2, unknown: 3 };
+
 export function AppStoreConnectHome({ teamId, teamName }: { teamId: string | null; teamName: string | null }) {
-  const { overview, refresh, supported } = useAppStoreConnectOverview(teamId, true);
+  const { overview, refresh, supported } = useAppStoreConnectOverview(teamId);
   if (!supported) return null;
   const apps = overview.apps?.apps ?? [];
   const showSkeleton = overview.loadingApps && !overview.apps;
@@ -509,8 +543,7 @@ export function AppStoreConnectHome({ teamId, teamName }: { teamId: string | nul
     const load = overview.statuses[app.id];
     return load?.state === "ok" ? load.status.health : "unknown";
   };
-  const RANK: Record<string, number> = { red: 0, yellow: 1, green: 2, unknown: 3 };
-  const shown = statusesLoading ? apps : [...apps].sort((a, b) => RANK[healthOf(a)]! - RANK[healthOf(b)]!);
+  const shown = statusesLoading ? apps : [...apps].sort((a, b) => HEALTH_RANK[healthOf(a)] - HEALTH_RANK[healthOf(b)]);
   const needsAttention = apps.filter((app) => healthOf(app) === "red").length;
   return (
     <>
@@ -525,24 +558,26 @@ export function AppStoreConnectHome({ teamId, teamName }: { teamId: string | nul
             className="ade-modern-btn"
             data-size="sm"
             data-variant="ghost"
-            disabled={overview.loadingApps}
+            disabled={overview.loadingApps || statusesLoading}
             onClick={refresh}
             title="Ask Apple again"
           >
-            <ArrowsClockwise size={12} className={overview.loadingApps ? "motion-safe:animate-spin" : undefined} />
-            {overview.loadingApps ? "Refreshing…" : "Refresh"}
+            <ArrowsClockwise size={12} className={overview.loadingApps || statusesLoading ? "motion-safe:animate-spin" : undefined} />
+            {overview.loadingApps || statusesLoading ? "Refreshing…" : "Refresh"}
           </button>
         )}
       >
         {overview.appsError && !overview.apps ? (
-          <div className="ade-asch-error" role="alert">
-            <WarningCircle size={16} weight="fill" aria-hidden />
-            <div>
-              <b>Couldn't load your apps</b>
-              <span>{overview.appsError}</span>
-            </div>
-            <button type="button" className="ade-modern-btn" data-size="sm" onClick={refresh}>Try again</button>
-          </div>
+          <Banner
+            layout="inline"
+            model={{
+              id: "appstore-apps-error",
+              tone: "error",
+              title: "Couldn't load your apps",
+              detail: overview.appsError,
+              actions: [{ label: "Try again", onClick: refresh }],
+            }}
+          />
         ) : showSkeleton ? (
           <div className="ade-asch-grid" aria-busy="true" aria-label="Loading your apps">
             {[0, 1, 2].map((i) => (
@@ -550,12 +585,12 @@ export function AppStoreConnectHome({ teamId, teamName }: { teamId: string | nul
                 <div className="ade-asch-app-head">
                   <span className="ade-asch-icon ade-asch-skeleton" />
                   <div className="ade-asch-app-id">
-                    <span className="ade-asch-skeleton" style={{ width: 140, height: 14 }} />
-                    <span className="ade-asch-skeleton" style={{ width: 110 }} />
+                    <Skeleton width={140} height={14} />
+                    <Skeleton width={110} />
                   </div>
                 </div>
                 <div className="ade-asch-states">
-                  {[0, 1, 2].map((j) => <span key={j} className="ade-asch-skeleton" style={{ width: "100%", height: 14 }} />)}
+                  {[0, 1, 2].map((j) => <Skeleton key={j} width="100%" height={14} />)}
                 </div>
               </div>
             ))}
@@ -572,14 +607,17 @@ export function AppStoreConnectHome({ teamId, teamName }: { teamId: string | nul
           </div>
         )}
         {overview.appsError && overview.apps ? (
-          <p className="ade-asch-stale">Showing the last answer. Refresh failed: {overview.appsError}</p>
+          <Banner
+            layout="inline"
+            model={{ id: "appstore-apps-stale", tone: "neutral", title: "Showing the last answer", detail: `Refresh failed: ${overview.appsError}` }}
+          />
         ) : null}
       </IntegrationSection>
 
-      <div className="ade-ig-body">
+      <IntegrationColumns>
         <ActivityCard rows={rows} loading={(overview.loadingApps && !overview.apps) || (statusesLoading && rows.length === 0)} />
         <NextStepsCard apps={apps} statuses={overview.statuses} />
-      </div>
+      </IntegrationColumns>
     </>
   );
 }
