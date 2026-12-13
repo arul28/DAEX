@@ -54,8 +54,8 @@ export function ChatComposerShell({
     >
       {effortFrame ? <div aria-hidden className="ade-composer-effort-frame" /> : null}
       <div data-chat-composer-sheen="" className="pointer-events-none absolute inset-0 overflow-hidden rounded-[var(--chat-radius-shell)]">
-        <div className="absolute left-6 top-0 h-24 w-32 rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.05)_0%,transparent_72%)] opacity-50 blur-2xl" />
-        <div className="absolute bottom-[-3rem] right-[-2rem] h-24 w-36 rounded-full bg-[radial-gradient(circle,var(--chat-liquid-sheen)_0%,transparent_70%)] opacity-50 blur-3xl" />
+        <div className="absolute left-2 -top-4 h-32 w-48 rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.045)_0%,transparent_70%)] opacity-50" />
+        <div className="absolute bottom-[-4rem] right-[-3rem] h-36 w-52 rounded-full bg-[radial-gradient(circle,var(--chat-liquid-sheen)_0%,transparent_68%)] opacity-45" />
       </div>
       {voiceBar ? <div className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{voiceBar}</div> : null}
       {pendingBanner ? <div className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{pendingBanner}</div> : null}

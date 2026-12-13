@@ -684,6 +684,30 @@ describe("multi-project RPC server", () => {
     }
   });
 
+  it("never registers a folder the CLI only looked up (requireRegistered), and still answers added projects and their lanes", async () => {
+    const { root, projectRoot, registry } = createRegistry();
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry });
+    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } } });
+    const lookup = (rootPath: string) => handler({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "projects.add",
+      params: { rootPath, catalogVisibility: "system", registrationSource: "runtime-auto", withoutIcon: true, requireRegistered: true },
+    });
+    const stray = path.join(root, "random-folder");
+    fs.mkdirSync(stray);
+    await expect(lookup(stray)).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest, data: { code: "project_not_registered" } });
+    expect(registry.list()).toEqual([]);
+
+    // Added by a person: the lookup answers it, and a lane folder under it folds into it.
+    fs.mkdirSync(path.join(projectRoot, ".ade", "worktrees", "lane-a"), { recursive: true });
+    const added = registry.add(projectRoot, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    await expect(lookup(projectRoot)).resolves.toMatchObject({ projectId: added.projectId });
+    await expect(lookup(path.join(projectRoot, ".ade", "worktrees", "lane-a"))).resolves.toMatchObject({ projectId: added.projectId });
+    expect(registry.list()).toHaveLength(1);
+    expect(registry.list()[0]?.catalogVisibility).toBe("recent");
+  });
+
   it("routes a scout's own commands to the bots scope that is up, and no one else's", async () => {
     // A scout's chat carries the bots scope's folder as its project root. That
     // folder must never become a project, and its id must not open the scope

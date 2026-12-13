@@ -1079,6 +1079,12 @@ export type SyncFeatureFlags = {
    */
   prsStackLayeredBypass?: true;
   /**
+   * The host honors `roster_subscribe.focusProjectId` and same-socket in-place
+   * `sinceSeq` focus updates so clients only send focus switches to hosts that
+   * support them without risking an accidental full snapshot.
+   */
+  rosterFocusV1?: true;
+  /**
    * The host serves `macDesktop.takeControl` and its siblings, so the hosted
    * web client may take the lane's input lease over the sync socket. Advertised
    * only when the control commands are registered, exactly like
@@ -1345,6 +1351,8 @@ export type SyncMobileProjectSummary = {
    */
   repoOwner?: string | null;
   repoName?: string | null;
+  /** Host-derived account scope for other hosted Git origins. */
+  repoScopeKey?: string;
   defaultBaseRef: string | null;
   lastOpenedAt: string | null;
   iconDataUrl?: string | null;
@@ -1651,6 +1659,13 @@ export type SyncRosterProjectPatch = {
 export type SyncRosterSubscribePayload = {
   /** Last seq the client holds; lets the host send a delta instead of a snapshot. */
   sinceSeq?: number | null;
+  /**
+   * Optional project id the client is currently viewing. While set, steady-state
+   * `roster_delta` updates are scoped to this project while other projects'
+   * baselines stay untouched; clearing it via `roster_subscribe { sinceSeq, focusProjectId: null }`
+   * catches up every other project in one delta. Older hosts ignore this field.
+   */
+  focusProjectId?: string | null;
 };
 
 export type SyncRosterUnsubscribePayload = Record<string, never>;
@@ -2305,7 +2320,7 @@ export type SyncFileRequest =
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
   | { action: "readFile"; args: { workspaceId: string; path: string } }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number } }
-  | { action: "readHarnessArtifact"; args: { path: string } }
+  | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
   | { action: "writeText"; args: { workspaceId: string; path: string; text: string } }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
@@ -3837,6 +3852,7 @@ export type SyncRemoteCommandAction =
   | "apple.input"
   | "apple.invoke"
   | "apple.setPlanPreference"
+  | "apple.clearSpendConsent"
   | "apple.deviceList"
   | "apple.deviceCreate"
   | "apple.deviceAttach"

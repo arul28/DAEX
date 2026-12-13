@@ -653,6 +653,7 @@ export async function probeTerminalPath(args: {
 export const FilesPanelBesideChatContext = createContext(true);
 
 export function useWorkspacePathOpener(args: {
+  sessionId?: string | null;
   /**
    * The chat's lane. The router's `location.state.laneId` is folded in here
    * rather than at one call site, so the pane-level and list-level providers
@@ -670,7 +671,7 @@ export function useWorkspacePathOpener(args: {
   runtimePin?: OpenProjectBinding | null;
   onOpened?: (openFilePath: string, laneId: string | null) => void;
 }): ChatWorkspacePathContextValue {
-  const { laneId: laneIdArg, navigate, onOpened, runtimePin = null } = args;
+  const { laneId: laneIdArg, sessionId, navigate, onOpened, runtimePin = null } = args;
   const location = useLocation();
   const routeState = location.state as { laneId?: unknown } | null;
   const laneId = laneIdArg
@@ -717,6 +718,8 @@ export function useWorkspacePathOpener(args: {
       && isLikelyHarnessArtifactPath(trimmedRawPath)
     ) {
       openHarnessArtifactPreview({
+        sessionId,
+        workspaceId: laneId,
         path: rawPath,
         pin,
         line: typeof path === "string" ? undefined : path.startLine,
@@ -743,6 +746,8 @@ export function useWorkspacePathOpener(args: {
     if (!target) {
       if (isLikelyHarnessArtifactPath(rawPath)) {
         openHarnessArtifactPreview({
+          sessionId,
+          workspaceId: laneId,
           path: rawPath,
           pin,
           line: typeof path === "string" ? undefined : path.startLine,
@@ -845,7 +850,7 @@ export function useWorkspacePathOpener(args: {
       },
     });
     onOpened?.(resolvedPath, target.laneId);
-  }, [inWorkSurface, laneId, navigate, onOpened, runsOnTab]);
+  }, [inWorkSurface, laneId, sessionId, navigate, onOpened, runsOnTab]);
 
   const formatWorkspaceDisplayPath = React.useCallback((path: string): string => (
     resolveFilesNavigationTarget({ path, workspaces, fallbackLaneId: laneId })?.openFilePath ?? path

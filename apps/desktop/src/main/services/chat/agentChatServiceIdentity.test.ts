@@ -1961,8 +1961,13 @@ describe("createAgentChatService", () => {
      */
     it("stages the CTO's memory on the headless turn path by the same rule", async () => {
       const send = mockClaudeCtoSdk();
+      const events: AgentChatEventEnvelope[] = [];
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
-      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const { service } = createService({
+        ctoStateService,
+        ctoMemoryService,
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
       const session = await service.createSession({
         laneId: "lane-1",
         provider: "claude",
@@ -1973,7 +1978,10 @@ describe("createAgentChatService", () => {
       // Turn one goes through the interactive path and stages everything.
       send.mockClear();
       await service.sendMessage({ sessionId: session.id, text: "What is on fire?" });
-      await vi.waitFor(() => { expect(send).toHaveBeenCalled(); });
+      await vi.waitFor(() => {
+        expect(send).toHaveBeenCalled();
+        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
+      });
       expect(String(send.mock.calls.at(-1)?.[0] ?? "")).toContain("CTO Runtime Identity");
 
       // Turn two is headless, on the same intact thread, after a note changed.

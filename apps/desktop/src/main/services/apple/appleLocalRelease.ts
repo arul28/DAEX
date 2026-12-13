@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
   APP_STORE_CONNECT_OFF_HERE,
@@ -561,40 +564,36 @@ export function parseApplicationBuildSettings(stdout: string, preferredScheme?: 
  * owning repository root (so a lane worktree under `<repo>/.ade/worktrees/<id>`
  * inherits the project's bound team!).
  */
-export function resolveProjectKeysForRoot(root: string): string[] {
+export async function resolveProjectKeysForRoot(root: string): Promise<string[]> {
   const keys = new Set<string>();
   const normalizedRoot = path.resolve(root).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  try {
-    const origin = execFileSync("git", ["remote", "get-url", "origin"], {
+  const [originResult, commonDirResult] = await Promise.all([
+    execFileAsync("git", ["remote", "get-url", "origin"], {
       cwd: root,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
       windowsHide: true,
-    }).trim();
+    }).catch(() => null),
+    execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 2_000,
+      windowsHide: true,
+    }).catch(() => null),
+  ]);
+  const origin = originResult?.stdout.trim();
+  if (origin) {
     const repoKey = accountRepoScopeKey(origin)?.toLowerCase();
     if (repoKey) keys.add(repoKey);
-  } catch {
-    // Not a git repo or no origin remote.
   }
   // If inside a git worktree, also include the owning primary repo root's local key.
-  try {
-    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 2_000,
-      windowsHide: true,
-    }).trim();
-    if (commonDir) {
-      const resolvedCommon = path.resolve(root, commonDir);
-      if (path.basename(resolvedCommon) === ".git") {
-        const ownerRoot = path.dirname(resolvedCommon).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-        if (ownerRoot) keys.add(`local:${ownerRoot}`);
-      }
+  const commonDir = commonDirResult?.stdout.trim();
+  if (commonDir) {
+    const resolvedCommon = path.resolve(root, commonDir);
+    if (path.basename(resolvedCommon) === ".git") {
+      const ownerRoot = path.dirname(resolvedCommon).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      if (ownerRoot) keys.add(`local:${ownerRoot}`);
     }
-  } catch {
-    // Ignore when not a git repo.
   }
   // Fallback for worktrees without git metadata: `<owner>/.ade/worktrees/<lane>` -> `local:<owner>`.
   const adeWorktreeMatch = /^(.+)\/\.ade\/worktrees\/[^/]+$/i.exec(normalizedRoot);
@@ -972,7 +971,7 @@ async function runAppleLocalReleaseSerialized(
     }
   }
 
-  const projectKeys = resolveProjectKeysForRoot(root);
+  const projectKeys = await resolveProjectKeysForRoot(root);
 
   // `--dry-run` is a preflight checklist: each problem becomes a failed check
   // and the run goes on to check the rest, instead of stopping at the first.

@@ -99,6 +99,7 @@ to your lane.
 ```bash
 daex app-control observe --map --text        # screenshot + numbered element map + handles
 daex app-control observe --no-dom --text     # screenshot only
+daex app-control snapshot --text             # readable element outline in --text mode
 ```
 
 An observation gives you a screenshot and numbered elements with handles
@@ -106,6 +107,26 @@ An observation gives you a screenshot and numbered elements with handles
 newest 3 per session, so observe again when a handle is refused as expired.
 **Act by handle or by label, not by coordinates.** A point is a guess that the
 layout did not move.
+
+In `--text` mode, `observe` prints summary key/value rows and truncates nested
+objects (`dom`, `diagnostics`). To inspect the element outline in text mode,
+run `daex app-control snapshot --text` (acting commands like `click` and `fill`
+also print the top 12 elements under `--text`). For full handles and fields,
+omit `--text` on `observe` (or read the saved `obs-….json` alongside
+`filePath`): interactive elements live at `dom.elements` (total in
+`dom.elementCount`), each with `index`, `handle`, `tagName`, `role`, `label`,
+`text`, `value`, `placeholder`, `selector`, `testId`, `href`, `disabled`,
+`frame`, and `center`:
+
+```bash
+# POSIX shells (macOS / Linux / Git Bash)
+daex app-control observe --map | node -e 'const o = JSON.parse(require("fs").readFileSync(0, "utf8")); for (const e of o.dom?.elements ?? []) console.log(e.handle, e.role ?? e.tagName, JSON.stringify(e.label ?? e.text ?? ""), e.selector);'
+```
+
+```powershell
+# Windows PowerShell
+(daex app-control observe --map | ConvertFrom-Json).dom.elements | Select-Object handle, role, tagName, label, selector
+```
 
 Observations also carry console output, failed network requests and the
 in-flight request count. That is usually the fastest way to see why a click

@@ -57,7 +57,7 @@ struct SettingsIntegrationsPage: View {
   private var hasProject: Bool { syncService.activeProjectId != nil }
 
   private var availableAnchors: Set<String> {
-    connected ? ["mcp", "github", "linear", "jira", "appstore"] : ["mcp", "github"]
+    connected ? ["mcp", "github", "linear", "jira", "appstore"] : ["mcp", "github", "appstore"]
   }
 
   private var activeScrollAnchor: String? {
@@ -85,6 +85,10 @@ struct SettingsIntegrationsPage: View {
     ) {
       SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
+      SettingsAppStoreConnectCard(syncService: syncService)
+        // Tear down team status, pending confirmations and key material together.
+        .id(connected ? syncService.activeHostProfile?.machineIdentity ?? syncService.machineDisplayName : "offline")
+        .id("appstore")
       githubSection.id("github")
       if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
@@ -98,7 +102,6 @@ struct SettingsIntegrationsPage: View {
         }
         linearSection.id("linear")
         jiraSection.id("jira")
-        SettingsAppStoreConnectCard(syncService: syncService).id("appstore")
         webhooksSection
       }
     }
@@ -156,10 +159,18 @@ struct SettingsIntegrationsPage: View {
     }
     switch appFilter {
     case .popular: return ComposioCuratedAppEntry.curated.filter { $0.popular }
+    case .apple: return []
     case .all: return ComposioCuratedAppEntry.curated
     case .connected: return connectedApps
     case .category(let category): return ComposioCuratedAppEntry.curated.filter { $0.category == category }
     }
+  }
+
+  private var showAppStoreConnect: Bool {
+    if !searchNeedle.isEmpty {
+      return "apple apps app store connect appstore asc testflight signing".contains(searchNeedle)
+    }
+    return appFilter == .popular || appFilter == .all || appFilter == .apple
   }
 
   private var composioAppsSection: some View {
@@ -181,17 +192,30 @@ struct SettingsIntegrationsPage: View {
           Task { await composioStore.load(sync: true) }
         }
       }
-      if apps.isEmpty {
-        if composioStore.loading {
-          ADELoadingStateView(title: "Loading apps…").adeKitCard(padding: nil)
-        } else if composioStore.errorMessage == nil {
-          emptyApps
+      if showAppStoreConnect {
+        Button { localRequestedAnchor = "appstore" } label: {
+          SettingsIconRow(
+            title: "App Store Connect",
+            hint: connected ? "TestFlight, releases and signing" : "Connect your computer to continue",
+            symbol: "applelogo",
+            tint: .blue
+          ) { ADESettingsChevron() }
+          .contentShape(Rectangle())
         }
-      } else {
+        .buttonStyle(.plain)
+        .adeKitCard(padding: nil)
+      }
+      if !apps.isEmpty {
         SettingsLazyRows(items: apps, id: \.id) { app in
           ConnectAppRow(app: app, connectedCount: composioStore.activeCount(for: app.slug)) {
             SettingsComposioAppDetailPage(app: app, store: composioStore)
           }
+        }
+      } else if !showAppStoreConnect {
+        if composioStore.loading {
+          ADELoadingStateView(title: "Loading apps…").adeKitCard(padding: nil)
+        } else if composioStore.errorMessage == nil {
+          emptyApps
         }
       }
     }
@@ -741,15 +765,16 @@ struct SettingsIntegrationsPage: View {
 
 /// What the Connect apps list shows.
 private enum ConnectAppsFilter: Hashable {
-  case popular, all, connected
+  case popular, all, connected, apple
   case category(ComposioAppCategory)
 
   /// `connected` has its own button, beside the title.
-  static let tabs: [ConnectAppsFilter] = [.popular, .all] + ComposioAppCategory.allCases.map { .category($0) }
+  static let tabs: [ConnectAppsFilter] = [.popular, .apple, .all] + ComposioAppCategory.allCases.map { .category($0) }
 
   var label: String {
     switch self {
     case .popular: return "Popular"
+    case .apple: return "Apple apps"
     case .all: return "All"
     case .connected: return "Connected"
     case .category(let category): return category.label
@@ -1739,37 +1764,66 @@ struct SettingsAppStoreConnectCard: View {
   @Environment(\.openURL) private var openURL
 
   private var machine: String { syncService.machineDisplayName }
+  private var connected: Bool { previewStatus != nil || syncService.connectionState == .connected }
   private var supported: Bool { previewStatus != nil || syncService.supportsRemoteAction("appStoreConnect.getStatus") }
+  private var disconnectTitle: String { (appStoreStatus?.teams?.count ?? 0) > 1 ? "Disconnect all teams" : "Disconnect" }
+
+  private func projectTeam(_ status: SettingsAppStoreConnectStatus) -> SettingsAppStoreConnectStatus.Team? {
+    guard let project = syncService.activeProject, let teams = status.teams else { return nil }
+    let repo = project.repoScopeKey ?? AccountProjectIdentity(folder: project)?.repoKey
+    var keys = [repo].compactMap { $0 }
+    if let repo, let account = AccountProjectStore.shared.liveProjects.first(where: { $0.repoKey == repo || $0.aliases.contains(repo) }) {
+      keys += [account.repoKey] + account.aliases
+    }
+    func normalize(_ key: String) -> String {
+      key.lowercased().replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+    if let root = syncService.activeProjectRootPath { keys.append("local:\(root)") }
+    for key in keys {
+      if let teamId = status.projectTeams?.first(where: { normalize($0.key) == normalize(key) })?.value {
+        return teams.first { $0.id == teamId }
+      }
+    }
+    // Older hosts can omit the repository identity. A different project
+    // binding may exist, so never claim the default as a confirmed match.
+    return repo == nil ? nil : teams.first(where: \.isDefault)
+  }
 
   var body: some View {
     SettingsIntegrationCard(
       name: "App Store Connect",
       tagline: "TestFlight, App Store releases, and signing.",
-      status: supported ? appStore : nil
+      status: connected && supported ? appStore : nil
     ) {
       ADESettingsIconTile(symbol: "applelogo", tint: .blue, size: 36)
     } rows: {
-      if !supported {
+      if !connected {
+        SettingsInlineNotice(message: "Connect your computer to continue")
+      } else if !supported {
         SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
       } else if appStore == .couldNotCheck {
         SettingsInlineNotice(message: "Couldn't check App Store Connect on \(machine).", actionTitle: "Retry", action: {
           appStore = .checking
           Task { await loadAppStore() }
         })
-      }
-      if let status = appStoreStatus, status.connected {
+      } else if let status = appStoreStatus, status.connected {
         let primaryTitle = trimmedNonEmpty(status.teamName)
           ?? trimmedNonEmpty(status.keyName)
           ?? "Key \(status.keyId ?? "")"
         let teams = status.teams ?? []
         if teams.count > 1 {
+          if let project = syncService.activeProject {
+            let hint = projectTeam(status).map { "Uses \($0.teamName ?? $0.keyName ?? $0.keyId)" }
+              ?? "Check the project’s team on your computer."
+            SettingsIconRow(project.displayName, hint: hint, symbol: "folder", tint: .blue)
+          }
           ForEach(teams) { team in
             let title = trimmedNonEmpty(team.teamName)
               ?? trimmedNonEmpty(team.keyName)
               ?? "Key \(team.keyId)"
             if team.isDefault {
               SettingsIconRow(
-                title: "\(title) · Default",
+                title: "\(title) · Account default",
                 hint: appStoreKeyHint(status),
                 symbol: "key",
                 tint: .green
@@ -1814,8 +1868,8 @@ struct SettingsAppStoreConnectCard: View {
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy || appStoreFormOpen)
         }
-        SettingsIconRow(title: "Disconnect", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
-          Button("Disconnect", role: .destructive) { confirmAppStoreDisconnect = true }
+        SettingsIconRow(title: "Account access", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
+          Button(disconnectTitle, role: .destructive) { confirmAppStoreDisconnect = true }
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy)
         }
@@ -1842,13 +1896,14 @@ struct SettingsAppStoreConnectCard: View {
         SettingsInlineNotice(message: appStoreMessage)
       }
     }
-    .confirmationDialog("Remove the App Store Connect key?", isPresented: $confirmAppStoreDisconnect, titleVisibility: .visible) {
-      Button("Disconnect", role: .destructive) { Task { await disconnectAppStore() } }
+    .confirmationDialog("\(disconnectTitle) from App Store Connect?", isPresented: $confirmAppStoreDisconnect, titleVisibility: .visible) {
+      Button(disconnectTitle, role: .destructive) { Task { await disconnectAppStore() } }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Every computer and cloud build loses it.")
+      Text("Every computer and cloud build will lose access.")
     }
-    .task {
+    .task(id: connected) {
+      guard connected else { resetAppStoreForm(); return }
       if let previewStatus { applyAppStore(previewStatus) } else { await loadAppStore() }
     }
   }
@@ -1869,46 +1924,46 @@ struct SettingsAppStoreConnectCard: View {
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 8) {
         Button(appStoreFileName ?? "Choose .p8 file") { appStoreImporting = true }
-          .buttonStyle(ADEKitButtonStyle())
+          .buttonStyle(ADEKitButtonStyle(adaptive: true))
         Button("Get a key") {
           if let url = URL(string: "https://appstoreconnect.apple.com/access/integrations/api") { openURL(url) }
         }
-        .buttonStyle(ADEKitButtonStyle())
+        .buttonStyle(ADEKitButtonStyle(adaptive: true))
       }
       VStack(alignment: .leading, spacing: 4) {
         Text("Key ID")
-          .font(.system(size: 12, weight: .medium))
+          .font(.subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
         TextField("9A8B7C6D5E", text: $appStoreKeyId)
           .textInputAutocapitalization(.characters)
           .autocorrectionDisabled()
-          .font(.system(size: 14, design: .monospaced))
+          .font(.system(.body, design: .monospaced))
           .padding(.horizontal, 10)
-          .frame(minHeight: 36)
+          .frame(minHeight: 44)
           .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       }
       VStack(alignment: .leading, spacing: 4) {
         Text("Issuer ID")
-          .font(.system(size: 12, weight: .medium))
+          .font(.subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
         TextField("69a6de7f-…-5b8c7c11a4d1", text: $appStoreIssuerId)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
-          .font(.system(size: 14, design: .monospaced))
+          .font(.system(.body, design: .monospaced))
           .padding(.horizontal, 10)
-          .frame(minHeight: 36)
+          .frame(minHeight: 44)
           .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       }
-      HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 8) {
         Button(appStoreBusy ? "Verifying…" : "Verify & connect") {
           Task { await connectAppStore() }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep, adaptive: true))
         .disabled(appStoreBusy || appStorePem.isEmpty || appStoreKeyId.isEmpty || appStoreIssuerId.isEmpty)
         Button("Cancel") { resetAppStoreForm() }
-          .buttonStyle(ADEKitButtonStyle())
+          .buttonStyle(ADEKitButtonStyle(adaptive: true))
           .disabled(appStoreBusy)
       }
     }
@@ -1995,8 +2050,12 @@ struct SettingsAppStoreConnectCard: View {
   private func loadAppStore() async {
     guard previewStatus == nil, supported else { return }
     do {
-      applyAppStore(try await syncService.fetchAppStoreConnectStatus())
+      let status = try await syncService.fetchAppStoreConnectStatus()
+      guard !Task.isCancelled else { return }
+      applyAppStore(status)
     } catch {
+      guard !Task.isCancelled else { return }
+      appStoreStatus = nil
       settingsIntegrationsLog.warning("App Store Connect status read failed: \(error.localizedDescription, privacy: .public)")
       appStore = .couldNotCheck
     }

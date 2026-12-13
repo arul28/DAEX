@@ -266,9 +266,11 @@ describe("check-repo-invariants", () => {
         path.join(cliDir, "cliCloudIphone.ts"),
         'const VERBS: Record<string, unknown> = {\n  release: () => {},\n};\n',
       );
+      fs.writeFileSync(path.join(cliDir, "cliAppleDevice.ts"), 'if (sub === "run") return {};');
       fs.writeFileSync(
         path.join(skillDir, "SKILL.md"),
         [
+          "Run `daex apple run --on my-iphone`.",
           "Run `daex apple plan preview --ask` and `daex apple release --machine cloud`.",
           "Run `daex expo plan ship --ask`.",
           "Bogus `daex apple hallucinated-verb --text` and `daex expo bogus-expo --text`.",
@@ -278,6 +280,8 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors[0], /hallucinated-verb/);
       assert.match(errors[1], /bogus-expo/);
+      fs.writeFileSync(path.join(skillDir, "SKILL.md"), 'Run `daex apple proof \\\n  --machine "cloud"`.');
+      assert.match(checkSkillAppleExpoCliVerbs(dir).join("\n"), /unsupported Cloud iPhone command/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

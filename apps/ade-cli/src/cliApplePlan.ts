@@ -1,3 +1,5 @@
+import path from "node:path";
+import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import {
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
@@ -283,7 +285,7 @@ export function formatApplePlanText(raw: unknown): string {
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {
-        lines.push(`  $ ${formatArgv(step.argv)}`);
+        lines.push(`  ${step.label}`, `  $ ${formatArgv(step.argv)}`);
       }
     }
     for (const caveat of chosenOption.caveats) {
@@ -295,9 +297,38 @@ export function formatApplePlanText(raw: unknown): string {
     for (const opt of plan.options ?? []) {
       const rec = opt.recommended ? " (Recommended)" : "";
       lines.push(`  - [${opt.id}] ${opt.label}${rec} — ${opt.subtitle}`);
+      for (const caveat of opt.caveats ?? []) lines.push(`    ${caveat}`);
     }
     lines.push(`Fallback (headless): ${plan.fallbackOptionId ?? "stop"}`);
   }
 
   return lines.join("\n");
+}
+
+/** Bind paths and claims once for both the bundled read and the full CLI. */
+export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProjectRoot: string | null) {
+  const effectiveLaneId = parsedPlan.laneId ?? asString(process.env.ADE_LANE_ID) ?? null;
+  const projectRoot = parsedPlan.projectRoot ?? globalProjectRoot;
+  // Coordinator shells may inherit a lane while standing in a different
+  // checkout. Only use their cwd as a hint inside the inherited worktree.
+  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim();
+  const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
+  const inWorkspace = relativeCwd != null && relativeCwd !== ".."
+    && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
+  // Keep monorepo paths lane-relative even from inside an app. A leading
+  // dot segment explicitly selects the shell cwd unless a base was named.
+  const appPath = parsedPlan.path && /^\.{1,2}(?:[\\/]|$)/.test(parsedPlan.path) && !parsedPlan.laneId && !projectRoot
+    ? resolveCliPathArg(parsedPlan.path) : parsedPlan.path;
+  const useCwd = !appPath && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
+  const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);
+  return {
+    intent: parsedPlan.intent,
+    ask: parsedPlan.ask,
+    ...(appPath ? { path: appPath } : {}),
+    ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
+    ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
+    ...(chatSessionId ? { chatSessionId } : {}),
+    ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
+    ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
+  };
 }

@@ -69,7 +69,8 @@ Brain (`apps/ade-cli/src/services/`):
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
 - `github/cloudGitIdentity.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
-  `cliCloudLanes.ts`.
+  `cliCloudLanes.ts`, `cliCloudHealth.ts` (`cloud health`, `cloud wake
+  --wait`, `doctor --machine`).
 
 Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
 `plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`
@@ -1971,6 +1972,28 @@ plan, credits, disk, computers, lanes (with `deletesAt`), sizes and
 `defaultSize`, agent limits, `lanesComputerDeleted`. `list`, `hours` and
 `limits` are narrow views. DAEX MCP read access, the phone and a projectless
 brain can read it.
+
+### Health and a wake that waits
+
+`daex cloud health <machine>` (`cliCloudHealth.ts`) is one read-only look at a
+computer: `cloud.health` gives its state and the provider's live status (awake
+since, restarts, out of memory, memory, disk; `cloudMachines.computerStatus`,
+never a wake), and the CLI asks the brain there `machine.bootIdentity` through
+`machines.call` with no wake (version, build hash, pid, when the brain
+started). A brain that started before the computer woke kept its memory
+(**resumed**); one that started after booted **cold** (5 s clock slack). It
+exits 0 and is allowed on read-only DAEX MCP connections. `daex doctor
+--machine <name>` is the same read for any machine, cloud or paired (no
+provider part for a paired one), and exits 1 when the brain doesn't answer.
+`machine.bootIdentity` carries no path or project, so the agent allowlists
+(`agentRemoteRpc.ts`, `agentMachineBridge.ts`) pass it.
+
+`daex cloud wake <machine> --wait [--timeout 5m]` asks for the wake (which may
+wait for the person's card), then reads every 3 s until the brain answers;
+the timeout (default 5 min, at most 30) starts after the wake. It prints short
+phase lines on stderr, reports the brain before and after, maps a refused wake
+into the report, and exits 1 when the brain doesn't answer in time. Without
+`--wait` it is the plain `cloud.wake`.
 
 ### A new lane
 

@@ -117,6 +117,7 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -1042,6 +1043,7 @@ const RUNTIME_METHODS = new Set([
   "bots.ask",
   "botsRegistry.call",
   "machineInfo.get",
+  "machine.bootIdentity",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -3885,6 +3887,23 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
 
+    // Which brain answers and since when, for `daex cloud health` / `cloud wake
+    // --wait` / `doctor --machine` on another computer. A read with nothing
+    // private in it (no paths, no project), so an agent and a paired machine's
+    // agents may ask: a brain that started before the computer woke kept its
+    // memory; one that started after booted cold.
+    if (method === "machine.bootIdentity") {
+      return {
+        version: options.serverVersion,
+        buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
+        pid: process.pid,
+        brainStartedAt: Date.now() - brainStartedAgoMs(),
+        uptimeMs: Math.max(0, Math.round(process.uptime() * 1_000)),
+        platform: process.platform,
+        readAt: Date.now(),
+      };
+    }
+
     if (method === "runtime/info" || method === "machineInfo.get") {
       const layout = resolveMachineAdeLayout();
       const envInfo = resolveRuntimeEnvInfo();
@@ -5603,6 +5622,15 @@ export function createMultiProjectRpcRequestHandler(
       const botsStateRoot = options.botsScopeRuntime?.stateRoot ?? null;
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
+      }
+      // The CLI's lookup of the folder it runs in: a folder no person added is
+      // refused, never registered (`daex projects add` is the explicit way).
+      if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          `${rootPath} is not a ${BRAND.NAME} project on this computer.`,
+          { code: PROJECT_NOT_REGISTERED_CODE, rootPath },
+        );
       }
       const requestedName = readRequestedProjectDisplayName(params);
       const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);

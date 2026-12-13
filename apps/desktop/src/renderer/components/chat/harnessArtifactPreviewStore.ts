@@ -3,6 +3,8 @@ import type { OpenProjectBinding } from "../../../shared/types";
 
 export type HarnessArtifactPreviewRequest = {
   path: string;
+  sessionId?: string | null;
+  workspaceId: string | null;
   pin?: OpenProjectBinding | null;
   line?: number;
 };

@@ -16,6 +16,7 @@ import { PAIRED_RUNTIME_PROBE_CLOSE_REASON } from "../../../../desktop/src/share
 import { MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS } from "../../../../desktop/src/shared/syncMobileCompatibility";
 import { CONNECTION_ATTEMPT_RESERVATION_TTL_MS, SYNC_HOST_CHAT_ACTIVE_BACKGROUND_BACKPRESSURE_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_MAX_RECORD_BYTES, SYNC_HOST_PRIORITY_MAX_CHANGESET_DEFER_MS, buildSyncHostHelloOkPayload, createSyncHostService, createTerminalInputDedupeLedger, adoptedSyncHostCursorForPeer, isRuntimeOnlySyncPeer, isRuntimeHostPairingRecord, resolveSyncHostInboundProjectScope, selectChangesetBatchChunk } from "./syncHostService";
 import { createBrainProjectActionsSyncHandler } from "./brainProjectActionsSyncHandler";
+import { createSyncRosterFanout, createSyncRosterPeerState, type SyncRosterPeerState } from "./syncRosterFanout";
 import { createSyncArtifactReads, runSyncFileServiceRequest } from "./syncFileRequests";
 import {
   generateMachinePairingPin,
@@ -10820,6 +10821,100 @@ describe("chatLogV2 durable chat log", () => {
       await waitForValue(() => (harness.chatEventSequences(client.envelopes).includes(10) ? true : null), "row past the cap");
     } finally {
       await harness.dispose();
+    }
+  });
+});
+
+describe("syncRosterFanout focusProjectId scoping", () => {
+  it("suppresses non-focused preview churn, still pushes turn-state/attention changes, and catches up in one delta on Hub return", async () => {
+    vi.useFakeTimers();
+    try {
+      let tick = 0;
+      let bgStatus: "running" | "idle" = "running";
+      let bgAwaitingInput = false;
+      const makeSnapshot = () => [
+        {
+          projectId: "proj-open",
+          rootPath: "/work/open",
+          displayName: "Open",
+          repoOriginUrl: null,
+          lastOpenedAt: "2026-12-12T10:00:00.000Z",
+          booted: true,
+          runningCount: 0,
+          attentionCount: 0,
+          lanes: [],
+          chats: [{ id: "c-open", laneId: "l1", title: "Open", toolType: "agent_chat" as const, status: "idle" as const, lastActivityAt: "2026-12-12T10:00:00.000Z", preview: "steady" }],
+        },
+        {
+          projectId: "proj-bg",
+          rootPath: "/work/bg",
+          displayName: "Background",
+          repoOriginUrl: null,
+          lastOpenedAt: "2026-12-12T10:00:00.000Z",
+          booted: true,
+          runningCount: bgStatus === "running" ? 1 : 0,
+          attentionCount: bgAwaitingInput ? 1 : 0,
+          lanes: [],
+          chats: [{ id: "c-bg", laneId: "l2", title: "BG", toolType: "agent_chat" as const, status: bgStatus, awaitingInput: bgAwaitingInput, lastActivityAt: `2026-12-12T10:00:0${tick}.000Z`, preview: `step-${tick}` }],
+        },
+      ];
+      type Peer = SyncRosterPeerState & { id: string };
+      const peer: Peer = { ...createSyncRosterPeerState(), id: "phone-1" };
+      const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      const fanout = createSyncRosterFanout<Peer>({
+        provider: { buildSnapshot: async () => makeSnapshot() },
+        subscribers: () => (peer.rosterSubscribed ? [peer] : []),
+        send: (_peer, type, payload) => {
+          sent.push({ type, payload: payload as Record<string, unknown> });
+          return true;
+        },
+        isDisposed: () => false,
+        logger: { warn() {} },
+        buildFailedLogEvent: "test",
+        resumeIdentity: (p) => p.id,
+        acceptsChatPatches: () => true,
+        acceptsChatPages: () => true,
+      });
+
+      await fanout.subscribe(peer, null, null, "proj-open");
+      expect(sent.map((m) => m.type)).toEqual(["roster_snapshot"]);
+      sent.length = 0;
+
+      // Preview & lastActivityAt churn on proj-bg while focused on proj-open: 0 deltas pushed.
+      tick = 1;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      tick = 2;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(0);
+
+      // Turn-state / awaitingInput transition on proj-bg: DOES push immediately for Activity/widgets.
+      const seqBeforeAttention = peer.rosterSeq;
+      bgAwaitingInput = true;
+      bgStatus = "idle";
+      tick = 3;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.type).toBe("roster_delta");
+      sent.length = 0;
+
+      // Further preview churn after attention stays suppressed.
+      tick = 4;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(0);
+
+      // Phone returns to Hub (even with an in-flight sinceSeq 1 behind peer.rosterSeq): catches up in one delta, no snapshot.
+      await fanout.subscribe(peer, null, seqBeforeAttention, null);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.type).toBe("roster_delta");
+      const patched = (sent[0]!.payload.patched as Array<{ projectId: string }>) ?? [];
+      expect(patched.map((p) => p.projectId)).toEqual(["proj-bg"]);
+      fanout.dispose();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -6973,9 +6973,10 @@ function buildIosSimulatorDomainService(
                 : undefined,
           }
         : null,
+      getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
       getAppStoreConnectStatus: () => {
         try {
-          return appStoreConnectServiceFor(runtime).getStatus();
+          return appStoreConnectServiceFor(runtime).getPlanningStatus();
         } catch {
           return null;
         }

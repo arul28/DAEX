@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { SyncCommandPayload, SyncPairingConnectInfo, SyncWebPairingInfo } from "../../../../desktop/src/shared/types";
+import { openKvDb } from "../../../../desktop/src/main/services/state/kvDb";
+import { createApplePlanPrefsStore } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { parsePairingQrText } from "../../../../desktop/src/shared/pairingQr";
 import {
   LEGACY_MAX_CHAT_ATTACHMENT_BYTES,
@@ -43,6 +45,7 @@ function createService(options?: {
   operationService?: Record<string, unknown>;
   prService?: Record<string, unknown>;
   projectRoot?: string;
+  runtimeProjectId?: string;
   ptyService?: Record<string, unknown>;
   sessionActivityReportingEnabled?: boolean;
   sessionDeltaService?: Record<string, unknown>;
@@ -95,6 +98,7 @@ function createService(options?: {
   };
   const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };
   const service = createSyncRemoteCommandService({
+    runtimeProjectId: options?.runtimeProjectId,
     ...(options?.db ? { db: options.db } : {}),
     ...(options?.projectRoot ? { projectRoot: options.projectRoot } : {}),
     laneService: options?.laneService ?? {},
@@ -162,6 +166,32 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("revokes only the host project's selected Apple spending scope and exposes inherited grants", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "apple-revoke-"));
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+    const db = await openKvDb(path.join(projectRoot, "test.db"), logger as Parameters<typeof openKvDb>[1]);
+    try {
+      const projectId = "runtime-project";
+      const { service } = createService({ db, projectRoot, runtimeProjectId: projectId });
+      const store = createApplePlanPrefsStore({ db });
+      const scope = { projectId, resource: "cloud_iphone", laneId: "lane" } as const;
+      for (const grant of [scope, { ...scope, laneId: null }, { ...scope, projectId: "other" }]) {
+        store.setSpendConsent({ ...grant, capMinutesPerDay: 30 }, { writer: "plan-ask-card" });
+      }
+      const revoke = (laneId: string | null) => service.execute(makePayload("apple.clearSpendConsent", {
+        resource: scope.resource, laneId, projectId: "other",
+      }));
+      await expect(revoke(scope.laneId)).resolves.toMatchObject({ cleared: true, inheritedProjectGrant: true });
+      expect(store.getSpendConsent(scope).scope).toBe("project");
+      await revoke(null);
+      expect(store.getSpendConsent(scope).consent).toBeNull();
+      expect(store.getSpendConsent({ ...scope, projectId: "other" }).scope).toBe("lane");
+    } finally {
+      db.close();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("requires an explicit batch approval decision instead of turning malformed input into a denial", async () => {
     const resolveCrossMachineBatchMoveApproval = vi.fn();
     const { service } = createService({ agentChatService: { resolveCrossMachineBatchMoveApproval } });

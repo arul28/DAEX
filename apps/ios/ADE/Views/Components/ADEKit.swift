@@ -491,16 +491,20 @@ struct ADEKitButtonStyle: ButtonStyle {
   var tone: ADEKitTone = .neutral
   var wide = false
   var brand: Color? = nil
+  var adaptive = false
 
   func makeBody(configuration: Configuration) -> some View {
     let tint = tone == .neutral ? ADEColor.textPrimary : tone.color
     let ink = tone == .warn ? ADEColor.warningText : tint
     configuration.label
-      .font(.system(size: wide ? 15 : 13, weight: .semibold))
-      .lineLimit(1)
+      .font(adaptive ? .subheadline.weight(.semibold) : .system(size: wide ? 15 : 13, weight: .semibold))
+      .lineLimit(adaptive ? nil : 1)
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: adaptive)
+      .padding(.vertical, adaptive ? 6 : 0)
       .foregroundStyle(prominent ? Color.white : ink)
       .padding(.horizontal, 12)
-      .frame(maxWidth: wide ? .infinity : nil, minHeight: wide ? 46 : 30)
+      .frame(maxWidth: wide ? .infinity : nil, minHeight: wide ? 46 : (adaptive ? 44 : 30))
       .background(
         prominent ? (brand ?? ADEColor.accent) : (tone == .neutral ? ADEKit.track : tone.color.opacity(0.12)),
         in: Capsule(style: .continuous)

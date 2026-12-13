@@ -3075,6 +3075,21 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
+  it("holds an immediate automatic restart for a running turn but lets the person restart now", async () => {
+    const prepare = vi.fn(async () => []);
+    const { service, updater } = stageReadyUpdate({
+      getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: 1 }),
+      beforeQuitAndInstall: prepare,
+    });
+    service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
+    await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(service.getSnapshot().status).toBe("ready");
+    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    expect(updater.quitAndInstall).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
+
   it("defers automatic install while critical unsaved-work blockers are active even with onlyWhenIdle off", async () => {
     vi.useFakeTimers();
     let hasUnsavedEditors = true;
@@ -4725,6 +4740,7 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
 
 
 describe("autoUpdateService fast signed layers", () => {
+  afterEach(() => { vi.useRealTimers(); });
   const policy = {
     appId: "daex",
     userId: "user_1",
@@ -4789,6 +4805,26 @@ describe("autoUpdateService fast signed layers", () => {
     });
     return { service, updater, globalStatePath };
   }
+
+  it("keeps a staged layer ready if a turn starts while drafts are saved", async () => {
+    let turns = 0;
+    const apply = vi.fn(async () => ({ ok: true }));
+    const { service, globalStatePath } = makeService({
+      checkAndStage: async () => ({ kind: "staged", staged }),
+      prepare: async () => { turns = 1; return []; },
+      apply,
+    }, { getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: turns }) });
+    service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
+    await service.checkForUpdates({ userInitiated: true });
+    await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
+    expect(turns).toBe(1);
+    expect(apply).not.toHaveBeenCalled();
+    expect(readState(globalStatePath).pendingInstallUpdate).toBeFalsy();
+    expect(service.getSnapshot().status).toBe("ready");
+    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
 
   it("holds a fast layer for unsaved edits unless a person on this computer confirmed the loss", async () => {
     const apply = vi.fn(async () => ({ ok: true }));
@@ -4864,25 +4900,30 @@ describe("autoUpdateService fast signed layers", () => {
     failing.service.dispose();
   });
 
-  it("reverts and relaunches on the very first check when Traffic Cop revokes the running fast layer (410)", async () => {
+  it.each([
+    { components: ["desktop", "brain"], busy: false },
+    { components: ["brain"], busy: true },
+  ] as const)("reverts a revoked $components layer once the agents are idle (busy=$busy)", async ({ components, busy }) => {
+    vi.useFakeTimers();
+    let activeAgentTurns = busy ? 1 : 0;
     const revertRunningLayer = vi.fn(async () => undefined);
     const { service, updater } = makeService({
-      checkAndStage: async () => ({
-        kind: "running_layer_reverted",
-        reason: "revoked",
-        components: ["desktop", "brain"],
-      }),
+      checkAndStage: async () => ({ kind: "running_layer_reverted", reason: "revoked", components: [...components] }),
       apply: vi.fn(async () => ({ ok: true })),
       revertRunningLayer,
+    }, {
+      activityCheckMs: 5000,
+      getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns }),
     });
 
     await service.checkForUpdates({ userInitiated: true });
+    if (busy) {
+      expect(revertRunningLayer).not.toHaveBeenCalled();
+      activeAgentTurns = 0;
+      await vi.advanceTimersByTimeAsync(5000);
+    }
     expect(revertRunningLayer).toHaveBeenCalledTimes(1);
-    expect(revertRunningLayer).toHaveBeenCalledWith({
-      components: ["desktop", "brain"],
-      reason: "revoked",
-      userInitiated: true,
-    });
+    expect(revertRunningLayer).toHaveBeenCalledWith({ components, reason: "revoked", userInitiated: true });
     expect(updater.checkForUpdates).not.toHaveBeenCalled();
     expect(service.getSnapshot()).toMatchObject({ status: "idle", version: null });
     service.dispose();

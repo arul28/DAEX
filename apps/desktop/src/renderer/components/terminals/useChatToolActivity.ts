@@ -6,6 +6,7 @@ import { computerUseActionText } from "../../../shared/computerUseActionPresenta
 import { ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
 import { isQuietAgentLedgerCommand } from "../../../shared/agentLedger";
 import { subscribeWhenChatApiReady } from "../chat/chatEventSubscription";
+import { getPendingChatHistoryRead, peekRecentChatHistoryEvents } from "../chat/remoteChatOpenBundle";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
 
@@ -320,9 +321,12 @@ export function useChatToolActivity(
       (api) => {
         const off = api.onEvent(onEnvelope, feedPin);
         const readHistory = api.getEventHistory;
-        if (typeof readHistory !== "function") {
-          finishSeed([]);
-        } else {
+        const canReuseSharedHistory = historyRetry.retryKey === 0;
+        const readStandaloneHistory = () => {
+          if (typeof readHistory !== "function") {
+            finishSeed([]);
+            return;
+          }
           const failed = historyRetry.begin();
           void Promise.resolve()
             .then(() => readHistory({ sessionId, maxEvents: SEED_HISTORY_EVENTS, maxBytes: SEED_HISTORY_MAX_BYTES }, feedPin))
@@ -334,7 +338,33 @@ export function useChatToolActivity(
                 finishSeed([]);
               },
             );
+        };
+        // Prefer an in-flight fresh read over any cached snapshot so reopening
+        // or re-hydrating never replays stale tool activity.
+        const pendingEvents = canReuseSharedHistory ? getPendingChatHistoryRead(feedPin.key, sessionId) : null;
+        if (pendingEvents) {
+          void pendingEvents.then(
+            (events) => {
+              if (stopped || seeded) return;
+              if (events) {
+                finishSeed(events);
+                return;
+              }
+              readStandaloneHistory();
+            },
+            () => {
+              if (stopped || seeded) return;
+              readStandaloneHistory();
+            },
+          );
+          return off;
         }
+        const cachedEvents = canReuseSharedHistory ? peekRecentChatHistoryEvents(feedPin.key, sessionId) : null;
+        if (cachedEvents) {
+          finishSeed(cachedEvents);
+          return off;
+        }
+        readStandaloneHistory();
         return off;
       },
     );
