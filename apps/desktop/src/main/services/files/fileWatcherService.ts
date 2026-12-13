@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { FileChangeEvent } from "../../../shared/types";
 import { watchTree, type TreeWatcher, type TreeWatcherEvent, type TreeWatcherOptions } from "../shared/treeWatcher";
+import { pathKey } from "../shared/pathCompare";
 import { normalizeRelative } from "../shared/utils";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative, withCurrentAdeDirName } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
@@ -8,6 +10,8 @@ import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
 type WatchCallback = (event: FileChangeEvent) => void;
 
 type WatchSubscription = {
+  subKey: string;
+  watcherKey: string | null;
   watcher: ManagedWatcher | null;
   workspaceId: string;
   senderId: number;
@@ -19,7 +23,11 @@ type WatchSubscription = {
 };
 
 type ManagedWatcher = {
+  watcherKey: string;
+  rootPath: string;
+  includeIgnored: boolean;
   watcher: TreeWatcher;
+  subscribers: Set<WatchSubscription>;
   active: boolean;
   ready: boolean;
   closeAfterReady: boolean;
@@ -63,8 +71,26 @@ type PendingBatch = {
 
 export function createFileWatcherService() {
   const subscriptions = new Map<string, WatchSubscription>();
+  /** Shared OS tree watchers multiplexed by `(rootPath, includeIgnored)` across windows. */
+  const sharedWatchers = new Map<string, ManagedWatcher>();
   const pendingBySub = new Map<string, PendingBatch>();
   const pendingCloseBySub = new Map<string, NodeJS.Timeout>();
+  const pendingCloseByWatcher = new Map<string, NodeJS.Timeout>();
+
+  const makeWatcherKey = (rootPath: string, includeIgnored: boolean): string => {
+    const absolute = path.resolve(rootPath);
+    let canonical = absolute;
+    try {
+      canonical = fs.realpathSync.native(absolute);
+    } catch {
+      // Keep resolved path when realpath fails.
+    }
+    // On POSIX (including case-sensitive macOS volumes), `realpathSync.native`
+    // resolves symlinks and canonical case on case-insensitive APFS without
+    // collapsing distinct case-sensitive folders like `/repos/App` vs `/repos/app`.
+    const folderIdentity = process.platform === "win32" ? pathKey(canonical) : canonical;
+    return `${folderIdentity}::${includeIgnored ? "all" : "default"}`;
+  };
 
   const clearPending = (key: string): void => {
     const pending = pendingBySub.get(key);
@@ -81,9 +107,20 @@ export function createFileWatcherService() {
     pendingCloseBySub.delete(key);
   };
 
+  const clearPendingWatcherClose = (watcherKey: string): void => {
+    const timeout = pendingCloseByWatcher.get(watcherKey);
+    if (!timeout) return;
+    clearTimeout(timeout);
+    pendingCloseByWatcher.delete(watcherKey);
+  };
+
   const closeManagedWatcher = (managed: ManagedWatcher | null): void => {
     if (!managed || managed.closing) return;
     managed.active = false;
+    clearPendingWatcherClose(managed.watcherKey);
+    if (sharedWatchers.get(managed.watcherKey) === managed) {
+      sharedWatchers.delete(managed.watcherKey);
+    }
 
     if (!managed.ready) {
       // Close once the first scan is done, so a close never races the scan.
@@ -97,11 +134,25 @@ export function createFileWatcherService() {
     });
   };
 
-  const closeWatcher = (subscription: WatchSubscription | undefined): void => {
+  const detachWatcher = (subscription: WatchSubscription | undefined, immediate = false): void => {
     if (!subscription?.watcher) return;
     const managed = subscription.watcher;
     subscription.watcher = null;
-    closeManagedWatcher(managed);
+    subscription.watcherKey = null;
+    managed.subscribers.delete(subscription);
+    if (managed.subscribers.size > 0) return;
+    if (immediate) {
+      closeManagedWatcher(managed);
+      return;
+    }
+    clearPendingWatcherClose(managed.watcherKey);
+    const timeout = setTimeout(() => {
+      pendingCloseByWatcher.delete(managed.watcherKey);
+      if (managed.subscribers.size > 0) return;
+      closeManagedWatcher(managed);
+    }, IDLE_WATCHER_CLOSE_MS);
+    timeout.unref?.();
+    pendingCloseByWatcher.set(managed.watcherKey, timeout);
   };
 
   const scheduleIdleClose = (key: string, subscription: WatchSubscription): void => {
@@ -113,8 +164,9 @@ export function createFileWatcherService() {
       if (current.defaultRefCount > 0 || current.includeIgnoredRefCount > 0) return;
       clearPending(key);
       subscriptions.delete(key);
-      closeWatcher(subscription);
+      detachWatcher(subscription, true);
     }, IDLE_WATCHER_CLOSE_MS);
+    timeout.unref?.();
     pendingCloseBySub.set(key, timeout);
   };
 
@@ -139,8 +191,21 @@ export function createFileWatcherService() {
     },
   ];
 
-  const startWatcher = (key: string, subscription: WatchSubscription): void => {
-    closeWatcher(subscription);
+  const attachWatcher = (subscription: WatchSubscription): void => {
+    const nextWatcherKey = makeWatcherKey(subscription.rootPath, subscription.includeIgnored);
+    if (subscription.watcher && subscription.watcher.active && subscription.watcherKey === nextWatcherKey) {
+      return;
+    }
+    detachWatcher(subscription);
+
+    let managed = sharedWatchers.get(nextWatcherKey);
+    if (managed && managed.active && !managed.closing) {
+      clearPendingWatcherClose(nextWatcherKey);
+      managed.subscribers.add(subscription);
+      subscription.watcher = managed;
+      subscription.watcherKey = nextWatcherKey;
+      return;
+    }
 
     const watcher = watchTree(subscription.rootPath, {
       awaitWriteFinish: {
@@ -149,37 +214,54 @@ export function createFileWatcherService() {
       },
       ignored: ignoredPatternsFor(subscription.rootPath, subscription.includeIgnored),
     });
-    const managed: ManagedWatcher = {
+    managed = {
+      watcherKey: nextWatcherKey,
+      rootPath: subscription.rootPath,
+      includeIgnored: subscription.includeIgnored,
       watcher,
+      subscribers: new Set([subscription]),
       active: true,
       ready: false,
       closeAfterReady: false,
       closing: false,
     };
+    sharedWatchers.set(nextWatcherKey, managed);
+    subscription.watcher = managed;
+    subscription.watcherKey = nextWatcherKey;
 
+    const currentManaged = managed;
     watcher.once("ready", () => {
-      managed.ready = true;
-      if (!managed.closeAfterReady) return;
-      setImmediate(() => closeManagedWatcher(managed));
+      currentManaged.ready = true;
+      if (!currentManaged.closeAfterReady) return;
+      setImmediate(() => closeManagedWatcher(currentManaged));
     });
 
     const forward = (kind: TreeWatcherEvent, absPath: string) => {
-      if (!managed.active || subscription.watcher !== managed) return;
-      const relRaw = path.relative(subscription.rootPath, absPath);
+      if (!currentManaged.active || currentManaged.subscribers.size === 0) return;
+      const relRaw = path.relative(currentManaged.rootPath, absPath);
       const relPath = normalizeRelative(relRaw);
       if (!relPath || relPath.startsWith(".git/") || relPath === ".git") return;
       if (BUILD_ARTIFACT_DIR_PATTERN.test(relPath)) return;
-      if (!subscription.includeIgnored && isUnderAdeDirRelative(relPath)) return;
+      if (!currentManaged.includeIgnored && isUnderAdeDirRelative(relPath)) return;
       if (isVolatileAdePath(relPath)) return;
-      enqueueBatched(key, subscription, kind, relPath);
+      for (const subscriber of currentManaged.subscribers) {
+        if (subscriber.watcher !== currentManaged) continue;
+        enqueueBatched(subscriber.subKey, subscriber, kind, relPath);
+      }
     };
 
     watcher.on("error", (error) => {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EMFILE" || code === "ENFILE") {
-        clearPending(key);
-        subscriptions.delete(key);
-        closeWatcher(subscription);
+        for (const subscriber of Array.from(currentManaged.subscribers)) {
+          clearPending(subscriber.subKey);
+          clearPendingClose(subscriber.subKey);
+          subscriptions.delete(subscriber.subKey);
+          subscriber.watcher = null;
+          subscriber.watcherKey = null;
+        }
+        currentManaged.subscribers.clear();
+        closeManagedWatcher(currentManaged);
       }
       // Other errors are non-fatal for the watcher; ignore silently
     });
@@ -189,8 +271,6 @@ export function createFileWatcherService() {
     watcher.on("unlink", (absPath) => forward("unlink", absPath));
     watcher.on("addDir", (absPath) => forward("addDir", absPath));
     watcher.on("unlinkDir", (absPath) => forward("unlinkDir", absPath));
-
-    subscription.watcher = managed;
   };
 
   const stop = (workspaceId: string, senderId: number, includeIgnored = false): void => {
@@ -217,7 +297,7 @@ export function createFileWatcherService() {
     const nextIncludeIgnored = current.includeIgnoredRefCount > 0;
     if (nextIncludeIgnored !== current.includeIgnored) {
       current.includeIgnored = nextIncludeIgnored;
-      startWatcher(key, current);
+      attachWatcher(current);
     }
   };
 
@@ -227,7 +307,7 @@ export function createFileWatcherService() {
       if (sub.senderId !== senderId) continue;
       clearPendingClose(key);
       clearPending(key);
-      closeWatcher(sub);
+      detachWatcher(sub, true);
       toRemove.push(key);
     }
     for (const key of toRemove) {
@@ -241,7 +321,7 @@ export function createFileWatcherService() {
       if (sub.workspaceId !== workspaceId) continue;
       clearPendingClose(key);
       clearPending(key);
-      closeWatcher(sub);
+      detachWatcher(sub, true);
       toRemove.push(key);
     }
     for (const key of toRemove) {
@@ -340,12 +420,14 @@ export function createFileWatcherService() {
         const nextIncludeIgnored = current.includeIgnoredRefCount > 0;
         if (rootPathChanged || current.includeIgnored !== nextIncludeIgnored || !current.watcher) {
           current.includeIgnored = nextIncludeIgnored;
-          startWatcher(key, current);
+          attachWatcher(current);
         }
         return;
       }
 
       const subscription: WatchSubscription = {
+        subKey: key,
+        watcherKey: null,
         watcher: null,
         workspaceId: args.workspaceId,
         senderId: args.senderId,
@@ -356,7 +438,7 @@ export function createFileWatcherService() {
         includeIgnoredRefCount: requestedIncludeIgnored ? 1 : 0
       };
       subscriptions.set(key, subscription);
-      startWatcher(key, subscription);
+      attachWatcher(subscription);
     },
 
     stop,
@@ -371,10 +453,17 @@ export function createFileWatcherService() {
       for (const key of pendingCloseBySub.keys()) {
         clearPendingClose(key);
       }
+      for (const watcherKey of pendingCloseByWatcher.keys()) {
+        clearPendingWatcherClose(watcherKey);
+      }
       for (const entry of subscriptions.values()) {
-        closeWatcher(entry);
+        detachWatcher(entry, true);
       }
       subscriptions.clear();
+      for (const managed of Array.from(sharedWatchers.values())) {
+        closeManagedWatcher(managed);
+      }
+      sharedWatchers.clear();
 
       for (const pending of pendingBySub.values()) {
         clearTimeout(pending.timer);

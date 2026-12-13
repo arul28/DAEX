@@ -374,6 +374,44 @@ export function createFileSearchIndexService() {
   const workspaceIndexKey = (workspaceId: string, includeIgnored: boolean): string =>
     `${workspaceId}::${includeIgnored ? "all" : "default"}`;
 
+  const MAX_INDEXED_WORKSPACES = 6;
+  const WORKSPACE_INDEX_IDLE_TTL_MS = 15 * 60_000;
+  const MAX_GIT_WORKTREE_CACHE_ENTRIES = 64;
+  const lastAccessedAtByWorkspaceKey = new Map<string, number>();
+
+  const evictIdleOrOverflowWorkspaces = (nowMs = Date.now()): void => {
+    for (const [key, touchedAt] of lastAccessedAtByWorkspaceKey) {
+      const idx = byWorkspace.get(key);
+      if (!idx) {
+        lastAccessedAtByWorkspaceKey.delete(key);
+        continue;
+      }
+      if (!idx.buildingPromise && nowMs - touchedAt >= WORKSPACE_INDEX_IDLE_TTL_MS) {
+        byWorkspace.delete(key);
+        lastAccessedAtByWorkspaceKey.delete(key);
+      }
+    }
+    while (byWorkspace.size > MAX_INDEXED_WORKSPACES) {
+      let oldestKey: string | null = null;
+      for (const [candidateKey, candidateIdx] of byWorkspace) {
+        if (!candidateIdx.buildingPromise) {
+          oldestKey = candidateKey;
+          break;
+        }
+      }
+      if (!oldestKey) break;
+      byWorkspace.delete(oldestKey);
+      lastAccessedAtByWorkspaceKey.delete(oldestKey);
+    }
+  };
+
+  const touchWorkspaceIndex = (key: string, index: WorkspaceIndex): void => {
+    // Refresh Map insertion order for O(1) LRU eviction.
+    byWorkspace.delete(key);
+    byWorkspace.set(key, index);
+    lastAccessedAtByWorkspaceKey.set(key, Date.now());
+  };
+
   const gitWorkTreeKey = (workspaceId: string, rootPath: string): string =>
     `${workspaceId}::${pathKey(rootPath)}`;
 
@@ -381,6 +419,10 @@ export function createFileSearchIndexService() {
     const key = gitWorkTreeKey(workspaceId, rootPath);
     const cached = gitWorkTreeByWorkspace.get(key);
     if (cached) return await cached;
+    if (gitWorkTreeByWorkspace.size >= MAX_GIT_WORKTREE_CACHE_ENTRIES) {
+      const oldest = gitWorkTreeByWorkspace.keys().next().value;
+      if (oldest !== undefined) gitWorkTreeByWorkspace.delete(oldest);
+    }
     const probe = runGit(["rev-parse", "--is-inside-work-tree"], {
       cwd: rootPath,
       timeoutMs: GIT_WORK_TREE_PROBE_TIMEOUT_MS,
@@ -392,9 +434,13 @@ export function createFileSearchIndexService() {
   };
 
   const getOrCreateWorkspaceIndex = (workspaceId: string, rootPath: string, includeIgnored: boolean): WorkspaceIndex => {
+    evictIdleOrOverflowWorkspaces();
     const key = workspaceIndexKey(workspaceId, includeIgnored);
     const existing = byWorkspace.get(key);
-    if (existing && existing.rootPath === rootPath) return existing;
+    if (existing && existing.rootPath === rootPath) {
+      touchWorkspaceIndex(key, existing);
+      return existing;
+    }
 
     const next: WorkspaceIndex = {
       workspaceId,
@@ -406,7 +452,8 @@ export function createFileSearchIndexService() {
       buildingPromise: null,
       builtAt: null
     };
-    byWorkspace.set(key, next);
+    touchWorkspaceIndex(key, next);
+    evictIdleOrOverflowWorkspaces();
     return next;
   };
 
@@ -910,6 +957,7 @@ export function createFileSearchIndexService() {
       for (const key of byWorkspace.keys()) {
         if (key.startsWith(prefix)) {
           byWorkspace.delete(key);
+          lastAccessedAtByWorkspaceKey.delete(key);
         }
       }
       for (const key of gitGrepUnusableWorkspaces) {
@@ -924,6 +972,7 @@ export function createFileSearchIndexService() {
 
     dispose(): void {
       byWorkspace.clear();
+      lastAccessedAtByWorkspaceKey.clear();
       gitWorkTreeByWorkspace.clear();
       gitGrepUnusableWorkspaces.clear();
     }

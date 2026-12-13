@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { markExpected } from "../../../shared/expectedError";
+import { pathKey } from "../shared/pathCompare";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import type {
@@ -64,15 +65,38 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function canonicalWorktreePath(worktreePath: string): { key: string; displayPath: string } {
-  const trimmed = worktreePath.trim();
-  const absolute = path.resolve(trimmed);
+function resolveCanonicalPath(targetPath: string): string {
+  const absolute = path.resolve(targetPath.trim());
   try {
-    const real = fs.realpathSync.native(absolute);
-    return { key: real, displayPath: real };
+    return fs.realpathSync.native(absolute);
   } catch {
-    return { key: absolute, displayPath: absolute };
+    // Walk up to the deepest existing ancestor so symlinks like `/var` ->
+    // `/private/var` still canonicalize even when the worktree folder does not
+    // exist yet or was temporarily moved aside.
+    const trailingSegments: string[] = [];
+    let current = absolute;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      trailingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = fs.realpathSync.native(current);
+        return path.join(realAncestor, ...trailingSegments);
+      } catch {
+        // Keep walking upward.
+      }
+    }
   }
+}
+
+function canonicalWorktreePath(worktreePath: string): { key: string; displayPath: string } {
+  const canonical = resolveCanonicalPath(worktreePath);
+  // On Windows, fold drive-letter and path casing so fallback keys match even
+  // when a path cannot be resolved on disk. On POSIX, `realpathSync.native`
+  // already preserves canonical on-disk casing used by persisted lock rows.
+  const key = process.platform === "win32" ? pathKey(canonical) : canonical;
+  return { key, displayPath: canonical };
 }
 
 function rowToLock(row: LaneWorktreeLockRow): LaneWorktreeLockInfo {
@@ -119,11 +143,16 @@ function ownerMatches(row: LaneWorktreeLockRow, args: AcquireLaneWorktreeLockArg
   const token = args.token?.trim();
   if (token && row.token === token) return true;
   if (row.owner_kind !== args.ownerKind) return false;
-  if ((args.ownerPrId ?? null) !== row.owner_pr_id) return false;
-  if ((args.ownerProposalId ?? null) !== row.owner_proposal_id) return false;
+  const requestedPrId = args.ownerPrId ?? null;
+  const requestedProposalId = args.ownerProposalId ?? null;
   const requestedSessionId = args.ownerSessionId ?? null;
-  if (requestedSessionId && requestedSessionId !== row.owner_session_id) return false;
-  return true;
+  if (requestedPrId !== row.owner_pr_id) return false;
+  if (requestedProposalId !== row.owner_proposal_id) return false;
+  if (requestedSessionId !== row.owner_session_id) return false;
+  // Require at least one concrete owner identifier when re-acquiring without a
+  // matching token so two anonymous callers with the same `ownerKind` cannot
+  // hijack each other's lock.
+  return requestedPrId !== null || requestedProposalId !== null || requestedSessionId !== null;
 }
 
 export function createLaneWorktreeLockService({
@@ -134,6 +163,12 @@ export function createLaneWorktreeLockService({
   logger?: Pick<Logger, "debug" | "warn"> | null;
 }) {
   function getByKey(worktreeKey: string): LaneWorktreeLockRow | null {
+    if (process.platform === "win32") {
+      return db.get<LaneWorktreeLockRow>(
+        "select * from lane_worktree_locks where worktree_key = ? or lower(worktree_key) = ? limit 1",
+        [worktreeKey, worktreeKey.toLowerCase()],
+      );
+    }
     return db.get<LaneWorktreeLockRow>(
       "select * from lane_worktree_locks where worktree_key = ? limit 1",
       [worktreeKey],
@@ -215,11 +250,15 @@ export function createLaneWorktreeLockService({
     try {
       const existing = getByKey(key);
       if (existing && isExpired(existing, atMs)) {
-        db.run("delete from lane_worktree_locks where worktree_key = ?", [key]);
+        db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       } else if (existing && !ownerMatches(existing, args)) {
         const blocker = formatLaneWorktreeLockBlocker(rowToLock(existing));
         db.run("commit");
         throw new LaneWorktreeLockedError(blocker);
+      } else if (existing && existing.worktree_key !== key) {
+        // Migrate a legacy mixed-case Windows row to the normalized lowercase key
+        // inside the same transaction so only one canonical row exists.
+        db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       }
 
       const token = existing && !isExpired(existing, atMs) && ownerMatches(existing, args)
