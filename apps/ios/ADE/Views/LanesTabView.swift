@@ -321,6 +321,18 @@ struct LanesTabView: View, Equatable {
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }
+    // A lane leaves Active (or turns Stale) when its window ends, with no new
+    // data to say so: regroup at that moment. Replaced whenever the grouping
+    // changes, and cancelled while the tab is off screen.
+    .task(id: laneListPresentation.stateGrouping.nextBoundary) {
+      guard let boundary = laneListPresentation.stateGrouping.nextBoundary else { return }
+      let wait = boundary.timeIntervalSinceNow + 1
+      if wait > 0 {
+        try? await Task.sleep(for: .seconds(wait))
+      }
+      guard !Task.isCancelled else { return }
+      refreshLaneListPresentation()
+    }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
     .onChange(of: syncService.rosterRevision) { _, _ in
       let next = laneSnapshotsByHubRule(

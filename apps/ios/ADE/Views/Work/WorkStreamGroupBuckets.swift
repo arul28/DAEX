@@ -64,7 +64,8 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   /// records only an explicit open; a live group records only an explicit close
   /// (the lane folders' inverted-marker rule).
   var collapseMarker: String {
-    isQuiet ? "work-group-open:\(canonicalKey)" : "work-group:\(canonicalKey)"
+    let key = workCollapseMarkerKey(canonicalKey)
+    return isQuiet ? "work-group-open:\(key)" : "work-group:\(key)"
   }
 
   func isCollapsed(markers: Set<String>) -> Bool {
@@ -96,6 +97,20 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
       && lhs.latestActivityAt == rhs.latestActivityAt
       && lhs.isQuiet == rhs.isQuiet
   }
+}
+
+/// The collapse markers with this group open, and its Snoozed and Settled
+/// tails too, so a lane link can land on rows the group holds.
+func workCollapsedSectionIdsOpeningGroup(_ ids: Set<String>, bucket: WorkStreamGroupBucket) -> Set<String> {
+  var framed = ids
+  if bucket.isQuiet {
+    framed.insert(bucket.collapseMarker)
+  } else {
+    framed.remove(bucket.collapseMarker)
+  }
+  framed.insert(workStreamTailOpenMarker(.snoozed, groupKey: bucket.canonicalKey))
+  framed.insert(workStreamTailOpenMarker(.settled, groupKey: bucket.canonicalKey))
+  return framed
 }
 
 /// One lane's awake chats inside a Workstream Group.

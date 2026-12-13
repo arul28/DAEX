@@ -2364,19 +2364,35 @@ final class DatabaseService {
     guard !trimmedIds.isEmpty else { return }
     let json = SessionWorkGroupCoding.encode(group)
     try withLock {
-      for sessionId in Set(trimmedIds) {
-        if let json {
-          _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
-            try self.bindText(json, to: statement, index: 1)
-            try self.bindText(sessionId, to: statement, index: 2)
-          }
-        } else {
-          _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
-            try self.bindText(sessionId, to: statement, index: 1)
+      try inWorkGroupTransactionLocked {
+        for sessionId in Set(trimmedIds) {
+          if let json {
+            _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+              try self.bindText(json, to: statement, index: 1)
+              try self.bindText(sessionId, to: statement, index: 2)
+            }
+          } else {
+            _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+              try self.bindText(sessionId, to: statement, index: 1)
+            }
           }
         }
       }
       notifyDidChange(touchedTables: ["terminal_sessions"])
+    }
+  }
+
+  /// One group write as one transaction: a failure part-way leaves no member
+  /// changed, so the caller's rollback never meets a half-applied batch.
+  /// Listeners hear about it only after the commit.
+  private func inWorkGroupTransactionLocked(_ body: () throws -> Void) throws {
+    try exec("begin immediate")
+    do {
+      try body()
+      try exec("commit")
+    } catch {
+      try? exec("rollback")
+      throw error
     }
   }
 
@@ -2393,19 +2409,17 @@ final class DatabaseService {
     let rawIds = Set(groupIds.filter { !$0.isEmpty })
     var previous: [String: SessionWorkGroup] = [:]
     try withLock {
-      for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
-        // Each row keeps its own id, as the host's `updateWorkGroup` does: a
-        // merged group's copies stay distinct, only the display fields move.
-        var renamed = existing
-        renamed.name = group.name
-        renamed.icon = group.icon
-        renamed.color = group.color
-        guard let json = SessionWorkGroupCoding.encode(renamed) else { continue }
-        _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
-          try self.bindText(json, to: statement, index: 1)
-          try self.bindText(id, to: statement, index: 2)
+      try inWorkGroupTransactionLocked {
+        for (id, existing) in workGroupRowsLocked(sessionIds) where rawIds.contains(existing.id) {
+          // Each row keeps its own id, as the host's `updateWorkGroup` does: a
+          // merged group's copies stay distinct, only the display fields move.
+          guard let json = SessionWorkGroupCoding.encode(existing.renamed(like: group)) else { continue }
+          _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+            try self.bindText(json, to: statement, index: 1)
+            try self.bindText(id, to: statement, index: 2)
+          }
+          previous[id] = existing
         }
-        previous[id] = existing
       }
       if !previous.isEmpty {
         notifyDidChange(touchedTables: ["terminal_sessions"])
@@ -2419,11 +2433,13 @@ final class DatabaseService {
   func dissolveSessionWorkGroup(sessionIds: [String]) throws -> [String: SessionWorkGroup] {
     var previous: [String: SessionWorkGroup] = [:]
     try withLock {
-      for (id, existing) in workGroupRowsLocked(sessionIds) {
-        _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
-          try self.bindText(id, to: statement, index: 1)
+      try inWorkGroupTransactionLocked {
+        for (id, existing) in workGroupRowsLocked(sessionIds) {
+          _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+            try self.bindText(id, to: statement, index: 1)
+          }
+          previous[id] = existing
         }
-        previous[id] = existing
       }
       if !previous.isEmpty {
         notifyDidChange(touchedTables: ["terminal_sessions"])
@@ -2774,11 +2790,10 @@ final class DatabaseService {
              null, null, null, null, 0, null, null, null,
     \(dismissedSessionSelect)
     \(crossLaneSessionSelect)
-             , pr_status.status_json
+             , pr.merge_conflicts
         from pull_requests pr
         left join lanes l on l.id = pr.lane_id and l.project_id = pr.project_id
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
-        left join pull_request_snapshots pr_status on pr_status.pr_id = pr.id
     """
     let filteredSQL: String
     if laneId == nil {
@@ -2862,15 +2877,11 @@ final class DatabaseService {
         chatSessionIds: newlineSeparatedIds(statement, index: 22),
         dismissedChatSessionIds: newlineSeparatedIds(statement, index: 31),
         crossLaneChatSessionIds: newlineSeparatedIds(statement, index: 32),
-        // From the cached status snapshot; nil until the PR's status loads.
-        mergeConflicts: decodeJson(stringValue(statement, index: 33), as: PullRequestConflictProbe.self)?.mergeConflicts
+        // The row's own column, which desktop refreshes with the PR; nil when
+        // it has never been read.
+        mergeConflicts: columnIsNull(statement, index: 33) ? nil : sqlite3_column_int(statement, 33) != 0
       )
     }
-  }
-
-  /// The one field the PR list reads out of a cached `PrStatus` snapshot.
-  private struct PullRequestConflictProbe: Decodable {
-    var mergeConflicts: Bool?
   }
 
   func fetchPullRequestSnapshot(prId: String) -> PullRequestSnapshot? {

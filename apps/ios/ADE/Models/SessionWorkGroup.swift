@@ -39,6 +39,16 @@ struct SessionWorkGroup: Codable, Equatable, Hashable, Identifiable {
     )
   }
 
+  /// This copy with another copy's display fields: a rename keeps each row's
+  /// own id, as the host's `updateWorkGroup` does.
+  func renamed(like group: SessionWorkGroup) -> SessionWorkGroup {
+    var renamed = self
+    renamed.name = group.name
+    renamed.icon = group.icon
+    renamed.color = group.color
+    return renamed
+  }
+
   private enum CodingKeys: String, CodingKey {
     case id
     case name

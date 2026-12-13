@@ -393,10 +393,20 @@ enum WorkStreamGroupItem: Identifiable {
 /// The persisted "open" marker for a group's Snoozed or Settled tail. Tails
 /// start folded, so only an explicit open is recorded.
 func workStreamTailOpenMarker(_ kind: WorkQuietShelf, groupKey: String) -> String {
+  let key = workCollapseMarkerKey(groupKey)
   switch kind {
-  case .snoozed: return "snoozed-open:work-group:\(groupKey)"
-  case .settled: return "settled-open:work-group:\(groupKey)"
+  case .snoozed: return "snoozed-open:work-group:\(key)"
+  case .settled: return "settled-open:work-group:\(key)"
   }
+}
+
+/// A group key made safe for the comma-joined collapse marker list
+/// (`workSerializeCollapsedSectionIds`): a group named "Build, release" would
+/// otherwise split into two markers and never match again.
+func workCollapseMarkerKey(_ key: String) -> String {
+  key
+    .replacingOccurrences(of: "%", with: "%25")
+    .replacingOccurrences(of: ",", with: "%2C")
 }
 
 /// A group's expanded body as one flat run of list cells, so the rail knows

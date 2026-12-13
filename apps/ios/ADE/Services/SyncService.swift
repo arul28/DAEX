@@ -14743,14 +14743,19 @@ final class SyncService: ObservableObject {
         if firstError == nil { firstError = error }
       }
     }
-    try settleWorkGroupWrite(baseline: baseline, failedIds: failedIds, firstError: firstError)
+    try settleWorkGroupWrite(
+      baseline: baseline,
+      written: Dictionary(uniqueKeysWithValues: uniqueIds.map { ($0, group) }),
+      failedIds: failedIds,
+      firstError: firstError
+    )
   }
 
   /// Rename a group or change its glyph / colour on every member row. Each row
   /// keeps its own id; only the display fields move.
   ///
   /// `groupIds` are every raw id merged into the group (one per machine that
-  /// made it), and each is sent so every copy is renamed.
+  /// made it), so every copy is renamed.
   func updateWorkGroup(
     _ group: SessionWorkGroup,
     groupIds: [String],
@@ -14771,7 +14776,11 @@ final class SyncService: ObservableObject {
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.updateWorkGroup",
       rawGroupIds: rawGroupIds,
-      memberIds: memberIds
+      memberIds: memberIds,
+      rawIdByMember: baseline.mapValues(\.id),
+      // A rename that changes nothing means the group is gone there (say,
+      // dissolved on desktop while this editor was open): not a success.
+      zeroIsFailure: true
     ) { groupId in
       [
         "groupId": groupId,
@@ -14782,6 +14791,7 @@ final class SyncService: ObservableObject {
     }
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
+      written: baseline.mapValues { Optional($0.renamed(like: group)) },
       failedIds: failedIds,
       firstError: firstError
     )
@@ -14805,32 +14815,44 @@ final class SyncService: ObservableObject {
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.dissolveWorkGroup",
       rawGroupIds: rawGroupIds,
-      memberIds: memberIds
+      memberIds: memberIds,
+      rawIdByMember: baseline.mapValues(\.id),
+      // Already gone is what a dissolve wants.
+      zeroIsFailure: false
     ) { groupId in ["groupId": groupId] }
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
+      written: baseline.mapValues { _ -> SessionWorkGroup? in nil },
       failedIds: failedIds,
       firstError: firstError
     )
   }
 
-  /// Send one group command for every raw id to every computer holding a
-  /// member. A merged group can carry another machine's id: a raw id that one
-  /// computer does not hold must not undo the ids that did apply there, so a
-  /// computer fails only when none of its ids applied. Returns the members on
-  /// computers that failed, and the first error.
+  /// Send a group command to every computer holding a member.
+  ///
+  /// When this phone knows which raw ids a computer's chats carry
+  /// (`rawIdByMember`, from the local rows), exactly those are sent and every
+  /// one must apply. A computer whose chats this phone has no row for gets
+  /// every raw id of the group, since it may hold any of them, and passes when
+  /// one applies (a host refuses or zero-counts an id it does not hold).
+  /// Returns the members on computers that failed, and the first error.
   private func fanOutWorkGroupCommand(
     action: String,
     rawGroupIds: [String],
     memberIds: [String],
+    rawIdByMember: [String: String],
+    zeroIsFailure: Bool,
     args: (String) -> [String: Any]
   ) async -> (failedIds: [String], firstError: Error?) {
     var failedIds: [String] = []
     var firstError: Error?
     for (scope, ids) in workGroupScopesBySessionIds(memberIds) {
-      var applied = false
+      let knownIds = ids.compactMap { rawIdByMember[$0] }
+      let strict = knownIds.count == ids.count
+      let sendIds = strict ? Array(Set(knownIds)) : rawGroupIds
+      var applied = 0
       var scopeError: Error?
-      for groupId in rawGroupIds {
+      for groupId in sendIds {
         do {
           let result = try await sendCommand(
             action: action,
@@ -14838,41 +14860,51 @@ final class SyncService: ObservableObject {
             targetProjectId: scope.projectId,
             targetProjectRootPath: scope.rootPath
           )
-          // A host answers `updated: 0` for an id it does not hold; only a
-          // count above zero (or an older host that sends none) applied.
-          if ((result as? [String: Any])?["updated"] as? Int ?? 1) > 0 {
-            applied = true
+          // An older host that sends no count applied what it was asked.
+          let updated = (result as? [String: Any])?["updated"] as? Int ?? 1
+          if updated > 0 || !zeroIsFailure {
+            applied += 1
+          } else if strict, scopeError == nil {
+            scopeError = workGroupNotFoundError()
           }
         } catch {
-          // Logged even when another raw id applies on this computer. Some
-          // hosts refuse an id they do not hold ("not found") rather than
-          // answering `updated: 0`, so one refused id is not yet a failure.
           syncConnectLog.error(
             "work group command failed action=\(action, privacy: .public) group=\(groupId, privacy: .public) error=\(String(describing: error), privacy: .public)"
           )
           if scopeError == nil { scopeError = error }
         }
       }
-      if !applied, let scopeError {
+      let failed = strict ? applied < sendIds.count : applied == 0
+      if failed {
         failedIds += ids
-        if firstError == nil { firstError = scopeError }
+        if firstError == nil { firstError = scopeError ?? workGroupNotFoundError() }
       }
     }
     return (failedIds, firstError)
   }
 
+  private func workGroupNotFoundError() -> Error {
+    NSError(domain: "ADE", code: 404, userInfo: [
+      NSLocalizedDescriptionKey: "That workstream group is no longer on its computer.",
+    ])
+  }
+
   /// Finish an optimistic group write: the rows of each computer that refused
   /// go back to how they were, the rows a computer accepted stay, and the
-  /// first refusal is rethrown so the person hears about it.
+  /// first refusal is rethrown so the person hears about it. A row is only
+  /// restored while it still holds what this write put there (`written`): a
+  /// newer group change to the same chat wins over this rollback.
   private func settleWorkGroupWrite(
     baseline: [String: SessionWorkGroup?],
+    written: [String: SessionWorkGroup?],
     failedIds: [String],
     firstError: Error?
   ) throws {
     guard let firstError else { return }
     var rollbackError: Error?
     for id in failedIds {
-      guard let previous = baseline[id] else { continue }
+      guard let previous = baseline[id], let ours = written[id] else { continue }
+      guard database.fetchSession(id: id)?.workGroup == ours else { continue }
       do {
         try database.setSessionWorkGroup(sessionIds: [id], group: previous)
       } catch {

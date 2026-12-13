@@ -576,6 +576,16 @@ struct WorkSessionRow: View, Equatable {
     compactProviderLogo
     lineageMark(font: .caption2)
     compactTitle
+    // A quiet row in a Workstream Group can come from any lane: name it, so
+    // two chats with one title in two lanes stay apart.
+    if showsLaneIdentity {
+      Text(renderSignature.laneName)
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(laneTint.opacity(0.85))
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .layoutPriority(-2)
+    }
     // Settled rows sit under a Settled header that already says it, so a
     // "Done" capsule on each one repeats the section (desktop draws none).
     if let badge = capsuleBadge, !isSettled {

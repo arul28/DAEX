@@ -1324,6 +1324,20 @@ extension WorkRootListScreen {
       try? await Task.sleep(for: .milliseconds(100))
       guard !Task.isCancelled else { return }
       guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+    } else if !sessionPresentation.sessionGroups.contains(where: { $0.id == sectionId }),
+              let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
+                bucket.members.contains { $0.laneId == request.laneId }
+              })
+    {
+      // Every row of the lane moved into a Workstream Group: open that group
+      // (and its quiet tails, which may hold the lane's rows) and land on it.
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
+        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
+      )
+      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
+      try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled else { return }
+      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
     }
 
     withAnimation(.snappy) {

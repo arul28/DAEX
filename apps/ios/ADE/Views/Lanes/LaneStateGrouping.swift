@@ -110,6 +110,10 @@ struct LaneStateGroupingResult: Equatable {
   /// pins it (`pinned` in `buildLaneSidebarLayout`).
   var primary: [LaneListSnapshot]
   var groups: [LaneStateGroupBucket]
+  /// The next moment a lane crosses a time window (leaves Active after two
+  /// hours, or turns Stale after fourteen days) with nothing else changing.
+  /// The Lanes tab regroups then; nil when no lane is near one.
+  var nextBoundary: Date? = nil
 }
 
 let laneStateActiveWindow: TimeInterval = 2 * 60 * 60
@@ -133,7 +137,13 @@ func classifyLaneState(
   if lane.laneType == "primary" { return nil }
 
   let prs = currentBranchPullRequests(lane: lane, pullRequests: pullRequests)
-  let openPrs = prs.filter { $0.state == "open" || $0.state == "draft" }
+  // GitHub can already know a PR merged or closed while the DAEX row still
+  // says open (`selectTerminalGithubUpdate`); the row shows the terminal
+  // state, so that PR no longer asks for attention here either.
+  let terminalTagNumber = prTag.flatMap { $0.state == "merged" || $0.state == "closed" ? $0.githubPrNumber : nil }
+  let openPrs = prs.filter {
+    ($0.state == "open" || $0.state == "draft") && $0.githubPrNumber != terminalTagNumber
+  }
   if laneNeedsYou(snapshot: snapshot, openPrs: openPrs) {
     return .needsYou
   }
@@ -242,8 +252,25 @@ func buildLaneStateGrouping(
   }
   return LaneStateGroupingResult(
     primary: laneListDisplayOrder(primary),
-    groups: groups
+    groups: groups,
+    nextBoundary: laneStateNextBoundary(snapshots: snapshots, now: now)
   )
+}
+
+/// The earliest future end of a lane's Active window, or of its fourteen days
+/// before Stale (only with a known commit time, as Stale needs one).
+func laneStateNextBoundary(snapshots: [LaneListSnapshot], now: Date) -> Date? {
+  var next: Date?
+  for snapshot in snapshots where snapshot.lane.laneType != "primary" {
+    guard let latest = laneLatestActivityDate(snapshot) else { continue }
+    var windows = [laneStateActiveWindow]
+    if snapshot.lane.lastCommitAt != nil { windows.append(laneStateStaleAfter) }
+    for window in windows {
+      let boundary = latest.addingTimeInterval(window)
+      if boundary > now, next.map({ boundary < $0 }) ?? true { next = boundary }
+    }
+  }
+  return next
 }
 
 /// One state group's header on the Lanes tab: glyph, name, count, and a "…"

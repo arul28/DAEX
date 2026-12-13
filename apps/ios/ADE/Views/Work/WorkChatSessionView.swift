@@ -169,6 +169,9 @@ struct WorkChatConnectingFrame: View {
   /// Replaces the connecting line (no spinner): the chat is not on the
   /// phone, so nothing is loading.
   var unavailableNotice: String? = nil
+  /// The CTO and personal chats keep a reading width; a Work chat's frame
+  /// uses the whole column, like the chat that replaces it.
+  var readableWidth = false
 
   private var connectingText: String {
     guard let machineName = machineName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -190,6 +193,7 @@ struct WorkChatConnectingFrame: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
     }
+    .frame(maxWidth: readableWidth ? workChatReadableWidth : .infinity)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .adeAtmosphericBackground(.subtle)
     .adeInspectable("Work.Chat.Connecting")
@@ -3470,10 +3474,10 @@ struct WorkChatSessionView: View {
   }
 
   /// The thread's width. A Work chat uses the whole column on every device;
-  /// the CTO chat (the one carrying `ctoLive`) keeps its reading width, as the
-  /// CTO's other pages do.
+  /// the CTO chat (the one carrying `ctoLive`) and personal chats keep their
+  /// reading width, as the CTO's other pages do.
   private var chatColumnMaxWidth: CGFloat {
-    ctoLive == nil ? .infinity : workChatReadableWidth
+    ctoLive == nil && !isPersonalChat ? .infinity : workChatReadableWidth
   }
 
   /// Layout half of the chat column (structure + geometry preferences).

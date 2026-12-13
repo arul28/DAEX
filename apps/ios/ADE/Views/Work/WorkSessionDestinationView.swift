@@ -2917,7 +2917,8 @@ struct WorkSessionDestinationView: View {
           machineName: sessionDestinationNavigationSubtitle,
           held: held,
           sessionId: sessionId,
-          unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up."
+          unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up.",
+          readableWidth: ctoLiveModel != nil || personalChat
         )
       } else if initialLoadCompleted, let cloudState = sessionCloudLaneState {
         cloudUnavailableSessionView(state: cloudState)
@@ -3098,7 +3099,8 @@ struct WorkSessionDestinationView: View {
     WorkChatConnectingFrame(
       machineName: sessionDestinationNavigationSubtitle,
       held: cloudHeldThread(frame: nil),
-      sessionId: sessionId
+      sessionId: sessionId,
+      readableWidth: ctoLiveModel != nil || personalChat
     )
       .task(id: sessionId) { await watchChatConnecting() }
   }

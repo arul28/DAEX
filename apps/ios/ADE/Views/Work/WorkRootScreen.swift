@@ -3332,7 +3332,8 @@ struct WorkRootListScreen: View, Equatable {
           sessionListRow(
             child,
             compact: true,
-            showsLaneIdentity: true,
+            // Drawn under its parent, which already names the lane.
+            showsLaneIdentity: false,
             transitionNamespace: nil
           )
           .id(child.id)
