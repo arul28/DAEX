@@ -14860,6 +14860,7 @@ final class SyncService: ObservableObject {
     firstError: Error?
   ) throws {
     guard let firstError else { return }
+    var rollbackError: Error?
     for id in failedIds {
       guard let previous = baseline[id] else { continue }
       do {
@@ -14868,7 +14869,13 @@ final class SyncService: ObservableObject {
         syncConnectLog.error(
           "work group rollback failed session=\(id, privacy: .public) error=\(String(describing: error), privacy: .public)"
         )
+        if rollbackError == nil { rollbackError = error }
       }
+    }
+    // The phone would keep showing a change its computer refused: report it
+    // once per write (no ids or names in the context).
+    if let rollbackError {
+      CrashReporting.capture(rollbackError, context: ["area": "work_group_rollback"])
     }
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     throw firstError
