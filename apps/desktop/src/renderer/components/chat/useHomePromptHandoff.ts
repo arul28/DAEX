@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { parseAttachmentTokens } from "../../../shared/attachmentLabels";
 import type { AgentChatFileRef } from "../../../shared/types";
+import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
 import {
   claimHomePromptHandoff,
   clearHomeSendCover,
@@ -30,10 +32,11 @@ function matchesCurrentDestination(
 }
 
 export function stripHomeHandoffAttachmentChips(text: string): string {
-  return text
-    .replace(/\[\[daex-pending-attachment:[A-Za-z0-9._:-]{1,160}\]\] ?/g, "")
-    .replace(/\[(?:Image #\d+|File #\d+: [^\]]+)\]/g, "")
-    .trim();
+  let out = stripPendingAttachmentTokens(text);
+  for (const token of parseAttachmentTokens(out).reverse()) {
+    out = out.slice(0, token.start) + out.slice(token.end);
+  }
+  return out.trim();
 }
 
 /**
@@ -73,6 +76,8 @@ export function useHomePromptHandoff(args: {
   coverAllowed: boolean;
   /** The pane draws a chat with its first message: the cover can lift. */
   chatShowing: boolean;
+  /** The pane shows why a send stopped (a failure or a hint): the cover lifts so it can be read. */
+  stopped: boolean;
 }): HomePromptHandoff | null {
   const argsRef = useRef(args);
   argsRef.current = args;
@@ -204,8 +209,8 @@ export function useHomePromptHandoff(args: {
   // draft mode is too early: the draft still shows until the chat paints.
   const submittedId = cover?.phase === "submitted" ? cover.handoff.id : null;
   useEffect(() => {
-    if (submittedId && args.chatShowing) clearHomeSendCover(submittedId);
-  }, [args.chatShowing, submittedId]);
+    if (submittedId && (args.chatShowing || args.stopped)) clearHomeSendCover(submittedId);
+  }, [args.chatShowing, args.stopped, submittedId]);
 
   return cover && args.coverAllowed && args.coverMatches(cover.handoff.target) ? cover.handoff : null;
 }

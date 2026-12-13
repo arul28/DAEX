@@ -156,6 +156,14 @@ describe("home layout migration and chat-first routing contracts", () => {
     queueHomePromptHandoff({
       text: "Fix flaky CI",
       modelId: "opencode/opencode/big-pickle",
+      launch: {
+        fastMode: false,
+        pick: null,
+        laneMode: "new-lane",
+        reasoningEffort: null,
+        fastTier: null,
+        permissionMode: null,
+      },
       target: { kind: "project", rootPath: "C:\\Repo\\Alpha", bindingKey: "local:C:\\Repo\\Alpha" },
     });
     // Personal pane and parked Cloud tabs must not claim a locally pinned handoff; exact binding claims once.

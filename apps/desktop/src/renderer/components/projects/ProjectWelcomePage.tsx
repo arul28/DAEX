@@ -22,8 +22,6 @@ import {
   SquaresFour,
   Trash,
 } from "@phosphor-icons/react";
-import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { HelpMenu } from "../onboarding/HelpMenu";
 import { cloneTargetFor, projectMenuSections } from "./projectMenuEntries";
 import {
@@ -35,7 +33,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { useAddProjectRequest } from "../../state/addProjectRequest";
-import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { COLORS } from "../lanes/laneDesignTokens";
@@ -65,17 +63,14 @@ import {
   defaultHomePickerSelection,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
-import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import type { HomeProjectAction } from "../home/HomeProjectPicker";
 import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
-  queueHomePromptHandoff,
-  setPendingWorktreeHomeSend,
 } from "../../lib/homePromptHandoff";
-import { openHomeWorkDraft } from "./openHomeWorkDraft";
+import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useAccountStatus } from "../../lib/account";
@@ -785,8 +780,6 @@ export function ProjectWelcomePage() {
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
   const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
   const syncComposerDraftOwner = useHomeComposerDraftStore((state) => state.syncOwner);
-  const [composerSubmitting, setComposerSubmitting] = useState(false);
-  const composerSubmittingRef = useRef(false);
 
   // Scope the persisted Home composer draft to the active account.
   useEffect(() => {
@@ -816,206 +809,27 @@ export function ProjectWelcomePage() {
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
-    if (selectedComposerTarget.isLocal && selectedComposerTarget.row.rp.rootPath === preferredFirstRunRoot) {
+    if (selectedComposerTarget.isLocal && arePathsEqual(selectedComposerTarget.row.rp.rootPath, preferredFirstRunRoot)) {
       clearFirstRunPreferredProject();
       setPreferredFirstRunRoot(null);
       setManualSelection(selectedComposerTarget);
     }
   }, [preferredFirstRunRoot, selectedComposerTarget]);
 
-  const handleHomeComposerSubmit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
-    if (composerSubmittingRef.current) return false;
-    composerSubmittingRef.current = true;
-    setRowError(null);
-    setComposerSubmitting(true);
-    const store = useAppStore.getState();
-    const { target, text, modelId, attachments, launch, laneId } = payload;
-    const { pick } = launch;
-    // Seed Work with the exact machine too. A null machine would first mount
-    // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, attachments, launch, laneId };
-
-    try {
-      if (target.kind === "personal") {
-        try {
-          if (webMode) {
-            if (!workspace || !activeWebMachine) {
-              setRowError("No online computer is available for personal chats right now.");
-              return false;
-            }
-            const targetId = await workspace.connectMachineEntry(activeWebMachine);
-            await workspace.adapter.activateChats(targetId);
-          } else {
-            cancelNewTab();
-          }
-          queueHomePromptHandoff({ ...prompt, target: { kind: "personal" } });
-          navigate("/bots");
-          return true;
-        } catch (error) {
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open personal chats.`));
-          return false;
-        }
-      }
-
-      const finishLocalOpen = (requestedRootPath: string): boolean => {
-        const latest = useAppStore.getState();
-        const activeRootPath = latest.project?.rootPath ?? null;
-        const activeBinding = latest.projectBinding;
-        const matchesProject = activeRootPath != null && arePathsEqual(activeRootPath, requestedRootPath);
-        const matchesBinding = activeBinding == null
-          || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
-        if (!matchesProject || !matchesBinding) return false;
-        const activeBindingKey = activeBinding?.key ?? null;
-        if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
-        queueHomePromptHandoff({
-          ...prompt,
-          target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
-        });
-        navigate("/work");
-        return true;
-      };
-
-      if (!pick) return false;
-      if (pick.kind === "cloud") {
-        if (!isAdeCloudBinding(pick.binding)) return false;
-        try {
-          const { projectId, gitOriginUrl } = pick.binding;
-          const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
-            accountProjectId: projectId,
-            displayName: target.displayName,
-            gitOriginUrl,
-            iconDataUrl: pick.binding.iconDataUrl,
-          });
-          const { key } = adeCloudBinding(requested);
-          await store.openAdeCloudProject(requested);
-          const latest = useAppStore.getState();
-          const activeBinding = latest.projectBinding;
-          if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
-          if (!openHomeWorkDraft(laneId ?? "", activeBinding.targetId, key)) return false;
-          queueHomePromptHandoff({
-            ...prompt,
-            target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
-          });
-          navigate("/work");
-          return true;
-        } catch (error) {
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`));
-          return false;
-        }
-      }
-
-      if (pick.kind === "remote" && target.kind === "project") {
-        const { targetId, projectId } = pick;
-        const finishRemoteOpen = (expectedTargetId: string, openedBinding?: { key: string; targetId: string; projectId: string; rootPath?: string | null } | null): boolean => {
-          const latest = useAppStore.getState();
-          const activeBinding = latest.projectBinding;
-          const matchesStore = activeBinding?.kind === "remote"
-            && !isAdeCloudBinding(activeBinding)
-            && activeBinding.targetId === expectedTargetId
-            && activeBinding.projectId === projectId;
-          const matchesAdapter = webMode && workspace
-            && openedBinding != null
-            && openedBinding.targetId === expectedTargetId
-            && openedBinding.projectId === projectId
-            && workspace.adapter.getActiveBinding()?.key === openedBinding.key;
-          if (!matchesStore && !matchesAdapter) return false;
-          const resolvedBindingKey = matchesStore ? activeBinding.key : openedBinding!.key;
-          const resolvedRootPath = matchesStore
-            ? (latest.project?.rootPath ?? activeBinding.rootPath ?? null)
-            : (openedBinding?.rootPath ?? null);
-          if (!openHomeWorkDraft(laneId ?? "", expectedTargetId, resolvedBindingKey)) return false;
-          queueHomePromptHandoff({
-            ...prompt,
-            target: {
-              kind: "project",
-              rootPath: resolvedRootPath,
-              bindingKey: resolvedBindingKey,
-              accountProjectId: target.row.kind === "account" ? target.row.key : null,
-            },
-          });
-          navigate("/work");
-          return true;
-        };
-        try {
-          if (webMode && workspace) {
-            const machineKey = targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
-              ? targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length)
-              : null;
-            const machine = machineKey
-              ? webMachineByAccountKey.get(machineKey) ?? null
-              : webMachineByKey.get(targetId) ?? null;
-            if (machine) {
-              const connectedTargetId = await workspace.connectMachineEntry(machine);
-              const opened = await workspace.adapter.openProject(connectedTargetId, projectId);
-              return finishRemoteOpen(connectedTargetId, opened);
-            }
-            setRowError("This computer is offline. Choose another destination or try again.");
-            return false;
-          }
-          if (targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
-            setRowError("This computer is offline. Choose another destination or try again.");
-            return false;
-          }
-          await switchRemoteProject(targetId, projectId);
-          return finishRemoteOpen(targetId);
-        } catch (error) {
-          if (isSupersededRemoteOpenError(error)) return false;
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
-          return false;
-        }
-      }
-
-      if (pick.kind !== "local") return false;
-      try {
-        const inspection = target.kind === "local-folder"
-          ? await window.ade.project.inspectPath(pick.rootPath).catch(() => null)
-          : null;
-        const rootPath = inspection?.kind === "ade-managed-worktree" && inspection.parent?.rootPath
-          ? inspection.parent.rootPath
-          : inspection?.kind === "repo-root" && inspection.worktreeRoot
-            ? inspection.worktreeRoot
-            : pick.rootPath;
-        if (project?.rootPath && arePathsEqual(project.rootPath, rootPath) && store.projectBinding?.kind !== "remote") {
-          cancelNewTab();
-        } else {
-          await switchProjectToPath(rootPath);
-        }
-        const opened = finishLocalOpen(rootPath);
-        const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
-        if (!opened && wtPrompt) {
-          setPendingWorktreeHomeSend({
-            ...prompt,
-            parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
-            worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rootPath,
-            onConsumed: () => {
-              setComposerDraft("");
-              setComposerAttachments([]);
-            },
-          });
-        }
-        return opened;
-      } catch (error) {
-        setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
-        return false;
-      }
-    } finally {
-      composerSubmittingRef.current = false;
-      setComposerSubmitting(false);
-    }
-  }, [
-    activeWebMachine,
-    cancelNewTab,
-    navigate,
-    project?.rootPath,
-    setComposerDraft,
-    setComposerAttachments,
-    switchProjectToPath,
-    switchRemoteProject,
-    webMachineByAccountKey,
-    webMachineByKey,
+  const clearComposerAfterWorktreeSend = useCallback(() => {
+    setComposerDraft("");
+    setComposerAttachments([]);
+  }, [setComposerAttachments, setComposerDraft]);
+  const { submit: handleHomeComposerSubmit, submitting: composerSubmitting } = useHomeComposerSend({
     webMode,
     workspace,
-  ]);
+    activeWebMachine,
+    webMachineByKey,
+    webMachineByAccountKey,
+    projectRootPath: project?.rootPath ?? null,
+    setRowError,
+    onWorktreeSendConsumed: clearComposerAfterWorktreeSend,
+  });
 
   // The page's own card look, when the user set one in edit mode. Scoped to
   // this page: the same tokens drive every other kit card in the app.

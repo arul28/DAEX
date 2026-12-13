@@ -71,9 +71,7 @@ export function WorktreeOpenDialog() {
     }
     const activeBindingKey = activeBinding?.key ?? null;
     const explicitLaneId = laneIdHint?.trim() || null;
-    const launch = pending.launch
-      ? (explicitLaneId ? { ...pending.launch, laneMode: null } : pending.launch)
-      : undefined;
+    const launch = explicitLaneId ? { ...pending.launch, laneMode: null } : pending.launch;
     if (!openHomeWorkDraft(explicitLaneId ?? "", null)) return false;
     queueHomePromptHandoff({
       text: pending.text,

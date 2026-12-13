@@ -2,6 +2,8 @@ import { create } from "zustand";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
+import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
+import { showToast } from "../app/toast/toastStore";
 
 /**
  * The home page's widget layout: which widgets, in what order, at what size,
@@ -118,6 +120,16 @@ function normalizeHomeChatMode(value: unknown): HomeChatMode {
   return value === "hybrid" ? "hybrid" : "chat";
 }
 
+/** The mode itself when it is a chat mode ("chat" or "hybrid"); undefined for the dashboard. */
+function chatModeOf(mode: HomeMode): HomeChatMode | undefined {
+  return mode === "chat" || mode === "hybrid" ? mode : undefined;
+}
+
+/** The chat mode the Chat | Dashboard switch returns to: the active one, else the one stored. */
+function resolveLastChatMode(active: HomeLayout, stored: unknown): HomeChatMode {
+  return chatModeOf(active.mode) ?? normalizeHomeChatMode(stored);
+}
+
 export function defaultHomeLayout(mode: HomeMode = "chat"): HomeLayout {
   return {
     mode,
@@ -208,7 +220,7 @@ function defaultLayouts(mode: HomeMode = "chat"): HomeLayouts {
     version: 2,
     defaultStack: HOME_DEFAULT_STACK_VERSION,
     activeId: DEFAULT_PRESET_ID,
-    lastChatMode: mode === "hybrid" ? "hybrid" : "chat",
+    lastChatMode: normalizeHomeChatMode(mode),
     presets: [{ id: DEFAULT_PRESET_ID, name: "Default", layout: defaultHomeLayout(mode) }],
   };
 }
@@ -228,7 +240,7 @@ function withShippedDefaultStack(layouts: HomeLayouts, mode: HomeMode = "dashboa
     version: 2,
     defaultStack: HOME_DEFAULT_STACK_VERSION,
     activeId: DEFAULT_PRESET_ID,
-    lastChatMode: layouts.lastChatMode ?? (mode === "hybrid" ? "hybrid" : "chat"),
+    lastChatMode: layouts.lastChatMode ?? normalizeHomeChatMode(mode),
     presets: [shipped, ...others],
   };
 }
@@ -281,11 +293,7 @@ export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLay
       const activeId = typeof raw.activeId === "string" && seen.has(raw.activeId) ? raw.activeId : presets[0]!.id;
       const stack = storedDefaultStack(stored);
       const active = presets.find((preset) => preset.id === activeId)?.layout ?? presets[0]!.layout;
-      const lastChatMode: HomeChatMode = active.mode === "hybrid"
-        ? "hybrid"
-        : active.mode === "chat"
-          ? "chat"
-          : normalizeHomeChatMode(raw.lastChatMode);
+      const lastChatMode = resolveLastChatMode(active, raw.lastChatMode);
       const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, lastChatMode, presets };
       return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts, "dashboard");
     }
@@ -519,8 +527,7 @@ type HomeLayoutStore = {
 export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
   const save = (presets: HomeLayoutPreset[], activeId: string, nextLastChatMode?: HomeChatMode) => {
     const active = (presets.find((preset) => preset.id === activeId) ?? presets[0]!).layout;
-    const lastChatMode: HomeChatMode = nextLastChatMode
-      ?? (active.mode === "chat" || active.mode === "hybrid" ? active.mode : get().lastChatMode);
+    const lastChatMode: HomeChatMode = nextLastChatMode ?? chatModeOf(active.mode) ?? get().lastChatMode;
     const layouts: HomeLayouts = { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId, lastChatMode, presets };
     writeStoredLayouts(layouts);
     set({ presets, activeId, layout: active, lastChatMode });
@@ -532,11 +539,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
   const withItems = (items: HomeLayoutItem[]) => commit({ ...get().layout, items });
   const initial = typeof window === "undefined" ? defaultLayouts("chat") : readStoredLayouts();
   const initialActive = activeLayout(initial);
-  const initialLastChatMode: HomeChatMode = initialActive.mode === "hybrid"
-    ? "hybrid"
-    : initialActive.mode === "chat"
-      ? "chat"
-      : normalizeHomeChatMode(initial.lastChatMode);
+  const initialLastChatMode = resolveLastChatMode(initialActive, initial.lastChatMode);
   return {
     layout: initialActive,
     presets: initial.presets,
@@ -544,13 +547,10 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
     lastChatMode: initialLastChatMode,
     editing: false,
     setEditing: (editing) => set({ editing }),
-    setMode: (mode) => commit(
-      { ...get().layout, mode },
-      mode === "chat" || mode === "hybrid" ? mode : undefined,
-    ),
+    setMode: (mode) => commit({ ...get().layout, mode }, chatModeOf(mode)),
     switchChatDashboard: (tab) => {
       const target: HomeMode = tab === "dashboard" ? "dashboard" : get().lastChatMode;
-      commit({ ...get().layout, mode: target }, target === "chat" || target === "hybrid" ? target : undefined);
+      commit({ ...get().layout, mode: target }, chatModeOf(target));
     },
     moveCell: (fromId, toId, side) => withItems(moveCell(get().layout.items, fromId, toId, side)),
     nudgeCell: (id, delta) => withItems(nudgeCell(get().layout.items, id, delta)),
@@ -665,11 +665,7 @@ export function reloadHomeLayoutsFromStorage(): void {
     presets: layouts.presets,
     activeId: layouts.activeId,
     layout: active,
-    lastChatMode: active.mode === "hybrid"
-      ? "hybrid"
-      : active.mode === "chat"
-        ? "chat"
-        : normalizeHomeChatMode(layouts.lastChatMode),
+    lastChatMode: resolveLastChatMode(active, layouts.lastChatMode),
   });
 }
 
@@ -702,3 +698,27 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
     return { ownerUserId: userId, draft: "", attachments: [] };
   }),
 }));
+
+// A Home prompt no pane took goes back on Home: at once into an empty box,
+// else under what was typed since, when the person asks.
+subscribeHomePromptHandoffExpired((handoff) => {
+  const restore = () => {
+    const store = useHomeComposerDraftStore.getState();
+    const typed = store.draft.trim();
+    store.setDraft(typed ? `${store.draft}\n\n${handoff.text}` : handoff.text);
+    store.setAttachments((current) => [...current, ...handoff.attachments]);
+  };
+  const store = useHomeComposerDraftStore.getState();
+  if (!store.draft.trim() && store.attachments.length === 0) {
+    restore();
+    showToast({ tone: "warning", title: "Your prompt didn't send", message: "It's back on Home." });
+    return;
+  }
+  showToast({
+    tone: "warning",
+    title: "Your prompt didn't send",
+    message: "Put it back on Home, under what you typed?",
+    actions: [{ label: "Put it back", onClick: restore }],
+  });
+});
+

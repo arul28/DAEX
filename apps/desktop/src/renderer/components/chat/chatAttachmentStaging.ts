@@ -186,7 +186,7 @@ export async function stageAttachmentBytesFromFile(args: {
   if (args.holdOnDevice) {
     const heldPath = holdAttachmentBytes({ data, filename, mimeType });
     if (!heldPath) {
-      throw new Error("This file is too large to attach while the computer is asleep or offline. Wake it first or attach a smaller file.");
+      throw new Error("This file is too large to keep on this device until you send. Attach a smaller file.");
     }
     return { path: heldPath, mimeType, previewDataUrl };
   }

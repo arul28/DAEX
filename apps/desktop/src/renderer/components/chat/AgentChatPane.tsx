@@ -368,7 +368,7 @@ import {
   settleChatHistoryRead,
   trimChatEventHistory,
 } from "./chatHistoryWindow";
-import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 /** No nesting to resolve in the pane's own shell filter: one hop, the chat. */
 const NO_NESTING: ReadonlyMap<string, string> = new Map();
 /** A pane locked to one chat has no spawned children in its session list. */
@@ -552,51 +552,15 @@ import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, 
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
 import { useHomePromptHandoff } from "./useHomePromptHandoff";
 import { HomeSendCover } from "./HomeSendCover";
-import { matchesHomePromptProjectTarget, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
+import { matchesHomePromptProjectTarget, peekHomePromptHandoff, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
+import {
+  nextStashedPreHandoffDraftId,
+  popStashedPreHandoffDraft,
+  pushStashedPreHandoffDraft,
+  removeStashedPreHandoffDraft,
+  type StashedPreHandoffDraft,
+} from "./homeHandoffDraftStash";
 
-type StashedPreHandoffDraft = {
-  id: string;
-  text: string;
-  attachments: AgentChatFileRef[];
-  contextAttachments: AgentChatContextAttachment[];
-  iosElementContextItems: IosElementContextItem[];
-  appControlContextItems: AppControlContextItem[];
-  builtInBrowserContextItems: BuiltInBrowserContextItem[];
-};
-
-// Holds complete pre-handoff Work/Personal drafts (text, files, and all context
-// items) in a per-scope stack whenever a Home send displaces a draft that could
-// not be durably saved in full to Saved Drafts, so subsequent blocked sends
-// never overwrite earlier recoverable drafts.
-const stashedPreHandoffDraftsByKey = new Map<string, StashedPreHandoffDraft[]>();
-let stashedPreHandoffDraftSeq = 0;
-
-function pushStashedPreHandoffDraft(key: string, snapshot: StashedPreHandoffDraft): void {
-  const stack = stashedPreHandoffDraftsByKey.get(key);
-  if (stack) {
-    stack.push(snapshot);
-  } else {
-    stashedPreHandoffDraftsByKey.set(key, [snapshot]);
-  }
-}
-
-function removeStashedPreHandoffDraft(key: string, snapshotId: string): StashedPreHandoffDraft | null {
-  const stack = stashedPreHandoffDraftsByKey.get(key);
-  if (!stack || stack.length === 0) return null;
-  const index = stack.findIndex((entry) => entry.id === snapshotId);
-  if (index < 0) return null;
-  const [removed] = stack.splice(index, 1);
-  if (stack.length === 0) stashedPreHandoffDraftsByKey.delete(key);
-  return removed ?? null;
-}
-
-function popStashedPreHandoffDraft(key: string): StashedPreHandoffDraft | null {
-  const stack = stashedPreHandoffDraftsByKey.get(key);
-  if (!stack || stack.length === 0) return null;
-  const popped = stack.pop() ?? null;
-  if (stack.length === 0) stashedPreHandoffDraftsByKey.delete(key);
-  return popped;
-}
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -681,12 +645,13 @@ import { releaseDeletedTerminalIds, rememberKnownTerminalId } from "./knownTermi
 import {
   collectDraftVisualAttachmentPaths,
   useDraftAttachmentTransfer,
+  isPortableDraftAttachment,
 } from "./draftAttachmentTransfer";
 import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } from "./chatNotice";
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { hasHeldAttachments, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -4652,6 +4617,38 @@ type UnsentSendRestore = {
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
 };
 
+/** Builds a draft's saved copy, at save time, from one render's fields. */
+type ComposerDraftSnapshotBuilder = (
+  overrideText?: string,
+  overrideUpdatedAt?: string,
+  overrideKeepsMachineDefaults?: boolean,
+) => ComposerDraftStorageSnapshot;
+
+/** What a draft launch sent, to take out of a save of those keys queued before the box let go of it. */
+type SentDraftItemsClear = {
+  storageKeys: ReadonlySet<string>;
+  /** The builder of the render before the clear: only a save it built is stale. */
+  staleBuild: ComposerDraftSnapshotBuilder | null;
+  clear: (saved: ComposerDraftStorageSnapshot) => ComposerDraftStorageSnapshot;
+};
+
+/** A queued draft save's copy, without what a launch just sent when the save predates the clear. */
+function resolveQueuedDraftSnapshot(
+  pending: {
+    storageKey: string;
+    text: string;
+    editedAtMs: number;
+    keepsMachineDefaults: boolean;
+    snapshot: ComposerDraftStorageSnapshot | null;
+    buildSnapshot: ComposerDraftSnapshotBuilder;
+  },
+  sent: SentDraftItemsClear | null,
+): ComposerDraftStorageSnapshot {
+  if (pending.snapshot) return pending.snapshot;
+  const built = pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+  return sent?.storageKeys.has(pending.storageKey) && pending.buildSnapshot === sent.staleBuild ? sent.clear(built) : built;
+}
+
 /** False when the storage refused it (full). */
 function writeComposerDraftSnapshot(storageKey: string, snapshot: ComposerDraftStorageSnapshot): boolean {
   try {
@@ -6025,7 +6022,7 @@ export function AgentChatPane({
     editedAtMs: number;
     keepsMachineDefaults: boolean;
     snapshot: ComposerDraftStorageSnapshot | null;
-    buildSnapshot: (overrideText?: string, overrideUpdatedAt?: string, overrideKeepsMachineDefaults?: boolean) => ComposerDraftStorageSnapshot;
+    buildSnapshot: ComposerDraftSnapshotBuilder;
   } | null>(null);
   /**
    * The items a draft launch just sent, removed from a save of those draft
@@ -6035,12 +6032,8 @@ export function AgentChatPane({
    * sent files back into the draft. A save built after that render (a restore
    * of a failed launch, a new file) is left alone.
    */
-  const sentDraftItemsClearRef = useRef<{
-    storageKeys: ReadonlySet<string>;
-    staleBuild: unknown;
-    clear: (saved: ComposerDraftStorageSnapshot) => ComposerDraftStorageSnapshot;
-  } | null>(null);
-  const composerDraftBuildRef = useRef<unknown>(null);
+  const sentDraftItemsClearRef = useRef<SentDraftItemsClear | null>(null);
+  const composerDraftBuildRef = useRef<ComposerDraftSnapshotBuilder | null>(null);
   const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
     storageKey: string;
@@ -13142,6 +13135,10 @@ export function AgentChatPane({
   // Files kept on this device that this pane's sends copied to the chat's
   // machine: their bytes go once the bubble and the box stop showing them.
   const sentHeldAttachmentPathsRef = useRef(new Set<string>());
+  // Held files a draft launch saved on its machine, before that launch is
+  // committed: they join `sentHeldAttachmentPathsRef` (whose bytes may then go)
+  // only when the launch clears the box, so a launch that stops early keeps them.
+  const launchHeldAttachmentPathsRef = useRef(new Set<string>());
   useEffect(() => {
     releaseSentHeldAttachments(sentHeldAttachmentPathsRef.current, optimisticOutgoingMessage, attachments);
   }, [attachments, optimisticOutgoingMessage]);
@@ -15168,11 +15165,7 @@ export function AgentChatPane({
     const pending = pendingComposerDraftWriteRef.current;
     pendingComposerDraftWriteRef.current = null;
     if (!pending) return;
-    const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
-    const sent = sentDraftItemsClearRef.current;
-    const snapshot = sent?.storageKeys.has(pending.storageKey) && !pending.snapshot && pending.buildSnapshot === sent.staleBuild
-      ? sent.clear(built)
-      : built;
+    const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
@@ -15792,11 +15785,7 @@ export function AgentChatPane({
       pendingComposerDraftWriteRef.current = null;
       composerDraftWriteTimerRef.current = null;
       if (pending) {
-        const built = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
-        const sent = sentDraftItemsClearRef.current;
-        const snapshot = sent?.storageKeys.has(pending.storageKey) && !pending.snapshot && pending.buildSnapshot === sent.staleBuild
-          ? sent.clear(built)
-          : built;
+        const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
         rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
         writeComposerDraftSnapshot(pending.storageKey, snapshot);
       }
@@ -16516,6 +16505,9 @@ export function AgentChatPane({
     setIosElementContextItems((current) => removeSubmittedDraftItems(current, snapshot.iosContextItems, sameStoredDraftItem));
     setAppControlContextItems((current) => removeSubmittedDraftItems(current, snapshot.appControlContextItems, sameStoredDraftItem));
     setBuiltInBrowserContextItems((current) => removeSubmittedDraftItems(current, snapshot.builtInBrowserContextItems, sameStoredDraftItem));
+    // The launch is committed: the held files it saved may give up their bytes.
+    for (const path of launchHeldAttachmentPathsRef.current) sentHeldAttachmentPathsRef.current.add(path);
+    launchHeldAttachmentPathsRef.current.clear();
   }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit]);
 
   // A CLI launch has no thread until the session exists. The prompt stays in
@@ -17686,12 +17678,14 @@ export function AgentChatPane({
     // Taken at Send, before any await: a new draft asked for after this
     // keeps the screen (`launchMayOpenItsSession`).
     const newDraftMarkAtSend = markNewDraftRequests(workDraftProjectStateKey);
-    // Files kept on this device (Home holds them for a project this window
-    // could not write to before its tab opened, and for DAEX Cloud) are saved
-    // now where this draft saves its own files, so every launch below carries
-    // them as it carries those. One that can't be saved sends nothing: the
-    // draft keeps the message and every file.
-    if (hasHeldAttachments(snapshot.attachments)) {
+    // Files Home handed over are saved now where this draft saves its own, so
+    // every launch below carries them as it carries those: files kept on this
+    // device (Home holds them for a project this window could not write to
+    // before its tab opened, and for DAEX Cloud), and files saved on another
+    // computer (Home could not copy them before that computer was connected).
+    // One that can't be saved sends nothing: the draft keeps the message and
+    // every file.
+    if (snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
       try {
         const deviceHeld = await prepareDeviceHeldForSend({
           api: agentChatApiRef.current,
@@ -17701,9 +17695,10 @@ export function AgentChatPane({
           carriesComments: false,
           machineRests: false,
           machineName: draftMachineDisplayNameRef.current,
+          copySavedElsewhere: true,
         });
         snapshot = { ...snapshot, attachments: deviceHeld.attachments };
-        for (const path of deviceHeld.stagedHeldPaths) sentHeldAttachmentPathsRef.current.add(path);
+        for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
       } catch (heldError) {
         setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
         return;
@@ -20757,7 +20752,9 @@ export function AgentChatPane({
       const deviceHeld = await prepareDeviceHeldForSend({
         api: agentChatApiRef.current,
         sessionId: selectedSessionId,
-        pin: selectedSessionId ? chatApiPinAtSend : draftExecutionBindingRef.current,
+        // A draft's first send: a personal pane has no project binding, so its
+        // adapter's own pin (`chatApiPin`) names where held files go.
+        pin: selectedSessionId ? chatApiPinAtSend : chatApiPin(draftExecutionBindingRef.current, isBoundScopePaneRef.current),
         attachments: attachmentsSnapshot,
         carriesComments: includeThreadComments && threadCommentsSessionAtSend != null,
         machineRests: chatComputerRestingAtSend,
@@ -24400,6 +24397,16 @@ export function AgentChatPane({
   const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
   const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
   homeHandoffStashKeyRef.current = homeHandoffStashKey;
+  // Puts a draft a Home send displaced back in the box: words, files and every context item.
+  const restoreStashedDraft = useCallback((stashed: StashedPreHandoffDraft, companionKey: string) => {
+    setAttachments(stashed.attachments);
+    setContextAttachments(stashed.contextAttachments);
+    setIosElementContextItems(stashed.iosElementContextItems);
+    setAppControlContextItems(stashed.appControlContextItems);
+    setBuiltInBrowserContextItems(stashed.builtInBrowserContextItems);
+    setDraft(stashed.text);
+    rememberDraftText(draftsPerSessionRef.current, companionKey, stashed.text);
+  }, [setAttachments, setDraft]);
   useEffect(() => {
     const prev = prevSelectedSessionIdForStashRef.current;
     prevSelectedSessionIdForStashRef.current = selectedSessionId;
@@ -24408,27 +24415,24 @@ export function AgentChatPane({
     if (prev == null || selectedSessionId != null) return;
     if (stripPendingAttachmentTokens(draftStore.get()).trim().length > 0 || hasComposerDraftContentBesidesText) return;
     const stashed = popStashedPreHandoffDraft(homeHandoffStashKey);
-    if (!stashed) return;
-    setAttachments(stashed.attachments);
-    setContextAttachments(stashed.contextAttachments);
-    setIosElementContextItems(stashed.iosElementContextItems);
-    setAppControlContextItems(stashed.appControlContextItems);
-    setBuiltInBrowserContextItems(stashed.builtInBrowserContextItems);
-    setDraft(stashed.text);
-    rememberDraftText(draftsPerSessionRef.current, companionStateKey, stashed.text);
-  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, selectedSessionId, setAttachments, setDraft]);
+    if (stashed) restoreStashedDraft(stashed, companionStateKey);
+  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, restoreStashedDraft, selectedSessionId]);
 
+  // A Home prompt for this tab's project (by its binding, not the draft's machine yet).
+  const homeHandoffTargetsThisTab = (target: HomePromptHandoffTarget) => matchesHomePromptProjectTarget(target, {
+    rootPath: projectRoot,
+    bindingKey: projectBinding?.key,
+    accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+  });
   const homeSendCover = useHomePromptHandoff({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
     chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
+    stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
     coverMatches: (target) => (chatScope?.kind === "personal"
       ? target.kind === "personal"
-      : matchesHomePromptProjectTarget(target, {
-        rootPath: projectRoot,
-        bindingKey: projectBinding?.key,
-        accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
-      })),
+      : homeHandoffTargetsThisTab(target)),
     enabled: homeHandoffWork || homeHandoffPersonal,
     ready: homeHandoffReady,
     isPersonal: homeHandoffPersonal,
@@ -24447,11 +24451,7 @@ export function AgentChatPane({
       if (!homeHandoffWork) return homeHandoffPersonal && handoff.target.kind === "personal";
       // A parked tab's remembered "Run on" may name the right copy. Only the
       // targeted tab can reconcile its machine and lane or claim this draft.
-      if (!draftMachineSelectionReconciled || !matchesHomePromptProjectTarget(handoff.target, {
-        rootPath: projectRoot,
-        bindingKey: projectBinding?.key,
-        accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
-      })) return false;
+      if (!draftMachineSelectionReconciled || !homeHandoffTargetsThisTab(handoff.target)) return false;
       const cloud = isAdeCloudBinding(projectBinding);
       if ((cloud && !adeCloud.available) || (!cloud && adeCloudStartOnDraft)) return false;
       if (cloud !== adeCloudMode || cursorCloudMode || devinCloudMode
@@ -24472,7 +24472,7 @@ export function AgentChatPane({
         }
         return !draftNewLaneConfig;
       }
-      const mode = handoff.launch?.laneMode;
+      const mode = handoff.launch.laneMode;
       if (!mode) return true;
       // Resolve Primary on this machine only. Moving lanes can remount the
       // composer, so leave the prompt queued until the new draft hydrates.
@@ -24489,12 +24489,12 @@ export function AgentChatPane({
       const chosenLaneId = explicitLaneId?.trim() || null;
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
-        : launch?.laneMode !== "primary" || homePrimaryLane != null;
+        : launch.laneMode !== "primary" || homePrimaryLane != null;
       if (!laneReady) {
         setError({
           message: chosenLaneId
             ? "The selected worktree lane is unavailable. Choose a lane to send."
-            : "Primary is unavailable on this computer. Choose a lane to send.",
+            : `${PRIMARY_LANE_DISPLAY_NAME} is unavailable on this computer. Choose a lane to send.`,
           kind: "status",
         });
       }
@@ -24502,7 +24502,6 @@ export function AgentChatPane({
       const pick = latestPickHandlersRef.current.picker;
       const applied = pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
       if (applied !== true) return false;
-      if (!launch) return laneReady;
       const permission = launch.permissionMode;
       if (permission) {
         const provider = launch.presetId
@@ -24525,7 +24524,6 @@ export function AgentChatPane({
       if (chosenLaneId && ((adeCloudMode ? adeCloudLaneId !== chosenLaneId : draftShelfLaneValue !== chosenLaneId) || draftNewLaneConfig)) {
         return false;
       }
-      if (!launch) return true;
       if (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode)) return false;
       if (!chosenLaneId && launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
       if (!chosenLaneId && launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
@@ -24566,7 +24564,7 @@ export function AgentChatPane({
       if (hasPrevDraft) {
         const snapshotKey = homeHandoffStashKey;
         const snapshotCompanionKey = companionStateKey;
-        const snapshotId = `stash-${++stashedPreHandoffDraftSeq}`;
+        const snapshotId = nextStashedPreHandoffDraftId();
         const snapshot: StashedPreHandoffDraft = {
           id: snapshotId,
           text: prevRawText,
@@ -24591,13 +24589,7 @@ export function AgentChatPane({
                 }
                 const kept = removeStashedPreHandoffDraft(snapshotKey, snapshotId);
                 if (!kept) return;
-                setAttachments(kept.attachments);
-                setContextAttachments(kept.contextAttachments);
-                setIosElementContextItems(kept.iosElementContextItems);
-                setAppControlContextItems(kept.appControlContextItems);
-                setBuiltInBrowserContextItems(kept.builtInBrowserContextItems);
-                setDraft(kept.text);
-                rememberDraftText(draftsPerSessionRef.current, snapshotCompanionKey, kept.text);
+                restoreStashedDraft(kept, snapshotCompanionKey);
                 setComposerFocusRequest((current) => current + 1);
               },
             }],
@@ -24620,7 +24612,8 @@ export function AgentChatPane({
             .then(() => {
               removeStashedPreHandoffDraft(snapshotKey, snapshotId);
             })
-            .catch(() => {
+            .catch((error: unknown) => {
+              captureError(error, { fingerprint: ["home-handoff", "stash-to-drafts"], level: "warning", handled: true });
               notifyRecoverable("Couldn't save your previous draft to Drafts, so it was kept in memory.");
             });
         } else {

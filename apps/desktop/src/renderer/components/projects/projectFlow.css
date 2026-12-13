@@ -148,6 +148,21 @@
   font-size: 12.5px;
 }
 .ade-project-panel .ade-project-repos :is(input, button):focus-visible { outline-offset: -2px; }
+.ade-project-repo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ade-project-repo-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-project-repo-when { font-family: var(--font-sans); font-size: 11px; color: var(--color-muted-fg); }
 .ade-project-list-note, .ade-project-error, .ade-project-preview {
   display: flex;
   align-items: center;

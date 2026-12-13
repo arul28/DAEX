@@ -14,12 +14,12 @@ import { BRAND } from "../../../shared/brand";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { isImeComposing } from "../../lib/imeComposition";
 import { extractError } from "../../lib/format";
-import { getProjectIconFromCache, setProjectIconCache } from "../../lib/projectIconCache";
 import { showToast } from "../app/toast/toastStore";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
+import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
   homePickerPlaceholder,
   homePickLabel,
@@ -27,35 +27,8 @@ import {
   type HomePickerSelection,
   type HomeProjectPickerGroups,
 } from "./homeProjectPickerModel";
+import { ProjectGlyph } from "../projects/ProjectGlyph";
 
-function ProjectGlyph({
-  iconDataUrl,
-  rootPath,
-}: {
-  iconDataUrl: string | null;
-  rootPath: string | null;
-}) {
-  const [icon, setIcon] = useState<string | null>(() => (rootPath ? getProjectIconFromCache(rootPath)?.dataUrl ?? null : null));
-  useEffect(() => {
-    const cached = rootPath ? getProjectIconFromCache(rootPath) : null;
-    setIcon(cached?.dataUrl ?? null);
-    if (iconDataUrl || !rootPath || cached) return undefined;
-    let cancelled = false;
-    void window.ade?.project?.resolveIcon?.(rootPath).then((next) => {
-      setProjectIconCache(rootPath, next);
-      if (!cancelled) setIcon(next.dataUrl);
-    }, () => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [iconDataUrl, rootPath]);
-  const src = iconDataUrl ?? icon;
-  return src ? (
-    <img src={src} alt="" aria-hidden draggable={false} className="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain" />
-  ) : (
-    <Folder size={14} aria-hidden className="shrink-0 text-muted-fg" />
-  );
-}
 
 // Keep the current result in the native tab order. Enter/Space activate a
 // focused button, and Escape is handled by the enclosing Radix popover.
@@ -248,11 +221,7 @@ export function HomeProjectPicker({
           data-testid="home-project-picker-trigger"
           aria-label={`Project: ${triggerLabel}`}
           data-open={open ? "true" : "false"}
-          className={cn(
-            "ade-lane-trigger inline-flex h-7 min-w-0 max-w-[220px] shrink items-center gap-1.5 rounded-md border-0 bg-transparent px-2 font-sans text-[11px] font-medium transition-colors duration-100",
-            "hover:bg-fg/[0.06] hover:text-fg/85 data-[open=true]:bg-fg/[0.06] data-[open=true]:text-fg/85",
-            selected == null ? "text-fg/85" : "text-muted-fg/75",
-          )}
+          className={cn(HOME_SHELF_TRIGGER_CLASS, "max-w-[220px]", selected == null && "text-fg/85")}
         >
           {triggerGlyph}
           <span className="min-w-0 truncate">{triggerLabel}</span>

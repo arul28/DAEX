@@ -1,7 +1,9 @@
 import { motion } from "motion/react";
+import { attachmentLabelName, labelAttachments, parseAttachmentTokens } from "../../../shared/attachmentLabels";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { ChipText } from "./ChipText";
+import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
 import { CHAT_TRANSCRIPT_GLASS_CARD_CLASS, CHAT_USER_MESSAGE_CARD_STYLE } from "./chatTranscriptChrome";
 
 /**
@@ -16,9 +18,12 @@ export function HomeSendCover({
   text: string;
   attachments: readonly AgentChatFileRef[];
 }) {
-  const shown = text.replace(/\[\[daex-pending-attachment:[^\]]*\]\] ?/g, "");
+  const shown = stripPendingAttachmentTokens(text);
   // Files the text names with a chip render inline; the rest go under it.
-  const files = attachments.filter((_, index) => !new RegExp(`\\[(?:Image #${index + 1}\\]|File #${index + 1}:)`).test(shown));
+  // Images and files are numbered apart (`labelAttachments`).
+  const named = new Set(parseAttachmentTokens(shown).map((token) => `${token.kind}:${token.ordinal}`));
+  const labels = labelAttachments(attachments);
+  const files = attachments.filter((_, index) => !named.has(`${labels[index]!.kind}:${labels[index]!.ordinal}`));
   return (
     <motion.div
       className="absolute inset-0 z-40 flex flex-col overflow-hidden"
@@ -60,7 +65,7 @@ export function HomeSendCover({
                       key={`${index}:${file.type === "image-url" ? file.url : file.path}`}
                       className="inline-flex max-w-[220px] items-center rounded-md bg-white/10 px-2 py-0.5 text-[11px] text-white/80"
                     >
-                      <span className="truncate">{attachmentName(file)}</span>
+                      <span className="truncate">{attachmentLabelName(file)}</span>
                     </span>
                   ))}
                 </div>
@@ -79,9 +84,4 @@ export function HomeSendCover({
       </div>
     </motion.div>
   );
-}
-
-function attachmentName(file: AgentChatFileRef): string {
-  const raw = file.type === "image-url" ? file.url : file.path;
-  return raw.split(/[\\/]/).filter(Boolean).pop() ?? raw;
 }

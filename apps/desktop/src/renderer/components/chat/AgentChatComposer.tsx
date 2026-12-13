@@ -4984,11 +4984,15 @@ function AgentChatComposerImpl({
       let heldPath: string | null = null;
       if (holdWritesOnDevice) {
         if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
-          throw new Error("This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
+          throw new Error(holdFilesOnDevice
+            ? "This image is too large to keep on this device until you send. Paste a smaller image."
+            : "This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
         }
         heldPath = holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null });
         if (!heldPath) {
-          throw new Error("This image couldn't be staged on this device while the computer is asleep or offline.");
+          throw new Error(holdFilesOnDevice
+            ? "This image couldn't be kept on this device. Paste it again."
+            : "This image couldn't be staged on this device while the computer is asleep or offline.");
         }
       }
       const { path: tempPath } = heldPath

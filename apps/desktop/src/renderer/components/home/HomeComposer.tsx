@@ -4,16 +4,19 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
+import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import {
   cloudChatFreeDefaultModelId,
+  type CloudFreeModelsFacts,
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   isFreeModelId,
   pickFreeDefaultModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
-import type { AgentChatFileRef, AgentChatLaunchDefaults, AgentChatLocalFileRef, AiSettingsStatus, LaneSummary } from "../../../shared/types";
+import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
+import { captureError } from "../../../shared/sentry/capture";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
@@ -36,8 +39,6 @@ import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/cha
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
-import { attachmentMachine } from "../chat/draftAttachmentSources";
-import { copyDraftAttachmentsToMachine, isPortableDraftAttachment } from "../chat/draftAttachmentTransfer";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
@@ -54,7 +55,9 @@ import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
+import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
+  homePickerPlaceholder,
   homePickKey,
   homePickLabel,
   type HomeExecutionPick,
@@ -68,7 +71,7 @@ export type HomeComposerSubmitPayload = {
   attachments: readonly AgentChatFileRef[];
   target: HomePickerSelection;
   launch: HomePromptLaunch;
-  /** An existing lane to send into; null starts a new lane or uses Primary (`launch.laneMode`). */
+  /** An existing lane to send into; null starts a new lane or uses the Main checkout (`launch.laneMode`). */
   laneId: string | null;
 };
 
@@ -77,13 +80,6 @@ const NO_LANES: LaneSummary[] = [];
 const noop = () => {};
 const searchNothing = async () => [];
 
-/** The Work shelf's lane trigger, without its own lane list: Home only chooses new or Primary. */
-const SHELF_TRIGGER_CLASS = cn(
-  "ade-lane-trigger inline-flex h-7 min-w-0 shrink items-center gap-1.5 rounded-md border-0 bg-transparent px-2",
-  "font-sans text-[11px] font-medium text-muted-fg/75 transition-colors duration-100",
-  "hover:bg-fg/[0.06] hover:text-fg/85 data-[open=true]:bg-fg/[0.06] data-[open=true]:text-fg/85 disabled:opacity-40",
-);
-
 /** "new-lane", "primary", or an existing lane's id. */
 type HomeLaneChoice = "new-lane" | "primary" | { laneId: string };
 
@@ -91,11 +87,16 @@ function laneChoiceKey(choice: HomeLaneChoice): string {
   return typeof choice === "string" ? choice : `lane:${choice.laneId}`;
 }
 
-function LanePicker({ value, cloud, lanes, disabled, onChange }: {
+function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLanes, disabled, onChange }: {
   value: HomeLaneChoice;
   cloud: boolean;
   /** The project's other lanes on the chosen computer, newest first. */
   lanes: readonly LaneSummary[];
+  /** The lanes are being read (a first read or a retry). */
+  lanesLoading: boolean;
+  /** The lanes could not be read: the menu says so, with Try again. */
+  lanesFailed: boolean;
+  onRetryLanes: () => void;
   disabled: boolean;
   onChange: (value: HomeLaneChoice) => void;
 }) {
@@ -104,18 +105,20 @@ function LanePicker({ value, cloud, lanes, disabled, onChange }: {
     { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
     {
       value: "primary",
-      label: "Primary",
+      label: PRIMARY_LANE_DISPLAY_NAME,
       detail: cloud ? `Each ${BRAND.CLOUD_NAME} chat starts its own lane` : "The project's current checkout",
       icon: GitBranch,
       disabled: cloud,
     },
     ...lanes.map((lane) => {
       const branch = lane.branchRef.replace(/^refs\/heads\//, "");
+      const name = laneDisplayName(lane);
+      const value: HomeLaneChoice = { laneId: lane.id };
       return {
-        value: { laneId: lane.id } as HomeLaneChoice,
-        label: lane.name,
+        value,
+        label: name,
         // The branch, when the lane's name does not already say it.
-        detail: branch && branch !== lane.name ? branch : null,
+        detail: branch && branch !== name ? branch : null,
         icon: GitBranch,
         color: lane.color,
       };
@@ -146,7 +149,7 @@ function LanePicker({ value, cloud, lanes, disabled, onChange }: {
   return (
     <DropdownMenu.Root open={open} onOpenChange={setOpen} modal={false}>
       <DropdownMenu.Trigger asChild>
-        <button type="button" disabled={disabled} data-open={open ? "true" : "false"} aria-label={`Lane: ${current.label}`} className={SHELF_TRIGGER_CLASS}>
+        <button type="button" disabled={disabled} data-open={open ? "true" : "false"} aria-label={`Lane: ${current.label}`} className={HOME_SHELF_TRIGGER_CLASS}>
           <Icon size={13} aria-hidden className="shrink-0" />
           <span className="min-w-0 max-w-[160px] truncate">{current.label}</span>
           <CaretDown size={9} weight="bold" aria-hidden className="shrink-0 opacity-60" />
@@ -163,7 +166,26 @@ function LanePicker({ value, cloud, lanes, disabled, onChange }: {
           style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(380px, var(--radix-dropdown-menu-content-available-height))" }}
         >
           {options.slice(0, 2).map(row)}
-          {lanes.length > 0 ? (
+          {lanesLoading ? (
+            <>
+              <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
+              <div className={cn(MENU_LABEL_CLASS, "normal-case tracking-normal")}>Loading lanes…</div>
+            </>
+          ) : lanesFailed ? (
+            <>
+              <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
+              <DropdownMenu.Item
+                className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none")}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  onRetryLanes();
+                }}
+              >
+                <span className="min-w-0 flex-1 truncate text-muted-fg">Couldn't load this computer's lanes</span>
+                <span className="shrink-0 text-[11px] text-fg/80">Try again</span>
+              </DropdownMenu.Item>
+            </>
+          ) : lanes.length > 0 ? (
             <>
               <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
               <DropdownMenu.Label className={MENU_LABEL_CLASS}>Lanes</DropdownMenu.Label>
@@ -182,9 +204,7 @@ function resolveHomeDefaultModel(args: {
   seedModelId: string | null;
   recents: readonly string[];
   aiStatus: AiSettingsStatus | null;
-  freeModels: ReturnType<typeof useCloudAccount> extends infer T
-    ? T extends { freeModels?: infer F } ? F : null
-    : null;
+  freeModels: CloudFreeModelsFacts | null | undefined;
   webMode: boolean;
   isCloudTarget: boolean;
 }): string {
@@ -348,11 +368,8 @@ export default function HomeComposer({
   const [controls, setControls] = useState<NativeControlState>(defaultNativeControls);
   const controlsTouchedRef = useRef(false);
   const sendInFlightRef = useRef(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  // Copying files to the destination is part of the send: the box and the
-  // destination stay locked until it ends, so the send matches what is shown.
-  const [copyingFiles, setCopyingFiles] = useState(false);
-  const locked = submitting || copyingFiles;
+  // The box and the destination stay locked while the send opens its chat.
+  const locked = submitting;
   const fastAllowed = useFastModeEnabled();
   const harnessPresets = useRootAppStore((state) => state.harnessPresets);
   const { recents, recordRecent } = useModelRecents();
@@ -394,39 +411,46 @@ export default function HomeComposer({
 
   // The project's lanes on the chosen computer, for the lane menu. DAEX Cloud
   // starts a lane for each chat, and a computer still to connect has none to read.
-  const [lanesEntry, setLanesEntry] = useState<{ scopeKey: string; lanes: LaneSummary[] } | null>(null);
+  const [lanesEntry, setLanesEntry] = useState<{ scopeKey: string; lanes: LaneSummary[]; failed: boolean } | null>(null);
+  const [laneReadAttempt, setLaneReadAttempt] = useState(0);
   const laneReadBinding = destinationBinding && !isCloudTarget && !(pick?.kind === "remote" && pick.needsConnection)
     ? destinationBinding
     : null;
+  const laneReadBindingRef = useRef(laneReadBinding);
+  laneReadBindingRef.current = laneReadBinding;
+  const laneReadKey = laneReadBinding?.key ?? null;
   useEffect(() => {
-    if (!laneReadBinding) return undefined;
+    const binding = laneReadBindingRef.current;
+    if (!binding) return undefined;
     let cancelled = false;
-    const scopeKey = laneReadBinding.key;
-    listLanesCoalesced({}, { projectRoot: laneReadBinding.rootPath ?? null, pin: laneReadBinding }).then(
+    const scopeKey = binding.key;
+    // Names and branches only: no status, which costs a read per lane.
+    listLanesCoalesced({ includeArchived: false, includeStatus: false }, { projectRoot: binding.rootPath ?? null, pin: binding }).then(
       (rows) => {
         if (cancelled) return;
         const others = rows
           .filter((lane) => lane.laneType !== "primary" && !lane.archivedAt)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        setLanesEntry({ scopeKey, lanes: others });
+        setLanesEntry({ scopeKey, lanes: others, failed: false });
       },
-      () => {
-        if (!cancelled) setLanesEntry({ scopeKey, lanes: [] });
+      (error: unknown) => {
+        captureError(error, { fingerprint: ["home-composer", "list-lanes"], level: "warning", handled: true });
+        if (!cancelled) setLanesEntry({ scopeKey, lanes: [], failed: true });
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [laneReadBinding]);
-  const destinationLanes = lanesEntry && laneReadBinding && lanesEntry.scopeKey === laneReadBinding.key
-    ? lanesEntry.lanes
-    : NO_LANES;
+  }, [laneReadKey, laneReadAttempt]);
+  const lanesForDestination = lanesEntry && laneReadKey && lanesEntry.scopeKey === laneReadKey ? lanesEntry : null;
+  const destinationLanes = lanesForDestination?.lanes ?? NO_LANES;
+  const destinationLanesFailed = lanesForDestination?.failed === true;
+  const destinationLanesLoading = laneReadKey != null && lanesForDestination == null;
 
   // Another destination has another catalog: its own default applies again.
   useEffect(() => {
     setModelChoice(null);
     setEffortChoice(null);
-    setCopyError(null);
   }, [destinationScopeKey]);
 
   useEffect(() => {
@@ -532,13 +556,14 @@ export default function HomeComposer({
   const attachmentBinding = destinationBinding && !(pick?.kind === "remote" && pick.needsConnection) ? destinationBinding : null;
   // Files stay on this device, and Work saves them when it sends, for a
   // destination this window can't write to yet: a local project with no open
-  // tab, or DAEX Cloud (a lane's own computer, made by the send).
+  // tab, DAEX Cloud (a lane's own computer, made by the send), and on the web
+  // a personal chat or a computer still to connect.
   const openTabRoots = useAppStore((state) => state.openProjectTabRoots);
-  const holdFilesOnDevice = isCloudTarget || (destinationBinding?.kind === "local"
-    && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
-  const attachmentUnavailable = webMode && !attachmentBinding
-    ? (selected ? "Files can be added once this computer is connected." : "Pick a project to add files.")
-    : null;
+  const holdFilesOnDevice = isCloudTarget
+    || (webMode && selected != null && !attachmentBinding)
+    || (destinationBinding?.kind === "local"
+      && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
+  const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;
 
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
@@ -551,40 +576,9 @@ export default function HomeComposer({
     }
     sendInFlightRef.current = true;
     try {
-      // A file saved on another computer (picked before the destination
-      // changed) is copied to the destination first, as a Work draft does on
-      // a machine switch. Work then finds every path on its own computer.
-      let sentAttachments: readonly AgentChatFileRef[] = attachments;
-      if (destinationBinding) {
-        const destinationMachine = machineIdForBinding(destinationBinding);
-        const elsewhere = attachments.filter((attachment): attachment is AgentChatLocalFileRef => (
-          attachment.type !== "image-url"
-          && !isPortableDraftAttachment(attachment)
-          && machineIdForBinding(attachmentMachine(attachment.path)) !== destinationMachine
-        ));
-        if (elsewhere.length > 0) {
-          setCopyingFiles(true);
-          try {
-            const copies = await Promise.all(elsewhere.map(async (attachment) => {
-              const [copy] = await copyDraftAttachmentsToMachine({
-                attachments: [attachment],
-                sourceBinding: attachmentMachine(attachment.path),
-                targetBinding: destinationBinding,
-              });
-              return [attachment.path, copy] as const;
-            }));
-            const moved = new Map(copies);
-            sentAttachments = attachments.map((attachment) => moved.get(attachment.path) ?? attachment);
-            setAttachments([...sentAttachments]);
-          } catch (error) {
-            setCopyError(`Couldn't copy the files to ${homePickLabel(pick!)}: ${error instanceof Error ? error.message : String(error)}. Attach them again.`);
-            return;
-          } finally {
-            setCopyingFiles(false);
-          }
-        }
-      }
-      setCopyError(null);
+      // Files saved on another computer (picked before the destination
+      // changed) go as they are: Work's launch copies them to its computer once
+      // that is connected, as it saves files Home kept on this device.
       const remoteOrCloud = destinationBinding?.kind === "remote";
       // A computer or Cloud whose catalog Home has not read picks its own default.
       const submittedModelId = modelChoice?.id
@@ -592,7 +586,7 @@ export default function HomeComposer({
       const ok = await onSubmit({
         text,
         modelId: submittedModelId,
-        attachments: sentAttachments,
+        attachments,
         target: selected,
         launch: {
           ...(modelChoice?.options ?? { fastMode: false }),
@@ -623,7 +617,7 @@ export default function HomeComposer({
   };
 
   const placeholder = selected == null
-    ? (webMode && !hasOwnComputer ? "Pick a GitHub repo, then ask anything" : "Pick a project, then ask anything")
+    ? `${homePickerPlaceholder({ webMode, hasOwnComputer })}, then ask anything`
     : selected.kind === "personal"
       ? "Ask anything"
       : `Ask anything about ${selected.displayName}`;
@@ -688,13 +682,10 @@ export default function HomeComposer({
             turnActive={false}
             sendOnEnter={sendOnEnter}
             busy={false}
-            inputLockMessage={copyingFiles ? "Copying files…" : submitting ? "Opening your chat…" : null}
+            inputLockMessage={submitting ? "Opening your chat…" : null}
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
-            aboveComposerSlot={copyError ? (
-              <p role="alert" className="px-1 pb-1 text-left text-[12px] text-red-300">{copyError}</p>
-            ) : null}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}
             claudePermissionMode={controls.claudePermissionMode}
@@ -787,6 +778,12 @@ export default function HomeComposer({
                 value={laneControlValue}
                 cloud={isCloudTarget}
                 lanes={destinationLanes}
+                lanesLoading={destinationLanesLoading}
+                lanesFailed={destinationLanesFailed}
+                onRetryLanes={() => {
+                  setLanesEntry(null);
+                  setLaneReadAttempt((attempt) => attempt + 1);
+                }}
                 disabled={locked}
                 onChange={setLaneChoice}
               />

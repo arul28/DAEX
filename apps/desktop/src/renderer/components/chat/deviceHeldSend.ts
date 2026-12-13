@@ -87,6 +87,12 @@ export async function prepareDeviceHeldForSend(args: {
   machineRests: boolean;
   /** The chat's machine as the pane names it, for the sentence a failure shows. */
   machineName?: string | null;
+  /**
+   * Copy files saved on another machine for a draft's first send too. A Work
+   * draft's own files follow its machine (`useDraftAttachmentTransfer`); files
+   * Home handed over may still be on the machine they were attached on.
+   */
+  copySavedElsewhere?: boolean;
 }): Promise<{
   attachments: AgentChatFileRef[];
   stagedHeldPaths: string[];
@@ -114,9 +120,10 @@ export async function prepareDeviceHeldForSend(args: {
   // Files the composer saved on another machine (the chat's machine was not
   // known yet, as while a new ADE Cloud lane is set up) are copied to the
   // chat's machine, because a path on one machine names nothing on another.
-  // Only for a chat: a draft's files follow its machine as it changes
+  // For a chat, and for a draft launch that asks (`copySavedElsewhere`): a
+  // draft's files otherwise follow its machine as it changes
   // (`useDraftAttachmentTransfer`).
-  if (sessionId && pin) {
+  if ((sessionId || args.copySavedElsewhere) && pin) {
     const savedElsewhere = (attachment: AgentChatFileRef): OpenProjectBinding | null => {
       if (attachment.type === "image-url" || isHeldAttachmentPath(attachment.path)) return null;
       const machine = attachmentMachine(attachment.path);

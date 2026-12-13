@@ -4,6 +4,7 @@ import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
 import type { NativeControlState } from "./draftLaunchJobs";
 import { arePathsEqual } from "./pathUtils";
+import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 
 /**
  * Carries a prompt submitted from the Home composer into the destination chat
@@ -47,7 +48,7 @@ export type HomePromptHandoff = {
   id: string;
   text: string;
   modelId: string | null;
-  launch?: HomePromptLaunch;
+  launch: HomePromptLaunch;
   laneId?: string | null;
   /** Files the Home composer already saved, the same refs a Work draft holds. */
   attachments: readonly AgentChatFileRef[];
@@ -58,16 +59,37 @@ export type HomePromptHandoff = {
 let pendingHandoff: HomePromptHandoff | null = null;
 let handoffSeq = 0;
 
+const expiredListeners = new Set<(handoff: HomePromptHandoff) => void>();
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Hears a prompt no pane took before it expired, so Home can put it back
+ * instead of losing it (the person left Work, or its draft never settled).
+ */
+export function subscribeHomePromptHandoffExpired(listener: (handoff: HomePromptHandoff) => void): () => void {
+  expiredListeners.add(listener);
+  return () => {
+    expiredListeners.delete(listener);
+  };
+}
+
+function expirePending(): void {
+  const expired = pendingHandoff;
+  if (!expired) return;
+  pendingHandoff = null;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = null;
+  for (const listener of expiredListeners) listener(expired);
+}
+
 function pruneExpired(): void {
-  if (pendingHandoff && Date.now() - pendingHandoff.createdAt > HANDOFF_TTL_MS) {
-    pendingHandoff = null;
-  }
+  if (pendingHandoff && Date.now() - pendingHandoff.createdAt > HANDOFF_TTL_MS) expirePending();
 }
 
 export function queueHomePromptHandoff(input: {
   text: string;
   modelId: string | null;
-  launch?: HomePromptLaunch;
+  launch: HomePromptLaunch;
   laneId?: string | null;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
@@ -84,6 +106,8 @@ export function queueHomePromptHandoff(input: {
     createdAt: Date.now(),
   };
   pendingHandoff = entry;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
   setHomeSendCover({ handoff: entry, phase: "waiting" });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
@@ -104,7 +128,9 @@ type HomeSendCover = { handoff: HomePromptHandoff; phase: HomeSendCoverPhase };
 const COVER_LIMIT_MS: Record<HomeSendCoverPhase, number> = {
   waiting: 10_000,
   claimed: 20_000,
-  submitted: 3_000,
+  // A launch can take a while (a new lane, files to copy): the cover also
+  // lifts as soon as the pane shows why it stopped (`stopped` in the hook).
+  submitted: 20_000,
 };
 
 let sendCover: HomeSendCover | null = null;
@@ -147,10 +173,20 @@ export function peekHomePromptHandoff(): HomePromptHandoff | null {
   return pendingHandoff;
 }
 
+// A prompt queued under one account never reaches, or restores into, another's.
+registerAccountOwnedCache("homePromptHandoff", () => {
+  pendingHandoff = null;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = null;
+  if (sendCover) setHomeSendCover(null);
+});
+
 export function clearHomePromptHandoff(id?: string): void {
   if (!pendingHandoff) return;
   if (id && pendingHandoff.id !== id) return;
   pendingHandoff = null;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = null;
 }
 
 export function matchesHomePromptProjectTarget(
@@ -185,6 +221,8 @@ export function claimHomePromptHandoff(
   if (!predicate(pendingHandoff)) return null;
   const claimed = pendingHandoff;
   pendingHandoff = null;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = null;
   return claimed;
 }
 
@@ -214,7 +252,7 @@ export type PendingWorktreeHomeSend = {
   worktreeRoot: string | null;
   text: string;
   modelId: string | null;
-  launch?: HomePromptLaunch;
+  launch: HomePromptLaunch;
   attachments: readonly AgentChatFileRef[];
   onConsumed?: () => void;
 };

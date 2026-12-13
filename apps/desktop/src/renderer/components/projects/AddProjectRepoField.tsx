@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
@@ -7,7 +7,7 @@ import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
 import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
-import { COLORS, MONO_FONT, SANS_FONT } from "../lanes/laneDesignTokens";
+import { Banner } from "../ui/notice";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
@@ -115,33 +115,79 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   const signInFailed = github.phase.kind === "failed"
     ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
     : null;
-  const readError = repos.error
-    // The copy's title is the short reason ("GitHub rate limit reached"); its body talks about pull requests.
-    ? githubDirectStateCopy(repos.error)?.title ?? "Couldn't load your repositories."
-    : null;
+  const connect = () => {
+    markGithubCloudConnectIntent();
+    void startGithubAccountAppSignIn(() => void github.refresh());
+  };
 
   if (!github.connected) {
-    return (
+    return signInFailed ? (
+      <Banner
+        layout="inline"
+        model={{
+          id: "add-project-github-sign-in",
+          tone: "error",
+          // The person's own cancel or GitHub's answer: nothing to report, and Try again must stay.
+          report: false,
+          title: signInFailed,
+          actions: [{ label: connecting ? "Waiting for GitHub…" : "Try again", onClick: connect, disabled: connecting }],
+        }}
+      />
+    ) : (
       <div className="ade-project-repos">
-        <div className={signInFailed ? "ade-project-list-note ade-project-error" : "ade-project-list-note"} role={signInFailed ? "alert" : "status"}>
-          {signInFailed ? <WarningCircle size={16} weight="fill" aria-hidden /> : <GithubLogo size={17} weight="fill" aria-hidden />}
-          <span style={{ flex: 1 }}>{signInFailed ?? "Connect GitHub to see your repositories."}</span>
-          <button
-            type="button"
-            className="kit-btn"
-            disabled={connecting}
-            onClick={() => {
-              markGithubCloudConnectIntent();
-              void startGithubAccountAppSignIn(() => void github.refresh());
-            }}
-          >
-            {connecting ? "Waiting for GitHub…" : signInFailed ? "Try again" : "Connect GitHub"}
+        <div className="ade-project-list-note" role="status">
+          <GithubLogo size={17} weight="fill" aria-hidden />
+          <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
+          <button type="button" className="kit-btn" disabled={connecting} onClick={connect}>
+            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
           </button>
         </div>
       </div>
     );
   }
 
+  return (
+    <RepoListFrame
+      search={search}
+      onSearch={setSearch}
+      loading={repos.loading && shown.length === 0}
+      busy={repos.loading}
+      // The copy's title is the short reason ("GitHub rate limit reached"); its body talks about pull requests.
+      error={repos.error && repos.repositories.length === 0
+        ? { text: githubDirectStateCopy(repos.error)?.title ?? "Couldn't load your repositories.", retry: () => void repos.refresh() }
+        : null}
+      empty={search.trim() ? "No repositories match." : "No repositories found."}
+      footer={repos.truncated && repos.repositories.length > 0
+        // One page of the most recently pushed: say so, and how to add any other.
+        ? `Your ${repos.repositories.length} most recent. For another, type owner/repo above.`
+        : null}
+    >
+      {shown.map((repo) => (
+        <RepoRow
+          key={repo.fullName}
+          fullName={repo.fullName}
+          isPrivate={repo.private}
+          pushedAt={repo.pushedAt ?? null}
+          onPick={() => onPick(repo.htmlUrl ?? `https://github.com/${repo.owner}/${repo.name}`)}
+        />
+      ))}
+    </RepoListFrame>
+  );
+}
+
+/** A filter box over a list of repositories, with its loading, error and empty notes. */
+function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer = null, children }: {
+  search: string;
+  onSearch: (value: string) => void;
+  /** Nothing to show yet. */
+  loading: boolean;
+  /** A read is running (first or later). */
+  busy: boolean;
+  error: { text: string; retry?: () => void } | null;
+  empty: string;
+  footer?: string | null;
+  children: ReactNode[];
+}) {
   return (
     <div className="ade-project-repos">
       <div className="ade-project-input-wrap">
@@ -150,46 +196,36 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           className="ade-project-input"
           type="text"
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => onSearch(event.target.value)}
           placeholder="Filter your repositories…"
           aria-label="Filter your repositories"
         />
       </div>
-      <div role="listbox" aria-label="Your repositories" aria-busy={repos.loading} style={{ maxHeight: 220, overflowY: "auto" }}>
-        {repos.loading && shown.length === 0 ? (
+      <div role="listbox" aria-label="Your repositories" aria-busy={busy} style={{ maxHeight: 220, overflowY: "auto" }}>
+        {loading ? (
           <div className="ade-project-list-note" role="status">
             <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
             Loading your repositories…
           </div>
-        ) : readError && repos.repositories.length === 0 ? (
-          <div className="ade-project-list-note ade-project-error" role="alert">
-            <WarningCircle size={16} weight="fill" aria-hidden />
-            <span style={{ flex: 1 }}>{readError}</span>
-            <button type="button" className="kit-btn" onClick={() => void repos.refresh()}>Try again</button>
-          </div>
-        ) : shown.length === 0 ? (
+        ) : error ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "add-project-repo-list",
+              tone: "error",
+              report: false,
+              title: error.text,
+              ...(error.retry ? { actions: [{ label: "Try again", onClick: error.retry }] } : {}),
+            }}
+          />
+        ) : children.length === 0 ? (
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
-            {search.trim() ? "No repositories match." : "No repositories found."}
+            {empty}
           </div>
-        ) : (
-          shown.map((repo) => (
-            <RepoRow
-              key={repo.fullName}
-              fullName={repo.fullName}
-              isPrivate={repo.private}
-              pushedAt={repo.pushedAt ?? null}
-              onPick={() => onPick(repo.htmlUrl ?? `https://github.com/${repo.owner}/${repo.name}`)}
-            />
-          ))
-        )}
+        ) : children}
       </div>
-      {repos.truncated && repos.repositories.length > 0 ? (
-        // One page of the most recently pushed: say so, and how to add any other.
-        <div className="ade-project-list-note" role="note">
-          Your {repos.repositories.length} most recent. For another, type owner/repo above.
-        </div>
-      ) : null}
+      {footer ? <div className="ade-project-list-note" role="note">{footer}</div> : null}
     </div>
   );
 }
@@ -201,33 +237,10 @@ function RepoRow({ fullName, isPrivate, pushedAt, onPick }: {
   onPick: () => void;
 }) {
   return (
-    <button
-      type="button"
-      role="option"
-      aria-selected={false}
-      className="kit-row"
-      onClick={onPick}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 8,
-        width: "100%",
-        padding: "8px 12px",
-        border: "none",
-        textAlign: "left",
-        cursor: "pointer",
-        color: COLORS.textPrimary,
-        fontFamily: MONO_FONT,
-        fontSize: 12,
-      }}
-    >
-      <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-        {fullName}
-      </span>
+    <button type="button" role="option" aria-selected={false} className="kit-row ade-project-repo-row" onClick={onPick}>
+      <span className="ade-project-repo-name">{fullName}</span>
       {isPrivate ? <LockSimple size={11} weight="fill" aria-label="Private" /> : null}
-      <span style={{ fontFamily: SANS_FONT, fontSize: 11, color: COLORS.textMuted }}>
-        {pushedAt ? relativeWhen(pushedAt) : ""}
-      </span>
+      <span className="ade-project-repo-when">{pushedAt ? relativeWhen(pushedAt) : ""}</span>
     </button>
   );
 }
@@ -280,45 +293,23 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
   }
 
   return (
-    <div className="ade-project-repos">
-      <div className="ade-project-input-wrap">
-        <MagnifyingGlass size={15} aria-hidden />
-        <input
-          className="ade-project-input"
-          type="text"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder="Filter your repositories…"
-          aria-label="Filter your repositories"
+    <RepoListFrame
+      search={search}
+      onSearch={setSearch}
+      loading={loading && repos.length === 0}
+      busy={loading}
+      error={error ? { text: error, retry: () => setReload((value) => value + 1) } : null}
+      empty={debounced ? "No repositories match." : "No repositories found."}
+    >
+      {repos.map((repo) => (
+        <RepoRow
+          key={repo.fullName}
+          fullName={repo.fullName}
+          isPrivate={repo.isPrivate}
+          pushedAt={repo.pushedAt ?? null}
+          onPick={() => onPick(repo)}
         />
-      </div>
-      <div role="listbox" aria-label="Your repositories" aria-busy={loading} style={{ maxHeight: 220, overflowY: "auto" }}>
-        {loading && repos.length === 0 ? (
-          <div className="ade-project-list-note" role="status">
-            <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
-            Loading your repositories…
-          </div>
-        ) : error ? (
-          <div className="ade-project-list-note ade-project-error" role="alert">
-            <WarningCircle size={16} weight="fill" aria-hidden />{error}
-          </div>
-        ) : repos.length === 0 ? (
-          <div className="ade-project-list-note" role="status">
-            <GithubLogo size={17} weight="fill" aria-hidden />
-            {debounced ? "No repositories match." : "No repositories found."}
-          </div>
-        ) : (
-          repos.map((repo) => (
-            <RepoRow
-              key={repo.fullName}
-              fullName={repo.fullName}
-              isPrivate={repo.isPrivate}
-              pushedAt={repo.pushedAt ?? null}
-              onPick={() => onPick(repo)}
-            />
-          ))
-        )}
-      </div>
-    </div>
+      ))}
+    </RepoListFrame>
   );
 }
