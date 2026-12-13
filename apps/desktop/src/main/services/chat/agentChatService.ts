@@ -77888,6 +77888,13 @@ export function createAgentChatService(args: {
     automatic: boolean,
   ): Promise<void> => {
     const sessionId = managed.session.id;
+    if (managed.session.presetId || managed.session.credentialId) {
+      // A dormant chat must not resume under the default account if its
+      // original route is missing or its local proxy has not started yet.
+      await prepareSessionLaunch(managed);
+      const blocked = launchRouteBlockReason(managed);
+      if (blocked) throw new AdeExpectedError(blocked, "user");
+    }
     const runtime = await ensureCopilotRuntime(managed);
     const previousModel = runtime.modelId;
     const options = { contextTier, ...(model === "auto" && autoTier ? { autoTier } : {}) };
@@ -98186,30 +98193,51 @@ export function createAgentChatService(args: {
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
 
+    // Use the same route decision for the consent check and the eventual
+    // runtime teardown. A saved key or preset can stay on the current route.
+    const providerChanged = Boolean(requestedModel && managed.session.provider !== requestedModel.nextProvider);
+    const sameModel = !requestedModel || (requestedModel.descriptor
+      ? managed.session.modelId === requestedModel.descriptor.id
+      : managed.session.model === requestedModel.nextModel);
+    const route = launchRouteTransition({
+      currentPresetId: managed.session.presetId?.trim() || null,
+      hasCredential: Boolean(managed.session.credentialId?.trim()),
+      nextPresetId: requestedModel?.presetId ?? null,
+      explicitLeave: requestedPresetIdArg === null,
+      sameModel,
+      providerChanged,
+      previouslyLeft: managed.leftLaunchRoute,
+    });
+    const restoredCredentialId = policy.credentialId?.trim();
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
-      && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined);
+      && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined || reasoningEffort !== undefined);
     if (editsCopilot && copilotSwitches.has(managed)) {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
-    const liveCopilotSettings = editsCopilot && (!requestedModel || requestedModel.nextProvider === "copilot")
-      && !requestedPreset && !managed.session.presetId && !managed.session.credentialId
+    const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
+      && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
     if (liveCopilotSettings) {
       const descriptor = requestedModel?.descriptor ?? resolveSessionModelDescriptor(managed.session);
       const model = descriptor?.providerModelId ?? requestedModel?.nextModel
         ?? (managed.runtime?.kind === "copilot" ? managed.runtime.modelId : "auto");
-      const changed = requestedModel && (descriptor ? managed.session.modelId !== descriptor.id : managed.session.model !== requestedModel.nextModel);
+      const changed = !sameModel;
       const main = changed && policy.expectedChain !== undefined && managed.session.identityKey === "cto"
         ? scoutServicesForManaged(managed).state?.getIdentity().modelPreferences : undefined;
       const returnsToMain = main && main.modelId === descriptor?.id;
       const contextTier = copilotContextTierFor(descriptor, copilotContextTier
         ?? (main ? (returnsToMain ? main.copilotContextTier : "default") : managed.session.copilotContextTier));
-      if (changed || reasoningEffort !== undefined || contextTier !== (managed.session.copilotContextTier ?? "default")) {
-        const effort = reasoningEffort !== undefined || (changed && managed.session.reasoningEffort)
-          ? validateSessionReasoningEffort({ provider: "copilot", descriptor, effort: reasoningEffort === undefined ? managed.session.reasoningEffort : reasoningEffort })
-          : managed.session.reasoningEffort;
+      const effort = reasoningEffort !== undefined || (changed && managed.session.reasoningEffort)
+        ? validateSessionReasoningEffort({
+          provider: "copilot", descriptor,
+          effort: reasoningEffort === undefined ? managed.session.reasoningEffort : normalizeReasoningEffort(reasoningEffort),
+          tiers: changed ? undefined : sessionPresetReasoningTiers(managed),
+        })
+        : managed.session.reasoningEffort;
+      if (changed || (effort ?? null) !== (managed.session.reasoningEffort ?? null)
+        || contextTier !== (managed.session.copilotContextTier ?? "default")) {
         copilotSwitches.add(managed);
         try {
           await switchCopilotModel(managed, model, effort, contextTier,
@@ -98282,22 +98310,9 @@ export function createAgentChatService(args: {
       // model they front is also not a handoff. `modelChanged` stays broader on
       // purpose — it still drives the runtime teardown and title re-adoption
       // below, which any model switch needs.
-      const providerChanged = previousProvider !== nextProvider;
       // Keep the thread being left before anything below tears its runtime
       // down or moves the chat to another account, so a move back resumes it.
       if (providerChanged) parkOutgoingProviderThread(managed);
-      // By id when the model has one: a non-Claude preset's row holds the
-      // launch's own spelling (`custom:…`), which a re-sent model never matches.
-      const sameModel = descriptor ? managed.session.modelId === descriptor.id : managed.session.model === nextModel;
-      const route = launchRouteTransition({
-        currentPresetId: managed.session.presetId?.trim() || null,
-        hasCredential: Boolean(managed.session.credentialId?.trim()),
-        nextPresetId,
-        explicitLeave: requestedPresetIdArg === null,
-        sameModel,
-        providerChanged,
-        previouslyLeft: managed.leftLaunchRoute,
-      });
       const { joinsPreset, leavesPreset } = route;
       const modelChanged = providerChanged || leavesPreset || joinsPreset || !sameModel;
       modelSwitched = modelChanged;
@@ -98325,7 +98340,6 @@ export function createAgentChatService(args: {
       }
       // The chain's return to the model it left puts back the stored key that
       // model ran on (a move to another provider dropped it above).
-      const restoredCredentialId = policy.credentialId?.trim();
       if (restoredCredentialId && !managed.session.presetId && managed.session.credentialId !== restoredCredentialId) {
         managed.session.credentialId = restoredCredentialId;
         managed.leftLaunchRoute = { preset: managed.leftLaunchRoute?.preset ?? false, credential: false };

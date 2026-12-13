@@ -81,6 +81,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const verifySignIn = ctx.actions.verifySignIn;
   const [state, setState] = useState<AntigravitySignInState | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
+  const [readAttempt, setReadAttempt] = useState(0);
   const [method, setMethod] = useState<AntigravityAuthMethod>("oauth-personal");
   const [project, setProject] = useState("");
   const [location, setLocation] = useState("");
@@ -127,24 +128,26 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     }
   }, [isThisMachine, refreshStatus, verifySignIn]);
 
-  // One read per machine.
+  // Retry only the status read, never a sign-in request.
   useEffect(() => {
     const read = window.ade?.ai?.antigravitySignInStatus;
     if (!read) return undefined;
     let cancelled = false;
-    void read(pinRef.current)
+    setPollError(null);
+    void retryTransientSignInCall(() => read(pinRef.current), { isCancelled: () => cancelled })
       .then((next) => {
+        if (!next) throw new Error("Could not check Antigravity sign-in.");
         if (!cancelled) apply(next);
       })
       .catch((err) => {
-        if (!cancelled) setPollError(providerActionMessage(err, "Could not check Antigravity sign-in. Reopen Settings to retry."));
+        if (!cancelled) setPollError(providerActionMessage(err, "Could not check Antigravity sign-in."));
       });
     return () => {
       cancelled = true;
     };
     // Keyed on the machine, not the pin object (a rebuilt pin keeps its key).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pinKey]);
+  }, [pinKey, readAttempt]);
 
   useSignInPoll({
     active: isAntigravitySignInRunning(state),
@@ -220,7 +223,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const selected = available.find((entry) => entry.id === method);
   const methodHint = selected?.hint ?? (state
     ? "This version of Antigravity no longer offers separate Gemini Enterprise sign-in. Your saved account is unchanged."
-    : pollError ?? "Checking sign-in methods…");
+    : "Checking sign-in methods…");
   // A sign-in the account copied here can land before DAEX's Antigravity
   // does: say it is still being set up, not only "Signed in".
   // Only while a download is on its way: a failed or turned-off download is
@@ -243,7 +246,12 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
         <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textSecondary }}>{signedInLine}</div>
       ) : null}
 
-      {!busy ? (
+      {!state && pollError ? (
+        <button type="button" onClick={() => setReadAttempt((attempt) => attempt + 1)}
+          style={{ ...outlineButton({ height: 30, padding: "0 12px" }), alignSelf: "flex-start" }}>
+          Retry sign-in check
+        </button>
+      ) : !busy ? (
         <>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
             Sign-in method
