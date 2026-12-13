@@ -18990,6 +18990,9 @@ const GENERIC_OBJECT_ARG_FLAGS: Readonly<Record<string, string>> = {
   "--arg": "arg", "--set": "arg", "--arg-json": "argJson", "--set-json": "argJson",
 };
 
+/** `--arg` / `--set` and their JSON forms repeat, one assignment each. */
+const GENERIC_OBJECT_ARG_KEYS: ReadonlySet<string> = new Set(["input", "arg", "argJson"]);
+
 /**
  * `expo preview|stop|status|init` (and their `apple expo*` / `apple scaffold`
  * spellings): every remaining word is a known flag, its value, or the one
@@ -19219,6 +19222,7 @@ function buildIosSimulatorPlan(
     // never left over for a positional reader to take (`--port 1 --port 1`
     // made the second `1` the app's folder).
     const strict = assertStrictAppleVerbArgs("expo preview", "expo", args, {
+      repeatable: GENERIC_OBJECT_ARG_KEYS,
       values: {
         ...GENERIC_OBJECT_ARG_FLAGS,
         "--path": "path", "--app-dir": "path", "--port": "port", "--device": "device", "--udid": "device",
@@ -49941,10 +49945,15 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
   const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
   if (!folder || !isApple || !shellProject || remote) return parsed;
-  const real = realpathIfExists(folder);
-  if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
-  // In a DAEX project (its own, or one it sits in): a project, as before.
-  if (findEnclosingDaexProject(real)) return parsed;
+  // A network path is never read here (reading one can start an SMB sign-in):
+  // it goes to the command as the app's folder, and the brain refuses it in one line.
+  const network = /^[\\/]{2}/.test(folder) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(folder);
+  if (!network) {
+    const real = realpathIfExists(folder);
+    if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
+    // In a DAEX project (its own, or one it sits in): a project, as before.
+    if (findEnclosingDaexProject(real)) return parsed;
+  }
   const fence = parsed.command.indexOf("--");
   const command = fence >= 0
     ? [...parsed.command.slice(0, fence), "--project-root", folder, ...parsed.command.slice(fence)]

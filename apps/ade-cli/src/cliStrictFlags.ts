@@ -15,6 +15,8 @@ export type StrictFlagSpec = {
   booleans: Readonly<Record<string, string>>;
   /** Flags refused with a reason of their own (a Mac-only flag on the cloud). */
   refused?: Readonly<Record<string, string>>;
+  /** Value keys that may repeat with different values (`--arg a=1 --arg b=2`); the caller reads every one. */
+  repeatable?: ReadonlySet<string>;
 };
 
 export type StrictFlagOptions = {
@@ -125,7 +127,7 @@ export function parseStrictFlags(
       if (!raw.trim()) throw createUsageError(`${command}: ${name} requires a non-empty value.`);
       const value = options.onValue ? options.onValue(valueKey, raw.trim(), name) : raw.trim();
       if (value === null) continue;
-      if (values[valueKey] !== undefined && values[valueKey] !== value) {
+      if (values[valueKey] !== undefined && values[valueKey] !== value && !spec.repeatable?.has(valueKey)) {
         throw createUsageError(`${command}: ${name} conflicts with an earlier value for the same setting.`);
       }
       values[valueKey] = value;
