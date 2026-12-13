@@ -334,6 +334,7 @@ import {
   resolveAnchoredChatRowIndex,
   shouldAbsorbProgrammaticScrollEvent,
   shouldKeepPinnedThroughViewportShrink,
+  READER_SCROLL_DOWN_INTENT_MS,
   shouldStickToBottomAfterScroll,
   STICK_RESUME_THRESHOLD_PX,
   STICK_THRESHOLD_PX,
@@ -7317,6 +7318,11 @@ function AgentChatMessageListMain({
   // after it the list does not re-pin to the bottom; a scroll-down gesture
   // ends the hold early. See `shouldStickToBottomAfterScroll`.
   const userScrollUpAtRef = useRef<number | null>(null);
+  // When the reader last scrolled DOWN (wheel, touch, key). Only a reader
+  // heading down re-pins a detached list; see `shouldStickToBottomAfterScroll`.
+  const readerScrollDownAtRef = useRef<number | null>(null);
+  /** Last time a skipped re-pin was logged, so a burst of them logs once. */
+  const lastRepinSkipLogAtRef = useRef(Number.NEGATIVE_INFINITY);
   // Programmatic scroll writes can be coalesced by the browser. Track the
   // latest ADE-authored scrollTop target instead of using a counter, so a real
   // user scroll never gets swallowed by stale "programmatic" credits.
@@ -7436,6 +7442,24 @@ function AgentChatMessageListMain({
     lastScrollTopRef.current = top;
     const commitKey = scrollCommitKeyRef.current;
     if (!commitKey || commitKey(top) !== renderedScrollKeyRef.current) setScrollTop(top);
+  }, []);
+  /**
+   * Moves the pane to `top` as the list itself, and returns where it landed.
+   * The browser clamps and rounds the write, so the scroll event it owes is
+   * matched against the position it really took, never the one asked for: a
+   * mismatch read that event as the reader's. The reader's next move is then
+   * measured from here too, not from where they last were.
+   */
+  const writeListScrollTop = useCallback((el: HTMLElement, top: number): number => {
+    const before = el.scrollTop;
+    el.scrollTop = top;
+    const landed = el.scrollTop;
+    if (landed !== before) {
+      programmaticScrollTargetRef.current = landed;
+      lastScrollTopRef.current = landed;
+      liveScrollTopRef.current = landed;
+    }
+    return landed;
   }, []);
   const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [containerHeight, setContainerHeight] = useState(0);
@@ -9197,14 +9221,9 @@ function AgentChatMessageListMain({
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
     }
-    const before = el.scrollTop;
-    el.scrollTop = clamped;
-    if (el.scrollTop !== before) {
-      programmaticScrollTargetRef.current = el.scrollTop;
-    }
-    setScrollTop(el.scrollTop);
+    setScrollTop(writeListScrollTop(el, clamped));
     return true;
-  }, []);
+  }, [writeListScrollTop]);
 
   const scrollToRowIndexNearTop = useCallback((rowIndex: number) => {
     if (!scrollRef.current || rowIndex < 0 || rowIndex >= groupedRows.length) return false;
@@ -9608,11 +9627,12 @@ function AgentChatMessageListMain({
           scrollTop: scrollEl.scrollTop,
           rowHeight,
           rowGap: timelineRowGapPx,
+          firstMeasure: prev === undefined,
         });
         if (adjustedScrollTop !== scrollEl.scrollTop) {
-          scrollEl.scrollTop = adjustedScrollTop;
-          programmaticScrollTargetRef.current = adjustedScrollTop;
-          setScrollTop(adjustedScrollTop);
+          // Recorded where it landed: a clamped correction recorded as asked
+          // went unmatched, and read as the reader scrolling to the bottom.
+          setScrollTop(writeListScrollTop(scrollEl, adjustedScrollTop));
         }
       }
       // Debounce measurement tick updates to batch rapid height changes
@@ -9637,7 +9657,7 @@ function AgentChatMessageListMain({
         if (isFollowingBottom) scrollToBottomSoon(2);
       }, isFollowingBottom ? 16 : 80);
     }
-  }, [rowIndexByKey, heightForKey, rowHeight, scrollToBottomSoon, shouldVirtualize, timelineRowGapPx]);
+  }, [rowIndexByKey, heightForKey, rowHeight, scrollToBottomSoon, shouldVirtualize, timelineRowGapPx, writeListScrollTop]);
 
   // Compute the visible window of rows when virtualization is active.
   // measurementTick forces recomputation when row heights are measured so
@@ -9812,11 +9832,8 @@ function AgentChatMessageListMain({
       if (anchor.windowScrollTop !== null) setScrollTop(el.scrollTop);
       return;
     }
-    const before = el.scrollTop;
-    el.scrollTop = Math.max(0, before + shift);
-    if (el.scrollTop !== before) programmaticScrollTargetRef.current = el.scrollTop;
-    setScrollTop(el.scrollTop);
-  }, [groupedRowKeys, measuredRowStartOffsets, pinScrollToBottomNow]);
+    setScrollTop(writeListScrollTop(el, Math.max(0, el.scrollTop + shift)));
+  }, [groupedRowKeys, measuredRowStartOffsets, pinScrollToBottomNow, writeListScrollTop]);
 
   // Apply a pending fold anchor: move scrollTop by exactly how far the anchor
   // row moved, so the fold change reads as happening below/inside the reader's
@@ -9850,10 +9867,7 @@ function AgentChatMessageListMain({
       }
     }
     if (shift !== null && movedByAPixel(0, shift)) {
-      const before = el.scrollTop;
-      el.scrollTop = before + shift;
-      if (el.scrollTop !== before) programmaticScrollTargetRef.current = el.scrollTop;
-      setScrollTop(el.scrollTop);
+      setScrollTop(writeListScrollTop(el, el.scrollTop + shift));
     }
     // Resume bottom-follow when the change left the view at the end: always
     // after a toggle that suspended it, and after a CLOSE even from a detached
@@ -9872,7 +9886,7 @@ function AgentChatMessageListMain({
     } else if (pending.wasStuck) {
       markDetachAnchor();
     }
-  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow]);
+  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow, writeListScrollTop]);
 
   // ── Smart-hybrid scroll restore ────────────────────────────────────────
   // Pinned readers come back to the live tail (the bottom-stick path already
@@ -9980,13 +9994,11 @@ function AgentChatMessageListMain({
       next = el.scrollHeight - el.clientHeight - target.distanceFromBottomPx;
     }
     if (next === null) return false;
-    const before = el.scrollTop;
-    el.scrollTop = Math.max(0, next);
-    if (el.scrollTop !== before) programmaticScrollTargetRef.current = el.scrollTop;
-    lastScrollTopRef.current = el.scrollTop;
-    setScrollTop(el.scrollTop);
+    const landed = writeListScrollTop(el, Math.max(0, next));
+    lastScrollTopRef.current = landed;
+    setScrollTop(landed);
     return true;
-  }, [measuredRowStartOffsets]);
+  }, [measuredRowStartOffsets, writeListScrollTop]);
 
   /** The restore is over (landed, gave up, or the reader took over): let older history load again. */
   const finishScrollRestore = useCallback(() => {
@@ -10152,7 +10164,16 @@ function AgentChatMessageListMain({
     const scrolledDown = target.scrollTop > previousScrollTop + 0.5;
     const userScrolledUp = target.scrollTop < previousScrollTop - 0.5;
     const scrollUpAt = userScrollUpAtRef.current;
-    const repinHeld = scrollUpAt != null && performance.now() - scrollUpAt < USER_SCROLL_UP_REPIN_HOLD_MS;
+    const nowMs = performance.now();
+    const repinHeld = scrollUpAt != null && nowMs - scrollUpAt < USER_SCROLL_UP_REPIN_HOLD_MS;
+    const scrollDownAt = readerScrollDownAtRef.current;
+    // A press on the pane (a scrollbar drag, a middle-click autoscroll) moves
+    // it with no wheel, key or touch to say which way.
+    const readerScrolledDown = readerPointerHeldRef.current
+      || (scrollDownAt != null && nowMs - scrollDownAt < READER_SCROLL_DOWN_INTENT_MS);
+    // The motion the gesture started (a fling, momentum, an animated notch)
+    // keeps it the reader's for as long as it keeps moving down.
+    if (readerScrolledDown && scrolledDown && scrollDownAt != null) readerScrollDownAtRef.current = nowMs;
     const stickToBottomBefore = stickToBottomRef.current;
     // Rapid streamed growth can push `scrollHeight` past `STICK_THRESHOLD_PX`
     // before the next programmatic pin fires. When the reader never scrolled up,
@@ -10174,7 +10195,28 @@ function AgentChatMessageListMain({
       wasStuckToBottom: stickToBottomBefore,
       scrolledDown,
       repinHeld,
+      readerScrolledDown,
     });
+    if (
+      !stickToBottomBefore
+      && !nextStick
+      && scrolledDown
+      && !readerScrolledDown
+      && distanceFromBottom <= STICK_RESUME_THRESHOLD_PX
+      && nowMs - lastRepinSkipLogAtRef.current > 5_000
+    ) {
+      // Something other than the reader moved a detached view to the bottom.
+      // It no longer re-pins; this names it for the next diagnosis.
+      lastRepinSkipLogAtRef.current = nowMs;
+      logRendererDebugEvent("renderer.chat.scroll.repin_skipped", {
+        sessionId: sessionId ?? null,
+        deltaPx: Math.round(target.scrollTop - previousScrollTop),
+        distanceFromBottomPx: Math.round(distanceFromBottom),
+        msSinceScrollUp: scrollUpAt == null ? null : Math.round(nowMs - scrollUpAt),
+        msSinceScrollDown: scrollDownAt == null ? null : Math.round(nowMs - scrollDownAt),
+        unmatchedProgrammaticPx: programmaticTarget == null ? null : Math.round(target.scrollTop - programmaticTarget),
+      });
+    }
     if (hasNewerHistoryRef.current && scrolledDown) maybeRequestNewerHistory(target);
     if (nextStick !== stickToBottomRef.current) {
       stickToBottomRef.current = nextStick;
@@ -10187,7 +10229,7 @@ function AgentChatMessageListMain({
           direction: scrolledDown ? "down" : "none",
           deltaPx: Math.round(target.scrollTop - previousScrollTop),
           distanceFromBottomPx: Math.round(distanceFromBottom),
-          msSinceScrollUp: scrollUpAt == null ? null : Math.round(performance.now() - scrollUpAt),
+          msSinceScrollUp: scrollUpAt == null ? null : Math.round(nowMs - scrollUpAt),
         });
         setDetachAnchorRowKey(null);
         onReturnToLatest?.();
@@ -10252,6 +10294,7 @@ function AgentChatMessageListMain({
   /** The reader scrolled up (true) or down (false): starts or ends the re-pin hold. */
   const noteReaderScrollDirection = useCallback((up: boolean) => {
     userScrollUpAtRef.current = up ? performance.now() : null;
+    readerScrollDownAtRef.current = up ? null : performance.now();
     // Reading down on their own: the reader's pages, not find's fill, load
     // what is below.
     if (!up) newerFillArmedRef.current = false;
@@ -10313,6 +10356,8 @@ function AgentChatMessageListMain({
     touchHeldRef.current = event.touches.length > 0;
     // A fling keeps scrolling after the finger lifts; those scroll events keep the hold.
     lastReaderScrollAtRef.current = performance.now();
+    // A downward swipe's fling is still the reader heading down.
+    if (readerScrollDownAtRef.current != null) readerScrollDownAtRef.current = performance.now();
   }, []);
 
   const jumpToLatest = useCallback(() => {
@@ -10321,8 +10366,12 @@ function AgentChatMessageListMain({
     setStickToBottom(true);
     setDetachAnchorRowKey(null);
     onReturnToLatest?.();
-    scrollToBottomSoon();
-  }, [onReturnToLatest, scrollToBottomSoon]);
+    // Land now, then keep following for the frames in which the rows below
+    // mount and measure (a window of estimates grows as they do).
+    const el = scrollRef.current;
+    if (el && !hasNewerHistoryRef.current) pinScrollToBottomNow(el);
+    scrollToBottomSoon(2);
+  }, [onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon]);
 
   // How much arrived after bottom-follow broke, on the logical row order so a
   // turn folding the anchor row away neither zeroes nor inflates it. Fails
@@ -10403,14 +10452,9 @@ function AgentChatMessageListMain({
       const clamped = Math.max(0, Math.min(maxScroll, targetTop));
       stickToBottomRef.current = false;
       setStickToBottom(false);
-      const before = el.scrollTop;
-      el.scrollTop = clamped;
-      if (el.scrollTop !== before) {
-        programmaticScrollTargetRef.current = el.scrollTop;
-      }
-      setScrollTop(el.scrollTop);
+      setScrollTop(writeListScrollTop(el, clamped));
     },
-    [groupedRows, rowHeight, scrollToRowKey, timelineRowGapPx],
+    [groupedRows, rowHeight, scrollToRowKey, timelineRowGapPx, writeListScrollTop],
   );
 
   // Rows get stable handles for these two: both are rebuilt whenever a row is

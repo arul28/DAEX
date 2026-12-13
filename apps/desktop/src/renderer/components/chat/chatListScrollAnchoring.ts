@@ -34,19 +34,31 @@ export function shouldAbsorbProgrammaticScrollEvent({
 export const USER_SCROLL_UP_REPIN_HOLD_MS = 300;
 
 /**
+ * How long a reader's downward gesture (a wheel notch or trackpad swipe, a
+ * down key, a finger moving the thread up) counts as the reader heading down.
+ * Scroll events that keep moving down inside it (a fling, an animated notch,
+ * momentum) extend it, so it covers the whole motion, not just its first event.
+ */
+export const READER_SCROLL_DOWN_INTENT_MS = 1_000;
+
+/**
  * Whether the list follows the bottom after a scroll event it did not author.
  *
  * A pinned list stays pinned inside the wide threshold. A detached list re-pins
- * only when the reader moved the view DOWN into the narrow resume zone, and
- * never while `repinHeld` (a scroll-up gesture just happened): Windows
- * animated wheel notches, a clamp from a virtual-window switch, or a late
- * bottom snap all land near the bottom without the reader heading there.
+ * only when the READER moved the view down into the narrow resume zone
+ * (`readerScrolledDown`), and never while `repinHeld` (a scroll-up gesture
+ * just happened). A scroll nobody asked for, landing at the bottom, is not the
+ * reader coming back: a correction the list made that the browser clamped, a
+ * Windows animated wheel notch, a late bottom snap, or anything that scrolls
+ * the pane into view. Re-pinning on one of those dragged a reader who had
+ * scrolled up back to the bottom on every update that followed.
  */
 export function shouldStickToBottomAfterScroll({
   distanceFromBottom,
   wasStuckToBottom,
   scrolledDown,
   repinHeld,
+  readerScrolledDown,
 }: {
   distanceFromBottom: number;
   wasStuckToBottom: boolean;
@@ -54,9 +66,11 @@ export function shouldStickToBottomAfterScroll({
   scrolledDown: boolean;
   /** Within `USER_SCROLL_UP_REPIN_HOLD_MS` of a reader scroll-up gesture. */
   repinHeld: boolean;
+  /** The reader is scrolling down (see `READER_SCROLL_DOWN_INTENT_MS`) or holds a press on the pane. */
+  readerScrolledDown: boolean;
 }): boolean {
   if (wasStuckToBottom) return distanceFromBottom < STICK_THRESHOLD_PX;
-  return scrolledDown && !repinHeld && distanceFromBottom <= STICK_RESUME_THRESHOLD_PX;
+  return scrolledDown && readerScrolledDown && !repinHeld && distanceFromBottom <= STICK_RESUME_THRESHOLD_PX;
 }
 
 export function shouldKeepPinnedThroughViewportShrink({
@@ -198,6 +212,7 @@ export function reconcileMeasuredScrollTop({
   scrollTop,
   rowHeight,
   rowGap = CHAT_TIMELINE_ROW_GAP_PX,
+  firstMeasure = false,
 }: {
   index: number;
   previousHeight: number;
@@ -205,6 +220,8 @@ export function reconcileMeasuredScrollTop({
   scrollTop: number;
   rowHeight: (index: number) => number;
   rowGap?: number;
+  /** `previousHeight` is the row's estimate: it was never measured on screen. */
+  firstMeasure?: boolean;
 }): number {
   const delta = nextHeight - previousHeight;
   if (delta === 0) return scrollTop;
@@ -213,14 +230,16 @@ export function reconcileMeasuredScrollTop({
   for (let i = 0; i < index; i += 1) {
     rowTop += rowHeight(i) + rowGap;
   }
+  if (rowTop >= scrollTop) return scrollTop;
 
-  // Any row that STARTS above the viewport top pushes what the reader sees when
-  // it changes height — including one straddling the top edge, whose growth
-  // lands below the edge (a code block highlighting, an image loading).
-  if (rowTop < scrollTop) {
-    return Math.max(0, scrollTop + delta);
-  }
-  return scrollTop;
+  // A row wholly above the viewport pushes everything the reader sees.
+  if (rowTop + previousHeight <= scrollTop) return Math.max(0, scrollTop + delta);
+  // A row straddling the top edge is the one the reader is inside (a long
+  // reply). It grows where its content is added: streamed text, a card or a
+  // footer at its end, below what the reader is on. Following that growth
+  // dragged the reader down with every update, back to the bottom. Only its
+  // first measure, which replaces an estimate nobody read, is corrected.
+  return firstMeasure ? Math.max(0, scrollTop + delta) : scrollTop;
 }
 
 export function findAnchoredChatEventIndex({
