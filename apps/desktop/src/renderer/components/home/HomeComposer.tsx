@@ -200,6 +200,39 @@ function controlsFromLaunchDefaults(defaults: AgentChatLaunchDefaults | null): N
 }
 
 /**
+ * The controls a provider's chat reads. Work checks each sent field before it
+ * sends, so Home sends only these, never the whole set (Cursor's config
+ * values are an object and would never compare equal).
+ */
+function providerControls(provider: string, controls: NativeControlState): Partial<NativeControlState> {
+  switch (provider) {
+    case "claude":
+      return { interactionMode: controls.interactionMode, claudePermissionMode: controls.claudePermissionMode };
+    case "codex":
+      return {
+        codexApprovalPolicy: controls.codexApprovalPolicy,
+        codexSandbox: controls.codexSandbox,
+        codexConfigSource: controls.codexConfigSource,
+      };
+    case "cursor":
+      return { cursorModeId: controls.cursorModeId };
+    case "droid":
+      return { droidPermissionMode: controls.droidPermissionMode };
+    case "copilot":
+      return controls.copilotPermissionMode ? { copilotPermissionMode: controls.copilotPermissionMode } : {};
+    case "muse":
+      return { interactionMode: controls.interactionMode, musePermissionMode: controls.musePermissionMode };
+    case "devin":
+      return {
+        opencodePermissionMode: controls.opencodePermissionMode,
+        ...(controls.devinPermissionMode ? { devinPermissionMode: controls.devinPermissionMode } : {}),
+      };
+    default:
+      return { opencodePermissionMode: controls.opencodePermissionMode };
+  }
+}
+
+/**
  * Home's prompt box: the Work New Chat composer itself (`AgentChatComposer`),
  * with the Work launch shelf under it. Home adds only the project choice; the
  * chat opens in Work with the same model, permission, effort, files and lane.
@@ -487,7 +520,11 @@ export default function HomeComposer({
           pick: pick ?? null,
           laneMode,
           permissionMode: submittedModelId
-            ? { provider, value: readUnifiedPermissionFromNativeControls(submittedModelId, controls), controls }
+            ? {
+              provider,
+              value: readUnifiedPermissionFromNativeControls(submittedModelId, controls),
+              controls: providerControls(provider, controls),
+            }
             : null,
           reasoningEffort,
           fastMode,

@@ -17,7 +17,7 @@ import {
   queueHomePromptHandoff,
   setPendingWorktreeHomeSend,
 } from "../../lib/homePromptHandoff";
-import { openStartChatDraft } from "../../lib/workDraft";
+import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { useAppStore } from "../../state/appStore";
 import {
   COLORS,
@@ -74,7 +74,7 @@ export function WorktreeOpenDialog() {
     const launch = pending.launch
       ? (explicitLaneId ? { ...pending.launch, laneMode: null } : pending.launch)
       : undefined;
-    openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRoot, explicitLaneId ?? "", null);
+    if (!openHomeWorkDraft(explicitLaneId ?? "", null)) return false;
     queueHomePromptHandoff({
       text: pending.text,
       modelId: pending.modelId,

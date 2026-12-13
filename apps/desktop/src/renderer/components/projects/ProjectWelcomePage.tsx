@@ -77,7 +77,7 @@ import {
   queueHomePromptHandoff,
   setPendingWorktreeHomeSend,
 } from "../../lib/homePromptHandoff";
-import { openStartChatDraft } from "../../lib/workDraft";
+import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useAccountStatus } from "../../lib/account";
@@ -947,7 +947,7 @@ export function ProjectWelcomePage() {
           || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
         if (!matchesProject || !matchesBinding) return false;
         const activeBindingKey = activeBinding?.key ?? null;
-        openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRootPath, "", THIS_MACHINE_ID);
+        if (!openHomeWorkDraft("", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
           ...prompt,
           target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
@@ -972,7 +972,7 @@ export function ProjectWelcomePage() {
           const latest = useAppStore.getState();
           const activeBinding = latest.projectBinding;
           if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
-          openStartChatDraft(latest.setWorkViewState, key, "", activeBinding.targetId);
+          if (!openHomeWorkDraft("", activeBinding.targetId, key)) return false;
           queueHomePromptHandoff({
             ...prompt,
             target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
@@ -1004,7 +1004,7 @@ export function ProjectWelcomePage() {
           const resolvedRootPath = matchesStore
             ? (latest.project?.rootPath ?? activeBinding.rootPath ?? null)
             : (openedBinding?.rootPath ?? null);
-          openStartChatDraft(latest.setWorkViewState, resolvedBindingKey, "", expectedTargetId);
+          if (!openHomeWorkDraft("", expectedTargetId, resolvedBindingKey)) return false;
           queueHomePromptHandoff({
             ...prompt,
             target: {
