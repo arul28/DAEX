@@ -51,7 +51,7 @@ import {
   resolveMachineAdeLayout,
   resolveReachableMachineRuntimeSocketPath,
 } from "../services/projects/machineLayout";
-import { BRAIN_IDLE_EXIT_FILE } from "../services/runtime/brainCleanIdleExit";
+import { awaitBrainCleanIdleExit, BRAIN_IDLE_EXIT_FILE } from "../services/runtime/brainCleanIdleExit";
 import { BRAIN_HEARTBEAT_FILE } from "../services/runtime/brainHeartbeat";
 import { BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE } from "../services/runtime/brainLoopWatchdog";
 import {
@@ -1923,6 +1923,22 @@ async function installWindowsServiceImpl(
       });
     }
     // The young brain died while we waited: fall through and replace it.
+  }
+  // A brain mid clean idle exit (an app relaunched or a command run inside its
+  // teardown) is waited for, and then its supervisor, which leaves right after
+  // it: the start below then finds no supervisor to stop and starts a fresh one.
+  const exitingRecord = launcherUnchanged ? readPidRecord(pidPath) : null;
+  if (exitingRecord?.runtimePid != null) {
+    const pause = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    if (await awaitBrainCleanIdleExit({
+      runtimeDir: machineLayout.runtimeDir,
+      pid: exitingRecord.runtimePid,
+      isAlive,
+      sleep: pause,
+    })) {
+      const supervisorDeadline = Date.now() + 2_000;
+      while (isAlive(exitingRecord.supervisorPid) && Date.now() < supervisorDeadline) await pause(100);
+    }
   }
   // The scheduled task is read now and removed only after the startup entry has been
   // identified below, so a refusal leaves it in place.

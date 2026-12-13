@@ -991,6 +991,7 @@ import {
 } from "./services/runtime/brainHeartbeat";
 import { publishServedRuntimeSocket } from "./services/runtime/adeCliShim";
 import {
+  BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
   brainOrderlyExitCode,
   type BrainCleanIdleExitFacts,
   clearBrainIdleExitRecord,
@@ -39945,6 +39946,7 @@ async function runServe(
     return startBrainCleanIdleExitMonitor({
       readFacts,
       onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
+      readQuitNotedAtMs: () => idleMemory.readBrainClientPresence().desktopQuitNotedAtMs,
       logger: { info: (event, fields) => headlessProjectLogger.info(event, fields) },
       stillClear: () => {
         const presence = idleMemory.readBrainClientPresence();
@@ -39954,6 +39956,17 @@ async function runServe(
           && !hasActiveHeadlessConnections(states);
       },
       onExit: () => {
+        // The record goes first, before the teardown closes the endpoint: an
+        // app relaunched or a `daex` command run mid-exit finds this pid named
+        // there and waits for it to go (`awaitBrainCleanIdleExit`) instead of
+        // stopping it. Without the record every supervisor would restart the
+        // brain, so it does not leave at all.
+        try {
+          writeBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()), { pid: process.pid, ts: Date.now(), reason: "clean_idle_exit" });
+        } catch (error) {
+          headlessProjectLogger.warn("brain.clean_idle_exit_record_failed", { error: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
         cleanIdleExitRequested = true;
         // The decision line survives a teardown that dies before the batched write.
         try {
@@ -39962,6 +39975,10 @@ async function runServe(
           // Logging only.
         }
         finish();
+        // Bounded like a stop signal's teardown, so an installer waiting on
+        // this pid waits {@link BRAIN_CLEAN_IDLE_EXIT_FORCE_MS} at most.
+        setTimeout(() => process.exit(orderlyExitCode()), BRAIN_CLEAN_IDLE_EXIT_FORCE_MS).unref();
+        return true;
       },
     });
   })().catch(() => () => {});
@@ -40014,16 +40031,6 @@ async function runServe(
     // recovery diagnoses the conflict instead of an unexplained exit.
     serveStarted = false;
     throw syncHostStartupFailure;
-  }
-  if (cleanIdleExitRequested) {
-    // Last, after the teardown: a brain that dies mid-teardown leaves no
-    // record, so the watchdog still treats it as stopped unexpectedly.
-    try {
-      writeBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()), { pid: process.pid, ts: Date.now(), reason: "clean_idle_exit" });
-    } catch (error) {
-      // Without the record the Windows supervisor restarts the brain: safe, only not idle.
-      headlessProjectLogger.warn("brain.clean_idle_exit_record_failed", { error: error instanceof Error ? error.message : String(error) });
-    }
   }
   process.exitCode = orderlyExitCode();
   return null;

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderDetachedSupervisorScript } from "../../serviceManager/detachedSupervisor";
 import { renderLaunchdPlist } from "../../serviceManager/installLaunchd";
 import { renderSystemdUnit } from "../../serviceManager/installSystemd";
@@ -14,7 +14,15 @@ import {
   type BrainCleanIdleExitFacts,
   brainOrderlyExitCode,
   decideBrainCleanIdleExit,
+  startBrainCleanIdleExitMonitor,
 } from "./brainCleanIdleExit";
+import {
+  noteDesktopQuitting,
+  noteUserClientClosed,
+  noteUserClientOpened,
+  onDesktopQuitNoted,
+  readBrainClientPresence,
+} from "./brainIdleMemory";
 
 /**
  * The clean idle exit (`brainCleanIdleExit.ts`) is the one stop after which no
@@ -129,5 +137,66 @@ describe("brain clean idle exit", () => {
     expect(run.signal).toBeNull();
     expect(run.status).toBe(0);
     expect(fs.readFileSync(path.join(runtimeDir, "systemd.err.log"), "utf8")).toContain("exited cleanly while idle");
+  });
+
+  describe("monitor", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** The gate's facts with this module's live client presence; everything else clear. */
+    const startMonitor = (onExit: () => boolean) => startBrainCleanIdleExitMonitor({
+      readFacts: async () => {
+        const presence = readBrainClientPresence();
+        return { ...CLEAR, ...presence, openConnections: false, nowMs: performance.now() };
+      },
+      onDesktopQuitNoted,
+      readQuitNotedAtMs: () => readBrainClientPresence().desktopQuitNotedAtMs,
+      stillClear: () => {
+        const presence = readBrainClientPresence();
+        return presence.desktopQuitNotedAtMs != null && presence.desktopClients === 0 && presence.remoteClients === 0;
+      },
+      onExit,
+      logger: { info: () => {} },
+    });
+    const sources = { listRuntimes: () => [] };
+
+    it("arms on a quit while the quitting app still has a second socket, and exits as soon as it drains", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      const onExit = vi.fn(() => true);
+      const stop = startMonitor(onExit);
+      noteUserClientOpened("desktop"); // the app's runtime connection
+      noteUserClientOpened("desktop"); // a probe of the same app, still open at Cmd+Q
+      noteDesktopQuitting(sources);
+      expect(readBrainClientPresence().desktopQuitNotedAtMs).not.toBeNull();
+      noteUserClientClosed("desktop", null);
+      // The probe outlives the grace window: held, not given up on.
+      await vi.advanceTimersByTimeAsync(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS + 1_000);
+      expect(onExit).not.toHaveBeenCalled();
+      // It closes: the exit follows at once, not at the next 30 s look.
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(onExit).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("never exits while a separate client stays, and a reconnect disarms it", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      const onExit = vi.fn(() => true);
+      const stop = startMonitor(onExit);
+      noteUserClientOpened("desktop"); // the quitting app
+      noteUserClientOpened("desktop"); // another app instance that keeps running
+      noteDesktopQuitting(sources);
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(onExit).not.toHaveBeenCalled();
+      // That app reloads (a new connection): the quit no longer stands.
+      noteUserClientOpened("desktop");
+      noteUserClientClosed("desktop", null);
+      noteUserClientClosed("desktop", null);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(onExit).not.toHaveBeenCalled();
+      stop();
+    });
   });
 });

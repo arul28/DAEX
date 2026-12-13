@@ -45,8 +45,19 @@ export const BRAIN_SUPERVISOR_RESTART_EXIT_CODE = 75;
 export const BRAIN_CLEAN_IDLE_EXIT_GRACE_MS = 8_000;
 /** How often a held exit looks again (a turn finishing, a terminal closing). */
 export const BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS = 30_000;
+/**
+ * The longest the teardown after the decision may take before the brain exits
+ * anyway, as a stop signal allows. Installers that find it mid-exit wait this
+ * long at most (`awaitBrainCleanIdleExit`).
+ */
+export const BRAIN_CLEAN_IDLE_EXIT_FORCE_MS = 10_000;
 
-/** Written to the machine runtime dir right before the clean idle exit; cleared on every brain start. */
+/**
+ * Written to the machine runtime dir when the brain decides on the clean idle
+ * exit, before its teardown (so an installer can see a brain mid-exit);
+ * cleared on every brain start. Supervisors also need exit code 0, which only
+ * a finished teardown gives.
+ */
 export const BRAIN_IDLE_EXIT_FILE = "brain-idle-exit.json";
 
 export type BrainIdleExitRecord = {
@@ -166,7 +177,9 @@ export type BrainCleanIdleExitBlocker =
   | "account_signed_in"
   | "automations"
   | "linear_ingress"
-  | "scouts";
+  | "scouts"
+  /** The record could not be written; without it every supervisor would restart the brain. */
+  | "exit_failed";
 
 /**
  * Pure: whether the brain may make its clean idle exit now. `retry` false
@@ -203,14 +216,19 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
  * Drives the gate: armed by each desktop quit, it waits out the grace window,
  * then asks {@link decideBrainCleanIdleExit} and looks again every
  * {@link BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS} while a held condition can still
- * clear (a turn finishing). A client that connects disarms it
+ * clear (a turn finishing). The last client leaving after a quit wakes it at
+ * once (still after the grace window), so a second socket of the quitting app
+ * never delays the exit. A client that connects disarms it
  * (`desktopQuitNotedAtMs` goes null, which the next look reads). Calls
- * `onExit` at most once. Returns the stop.
+ * `onExit` at most once, unless it declines (returns false). Returns the stop.
  */
 export function startBrainCleanIdleExitMonitor(args: {
   readFacts: () => Promise<BrainCleanIdleExitFacts>;
   onDesktopQuitNoted: (listener: () => void) => () => void;
-  onExit: () => void;
+  /** `performance.now()` of the standing desktop quit, or null. */
+  readQuitNotedAtMs: () => number | null;
+  /** Starts the exit; false when it could not (the brain stays and looks again). */
+  onExit: () => boolean;
   /**
    * Synchronous last look right before `onExit`: the fact reads await, and a
    * client that connected meanwhile must still cancel the exit.
@@ -218,13 +236,21 @@ export function startBrainCleanIdleExitMonitor(args: {
   stillClear: () => boolean;
   logger: { info: (event: string, fields?: Record<string, unknown>) => void };
   recheckMs?: number;
+  now?: () => number;
 }): () => void {
   const recheckMs = args.recheckMs ?? BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS;
+  const now = args.now ?? (() => performance.now());
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   let exited = false;
   let checking = false;
+  /** A wake-up that arrived while a look was running: look again right after it. */
+  let lookAgain = false;
   let lastBlocker: string | null = null;
+  const graceLeftMs = (): number | null => {
+    const notedAt = args.readQuitNotedAtMs();
+    return notedAt == null ? null : Math.max(0, BRAIN_CLEAN_IDLE_EXIT_GRACE_MS - (now() - notedAt));
+  };
   const schedule = (delayMs: number): void => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -234,13 +260,16 @@ export function startBrainCleanIdleExitMonitor(args: {
     timer.unref?.();
   };
   const check = async (): Promise<void> => {
-    if (stopped || exited || checking) return;
+    if (stopped || exited) return;
+    if (checking) {
+      lookAgain = true;
+      return;
+    }
     checking = true;
+    lookAgain = false;
     let decision: BrainCleanIdleExitDecision;
-    let facts: BrainCleanIdleExitFacts | null = null;
     try {
-      facts = await args.readFacts();
-      decision = decideBrainCleanIdleExit(facts);
+      decision = decideBrainCleanIdleExit(await args.readFacts());
     } catch {
       decision = { exit: false, blocker: "work_running", retry: true };
     } finally {
@@ -251,26 +280,35 @@ export function startBrainCleanIdleExitMonitor(args: {
       decision = { exit: false, blocker: "client_connected", retry: true };
     }
     if (decision.exit) {
-      exited = true;
       args.logger.info("brain.clean_idle_exit", {});
-      args.onExit();
-      return;
+      if (args.onExit()) {
+        exited = true;
+        return;
+      }
+      decision = { exit: false, blocker: "exit_failed", retry: true };
     }
     if (decision.blocker !== lastBlocker) {
       lastBlocker = decision.blocker;
       // Once per change, so a held exit explains itself in brain.jsonl without a line every 30 s.
       if (decision.blocker !== "grace") args.logger.info("brain.clean_idle_exit_held", { blocker: decision.blocker });
     }
+    if (lookAgain) {
+      schedule(graceLeftMs() ?? 0);
+      return;
+    }
     if (!decision.retry) return;
-    const graceLeftMs = decision.blocker === "grace" && facts?.desktopQuitNotedAtMs != null
-      ? BRAIN_CLEAN_IDLE_EXIT_GRACE_MS - (facts.nowMs - facts.desktopQuitNotedAtMs)
-      : null;
-    schedule(graceLeftMs != null ? graceLeftMs + 50 : recheckMs);
+    schedule(decision.blocker === "grace" ? (graceLeftMs() ?? 0) + 50 : recheckMs);
   };
   const unsubscribe = args.onDesktopQuitNoted(() => {
     if (stopped || exited) return;
+    const left = graceLeftMs();
+    if (left == null) return;
     lastBlocker = null;
-    schedule(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS);
+    if (checking) {
+      lookAgain = true;
+      return;
+    }
+    schedule(left);
   });
   return () => {
     stopped = true;
@@ -278,4 +316,29 @@ export function startBrainCleanIdleExitMonitor(args: {
     if (timer) clearTimeout(timer);
     timer = null;
   };
+}
+
+/**
+ * For an installer that finds the service's brain running but not answering:
+ * when that brain is the one making the clean idle exit (the record names it;
+ * the brain writes it before its teardown), wait for it to go instead of
+ * stopping it, so a desktop or `daex` command arriving mid-exit starts the
+ * next brain the moment this one is gone. Polls every `pollMs` (100 ms), up to
+ * `timeoutMs` (the exit's own 10 s cap plus margin). Returns whether it was
+ * such a brain; the caller then re-reads the service state.
+ */
+export async function awaitBrainCleanIdleExit(args: {
+  runtimeDir: string;
+  pid: number | null | undefined;
+  isAlive: (pid: number) => boolean;
+  sleep: (ms: number) => Promise<void>;
+  timeoutMs?: number;
+  pollMs?: number;
+  now?: () => number;
+}): Promise<boolean> {
+  if (!args.pid || readBrainIdleExitRecord(args.runtimeDir)?.pid !== args.pid) return false;
+  const now = args.now ?? Date.now;
+  const deadline = now() + (args.timeoutMs ?? BRAIN_CLEAN_IDLE_EXIT_FORCE_MS + 2_000);
+  while (args.isAlive(args.pid) && now() < deadline) await args.sleep(args.pollMs ?? 100);
+  return true;
 }

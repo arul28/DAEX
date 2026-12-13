@@ -33,6 +33,7 @@ import {
   type TerminatePidDeps,
 } from "./common";
 import { refuseSelfServiceMutation, withoutOwnAncestors } from "./processAncestry";
+import { awaitBrainCleanIdleExit } from "../services/runtime/brainCleanIdleExit";
 import {
   installLaunchdWatchdogAgent,
   uninstallLaunchdWatchdogAgent,
@@ -599,6 +600,18 @@ export async function installLaunchdService(
     sleep,
     pollMs,
   };
+
+  // A brain mid clean idle exit (an app relaunched or a command run inside
+  // its teardown) is waited for, not stopped and reloaded: once it is gone the
+  // job is loaded and stopped, and the kickstart below starts the next brain.
+  if (plistUnchanged && loaded?.running === true && await awaitBrainCleanIdleExit({
+    runtimeDir: path.join(adeHome, "runtime"),
+    pid: loaded.pid,
+    isAlive,
+    sleep,
+  })) {
+    loaded = getLoadedLaunchdState(run);
+  }
 
   const young = await awaitYoungBrainStart({
     definitionUnchanged: plistUnchanged,

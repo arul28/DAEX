@@ -118,7 +118,22 @@ export function readBrainClientPresence(): BrainClientPresence {
   return { desktopClients, remoteClients, desktopQuitNotedAtMs, wakeHoldLeftMs: wakeHoldLeftMs() };
 }
 
-/** Told each time the last desktop says it is quitting. Returns the unsubscribe. */
+function notifyDesktopQuitListeners(): void {
+  for (const listener of [...desktopQuitListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener never blocks the quit's memory release or a disconnect.
+    }
+  }
+}
+
+/**
+ * Told each time a desktop says it is quitting, and again each time the last
+ * client leaves while that quit still stands (a second socket of the quitting
+ * app, a probe, or a phone closing after it), so the clean idle exit looks at
+ * once instead of at its next recheck. Returns the unsubscribe.
+ */
 export function onDesktopQuitNoted(listener: () => void): () => void {
   desktopQuitListeners.add(listener);
   return () => {
@@ -166,6 +181,7 @@ export function noteUserClientOpened(kind: UserClientKind): void {
 export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySources | null): void {
   if (kind === "desktop") desktopClients = Math.max(0, desktopClients - 1);
   else remoteClients = Math.max(0, remoteClients - 1);
+  if (desktopQuitNotedAtMs != null && desktopClients === 0 && remoteClients === 0) notifyDesktopQuitListeners();
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
@@ -209,17 +225,13 @@ export type DesktopQuittingReleaseResult = {
  * schedules, CLI sessions, and connected sync peers remain untouched.
  */
 export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
-  // The last window quitting is what lets the clean idle exit consider leaving;
-  // every other condition is checked there, after its grace window.
-  if (sources && desktopClients <= 1 && remoteClients === 0) {
+  // A desktop quitting is what lets the clean idle exit consider leaving. The
+  // count is not judged here: the quitting app can hold a second socket (a
+  // probe) that closes a moment later. The exit itself needs no client at all
+  // after its grace window, so any other live client still holds the brain.
+  if (sources) {
     desktopQuitNotedAtMs = performance.now();
-    for (const listener of [...desktopQuitListeners]) {
-      try {
-        listener();
-      } catch {
-        // A listener never blocks the quit's memory release.
-      }
-    }
+    notifyDesktopQuitListeners();
   }
   if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
     return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };

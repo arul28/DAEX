@@ -2,7 +2,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BRAIN_CLEAN_IDLE_EXIT_CODE, BRAIN_SUPERVISOR_RESTART_EXIT_CODE } from "../services/runtime/brainCleanIdleExit";
+import {
+  awaitBrainCleanIdleExit,
+  BRAIN_CLEAN_IDLE_EXIT_CODE,
+  BRAIN_SUPERVISOR_RESTART_EXIT_CODE,
+} from "../services/runtime/brainCleanIdleExit";
 import {
   ADE_RUNTIME_SERVICE_NAME,
   type AdeServiceCommand,
@@ -366,6 +370,17 @@ export async function installSystemdService(
     sleep,
     pollMs,
   };
+
+  // A brain mid clean idle exit is waited for, not stopped: once it is gone the
+  // unit is inactive, and the start below brings the next brain up.
+  if (unitUnchanged && state?.active === true && await awaitBrainCleanIdleExit({
+    runtimeDir: runtimeLogDir,
+    pid: state.mainPid,
+    isAlive,
+    sleep,
+  })) {
+    state = getSystemdUnitState(run, unitName);
+  }
 
   const young = await awaitYoungBrainStart({
     definitionUnchanged: unitUnchanged,
