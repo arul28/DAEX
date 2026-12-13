@@ -1678,7 +1678,8 @@ async function resolveOutsidePlanRoot(input: {
 
 /**
  * The plan of a folder outside the lane: only this Mac's simulator routes
- * (preview, test, launch), each naming the folder with `--project-root`.
+ * (preview, test, launch) and the pick between several apps in it (`apple
+ * plan --path`), each naming the folder with `--project-root`.
  *
  * Every other route reads code from somewhere else and would run the wrong
  * app: another machine (a peer Mac, a cloud Mac, the cloud iPhone) picks its
@@ -1692,7 +1693,8 @@ function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
     const [cli, family, verb] = step.argv;
     if (cli !== "daex" || step.argv.includes("--machine") || step.argv.includes("--phone")) return false;
     if (family === "expo") return verb === "preview";
-    return family === "apple" && (verb === "launch" || verb === "test");
+    // `apple plan … --path <app>`: the pick between several apps in the folder, planned again here.
+    return family === "apple" && (verb === "launch" || verb === "test" || verb === "plan");
   });
   const options = plan.options.filter(thisMacOnly).map((option) => ({
     ...option,

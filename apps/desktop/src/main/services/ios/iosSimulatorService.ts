@@ -203,7 +203,7 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { APPLE_GIT_ENV, appleWorkspacePath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -4331,6 +4331,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     mode: "read" | "write" = "read",
   ): Promise<string> => {
     const requested = String(callArgs.projectRoot ?? "").trim();
+    // Before the first disk access below (`realpathOrSelf`).
+    if (isNetworkPath(requested)) throw new AdeExpectedError(appleNetworkPathRefusal(requested), "user");
     const laneRoot = await resolveScopedRoot({ laneId });
     if (!path.isAbsolute(requested)) return appleWorkspacePath(laneRoot, requested);
     // The hot path: a shell with no chat sends its own worktree with every tap.
@@ -9586,8 +9588,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // named outside that worktree is refused, never swapped for the lane's:
       // the lane's own app would be signed and uploaded in its place.
       if (releaseArgs.agentCaller && releaseArgs.laneId && typeof releaseArgs.projectRoot === "string" && releaseArgs.projectRoot.trim()) {
-        const laneRoot = realpathOrSelf(await resolveScopedRoot({ laneId: releaseArgs.laneId }));
         const named = releaseArgs.projectRoot.trim();
+        if (isNetworkPath(named)) throw new AdeExpectedError(appleNetworkPathRefusal(named), "user");
+        const laneRoot = realpathOrSelf(await resolveScopedRoot({ laneId: releaseArgs.laneId }));
         const target = realpathOrSelf(path.isAbsolute(named) ? named : path.resolve(laneRoot, named));
         if (!isPathInside(target, laneRoot)) {
           throw new AdeExpectedError(

@@ -344,7 +344,7 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { findEnclosingDaexProject } from "../../desktop/src/main/services/apple/appleWorkspace";
+import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
@@ -49949,8 +49949,7 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   if (!folder || !isApple || !shellProject || remote) return parsed;
   // A network path is never read here (reading one can start an SMB sign-in):
   // it goes to the command as the app's folder, and the brain refuses it in one line.
-  const network = /^[\\/]{2}/.test(folder) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(folder);
-  if (!network) {
+  if (!isNetworkPath(folder)) {
     const real = realpathIfExists(folder);
     if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
     // In a DAEX project (its own, or one it sits in): a project, as before.

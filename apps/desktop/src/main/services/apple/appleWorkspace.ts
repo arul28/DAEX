@@ -47,6 +47,20 @@ export async function applePlanWorkspace(
  */
 export type AppleGitRead = (cwd: string, gitArgs: string[]) => Promise<string | null | undefined>;
 
+/**
+ * A network path (`\\host\share\app`, `//host/share`). Checked before any
+ * disk access: reading one can start an SMB sign-in that sends this
+ * computer's credentials to another machine. `\\?\C:\…` (Windows'
+ * long-path spelling of a local drive) is not one.
+ */
+export function isNetworkPath(value: string): boolean {
+  return /^[\\/]{2}/.test(value) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(value);
+}
+
+export function appleNetworkPathRefusal(value: string): string {
+  return `${value} is a network path; copy the app to this computer's disk first.`;
+}
+
 /** Git in English, so its "not a git repository" reads the same on a localized install. */
 export const APPLE_GIT_ENV: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", LANGUAGE: "C" };
 
@@ -142,12 +156,7 @@ export async function resolveAppleNamedFolder(input: {
   const refuse = (message: string): never => {
     throw new AdeExpectedError(message, "user");
   };
-  // A network path is refused before any disk access: reading it can start an
-  // SMB sign-in to another machine (`isForeignUncPath`).
-  // `\\?\C:\…` (Windows' long-path spelling of a local drive) is not one.
-  if (/^[\\/]{2}/.test(requested) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(requested)) {
-    refuse(`${requested} is a network path; copy the app to this computer's disk first.`);
-  }
+  if (isNetworkPath(requested)) refuse(appleNetworkPathRefusal(requested));
   if (!path.isAbsolute(requested)) refuse(`${requested} is not an absolute folder path.`);
   let real: string;
   try {
