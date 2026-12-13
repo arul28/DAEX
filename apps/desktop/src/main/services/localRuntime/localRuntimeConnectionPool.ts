@@ -3337,6 +3337,23 @@ export class LocalRuntimeConnectionPool {
     if (child && !hasChildExited(child)) signalRuntimeChildProcess(child, "SIGKILL");
   }
 
+  /**
+   * Tell an already-connected shared Brain that the desktop app is explicitly
+   * quitting (never called on window reload), so idle provider runtimes and
+   * heap caches reclaim immediately instead of waiting for the unattended idle
+   * grace window. Never spawns or reconnects a Brain if none is connected.
+   */
+  async notifyDesktopQuitting(timeoutMs = 500): Promise<void> {
+    if (this.disposed || this.stopping || this.ownedRuntimeChild) return;
+    const entry = this.activeConnection;
+    if (!entry) return;
+    try {
+      await entry.client.call("runtime/desktopQuitting", {}, { timeoutMs });
+    } catch {
+      // Older brains return methodNotFound, or the link closed mid-quit.
+    }
+  }
+
   async stopOwnedRuntimeCooperatively(options: { closeAdmission?: boolean } = {}): Promise<void> {
     if (process.platform !== "win32") {
       // The kill timer `dispose()` leaves behind dies with this process, so a

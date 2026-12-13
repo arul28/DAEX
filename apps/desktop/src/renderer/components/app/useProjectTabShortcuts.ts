@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { KeybindingsSnapshot } from "../../../shared/types";
-import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
+import { createKeybindingIndex, getEffectiveBinding } from "../../lib/keybindings";
 import { keyChordIsClaimed } from "../../lib/keyboardClaims";
 import { isImeComposing } from "../../lib/imeComposition";
 
@@ -37,22 +37,18 @@ export function useProjectTabShortcuts(args: {
 }): void {
   const { enabled, keybindings, onOpenProjectPicker } = args;
 
-  const bindings = useMemo(() => ({
-    next: getEffectiveBinding(keybindings, NEXT_PROJECT_BINDING.id, NEXT_PROJECT_BINDING.fallback),
-    prev: getEffectiveBinding(keybindings, PREV_PROJECT_BINDING.id, PREV_PROJECT_BINDING.fallback),
-  }), [keybindings]);
+  const shortcutIndex = useMemo(() => createKeybindingIndex<1 | -1>([
+    { binding: getEffectiveBinding(keybindings, NEXT_PROJECT_BINDING.id, NEXT_PROJECT_BINDING.fallback), value: 1 },
+    { binding: getEffectiveBinding(keybindings, PREV_PROJECT_BINDING.id, PREV_PROJECT_BINDING.fallback), value: -1 },
+  ]), [keybindings]);
 
   useEffect(() => {
     if (!enabled) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isImeComposing(event) || event.repeat) return;
+      const direction = shortcutIndex.match(event);
+      if (direction === null) return;
       if (keyChordIsClaimed(event.target)) return;
-      const direction = eventMatchesBinding(event, bindings.next)
-        ? 1
-        : eventMatchesBinding(event, bindings.prev)
-          ? -1
-          : 0;
-      if (direction === 0) return;
       event.preventDefault();
       event.stopPropagation();
 
@@ -71,5 +67,5 @@ export function useProjectTabShortcuts(args: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [bindings, enabled, onOpenProjectPicker]);
+  }, [enabled, onOpenProjectPicker, shortcutIndex]);
 }

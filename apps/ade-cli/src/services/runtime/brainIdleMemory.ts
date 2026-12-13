@@ -95,6 +95,7 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
+let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
 
@@ -139,7 +140,9 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
-  if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
+  if (kind === "desktop" && desktopClients === 0 && Date.now() - desktopQuitReleasedAtMs >= 10_000) {
+    desktopLeftSinceIdleRelease = true;
+  }
   // Right after a wake the window that left is a link that died in the sleep: the
   // held unattended and stage 2 releases give these back later if it does not return.
   if (kind === "desktop" && desktopClients === 0 && wakeHoldLeftMs() === 0) {
@@ -160,6 +163,70 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (kind === "desktop" && desktopClients === 0 && !historyTimer) scheduleHistoryRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !idleTimer) scheduleIdleRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !agentTimer) scheduleUnattendedAgentRelease(RELEASE_DELAY_MS);
+}
+
+export type DesktopQuittingReleaseResult = {
+  releasedAgents: number;
+  keptAgents: number;
+  releasedMemory: boolean;
+};
+
+/**
+ * The last desktop window is explicitly quitting (Cmd+Q / File -> Exit, never
+ * a window reload). Immediately reclaim idle provider runtimes (0 ms grace
+ * instead of waiting `UNATTENDED_AGENT_IDLE_MS`), draft warmups, desktop
+ * helpers, retained history, SQLite caches, and V8 heap pages when no other
+ * client or sync peer is connected. Active turns, pending approvals, provider
+ * schedules, CLI sessions, and connected sync peers remain untouched.
+ */
+export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQuittingReleaseResult {
+  if (!sources || desktopClients > 1 || remoteClients > 0 || wakeHoldLeftMs() > 0) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+  latestSources = sources;
+  const runtimes = safeList(sources);
+  for (const runtime of runtimes) {
+    try {
+      runtime.agentChatService?.releaseAllDraftWarmups?.("desktop_quit");
+    } catch {
+      // Best-effort cleanup on explicit desktop quit.
+    }
+    releaseDesktopHelpers(runtime);
+  }
+  if (anySyncDeviceConnected(runtimes)) {
+    return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
+  }
+
+  let releasedAgents = 0;
+  let keptAgents = 0;
+  for (const runtime of runtimes) {
+    try {
+      const result = runtime.agentChatService?.releaseUnattendedRuntimes?.(0);
+      releasedAgents += result?.released ?? 0;
+      keptAgents += result?.kept ?? 0;
+    } catch {
+      keptAgents += 1;
+    }
+  }
+  if (releasedAgents > 0) {
+    machineLogger()?.info("brain.desktop_quit_agents_released", {
+      released: releasedAgents,
+      kept: keptAgents,
+    });
+  }
+
+  releaseHistory(sources);
+
+  let releasedMemory = false;
+  if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0" && !anyChatRunning(runtimes)) {
+    const now = Date.now();
+    lastIdleReleaseAtMs = now;
+    desktopQuitReleasedAtMs = now;
+    desktopLeftSinceIdleRelease = false;
+    releaseIdleMemory(runtimes);
+    releasedMemory = true;
+  }
+  return { releasedAgents, keptAgents, releasedMemory };
 }
 
 /**
