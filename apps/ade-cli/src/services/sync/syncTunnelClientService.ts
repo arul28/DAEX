@@ -922,9 +922,11 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
   const ineligibleMessage = (): string =>
     relayTurnedOff() ? RELAY_TURNED_OFF_MESSAGE : RELAY_SIGN_IN_REQUIRED_MESSAGE;
   const computeAccountEligibility = (): boolean =>
-    !relayTurnedOff()
-    && (args.isAccountSignedIn?.() ?? true)
-    && (!args.getAccountLease || accountLeaseUserId != null);
+    // A missing lease already rules out a connection. Avoid a second read of
+    // the account store immediately after the lease check while signed out.
+    (!args.getAccountLease || accountLeaseUserId != null)
+    && !relayTurnedOff()
+    && (args.isAccountSignedIn?.() ?? true);
   const accountSignedIn = (): boolean => {
     if (accountEligible !== true) return false;
     if (relayTurnedOff()) return false;

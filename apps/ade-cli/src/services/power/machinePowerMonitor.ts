@@ -208,6 +208,9 @@ export function createMachinePowerMonitor(
     pollTimer = setTimeout(() => {
       pollTimer = null;
       if (options.shouldPollPower?.() === false) {
+        // Do not send an hours-old battery level on the first heartbeat
+        // after sign-in. The next poll will supply a current reading.
+        if (power?.battery) power = null;
         schedulePoll();
         return;
       }

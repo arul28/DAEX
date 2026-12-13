@@ -213,7 +213,12 @@ export function createListenerBinder(
         if (cached) return cached;
       }
       const diagnosis = await inspectPort(port);
-      lastInspection = { port, at: Date.now() };
+      // Timeouts and unreadable owners need another chance at the next
+      // bind, as does a same-channel holder we could not safely reclaim.
+      const knownOther = diagnosis.holders.length > 0
+        && diagnosis.holders.every((holder) => holder.command?.trim())
+        && !findStaleHolder(diagnosis);
+      lastInspection = diagnosis.confirmedEmpty || knownOther ? { port, at: performance.now() } : null;
       portDiagnoses.set(port, diagnosis);
       return diagnosis;
     };
@@ -311,7 +316,7 @@ export function createListenerBinder(
           && attemptedPort > 0
           && !zombieReapedPorts.has(attemptedPort)
           && !(bindOptions.backgroundRetry && lastInspection?.port === attemptedPort
-            && Date.now() - lastInspection.at < 5 * 60_000)
+            && performance.now() - lastInspection.at < 5 * 60_000)
         ) {
           diagnosis = await diagnosePort(attemptedPort);
           const staleHolder = attemptedPort >= DEFAULT_SYNC_HOST_PORT

@@ -10,6 +10,8 @@ import {
 export type SyncListenerPortDiagnosis = {
   port: number;
   holders: WindowsPortHolder[];
+  /** A successful empty scan is distinct from a timeout or unreadable output. */
+  confirmedEmpty?: boolean;
 };
 
 // Bounded so a hung lsof/ps cannot stall the preferred-port reclaim loop.
@@ -56,6 +58,7 @@ async function inspectWindowsSyncListenerPort(
     return { port, holders: [] };
   }
   const raw = await exec(powershell, args, WINDOWS_PORT_INSPECT_TIMEOUT_MS);
+  if (raw !== null && /^(?:\[\s*\])?$/.test(raw.trim())) return { port, holders: [], confirmedEmpty: true };
   return { port, holders: parseWindowsPortHolders(raw) };
 }
 
@@ -68,6 +71,7 @@ async function inspectPosixSyncListenerPort(
     ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"],
   );
   if (lsof == null) return { port, holders: [] };
+  if (!lsof.trim()) return { port, holders: [], confirmedEmpty: true };
   const pids = [...new Set(
     lsof
       .split(/\r?\n/)

@@ -639,7 +639,7 @@ function withRetainedRelayEndpoints(
 }
 
 function isPublisherSignedOut(
-  status: Pick<PublisherAccountStatus, "signedIn" | "source"> | null,
+  status: PublisherAccountStatus | null,
 ): boolean {
   return status !== null
     && !status.signedIn
@@ -2283,6 +2283,9 @@ export function createAccountMachinePublisherService(options: {
 
   const inspectRelayPublishState = async (): Promise<void> => {
     if (!started || disposed || options.isSyncEnabled?.() === false) return;
+    // Sign-in triggers a fresh publish and the ordinary heartbeat still checks
+    // account state. No relay change can be published while signed out.
+    if (unsubscribeSignIn && health.state === "account_signed_out") return;
     try {
       const accountStatus = options.getAccountStatus?.() ?? null;
       if (publisherSessionNeedsSignIn(accountStatus)) return;
@@ -2586,6 +2589,20 @@ export function createBrainAccountMachinePublisherService(options: {
     filePath: path.join(options.secretsDir, MACHINE_IDENTITY_SIGNING_FILE_NAME),
     logger: options.logger,
   });
+  const getAccountStatus = (): PublisherAccountStatus => {
+    const status = accountAuthService.getStatus();
+    return {
+      signedIn: status.signedIn,
+      userId: status.userId,
+      source: status.source ?? null,
+      // Why `signedIn` is false, not just that it is. The publisher holds a
+      // machine's Relay route across an expired/unreadable session and drops
+      // it only for a deliberate sign-out.
+      sessionState: status.sessionState,
+      sessionReadState: accountAuthService.getSessionReadState(),
+      sessionReadFailureReason: accountAuthService.getSessionReadFailureReason(),
+    };
+  };
   // The brain is plain Node — no Electron, no `powerMonitor` — so its sleep
   // detection is the heartbeat gap, which needs no platform code and therefore
   // works identically on macOS, Windows, and Linux (where there is no ADE
@@ -2593,8 +2610,11 @@ export function createBrainAccountMachinePublisherService(options: {
   // second poll loop and a second gap detector answering the same question
   // differently from the one the chat service is watching.
   const powerSource = options.powerSource === undefined
-    ? borrowSharedMachinePowerSource(() =>
-      options.isSyncEnabled() && !isPublisherSignedOut(accountAuthService.getStatus()))
+    ? borrowSharedMachinePowerSource(() => {
+      if (!options.isSyncEnabled()) return false;
+      const status = getAccountStatus();
+      return publisherSessionNeedsSignIn(status) || !isPublisherSignedOut(status);
+    })
     : options.powerSource;
   let repairedRemoval: string | null = null;
   const publisher: AccountMachinePublisherService = createAccountMachinePublisherService({
@@ -2603,20 +2623,7 @@ export function createBrainAccountMachinePublisherService(options: {
       accountAuthService,
       tokenOptions,
     ),
-    getAccountStatus: () => {
-      const status = accountAuthService.getStatus();
-      return {
-        signedIn: status.signedIn,
-        userId: status.userId,
-        source: status.source ?? null,
-        // Why `signedIn` is false, not just that it is. The publisher holds a
-        // machine's Relay route across an expired/unreadable session and drops
-        // it only for a deliberate sign-out.
-        sessionState: status.sessionState,
-        sessionReadState: accountAuthService.getSessionReadState(),
-        sessionReadFailureReason: accountAuthService.getSessionReadFailureReason(),
-      };
-    },
+    getAccountStatus,
     isSyncEnabled: options.isSyncEnabled,
     getSnapshot: options.getSnapshot,
     getMachineKey: options.getMachineKey,
