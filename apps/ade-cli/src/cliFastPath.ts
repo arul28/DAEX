@@ -5,7 +5,7 @@ import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared
 import { isForeignUncPath } from "../../desktop/src/main/services/shared/utils";
 import type { MobilePlan } from "../../desktop/src/shared/applePlan";
 import { applePlanActionArgs, formatApplePlanText, parseApplePlanArgs } from "./cliApplePlan";
-import { isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
+import { looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
 import {
   automaticProjectRegistrationParams,
   buildInitializeParams,
@@ -25,47 +25,36 @@ export type CliFastPathResult =
   | { handled: true; stdout?: string; stderr?: string; exitCode?: number };
 
 const VERSION_FLAGS = new Set(["--version", "-v"]);
-const HELP_FLAGS = new Set(["--help", "-h"]);
+const VERSION_HARMLESS_FLAGS = new Set(["--json", "--text"]);
 
 /**
- * Matches `cli.ts:buildCliPlanAsTyped` for pure version queries without loading
- * the full 18+ MB CLI bundle. Returns false for any ambiguous argv (such as
- * `--help` before a version token, or a subcommand that happens to pass
- * `--version` as a flag value).
+ * Matches `cli.ts` for pure version queries without loading the ~18 MB CLI
+ * bundle. Only accepts bare `--version`/`-v`/`version` plus optional `--json`,
+ * `--text`, or `--socket <path>`; any other global option (such as `--role` or
+ * `--timeout-ms` whose value `parseCliArgs` validates) falls through to `cli.ts`.
  */
 export function isFastVersionArgv(argv: readonly string[]): boolean {
   if (argv.length === 0) return false;
-  if (VERSION_FLAGS.has(argv[0]!)) return true;
-  let sawVersionFlag = false;
+  let sawVersion = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
-    if (token === "--") return sawVersionFlag;
-    if (HELP_FLAGS.has(token)) return false;
-    if (VERSION_FLAGS.has(token)) {
-      sawVersionFlag = true;
+    if (VERSION_FLAGS.has(token) || token === "version") {
+      sawVersion = true;
       continue;
     }
-    if (!token.startsWith("-")) {
-      if (sawVersionFlag) return true;
-      if (token === "version") {
-        // `daex version --help` prints help in cli.ts? No, `version` returns versionOutput()
-        // unless `--help` is handled first; stay conservative and fall back if `--help`/`-h` appears.
-        return !argv.slice(index + 1).some((arg) => HELP_FLAGS.has(arg));
+    if (VERSION_HARMLESS_FLAGS.has(token)) {
+      continue;
+    }
+    if (token === "--socket") {
+      const next = argv[index + 1] ?? "";
+      if (looksLikeSocketPathOverride(next)) {
+        index += 1;
       }
-      return false;
+      continue;
     }
-    if (isCliGlobalValueFlag(token)) {
-      index += 1;
-    } else if (token === "--socket" && looksLikeSocketPathOverride(argv[index + 1] ?? "")) {
-      index += 1;
-    } else if (token === "--json" || token === "--text" || token === "--headless" || token === "--require-socket") {
-      // Known boolean global flags; continue scanning.
-    } else {
-      // Unknown leading flag — let full cli.ts parse/report usage errors.
-      return false;
-    }
+    return false;
   }
-  return sawVersionFlag;
+  return sawVersion;
 }
 
 /**

@@ -112,6 +112,9 @@ describe("renderAdeCliShim", () => {
       fs.rmSync(path.join(daexHome, "layers"), { recursive: true, force: true });
       expect(run({ DAEX_HOME: daexHome, ADE_HOME: path.join(home, "other") })).toBe("ade from-runtime");
 
+      // Explicit legacy `.ade` home can be redirected to `.daex` by the runtime; fail closed.
+      expect(run({ ADE_HOME: path.join(home, ".ade") })).toBe("ade from-runtime");
+
       // Ambiguous dual real `.daex` + `.ade` directories fail closed to the runtime.
       fs.mkdirSync(path.join(home, ".ade"), { recursive: true });
       expect(run()).toBe("ade from-runtime");

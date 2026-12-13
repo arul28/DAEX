@@ -134,6 +134,7 @@ function renderShShim(args: {
         '      _ambig=0',
         '      if [ -n "${DAEX_HOME:-}" ] && [ -n "${ADE_HOME:-}" ] && [ "$DAEX_HOME" != "$ADE_HOME" ]; then _ambig=1',
         '      elif [ -z "${DAEX_HOME:-}" ] && [ -z "${ADE_HOME:-}" ] && [ -d "$_user_home/.daex" ] && [ -d "$_user_home/.ade" ] && { [ ! -L "$_user_home/.ade" ] || [ -L "$_user_home/.daex" ]; }; then _ambig=1; fi',
+        '      case "${_ade_home%/}" in */.ade|*/.ade-alpha|*/.ade-beta|*\\\\.ade|*\\\\.ade-alpha|*\\\\.ade-beta|*\\\\.ade\\\\|*\\\\.ade-alpha\\\\|*\\\\.ade-beta\\\\) _ambig=1 ;; esac',
         `      if [ "$_ambig" -eq 0 ] && [ -f ${shellQuote(versionFile)} ]; then`,
         `        _ver=; IFS= read -r _ver < ${shellQuote(versionFile)} || [ -n "$_ver" ] || _ver=`,
         '        case "$_ver" in *[!A-Za-z0-9._+-]*) _ver=$(printf \'%s\' "$_ver" | tr -d \'[:space:]\') ;; esac',

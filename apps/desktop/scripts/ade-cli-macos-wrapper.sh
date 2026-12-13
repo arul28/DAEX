@@ -228,6 +228,12 @@ if [ "$#" -eq 1 ] && [ -z "${ADE_CLI_JS:-}" ] && [ -z "${ADE_CLI_NODE:-}" ]; the
       if [ -n "${DAEX_HOME:-}" ] && [ -n "${ADE_HOME:-}" ] && [ "$DAEX_HOME" != "$ADE_HOME" ]; then
         _home_ambiguous=1
       fi
+      # Explicit legacy `.ade*` homes can be redirected to `.daex*` by
+      # `currentSpellingOfDefaultHome`; fall back to the runtime so we never
+      # inspect the pre-migration directory instead of the active `.daex*` home.
+      case "${CACHE_HOME%/}" in
+        */.ade|*/.ade-alpha|*/.ade-beta|*\\.ade|*\\.ade-alpha|*\\.ade-beta|*\\.ade\\|*\\.ade-alpha\\|*\\.ade-beta\\) _home_ambiguous=1 ;;
+      esac
       if [ "$_home_ambiguous" -eq 0 ] \
         && read_trimmed_line "$ADE_CLI_DIR/version" \
         && [ "$READ_LINE" != "0.0.0" ] \
