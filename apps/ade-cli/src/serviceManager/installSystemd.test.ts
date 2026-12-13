@@ -171,10 +171,11 @@ describe("systemd service install", () => {
     expect(fs.readFileSync(targetPath, "utf8")).toBe(installedUnit(homeDir));
     // systemd cannot start the unit when its log folder is missing.
     expect(fs.statSync(path.join(homeDir, ".daex", "runtime")).isDirectory()).toBe(true);
+    // A stopped unit is started once by `enable --now` (a brain after its clean
+    // idle exit); restarting it as well would boot the brain twice.
     expect(systemdCallArgs(calls)).toEqual([
       ["--user", "daemon-reload"],
       ["--user", "enable", "--now", unitName],
-      ["--user", "restart", unitName],
     ]);
   });
 
@@ -395,9 +396,10 @@ describe("systemd service install", () => {
   it("surfaces restart failures after enabling the user unit", async () => {
     const homeDir = makeTempHome("ade-systemd-restart-fail-");
     const calls: Array<{ command: string; args: string[] }> = [];
+    // A running unit whose definition changed is restarted onto the new one.
     const spawnSync = systemdSpawn({
       calls,
-      states: [INACTIVE],
+      states: [{ activeState: "active", mainPid: 4141 }],
       failures: { restart: { status: 1, stdout: "", stderr: "restart failed" } },
     });
 

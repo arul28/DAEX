@@ -1200,8 +1200,9 @@ describe("launchd service install", () => {
       env: { ...process.env, ADE_HOME: adeHome },
       currentPid: 9999,
       parentPid: () => null,
-      // Its socket is closed until the next brain answers.
-      responsivenessProbe: () => exited,
+      // It may still answer for a moment (a connection accepted just before its
+      // listener closed); that must not read as "already running".
+      responsivenessProbe: () => true,
       handoverPidAlive,
       sleep: async () => {},
       terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: handoverPidAlive },

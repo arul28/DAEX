@@ -736,8 +736,10 @@ could reach it exits, so an idle machine pays 0 MB for DAEX
 then: the quitting app can still hold a probe socket that closes a moment
 later. It waits 8 s (`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects
 disarms it), then needs zero clients. The last client leaving wakes it at once;
-otherwise it looks every 30 s while something holds it. Every condition fails
-closed (an unreadable one holds the brain):
+otherwise it looks again every 30 s while work holds it (5 min for a schedule).
+A setting that holds it (an account, a pairing, an automation, a scout) stops
+the polling until the next quit. Only the desktop app's own connection can arm
+it. Every condition fails closed (an unreadable one holds the brain):
 
 - started by this channel's launchd job, systemd unit or Windows supervisor
   (`isRuntimeServiceMainProcess`); never embedded, app-owned, hand-run or on a

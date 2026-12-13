@@ -993,8 +993,8 @@ import { publishServedRuntimeSocket } from "./services/runtime/adeCliShim";
 import {
   BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
   brainOrderlyExitCode,
-  type BrainCleanIdleExitFacts,
   clearBrainIdleExitRecord,
+  readBrainCleanIdleExitFacts,
   startBrainCleanIdleExitMonitor,
   writeBrainIdleExitRecord,
 } from "./services/runtime/brainCleanIdleExit";
@@ -33883,6 +33883,12 @@ async function runServe(
   // is connected.
   const runtimeProfile = parseRuntimeProfile(readValue(args, ["--profile"]));
   const embedded = runtimeProfile === "embedded";
+  // A brain is starting, so the clean idle exit record its predecessor left no
+  // longer describes the service: the watchdog judges this brain from here on.
+  // Cleared first, so a start that dies before its endpoint binds never leaves
+  // the old record behind to keep the watchdog away. (`--install-service`
+  // returned above: an installer must still see a predecessor mid-exit.)
+  if (!embedded && readRuntimeParentPid() == null) clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
   // would inherit it: whoever holds it may manage the end user's accounts and
@@ -38973,8 +38979,6 @@ async function runServe(
     const restartCause = brainRestartCause();
     if (restartCause) headlessProjectLogger.info("brain.restart_cause", restartCauseLogFields(restartCause));
     if (writesBrainRun) enableLiveTurnProjectsRecord({ runtimeDir, socketPath: serveSocketPath });
-    // A brain is running again: the watchdog judges it from here on.
-    if (writesBrainRun) clearBrainIdleExitRecord(runtimeDir);
   }
   // A signal means launchd/systemd or an installer wants this brain gone.
   // Graceful disposal can wedge on live agent/PTY children; a wedged brain
@@ -39872,77 +39876,35 @@ async function runServe(
       serviceSupervised = null;
     }
     if (serviceSupervised !== true || isAdeCloudComputer()) return () => {};
-    // Every booted runtime: projects, personal chats, scouts. Read lazily so a
-    // scope that is not up is never started by asking.
-    const bootedRuntimes = async (): Promise<AdeRuntime[]> => {
-      const projects = scopeRegistry.listReady().map((scope) => scope.runtime);
-      const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
-      const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
-      return [...projects, ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
-    };
-    /** Sums a per-runtime count; any runtime that cannot answer makes the total unknown. */
-    const sumOrNull = (runtimes: AdeRuntime[], read: (runtime: AdeRuntime) => number): number | null => {
-      let total = 0;
-      for (const runtime of runtimes) {
-        try {
-          total += read(runtime);
-        } catch {
-          return null;
-        }
-      }
-      return total;
-    };
-    const readFacts = async (): Promise<BrainCleanIdleExitFacts> => {
-      const presence = idleMemory.readBrainClientPresence();
-      const runtimes = await bootedRuntimes();
-      const activity = await readMachineRuntimeActivitySummary({
+    const readFacts = () => readBrainCleanIdleExitFacts({
+      supervised: () => serviceSupervised,
+      embedded,
+      cloudComputer: isAdeCloudComputer,
+      presence: idleMemory.readBrainClientPresence,
+      openConnections: () => hasActiveHeadlessConnections(states),
+      // Read lazily so a scope that is not up is never started by asking.
+      bootedRuntimes: async () => {
+        const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
+        const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
+        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+      },
+      readActivity: () => readMachineRuntimeActivitySummary({
         projectRegistry,
         scopeRegistry,
         personalChatScope,
         botsScope: botsScopeForTimers,
         includeNextScheduledWake: true,
-      }).catch(() => null);
-      const peers = sumOrNull(runtimes, (runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
-      let accountSignedIn: boolean | null;
-      try {
-        accountSignedIn = brainAccountUserId() !== null;
-      } catch {
-        accountSignedIn = null;
-      }
-      let scoutsCount: number | null;
-      try {
-        scoutsCount = scouts ? scouts.registry.read().bots.length : 0;
-      } catch {
-        scoutsCount = null;
-      }
-      const linear = sumOrNull(runtimes, (runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
-      return {
-        supervised: serviceSupervised,
-        embedded,
-        cloudComputer: isAdeCloudComputer(),
-        desktopQuitNotedAtMs: presence.desktopQuitNotedAtMs,
-        nowMs: performance.now(),
-        desktopClients: presence.desktopClients,
-        remoteClients: presence.remoteClients,
-        openConnections: hasActiveHeadlessConnections(states),
-        wakeHoldLeftMs: presence.wakeHoldLeftMs,
-        activityIdle: activity ? activity.idle : null,
-        activeAgentCliSessions: activity ? activity.activeAgentCliSessions ?? 0 : null,
-        nextScheduledWakeAtMs: activity?.nextScheduledWakeAtMs ?? null,
-        // An idle summary always reads the schedules; a failed read reports "now".
-        scheduledWakeUnknown: activity == null,
-        activeRemoteRuns: activeRemoteRunCount(),
-        commandIdle: currentBrainLoopWatchdogCommand() === "idle",
-        syncPeersConnected: peers == null ? null : peers > 0,
-        pairedDevices: brainMachineSyncStores.pairingStore.countPairingRecords(),
-        accountSignedIn,
-        automations: sumOrNull(runtimes, (runtime) => (runtime.automationService?.list() ?? [])
-          .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
-        linearIngress: linear == null ? null : linear > 0,
-        scouts: scoutsCount,
-        updateInFlight: isMachineUpdateInFlight(),
-      };
-    };
+      }),
+      activeRemoteRuns: activeRemoteRunCount,
+      commandIdle: () => currentBrainLoopWatchdogCommand() === "idle",
+      pairedDevices: () => brainMachineSyncStores.pairingStore.countPairingRecords(),
+      // Ownership, not usability: an expired or unreadable session still holds
+      // the brain for the phone and the account's other computers.
+      accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
+        || brainAccountUserId() != null,
+      scouts: () => (scouts ? scouts.registry.read().bots.length : 0),
+      updateInFlight: isMachineUpdateInFlight,
+    });
     return startBrainCleanIdleExitMonitor({
       readFacts,
       onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
@@ -39956,6 +39918,9 @@ async function runServe(
           && !hasActiveHeadlessConnections(states);
       },
       onExit: () => {
+        // Another stop already under way (a restart request, a signal) keeps
+        // its own exit code: turning it into 0 would leave a restart stopped.
+        if (done) return false;
         // The record goes first, before the teardown closes the endpoint: an
         // app relaunched or a `daex` command run mid-exit finds this pid named
         // there and waits for it to go (`awaitBrainCleanIdleExit`) instead of
@@ -39976,7 +39941,7 @@ async function runServe(
         }
         finish();
         // Bounded like a stop signal's teardown, so an installer waiting on
-        // this pid waits {@link BRAIN_CLEAN_IDLE_EXIT_FORCE_MS} at most.
+        // this pid waits BRAIN_CLEAN_IDLE_EXIT_FORCE_MS at most.
         setTimeout(() => process.exit(orderlyExitCode()), BRAIN_CLEAN_IDLE_EXIT_FORCE_MS).unref();
         return true;
       },

@@ -564,6 +564,20 @@ export async function installLaunchdService(
   const plistUnchanged = existingPlist === plist;
   const forceRestart = env.ADE_FORCE_RUNTIME_SERVICE_RESTART === "1";
   let loaded = getLoadedLaunchdState(run);
+  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
+  const sleep = deps.sleep ?? serviceHandoverSleep;
+  // A brain mid clean idle exit (an app relaunched or a command run inside its
+  // teardown) is waited for, first: it may still answer a probe for a moment,
+  // and must not be taken for a running service. Once it is gone the job is
+  // loaded and stopped, and the kickstart below starts the next brain.
+  if (plistUnchanged && loaded?.running === true && await awaitBrainCleanIdleExit({
+    runtimeDir: path.join(adeHome, "runtime"),
+    pid: loaded.pid,
+    isAlive,
+    sleep,
+  })) {
+    loaded = getLoadedLaunchdState(run);
+  }
   if (!forceRestart && plistUnchanged && loaded?.running === true) {
     if (
       deps.probeResponsiveness === false
@@ -582,8 +596,6 @@ export async function installLaunchdService(
       };
     }
   }
-  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
-  const sleep = deps.sleep ?? serviceHandoverSleep;
   const timeoutMs = Math.max(0, deps.handoverTimeoutMs ?? RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS);
   const pollMs = Math.max(10, deps.handoverPollMs ?? 100);
   const pidElapsedMs = deps.pidElapsedMs ?? readPidElapsedMs;
@@ -600,18 +612,6 @@ export async function installLaunchdService(
     sleep,
     pollMs,
   };
-
-  // A brain mid clean idle exit (an app relaunched or a command run inside
-  // its teardown) is waited for, not stopped and reloaded: once it is gone the
-  // job is loaded and stopped, and the kickstart below starts the next brain.
-  if (plistUnchanged && loaded?.running === true && await awaitBrainCleanIdleExit({
-    runtimeDir: path.join(adeHome, "runtime"),
-    pid: loaded.pid,
-    isAlive,
-    sleep,
-  })) {
-    loaded = getLoadedLaunchdState(run);
-  }
 
   const young = await awaitYoungBrainStart({
     definitionUnchanged: plistUnchanged,

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import type { ServiceManagerResult, ServiceManagerSpawnSync, ServiceManagerStatusResult } from "./common";
 import { ADE_RUNTIME_SERVICE_NAME, isPidAlive } from "./common";
 import {
@@ -154,6 +155,17 @@ export function isStartedByRuntimeService(): boolean | null {
   }
 }
 
+/** Whether `/proc/self/cgroup` places this process inside the named systemd unit. */
+function processInSystemdUnitCgroup(unitName: string): boolean {
+  try {
+    return fs.readFileSync("/proc/self/cgroup", "utf8")
+      .split(/\r?\n/)
+      .some((line) => line.split("/").includes(unitName));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether this process is the brain the channel's service runs, read once at
  * the brain's start (`brainCleanIdleExit.ts`). Stricter than
@@ -177,11 +189,14 @@ export function isRuntimeServiceMainProcess(): boolean | null {
       // restarts on every exit) or none at all: either way not this contract.
       return isStartedByRuntimeService() === true;
     case "linux": {
-      // No unit and no detached supervisor answering is "not ours": systemd's
-      // INVOCATION_ID cannot stand in, since every child of any unit (a CI
-      // runner's tests) inherits it.
       const servicePid = getRuntimeServiceMainPid();
-      return servicePid != null && (servicePid === process.pid || servicePid === process.ppid);
+      if (servicePid != null) return servicePid === process.pid || servicePid === process.ppid;
+      // systemd did not answer (or the unit is not running). A process inside
+      // this unit's own cgroup is the service's brain or one of its children:
+      // unknown, which keeps restarts on. Anything else (a hand-run brain, a CI
+      // test's) is not ours. INVOCATION_ID cannot stand in: every child of any
+      // unit inherits it.
+      return processInSystemdUnitCgroup(`${ADE_RUNTIME_SERVICE_NAME}.service`) ? null : false;
     }
     default:
       return false;

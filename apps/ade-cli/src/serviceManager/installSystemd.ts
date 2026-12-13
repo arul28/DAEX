@@ -341,6 +341,18 @@ export async function installSystemdService(
     });
   }
 
+  // A brain mid clean idle exit is waited for, first: it may still answer a
+  // probe for a moment, and must not be taken for a running service. Once it
+  // is gone the unit is inactive, and the start below brings the next brain up.
+  if (unitUnchanged && state?.active === true && await awaitBrainCleanIdleExit({
+    runtimeDir: runtimeLogDir,
+    pid: state.mainPid,
+    isAlive,
+    sleep,
+  })) {
+    state = getSystemdUnitState(run, unitName);
+  }
+
   // The unit is current and systemd already has a live, answering child.
   // Restarting it would only interrupt a working brain.
   if (!forceRestart && unitUnchanged && state?.active === true) {
@@ -370,17 +382,6 @@ export async function installSystemdService(
     sleep,
     pollMs,
   };
-
-  // A brain mid clean idle exit is waited for, not stopped: once it is gone the
-  // unit is inactive, and the start below brings the next brain up.
-  if (unitUnchanged && state?.active === true && await awaitBrainCleanIdleExit({
-    runtimeDir: runtimeLogDir,
-    pid: state.mainPid,
-    isAlive,
-    sleep,
-  })) {
-    state = getSystemdUnitState(run, unitName);
-  }
 
   const young = await awaitYoungBrainStart({
     definitionUnchanged: unitUnchanged,
@@ -470,15 +471,20 @@ export async function installSystemdService(
   }
   const lingerNote = ensureLinger(run);
   const oldPid = state?.mainPid ?? null;
-  const restart = run("systemctl", ["--user", "restart", unitName], { encoding: "utf8" });
-  if (restart.status !== 0) {
-    return {
-      ok: false,
-      serviceName: ADE_RUNTIME_SERVICE_NAME,
-      action: "install",
-      path: targetPath,
-      message: serviceManagerResultText(restart) || "systemctl restart failed.",
-    };
+  // A unit known to be stopped (a brain that made its clean idle exit) was just
+  // started by `enable --now` with the current unit; restarting it would boot
+  // the brain twice. A running or unknown unit is restarted, as before.
+  if (state?.active !== false) {
+    const restart = run("systemctl", ["--user", "restart", unitName], { encoding: "utf8" });
+    if (restart.status !== 0) {
+      return {
+        ok: false,
+        serviceName: ADE_RUNTIME_SERVICE_NAME,
+        action: "install",
+        path: targetPath,
+        message: serviceManagerResultText(restart) || "systemctl restart failed.",
+      };
+    }
   }
 
   // A fresh full budget: the young-brain wait above may have spent all of its

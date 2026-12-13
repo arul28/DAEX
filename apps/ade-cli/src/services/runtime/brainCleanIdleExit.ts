@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { AdeRuntime } from "../../bootstrap";
+import type { RuntimeActivitySummary } from "../../../../desktop/src/shared/types/core";
 import { writeJsonAtomic } from "./atomicJson";
 
 /**
@@ -45,6 +47,8 @@ export const BRAIN_SUPERVISOR_RESTART_EXIT_CODE = 75;
 export const BRAIN_CLEAN_IDLE_EXIT_GRACE_MS = 8_000;
 /** How often a held exit looks again (a turn finishing, a terminal closing). */
 export const BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS = 30_000;
+/** A held exit waiting on a schedule (often hours away) looks again this rarely. */
+export const BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS = 5 * 60_000;
 /**
  * The longest the teardown after the decision may take before the brain exits
  * anyway, as a stop signal allows. Installers that find it mid-exit wait this
@@ -160,6 +164,11 @@ export type BrainCleanIdleExitDecision =
   | { exit: true }
   | { exit: false; blocker: BrainCleanIdleExitBlocker; retry: boolean };
 
+/** How long a held exit waits before it looks again. */
+function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
+  return blocker === "scheduled_wake" ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS) : recheckMs;
+}
+
 export type BrainCleanIdleExitBlocker =
   | "not_supervised"
   | "embedded"
@@ -183,8 +192,10 @@ export type BrainCleanIdleExitBlocker =
 
 /**
  * Pure: whether the brain may make its clean idle exit now. `retry` false
- * means nothing short of a client coming back and quitting again can change
- * the answer (the brain stops looking); true means look again later.
+ * means the brain stops polling: who it is, or a configured reason to stay
+ * (an account, a pairing, an automation, a scout), which only a client can
+ * change. The last client leaving still wakes one more look. `retry` true
+ * means look again later (work finishing, a client leaving).
  */
 export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainCleanIdleExitDecision {
   const hold = (blocker: BrainCleanIdleExitBlocker, retry = true): BrainCleanIdleExitDecision => ({ exit: false, blocker, retry });
@@ -198,18 +209,93 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
   if (facts.desktopClients > 0 || facts.remoteClients > 0 || facts.openConnections) return hold("client_connected");
   if (facts.wakeHoldLeftMs > 0) return hold("wake_hold");
   if (facts.updateInFlight) return hold("update_in_flight");
-  // Who could reach it after it left: kept alive for them.
-  if (facts.accountSignedIn !== false) return hold("account_signed_in");
-  if (facts.pairedDevices !== 0) return hold("paired_devices");
+  // Who could reach it after it left: kept alive for them. These are settings,
+  // not activity, so the brain stops polling them (an idle signed-in machine
+  // must not wake every 30 s to re-read its account).
+  if (facts.accountSignedIn !== false) return hold("account_signed_in", false);
+  if (facts.pairedDevices !== 0) return hold("paired_devices", false);
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.
-  if (facts.automations !== 0) return hold("automations");
-  if (facts.linearIngress !== false) return hold("linear_ingress");
-  if (facts.scouts !== 0) return hold("scouts");
+  if (facts.automations !== 0) return hold("automations", false);
+  if (facts.linearIngress !== false) return hold("linear_ingress", false);
+  if (facts.scouts !== 0) return hold("scouts", false);
   if (facts.activityIdle !== true || facts.activeAgentCliSessions !== 0) return hold("work_running");
   if (facts.activeRemoteRuns !== 0 || !facts.commandIdle) return hold("remote_run");
   if (facts.scheduledWakeUnknown || facts.nextScheduledWakeAtMs != null) return hold("scheduled_wake");
   return { exit: true };
+}
+
+/** What the brain hands the gate to read its facts from (`cli.ts` wires them). */
+export type BrainCleanIdleExitFactSources = {
+  supervised: () => boolean | null;
+  embedded: boolean;
+  cloudComputer: () => boolean;
+  presence: () => Pick<BrainCleanIdleExitFacts, "desktopClients" | "remoteClients" | "desktopQuitNotedAtMs" | "wakeHoldLeftMs">;
+  openConnections: () => boolean;
+  /** Every booted runtime (projects, personal chats, scouts); never starts one. */
+  bootedRuntimes: () => Promise<AdeRuntime[]>;
+  /** `readMachineRuntimeActivitySummary` with the schedules read. */
+  readActivity: () => Promise<RuntimeActivitySummary>;
+  activeRemoteRuns: () => number;
+  commandIdle: () => boolean;
+  pairedDevices: () => number | null;
+  /** Signed in to a DAEX account; null when the credential store could not be read. */
+  accountSignedIn: () => boolean | null;
+  scouts: () => number;
+  updateInFlight: () => boolean;
+};
+
+/** A read that throws is unknown, which the gate treats like a positive answer. */
+function readOrNull<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch {
+    return null;
+  }
+}
+
+/** Sums a per-runtime count; any runtime that cannot answer makes the total unknown. */
+function sumOrNull(runtimes: AdeRuntime[], read: (runtime: AdeRuntime) => number): number | null {
+  let total = 0;
+  for (const runtime of runtimes) {
+    const count = readOrNull(() => read(runtime));
+    if (count == null) return null;
+    total += count;
+  }
+  return total;
+}
+
+export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFactSources): Promise<BrainCleanIdleExitFacts> {
+  const presence = sources.presence();
+  const runtimes = await sources.bootedRuntimes().catch((): AdeRuntime[] | null => null);
+  const activity = await sources.readActivity().catch(() => null);
+  const perRuntime = (read: (runtime: AdeRuntime) => number): number | null => (runtimes ? sumOrNull(runtimes, read) : null);
+  const peers = perRuntime((runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
+  const linear = perRuntime((runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
+  return {
+    supervised: sources.supervised(),
+    embedded: sources.embedded,
+    cloudComputer: sources.cloudComputer(),
+    ...presence,
+    nowMs: performance.now(),
+    openConnections: sources.openConnections(),
+    activityIdle: activity ? activity.idle : null,
+    activeAgentCliSessions: activity ? activity.activeAgentCliSessions ?? 0 : null,
+    nextScheduledWakeAtMs: activity?.nextScheduledWakeAtMs ?? null,
+    // An idle summary always reads the schedules (a failed read reports "now");
+    // no summary at all leaves them unknown.
+    scheduledWakeUnknown: activity == null,
+    activeRemoteRuns: readOrNull(sources.activeRemoteRuns),
+    commandIdle: sources.commandIdle(),
+    syncPeersConnected: peers == null ? null : peers > 0,
+    pairedDevices: readOrNull(sources.pairedDevices),
+    accountSignedIn: readOrNull(sources.accountSignedIn),
+    automations: perRuntime((runtime) => (runtime.automationService?.list() ?? [])
+      .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
+    linearIngress: linear == null ? null : linear > 0,
+    scouts: readOrNull(sources.scouts),
+    updateInFlight: sources.updateInFlight(),
+  };
 }
 
 /**
@@ -297,9 +383,9 @@ export function startBrainCleanIdleExitMonitor(args: {
       return;
     }
     if (!decision.retry) return;
-    schedule(decision.blocker === "grace" ? (graceLeftMs() ?? 0) + 50 : recheckMs);
+    schedule(decision.blocker === "grace" ? (graceLeftMs() ?? 0) + 50 : recheckDelayMs(decision.blocker, recheckMs));
   };
-  const unsubscribe = args.onDesktopQuitNoted(() => {
+  const arm = (): void => {
     if (stopped || exited) return;
     const left = graceLeftMs();
     if (left == null) return;
@@ -309,7 +395,11 @@ export function startBrainCleanIdleExitMonitor(args: {
       return;
     }
     schedule(left);
-  });
+  };
+  const unsubscribe = args.onDesktopQuitNoted(arm);
+  // A desktop can connect and quit while the brain is still starting, before
+  // this subscription exists: that quit still counts.
+  arm();
   return () => {
     stopped = true;
     unsubscribe();

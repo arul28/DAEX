@@ -6262,6 +6262,9 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "runtime/desktopQuitting") {
+      // Only the desktop app's own connection speaks for a desktop quitting: it
+      // releases idle memory and arms the brain's clean idle exit.
+      if (!countedAsDesktop) return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
         ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }

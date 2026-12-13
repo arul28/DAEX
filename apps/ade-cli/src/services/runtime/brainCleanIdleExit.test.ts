@@ -180,6 +180,18 @@ describe("brain clean idle exit", () => {
       stop();
     });
 
+    it("counts a quit that came while the brain was still starting, before the monitor", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      noteUserClientOpened("desktop");
+      noteDesktopQuitting(sources);
+      noteUserClientClosed("desktop", null);
+      const onExit = vi.fn(() => true);
+      const stop = startMonitor(onExit);
+      await vi.advanceTimersByTimeAsync(BRAIN_CLEAN_IDLE_EXIT_GRACE_MS + 100);
+      expect(onExit).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
     it("never exits while a separate client stays, and a reconnect disarms it", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
       const onExit = vi.fn(() => true);
