@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import type { Logger } from "../logging/logger";
@@ -54,6 +55,14 @@ const WINDOWS_SCAN_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 function runText(command: string, args: string[], timeoutMs: number): Promise<string> {
+  if (offThreadSpawnEnabled()) {
+    return execFileOffThread(command, args, { timeoutMs, maxBuffer: MAX_OUTPUT_BYTES }).then((result) => {
+      if ((result.error || result.exitCode !== 0) && !result.stdout) {
+        throw result.error ?? new Error(`${command} exited with code ${result.exitCode ?? "null"}`);
+      }
+      return result.stdout;
+    });
+  }
   return new Promise((resolve, reject) => {
     execFile(
       command,

@@ -6,7 +6,7 @@ import type {
   PushNotificationPrefs,
 } from "../../../../desktop/src/shared/types/push";
 import { safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
-import { createFileExclusive } from "../../../../desktop/src/main/services/state/durableFile";
+import { createFileExclusive, writeFileAtomicAsync } from "../../../../desktop/src/main/services/state/durableFile";
 import { createRepeatedFailureGate } from "../../../../desktop/src/main/services/logging/repeatedFailure";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -269,6 +269,10 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
   fs.mkdirSync(path.dirname(args.filePath), { recursive: true });
 
   let cache: PushRegistrationFile | null = null;
+  let writeGeneration = 0;
+  let pendingAsyncWrite: { value: PushRegistrationFile; generation: number } | null = null;
+  let asyncWriteLoop: Promise<void> | null = null;
+  const asyncWriteFailures = createRepeatedFailureGate();
 
   const isValid = (value: PushRegistrationFile | null): value is PushRegistrationFile => {
     return Boolean(
@@ -282,7 +286,50 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
     );
   };
 
+  const drainAsyncWrites = (): Promise<void> => {
+    if (asyncWriteLoop) return asyncWriteLoop;
+    asyncWriteLoop = (async () => {
+      while (pendingAsyncWrite) {
+        const next = pendingAsyncWrite;
+        pendingAsyncWrite = null;
+        try {
+          await fs.promises.mkdir(path.dirname(args.filePath), { recursive: true });
+          // 0o600 at temp-file creation so the secrets never exist world-readable.
+          await writeFileAtomicAsync(
+            args.filePath,
+            `${JSON.stringify(next.value, null, 2)}\n`,
+            { mode: 0o600 },
+          );
+          if (process.platform !== "win32") {
+            await fs.promises.chmod(args.filePath, 0o600).catch(() => {});
+          }
+          asyncWriteFailures.clear();
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (!asyncWriteFailures.repeated(detail)) {
+            args.logger?.warn?.("push.registration_async_write_failed", {
+              filePath: args.filePath,
+              detail,
+            });
+          }
+        }
+        // If a synchronous `write()` landed while this async write was in
+        // flight, our rename may have landed after it; re-persist the newest
+        // in-memory state so disk never ends up behind `cache`.
+        if (!pendingAsyncWrite && cache && next.generation !== writeGeneration) {
+          pendingAsyncWrite = { value: cache, generation: writeGeneration };
+        }
+      }
+    })().finally(() => {
+      asyncWriteLoop = null;
+      if (pendingAsyncWrite) void drainAsyncWrites();
+    });
+    return asyncWriteLoop;
+  };
+
   const write = (value: PushRegistrationFile): void => {
+    writeGeneration += 1;
+    pendingAsyncWrite = null;
     // 0o600 at temp-file creation so the secrets never exist world-readable.
     writeTextAtomic(args.filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
     try {
@@ -291,6 +338,20 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
       // ignore chmod failures on platforms that don't support it
     }
     cache = value;
+  };
+
+  /**
+   * Non-blocking serialized write for hot publish-loop updates
+   * (`recordPublishResult`, `recordRelayContact`, revision/epoch tracking).
+   * Updates the in-memory cache immediately and coalesces concurrent writes
+   * onto `writeFileAtomicAsync` so disk stalls never freeze the Brain event
+   * loop (Sentry ADE-BRAIN-9R).
+   */
+  const writeAsync = (value: PushRegistrationFile): void => {
+    cache = value;
+    writeGeneration += 1;
+    pendingAsyncWrite = { value, generation: writeGeneration };
+    void drainAsyncWrites();
   };
 
   /**
@@ -789,7 +850,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
         next[key] = { ...existing, pendingRelaySync: false };
         changed = true;
       }
-      if (changed) write({ ...file, attentionAcknowledgments: next });
+      if (changed) writeAsync({ ...file, attentionAcknowledgments: next });
     },
 
     recordRemoteAttentionAcknowledgments(args: {
@@ -825,7 +886,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
             Date.parse(right[1].updatedAt) - Date.parse(left[1].updatedAt))
           .slice(0, ATTENTION_ACK_MAX),
       );
-      write({ ...file, remoteAttentionAcknowledgments: bounded });
+      writeAsync({ ...file, remoteAttentionAcknowledgments: bounded });
     },
 
     listRemoteAttentionAcknowledgments(
@@ -847,13 +908,13 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
         ? Number(protocol)
         : null;
       if (file.activityProtocol === normalized) return;
-      write({ ...file, activityProtocol: normalized });
+      writeAsync({ ...file, activityProtocol: normalized });
     },
 
     nextActivityRosterEpoch(): number {
       const file = load();
       const next = Math.max(0, file.activityRosterEpoch) + 1;
-      write({ ...file, activityRosterEpoch: next });
+      writeAsync({ ...file, activityRosterEpoch: next });
       return next;
     },
 
@@ -892,7 +953,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
       ) {
         return;
       }
-      write({
+      writeAsync({
         ...file,
         lastPublishedRevisionAccountOwnerId: accountOwnerId,
         lastPublishedRevisionById: revisions,
@@ -915,7 +976,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
       ) {
         return;
       }
-      write({ ...file, userMessages: next });
+      writeAsync({ ...file, userMessages: next });
     },
 
     hasRegisteredDevices(): boolean {
@@ -927,7 +988,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
 
     recordPublishResult(result: { at: string; error?: string | null }): void {
       const file = load();
-      write({
+      writeAsync({
         ...file,
         lastPublishAt: result.at,
         lastPublishError: result.error ?? null,
@@ -937,7 +998,12 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
 
     recordRelayContact(at: string): void {
       const file = load();
-      write({ ...file, lastRelayContactAt: at });
+      writeAsync({ ...file, lastRelayContactAt: at });
+    },
+
+    /** Wait for any queued non-blocking write to land on disk. */
+    flush(): Promise<void> {
+      return pendingAsyncWrite ? drainAsyncWrites() : (asyncWriteLoop ?? Promise.resolve());
     },
 
     getStatusSnapshot(): PushStoreStatusSnapshot {

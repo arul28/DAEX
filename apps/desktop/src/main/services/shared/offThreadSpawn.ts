@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { windowsTaskkillCommand } from "./processExecution";
 
@@ -39,6 +40,7 @@ type SpawnRequest = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   envPatch?: Record<string, string | undefined>;
+  windowsVerbatimArguments?: boolean;
   /** Text to write as the child starts, and whether stdin closes after it. */
   stdin: { text: string; end: boolean };
 };
@@ -61,6 +63,12 @@ export type OffThreadSpawnOptions = {
    */
   envPatch?: Record<string, string | undefined>;
   /**
+   * Forward `windowsVerbatimArguments` to `child_process.spawn` inside the
+   * worker (needed when `resolveCliSpawnInvocation` wraps a `.cmd`/`.bat` shim
+   * in `cmd.exe /d /s /c "..."`).
+   */
+  windowsVerbatimArguments?: boolean;
+  /**
    * Keep stdin open until `stdin.end()`, for a child that talks over stdin
    * while it runs. By default stdin closes as the child starts, after any
    * text written before then.
@@ -68,20 +76,43 @@ export type OffThreadSpawnOptions = {
   keepStdinOpen?: boolean;
 };
 
-class OffThreadStream extends EventEmitter {}
+class OffThreadStream extends PassThrough {}
 
 class OffThreadStdin extends EventEmitter {
-  constructor(private readonly send: (text: string, end: boolean) => void) {
+  private ended = false;
+  private destroyed = false;
+
+  constructor(
+    private readonly send: (text: string, end: boolean) => void,
+    private readonly isFinished: () => boolean,
+  ) {
     super();
   }
 
+  get writable(): boolean {
+    return !this.ended && !this.destroyed && !this.isFinished();
+  }
+
+  get writableEnded(): boolean {
+    return this.ended;
+  }
+
   write(text: string): boolean {
+    if (!this.writable) return false;
     this.send(text, false);
     return true;
   }
 
   end(text?: string): void {
+    if (this.ended || this.destroyed) return;
+    this.ended = true;
     this.send(text ?? "", true);
+  }
+
+  destroy(): this {
+    this.destroyed = true;
+    this.ended = true;
+    return this;
   }
 }
 
@@ -96,17 +127,17 @@ export class OffThreadChild extends EventEmitter {
   private finished = false;
 
   constructor(
-    private readonly runner: OffThreadSpawner,
+    private readonly killHandler: (signal: NodeJS.Signals, tree: boolean) => boolean,
     readonly id: number,
     sendStdin: (text: string, end: boolean) => void,
   ) {
     super();
-    this.stdin = new OffThreadStdin(sendStdin);
+    this.stdin = new OffThreadStdin(sendStdin, () => this.finished);
   }
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     if (this.finished) return false;
-    return this.runner.post({ type: "kill", id: this.id, signal, tree: false });
+    return this.killHandler(signal, false);
   }
 
   /** @internal */
@@ -117,13 +148,19 @@ export class OffThreadChild extends EventEmitter {
         this.emit("spawn");
         return;
       case "stdout":
-        this.stdout.emit("data", Buffer.from(message.chunk.buffer, message.chunk.byteOffset, message.chunk.byteLength));
+        if (!this.stdout.destroyed && !this.stdout.writableEnded) {
+          this.stdout.write(Buffer.from(message.chunk.buffer, message.chunk.byteOffset, message.chunk.byteLength));
+        }
         return;
       case "stderr":
-        this.stderr.emit("data", Buffer.from(message.chunk.buffer, message.chunk.byteOffset, message.chunk.byteLength));
+        if (!this.stderr.destroyed && !this.stderr.writableEnded) {
+          this.stderr.write(Buffer.from(message.chunk.buffer, message.chunk.byteOffset, message.chunk.byteLength));
+        }
         return;
       case "error": {
         this.finished = true;
+        if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
+        if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
         const error = new Error(message.message) as NodeJS.ErrnoException;
         if (message.code) error.code = message.code;
         this.emit("error", error);
@@ -133,6 +170,8 @@ export class OffThreadChild extends EventEmitter {
         this.finished = true;
         this.exitCode = message.code;
         this.signalCode = message.signal;
+        if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
+        if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
         this.emit("exit", message.code, message.signal);
         this.emit("close", message.code, message.signal);
         return;
@@ -142,7 +181,7 @@ export class OffThreadChild extends EventEmitter {
   /** @internal Tree kill, run in the worker against the live child. */
   killTree(signal: NodeJS.Signals): boolean {
     if (this.finished) return false;
-    return this.runner.post({ type: "kill", id: this.id, signal, tree: true });
+    return this.killHandler(signal, true);
   }
 }
 
@@ -181,6 +220,7 @@ const WORKER_SOURCE = String.raw`
           env: message.envPatch ? { ...(message.env ?? process.env), ...message.envPatch } : message.env,
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
+          ...(message.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         });
       } catch (error) {
         post({ type: "error", id: message.id, code: error && error.code ? String(error.code) : null, message: String(error && error.message || error) });
@@ -272,19 +312,35 @@ class OffThreadSpawner {
     let pendingStdin = "";
     let pendingEnd = !options.keepStdinOpen;
     let requested = false;
-    const child = new OffThreadChild(this, id, (text, end) => {
-      if (requested) {
-        this.post({ type: "stdin", id, text, end });
-        return;
-      }
-      pendingStdin += text;
-      if (end) pendingEnd = true;
-    });
+    let cancelledSignal: NodeJS.Signals | null = null;
+    const child = new OffThreadChild(
+      (signal, tree) => {
+        if (!requested) {
+          cancelledSignal = signal;
+          return true;
+        }
+        return this.post({ type: "kill", id, signal, tree });
+      },
+      id,
+      (text, end) => {
+        if (requested) {
+          this.post({ type: "stdin", id, text, end });
+          return;
+        }
+        pendingStdin += text;
+        if (end) pendingEnd = true;
+      },
+    );
     this.children.set(id, child);
     // Deferred one microtask, like a real spawn's events, so the caller can
     // attach listeners and write stdin first.
     queueMicrotask(() => {
       requested = true;
+      if (cancelledSignal !== null) {
+        this.children.delete(id);
+        child.handle({ type: "close", id, code: null, signal: cancelledSignal });
+        return;
+      }
       const sent = this.post({
         type: "spawn",
         id,
@@ -293,6 +349,7 @@ class OffThreadSpawner {
         cwd: options.cwd,
         env: options.env,
         envPatch: options.envPatch,
+        windowsVerbatimArguments: options.windowsVerbatimArguments,
         stdin: { text: pendingStdin, end: pendingEnd },
       });
       if (!sent) this.fail(id, "The off-thread spawner is unavailable.");
@@ -431,7 +488,12 @@ export function execFileOffThread(
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
   const { signal } = options;
   return new Promise((resolve) => {
-    const child = spawnOffThread(command, args, { cwd: options.cwd, env: options.env, envPatch: options.envPatch });
+    const child = spawnOffThread(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      envPatch: options.envPatch,
+      windowsVerbatimArguments: options.windowsVerbatimArguments,
+    });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let failure: Error | null = null;

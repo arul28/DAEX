@@ -591,10 +591,14 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       };
       // The probe runs while a project opens. On Windows a process start runs
       // on the calling thread, and Droid's start held the brain ~700 ms there,
-      // so it starts on the off-thread spawner (a native droid.exe needs no
-      // verbatim cmd.exe arguments; a shim keeps the direct start).
-      if (offThreadSpawnEnabled() && !invocation.windowsVerbatimArguments) {
-        void execFileOffThread(invocation.command, invocation.args, { cwd: os.tmpdir(), env, timeoutMs: 1500 })
+      // so both native droid.exe and shims start on the off-thread spawner.
+      if (offThreadSpawnEnabled()) {
+        void execFileOffThread(invocation.command, invocation.args, {
+          cwd: os.tmpdir(),
+          env,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          timeoutMs: 1500,
+        })
           .then((result) => onProbe(result.error, result.stdout, result.stderr));
         return;
       }

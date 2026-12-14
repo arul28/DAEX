@@ -9,7 +9,8 @@ import {
 } from "../../../shared/modelRegistry";
 import { resolveAdeCacheFile } from "../shared/adeCacheFile";
 import { runAfterLaunchQuiet } from "../shared/launchQuiet";
-import { spawnAsync, writeTextAtomic } from "../shared/utils";
+import { spawnAsync } from "../shared/utils";
+import { writeFileAtomicAsync } from "../state/durableFile";
 
 export type DroidExecHelpModelRow = {
   id: string;
@@ -56,9 +57,9 @@ type DroidModelsDiskEntry = {
   models: DroidExecHelpModelRow[];
 };
 
-function fileStamp(filePath: string): FileStamp | null {
+async function fileStampAsync(filePath: string): Promise<FileStamp | null> {
   try {
-    const stat = fs.statSync(filePath);
+    const stat = await fs.promises.stat(filePath);
     return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
   } catch {
     return null;
@@ -76,13 +77,17 @@ function factorySettingsPath(): string {
   return path.join(home, ".factory", "settings.json");
 }
 
-function readDiskModels(droidPath: string): DroidExecHelpModelRow[] | null {
+async function readDiskModelsAsync(droidPath: string): Promise<DroidExecHelpModelRow[] | null> {
   try {
-    const entry = JSON.parse(fs.readFileSync(resolveAdeCacheFile(DISK_CACHE_FILE), "utf8")) as Partial<DroidModelsDiskEntry>;
+    const raw = await fs.promises.readFile(resolveAdeCacheFile(DISK_CACHE_FILE), "utf8");
+    const entry = JSON.parse(raw) as Partial<DroidModelsDiskEntry>;
     if (entry.version !== DISK_CACHE_VERSION || entry.droidPath !== droidPath) return null;
     if (typeof entry.savedAt !== "number" || Date.now() - entry.savedAt > POSITIVE_TTL_MS) return null;
-    const binary = fileStamp(droidPath);
-    if (!binary || !sameStamp(entry.binary, binary) || !sameStamp(entry.settings, fileStamp(factorySettingsPath()))) return null;
+    const [binary, settings] = await Promise.all([
+      fileStampAsync(droidPath),
+      fileStampAsync(factorySettingsPath()),
+    ]);
+    if (!binary || !sameStamp(entry.binary, binary) || !sameStamp(entry.settings, settings)) return null;
     const models = Array.isArray(entry.models)
       ? entry.models.filter((row): row is DroidExecHelpModelRow =>
         typeof row?.id === "string" && row.id.length > 0 && typeof row.displayName === "string")
@@ -93,37 +98,50 @@ function readDiskModels(droidPath: string): DroidExecHelpModelRow[] | null {
   }
 }
 
-function writeDiskModels(
+let droidDiskWriteChain: Promise<void> = Promise.resolve();
+
+function writeDiskModelsAsync(
   droidPath: string,
   models: DroidExecHelpModelRow[],
-  stamps: { binary: FileStamp | null; settings: FileStamp | null } = {
-    binary: fileStamp(droidPath),
-    settings: fileStamp(factorySettingsPath()),
-  },
-): void {
+  stamps: { binary: FileStamp | null; settings: FileStamp | null },
+  generation: number,
+): Promise<void> {
   const binary = stamps.binary;
-  if (!binary || !models.length) return;
-  // The files the answer came from must still be the ones it described.
-  if (!sameStamp(stamps.binary, fileStamp(droidPath))) return;
-  if (!sameStamp(stamps.settings, fileStamp(factorySettingsPath()))) return;
-  const entry: DroidModelsDiskEntry = {
-    version: DISK_CACHE_VERSION,
-    droidPath,
-    binary,
-    settings: stamps.settings,
-    savedAt: Date.now(),
-    models,
-  };
-  try {
-    writeTextAtomic(resolveAdeCacheFile(DISK_CACHE_FILE), JSON.stringify(entry));
-  } catch {
-    // Without the file the next brain asks droid again; nothing else changes.
-  }
+  if (!binary || !models.length) return Promise.resolve();
+  const nextWrite = droidDiskWriteChain.catch(() => {}).then(async () => {
+    if (generation !== cacheGeneration) return;
+    // The files the answer came from must still be the ones it described.
+    const [currentBinary, currentSettings] = await Promise.all([
+      fileStampAsync(droidPath),
+      fileStampAsync(factorySettingsPath()),
+    ]);
+    if (!sameStamp(stamps.binary, currentBinary)) return;
+    if (!sameStamp(stamps.settings, currentSettings)) return;
+    if (generation !== cacheGeneration) return;
+    const entry: DroidModelsDiskEntry = {
+      version: DISK_CACHE_VERSION,
+      droidPath,
+      binary,
+      settings: stamps.settings,
+      savedAt: Date.now(),
+      models,
+    };
+    const filePath = resolveAdeCacheFile(DISK_CACHE_FILE);
+    try {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      await writeFileAtomicAsync(filePath, JSON.stringify(entry));
+    } catch {
+      // Without the file the next brain asks droid again; nothing else changes.
+    }
+  });
+  droidDiskWriteChain = nextWrite;
+  return nextWrite;
 }
 
 function clearDiskModels(): void {
+  const filePath = resolveAdeCacheFile(DISK_CACHE_FILE);
   try {
-    fs.rmSync(resolveAdeCacheFile(DISK_CACHE_FILE), { force: true });
+    fs.rmSync(filePath, { force: true });
   } catch {
     // Best effort, as the write.
   }
@@ -202,8 +220,10 @@ async function listDroidModelsFromCliInner(droidPath: string): Promise<DroidExec
   try {
     // Stamped before the probe: the answer describes these files, and a change
     // during it must not be recorded as if they still matched.
-    const binaryBefore = fileStamp(droidPath);
-    const settingsBefore = fileStamp(factorySettingsPath());
+    const [binaryBefore, settingsBefore] = await Promise.all([
+      fileStampAsync(droidPath),
+      fileStampAsync(factorySettingsPath()),
+    ]);
     const helpResult = await spawnAsync(droidPath, ["exec", "--help"], {
       timeout: 8_000,
       maxOutputBytes: 64_000,
@@ -214,7 +234,7 @@ async function listDroidModelsFromCliInner(droidPath: string): Promise<DroidExec
       if (rows.length) {
         const current = generation === cacheGeneration;
         if (current) cached = { at: now, models: rows };
-        if (current) writeDiskModels(droidPath, rows, { binary: binaryBefore, settings: settingsBefore });
+        if (current) await writeDiskModelsAsync(droidPath, rows, { binary: binaryBefore, settings: settingsBefore }, generation);
         return rows;
       }
     }
@@ -418,15 +438,16 @@ function warmDroidModels(droidPath: string): void {
     });
 }
 
-function getCachedDroidModels(droidPathForRevalidate?: string | null): DroidExecHelpModelRow[] | null {
+async function getCachedDroidModelsAsync(droidPathForRevalidate?: string | null): Promise<DroidExecHelpModelRow[] | null> {
   const now = Date.now();
   if (cached && now - cached.at < TTL_MS) {
     return cached.models;
   }
   // A new process: the last answer for this same droid and settings file.
-  const fromDisk = !cached && droidPathForRevalidate ? readDiskModels(droidPathForRevalidate) : null;
-  if (fromDisk) {
-    cached = { at: now, models: fromDisk };
+  const generationAtStart = cacheGeneration;
+  const fromDisk = !cached && droidPathForRevalidate ? await readDiskModelsAsync(droidPathForRevalidate) : null;
+  if (fromDisk && generationAtStart === cacheGeneration) {
+    cached = { at: Date.now(), models: fromDisk };
     return fromDisk;
   }
   // Stale-while-revalidate: serve last-known-good rows past the freshness
@@ -444,7 +465,7 @@ export async function discoverDroidCliModelDescriptors(
   options?: { mode?: DroidCliModelDiscoveryMode },
 ): Promise<ModelDescriptor[]> {
   const fromSdk = options?.mode === "cached-or-fallback"
-    ? getCachedDroidModels(droidPath) ?? []
+    ? (await getCachedDroidModelsAsync(droidPath)) ?? []
     : await listDroidModelsFromSdk(droidPath).catch(() => []);
   if (!fromSdk.length && options?.mode === "cached-or-fallback") {
     warmDroidModels(droidPath);

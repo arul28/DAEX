@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { execFileOffThread, offThreadSpawnEnabled } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import {
   diagnoseHostReachability,
   readTailscaleStatus,
@@ -17,6 +18,27 @@ const RELAY_SELF_PROBE_TIMEOUT_MS = 12_000;
 const TAILSCALE_SERVE_RETRY_TIMEOUT_MS = 10_000;
 
 async function readTailscale(): Promise<HostReachabilityFacts["tailscale"]> {
+  if (offThreadSpawnEnabled()) {
+    const result = await execFileOffThread(
+      resolveTailscaleCliPath(),
+      ["status", "--json"],
+      { timeoutMs: TAILSCALE_STATUS_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
+    );
+    if (result.error && (result.error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { installed: false, backendState: null, exitNodeName: null };
+    }
+    let parsed: unknown = null;
+    try {
+      parsed = result.stdout ? JSON.parse(result.stdout) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      const failed = Boolean(result.error) || result.exitCode !== 0;
+      return { installed: true, backendState: failed ? "Stopped" : null, exitNodeName: null };
+    }
+    return { installed: true, ...readTailscaleStatus(parsed) };
+  }
   return await new Promise((resolve) => {
     execFile(
       resolveTailscaleCliPath(),

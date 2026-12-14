@@ -8,6 +8,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { offThreadSpawnEnabled, spawnOffThread } from "./offThreadSpawn";
 import { isWindowsCmdCommandNotFound, resolveCliSpawnInvocation, terminateProcessTree } from "./processExecution";
 
 /**
@@ -196,14 +197,20 @@ export function spawnAsync(
     try {
       const invocation = resolveCliSpawnInvocation(command, args, opts?.env);
       const wrappedInCmd = invocation.command !== command && invocation.windowsVerbatimArguments === true;
-      const child = spawn(invocation.command, invocation.args, {
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-        windowsHide: true,
-        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
-        ...(opts?.env ? { env: opts.env } : {}),
-      });
+      const child = offThreadSpawnEnabled()
+        ? (spawnOffThread(invocation.command, invocation.args, {
+            ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+            ...(opts?.env ? { env: opts.env } : {}),
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          }) as unknown as ChildProcess)
+        : spawn(invocation.command, invocation.args, {
+            stdio: ["ignore", "pipe", "pipe"],
+            detached: process.platform !== "win32",
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+            windowsHide: true,
+            ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+            ...(opts?.env ? { env: opts.env } : {}),
+          });
       let stdout = "";
       let stderr = "";
       const limit = opts?.maxOutputBytes ?? 10_000;

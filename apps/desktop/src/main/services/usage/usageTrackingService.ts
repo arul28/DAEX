@@ -2188,12 +2188,12 @@ async function runCodexAppServerJsonRpc(args: {
         callback();
       };
       // On Windows a process start runs on the calling thread, and this one
-      // (often during a project open) held the brain ~500 ms there, so a
-      // native codex.exe starts on the off-thread spawner. A .cmd shim needs
-      // verbatim cmd.exe arguments and keeps the direct start.
-      const child: CodexRpcChild = offThreadSpawnEnabled() && !invocation.windowsVerbatimArguments
+      // (often during a project open) held the brain ~500 ms there, so both
+      // native codex.exe and .cmd shims start on the off-thread spawner.
+      const child: CodexRpcChild = offThreadSpawnEnabled()
         ? spawnOffThread(invocation.command, invocation.args, {
           envPatch: configHome ? { [PROVIDER_INSTANCE_ENV_KEY.codex]: configHome } : undefined,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           keepStdinOpen: true,
         })
         : spawn(invocation.command, invocation.args, {
