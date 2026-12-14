@@ -510,41 +510,58 @@ struct WorkChatPrDetailsSheet: View {
 
   private var emptyPrContent: some View {
     VStack(alignment: .leading, spacing: 12) {
-      WorkChatPrSummaryHeader(
-        title: "No pull request yet",
-        updatedText: "Create one from this lane or open PRs with the lane preselected.",
-        symbol: "arrow.triangle.pull",
-        tint: ADEColor.accent
-      )
-
-      if let createBlockedReason, !createBlockedReason.isEmpty {
-        Text(createBlockedReason)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.warning)
-      }
-
-      HStack(spacing: 10) {
-        WorkChatPrActionButton(
-          title: "Create PR",
-          symbol: "plus",
-          tint: ADEColor.accent,
-          prominent: true,
-          disabled: !canCreate,
-          action: onCreate
+      if isRefreshing {
+        HStack(spacing: 12) {
+          ProgressView()
+            .controlSize(.small)
+          VStack(alignment: .leading, spacing: 3) {
+            Text("Checking for pull request…")
+              .font(.headline.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text("Looking up this lane on GitHub and your computer.")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(.vertical, 12)
+      } else {
+        WorkChatPrSummaryHeader(
+          title: "No pull request yet",
+          updatedText: "Create one from this lane or open PRs with the lane preselected.",
+          symbol: "arrow.triangle.pull",
+          tint: ADEColor.accent
         )
 
-        WorkChatPrActionButton(
-          title: "Open in \(Brand.name)",
-          symbol: "rectangle.grid.1x2",
-          tint: ADEColor.accent,
-          action: onOpenPrsTab
-        )
-      }
+        if let createBlockedReason, !createBlockedReason.isEmpty {
+          Text(createBlockedReason)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.warning)
+        }
 
-      if let errorMessage, !errorMessage.isEmpty {
-        Text(errorMessage)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.danger)
+        HStack(spacing: 10) {
+          WorkChatPrActionButton(
+            title: "Create PR",
+            symbol: "plus",
+            tint: ADEColor.accent,
+            prominent: true,
+            disabled: !canCreate,
+            action: onCreate
+          )
+
+          WorkChatPrActionButton(
+            title: "Open in \(Brand.name)",
+            symbol: "rectangle.grid.1x2",
+            tint: ADEColor.accent,
+            action: onOpenPrsTab
+          )
+        }
+
+        if let errorMessage, !errorMessage.isEmpty {
+          Text(errorMessage)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.danger)
+        }
       }
     }
     .padding(.horizontal, 18)

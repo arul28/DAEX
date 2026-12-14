@@ -61,13 +61,6 @@ func matchedLaneForExactBranch(_ headBranch: String?, lanes: [LaneSummary]) -> L
   }
 }
 
-func shouldFetchPrDetailLiveSidecars(hasLoadedLiveSidecars: Bool, refreshRemote: Bool) -> Bool {
-  refreshRemote || !hasLoadedLiveSidecars
-}
-
-/// Applies a partial aggregate response without turning unavailable sidecars
-/// into authoritative empty values. Fresh fields replace the cache; failed
-/// fields retain the last known good value and remain visibly marked partial.
 func prMergeMobileGithubSnapshot(
   incoming: PullRequestSnapshot,
   previous: PullRequestSnapshot?,
@@ -303,10 +296,24 @@ private func prIsValidGitHubOwner(_ owner: String) -> Bool {
   return owner.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
 }
 
-/// Repo grammar GitHub itself enforces: alphanumerics plus `.`, `_`, `-`.
+/// Repo grammar GitHub itself enforces: alphanumerics plus `.`, `_`, `-`,
+/// rejecting `.` and `..` dot-segments (matching desktop `DOT_SEGMENT_REPO_NAMES`).
 private func prIsValidGitHubRepo(_ repo: String) -> Bool {
-  guard (1...100).contains(repo.count) else { return false }
+  guard (1...100).contains(repo.count), repo != ".", repo != ".." else { return false }
   return repo.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }
+}
+
+private func prValidatedGitHubCoordinates(
+  owner: String,
+  repo: String,
+  numberText: Substring
+) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  guard prIsValidGitHubOwner(owner), prIsValidGitHubRepo(repo) else { return nil }
+  // `Int(_:)` accepts a leading `+`/`-`; require plain digits so `#+1` and
+  // `#-1` cannot round-trip into a positive PR number.
+  guard !numberText.isEmpty, numberText.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+  guard let number = Int(numberText), number > 0 else { return nil }
+  return (owner, repo, number)
 }
 
 /// Reverse of `prSyntheticGitHubId`: `gh:owner/repo#number` → coordinates.
@@ -330,12 +337,22 @@ func prGitHubCoordinates(fromRouteId routeId: String) -> (repoOwner: String, rep
   let owner = String(locator[..<slashIndex])
   let repo = String(afterSlash[..<hashIndex])
   let numberText = afterSlash[afterSlash.index(after: hashIndex)...]
-  guard prIsValidGitHubOwner(owner), prIsValidGitHubRepo(repo) else { return nil }
-  // `Int(_:)` accepts a leading `+`/`-`; require plain digits so `#+1` and
-  // `#-1` cannot round-trip into a positive PR number.
-  guard !numberText.isEmpty, numberText.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-  guard let number = Int(numberText), number > 0 else { return nil }
-  return (owner, repo, number)
+  return prValidatedGitHubCoordinates(owner: owner, repo: repo, numberText: numberText)
+}
+
+/// Extracts `(repoOwner, repoName, githubPrNumber)` from an HTTP(S) GitHub pull
+/// request URL (`https://github.com/<owner>/<repo>/pull/<number>`), using the
+/// same strict segment validation as `prGitHubCoordinates(fromRouteId:)`.
+func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let scheme = url.scheme?.lowercased(),
+        scheme == "https" || scheme == "http",
+        let host = url.host?.lowercased(),
+        host == "github.com" || host == "www.github.com"
+  else { return nil }
+  let parts = url.pathComponents.filter { $0 != "/" }
+  guard parts.count >= 4, parts[2] == "pull" else { return nil }
+  return prValidatedGitHubCoordinates(owner: parts[0], repo: parts[1], numberText: Substring(parts[3]))
 }
 
 /// Title for the close-PR confirmation, matching the desktop dialog.

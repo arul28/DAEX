@@ -33,37 +33,89 @@ struct PrFlatDetailHeader: View {
   let canLinkLane: Bool
   let onCreateLane: () -> Void
   let onLinkLane: () -> Void
-  /// False where the title already sits in the navigation bar (the Duo).
+  /// False where the title already sits in the navigation bar (phone / PRs column).
+  /// True in the embedded chat pane where `DuoPaneHeaderRow` carries only `#number · author`.
   var showsTitle = true
+  /// PR state pill beside the embedded title ("open", "draft", "merged", "closed").
+  var state: String? = nil
+  /// Diff stat totals shown beside the branch pill when available.
+  var additions: Int? = nil
+  var deletions: Int? = nil
+  /// Compact styling inside a chat tools pane.
+  var compact = false
+
+  private var diffStat: (additions: Int, deletions: Int)? {
+    guard let additions, let deletions, additions > 0 || deletions > 0 else { return nil }
+    return (additions, deletions)
+  }
+
+  private var shortAge: String? {
+    let updated = prCompactRelativeTime(updatedAt)
+    let created = prCompactRelativeTime(createdAt)
+    if !updated.isEmpty, updated != created {
+      return updated == "now" ? "updated now" : "updated \(updated)"
+    }
+    guard !created.isEmpty else { return nil }
+    return created == "now" ? "just now" : "\(created) ago"
+  }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if showsTitle {
-        Text(title)
-          .font(.title3.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-          .textSelection(.enabled)
+    VStack(alignment: .leading, spacing: compact ? 7 : 8) {
+      if showsTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        HStack(alignment: .top, spacing: 8) {
+          if let state, !state.isEmpty {
+            PrStatePill(state: state)
+              .padding(.top, 1)
+          }
+          Text(title)
+            .font(compact ? .subheadline.weight(.semibold) : .title3.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(compact ? 2 : 3)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        }
       }
-      // The number, author and state ride in the navigation bar
-      // (`PrFlatDetailNavTitle`); the age joins the branch line.
-      if !baseBranch.isEmpty || !headBranch.isEmpty {
-        HStack(spacing: 6) {
-          Text(verbatim: "\(baseBranch) ← \(headBranch)")
-            .font(.adeMono(11.5))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-          if let age = prFlatHeaderAge(createdAt: createdAt, updatedAt: updatedAt) {
-            Spacer(minLength: 4)
+
+      if !baseBranch.isEmpty || !headBranch.isEmpty || diffStat != nil {
+        HStack(spacing: 8) {
+          if !baseBranch.isEmpty || !headBranch.isEmpty {
+            HStack(spacing: 4) {
+              Text(verbatim: baseBranch)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+              Image(systemName: "arrow.left")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(ADEColor.textMuted)
+              Text(verbatim: headBranch)
+                .foregroundStyle(ADEColor.textPrimary.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+            .font(.adeMono(11))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(ADEColor.textPrimary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(ADEFlat.hairline.opacity(0.75), lineWidth: 0.6)
+            )
+            .layoutPriority(0)
+          }
+          Spacer(minLength: 4)
+          if let diffStat {
+            PrDiffStat(additions: diffStat.additions, deletions: diffStat.deletions, abbreviated: compact, size: 11)
+              .layoutPriority(1)
+          } else if !compact, let age = prFlatHeaderAge(createdAt: createdAt, updatedAt: updatedAt) {
             Text(age)
               .font(.caption)
               .foregroundStyle(ADEColor.textMuted)
               .lineLimit(1)
-              .fixedSize()
+              .layoutPriority(1)
           }
         }
       }
+
       HStack(spacing: 6) {
         if let laneName, !laneName.isEmpty {
           Button { onOpenLane?() } label: {
@@ -100,7 +152,14 @@ struct PrFlatDetailHeader: View {
           .buttonStyle(.plain)
           .disabled(onOpenStack == nil)
         }
-        Spacer(minLength: 0)
+        Spacer(minLength: 4)
+        if (compact || diffStat != nil), let age = shortAge {
+          Text(age)
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .fixedSize()
+        }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)

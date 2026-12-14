@@ -210,7 +210,7 @@ struct LanesTabView: View, Equatable {
 
   var lanesProjectionReloadKey: String? {
     guard isActive else { return nil }
-    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)"
+    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)|\(syncService.connectionState == .connected)"
   }
 
   var primaryBranchReloadKey: String? {

@@ -69,13 +69,6 @@ func prChecksHeadline(checks: [PrCheck], overallChecksStatus: String?) -> (text:
   return (parts.joined(separator: " · "), stats.fail, stats.pending)
 }
 
-/// One coloured fragment of a checks tally.
-struct PrChecksGroupSummaryPart: Equatable {
-  enum Tone: Equatable { case fail, pending, pass, muted }
-  let text: String
-  let tone: Tone
-}
-
 enum PrCheckConclusionKind {
   case success, failure, pending, neutral
 }
@@ -135,29 +128,27 @@ struct PrChecksSections: View {
 
   private var isNotRun: Bool { overallChecksStatus?.lowercased() == "not_run" }
 
-  private var failing: [PrCheck] { checks.filter { prCheckConclusionKind($0) == .failure } }
-  private var running: [PrCheck] { checks.filter { prCheckConclusionKind($0) == .pending } }
-  private var finished: [PrCheck] {
-    checks.filter { [.success, .neutral].contains(prCheckConclusionKind($0)) }
-  }
-
-  private var skippedCount: Int {
-    finished.filter { prCheckConclusionKind($0) == .neutral }.count
-  }
-
-  /// Passes and skips fold together; the header counts them apart so it
-  /// agrees with the summary line ("3 of 4 passed · 1 skipped").
-  private var finishedTitle: String {
-    skippedCount > 0 ? "Passed · skipped" : "Passed"
-  }
-
-  private var finishedDetail: String {
-    let skipped = skippedCount
-    let passed = finished.count - skipped
-    return skipped > 0 ? "\(passed) · \(skipped)" : "\(passed)"
-  }
-
   var body: some View {
+    let stats = prChecksSummaryStats(checks: checks, overallChecksStatus: overallChecksStatus)
+    let groups: (failing: [PrCheck], running: [PrCheck], finished: [PrCheck]) = {
+      var failing: [PrCheck] = []
+      var running: [PrCheck] = []
+      var finished: [PrCheck] = []
+      for check in checks {
+        switch prCheckConclusionKind(check) {
+        case .failure: failing.append(check)
+        case .pending: running.append(check)
+        case .success, .neutral: finished.append(check)
+        }
+      }
+      return (failing, running, finished)
+    }()
+    let failing = groups.failing
+    let running = groups.running
+    let finished = groups.finished
+    let finishedTitle = stats.skipped > 0 ? "Passed · skipped" : "Passed"
+    let finishedDetail = stats.skipped > 0 ? "\(stats.pass) · \(stats.skipped)" : "\(stats.pass)"
+
     Group {
       Section {
         if checks.isEmpty {
@@ -176,40 +167,14 @@ struct PrChecksSections: View {
               .adeFlatRow(separator: .hidden)
           }
         } else {
-          let headline = prChecksHeadline(checks: checks, overallChecksStatus: overallChecksStatus)
-          // A required check that never reported blocks the merge: the
-          // summary must not read green while one is missing.
-          let missing = missingRequired.count
-          let icon = headlineIcon(failing: headline.failing, running: headline.running, missing: missing)
-          let tally = missing > 0 ? "\(headline.text) · \(missing) required missing" : headline.text
-          let showsRerun = canRerun && headline.failing > 0
-          // The tally on one line with Re-run beside it while that fits; in a
-          // narrow column (the Duo's check list, a phone) Re-run goes under
-          // the tally instead of squeezing it into three short lines.
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-              headlineGlyph(icon)
-              Text(tally)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
-                .fixedSize()
-              Spacer(minLength: 8)
-              if showsRerun { rerunButton }
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-              headlineGlyph(icon)
-              VStack(alignment: .leading, spacing: 6) {
-                Text(tally)
-                  .font(.subheadline.weight(.medium))
-                  .foregroundStyle(ADEColor.textPrimary)
-                  .fixedSize(horizontal: false, vertical: true)
-                if showsRerun { rerunButton }
-              }
-              Spacer(minLength: 0)
-            }
-          }
-          .adeFlatRow(separator: .hidden)
+          PrChecksSummaryCard(
+            stats: stats,
+            isNotRun: isNotRun,
+            missingRequiredCount: missingRequired.count,
+            showsRerun: canRerun && stats.fail > 0,
+            onRerun: onRerun
+          )
+          .adeFlatRow(insets: EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16), separator: .hidden)
           if isNotRun {
             ADEFlatInlineNotice(message: checksReason ?? noCIReasonText, tint: ADEColor.textMuted)
               .adeFlatRow(separator: .hidden)
@@ -229,23 +194,41 @@ struct PrChecksSections: View {
       }
       if !finished.isEmpty {
         Section {
-          if passedExpanded {
-            ForEach(finished) { row($0) }
-          }
-        } header: {
+          // Rendered as a list row rather than a Section header Button so its
+          // 16pt horizontal insets and trailing chevron align pixel-perfectly
+          // with every check row above (and never drift under a split edge rail).
           Button {
             withAnimation(.snappy(duration: 0.2)) { passedExpanded.toggle() }
           } label: {
-            ADEFlatSectionHeader(isNotRun ? "Reported" : finishedTitle, detail: isNotRun ? "\(finished.count)" : finishedDetail) {
+            HStack(spacing: 8) {
+              Text((isNotRun ? "Reported" : finishedTitle).uppercased())
+                .font(.caption2.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(ADEColor.textMuted)
+              Text(isNotRun ? "\(finished.count)" : finishedDetail)
+                .font(.adeMono(10.5, weight: .medium))
+                .foregroundStyle(ADEColor.textSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(ADEColor.textPrimary.opacity(0.06), in: Capsule())
+              Spacer(minLength: 8)
               Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(ADEColor.textMuted)
                 .rotationEffect(.degrees(passedExpanded ? 90 : 0))
             }
+            .frame(minHeight: 28)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityValue(passedExpanded ? "Expanded" : "Collapsed")
+          .adeFlatRow(
+            insets: EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16),
+            separator: passedExpanded ? .automatic : .hidden
+          )
+          if passedExpanded {
+            ForEach(finished) { row($0) }
+          }
         }
       }
       if !missingRequired.isEmpty {
@@ -271,29 +254,6 @@ struct PrChecksSections: View {
         } header: { ADEFlatSectionHeader("Deployments", detail: "\(deployments.count)") }
       }
     }
-  }
-
-  /// The summary line's glyph: failing beats running beats a required check
-  /// that never reported; all clear is green (muted when no CI ran).
-  private func headlineGlyph(_ icon: (symbol: String, tint: Color)) -> some View {
-    Image(systemName: icon.symbol)
-      .foregroundStyle(icon.tint)
-      .font(.system(size: 13, weight: .semibold))
-  }
-
-  private var rerunButton: some View {
-    Button("Re-run", action: onRerun)
-      .font(.footnote.weight(.semibold))
-      .foregroundStyle(ADEColor.accent)
-      .buttonStyle(.plain)
-      .fixedSize()
-  }
-
-  private func headlineIcon(failing: Int, running: Int, missing: Int) -> (symbol: String, tint: Color) {
-    if failing > 0 { return ("xmark.circle.fill", ADEColor.danger) }
-    if running > 0 { return ("clock.fill", ADEColor.warning) }
-    if missing > 0 { return ("exclamationmark.circle.fill", ADEColor.warning) }
-    return ("checkmark.circle.fill", isNotRun ? ADEColor.textMuted : ADEColor.success)
   }
 
   @ViewBuilder
@@ -322,27 +282,236 @@ struct PrChecksSections: View {
 struct PrCheckRow: View {
   let check: PrCheck
 
+  private var isRunning: Bool { check.status != "completed" }
+
+  private var trailingDuration: String? {
+    // Running/queued checks show the live "Running" label instead of a stale or 0-sec duration.
+    guard !isRunning else { return nil }
+    return prDurationText(startedAt: check.startedAt, completedAt: check.completedAt)
+  }
+
   var body: some View {
-    let glyph = prCheckGlyph(prCheckConclusionKind(check))
+    let kind = prCheckConclusionKind(check)
+    let glyph = prCheckGlyph(kind)
     HStack(spacing: 10) {
-      Image(systemName: glyph.symbol)
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(glyph.tint)
-        .frame(width: 18)
+      Group {
+        if isRunning {
+          ProgressView()
+            .controlSize(.mini)
+            .tint(ADEColor.warning)
+        } else {
+          Image(systemName: glyph.symbol)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(glyph.tint)
+        }
+      }
+      .frame(width: 22, height: 22)
+      .background(
+        (isRunning ? ADEColor.warning : glyph.tint).opacity(0.12),
+        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+      )
+
       Text(check.name)
-        .font(.subheadline)
+        .font(.subheadline.weight(kind == .failure ? .medium : .regular))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
         .truncationMode(.middle)
+
       Spacer(minLength: 8)
-      if let duration = prDurationText(startedAt: check.startedAt, completedAt: check.completedAt) {
-        Text(duration).font(.adeMono(11)).foregroundStyle(ADEColor.textMuted)
-      } else if check.status != "completed" {
-        ProgressView().controlSize(.mini)
+
+      if let duration = trailingDuration {
+        Text(duration)
+          .font(.adeMono(11))
+          .foregroundStyle(isRunning ? ADEColor.warningText : ADEColor.textMuted)
+          .fixedSize()
+      } else if isRunning {
+        Text(check.status == "queued" ? "Queued" : "Running")
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.warningText)
+          .fixedSize()
       }
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(check.name), \(prCheckStatusLabel(check))")
+  }
+}
+
+/// Top summary card on the Checks tab: clear status headline + subline,
+/// capsule Re-run action, and a proportional segmented CI progress bar.
+private struct PrChecksSummaryCard: View {
+  let stats: PrChecksSummaryStats
+  let isNotRun: Bool
+  let missingRequiredCount: Int
+  let showsRerun: Bool
+  let onRerun: () -> Void
+
+  private var icon: (symbol: String, tint: Color) {
+    if stats.fail > 0 { return ("xmark.circle.fill", ADEColor.danger) }
+    if stats.pending > 0 { return ("clock.fill", ADEColor.warning) }
+    if missingRequiredCount > 0 { return ("exclamationmark.circle.fill", ADEColor.warning) }
+    return ("checkmark.circle.fill", isNotRun ? ADEColor.textMuted : ADEColor.success)
+  }
+
+  private var primaryHeadline: String {
+    if isNotRun { return "No CI ran" }
+    var parts: [String] = []
+    if stats.fail > 0 { parts.append("\(stats.fail) failing") }
+    if stats.pending > 0 { parts.append("\(stats.pending) running") }
+    if missingRequiredCount > 0 { parts.append("\(missingRequiredCount) required missing") }
+    if !parts.isEmpty { return parts.joined(separator: " · ") }
+    if stats.pass > 0 {
+      if stats.pass == stats.total {
+        return stats.total == 1 ? "1 check passed" : "All \(stats.pass) checks passed"
+      }
+      return "\(stats.pass) of \(stats.total) checks passed"
+    }
+    return "\(stats.total) reported"
+  }
+
+  private var secondaryLine: String {
+    if isNotRun { return "\(stats.total) reported · unverified" }
+    var parts: [String] = []
+    if stats.fail > 0 || stats.pending > 0 || missingRequiredCount > 0 {
+      parts.append("\(stats.pass) of \(stats.total) passed")
+    }
+    if stats.skipped > 0 {
+      parts.append("\(stats.skipped) skipped")
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  @ViewBuilder
+  private var statusBadge: some View {
+    Group {
+      if stats.fail == 0 && stats.pending > 0 {
+        ProgressView()
+          .controlSize(.small)
+          .tint(ADEColor.warning)
+      } else {
+        Image(systemName: icon.symbol)
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(icon.tint)
+      }
+    }
+    .frame(width: 28, height: 28)
+    .background(icon.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  }
+
+  private var rerunButton: some View {
+    Button(action: onRerun) {
+      HStack(spacing: 4) {
+        Image(systemName: "arrow.clockwise")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(ADEColor.accent)
+        Text("Re-run")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.accentText)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(ADEColor.accent.opacity(0.13), in: Capsule(style: .continuous))
+      .overlay(
+        Capsule(style: .continuous)
+          .stroke(ADEColor.accent.opacity(0.28), lineWidth: 0.7)
+      )
+      .fixedSize()
+    }
+    .buttonStyle(.borderless)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      // Fit headline + Re-run on one row when space permits; fall back to
+      // wrapping headline with Re-run stacked underneath on narrow panes or
+      // large Dynamic Type sizes so required-missing counts never truncate.
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .center, spacing: 10) {
+          statusBadge
+          VStack(alignment: .leading, spacing: 2) {
+            Text(primaryHeadline)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
+            if !secondaryLine.isEmpty {
+              Text(secondaryLine)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+          }
+          Spacer(minLength: 6)
+          if showsRerun { rerunButton }
+        }
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .top, spacing: 10) {
+            statusBadge
+            VStack(alignment: .leading, spacing: 2) {
+              Text(primaryHeadline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+              if !secondaryLine.isEmpty {
+                Text(secondaryLine)
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+            Spacer(minLength: 0)
+          }
+          if showsRerun { rerunButton }
+        }
+      }
+
+      if stats.total > 0 {
+        PrChecksProgressBar(stats: stats, isNotRun: isNotRun)
+      }
+    }
+    .padding(12)
+    .background(ADEColor.cardBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .stroke(ADEFlat.hairline.opacity(0.7), lineWidth: 0.7)
+    )
+  }
+}
+
+private struct PrChecksProgressBar: View {
+  let stats: PrChecksSummaryStats
+  let isNotRun: Bool
+
+  private var segments: [(count: Int, color: Color)] {
+    if isNotRun {
+      return [(stats.total, ADEColor.textMuted.opacity(0.45))]
+    }
+    var list: [(Int, Color)] = []
+    if stats.pass > 0 { list.append((stats.pass, ADEColor.success)) }
+    if stats.fail > 0 { list.append((stats.fail, ADEColor.danger)) }
+    if stats.pending > 0 { list.append((stats.pending, ADEColor.warning)) }
+    if stats.skipped > 0 { list.append((stats.skipped, ADEColor.textMuted.opacity(0.35))) }
+    return list
+  }
+
+  var body: some View {
+    GeometryReader { proxy in
+      let total = max(1, stats.total)
+      let spacing: CGFloat = segments.count > 1 ? 2 : 0
+      let usableWidth = max(0, proxy.size.width - spacing * CGFloat(max(0, segments.count - 1)))
+      let rawWidths = segments.map { max(4, usableWidth * CGFloat($0.count) / CGFloat(total)) }
+      let rawSum = rawWidths.reduce(0, +)
+      let scale = rawSum > usableWidth && rawSum > 0 ? usableWidth / rawSum : 1
+      HStack(spacing: spacing) {
+        ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+          Capsule(style: .continuous)
+            .fill(segment.color)
+            .frame(width: rawWidths[idx] * scale)
+        }
+      }
+    }
+    .frame(height: 5)
+    .accessibilityHidden(true)
   }
 }
 
