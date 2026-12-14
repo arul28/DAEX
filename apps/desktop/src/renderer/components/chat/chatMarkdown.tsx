@@ -2,7 +2,7 @@ import React, { useMemo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { HighlightedCode } from "./CodeHighlighter";
 import { MarkdownTableFrame } from "./MarkdownTable";
-import { ChatRenderBoundary, PlainMarkdownFallback } from "./ChatRenderBoundary";
+import { MarkdownRenderBoundary } from "./ChatRenderBoundary";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -388,24 +388,31 @@ type ChatMarkdownProps = {
   componentOverrides?: Overrides;
 };
 
-export const ChatMarkdown = React.memo(function ChatMarkdown({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
+function ChatMarkdownBody({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
   const components = useMemo(
     () => (componentOverrides ? buildChatMarkdownComponents(tone, componentOverrides) : getDefaultChatMarkdownComponents(tone)),
     [componentOverrides, tone],
   );
   const processed = useMemo(() => keepWindowsPathBackslashes(children), [children]);
   return (
-    <ChatRenderBoundary surface="markdown" resetKey={children} fallback={() => <PlainMarkdownFallback markdown={children} />}>
-      <ReactMarkdown
-        remarkPlugins={CHAT_MARKDOWN_REMARK_PLUGINS}
-        rehypePlugins={CHAT_MARKDOWN_REHYPE_PLUGINS}
-        // Keep `file:` and Windows drive hrefs intact — the default transform
-        // drops them, which would hide exactly the paths we want to linkify.
-        urlTransform={chatMarkdownUrlTransform}
-        components={components}
-      >
-        {processed}
-      </ReactMarkdown>
-    </ChatRenderBoundary>
+    <ReactMarkdown
+      remarkPlugins={CHAT_MARKDOWN_REMARK_PLUGINS}
+      rehypePlugins={CHAT_MARKDOWN_REHYPE_PLUGINS}
+      // Keep `file:` and Windows drive hrefs intact — the default transform
+      // drops them, which would hide exactly the paths we want to linkify.
+      urlTransform={chatMarkdownUrlTransform}
+      components={components}
+    >
+      {processed}
+    </ReactMarkdown>
+  );
+}
+
+/** The boundary sits above the body so its preprocessing is covered too: hosts such as PR bodies have no row or pane around them. */
+export const ChatMarkdown = React.memo(function ChatMarkdown(props: ChatMarkdownProps): ReactNode {
+  return (
+    <MarkdownRenderBoundary markdown={props.children}>
+      <ChatMarkdownBody {...props} />
+    </MarkdownRenderBoundary>
   );
 });

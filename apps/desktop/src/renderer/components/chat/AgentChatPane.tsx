@@ -299,7 +299,7 @@ const FallbackChainEditor = lazy(() =>
 import { FallbackChainMark, FallbackChainRow } from "./fallbackChain/FallbackChainMark";
 import { ChatWorkspacePathProvider, useWorkspacePathOpener } from "./chatWorkspacePaths";
 import { ChatRuntimeScopeProvider, useChatScopeDerivation } from "./ChatRuntimeScope";
-import { ChatPaneRenderFallback, ChatRenderBoundary } from "./ChatRenderBoundary";
+import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
 import { chatApiPin, chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
@@ -5217,19 +5217,15 @@ function draftTextLeftAfterSend(current: string, submitted: string, edit?: Submi
 
 /**
  * Every host (Work, CTO, Browser, personal chats, bots) gets the same
- * containment: a chat that throws while drawing shows a card in its own pane,
- * and the session list, sidebar and the rest of the route keep working (#3376).
- * Another chat resets it.
+ * containment: a chat that throws while drawing shows a card in this pane, and
+ * whatever the host draws around the pane (the Work sidebar and session list)
+ * keeps working. Opening another chat resets it.
  */
 export function AgentChatPane(props: React.ComponentProps<typeof AgentChatPaneContent>) {
   return (
-    <ChatRenderBoundary
-      surface="pane"
-      resetKey={props.lockSessionId ?? props.initialSessionId ?? null}
-      fallback={(error, retry) => <ChatPaneRenderFallback error={error} onRetry={retry} />}
-    >
+    <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
       <AgentChatPaneContent {...props} />
-    </ChatRenderBoundary>
+    </ChatPaneRenderBoundary>
   );
 }
 

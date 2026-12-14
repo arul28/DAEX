@@ -39,7 +39,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ChatTerminalDrawer.tsx`, `ChatCodeBlockRun.tsx`, `ChatGitToolbar.tsx`, `ChatPrPane.tsx`, `ChatPrInlineCreator.tsx` | Terminal drawer, run-code-block, git strip, PR tool. |
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
-| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths. |
+| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
 | `CodexVoice.tsx`, `VoiceSessionCard.tsx`, `main/services/chat/codexVoice*.ts`, `shared/codexVoice.ts` | Voice conversations. |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
@@ -785,7 +785,8 @@ Inline code becomes a file link only when it reads as a path
 (`inlineCodeWorkspacePath` in `chatWorkspacePaths.tsx`): no spaces, web
 address or shell characters; a multi-part path needs a file-shaped last part,
 a leading `./`, a trailing `/`, or a machine root when absolute. Commands,
-URLs, globs and branch names (`origin/main`) stay code. Markdown links and
+URLs, globs and branch names (`origin/main`) stay code, and so does a bare
+drive or root (a drive letter and colon, `/`), which names no file. Markdown links and
 terminal links use the looser `looksLikeWorkspacePath`. The link
 (`WorkspacePathLink.tsx`) is selectable text: a drag, double-click or modified
 click keeps the selection, and only a plain click opens Files
@@ -795,6 +796,18 @@ the rule only so thread-comment selections line up with desktop.
 In a Work chat a file opens in the tools pane beside the chat; the CTO view is
 drawn over the Work page with no such pane (`FilesPanelBesideChatContext`), so
 there it opens in the Files tab.
+
+### When a message cannot be drawn
+
+Chat drawing errors stay in the smallest piece that broke
+(`ChatRenderBoundary.tsx`). Work reopens the last chat, so one message that
+throws would otherwise break Work on every launch. A markdown body that throws
+shows its text unformatted (`MarkdownBody`, `ChatMarkdown`), and a transcript
+row that throws shows its message text (`EventRow`). A chat pane that throws
+shows a card in that pane (`AgentChatPane`, every host), so the session list and
+the rest of the route keep working. Opening another chat resets it. Each layer
+reports once per surface and message to Sentry, tagged
+`boundary: chat_markdown | chat_row | chat_pane`.
 
 ### Entities an agent's reply names
 

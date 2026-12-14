@@ -69,6 +69,30 @@ const TONE_TAG: Record<ErrorSurfaceTone, "ok" | "warn" | "crit" | undefined> = {
  * `hero` replaces the headline/body pair for the rare state that needs a richer
  * lede (the repair success report).
  */
+/**
+ * The screen a failure card sits on, filling its pane: the card centred, at
+ * most 520px wide. A min-height row rather than `items-center` on the
+ * scroller, so a card taller than the pane scrolls instead of being clipped
+ * at the top.
+ */
+export function ErrorSurfaceScreen({
+  className = "h-full w-full",
+  padding = "p-8",
+  children,
+}: {
+  className?: string;
+  padding?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`${className} overflow-y-auto text-fg`}>
+      <div className={`flex min-h-full items-center justify-center ${padding}`}>
+        <div className="w-full max-w-[520px]">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export function ErrorSurfaceCard({
   tone = "warning",
   icon,

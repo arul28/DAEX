@@ -11,6 +11,7 @@ import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -140,7 +141,7 @@ function candidatePathForWorkspaces(
   candidate: WorkspacePathLocation,
   workspaces: readonly Pick<FilesWorkspace, "rootPath">[],
 ): string {
-  const root = typeof workspaces[0]?.rootPath === "string" ? workspaces[0].rootPath : "";
+  const root = workspaces[0]?.rootPath ?? "";
   if (!candidate.originalPath || !root.startsWith("/") || isWindowsAbsolutePath(root)) return normalizePath(candidate.path);
   return normalizePath(candidate.originalPath.replaceAll("\\", BACKSLASH_PLACEHOLDER)).replaceAll(BACKSLASH_PLACEHOLDER, "\\");
 }
@@ -300,9 +301,6 @@ export function resolveFilesNavigationTarget<W extends Pick<FilesWorkspace, "roo
   const normalizedCandidate = candidatePathForWorkspaces(candidate, args.workspaces);
   if (normalizedCandidate.startsWith("/") || isWindowsAbsolutePath(normalizedCandidate)) {
     const matches = args.workspaces
-      // A root missing from the reply (an older machine's brain) matches
-      // nothing; it must not throw while a reply is drawn.
-      .filter((workspace) => typeof workspace.rootPath === "string")
       .map((workspace) => ({
         workspace,
         rootPath: normalizePath(workspace.rootPath),
@@ -505,8 +503,19 @@ async function loadFilesWorkspaces(
   if (!pending) {
     pending = withChatPin(pin, (chatPin) => listWorkspaces({}, chatPin))
       .then((reply) => {
-        // Every reader below takes `rootPath` as a string; drop a row without one.
-        const next = Array.isArray(reply) ? reply.filter((workspace) => typeof workspace?.rootPath === "string") : [];
+        // Every reader of this list takes `rootPath` as a string, and some read
+        // it while a reply draws. A row without one (an older machine's brain)
+        // is dropped here, once, and said so.
+        const rows: unknown[] = Array.isArray(reply) ? reply : [];
+        const next = rows.filter((workspace): workspace is FilesWorkspace =>
+          typeof (workspace as FilesWorkspace | null)?.rootPath === "string");
+        if (next.length !== rows.length || !Array.isArray(reply)) {
+          logRendererDebugEvent("renderer.files_workspaces_malformed", {
+            dropped: rows.length - next.length,
+            total: rows.length,
+            notArray: !Array.isArray(reply),
+          });
+        }
         cachedFilesWorkspaces.set(key, next);
         return next;
       })

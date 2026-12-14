@@ -27,7 +27,7 @@ import {
   type WorkspacePathLocation,
 } from "./chatWorkspacePaths";
 import { HighlightedCode } from "./CodeHighlighter";
-import { ChatRenderBoundary, PlainMarkdownFallback } from "./ChatRenderBoundary";
+import { MarkdownRenderBoundary } from "./ChatRenderBoundary";
 import { MarkdownTableFrame } from "./MarkdownTable";
 import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "./codeBlockActionButton";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
@@ -257,7 +257,7 @@ const MarkdownBody = React.memo(function MarkdownBody({
   // A plugin or component that throws on this text shows the text plain,
   // instead of taking the row, the chat and the Work route down with it.
   return (
-    <ChatRenderBoundary surface="markdown" resetKey={markdown} fallback={() => <PlainMarkdownFallback markdown={markdown} />}>
+    <MarkdownRenderBoundary markdown={markdown}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         urlTransform={chatMarkdownUrlTransform}
@@ -265,7 +265,7 @@ const MarkdownBody = React.memo(function MarkdownBody({
       >
         {markdown}
       </ReactMarkdown>
-    </ChatRenderBoundary>
+    </MarkdownRenderBoundary>
   );
 });
 
