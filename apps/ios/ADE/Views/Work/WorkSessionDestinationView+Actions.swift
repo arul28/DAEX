@@ -2112,11 +2112,7 @@ extension WorkSessionDestinationView {
     // Cache-first immediate publish: if SQLite or the cached GitHub PR list
     // already knows this lane's PR, show the pill on frame 0 while live
     // revalidation runs in the background.
-    let cachedGithubItems = sameRepoAsActive
-      ? (syncService.laneGithubPrItems.isEmpty
-        ? (syncService.cachedGitHubPullRequestSnapshot()?.repoPullRequests.filter { $0.scope == "repo" } ?? [])
-        : syncService.laneGithubPrItems)
-      : []
+    let cachedGithubItems = sameRepoAsActive ? syncService.cachedLaneGithubPrItems : []
     let ownsEarlyWrites = ownershipToken == nil || ownershipToken == prDetailsRequestToken
     if !Task.isCancelled,
        headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
@@ -2497,9 +2493,21 @@ extension WorkSessionDestinationView {
 
     guard let prId = chatDisplayPr?.id ?? chatDisplayPrSummary?.id else {
       prDetailsSnapshot = nil
-      await loadPrCreateCapabilitiesIfNeeded()
+      if sharesActiveProjectRepo {
+        await loadPrCreateCapabilitiesIfNeeded()
+      }
       return
     }
+
+    // Remote-machine chats carry a PR row UUID from that remote machine, which
+    // does not exist in the focused machine's local SQLite table. Never send it
+    // to `refreshPullRequestSnapshots(prId:)` (which targets the focused project
+    // and would fail and poison `.prs`); `resolveLaneOpenPr` already queried the
+    // remote machine and `PrDetailView` loads live detail via GitHub coordinates.
+    let isLocalProjectRow = sharesActiveProjectRepo
+      && !isRemoteMachineChat
+      && !isWorkRemoteLaneId(headerMenuLaneId)
+    guard isLocalProjectRow else { return }
 
     if hostReachable {
       do {

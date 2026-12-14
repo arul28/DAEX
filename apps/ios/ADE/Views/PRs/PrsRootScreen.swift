@@ -380,19 +380,20 @@ struct PRsTabView: View, Equatable {
       mobileSnapshot = nil
       githubSnapshot = syncService.cachedGitHubPullRequestSnapshot()
       lastHandledPrsProjectionKey = nil
+      lastPrsLiveSnapshotAttempt = .distantPast
       githubExternalHistoryLoaded = false
+      isLoadingExternalHistory = false
+      errorMessage = nil
       githubHistoryPageLimit = 2
       laneContextLaneId = nil
       duoSelectedPrId = nil
       directOpened = nil
       path = NavigationPath()
     }
-    // A computer came online (or the repository changed): the PR read from
-    // GitHub gives way to the machine's list.
-    // A hidden tab's inputs drop the repository, so the check runs when the
-    // tab shows again: the same repository keeps the open PR, and a computer
-    // that came online meanwhile closes it.
-    .onChange(of: "\(isActive)|\(directRepo?.fullName ?? "")", initial: true) { _, _ in
+    // A computer came online (or the repository/project changed): run deferred
+    // cellular hydration for the active project and yield direct GitHub reads
+    // to the live machine's list.
+    .onChange(of: "\(isActive)|\(inputs.activeProjectId ?? "")|\(directRepo?.fullName ?? "")", initial: true) { _, _ in
       if isActive {
         syncService.notePrsTabBecameActive()
       }
@@ -1058,24 +1059,28 @@ struct PRsTabView: View, Equatable {
     if let routeScope = PrDetailRouteScope(repoOwner: item.repoOwner, repoName: item.repoName) {
       prDetailRouteScopes[routeId] = routeScope
     }
-    // Seed the title and identity for an instant transition. `distantPast`
-    // deliberately marks this entry stale so detail performs exactly one
-    // aggregate live fetch as soon as it appears.
-    syncService.storePrDetailWarmEntry(
-      PrDetailWarmEntry(
-        pr: nil,
-        githubItem: item,
-        snapshot: nil,
-        reviewThreads: [],
-        actionRuns: [],
-        activityEvents: [],
-        deployments: [],
-        capabilities: nil,
-        unavailableParts: [],
-        loadedAt: .distantPast
-      ),
-      for: routeId
-    )
+    // Seed title/identity for an instant transition without wiping an already-warm
+    // detail snapshot from an earlier open of this PR.
+    if var existing = syncService.prDetailWarmEntry(for: routeId), existing.snapshot != nil {
+      existing.githubItem = item
+      syncService.storePrDetailWarmEntry(existing, for: routeId)
+    } else {
+      syncService.storePrDetailWarmEntry(
+        PrDetailWarmEntry(
+          pr: nil,
+          githubItem: item,
+          snapshot: nil,
+          reviewThreads: [],
+          actionRuns: [],
+          activityEvents: [],
+          deployments: [],
+          capabilities: nil,
+          unavailableParts: [],
+          loadedAt: .distantPast
+        ),
+        for: routeId
+      )
+    }
     openPrDetail(routeId)
   }
 
@@ -1094,6 +1099,7 @@ struct PRsTabView: View, Equatable {
 
   @MainActor
   private func reload(refreshRemote: Bool = false) async {
+    let requestedProjectId = syncService.activeProjectId
     do {
       var refreshError: Error?
       if refreshRemote {
@@ -1101,6 +1107,8 @@ struct PRsTabView: View, Equatable {
         async let refreshLanes: Void = syncService.refreshLaneSnapshots()
         do {
           _ = try await (refreshPrs, refreshLanes)
+        } catch is CancellationError {
+          return
         } catch {
           refreshError = error
         }
@@ -1111,6 +1119,7 @@ struct PRsTabView: View, Equatable {
 
       let loadedPrs = try await prsTask
       let loadedLanes = try await lanesTask
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       if prs != loadedPrs {
         prs = loadedPrs
       }
@@ -1128,6 +1137,7 @@ struct PRsTabView: View, Equatable {
         && (refreshRemote || missingLiveSnapshot || now.timeIntervalSince(lastPrsLiveSnapshotAttempt) >= 10)
 
       var nextMobileSnapshot: PrMobileSnapshot?
+      var githubSnapshotError: Error?
       if shouldAttemptLiveSnapshots {
         lastPrsLiveSnapshotAttempt = now
         let includeExternalClosed = githubSnapshotShouldIncludeExternalClosed
@@ -1139,27 +1149,43 @@ struct PRsTabView: View, Equatable {
         let effectiveIncludeExternalClosed = includeExternalClosed && !suppressExternalClosed
         let markLoadingExternal = effectiveIncludeExternalClosed
         if markLoadingExternal { isLoadingExternalHistory = true }
-        let mobileSnapshotTask = Task { try? await syncService.fetchPrMobileSnapshot() }
-        let githubSnapshotTask = Task {
-          try? await syncService.fetchGitHubPullRequestSnapshot(
-            force: refreshRemote,
-            includeExternalClosed: effectiveIncludeExternalClosed,
-            historyPageLimit: effectiveIncludeExternalClosed ? githubHistoryPageLimit : nil,
-            includeStateCounts: true
-          )
+        defer {
+          if markLoadingExternal, syncService.activeProjectId == requestedProjectId {
+            isLoadingExternalHistory = false
+          }
         }
-        nextMobileSnapshot = await mobileSnapshotTask.value
-        if let nextGithubSnapshot = await githubSnapshotTask.value {
+        async let mobileResult: PrMobileSnapshot? = try? syncService.fetchPrMobileSnapshot()
+        async let githubResult: Result<GitHubPrSnapshot, Error> = {
+          do {
+            return .success(try await syncService.fetchGitHubPullRequestSnapshot(
+              force: refreshRemote,
+              includeExternalClosed: effectiveIncludeExternalClosed,
+              historyPageLimit: effectiveIncludeExternalClosed ? githubHistoryPageLimit : nil,
+              includeStateCounts: true
+            ))
+          } catch {
+            return .failure(error)
+          }
+        }()
+        let (loadedMobile, loadedGithub) = await (mobileResult, githubResult)
+        guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+        nextMobileSnapshot = loadedMobile
+        switch loadedGithub {
+        case let .success(nextGithubSnapshot):
           if effectiveIncludeExternalClosed {
             githubExternalHistoryLoaded = true
           }
           if githubSnapshot != nextGithubSnapshot {
             githubSnapshot = nextGithubSnapshot
           }
+        case let .failure(error):
+          if !(error is CancellationError) {
+            githubSnapshotError = error
+          }
         }
-        if markLoadingExternal { isLoadingExternalHistory = false }
       }
 
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       if !isLive {
         if mobileSnapshot != nil {
           mobileSnapshot = nil
@@ -1174,12 +1200,23 @@ struct PRsTabView: View, Equatable {
         }
       }
 
-      let message = refreshError?.localizedDescription
+      let message: String? = {
+        if let refreshError {
+          return SyncUserFacingError.message(for: refreshError)
+        }
+        if let githubSnapshotError, githubSnapshot == nil {
+          return SyncUserFacingError.message(for: githubSnapshotError)
+        }
+        return nil
+      }()
       if errorMessage != message {
         errorMessage = message
       }
+    } catch is CancellationError {
+      return
     } catch {
-      let message = error.localizedDescription
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+      let message = SyncUserFacingError.message(for: error)
       if errorMessage != message {
         errorMessage = message
       }
@@ -1193,17 +1230,30 @@ struct PRsTabView: View, Equatable {
     // projection-reload `task` can race here. Setting this synchronously
     // before the first await ensures only one fetch is in flight at a time.
     if isLoadingExternalHistory { return }
+    let requestedProjectId = syncService.activeProjectId
     isLoadingExternalHistory = true
-    defer { isLoadingExternalHistory = false }
-    if let nextGithubSnapshot = try? await syncService.fetchGitHubPullRequestSnapshot(
-      includeExternalClosed: true,
-      historyPageLimit: githubHistoryPageLimit,
-      includeStateCounts: true
-    ) {
+    defer {
+      if syncService.activeProjectId == requestedProjectId {
+        isLoadingExternalHistory = false
+      }
+    }
+    do {
+      let nextGithubSnapshot = try await syncService.fetchGitHubPullRequestSnapshot(
+        includeExternalClosed: true,
+        historyPageLimit: githubHistoryPageLimit,
+        includeStateCounts: true
+      )
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       githubExternalHistoryLoaded = true
       if githubSnapshot != nextGithubSnapshot {
         githubSnapshot = nextGithubSnapshot
       }
+      if errorMessage != nil { errorMessage = nil }
+    } catch is CancellationError {
+      return
+    } catch {
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+      errorMessage = SyncUserFacingError.message(for: error)
     }
   }
 
@@ -1212,31 +1262,45 @@ struct PRsTabView: View, Equatable {
     guard isLive, !isLoadingExternalHistory else { return }
     let nextLimit = min(10, githubHistoryPageLimit + 2)
     guard nextLimit > githubHistoryPageLimit else { return }
+    let requestedProjectId = syncService.activeProjectId
     isLoadingExternalHistory = true
-    defer { isLoadingExternalHistory = false }
-    if let nextSnapshot = try? await syncService.fetchGitHubPullRequestSnapshot(
-      includeExternalClosed: true,
-      historyPageLimit: nextLimit,
-      includeStateCounts: true
-    ) {
+    defer {
+      if syncService.activeProjectId == requestedProjectId {
+        isLoadingExternalHistory = false
+      }
+    }
+    do {
+      let nextSnapshot = try await syncService.fetchGitHubPullRequestSnapshot(
+        includeExternalClosed: true,
+        historyPageLimit: nextLimit,
+        includeStateCounts: true
+      )
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       githubHistoryPageLimit = nextSnapshot.history?.pageLimit ?? nextLimit
       githubExternalHistoryLoaded = true
       if githubSnapshot != nextSnapshot {
         githubSnapshot = nextSnapshot
       }
+      if errorMessage != nil { errorMessage = nil }
+    } catch is CancellationError {
+      return
+    } catch {
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+      errorMessage = SyncUserFacingError.message(for: error)
     }
   }
 
   @MainActor
   private func reloadGitHubProjection() async {
     guard isLive else { return }
+    let requestedProjectId = syncService.activeProjectId
     let includeHistory = githubSnapshotShouldIncludeExternalClosed
     if let nextSnapshot = try? await syncService.fetchGitHubPullRequestSnapshot(
       includeExternalClosed: includeHistory,
       historyPageLimit: includeHistory ? githubHistoryPageLimit : nil,
       revalidate: false,
       includeStateCounts: true
-    ), githubSnapshot != nextSnapshot {
+    ), !Task.isCancelled, syncService.activeProjectId == requestedProjectId, githubSnapshot != nextSnapshot {
       githubSnapshot = nextSnapshot
     }
   }

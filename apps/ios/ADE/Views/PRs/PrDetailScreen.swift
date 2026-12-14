@@ -40,7 +40,9 @@ struct PrDetailView: View {
     initialTab: PrDetailTab = .overview,
     remoteLaneLink: PrRemoteLaneLink? = nil,
     machineContext: PrMachineContext = .single,
-    onRemoteLinksChanged: (@MainActor () async -> Void)? = nil
+    onRemoteLinksChanged: (@MainActor () async -> Void)? = nil,
+    embedded: Bool = false,
+    embeddedHeaderAccessory: AnyView? = nil
   ) {
     self.prId = prId
     self.transitionNamespace = transitionNamespace
@@ -50,6 +52,8 @@ struct PrDetailView: View {
     self.remoteLaneLink = remoteLaneLink
     self.machineContext = machineContext
     self.onRemoteLinksChanged = onRemoteLinksChanged
+    self.embedded = embedded
+    self.embeddedHeaderAccessory = embeddedHeaderAccessory
     _selectedTab = State(initialValue: initialTab)
   }
 
@@ -194,7 +198,10 @@ struct PrDetailView: View {
   }
 
   private var requestedRepoScope: PrDetailRouteScope? {
-    PrDetailRouteScope(repoOwner: requestedRepoOwner, repoName: requestedRepoName)
+    PrDetailRouteScope(
+      repoOwner: requestedRepoOwner ?? routedGitHubCoordinates?.repoOwner,
+      repoName: requestedRepoName ?? routedGitHubCoordinates?.repoName
+    )
   }
 
   private var hasPrDetailData: Bool {
@@ -476,10 +483,6 @@ struct PrDetailView: View {
   /// merge-state fields.
 
 
-  private var visibleTabs: [PrDetailTab] {
-    [.overview, .files, .checks]
-  }
-
   private var displayedState: String {
     isCurrentPrDraft ? "draft" : (snapshot?.status?.state ?? currentPr.state)
   }
@@ -557,19 +560,18 @@ struct PrDetailView: View {
       #endif
       // A real `prs_updated` webhook while this detail is mounted bypasses the
       // 25s freshness window (after a brief 250ms burst coalesce) so check
-      // completions and review comments land in real time.
+      // completions and review comments land in real time. Record
+      // `lastObservedPrsRemoteRevision` only after the sleep survives
+      // cancellation so an intervening local projection bump never drops it.
       let currentRemoteRev = syncService.prsRemoteRevision
       let remoteWebhookArrived = lastObservedPrsRemoteRevision >= 0 && currentRemoteRev != lastObservedPrsRemoteRevision
-      lastObservedPrsRemoteRevision = currentRemoteRev
       if remoteWebhookArrived {
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
       }
+      lastObservedPrsRemoteRevision = currentRemoteRev
       let needLiveSidecars = remoteWebhookArrived
-        || shouldFetchPrDetailLiveSidecars(
-          hasLoadedLiveSidecars: hasLoadedLiveSidecars,
-          refreshRemote: false
-        )
+        || !hasLoadedLiveSidecars
         || snapshot?.detail == nil
         || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
       await reload(includeLiveSidecars: needLiveSidecars)
@@ -913,15 +915,11 @@ struct PrDetailView: View {
 
   // MARK: - Next step (desktop Merge card parity)
 
-  /// Counted the way the Checks tab sorts them (`prCheckConclusionKind`), so
+  /// Counted the way the Checks tab sorts them (`prChecksSummaryStats`), so
   /// the bar and the tab never disagree on what failed.
   private var checkCounts: (failing: Int, pending: Int, passing: Int) {
-    let kinds = (snapshot?.checks ?? []).map(prCheckConclusionKind)
-    return (
-      kinds.filter { $0 == .failure }.count,
-      kinds.filter { $0 == .pending }.count,
-      kinds.filter { $0 == .success }.count
-    )
+    let stats = prChecksSummaryStats(checks: snapshot?.checks ?? [], overallChecksStatus: nil)
+    return (stats.fail, stats.pending, stats.pass)
   }
 
   private var nextStep: PrNextStep {
@@ -1065,156 +1063,187 @@ struct PrDetailView: View {
   /// Fetches every snapshot part and sidecar by PR row id, recording failures in
   /// `unavailableDetailParts` instead of turning errors into silent empty lists.
   @MainActor
-  private func loadLegacyRowBasedDetail(sidecarPrId: String, snapshotPrId: String?) async {
+  private func loadLegacyRowBasedDetail(sidecarPrId: String, snapshotPrId: String?) async -> Bool {
     let previous = snapshot
-    var cancellations: [() -> Void] = []
-    defer { cancellations.forEach { $0() } }
+    final class CancellationBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var handlers: [() -> Void] = []
+      private var cancelled = false
+
+      func add(_ handler: @escaping () -> Void) {
+        lock.lock()
+        let shouldCancelNow = cancelled
+        if !shouldCancelNow { handlers.append(handler) }
+        lock.unlock()
+        if shouldCancelNow { handler() }
+      }
+
+      func cancelAll() {
+        lock.lock()
+        cancelled = true
+        let list = handlers
+        handlers.removeAll()
+        lock.unlock()
+        list.forEach { $0() }
+      }
+    }
+    let cancelBox = CancellationBox()
     func fetch<T>(_ action: String, enabled: Bool = true, _ work: @escaping () async throws -> T) -> Task<Result<T, Error>, Never>? {
       guard enabled, syncService.supportsRemoteAction(action) else { return nil }
       let task = Task<Result<T, Error>, Never> {
         do { return .success(try await work()) }
         catch { return .failure(error) }
       }
-      cancellations.append { task.cancel() }
+      cancelBox.add { task.cancel() }
       return task
     }
 
-    // Always query individual status/checks/reviews/comments endpoints rather
-    // than `prs.getDetailBundle`: the bundle settles sub-failures into empty
-    // arrays without reporting which parts failed, which would wipe cached rows.
-    let detailTask = fetch("prs.getDetail") { try await syncService.fetchPullRequestDetail(prId: sidecarPrId) }
-    let filesTask = fetch("prs.getFiles") { try await syncService.fetchPullRequestFiles(prId: sidecarPrId) }
-    let statusTask = fetch("prs.getStatus") { try await syncService.fetchPullRequestStatus(prId: sidecarPrId) }
-    let checksTask = fetch("prs.getChecks") { try await syncService.fetchPullRequestChecks(prId: sidecarPrId) }
-    let reviewsTask = fetch("prs.getReviews") { try await syncService.fetchPullRequestReviews(prId: sidecarPrId) }
-    let commentsTask = fetch("prs.getComments") { try await syncService.fetchPullRequestComments(prId: sidecarPrId) }
-    let commitsTask = fetch("prs.getCommits") { try await syncService.fetchPullRequestCommits(prId: sidecarPrId) }
-    let reviewThreadsTask = fetch("prs.getReviewThreads") { try await syncService.fetchPullRequestReviewThreads(prId: sidecarPrId) }
-    let actionRunsTask = fetch("prs.getActionRuns") { try await syncService.fetchPullRequestActionRuns(prId: sidecarPrId) }
-    let activityTask = fetch("prs.getActivity") { try await syncService.fetchPullRequestActivity(prId: sidecarPrId) }
-    let deploymentsTask = fetch("prs.getDeployments") { try await syncService.fetchPullRequestDeployments(prId: sidecarPrId) }
-    let capabilitiesTask = fetch("prs.getMobileSnapshot") { try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId] }
+    return await withTaskCancellationHandler {
+      // Always query individual status/checks/reviews/comments endpoints rather
+      // than `prs.getDetailBundle`: the bundle settles sub-failures into empty
+      // arrays without reporting which parts failed, which would wipe cached rows.
+      let detailTask = fetch("prs.getDetail") { try await syncService.fetchPullRequestDetail(prId: sidecarPrId) }
+      let filesTask = fetch("prs.getFiles") { try await syncService.fetchPullRequestFiles(prId: sidecarPrId) }
+      let statusTask = fetch("prs.getStatus") { try await syncService.fetchPullRequestStatus(prId: sidecarPrId) }
+      let checksTask = fetch("prs.getChecks") { try await syncService.fetchPullRequestChecks(prId: sidecarPrId) }
+      let reviewsTask = fetch("prs.getReviews") { try await syncService.fetchPullRequestReviews(prId: sidecarPrId) }
+      let commentsTask = fetch("prs.getComments") { try await syncService.fetchPullRequestComments(prId: sidecarPrId) }
+      let commitsTask = fetch("prs.getCommits") { try await syncService.fetchPullRequestCommits(prId: sidecarPrId) }
+      let reviewThreadsTask = fetch("prs.getReviewThreads") { try await syncService.fetchPullRequestReviewThreads(prId: sidecarPrId) }
+      let actionRunsTask = fetch("prs.getActionRuns") { try await syncService.fetchPullRequestActionRuns(prId: sidecarPrId) }
+      let activityTask = fetch("prs.getActivity") { try await syncService.fetchPullRequestActivity(prId: sidecarPrId) }
+      let deploymentsTask = fetch("prs.getDeployments") { try await syncService.fetchPullRequestDeployments(prId: sidecarPrId) }
+      let capabilitiesTask = fetch("prs.getMobileSnapshot") { try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId] }
 
-    var unavailable: [String] = []
-    var populatedParts: Set<String> = []
-    for part in ["checks", "reviews", "comments", "files"] where previous?.hasPopulatedArrayPart(part) == true {
-      populatedParts.insert(part)
-    }
-    var nextDetail = previous?.detail
-    var nextFiles = previous?.files ?? []
-    var nextStatus = previous?.status
-    var nextChecks = previous?.checks ?? []
-    var nextReviews = previous?.reviews ?? []
-    var nextComments = previous?.comments ?? []
-    var nextCommits = previous?.commits
+      var unavailable: [String] = []
+      var succeededPrimaryParts = 0
+      var populatedParts: Set<String> = []
+      for part in ["checks", "reviews", "comments", "files"] where previous?.hasPopulatedArrayPart(part) == true {
+        populatedParts.insert(part)
+      }
+      var nextDetail = previous?.detail
+      var nextFiles = previous?.files ?? []
+      var nextStatus = previous?.status
+      var nextChecks = previous?.checks ?? []
+      var nextReviews = previous?.reviews ?? []
+      var nextComments = previous?.comments ?? []
+      var nextCommits = previous?.commits
 
-    func noteFailure(_ part: String, _ error: Error) {
-      unavailable.append(part)
-      prDetailLog.warning("legacy PR detail part '\(part, privacy: .public)' failed: \(error.localizedDescription, privacy: .public)")
-    }
+      func noteFailure(_ part: String, _ error: Error) {
+        unavailable.append(part)
+        prDetailLog.warning("legacy PR detail part '\(part, privacy: .public)' failed: \(error.localizedDescription, privacy: .public)")
+      }
 
-    if let detailTask {
-      switch await detailTask.value {
-      case .success(let value): nextDetail = value
-      case .failure(let error): noteFailure("detail", error)
+      if let detailTask {
+        switch await detailTask.value {
+        case .success(let value): nextDetail = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("detail", error)
+        }
       }
-    }
-    if let filesTask {
-      switch await filesTask.value {
-      case .success(let value):
-        nextFiles = value
-        populatedParts.insert("files")
-      case .failure(let error): noteFailure("files", error)
+      if let filesTask {
+        switch await filesTask.value {
+        case .success(let value):
+          nextFiles = value
+          populatedParts.insert("files")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("files", error)
+        }
       }
-    }
-    if let statusTask {
-      switch await statusTask.value {
-      case .success(let value): nextStatus = value
-      case .failure(let error): noteFailure("status", error)
+      if let statusTask {
+        switch await statusTask.value {
+        case .success(let value): nextStatus = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("status", error)
+        }
       }
-    }
-    if let checksTask {
-      switch await checksTask.value {
-      case .success(let value):
-        nextChecks = value
-        populatedParts.insert("checks")
-      case .failure(let error): noteFailure("checks", error)
+      if let checksTask {
+        switch await checksTask.value {
+        case .success(let value):
+          nextChecks = value
+          populatedParts.insert("checks")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("checks", error)
+        }
       }
-    }
-    if let reviewsTask {
-      switch await reviewsTask.value {
-      case .success(let value):
-        nextReviews = value
-        populatedParts.insert("reviews")
-      case .failure(let error): noteFailure("reviews", error)
+      if let reviewsTask {
+        switch await reviewsTask.value {
+        case .success(let value):
+          nextReviews = value
+          populatedParts.insert("reviews")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("reviews", error)
+        }
       }
-    }
-    if let commentsTask {
-      switch await commentsTask.value {
-      case .success(let value):
-        nextComments = value
-        populatedParts.insert("comments")
-      case .failure(let error): noteFailure("comments", error)
+      if let commentsTask {
+        switch await commentsTask.value {
+        case .success(let value):
+          nextComments = value
+          populatedParts.insert("comments")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("comments", error)
+        }
       }
-    }
-    if let commitsTask {
-      switch await commitsTask.value {
-      case .success(let value): nextCommits = value
-      case .failure(let error): noteFailure("commits", error)
+      if let commitsTask {
+        switch await commitsTask.value {
+        case .success(let value): nextCommits = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("commits", error)
+        }
       }
-    }
-    if let reviewThreadsTask {
-      switch await reviewThreadsTask.value {
-      case .success(let value): reviewThreads = value
-      case .failure(let error): noteFailure("review_threads", error)
+      if let reviewThreadsTask {
+        switch await reviewThreadsTask.value {
+        case .success(let value): reviewThreads = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("review_threads", error)
+        }
       }
-    }
-    if let actionRunsTask {
-      switch await actionRunsTask.value {
-      case .success(let value): actionRuns = value
-      case .failure(let error): noteFailure("action_runs", error)
+      if let actionRunsTask {
+        switch await actionRunsTask.value {
+        case .success(let value): actionRuns = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("action_runs", error)
+        }
       }
-    }
-    if let activityTask {
-      switch await activityTask.value {
-      case .success(let value): activityEvents = value
-      case .failure(let error): noteFailure("activity", error)
+      if let activityTask {
+        switch await activityTask.value {
+        case .success(let value): activityEvents = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("activity", error)
+        }
       }
-    }
-    if let deploymentsTask {
-      switch await deploymentsTask.value {
-      case .success(let value): deployments = value
-      case .failure(let error):
-        prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
+      if let deploymentsTask {
+        switch await deploymentsTask.value {
+        case .success(let value): deployments = value
+        case .failure(let error):
+          prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
+        }
       }
-    }
-    if let capabilitiesTask {
-      switch await capabilitiesTask.value {
-      case .success(let value):
-        if let value { capabilities = value }
-      case .failure(let error):
-        prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
+      if let capabilitiesTask {
+        switch await capabilitiesTask.value {
+        case .success(let value):
+          if let value { capabilities = value }
+        case .failure(let error):
+          prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
+        }
       }
-    }
 
-    guard !Task.isCancelled else { return }
-    let merged = PullRequestSnapshot(
-      detail: nextDetail,
-      status: nextStatus,
-      checks: nextChecks,
-      reviews: nextReviews,
-      comments: nextComments,
-      files: nextFiles,
-      commits: nextCommits,
-      populatedArrayParts: populatedParts
-    )
-    if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
-      snapshot = merged
-      if let snapshotPrId {
-        await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
+      guard !Task.isCancelled else { return false }
+      let merged = PullRequestSnapshot(
+        detail: nextDetail,
+        status: nextStatus,
+        checks: nextChecks,
+        reviews: nextReviews,
+        comments: nextComments,
+        files: nextFiles,
+        commits: nextCommits,
+        populatedArrayParts: populatedParts
+      )
+      if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
+        snapshot = merged
+        if let snapshotPrId {
+          await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
+        }
       }
+      unavailableDetailParts = unavailable
+      return succeededPrimaryParts > 0 || merged.detail != nil
+    } onCancel: {
+      cancelBox.cancelAll()
     }
-    unavailableDetailParts = unavailable
   }
 
   @MainActor
@@ -1235,6 +1264,8 @@ struct PrDetailView: View {
           } else {
             try await syncService.refreshPullRequestSnapshots()
           }
+        } catch is CancellationError {
+          return
         } catch {
           refreshError = error
         }
@@ -1366,13 +1397,14 @@ struct PrDetailView: View {
               snapshot = prMergeLocalPullRequestSnapshot(local: fresh, current: snapshot)
             }
           }
-          await loadLegacyRowBasedDetail(sidecarPrId: sidecarPrId, snapshotPrId: snapshotPrId)
-          liveLoadSucceeded = true
+          liveLoadSucceeded = await loadLegacyRowBasedDetail(sidecarPrId: sidecarPrId, snapshotPrId: snapshotPrId)
         }
       } else if !isLive {
         unavailableDetailParts = []
       }
       errorMessage = refreshError?.localizedDescription
+    } catch is CancellationError {
+      return
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -2214,18 +2246,6 @@ struct PrDuoDetailModel {
     return (["#\(number)", stateTitle] + [author].compactMap { $0 }.filter { !$0.isEmpty })
       .joined(separator: " · ")
   }
-
-  var failingChecks: Int {
-    checks.filter { prCheckConclusionKind($0) == .failure }.count
-  }
-
-  var pendingChecks: Int {
-    checks.filter { prCheckConclusionKind($0) == .pending }.count
-  }
-
-  var passingChecks: Int {
-    checks.filter { prCheckConclusionKind($0) == .success }.count
-  }
 }
 
 struct PrDuoNotice: Identifiable, Equatable {
@@ -2616,28 +2636,34 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
 
   @ViewBuilder
   private var checksTabBadge: some View {
-    if model.failingChecks > 0 {
-      HStack(spacing: 2) {
-        Circle()
-          .fill(ADEColor.danger)
-          .frame(width: 6, height: 6)
-        Text(verbatim: "\(model.failingChecks)")
-          .font(.adeMono(10.5, weight: .bold))
-          .foregroundStyle(ADEColor.danger)
+    if !model.checks.isEmpty {
+      let stats = prChecksSummaryStats(
+        checks: model.checks,
+        overallChecksStatus: model.overallChecksStatus
+      )
+      if stats.fail > 0 {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.danger)
+            .frame(width: 6, height: 6)
+          Text(verbatim: "\(stats.fail)")
+            .font(.adeMono(10.5, weight: .bold))
+            .foregroundStyle(ADEColor.danger)
+        }
+      } else if stats.pending > 0 {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.warning)
+            .frame(width: 6, height: 6)
+          Text(verbatim: "\(stats.pass)/\(stats.total)")
+            .font(.adeMono(10, weight: .semibold))
+            .foregroundStyle(ADEColor.warning)
+        }
+      } else if stats.pass > 0 && model.overallChecksStatus?.lowercased() != "not_run" {
+        Image(systemName: "checkmark.circle.fill")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(ADEColor.success)
       }
-    } else if model.pendingChecks > 0 {
-      HStack(spacing: 2) {
-        Circle()
-          .fill(ADEColor.warning)
-          .frame(width: 6, height: 6)
-        Text(verbatim: "\(model.passingChecks)/\(model.checks.count)")
-          .font(.adeMono(10, weight: .semibold))
-          .foregroundStyle(ADEColor.warning)
-      }
-    } else if model.passingChecks > 0 && model.overallChecksStatus?.lowercased() != "not_run" {
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(ADEColor.success)
     }
   }
 
@@ -2700,8 +2726,6 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       }
       .adeFlatList()
       .listSectionSpacing(.compact)
-      // Rows scroll clear of the dock's row along the bottom.
-      .contentMargins(.bottom, showsRowDock ? 84 : 24, for: .scrollContent)
       .adeScrollDiagnosticsSurface(.prDetail, key: "pr-detail-\(context)")
       .refreshable { await actions.refresh() }
       // Only the overview scrolls in a reading column. The dock and rail
@@ -2711,19 +2735,11 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       // The ticks and a column of bubbles keep a strip of their own on the
       // trailing edge, so neither ever covers a row.
       .safeAreaInset(edge: .trailing, spacing: 0) { trailingStrip }
-      .overlay(alignment: .bottom) {
-        if showsRowDock {
-          rowDock
-            // Beside the edge bar (a Work chat's pane, the PRs tab, the
-            // closed display) the row's capsules end on the rail's bottom
-            // line, level with the composer (8 = the row's own pad).
-            .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
-            // The closed display's rail: the same line, from the window's
-            // bottom edge (a Work chat's composer does the same).
-            .padding(.bottom, compactEdgeRail && !duo.hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
-            .ignoresSafeArea(.container, edges: compactEdgeRail && !duo.hasEdgeBar ? .bottom : [])
-        }
-      }
+      .modifier(PrRowDockOverlay(
+        enabled: showsRowDock,
+        compactEdgeRail: compactEdgeRail,
+        hasEdgeBar: duo.hasEdgeBar
+      ) { rowDock })
       .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
         overviewSize = size
       }
@@ -3162,16 +3178,12 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
     .adeFlatList()
     .listSectionSpacing(.compact)
-    .contentMargins(.bottom, showsRowDock && !selecting ? 84 : 24, for: .scrollContent)
     .refreshable { await actions.refresh() }
-    .overlay(alignment: .bottom) {
-      if showsRowDock && !selecting {
-        rowDock
-          .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
-          .padding(.bottom, compactEdgeRail && !duo.hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
-          .ignoresSafeArea(.container, edges: compactEdgeRail && !duo.hasEdgeBar ? .bottom : [])
-      }
-    }
+    .modifier(PrRowDockOverlay(
+      enabled: showsRowDock && !selecting,
+      compactEdgeRail: compactEdgeRail,
+      hasEdgeBar: duo.hasEdgeBar
+    ) { rowDock })
   }
 
   @ViewBuilder
@@ -3320,5 +3332,31 @@ private struct PrDockCardPopover<Card: View>: ViewModifier {
 
   func body(content: Content) -> some View {
     content.popover(isPresented: $isPresented, arrowEdge: arrowEdge) { card() }
+  }
+}
+
+private struct PrRowDockOverlay<Dock: View>: ViewModifier {
+  let enabled: Bool
+  let compactEdgeRail: Bool
+  let hasEdgeBar: Bool
+  @ViewBuilder let dock: () -> Dock
+
+  func body(content: Content) -> some View {
+    content
+      // Rows scroll clear of the dock's row along the bottom.
+      .contentMargins(.bottom, enabled ? 84 : 24, for: .scrollContent)
+      .overlay(alignment: .bottom) {
+        if enabled {
+          dock()
+            // Beside the edge bar (a Work chat's pane, the PRs tab, the
+            // closed display) the row's capsules end on the rail's bottom
+            // line, level with the composer (8 = the row's own pad).
+            .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
+            // The closed display's rail: the same line, from the window's
+            // bottom edge (a Work chat's composer does the same).
+            .padding(.bottom, compactEdgeRail && !hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
+            .ignoresSafeArea(.container, edges: compactEdgeRail && !hasEdgeBar ? .bottom : [])
+        }
+      }
   }
 }

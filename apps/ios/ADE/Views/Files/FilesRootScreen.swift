@@ -288,7 +288,7 @@ struct FilesRootScreen: View {
         guard !Task.isCancelled else { return }
       }
       lastFilesLocalProjectionReload = Date()
-      await reload(live: false)
+      await reloadCachedWorkspaces()
     }
     .task(id: treeKey) {
       treeModel.attach(syncService)

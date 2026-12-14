@@ -44,8 +44,9 @@ struct PrFlatDetailHeader: View {
   /// Compact styling inside a chat tools pane.
   var compact = false
 
-  private var hasDiffStat: Bool {
-    (additions ?? 0) > 0 || (deletions ?? 0) > 0
+  private var diffStat: (additions: Int, deletions: Int)? {
+    guard let additions, let deletions, additions > 0 || deletions > 0 else { return nil }
+    return (additions, deletions)
   }
 
   private var shortAge: String? {
@@ -75,7 +76,7 @@ struct PrFlatDetailHeader: View {
         }
       }
 
-      if !baseBranch.isEmpty || !headBranch.isEmpty || hasDiffStat {
+      if !baseBranch.isEmpty || !headBranch.isEmpty || diffStat != nil {
         HStack(spacing: 8) {
           if !baseBranch.isEmpty || !headBranch.isEmpty {
             HStack(spacing: 4) {
@@ -102,8 +103,8 @@ struct PrFlatDetailHeader: View {
             .layoutPriority(0)
           }
           Spacer(minLength: 4)
-          if hasDiffStat, let additions, let deletions {
-            PrDiffStat(additions: additions, deletions: deletions, abbreviated: compact, size: 11)
+          if let diffStat {
+            PrDiffStat(additions: diffStat.additions, deletions: diffStat.deletions, abbreviated: compact, size: 11)
               .layoutPriority(1)
           } else if !compact, let age = prFlatHeaderAge(createdAt: createdAt, updatedAt: updatedAt) {
             Text(age)
@@ -152,7 +153,7 @@ struct PrFlatDetailHeader: View {
           .disabled(onOpenStack == nil)
         }
         Spacer(minLength: 4)
-        if (compact || hasDiffStat), let age = shortAge {
+        if (compact || diffStat != nil), let age = shortAge {
           Text(age)
             .font(.caption2)
             .foregroundStyle(ADEColor.textMuted)

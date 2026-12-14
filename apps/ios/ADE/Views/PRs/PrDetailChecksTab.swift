@@ -69,13 +69,6 @@ func prChecksHeadline(checks: [PrCheck], overallChecksStatus: String?) -> (text:
   return (parts.joined(separator: " · "), stats.fail, stats.pending)
 }
 
-/// One coloured fragment of a checks tally.
-struct PrChecksGroupSummaryPart: Equatable {
-  enum Tone: Equatable { case fail, pending, pass, muted }
-  let text: String
-  let tone: Tone
-}
-
 enum PrCheckConclusionKind {
   case success, failure, pending, neutral
 }
@@ -135,29 +128,27 @@ struct PrChecksSections: View {
 
   private var isNotRun: Bool { overallChecksStatus?.lowercased() == "not_run" }
 
-  private var failing: [PrCheck] { checks.filter { prCheckConclusionKind($0) == .failure } }
-  private var running: [PrCheck] { checks.filter { prCheckConclusionKind($0) == .pending } }
-  private var finished: [PrCheck] {
-    checks.filter { [.success, .neutral].contains(prCheckConclusionKind($0)) }
-  }
-
-  private var skippedCount: Int {
-    finished.filter { prCheckConclusionKind($0) == .neutral }.count
-  }
-
-  /// Passes and skips fold together; the header counts them apart so it
-  /// agrees with the summary line ("3 of 4 passed · 1 skipped").
-  private var finishedTitle: String {
-    skippedCount > 0 ? "Passed · skipped" : "Passed"
-  }
-
-  private var finishedDetail: String {
-    let skipped = skippedCount
-    let passed = finished.count - skipped
-    return skipped > 0 ? "\(passed) · \(skipped)" : "\(passed)"
-  }
-
   var body: some View {
+    let stats = prChecksSummaryStats(checks: checks, overallChecksStatus: overallChecksStatus)
+    let groups: (failing: [PrCheck], running: [PrCheck], finished: [PrCheck]) = {
+      var failing: [PrCheck] = []
+      var running: [PrCheck] = []
+      var finished: [PrCheck] = []
+      for check in checks {
+        switch prCheckConclusionKind(check) {
+        case .failure: failing.append(check)
+        case .pending: running.append(check)
+        case .success, .neutral: finished.append(check)
+        }
+      }
+      return (failing, running, finished)
+    }()
+    let failing = groups.failing
+    let running = groups.running
+    let finished = groups.finished
+    let finishedTitle = stats.skipped > 0 ? "Passed · skipped" : "Passed"
+    let finishedDetail = stats.skipped > 0 ? "\(stats.pass) · \(stats.skipped)" : "\(stats.pass)"
+
     Group {
       Section {
         if checks.isEmpty {
@@ -176,16 +167,11 @@ struct PrChecksSections: View {
               .adeFlatRow(separator: .hidden)
           }
         } else {
-          let stats = prChecksSummaryStats(checks: checks, overallChecksStatus: overallChecksStatus)
-          let missing = missingRequired.count
-          let icon = headlineIcon(failing: stats.fail, running: stats.pending, missing: missing)
-          let showsRerun = canRerun && stats.fail > 0
           PrChecksSummaryCard(
             stats: stats,
             isNotRun: isNotRun,
-            missingRequiredCount: missing,
-            icon: icon,
-            showsRerun: showsRerun,
+            missingRequiredCount: missingRequired.count,
+            showsRerun: canRerun && stats.fail > 0,
             onRerun: onRerun
           )
           .adeFlatRow(insets: EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16), separator: .hidden)
@@ -270,13 +256,6 @@ struct PrChecksSections: View {
     }
   }
 
-  private func headlineIcon(failing: Int, running: Int, missing: Int) -> (symbol: String, tint: Color) {
-    if failing > 0 { return ("xmark.circle.fill", ADEColor.danger) }
-    if running > 0 { return ("clock.fill", ADEColor.warning) }
-    if missing > 0 { return ("exclamationmark.circle.fill", ADEColor.warning) }
-    return ("checkmark.circle.fill", isNotRun ? ADEColor.textMuted : ADEColor.success)
-  }
-
   @ViewBuilder
   private func row(_ check: PrCheck) -> some View {
     if let selection {
@@ -306,14 +285,9 @@ struct PrCheckRow: View {
   private var isRunning: Bool { check.status != "completed" }
 
   private var trailingDuration: String? {
-    guard let duration = prDurationText(startedAt: check.startedAt, completedAt: check.completedAt) else {
-      return nil
-    }
-    // Avoid showing "0 sec" on a newly queued/running check.
-    if isRunning && (duration == "0s" || duration == "0 sec") {
-      return nil
-    }
-    return duration
+    // Running/queued checks show the live "Running" label instead of a stale or 0-sec duration.
+    guard !isRunning else { return nil }
+    return prDurationText(startedAt: check.startedAt, completedAt: check.completedAt)
   }
 
   var body: some View {
@@ -368,9 +342,15 @@ private struct PrChecksSummaryCard: View {
   let stats: PrChecksSummaryStats
   let isNotRun: Bool
   let missingRequiredCount: Int
-  let icon: (symbol: String, tint: Color)
   let showsRerun: Bool
   let onRerun: () -> Void
+
+  private var icon: (symbol: String, tint: Color) {
+    if stats.fail > 0 { return ("xmark.circle.fill", ADEColor.danger) }
+    if stats.pending > 0 { return ("clock.fill", ADEColor.warning) }
+    if missingRequiredCount > 0 { return ("exclamationmark.circle.fill", ADEColor.warning) }
+    return ("checkmark.circle.fill", isNotRun ? ADEColor.textMuted : ADEColor.success)
+  }
 
   private var primaryHeadline: String {
     if isNotRun { return "No CI ran" }
@@ -380,7 +360,10 @@ private struct PrChecksSummaryCard: View {
     if missingRequiredCount > 0 { parts.append("\(missingRequiredCount) required missing") }
     if !parts.isEmpty { return parts.joined(separator: " · ") }
     if stats.pass > 0 {
-      return stats.total == 1 ? "1 check passed" : "All \(stats.pass) checks passed"
+      if stats.pass == stats.total {
+        return stats.total == 1 ? "1 check passed" : "All \(stats.pass) checks passed"
+      }
+      return "\(stats.pass) of \(stats.total) checks passed"
     }
     return "\(stats.total) reported"
   }

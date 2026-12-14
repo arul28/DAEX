@@ -5103,13 +5103,20 @@ final class SyncService: ObservableObject {
   /// and mapped PR row ids so a warm detail cached in the PRs tab hits immediately
   /// in a chat's PR pane (and vice-versa, including remote-machine chats).
   private var prDetailCoordinateIndex: [String: String] = [:]
-  /// Expensive unmapped-detail reads are single-flight per GitHub coordinate.
+  /// Expensive unmapped-detail reads are single-flight per `(host, project, owner/repo#number)`.
   /// SwiftUI task cancellation does not cancel an already-sent host command,
   /// so every later revision joins the same service-owned request.
-  private var prMobileGithubDetailInFlight: [String: Task<PrMobileGithubDetailSnapshot, Error>] = [:]
+  private var prMobileGithubDetailInFlight: [String: (id: UUID, task: Task<PrMobileGithubDetailSnapshot, Error>)] = [:]
+  private struct GitHubSnapshotRequestKey: Hashable {
+    let scopeKey: String
+    let includeExternalClosed: Bool
+    let historyPageLimit: Int?
+    let revalidate: Bool
+    let includeStateCounts: Bool
+  }
   /// Single-flight coalescing for identical `prs.getGitHubSnapshot` reads so
   /// Work, Lanes, and PRs opening together share one host round trip.
-  private var githubSnapshotInFlight: [String: (id: UUID, task: Task<GitHubPrSnapshot, Error>)] = [:]
+  private var githubSnapshotInFlight: [GitHubSnapshotRequestKey: (id: UUID, task: Task<GitHubPrSnapshot, Error>)] = [:]
   /// Bounded in-memory cache of the latest GitHub PR snapshot per `(host, project)`,
   /// backed by a compact open-PR disk cache so the PRs tab and Work PR pills
   /// render immediately on launch or tab switch without waiting for a refresh.
@@ -8046,6 +8053,7 @@ final class SyncService: ObservableObject {
     }
     if scopeChanged {
       resetOutboundCursorStateForActiveProject()
+      clearWarmPrDetailCache()
       seedCachedGitHubPrSnapshotForActiveProject()
     }
     // Switching projects without passing through the hub leaves the marker
@@ -12352,6 +12360,7 @@ final class SyncService: ObservableObject {
       resetPendingAttentionClearStates()
       resetChatEventState(clearHistory: true)
       resetTerminalSubscriptionState(clearHistory: true)
+      clearPullRequestCaches()
       activeHostProfile = nil
       setHostName(nil)
     }
@@ -12489,6 +12498,7 @@ final class SyncService: ObservableObject {
     chatThreadRegistry.purgeAll()
     workSessionsConditionalCache = nil
     workSessionsCacheLoadedKeys = []
+    clearPullRequestCaches()
     if let dir = Self.workSessionsCacheDirectory {
       try? FileManager.default.removeItem(at: dir)
     }
@@ -12739,14 +12749,7 @@ final class SyncService: ObservableObject {
     activityOtherMachines = []
     activityHiddenChatIds = []
     activityHiddenProjectKeys = []
-    pullRequestListConditionalCache = nil
-    githubPrSnapshotCacheByScope.removeAll()
-    githubPrSnapshotCacheOrder.removeAll()
-    githubPrSnapshotDiskLoadedKeys.removeAll()
-    githubSnapshotInFlight.values.forEach { $0.task.cancel() }
-    githubSnapshotInFlight.removeAll()
-    prDetailCache.removeAll()
-    prDetailCoordinateIndex.removeAll()
+    clearPullRequestCaches()
     if let dir = Self.workSessionsCacheDirectory {
       try? FileManager.default.removeItem(at: dir)
     }
@@ -14315,7 +14318,15 @@ final class SyncService: ObservableObject {
       if self.isCellularOrExpensivePath && self.prsTabVisitedProjectId != scope.projectId {
         return
       }
-      try? await self.hydratePullRequestsBounded(scope: scope)
+      do {
+        try await self.hydratePullRequestsBounded(scope: scope)
+      } catch is CancellationError {
+        return
+      } catch {
+        guard self.isCurrentConnectionGeneration(generation),
+              (try? self.requireCurrentHydrationProjectScope(scope)) != nil else { return }
+        CrashReporting.capture(error, context: ["area": "sync.pr_full_list"])
+      }
     }
   }
 
@@ -15892,11 +15903,12 @@ final class SyncService: ObservableObject {
   /// Trims a GitHub PR snapshot to open/draft PRs + headline counts before
   /// writing to disk so the cache stays ~10-25 KB and decodes instantaneously.
   private static func compactPersistedGitHubPrSnapshot(_ snapshot: GitHubPrSnapshot) -> GitHubPrSnapshot {
+    // Closed/merged draft PRs retain `isDraft == true` on GitHub; filter on `state` only.
     let openRepo = snapshot.repoPullRequests
-      .filter { $0.state == "open" || $0.state == "draft" || $0.isDraft }
+      .filter { $0.state == "open" || $0.state == "draft" }
       .prefix(60)
     let openExternal = snapshot.externalPullRequests
-      .filter { $0.state == "open" || $0.state == "draft" || $0.isDraft }
+      .filter { $0.state == "open" || $0.state == "draft" }
       .prefix(20)
     return GitHubPrSnapshot(
       repo: snapshot.repo,
@@ -15916,6 +15928,67 @@ final class SyncService: ObservableObject {
       },
       stacks: snapshot.stacks
     )
+  }
+
+  private static func repoPullRequests(from snapshot: GitHubPrSnapshot) -> [GitHubPrListItem] {
+    snapshot.repoPullRequests.filter { $0.scope == "repo" }
+  }
+
+  private nonisolated static func decodeSavedGitHubPrSnapshot(at url: URL, scopeKey: String) -> GitHubPrSnapshot? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    guard let saved = try? JSONDecoder().decode(SavedGitHubPrSnapshot.self, from: data) else {
+      syncConnectLog.info("saved GitHub PR snapshot unreadable; asking in full")
+      return nil
+    }
+    guard saved.key == scopeKey else { return nil }
+    return saved.snapshot
+  }
+
+  private func clearWarmPrDetailCache() {
+    prDetailCache.removeAll()
+    prDetailCoordinateIndex.removeAll()
+    prMobileGithubDetailInFlight.values.forEach { $0.task.cancel() }
+    prMobileGithubDetailInFlight.removeAll()
+  }
+
+  private func clearPullRequestCaches() {
+    pullRequestListConditionalCache = nil
+    githubPrSnapshotCacheByScope.removeAll()
+    githubPrSnapshotCacheOrder.removeAll()
+    githubPrSnapshotDiskLoadedKeys.removeAll()
+    githubSnapshotInFlight.values.forEach { $0.task.cancel() }
+    githubSnapshotInFlight.removeAll()
+    clearWarmPrDetailCache()
+    prsTabVisitedProjectId = nil
+    deferredPrHydrationConnectionGeneration = nil
+  }
+
+  private func applyLaneGithubPrItems(
+    from snapshot: GitHubPrSnapshot,
+    for scopeKey: String,
+    onlyIfEmpty: Bool,
+    stampFetchedAt: Bool = false
+  ) {
+    guard githubPrSnapshotScopeKey() == scopeKey else { return }
+    let repoItems = Self.repoPullRequests(from: snapshot)
+    if onlyIfEmpty {
+      if laneGithubPrItems.isEmpty && !repoItems.isEmpty {
+        laneGithubPrItems = repoItems
+      }
+    } else if laneGithubPrItems != repoItems {
+      laneGithubPrItems = repoItems
+    }
+    if stampFetchedAt {
+      laneGithubPrItemsFetchedAt = Date()
+    }
+  }
+
+  /// Cached repo-scoped GitHub PR items for the active project (in-memory live
+  /// list first, falling back to the persisted open-PR snapshot).
+  var cachedLaneGithubPrItems: [GitHubPrListItem] {
+    if !laneGithubPrItems.isEmpty { return laneGithubPrItems }
+    guard let snapshot = cachedGitHubPullRequestSnapshot() else { return [] }
+    return Self.repoPullRequests(from: snapshot)
   }
 
   private func storeCachedGitHubPrSnapshot(_ snapshot: GitHubPrSnapshot, for scopeKey: String, persist: Bool = true) {
@@ -15942,14 +16015,22 @@ final class SyncService: ObservableObject {
     while githubPrSnapshotCacheOrder.count > Self.githubPrSnapshotCacheMaxProjects {
       let oldest = githubPrSnapshotCacheOrder.removeFirst()
       githubPrSnapshotCacheByScope.removeValue(forKey: oldest)
+      githubPrSnapshotDiskLoadedKeys.remove(oldest)
     }
     if persist, let url = githubPrSnapshotCacheURL(for: scopeKey) {
       let compact = Self.compactPersistedGitHubPrSnapshot(merged)
       let saved = SavedGitHubPrSnapshot(key: scopeKey, snapshot: compact)
+      // Create the directory synchronously on MainActor (matching
+      // `saveWorkSessionsCache`) so an account reset deleting the folder
+      // causes an in-flight detached write to fail instead of recreating it.
+      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       Task.detached(priority: .utility) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(saved) else { return }
-        try? data.write(to: url, options: .atomic)
+        do {
+          let data = try JSONEncoder().encode(saved)
+          try? data.write(to: url, options: .atomic)
+        } catch {
+          syncConnectLog.info("failed to encode GitHub PR snapshot cache: \(error.localizedDescription, privacy: .public)")
+        }
       }
     }
   }
@@ -15964,18 +16045,11 @@ final class SyncService: ObservableObject {
     }
     guard githubPrSnapshotDiskLoadedKeys.insert(scopeKey).inserted,
           let url = githubPrSnapshotCacheURL(for: scopeKey),
-          let data = try? Data(contentsOf: url),
-          let saved = try? JSONDecoder().decode(SavedGitHubPrSnapshot.self, from: data),
-          saved.key == scopeKey
+          let snapshot = Self.decodeSavedGitHubPrSnapshot(at: url, scopeKey: scopeKey)
     else { return nil }
-    storeCachedGitHubPrSnapshot(saved.snapshot, for: scopeKey, persist: false)
-    if scopeKey == githubPrSnapshotScopeKey() {
-      let repoItems = saved.snapshot.repoPullRequests.filter { $0.scope == "repo" }
-      if laneGithubPrItems.isEmpty && !repoItems.isEmpty {
-        laneGithubPrItems = repoItems
-      }
-    }
-    return saved.snapshot
+    storeCachedGitHubPrSnapshot(snapshot, for: scopeKey, persist: false)
+    applyLaneGithubPrItems(from: snapshot, for: scopeKey, onlyIfEmpty: true)
+    return snapshot
   }
 
   /// Off-main warm-load of the persisted open-PR snapshot when switching projects,
@@ -15983,31 +16057,21 @@ final class SyncService: ObservableObject {
   private func seedCachedGitHubPrSnapshotForActiveProject() {
     guard let scopeKey = githubPrSnapshotScopeKey() else { return }
     if let cached = githubPrSnapshotCacheByScope[scopeKey] {
-      let repoItems = cached.repoPullRequests.filter { $0.scope == "repo" }
-      if laneGithubPrItems != repoItems {
-        laneGithubPrItems = repoItems
-      }
+      applyLaneGithubPrItems(from: cached, for: scopeKey, onlyIfEmpty: false)
       return
     }
     guard githubPrSnapshotDiskLoadedKeys.insert(scopeKey).inserted,
           let url = githubPrSnapshotCacheURL(for: scopeKey)
     else { return }
+    let generation = accountDataGeneration
     Task.detached(priority: .utility) { [weak self] in
-      guard let data = try? Data(contentsOf: url),
-            let saved = try? JSONDecoder().decode(SavedGitHubPrSnapshot.self, from: data),
-            saved.key == scopeKey
-      else { return }
+      guard let snapshot = Self.decodeSavedGitHubPrSnapshot(at: url, scopeKey: scopeKey) else { return }
       await MainActor.run {
-        guard let self else { return }
+        guard let self, self.accountDataGeneration == generation else { return }
         if self.githubPrSnapshotCacheByScope[scopeKey] == nil {
-          self.storeCachedGitHubPrSnapshot(saved.snapshot, for: scopeKey, persist: false)
+          self.storeCachedGitHubPrSnapshot(snapshot, for: scopeKey, persist: false)
         }
-        if self.githubPrSnapshotScopeKey() == scopeKey {
-          let repoItems = saved.snapshot.repoPullRequests.filter { $0.scope == "repo" }
-          if self.laneGithubPrItems.isEmpty && !repoItems.isEmpty {
-            self.laneGithubPrItems = repoItems
-          }
-        }
+        self.applyLaneGithubPrItems(from: snapshot, for: scopeKey, onlyIfEmpty: true)
       }
     }
   }
@@ -16053,13 +16117,23 @@ final class SyncService: ObservableObject {
     revalidate: Bool = true,
     includeStateCounts: Bool = false
   ) async throws -> GitHubPrSnapshot {
+    let generation = accountDataGeneration
     let scopeKey = githubWriteLoginScopeKey
     let cacheScopeKey = githubPrSnapshotScopeKey()
     let targetProjectId = activeProjectId
     let targetProjectRootPath = activeProjectRootPath
-    let requestKey = "\(scopeKey)|force=\(force)|ext=\(includeExternalClosed)|limit=\(historyPageLimit ?? -1)|rev=\(revalidate)|counts=\(includeStateCounts)"
+    let requestKey = GitHubSnapshotRequestKey(
+      scopeKey: cacheScopeKey ?? scopeKey,
+      includeExternalClosed: includeExternalClosed,
+      historyPageLimit: historyPageLimit,
+      revalidate: revalidate,
+      includeStateCounts: includeStateCounts
+    )
     if !force, let inFlight = githubSnapshotInFlight[requestKey] {
       return try await inFlight.task.value
+    }
+    if force {
+      githubSnapshotInFlight[requestKey]?.task.cancel()
     }
     let token = UUID()
     let task = Task { @MainActor [weak self] in
@@ -16079,18 +16153,13 @@ final class SyncService: ObservableObject {
       )
     }
     githubSnapshotInFlight[requestKey] = (id: token, task: task)
-    let snapshot: GitHubPrSnapshot
-    do {
-      snapshot = try await task.value
+    defer {
       if githubSnapshotInFlight[requestKey]?.id == token {
         githubSnapshotInFlight[requestKey] = nil
       }
-    } catch {
-      if githubSnapshotInFlight[requestKey]?.id == token {
-        githubSnapshotInFlight[requestKey] = nil
-      }
-      throw error
     }
+    let snapshot = try await task.value
+    guard accountDataGeneration == generation else { throw CancellationError() }
     // A reply that lands after a machine or project switch names the old
     // scope's account; it is filed under that scope, not the new one.
     let login = (snapshot.writeViewerLogin ?? snapshot.viewerLogin)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -16099,13 +16168,7 @@ final class SyncService: ObservableObject {
     }
     if let cacheScopeKey {
       storeCachedGitHubPrSnapshot(snapshot, for: cacheScopeKey, persist: true)
-      if githubPrSnapshotScopeKey() == cacheScopeKey {
-        let repoItems = snapshot.repoPullRequests.filter { $0.scope == "repo" }
-        if laneGithubPrItems != repoItems {
-          laneGithubPrItems = repoItems
-        }
-        laneGithubPrItemsFetchedAt = Date()
-      }
+      applyLaneGithubPrItems(from: snapshot, for: cacheScopeKey, onlyIfEmpty: false, stampFetchedAt: true)
     }
     return snapshot
   }
@@ -16125,11 +16188,15 @@ final class SyncService: ObservableObject {
         ]
       )
     }
-    let requestKey = "\(repoOwner.lowercased())/\(repoName.lowercased())#\(githubPrNumber)"
+    let generation = accountDataGeneration
+    let targetProjectId = activeProjectId
+    let targetProjectRootPath = activeProjectRootPath
+    let requestKey = "\(githubPrSnapshotScopeKey() ?? "")|\(repoOwner.lowercased())/\(repoName.lowercased())#\(githubPrNumber)"
     if let inFlight = prMobileGithubDetailInFlight[requestKey] {
-      return try await inFlight.value
+      return try await inFlight.task.value
     }
 
+    let token = UUID()
     let task = Task { @MainActor [weak self] in
       guard let self else { throw CancellationError() }
       return try await self.sendDecodableCommand(
@@ -16139,18 +16206,20 @@ final class SyncService: ObservableObject {
           "repoName": repoName,
           "githubPrNumber": githubPrNumber,
         ],
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: targetProjectRootPath,
         as: PrMobileGithubDetailSnapshot.self
       )
     }
-    prMobileGithubDetailInFlight[requestKey] = task
-    do {
-      let result = try await task.value
-      prMobileGithubDetailInFlight[requestKey] = nil
-      return result
-    } catch {
-      prMobileGithubDetailInFlight[requestKey] = nil
-      throw error
+    prMobileGithubDetailInFlight[requestKey] = (id: token, task: task)
+    defer {
+      if prMobileGithubDetailInFlight[requestKey]?.id == token {
+        prMobileGithubDetailInFlight[requestKey] = nil
+      }
     }
+    let result = try await task.value
+    guard accountDataGeneration == generation else { throw CancellationError() }
+    return result
   }
 
   /// Best-effort refresh of the shared `laneGithubPrItems` cache used by the
@@ -16165,19 +16234,10 @@ final class SyncService: ObservableObject {
     {
       return
     }
-    // Scope the write to the project in effect when the fetch starts. A project
-    // switch (which calls resetChatEventState and clears this cache) can land
-    // while the snapshot request is in flight; without this guard a late
-    // response from the prior project would repopulate the cache with another
-    // repo's PRs.
-    let requestedProjectId = activeProjectId
     do {
-      let snapshot = try await fetchGitHubPullRequestSnapshot(force: force)
-      guard connectionState == .connected,
-        activeProjectId == requestedProjectId
-      else { return }
-      laneGithubPrItems = snapshot.repoPullRequests.filter { $0.scope == "repo" }
-      laneGithubPrItemsFetchedAt = Date()
+      // `fetchGitHubPullRequestSnapshot` already scopes and equality-guards
+      // `laneGithubPrItems` and stamps `laneGithubPrItemsFetchedAt`.
+      _ = try await fetchGitHubPullRequestSnapshot(force: force)
     } catch {
       // Leave the previous cache (and the ADE-mapped fallback) in place.
     }
@@ -16279,13 +16339,13 @@ final class SyncService: ObservableObject {
 
   private func prDetailCoordinateKey(for prId: String, entry: PrDetailWarmEntry? = nil) -> String? {
     if let coords = prGitHubCoordinates(fromRouteId: prId) {
-      return prSyntheticGitHubId(repoOwner: coords.repoOwner, repoName: coords.repoName, githubPrNumber: coords.githubPrNumber)
+      return "gh:\(coords.repoOwner.lowercased())/\(coords.repoName.lowercased())#\(coords.githubPrNumber)"
     }
     if let pr = entry?.pr, !pr.repoOwner.isEmpty, !pr.repoName.isEmpty, pr.githubPrNumber > 0 {
-      return prSyntheticGitHubId(repoOwner: pr.repoOwner, repoName: pr.repoName, githubPrNumber: pr.githubPrNumber)
+      return "gh:\(pr.repoOwner.lowercased())/\(pr.repoName.lowercased())#\(pr.githubPrNumber)"
     }
     if let item = entry?.githubItem, !item.repoOwner.isEmpty, !item.repoName.isEmpty, item.githubPrNumber > 0 {
-      return prSyntheticGitHubId(for: item)
+      return "gh:\(item.repoOwner.lowercased())/\(item.repoName.lowercased())#\(item.githubPrNumber)"
     }
     return nil
   }
@@ -16302,7 +16362,7 @@ final class SyncService: ObservableObject {
       prDetailCoordinateIndex = prDetailCoordinateIndex.filter { $0.key != oldest && $0.value != oldest }
     }
     prDetailCache[prId] = entry
-    if let coordKey = prDetailCoordinateKey(for: prId, entry: entry), coordKey != prId {
+    if let coordKey = prDetailCoordinateKey(for: prId, entry: entry) {
       prDetailCoordinateIndex[coordKey] = prId
     }
     if let mappedId = entry.pr?.id ?? entry.githubItem?.linkedPrId, !mappedId.isEmpty, mappedId != prId {
@@ -16310,18 +16370,18 @@ final class SyncService: ObservableObject {
     }
   }
 
-  /// Cached detail entry for `prId`, falling back across normalized GitHub
-  /// coordinates so PRs opened in the PRs tab hit warm cache in a chat's PR
-  /// pane (and vice-versa).
+  /// Cached detail entry for `prId`, falling back across normalized lowercase
+  /// GitHub coordinates so PRs opened in the PRs tab hit warm cache in a chat's
+  /// PR pane (and vice-versa).
   func prDetailWarmEntry(for prId: String) -> PrDetailWarmEntry? {
     if let direct = prDetailCache[prId] { return direct }
     if let alias = prDetailCoordinateIndex[prId], let aliased = prDetailCache[alias] {
       return aliased
     }
     if let coordKey = prDetailCoordinateKey(for: prId),
-       coordKey != prId,
-       let directByCoord = prDetailCache[coordKey] {
-      return directByCoord
+       let alias = prDetailCoordinateIndex[coordKey],
+       let aliased = prDetailCache[alias] {
+      return aliased
     }
     return nil
   }
