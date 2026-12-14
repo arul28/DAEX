@@ -8,6 +8,7 @@ import {
   LANE_SHARE_RIGHTS_TABLE,
 } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import type { AdeDb, SqlValue } from "../../../../desktop/src/main/services/state/kvDb";
+import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
 
 // The same cheap cross-project read as `headlessProjectLaneCount.ts`: each
 // project's `.ade/ade.db` opened read-only with `node:sqlite`, no cr-sqlite and
@@ -22,9 +23,11 @@ const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: DatabaseSyncC
 /**
  * Lane shares and share links a project hosts (`countHosted`), read off disk.
  * A project with no database, or one from before lane shares, hosts none.
- * Throws when the database cannot answer (locked, corrupt): unknown.
+ * Throws when the database cannot answer (locked, corrupt) or its folder has
+ * stopped answering (a hung drive, never opened natively here): unknown.
  */
 export function countHostedLaneSharesOnDisk(projectRoot: string): number {
+  assertStorageAnswering(projectRoot);
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
   if (!fs.existsSync(dbPath)) return 0;
   const db = new DatabaseSync(dbPath, { readOnly: true });
