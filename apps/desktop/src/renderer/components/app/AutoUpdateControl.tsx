@@ -482,7 +482,7 @@ export function AutoUpdateControl() {
         <div
           className={cn(
             "ade-shell-control ade-update-pill shrink-0 inline-flex items-center rounded-md",
-            "border text-[11px] font-medium text-muted-fg",
+            "text-[11px] font-medium text-muted-fg",
             "transition-colors duration-150",
           )}
           style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
