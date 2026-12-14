@@ -80,7 +80,8 @@ type Slot = "latest" | "good";
 const cacheKeyFor = (url: string, slot: Slot): string =>
   `https://daex-updates-upstream.invalid/v2/${slot}/${encodeURIComponent(url)}`;
 
-type KeptCopy = { status: number; body: string; contentType?: string; fetchedAtMs: number };
+/** `order`: this isolate's read order, to break a same-millisecond tie (0 for a colo copy). */
+type KeptCopy = { status: number; body: string; contentType?: string; fetchedAtMs: number; order?: number };
 
 /** Only a definite answer is kept: the file, or "no such file". */
 const keepable = (status: number): boolean => (status >= 200 && status < 300) || status === 404;
@@ -144,12 +145,14 @@ export function createUpstreamFeedCache(deps: {
   const openCache = deps.openCache ?? openDefaultCache;
   const memory: Record<Slot, Map<string, KeptCopy>> = { latest: new Map(), good: new Map() };
   const restUntil = new Map<string, { untilMs: number; rateLimited: boolean }>();
+  let reads = 0;
 
   /** Keeps `copy` in `slot` unless it already holds one from a later read. Returns whether it was kept. */
   const remember = (slot: Slot, url: string, copy: KeptCopy): boolean => {
     const map = memory[slot];
     const held = map.get(url);
-    if (held && held.fetchedAtMs > copy.fetchedAtMs) return false;
+    if (held && (held.fetchedAtMs > copy.fetchedAtMs
+      || (held.fetchedAtMs === copy.fetchedAtMs && (held.order ?? 0) > (copy.order ?? 0)))) return false;
     map.delete(url);
     map.set(url, copy);
     while (map.size > MAX_MEMORY_ENTRIES) {
@@ -160,9 +163,22 @@ export function createUpstreamFeedCache(deps: {
     return true;
   };
 
-  /** Into memory and, when memory took it, the colo cache. */
-  const keep = async (cache: Cache | null, slot: Slot, url: string, copy: KeptCopy): Promise<void> => {
-    if (remember(slot, url, copy) && cache) await writeEdgeCopy(cache, url, slot, copy);
+  /**
+   * Into both memory slots first (so an overlapping read sees them at once),
+   * then the colo cache for each slot memory took.
+   */
+  const keep = async (cache: Cache | null, url: string, copy: KeptCopy): Promise<void> => {
+    const slots: Slot[] = isGood(copy.status) ? ["latest", "good"] : ["latest"];
+    const taken = slots.filter((slot) => remember(slot, url, copy));
+    if (!cache) return;
+    const { order: _order, ...stored } = copy;
+    for (const slot of taken) await writeEdgeCopy(cache, url, slot, stored);
+  };
+
+  /** An active 429 rest outlives any overlapping read; otherwise the latest failure sets it. */
+  const activeRateLimit = (url: string, at: number) => {
+    const rest = restUntil.get(url);
+    return rest && rest.rateLimited && rest.untilMs > at ? rest : null;
   };
 
   /** A jittered 30 s–5 min, never shorter than upstream's `Retry-After` (up to an hour). */
@@ -183,6 +199,7 @@ export function createUpstreamFeedCache(deps: {
   return {
     async read(url, fetchUpstream) {
       const startedAt = now();
+      const order = ++reads;
       const inMemory = memory.latest.get(url);
       if (inMemory && startedAt - inMemory.fetchedAtMs < UPSTREAM_FRESH_MS) return toRead(inMemory);
 
@@ -201,22 +218,29 @@ export function createUpstreamFeedCache(deps: {
 
       const answer = await fetchUpstream(url);
       if (answer && keepable(answer.status)) {
-        restUntil.delete(url);
+        // A read that started before a 429 does not lift that 429's rest.
+        if (!activeRateLimit(url, now())) restUntil.delete(url);
         // Dated from when the read started, so a slower, older read never replaces a newer one.
         const copy: KeptCopy = {
           status: answer.status,
           body: answer.body,
           ...(answer.contentType ? { contentType: answer.contentType } : {}),
           fetchedAtMs: startedAt,
+          order,
         };
-        await keep(cache, "latest", url, copy);
-        if (isGood(copy.status)) await keep(cache, "good", url, copy);
+        await keep(cache, url, copy);
         return upstreamAnswer(answer);
       }
 
       const failedAt = now();
-      const restMs = backoffMs(answer?.retryAfterS);
-      restUntil.set(url, { untilMs: failedAt + restMs, rateLimited: answer?.status === 429 });
+      const rateLimit = activeRateLimit(url, failedAt);
+      const ownRest = { untilMs: failedAt + backoffMs(answer?.retryAfterS), rateLimited: answer?.status === 429 };
+      const nextRest = {
+        untilMs: Math.max(ownRest.untilMs, rateLimit?.untilMs ?? 0),
+        rateLimited: ownRest.rateLimited || rateLimit != null,
+      };
+      restUntil.set(url, nextRest);
+      const restMs = nextRest.untilMs - failedAt;
       // Read at failure time: an overlapping request may have kept a good copy while this one waited.
       const newest = await goodCopy(cache, url, failedAt);
       if (newest) {
