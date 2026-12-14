@@ -3207,11 +3207,12 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + ${BRAND.NAME} URLs
                                                     --lane takes the lane's id or name; inside a lane it defaults to it
-    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
+    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file <temp>/pr.md
+                                                    <temp> = the OS temp folder: a new file in the lane makes create refuse.
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge

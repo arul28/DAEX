@@ -24,7 +24,31 @@ const REVIEW_BOT_CHECK = /coderabbit|greptile|devin|bugbot|codex|copilot/i;
 /** A bot comment that says the bot did not review, or will not review the next push. */
 const BOT_NOTICE = /couldn['’]?t run|usage limit|rate[- ]limit|0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
 const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]);
-const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "timed_out", "cancelled", "action_required"]);
+const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "action_required"]);
+/** A run or job that stopped before it could pass or fail: rerun it, do not fix code for it. */
+const INTERRUPTED_CONCLUSIONS = new Set(["cancelled", "timed_out"]);
+const INTERRUPTED_CHECK_STATE = /^(CANCELLED|TIMED_OUT)$/i;
+
+/**
+ * ci.yml's workflow run and its gate check. Only these prove that CI ran on a
+ * head: another check (a docs deploy) can register before the CI run does.
+ * ci-pass fails whenever a job does not succeed, so it also fails when a job
+ * was only cancelled or timed out.
+ */
+const CI_WORKFLOW = "CI";
+const CI_GATE_CHECK = "ci-pass";
+/** ci.yml runs for pull requests into main only; any other base needs a dispatch. */
+const CI_PR_BASE = "main";
+
+/** One POSIX shell word: a branch name may hold `(`, `$` or a quote. */
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+/** The Actions run id in a run or job URL, or null. */
+function runIdOf(link) {
+  return /\/actions\/runs\/(\d+)/.exec(String(link ?? ""))?.[1] ?? null;
+}
 
 /**
  * Findings a bot wrote in its review body because they sit outside the diff.
@@ -69,9 +93,9 @@ const isBot = (login) => /\[bot\]$/.test(login ?? "");
  * The poll summary. Pure: every input is data the caller fetched.
  *
  * @param {object} input
- * @param {{state:string,isDraft:boolean,mergeStateStatus:string,headRefOid:string,baseRefName:string}} input.pr
+ * @param {{state:string,isDraft:boolean,mergeStateStatus:string,headRefOid:string,headRefName?:string,baseRefName:string}} input.pr
  * @param {Array<{name:string,state:string,bucket?:string,link?:string}>} input.checks
- * @param {Array<{name:string,status:string,conclusion?:string,createdAt?:string}>} [input.workflowRuns] The head commit's Actions runs.
+ * @param {Array<{id?:number,name:string,status:string,conclusion?:string,attempt?:number,createdAt?:string,url?:string}>} [input.workflowRuns] The head commit's Actions runs.
  * @param {Array} input.issueComments  GitHub issue comments on the PR.
  * @param {Array} input.reviews        GitHub PR reviews.
  * @param {Array} input.threads        GraphQL reviewThreads nodes.
@@ -90,7 +114,8 @@ export function summarizePoll({
   const ciChecks = checks.filter((check) => !REVIEW_BOT_CHECK.test(check.name));
   const botChecks = checks.filter((check) => REVIEW_BOT_CHECK.test(check.name));
   const pending = (check) => PENDING_CHECK_STATES.has(String(check.state).toUpperCase()) || check.bucket === "pending";
-  const failed = (check) => check.bucket === "fail" || /^(FAILURE|ERROR|TIMED_OUT|CANCELLED|ACTION_REQUIRED)$/i.test(check.state);
+  const interrupted = (check) => check.bucket === "cancel" || INTERRUPTED_CHECK_STATE.test(check.state);
+  const failed = (check) => !interrupted(check) && (check.bucket === "fail" || /^(FAILURE|ERROR|ACTION_REQUIRED)$/i.test(check.state));
   // A run GitHub queued has no checks until a runner takes its first job, and
   // one that fails at startup never makes any: `gh pr checks` alone would read
   // both as "CI done". The newest run of each workflow counts; a rerun replaces
@@ -102,11 +127,36 @@ export function summarizePoll({
     ...ciChecks.filter(pending).map((check) => check.name),
     ...latestRuns.filter((run) => run.status !== "completed").map((run) => `${run.name} (${run.status})`),
   ];
-  const ciFailed = [
-    ...ciChecks.filter(failed).map((check) => ({ name: check.name, link: check.link ?? null })),
+  const failedEntries = [
+    ...ciChecks.filter(failed).map((check) => ({ name: check.name, link: check.link ?? null, gate: check.name === CI_GATE_CHECK })),
     ...latestRuns.filter((run) => run.status === "completed" && FAILED_RUN_CONCLUSIONS.has(run.conclusion))
+      .map((run) => ({ name: `${run.name} (${run.conclusion})`, link: run.url ?? null, gate: run.name === CI_WORKFLOW })),
+  ];
+  // Cancelled or timed out is not a code failure: rerun it. A job that stops
+  // again after a rerun (its run is on attempt 2 or later) is a failure to fix.
+  const attemptByRunId = new Map(workflowRuns.map((run) => [String(run.id), Number(run.attempt ?? 1)]));
+  const interruptedEntries = [
+    ...ciChecks.filter(interrupted).map((check) => ({ name: `${check.name} (${String(check.state).toLowerCase()})`, link: check.link ?? null })),
+    ...latestRuns.filter((run) => run.status === "completed" && INTERRUPTED_CONCLUSIONS.has(run.conclusion))
       .map((run) => ({ name: `${run.name} (${run.conclusion})`, link: run.url ?? null })),
   ];
+  const rerunOnce = (entry) => (attemptByRunId.get(runIdOf(entry.link)) ?? 1) <= 1;
+  const ciInterrupted = interruptedEntries.filter(rerunOnce);
+  // One command per run: `--failed` reruns every failed or cancelled job in it.
+  const ciReruns = [...new Set(ciInterrupted.map((entry) => runIdOf(entry.link)).filter(Boolean))]
+    .map((runId) => `gh run rerun ${runId} --failed`);
+  const stoppedAgain = interruptedEntries.filter((entry) => !rerunOnce(entry));
+  // A failed gate (ci-pass, the CI run) beside an interrupted job and no other
+  // failure only reports that interruption.
+  const realFailures = [...failedEntries.filter((entry) => !entry.gate), ...stoppedAgain];
+  const ciFailed = (ciInterrupted.length > 0 && realFailures.length === 0 ? [] : [...failedEntries, ...stoppedAgain])
+    .map(({ name, link }) => ({ name, link }));
+  // Positive evidence that CI ran on this head. A head pushed seconds ago has
+  // no run yet, and an empty list must never read as "CI passed".
+  const ciSeen = latestRuns.some((run) => run.name === CI_WORKFLOW) || ciChecks.some((check) => check.name === CI_GATE_CHECK);
+  const ciDispatch = !ciSeen && pr.baseRefName !== CI_PR_BASE && pr.headRefName
+    ? `gh workflow run ci.yml --ref ${shellQuote(pr.headRefName)}`
+    : null;
   const pendingReviewBots = botChecks.filter(pending).map((check) => check.name);
 
   const openThreads = threads
@@ -174,14 +224,16 @@ export function summarizePoll({
   const unaddressedThreads = openThreads.filter((thread) => !thread.addressed);
   const fixWork = ciFailed.length > 0 || unaddressedThreads.length > 0 || reviewFindings.length > 0
     || newComments.length > 0 || localAhead;
-  const waiting = ciRunning.length > 0 || pendingReviewBots.length > 0;
+  const waiting = ciRunning.length > 0 || pendingReviewBots.length > 0 || !ciSeen;
 
   let next;
   if (merged) next = "merged";
   else if (pr.state !== "OPEN") next = "closed";
   else if (conflicting) next = "rebase";
+  else if (ciDispatch) next = "dispatch-ci";
   else if (waiting) next = "wait";
   else if (fixWork) next = "fix";
+  else if (ciInterrupted.length > 0) next = "rerun";
   else if (openThreads.length > 0) next = "resolve-threads";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
@@ -197,6 +249,10 @@ export function summarizePoll({
     conflicting,
     ciRunning,
     ciFailed,
+    ciInterrupted,
+    ciReruns,
+    ciSeen,
+    ciDispatch,
     reviewBotsRunning: pendingReviewBots.length > 0,
     pendingReviewBots,
     openThreads,
@@ -258,7 +314,18 @@ function restPr(owner, repo, prRef, branch) {
   };
 }
 
-const FAILED_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+// timed_out stays "fail", as `gh pr checks` reports it; summarizePoll reads
+// it as interrupted by its state.
+const FAILED_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "action_required", "startup_failure"]);
+
+/** The `gh pr checks` bucket for a REST check run. */
+function checkBucket(done, conclusion) {
+  if (!done) return "pending";
+  if (conclusion === "cancelled") return "cancel";
+  if (FAILED_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
+  if (conclusion === "skipped" || conclusion === "neutral") return "skipping";
+  return "pass";
+}
 
 /** `gh pr checks` over REST (check runs + commit statuses), for when GraphQL is spent. */
 function restChecks(owner, repo, sha) {
@@ -275,7 +342,7 @@ function restChecks(owner, repo, sha) {
     return {
       name: checkRun.name,
       state: (done ? conclusion : checkRun.status).toUpperCase(),
-      bucket: !done ? "pending" : FAILED_CHECK_CONCLUSIONS.has(conclusion) ? "fail" : conclusion === "skipped" || conclusion === "neutral" ? "skipping" : "pass",
+      bucket: checkBucket(done, conclusion),
       link: checkRun.html_url ?? checkRun.details_url ?? null,
     };
   });
@@ -324,7 +391,8 @@ function parseArgs(argv) {
 
 function formatText(summary) {
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${summary.behindBase ? " (behind base)" : ""}`];
-  lines.push(`ci: ${summary.ciRunning.length} running, ${summary.ciFailed.length} failed${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}`);
+  if (summary.ciDispatch) lines.push(`ci: no CI on this head (base is not ${CI_PR_BASE}); start it: ${summary.ciDispatch}`);
+  lines.push(`ci: ${summary.ciSeen ? "" : "no CI run on this head yet, "}${summary.ciRunning.length} running, ${summary.ciFailed.length} failed, ${summary.ciInterrupted.length} cancelled or timed out${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}${summary.ciInterrupted.map((check) => `\n  STOPPED ${check.name} ${check.link ?? ""}`).join("")}${summary.ciReruns.map((command) => `\n  RERUN ${command}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
   if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
   lines.push(summary.threadsUnavailable ? `open threads: NOT READ (${summary.threadsUnavailable})` : `open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);
@@ -387,7 +455,7 @@ function main() {
   }
   const workflowRuns = JSON.parse(run("gh", [
     "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
-    "-q", "[.workflow_runs[] | {name, status, conclusion, createdAt: .created_at, url: .html_url}]",
+    "-q", "[.workflow_runs[] | {id, name, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
   ]) || "[]");
   const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
   const issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);

@@ -479,10 +479,10 @@ export function parseCiWorkflow(yamlText) {
 
 /**
  * A matrix job whose steps run by `if: matrix.group == '<name>'`
- * (windows-foundation) passes green while it tests nothing when a condition
- * names a group that the matrix does not list, or a listed group has no step.
- * Returns one message for each such problem. Reads the two-space job headers
- * of ci.yml and ignores comment lines.
+ * (`tests` in windows-foundation.yml) passes green while it tests nothing when
+ * a condition names a group that the matrix does not list, or a listed group
+ * has no step. Returns one message for each such problem. Reads the two-space
+ * job headers of one workflow file and ignores comment lines.
  */
 function matrixGroupProblems(yamlText) {
   const lines = yamlText.split(/\r?\n/).filter((line) => !line.trim().startsWith("#"));
@@ -616,8 +616,10 @@ function fixHintFor(violation) {
     return "the condition selects no platform, so this assertion can never run anywhere; delete the gate or fix the condition";
   }
   const platforms = violation.platforms.join(" or ");
-  const label = violation.platforms.includes("win32") ? "windows-latest" : "macos-*";
-  return `add ${violation.file} to a ${label} job in .github/workflows/ci.yml, or annotate the gate with \`// ${violation.platforms.includes("win32") ? "WINDOWS" : "DARWIN"}-GATE: <reason>\` (runs only on: ${platforms})`;
+  const isWin = violation.platforms.includes("win32");
+  const label = isWin ? "windows-latest" : "macos-*";
+  const workflow = isWin ? "windows-foundation.yml" : "ci.yml";
+  return `add ${violation.file} to a ${label} job in .github/workflows/${workflow}, or annotate the gate with \`// ${isWin ? "WINDOWS" : "DARWIN"}-GATE: <reason>\` (runs only on: ${platforms})`;
 }
 
 export function evaluateGates(gates, coverage) {
@@ -741,7 +743,7 @@ export function renderBaseline(violations) {
           " lands these entries cannot be burned down.",
         "uncovered-gate, requires win32":
           "The file is not in any windows-latest job. Fix by adding it to" +
-          " `windows-foundation` in .github/workflows/ci.yml once it is verified green" +
+          " .github/workflows/windows-foundation.yml once it is verified green" +
           " on a native Windows host, or -- for a deliberate exception -- by annotating" +
           " the gate with `// WINDOWS-GATE: <reason>` and dropping the entry here.",
         "vacuous-return":
@@ -808,16 +810,19 @@ async function main(argv) {
   const updateBaseline = argv.includes("--update-baseline");
 
   const { gates, scannedFiles } = await buildRegistry();
-  const workflowPath = path.join(repoRoot, ".github", "workflows", "ci.yml");
-  const workflowText = await fs.readFile(workflowPath, "utf8");
-  const jobs = parseCiWorkflow(workflowText);
+  // ci.yml calls windows-foundation.yml for its Windows jobs; read both.
+  const workflows = await Promise.all(["ci.yml", "windows-foundation.yml"].map(async (name) => ({
+    name,
+    text: await fs.readFile(path.join(repoRoot, ".github", "workflows", name), "utf8"),
+  })));
+  const jobs = workflows.flatMap(({ text }) => parseCiWorkflow(text));
   const coverage = coverageByPlatform(jobs);
 
   // A step that never runs for any group would still count as coverage below.
-  const groupProblems = matrixGroupProblems(workflowText);
+  const groupProblems = workflows.flatMap(({ name, text }) => matrixGroupProblems(text).map((problem) => `${name}: ${problem}`));
   if (groupProblems.length > 0) {
     console.error("Matrix group validation failed:");
-    for (const problem of groupProblems) console.error(`- .github/workflows/ci.yml: ${problem}`);
+    for (const problem of groupProblems) console.error(`- .github/workflows/${problem}`);
     process.exit(1);
   }
 
