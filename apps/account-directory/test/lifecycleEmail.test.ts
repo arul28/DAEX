@@ -373,9 +373,13 @@ describe("lifecycle email guards", () => {
     expect(setUp.text).toContain("https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
     expect(setUp.text).toContain("https://daex.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
     expect(setUp.html).toContain('href="https://app.ade-app.dev/?utm_source=email&amp;utm_medium=lifecycle&amp;utm_campaign=no_computer_day1"');
+    // DAEX Cloud (its brain's machine row is the cloud computer's) gets the browser link; a computer of its own doesn't.
     const chat = byTo(cloud!);
     expect(chat.text).toContain("https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_chat_day1");
-    for (const email of [setUp, chat]) {
+    const desktopChat = byTo(desktopIdle!);
+    expect(desktopChat.subject).toBe(chat.subject);
+    expect(desktopChat.text).not.toContain("utm_campaign=no_chat_day1");
+    for (const email of [setUp, chat, desktopChat]) {
       // The onboarding category's signed unsubscribe link, and the one-click headers.
       expect(email.headers["List-Unsubscribe"]).toMatch(/^<https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=onboarding>$/);
       expect(email.headers["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
