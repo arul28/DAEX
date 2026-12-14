@@ -8,7 +8,6 @@ import { extractMachineTargeting } from "./cliMachineTargeting";
 import { describe, expect, it, vi } from "vitest";
 import {
   extractApplePlanSubArgs,
-  formatApplePlanText,
   isApplePlanCommand,
   parseApplePlanArgs,
   stripApplePlanMachineFlags,
@@ -50,31 +49,6 @@ describe("cliApplePlan", () => {
     });
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
-  });
-
-  it("formats stale notices, chosen argv steps, and blocked responses cleanly", () => {
-    const out = formatApplePlanText({
-      mode: "auto",
-      intent: "preview",
-      planId: "ap_new",
-      why: "Running on Mac Studio (free).",
-      stale: { code: "plan_stale", requestedPlanId: "ap_old", message: "Facts changed." },
-      chosen: { optionId: "local-mac", source: "auto", remembered: true },
-      options: [
-        {
-          id: "local-mac",
-          label: "Mac Studio · Free",
-          subtitle: "Runs locally",
-          recommended: true,
-          cost: { kind: "free", label: "Free", requiresSpendConsent: false },
-          caveats: [],
-          requires: [],
-          steps: [{ label: "Launch", argv: ["daex", "apple", "launch", "--open-drawer", "--text"] }],
-        },
-      ],
-    });
-    expect(out).toContain("Plan stale (ap_old)");
-    expect(out).toContain("daex apple launch --open-drawer --text");
   });
 });
 

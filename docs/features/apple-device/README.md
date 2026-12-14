@@ -170,7 +170,9 @@ is read as that project's folder. `apple plan` and `expo plan` read
 is the app, and the plan runs in the shell's own project (its lane, or the
 project the shell stands in); only a shell outside every project runs it in
 the registered project that holds the folder (never through another lane's
-worktree). A folder that does not exist is refused before any brain is asked.
+worktree). A leading `--project-root` that is a registered project's own root
+(or a project id) still names the project the command runs in. A folder that
+does not exist is refused before any brain is asked.
 A `.ade` folder in an app subfolder that holds no project database (a tool's
 notes) is passed over for the project above it, in both the CLI's root walk
 and the bundled read, but never past a nested repository. An
