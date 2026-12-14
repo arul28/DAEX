@@ -152,6 +152,32 @@ test("routes the loop from every surface, never from CI alone", () => {
       { checks: [{ name: "windows-foundation", state: "FAILURE", bucket: "fail" }] },
       "fix",
     ],
+    ["a new head with no CI run or check yet is never merge-ready", { checks: [], workflowRuns: [] }, "wait"],
+    [
+      "review-bot checks alone are not evidence that CI ran",
+      { checks: [{ name: "CodeRabbit", state: "SUCCESS", bucket: "pass" }] },
+      "wait",
+    ],
+    [
+      "a cancelled CI job is a rerun, not fix work",
+      { checks: [{ name: "test-desktop (2)", state: "CANCELLED", bucket: "cancel" }] },
+      "rerun",
+    ],
+    [
+      "a timed-out CI run is a rerun, not fix work",
+      { workflowRuns: [{ name: "CI", status: "completed", conclusion: "timed_out" }] },
+      "rerun",
+    ],
+    [
+      "a real failure beside a cancelled sibling is fix work",
+      {
+        checks: [
+          { name: "test-desktop (1)", state: "FAILURE", bucket: "fail" },
+          { name: "test-desktop (2)", state: "CANCELLED", bucket: "cancel" },
+        ],
+      },
+      "fix",
+    ],
     ["a base that moved without conflicts needs no rebase", { behindBy: 1 }, "merge"],
     [
       "a branch GitHub reports behind its base still merges",
@@ -178,4 +204,20 @@ test("routes the loop from every surface, never from CI alone", () => {
   for (const [label, overrides, expected] of cases) {
     assert.equal(poll(overrides).next, expected, label);
   }
+});
+
+test("a cancelled or timed-out job is reported apart from failures, with its rerun command", () => {
+  const summary = poll({
+    checks: [
+      { name: "ci-pass", state: "SUCCESS", bucket: "pass" },
+      { name: "windows-foundation (ade-cli)", state: "TIMED_OUT", bucket: "fail", link: "https://github.com/o/r/actions/runs/123/job/456" },
+    ],
+  });
+  assert.equal(summary.next, "rerun");
+  assert.deepEqual(summary.ciFailed, []);
+  assert.deepEqual(summary.ciInterrupted, [{
+    name: "windows-foundation (ade-cli) (timed_out)",
+    link: "https://github.com/o/r/actions/runs/123/job/456",
+    rerun: "gh run rerun 123 --failed",
+  }]);
 });

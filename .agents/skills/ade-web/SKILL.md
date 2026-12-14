@@ -7,14 +7,15 @@ description: >-
   preview the DAEX desktop web renderer, open the DAEX web app, or view DAEX UI in a browser.
 metadata:
   author: DAEX
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # ade-web — Launch the DAEX Desktop Web Renderer
 
-Starts the DAEX desktop renderer as a browser-accessible web app on `http://localhost:5173`,
-seeded with a snapshot of the real DAEX database. Safe to run alongside DAEX Beta or
-any other running DAEX runtime — it does **not** touch sockets or start new runtimes.
+Starts the DAEX desktop renderer as a browser web app on a free local port,
+seeded with a snapshot of the real DAEX database. It is mock-only: `browserMock.ts`
+stubs `window.ade`, so it does **not** touch sockets or start runtimes. It is
+safe beside DAEX Beta, any other DAEX runtime, and other lanes' Vite servers.
 
 ## When to use
 
@@ -28,27 +29,21 @@ any other running DAEX runtime — it does **not** touch sockets or start new ru
 
 The web renderer must run from the **current lane's worktree**, not the main project checkout.
 
-```
+```bash
 WORKTREE_ROOT="$(pwd)"
 ```
 
-If `pwd` is not already inside `.ade/worktrees/<lane>/`, resolve it:
+If `pwd` is not inside `.ade/worktrees/<lane>/`, there is no lane context: ask the
+user which lane. Confirm that `$WORKTREE_ROOT/apps/desktop/package.json` exists.
 
-```
-# If inside a worktree, pwd is already correct.
-# If at the project root, there is no lane context — ask the user which lane.
-```
+### 2. Pick a free port
 
-Confirm the desktop app exists at `$WORKTREE_ROOT/apps/desktop/package.json`.
-
-### 2. Kill any stale Vite on port 5173
+Other lanes run their own Vite servers, often on `5173`. Never kill a process
+that you did not start. Let the OS pick a free port:
 
 ```bash
-lsof -ti :5173 2>/dev/null | xargs kill 2>/dev/null
+PORT="$(node -e 'const s=require("net").createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})')"
 ```
-
-Do **not** kill processes on any other port. Do **not** touch DAEX runtime sockets
-(`/tmp/ade-runtime-dev.sock`, `~/.ade-beta/sock/ade.sock`, etc.).
 
 ### 3. Seed the database snapshot
 
@@ -59,69 +54,71 @@ cd "$WORKTREE_ROOT/apps/desktop" && node ./scripts/export-browser-mock-ade-snaps
 ```
 
 This reads `.ade/ade.db` from the primary project root (auto-detected even from worktrees)
-and writes `src/renderer/browser-mock-ade-snapshot.generated.json`.
+and writes the git-ignored `src/renderer/browser-mock-ade-snapshot.generated.json`.
 
-If this fails with "No database", the user hasn't opened the project in DAEX desktop yet.
-The renderer will still work with built-in demo data.
+If this fails with "No database", the user has not opened the project in DAEX desktop yet.
+The renderer still works with built-in demo data.
 
-### 4. Start the Vite dev server
+For a screenshot that people outside the team see, use made-up data instead:
+run `node ./scripts/demo/build-demo-snapshot.mjs` here, and skip this export.
+
+### 4. Start Vite and keep its PID
+
+Start Vite itself (not `npm run dev:vite`: that script fixes port 5173, and its
+pre-hook replaces a demo snapshot with real data):
 
 ```bash
-cd "$WORKTREE_ROOT/apps/desktop" && npm run dev:vite
+cd "$WORKTREE_ROOT/apps/desktop" && mkdir -p "$WORKTREE_ROOT/.ade/cache"
+node node_modules/vite/bin/vite.js --port "$PORT" --strictPort > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" 2>&1 &
+VITE_PID=$!
 ```
 
-This runs `vite --port 5173 --strictPort`. The `predev:vite` hook re-exports the
-snapshot automatically, so step 3 is optional if you go straight here.
-
-Wait for the `VITE ready` message confirming it's listening.
+Wait for `ready` in the log, then open `http://localhost:$PORT/work`. Mock
+switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`).
 
 ### 5. Open in the DAEX browser (optional)
 
-If the user wants it in DAEX's built-in browser:
-
 ```bash
-daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:5173/work
+daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:$PORT/work
 ```
 
 Or navigate an existing tab:
 
 ```bash
-daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:5173/work
+daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:$PORT/work
 ```
 
-Use `--socket` to communicate with the running DAEX instance. This does **not** start a
-new runtime or interfere with the existing socket.
+`--socket` talks to the running DAEX instance. It does **not** start a runtime.
 
 ## Important constraints
 
-- **Never start a runtime or bridge.** Do not run `dev:vite:live`, `dev:browser-bridge`,
-  or `ensureRuntime`. These may detect version mismatches and restart the user's running
-  DAEX Beta or dev runtime.
-- **Never start or manage the DAEX socket directly.** The Vite-only preview uses
-  `browserMock.ts` to stub `window.ade` — it does not need a runtime connection.
-  The `--socket` flag on `daex actions run` above is fine; it connects to the
-  running desktop instance rather than managing the socket itself.
+- **Mock-only.** Never run `dev:vite:live`, `dev:browser-bridge`, or `ensureRuntime`.
+  They can detect a version mismatch and restart the user's DAEX Beta or dev runtime.
+- **Never start or manage the DAEX socket directly** (`/tmp/ade-runtime-dev.sock`,
+  `~/.ade-beta/sock/ade.sock`, etc.).
+- **Never kill by port.** `lsof -ti :<port> | xargs kill` kills other lanes' servers.
+  Kill only `$VITE_PID`, the process that this session started.
 - **Always run from the worktree.** All `cd` commands, file reads, and file edits must
   target paths under `$WORKTREE_ROOT`, never the main project checkout. When `grep` or
   `find` returns absolute paths rooted at the main checkout, translate them to the
   worktree before editing.
-- **Port 5173 only.** Do not change the port. The desktop app's Vite config uses
-  `--strictPort` so it will error if the port is taken rather than silently picking another.
 
 ## Cleanup
 
-When done, kill the Vite server:
+When done, stop only the server that you started:
 
 ```bash
-lsof -ti :5173 2>/dev/null | xargs kill 2>/dev/null
+kill "$VITE_PID"
 ```
+
+If you used the demo snapshot, delete `src/renderer/browser-mock-ade-snapshot.generated.json`.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---------|-----|
-| `Port 5173 is already in use` | Kill the stale process: `lsof -ti :5173 \| xargs kill` |
+| `Port <n> is already in use` | Another process took the port. Pick a new free port (step 2) and start again. Do not kill the other process. |
 | `No database at ...` | Run `export-browser-mock-ade-snapshot.mjs` with `ADE_PROJECT_ROOT=/path/to/ADE` pointing at the main checkout |
-| `ERR_CONNECTION_REFUSED` in DAEX browser | Vite died — restart with `npm run dev:vite` from the worktree |
+| `ERR_CONNECTION_REFUSED` in DAEX browser | Vite stopped. Read the log, then start it again (step 4) |
 | Mock data instead of real data | Re-run the export script, then restart Vite or hard-refresh the browser |
-| `proxy error: /health ECONNREFUSED 127.0.0.1:18765` | Expected — this is the browser bridge port. Vite-only mode doesn't use it. Ignore. |
+| `proxy error: /health ECONNREFUSED 127.0.0.1:18765` | Expected. That is the browser bridge port, which the mock-only preview does not use. Ignore it. |

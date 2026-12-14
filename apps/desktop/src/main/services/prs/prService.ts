@@ -1534,11 +1534,36 @@ function normalizePrDetail(detail: PrDetail | null): PrDetail | null {
 
 export const DIRTY_WORKTREE_PREFIX = "DIRTY_WORKTREE:";
 
-function formatDirtyWorktreeError(lanes: LaneSummary[]): Error {
+/**
+ * `untrackedOnly` lists the lane's untracked files when they are its only
+ * changes, which is most often a PR body file written into the worktree.
+ */
+function formatDirtyWorktreeError(lanes: LaneSummary[], untrackedOnly: string[] | null = null): Error {
   const names = lanes.map((lane) => lane.name).join(", ");
+  if (untrackedOnly?.length) {
+    const shown = untrackedOnly.slice(0, 5).join(", ");
+    const more = untrackedOnly.length > 5 ? ` (+${untrackedOnly.length - 5} more)` : "";
+    return new Error(
+      `${DIRTY_WORKTREE_PREFIX} Untracked files in ${names}: ${shown}${more}. Commit or delete them, or explicitly continue anyway. Write a PR body file to .ade/cache/ or the OS temp folder, not the worktree.`
+    );
+  }
   return new Error(
     `${DIRTY_WORKTREE_PREFIX} Uncommitted changes detected in ${names}. Commit, stash, or discard them before creating the PR, or explicitly continue anyway.`
   );
+}
+
+/** The worktree's untracked paths when nothing tracked changed; else (or when git fails) null. */
+async function untrackedOnlyPaths(worktreePath: string): Promise<string[] | null> {
+  if (!worktreePath) return null;
+  try {
+    const result = await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: worktreePath, timeoutMs: 8_000 });
+    if (result.exitCode !== 0 || result.stdoutTruncated) return null;
+    const entries = result.stdout.split("\0").filter(Boolean);
+    if (!entries.length || entries.some((entry) => !entry.startsWith("?? "))) return null;
+    return entries.map((entry) => entry.slice(3));
+  } catch {
+    return null;
+  }
 }
 
 function toJobStatus(raw: unknown): "queued" | "in_progress" | "completed" {
@@ -2819,11 +2844,96 @@ export function createPrService({
     threadId: string,
   ): Promise<{ repo: GitHubRepoRef; prNumber: number }> => {
     const target = resolvePrTarget(prId);
-    const threads = await fetchReviewThreads(target.repo, target.prNumber);
-    if (!threads.some((t) => t.id === threadId)) {
+    // One node, not the PR's whole thread list: that read (every thread, its
+    // comments and reactions) before each reply or resolve spent the GraphQL
+    // quota of a reply-and-resolve pass over a PR's threads.
+    const data = await graphqlRequest<{
+      node?: { pullRequest?: { number?: unknown; repository?: { name?: unknown; owner?: { login?: unknown } | null } | null } | null } | null;
+    }>(
+      `
+        query AdeReviewThreadOwner($threadId: ID!) {
+          node(id: $threadId) {
+            ... on PullRequestReviewThread {
+              pullRequest { number repository { name owner { login } } }
+            }
+          }
+        }
+      `,
+      { threadId },
+      { repo: target.repo },
+    ).catch((error: unknown) => {
+      // A malformed or unknown node id is "not this PR's thread", not a GitHub failure.
+      if (error instanceof Error && /could not resolve to a node|not a valid node id/i.test(error.message)) return { node: null };
+      throw error;
+    });
+    const owner = data.node?.pullRequest;
+    const belongs = owner != null
+      && Number(owner.number) === target.prNumber
+      && asString(owner.repository?.owner?.login).toLowerCase() === target.repo.owner.toLowerCase()
+      && asString(owner.repository?.name).toLowerCase() === target.repo.name.toLowerCase();
+    if (!belongs) {
       throw new Error(`Thread ${threadId} does not belong to PR ${prId}`);
     }
     return target;
+  };
+
+  /**
+   * Replies in a review thread. The reply carries its REST `databaseId` as
+   * `githubId`, because the comment edit endpoint takes only that number.
+   */
+  const postReviewThreadReply = async (args: { prId: string; threadId: string; body: string }): Promise<PrReviewThreadComment> => {
+    const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
+    const data = await graphqlRequest<{
+      addPullRequestReviewThreadReply?: {
+        comment?: {
+          id?: unknown;
+          databaseId?: unknown;
+          body?: unknown;
+          url?: unknown;
+          createdAt?: unknown;
+          updatedAt?: unknown;
+          author?: { login?: unknown; avatarUrl?: unknown } | null;
+        } | null;
+      } | null;
+    }>(
+      `
+        mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
+          addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+            comment {
+              id
+              databaseId
+              body
+              url
+              createdAt
+              updatedAt
+              author { login avatarUrl }
+            }
+          }
+        }
+      `,
+      { threadId: args.threadId, body: args.body },
+      { repo },
+    );
+    const comment = data.addPullRequestReviewThreadReply?.comment;
+    if (!comment) {
+      throw new Error("GitHub did not return the review-thread reply.");
+    }
+    forgetActivityInputsForPr(args.prId);
+    readCache.forgetRepo(repo);
+    // ADE posted it for an agent: a PR watch must not wake that agent with
+    // its own reply.
+    recordAdeCommentForPr(args.prId, asString(comment.id));
+    const databaseId = Number(comment.databaseId);
+    return {
+      id: asString(comment.id) || String(randomUUID()),
+      author: asString(comment.author?.login) || "unknown",
+      authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
+      body: asString(comment.body) || null,
+      url: asString(comment.url) || null,
+      createdAt: asString(comment.createdAt) || null,
+      updatedAt: asString(comment.updatedAt) || null,
+      githubId: Number.isSafeInteger(databaseId) && databaseId > 0 ? databaseId : null,
+    };
   };
 
   const getRowForLane = (laneId: string): PullRequestRow | null => {
@@ -3629,19 +3739,6 @@ export function createPrService({
       ]
     );
     return summary.id;
-  };
-
-  const assertDirtyWorktreesAllowed = (args: {
-    lanes: LaneSummary[];
-    laneIds: string[];
-    allowDirtyWorktree?: boolean;
-  }): void => {
-    if (args.allowDirtyWorktree) return;
-    const selectedLaneIds = new Set(args.laneIds);
-    const dirtyLanes = args.lanes.filter((lane) => selectedLaneIds.has(lane.id) && Boolean(lane.status.dirty));
-    if (dirtyLanes.length > 0) {
-      throw formatDirtyWorktreeError(dirtyLanes);
-    }
   };
 
   const rawPullHeadBranch = (rawPr: any): string => normalizeBranchName(asString(rawPr?.head?.ref));
@@ -9069,11 +9166,9 @@ export function createPrService({
       const targetWithStatus = typeof laneService.getSummary === "function"
         ? (await laneService.getSummary(recorded.id, { includeStatus: true })) ?? recorded
         : recorded;
-      assertDirtyWorktreesAllowed({
-        lanes: [targetWithStatus],
-        laneIds: [recorded.id],
-        allowDirtyWorktree: args.allowDirtyWorktree
-      });
+      if (targetWithStatus.status?.dirty) {
+        throw formatDirtyWorktreeError([targetWithStatus], await untrackedOnlyPaths(targetWithStatus.worktreePath));
+      }
     }
 
     // The lane's compare base: its open PR's base, else the default branch.
@@ -13456,64 +13551,7 @@ export function createPrService({
     },
 
     async replyToReviewThread(args: ReplyToPrReviewThreadArgs): Promise<PrReviewThreadComment> {
-      const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
-      const data = await graphqlRequest<{
-        addPullRequestReviewThreadReply?: {
-          comment?: {
-            id?: unknown;
-            body?: unknown;
-            url?: unknown;
-            createdAt?: unknown;
-            updatedAt?: unknown;
-            author?: {
-              login?: unknown;
-              avatarUrl?: unknown;
-            } | null;
-          } | null;
-        } | null;
-      }>(
-        `
-          mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
-            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
-              comment {
-                id
-                body
-                url
-                createdAt
-                updatedAt
-                author {
-                  login
-                  avatarUrl
-                }
-              }
-            }
-          }
-        `,
-        {
-          threadId: args.threadId,
-          body: args.body,
-        },
-        { repo },
-      );
-
-      const comment = data.addPullRequestReviewThreadReply?.comment;
-      if (!comment) {
-        throw new Error("GitHub did not return the review-thread reply.");
-      }
-      forgetActivityInputsForPr(args.prId);
-      readCache.forgetRepo(repo);
-      // ADE posted it for an agent: a PR watch must not wake that agent with
-      // its own reply.
-      recordAdeCommentForPr(args.prId, asString(comment.id));
-      return {
-        id: asString(comment.id) || String(randomUUID()),
-        author: asString(comment.author?.login) || "unknown",
-        authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
-        body: asString(comment.body) || null,
-        url: asString(comment.url) || null,
-        createdAt: asString(comment.createdAt) || null,
-        updatedAt: asString(comment.updatedAt) || null,
-      };
+      return await postReviewThreadReply(args);
     },
 
     async resolveReviewThread(args: ResolvePrReviewThreadArgs): Promise<void> {
@@ -13538,54 +13576,7 @@ export function createPrService({
     },
 
     async postReviewComment(args: PostPrReviewCommentArgs): Promise<PrReviewThreadComment> {
-      const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
-      const data = await graphqlRequest<{
-        addPullRequestReviewThreadReply?: {
-          comment?: {
-            id?: unknown;
-            body?: unknown;
-            url?: unknown;
-            createdAt?: unknown;
-            updatedAt?: unknown;
-            author?: { login?: unknown; avatarUrl?: unknown } | null;
-          } | null;
-        } | null;
-      }>(
-        `
-          mutation AdePostReviewComment($threadId: ID!, $body: String!) {
-            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
-              comment {
-                id
-                body
-                url
-                createdAt
-                updatedAt
-                author { login avatarUrl }
-              }
-            }
-          }
-        `,
-        { threadId: args.threadId, body: args.body },
-        { repo },
-      );
-      const comment = data.addPullRequestReviewThreadReply?.comment;
-      if (!comment) {
-        throw new Error("GitHub did not return the review-thread reply.");
-      }
-      forgetActivityInputsForPr(args.prId);
-      readCache.forgetRepo(repo);
-      // ADE posted it for an agent: a PR watch must not wake that agent with
-      // its own reply.
-      recordAdeCommentForPr(args.prId, asString(comment.id));
-      return {
-        id: asString(comment.id) || String(randomUUID()),
-        author: asString(comment.author?.login) || "unknown",
-        authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
-        body: asString(comment.body) || null,
-        url: asString(comment.url) || null,
-        createdAt: asString(comment.createdAt) || null,
-        updatedAt: asString(comment.updatedAt) || null,
-      };
+      return await postReviewThreadReply(args);
     },
 
     async setReviewThreadResolved(args: SetPrReviewThreadResolvedArgs): Promise<SetPrReviewThreadResolvedResult> {

@@ -810,7 +810,10 @@ thread whatever its age, findings that bots put in a review body instead of a
 thread (CodeRabbit's "Outside diff range comments"), new comments since the
 last push, bot notices (a bot that could not run, or has no reviews left this
 hour), base movement, and held local commits. Its `next` field is the Phase 2
-route: `wait`, `fix`, `rebase`, `resolve-threads`, `merge`, `merged`.
+route: `wait`, `fix`, `rerun`, `rebase`, `resolve-threads`, `merge`, `merged`.
+A head with no CI run or check yet is `wait`, never `merge`. A cancelled or
+timed-out job goes to `ciInterrupted` with its `gh run rerun` command, not to
+`ciFailed`.
 
 Do not hand-write a poll, and do not act on part of one. A poll that read CI
 and a time-filtered comment list is how this loop missed a CodeRabbit review
@@ -1178,11 +1181,12 @@ before merging. If the gate is non-empty or unavailable, exit
 and disclose deferred findings afterwards.
 
 For a Windows-relevant diff, the bound head must have a terminal-green native
-`windows-foundation` checks (one per matrix group, `windows-foundation (<group>)`). That job runs on a pull request only with the
-`windows` label: add it (`gh pr edit <n> --add-label windows`) when you open
-the PR, so the first push runs it. Added later, it takes effect on the next
-push; a re-run replays the old event and its old labels, so push (an empty
-commit works). Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
+`windows-foundation` checks (one per matrix group, `windows-foundation / tests (<group>)`). That job runs on a pull request only with the
+`windows` label: add it (`daex prs create --label windows`, or
+`gh pr edit <n> --add-label windows`). Adding the label starts the same matrix
+at once through `windows-label.yml` (checks `windows-label / tests (<group>)`).
+That run is outside `ci-pass`, so read it in the poll; the next push runs the
+matrix under `ci-pass`. Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
 changes packaging, native bundle contents, or release-contract inputs. Record
 Computer Use evidence by capability: native screenshot/video/OS GUI control
 may be explicitly unavailable on Windows while App Control and proof-file

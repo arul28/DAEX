@@ -710,22 +710,15 @@ describe("prService repository-scoped GraphQL mutations", () => {
       apiRequest: vi.fn(async (args: { path: string; body?: unknown }) => {
         if (args.path !== "/graphql") throw new Error(`Unexpected GitHub API path: ${args.path}`);
         const query = String((args.body as { query?: unknown } | undefined)?.query ?? "");
-        if (query.includes("query AdePullRequestReviewThreads")) {
+        if (query.includes("query AdeReviewThreadOwner")) {
+          const threadId = (args.body as { variables?: { threadId?: string } }).variables?.threadId;
+          // thread-2 sits on another PR of the same repository.
+          const number = threadId === "thread-1" ? row.github_pr_number : threadId === "thread-2" ? 4242 : null;
           return {
             data: {
               data: {
-                repository: {
-                  pullRequest: {
-                    reviewThreads: {
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                      nodes: [{
-                        id: "thread-1",
-                        isResolved: false,
-                        isOutdated: false,
-                        comments: { nodes: [] },
-                      }],
-                    },
-                  },
+                node: number == null ? null : {
+                  pullRequest: { number, repository: { name: REPO.name, owner: { login: REPO.owner } } },
                 },
               },
             },
@@ -736,7 +729,7 @@ describe("prService repository-scoped GraphQL mutations", () => {
             data: {
               data: {
                 addPullRequestReviewThreadReply: {
-                  comment: { id: "comment-1", body: "reply", author: { login: "octocat" } },
+                  comment: { id: "PRRC_comment-1", databaseId: 777, body: "reply", author: { login: "octocat" } },
                 },
               },
             },
@@ -760,8 +753,15 @@ describe("prService repository-scoped GraphQL mutations", () => {
     const { service } = buildService({ db, githubService });
     const syntheticPrId = `gh:${REPO.owner}/${REPO.name}#${row.github_pr_number}`;
 
-    await service.replyToReviewThread({ prId: syntheticPrId, threadId: "thread-1", body: "reply" });
+    // The reply carries the REST id that the comment edit endpoint takes.
+    const reply = await service.replyToReviewThread({ prId: syntheticPrId, threadId: "thread-1", body: "reply" });
+    expect(reply).toEqual(expect.objectContaining({ id: "PRRC_comment-1", githubId: 777 }));
     await service.resolveReviewThread({ prId: syntheticPrId, threadId: "thread-1" });
+    // A thread of another PR, or no thread at all, is refused before any write.
+    await expect(service.replyToReviewThread({ prId: row.id, threadId: "thread-2", body: "reply" }))
+      .rejects.toThrow("does not belong");
+    await expect(service.resolveReviewThread({ prId: row.id, threadId: "missing" }))
+      .rejects.toThrow("does not belong");
     await service.postReviewComment({ prId: row.id, threadId: "thread-1", body: "reply" });
     await service.setReviewThreadResolved({ prId: row.id, threadId: "thread-1", resolved: true });
     await service.reactToComment({ prId: row.id, commentId: "comment-1", content: "+1" });
@@ -5070,6 +5070,33 @@ describe("prService.updateComment", () => {
     expect(githubService.apiRequest).not.toHaveBeenCalledWith(
       expect.objectContaining({ method: "PATCH" }),
     );
+  });
+
+  it("edits a review-thread reply by the GraphQL node id the reply returned", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db, [makePrRow()]);
+    const githubService = makeGithubService({
+      getStatus: vi.fn(async () => makeGithubStatus({ userLogin: "octocat" })),
+      apiRequest: vi.fn(async (request: { method?: string; path: string }) => {
+        if (request.path === "/graphql") {
+          return { data: { data: { node: { __typename: "PullRequestReviewComment", databaseId: 777 } } } };
+        }
+        return {
+          data: {
+            id: 777,
+            pull_request_url: "https://api.github.com/repos/test-owner/test-repo/pulls/90",
+            user: { login: "octocat" },
+          },
+        };
+      }),
+    });
+    const { service } = buildService({ db, githubService });
+
+    await service.updateComment({ prId: "pr-row-1", commentId: "PRRC_kwDOabc", body: "Edited body" });
+    expect(githubService.apiRequest).toHaveBeenCalledWith(expect.objectContaining({
+      method: "PATCH",
+      path: "/repos/test-owner/test-repo/pulls/comments/777",
+    }));
   });
 
   it("rejects a comment authored by another GitHub account", async () => {

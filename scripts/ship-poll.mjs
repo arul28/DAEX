@@ -24,7 +24,16 @@ const REVIEW_BOT_CHECK = /coderabbit|greptile|devin|bugbot|codex|copilot/i;
 /** A bot comment that says the bot did not review, or will not review the next push. */
 const BOT_NOTICE = /couldn['’]?t run|usage limit|rate[- ]limit|0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
 const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]);
-const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "timed_out", "cancelled", "action_required"]);
+const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "action_required"]);
+/** A run or job that stopped before it could pass or fail: rerun it, do not fix code for it. */
+const INTERRUPTED_CONCLUSIONS = new Set(["cancelled", "timed_out"]);
+const INTERRUPTED_CHECK_STATE = /^(CANCELLED|TIMED_OUT)$/i;
+
+/** The `gh run rerun` command for a run or job URL, or null. */
+function rerunCommand(link) {
+  const runId = /\/actions\/runs\/(\d+)/.exec(String(link ?? ""))?.[1];
+  return runId ? `gh run rerun ${runId} --failed` : null;
+}
 
 /**
  * Findings a bot wrote in its review body because they sit outside the diff.
@@ -90,7 +99,8 @@ export function summarizePoll({
   const ciChecks = checks.filter((check) => !REVIEW_BOT_CHECK.test(check.name));
   const botChecks = checks.filter((check) => REVIEW_BOT_CHECK.test(check.name));
   const pending = (check) => PENDING_CHECK_STATES.has(String(check.state).toUpperCase()) || check.bucket === "pending";
-  const failed = (check) => check.bucket === "fail" || /^(FAILURE|ERROR|TIMED_OUT|CANCELLED|ACTION_REQUIRED)$/i.test(check.state);
+  const interrupted = (check) => check.bucket === "cancel" || INTERRUPTED_CHECK_STATE.test(check.state);
+  const failed = (check) => !interrupted(check) && (check.bucket === "fail" || /^(FAILURE|ERROR|ACTION_REQUIRED)$/i.test(check.state));
   // A run GitHub queued has no checks until a runner takes its first job, and
   // one that fails at startup never makes any: `gh pr checks` alone would read
   // both as "CI done". The newest run of each workflow counts; a rerun replaces
@@ -107,6 +117,16 @@ export function summarizePoll({
     ...latestRuns.filter((run) => run.status === "completed" && FAILED_RUN_CONCLUSIONS.has(run.conclusion))
       .map((run) => ({ name: `${run.name} (${run.conclusion})`, link: run.url ?? null })),
   ];
+  // Cancelled or timed out is not a code failure: rerun it. A run that times
+  // out again on the rerun is a hang to fix.
+  const ciInterrupted = [
+    ...ciChecks.filter(interrupted).map((check) => ({ name: `${check.name} (${String(check.state).toLowerCase()})`, link: check.link ?? null })),
+    ...latestRuns.filter((run) => run.status === "completed" && INTERRUPTED_CONCLUSIONS.has(run.conclusion))
+      .map((run) => ({ name: `${run.name} (${run.conclusion})`, link: run.url ?? null })),
+  ].map((entry) => ({ ...entry, rerun: rerunCommand(entry.link) }));
+  // Positive evidence that CI ran on this head. A head pushed seconds ago has
+  // no runs or checks yet, and an empty list must never read as "CI passed".
+  const ciSeen = ciChecks.length > 0 || latestRuns.length > 0;
   const pendingReviewBots = botChecks.filter(pending).map((check) => check.name);
 
   const openThreads = threads
@@ -174,7 +194,7 @@ export function summarizePoll({
   const unaddressedThreads = openThreads.filter((thread) => !thread.addressed);
   const fixWork = ciFailed.length > 0 || unaddressedThreads.length > 0 || reviewFindings.length > 0
     || newComments.length > 0 || localAhead;
-  const waiting = ciRunning.length > 0 || pendingReviewBots.length > 0;
+  const waiting = ciRunning.length > 0 || pendingReviewBots.length > 0 || !ciSeen;
 
   let next;
   if (merged) next = "merged";
@@ -182,6 +202,7 @@ export function summarizePoll({
   else if (conflicting) next = "rebase";
   else if (waiting) next = "wait";
   else if (fixWork) next = "fix";
+  else if (ciInterrupted.length > 0) next = "rerun";
   else if (openThreads.length > 0) next = "resolve-threads";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
@@ -197,6 +218,8 @@ export function summarizePoll({
     conflicting,
     ciRunning,
     ciFailed,
+    ciInterrupted,
+    ciSeen,
     reviewBotsRunning: pendingReviewBots.length > 0,
     pendingReviewBots,
     openThreads,
@@ -275,7 +298,7 @@ function restChecks(owner, repo, sha) {
     return {
       name: checkRun.name,
       state: (done ? conclusion : checkRun.status).toUpperCase(),
-      bucket: !done ? "pending" : FAILED_CHECK_CONCLUSIONS.has(conclusion) ? "fail" : conclusion === "skipped" || conclusion === "neutral" ? "skipping" : "pass",
+      bucket: !done ? "pending" : conclusion === "cancelled" ? "cancel" : FAILED_CHECK_CONCLUSIONS.has(conclusion) ? "fail" : conclusion === "skipped" || conclusion === "neutral" ? "skipping" : "pass",
       link: checkRun.html_url ?? checkRun.details_url ?? null,
     };
   });
@@ -324,7 +347,7 @@ function parseArgs(argv) {
 
 function formatText(summary) {
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${summary.behindBase ? " (behind base)" : ""}`];
-  lines.push(`ci: ${summary.ciRunning.length} running, ${summary.ciFailed.length} failed${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}`);
+  lines.push(`ci: ${summary.ciSeen ? "" : "no runs or checks on this head yet, "}${summary.ciRunning.length} running, ${summary.ciFailed.length} failed, ${summary.ciInterrupted.length} cancelled or timed out${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}${summary.ciInterrupted.map((check) => `\n  RERUN ${check.name} ${check.rerun ?? check.link ?? ""}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
   if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
   lines.push(summary.threadsUnavailable ? `open threads: NOT READ (${summary.threadsUnavailable})` : `open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);

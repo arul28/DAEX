@@ -260,6 +260,11 @@ PR #1469 nearly merged over a CodeRabbit finding and seven unanswered threads.
   `reviewFindings`, `newComments`. Record each handled thread or comment id in
   `addressedCommentIds` and each review-body finding key in
   `addressedReviewFindings`.
+- `next: rerun` — a CI job was cancelled or timed out, and nothing else
+  needs a fix. Run each `ciInterrupted[].rerun` command, then poll again. If
+  the same job times out again, treat it as a failure.
+- `next: wait` also covers a new head with no CI run or check yet
+  (`ciSeen: false`). Never merge without CI evidence on the current head.
 - `next: resolve-threads` — the code is fixed but the thread is unanswered.
   Reply with the fix commit (and the test that pins it, if one exists), or
   the reason it is rejected, then resolve the thread.
