@@ -7294,3 +7294,53 @@ button, [role="button"] {
     animation: none;
   }
 }
+
+/* Quiet "Updated to vX · What's new" pill (AutoUpdateControl). A static emerald
+   edge and a soft glow. On mount, one sheen crosses it once; transform only, no
+   loop, no blur. */
+.ade-update-pill {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  border-color: color-mix(in srgb, #34d399 55%, transparent);
+  background: color-mix(in srgb, #34d399 7%, var(--color-card));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, #34d399 12%, transparent),
+    0 0 12px -2px color-mix(in srgb, #34d399 35%, transparent);
+}
+.ade-update-pill:hover {
+  border-color: color-mix(in srgb, #34d399 75%, transparent);
+  background: color-mix(in srgb, #34d399 11%, var(--color-card));
+}
+.ade-update-pill > button:focus-visible {
+  outline: 2px solid color-mix(in srgb, #34d399 80%, transparent);
+  outline-offset: -2px;
+}
+.ade-update-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, #34d399 22%, transparent) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: ade-update-pill-sheen 900ms cubic-bezier(0.22, 1, 0.36, 1) 300ms 1 both;
+}
+@keyframes ade-update-pill-sheen {
+  to { transform: translateX(100%); }
+}
+[data-theme="light"] .ade-update-pill {
+  border-color: color-mix(in srgb, #059669 50%, transparent);
+  background: color-mix(in srgb, #10b981 6%, var(--color-card));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, #059669 8%, transparent),
+    0 1px 8px -2px color-mix(in srgb, #059669 28%, transparent);
+}
+[data-theme="light"] .ade-update-pill:hover {
+  border-color: color-mix(in srgb, #059669 70%, transparent);
+  background: color-mix(in srgb, #10b981 10%, var(--color-card));
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-update-pill::after { animation: none; opacity: 0; }
+}
+html[data-motion="reduced"] .ade-update-pill::after { animation: none; opacity: 0; }

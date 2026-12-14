@@ -481,8 +481,8 @@ export function AutoUpdateControl() {
       {showQuietAutomaticInstalledPill && installedVersion ? (
         <div
           className={cn(
-            "ade-shell-control shrink-0 inline-flex items-center rounded-md",
-            "border border-border/60 bg-card/90 text-[11px] font-medium text-muted-fg",
+            "ade-shell-control ade-update-pill shrink-0 inline-flex items-center rounded-md",
+            "border text-[11px] font-medium text-muted-fg",
             "transition-colors duration-150",
           )}
           style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
