@@ -118,6 +118,7 @@ import { latestScenePreviewOutput, ScenePreviewThumb } from "./ScenePreviewThumb
 import { SCENE_FENCE_LANGUAGE } from "../../../shared/chatScene";
 import { userMessageStartsTurn } from "../../../shared/chatTranscript";
 import { MarkdownBlock } from "./chatMarkdownBlock";
+import { ChatRenderBoundary, ChatRowRenderFallback, chatEventPlainText } from "./ChatRenderBoundary";
 import {
   extractTypedUserPreviewText,
   formatChatOutputContextBlock,
@@ -6096,7 +6097,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   onForkFromTurn?: (request: { turnId: string; timestamp: string }) => void;
 };
 
-const EventRow = React.memo(function EventRow({
+function EventRowContent({
   envelope,
   showTurnDivider,
   turnDividerLabel,
@@ -6372,6 +6373,24 @@ const EventRow = React.memo(function EventRow({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * A row that throws while drawing shows its text instead (#3376): one bad
+ * message must not take down the chat, or, through the page boundary, Work.
+ * Not memoized twice: this memo gates the row, the content renders with it.
+ */
+const EventRow = React.memo(function EventRow(props: EventRowProps) {
+  const { envelope } = props;
+  return (
+    <ChatRenderBoundary
+      surface="row"
+      resetKey={envelope}
+      fallback={() => <ChatRowRenderFallback rowKey={envelope.key} text={chatEventPlainText(envelope.event)} />}
+    >
+      <EventRowContent {...props} />
+    </ChatRenderBoundary>
   );
 });
 

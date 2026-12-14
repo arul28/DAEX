@@ -140,7 +140,7 @@ function candidatePathForWorkspaces(
   candidate: WorkspacePathLocation,
   workspaces: readonly Pick<FilesWorkspace, "rootPath">[],
 ): string {
-  const root = workspaces[0]?.rootPath ?? "";
+  const root = typeof workspaces[0]?.rootPath === "string" ? workspaces[0].rootPath : "";
   if (!candidate.originalPath || !root.startsWith("/") || isWindowsAbsolutePath(root)) return normalizePath(candidate.path);
   return normalizePath(candidate.originalPath.replaceAll("\\", BACKSLASH_PLACEHOLDER)).replaceAll(BACKSLASH_PLACEHOLDER, "\\");
 }
@@ -230,6 +230,9 @@ export function inlineCodeWorkspacePath(value: string): WorkspacePathLocation | 
 
 function inlineCodePathIsClear(path: string): boolean {
   const segments = path.split("/").filter(Boolean);
+  // A bare drive (`C:` parses to `C:/`, then `/`) names no file. Without this
+  // the `last` read below threw and took the whole chat down with it.
+  if (segments.length === 0) return false;
   if (path.startsWith("/") ? KNOWN_ABSOLUTE_ROOT.test(path) : segments.length < 2) return true;
   const last = segments[segments.length - 1]!;
   return /\.[A-Za-z0-9]{1,10}$/.test(last)
@@ -297,6 +300,9 @@ export function resolveFilesNavigationTarget<W extends Pick<FilesWorkspace, "roo
   const normalizedCandidate = candidatePathForWorkspaces(candidate, args.workspaces);
   if (normalizedCandidate.startsWith("/") || isWindowsAbsolutePath(normalizedCandidate)) {
     const matches = args.workspaces
+      // A root missing from the reply (an older machine's brain) matches
+      // nothing; it must not throw while a reply is drawn.
+      .filter((workspace) => typeof workspace.rootPath === "string")
       .map((workspace) => ({
         workspace,
         rootPath: normalizePath(workspace.rootPath),
@@ -498,7 +504,9 @@ async function loadFilesWorkspaces(
   let pending = inflightFilesWorkspaces.get(key);
   if (!pending) {
     pending = withChatPin(pin, (chatPin) => listWorkspaces({}, chatPin))
-      .then((next) => {
+      .then((reply) => {
+        // Every reader below takes `rootPath` as a string; drop a row without one.
+        const next = Array.isArray(reply) ? reply.filter((workspace) => typeof workspace?.rootPath === "string") : [];
         cachedFilesWorkspaces.set(key, next);
         return next;
       })

@@ -2,6 +2,7 @@ import React, { useMemo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { HighlightedCode } from "./CodeHighlighter";
 import { MarkdownTableFrame } from "./MarkdownTable";
+import { ChatRenderBoundary, PlainMarkdownFallback } from "./ChatRenderBoundary";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -394,15 +395,17 @@ export const ChatMarkdown = React.memo(function ChatMarkdown({ children, tone = 
   );
   const processed = useMemo(() => keepWindowsPathBackslashes(children), [children]);
   return (
-    <ReactMarkdown
-      remarkPlugins={CHAT_MARKDOWN_REMARK_PLUGINS}
-      rehypePlugins={CHAT_MARKDOWN_REHYPE_PLUGINS}
-      // Keep `file:` and Windows drive hrefs intact — the default transform
-      // drops them, which would hide exactly the paths we want to linkify.
-      urlTransform={chatMarkdownUrlTransform}
-      components={components}
-    >
-      {processed}
-    </ReactMarkdown>
+    <ChatRenderBoundary surface="markdown" resetKey={children} fallback={() => <PlainMarkdownFallback markdown={children} />}>
+      <ReactMarkdown
+        remarkPlugins={CHAT_MARKDOWN_REMARK_PLUGINS}
+        rehypePlugins={CHAT_MARKDOWN_REHYPE_PLUGINS}
+        // Keep `file:` and Windows drive hrefs intact — the default transform
+        // drops them, which would hide exactly the paths we want to linkify.
+        urlTransform={chatMarkdownUrlTransform}
+        components={components}
+      >
+        {processed}
+      </ReactMarkdown>
+    </ChatRenderBoundary>
   );
 });
