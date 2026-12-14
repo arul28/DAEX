@@ -44,6 +44,7 @@ async function composioFetch(
     body?: unknown;
     headers?: Record<string, string>;
     timeoutMs?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<Response> {
   const key = composioApiKey(env);
@@ -60,7 +61,7 @@ async function composioFetch(
         ...(init.headers ?? {}),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: controller.signal,
+      signal: init.signal ?? controller.signal,
     });
   } finally {
     clearTimeout(timer);
@@ -457,6 +458,7 @@ export async function callComposioMcp(
   env: ComposioClientEnv,
   mcpUrl: string,
   rpcBody: Record<string, unknown>,
+  discoverySignal?: AbortSignal,
 ): Promise<{ status: number; payload: unknown }> {
   const response = await composioFetch(env, mcpUrl, {
     method: "POST",
@@ -465,6 +467,7 @@ export async function callComposioMcp(
     },
     body: rpcBody,
     timeoutMs: 40_000,
+    signal: discoverySignal,
   });
   const text = await response.text();
   if (!response.ok) {

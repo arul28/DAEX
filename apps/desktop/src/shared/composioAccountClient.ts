@@ -216,6 +216,7 @@ export function createComposioAccountClient(deps: ComposioAccountClientDeps) {
 
     async callMcp(input: {
       rpcBody: Record<string, unknown>;
+      includeTools?: boolean;
       chatSessionId?: string;
       subjectId?: string | null;
       askedBy?: string | null;
@@ -224,6 +225,7 @@ export function createComposioAccountClient(deps: ComposioAccountClientDeps) {
       isPersonalChat?: boolean;
     }): Promise<ComposioMcpGatewayResult> {
       const headers: Record<string, string> = {};
+      if (input.includeTools && input.rpcBody.method === "initialize") headers["x-ade-include-tools"] = "1";
       if (input.chatSessionId) headers["x-ade-chat-session-id"] = input.chatSessionId;
       if (input.subjectId) headers["x-ade-subject-id"] = input.subjectId;
       if (input.askedBy) headers["x-ade-asked-by"] = input.askedBy;

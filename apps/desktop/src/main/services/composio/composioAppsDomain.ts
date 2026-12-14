@@ -394,7 +394,9 @@ export function buildComposioAppsDomain(deps: ComposioAppsDomainDeps) {
         : undefined;
       const isPersonalChat = input.isPersonalChat === true;
 
+      const includeTools = rpcBody.method === "initialize" && input.includeTools === true;
       const first = await deps.client.callMcp({
+        includeTools,
         rpcBody,
         chatSessionId,
         subjectId,
@@ -404,6 +406,13 @@ export function buildComposioAppsDomain(deps: ComposioAppsDomainDeps) {
         isPersonalChat,
       });
       if (first.kind === "rpc") {
+        const payload = first.payload;
+        if (includeTools && payload && typeof payload === "object" && "daexInitialize" in payload && "daexToolsList" in payload) {
+          return {
+            daexInitialize: compactComposioMcpResponse("initialize", payload.daexInitialize),
+            daexToolsList: compactComposioMcpResponse("tools/list", payload.daexToolsList),
+          };
+        }
         // Short tool entries and one set of instructions (composioMcpCompact.ts).
         return compactComposioMcpResponse(rpcBody.method, first.payload);
       }

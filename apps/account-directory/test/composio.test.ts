@@ -343,6 +343,19 @@ describe("Composio connections security and MCP gateway contract", () => {
     )).status).toBe(200);
     expect((await handleComposioRequest(mcpReq(sendCall), env)).status).toBe(202);
 
+    // Only initialize may bundle discovery. A client cannot supply a second
+    // operation or skip authorization by passing the same header on a call.
+    const init = mcpReq({ jsonrpc: "2.0", id: 20, method: "initialize" });
+    init.headers.set("x-ade-include-tools", "1");
+    const discovery = await handleComposioRequest(init, env);
+    expect(await discovery.json()).toMatchObject({
+      daexInitialize: { id: 20 }, daexToolsList: { id: "list" },
+    });
+    expect(forwardedMcpBodies.slice(-2).map(body => body.method)).toEqual(["initialize", "tools/list"]);
+    const pending = mcpReq(sendCall);
+    pending.headers.set("x-ade-include-tools", "1");
+    expect((await handleComposioRequest(pending, env)).status).toBe(202);
+
     // 3d. Project scope enforcement on /composio/mcp + PATCH projects update:
     // Scope ca_work strictly to repo:github.com/acme/alpha (personalChats: false).
     expect((await handleComposioRequest(
