@@ -433,6 +433,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var isCloudApproval: Bool = false
   /// Native DAEX Cloud approval card metadata, when present.
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
+  /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
+  var applePlanCard: WorkApplePlanCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }

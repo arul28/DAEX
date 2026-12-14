@@ -1415,7 +1415,15 @@ struct WorkStructuredQuestionCard: View {
 
   var body: some View {
     Group {
-      if let cloudCard = question.cloudLaneApproval {
+      if let planCard = question.applePlanCard {
+        WorkApplePlanCard(
+          card: planCard,
+          busy: busy,
+          maxCardHeight: maxCardHeight,
+          onAnswer: { answers in await onSubmitAll(answers, nil) },
+          onDecline: { await onDecline() }
+        )
+      } else if let cloudCard = question.cloudLaneApproval {
         WorkCloudLaneApprovalCard(
           card: cloudCard,
           askerLine: askerLine,

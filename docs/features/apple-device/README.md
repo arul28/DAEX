@@ -55,6 +55,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
 | `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 

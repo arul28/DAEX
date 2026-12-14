@@ -2297,6 +2297,14 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
+  /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
+  /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
+  case applePlanPreview = "apple-plan-preview"
+  case applePlanTest = "apple-plan-test"
+  case applePlanMyIphone = "apple-plan-my-iphone"
+  case applePlanShare = "apple-plan-share"
+  case applePlanShip = "apple-plan-ship"
+  case applePlanLegacy = "apple-plan-legacy"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2891,6 +2899,12 @@ struct ADEPreviewScreenHost: View {
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":@UP,"idleSeconds":300}"#)
     case .cloudIphoneIdleEnded:
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
+    case .applePlanPreview: WorkApplePlanCardPreview(variant: "preview")
+    case .applePlanTest: WorkApplePlanCardPreview(variant: "test")
+    case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
+    case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
+    case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
     }
   }
 }
@@ -5261,6 +5275,24 @@ struct HubComposerPreviewHost: View {
         HubInlineComposer(expanded: $expanded, onCreated: { _ in })
       }
     }
+  }
+}
+#endif
+
+#if DEBUG
+/// `apple-plan-*`: the real chat with an Apple plan card open
+/// (`WorkApplePlanCardFixtures`), through the real parser and strip.
+struct WorkApplePlanCardPreview: View {
+  let variant: String
+
+  var body: some View {
+    let (question, detail) = WorkApplePlanCardFixtures.detailText(variant)
+    let transcript = [
+      WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Let me try the app.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "It builds. Pick where you want it.", turnId: "turn-1", itemId: "a1")),
+      WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(description: question, detail: detail, itemId: "apple-plan-1", turnId: "turn-1")),
+    ]
+    return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: []) }
   }
 }
 #endif
