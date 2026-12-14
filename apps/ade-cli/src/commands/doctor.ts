@@ -54,7 +54,7 @@ import type {
 import { powerShellSingleQuotedLiteral, resolveRuntimeServiceName } from "../serviceManager/common";
 import {
   installedDesktopAppNames,
-  readInstalledDesktopApp,
+  readInstalledDesktopAppEffective,
 } from "../../../desktop/src/main/services/native/nativeHelperPaths";
 import { windowsPowerShellCommand } from "../serviceManager/windowsSupervisor";
 import {
@@ -496,10 +496,11 @@ export function resolveDefaultDesktopAppName(env: NodeJS.ProcessEnv = process.en
 
 /**
  * The installed ADE app's version and location (the `.app` on macOS, the
- * `.exe` on Windows), as the brain reports it (`readInstalledDesktopApp`).
+ * `.exe` on Windows), as the brain reports it (`readInstalledDesktopAppVersion`):
+ * the version of the active desktop fast layer when the app runs one.
  */
 export function readInstalledDesktopVersion(): { version: string | null; path: string | null } {
-  const app = readInstalledDesktopApp();
+  const app = readInstalledDesktopAppEffective();
   return { version: app?.version ?? null, path: app?.path ?? null };
 }
 

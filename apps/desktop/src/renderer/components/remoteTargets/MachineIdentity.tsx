@@ -390,12 +390,20 @@ export function MachineAvatar({
 export function VersionChip({ version, target, tone = "muted" }: { version: string | null; target?: string | null; tone?: "muted" | "success" | "accent" }) {
   if (!version && !target) return null;
   const color = tone === "success" ? COLORS.success : tone === "accent" ? COLORS.accent : COLORS.textMuted;
+  const showTarget = Boolean(target && target !== version);
+  // A long drift label ("1.2.145-beta.12 · brain 1.2.145-beta.13 → …") shrinks
+  // with its row and ends in an ellipsis, so it never runs under the row's
+  // buttons. The tooltip keeps the full text.
   return (
     <span
+      title={showTarget ? `${version ?? "?"} → ${target}` : version ?? undefined}
       style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 5,
+        display: "inline-block",
+        flex: "0 1 auto",
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
         padding: "2px 7px",
         borderRadius: 999,
         fontFamily: "var(--font-mono)",
@@ -407,9 +415,9 @@ export function VersionChip({ version, target, tone = "muted" }: { version: stri
       }}
     >
       {version ?? "?"}
-      {target && target !== version ? (
+      {showTarget ? (
         <>
-          <span aria-hidden style={{ opacity: 0.7 }}>→</span>
+          <span aria-hidden style={{ opacity: 0.7, margin: "0 5px" }}>→</span>
           <span style={{ color: COLORS.textPrimary }}>{target}</span>
         </>
       ) : null}

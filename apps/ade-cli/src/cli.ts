@@ -37065,10 +37065,10 @@ async function runServe(
       updateInstallMode: () => readDesktopUpdateInstallMode(),
       // The app this brain reports as `desktopAppVersion`, on every platform.
       installedApp: async () => {
-        const { readInstalledDesktopApp } = await import(
+        const { readInstalledDesktopAppEffective } = await import(
           "../../desktop/src/main/services/native/nativeHelperPaths"
         );
-        return readInstalledDesktopApp();
+        return readInstalledDesktopAppEffective();
       },
       // "Stable / Beta" pressed on another computer (`machine.switchUpdateTrack`).
       trackSwitch: {

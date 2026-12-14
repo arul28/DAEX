@@ -913,6 +913,17 @@ unreadable or corrupt file counts as off.
   (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
   updates` hint), and Settings › General › `Every machine` (`Manual updates`
   tag).
+- **Reported app version after a fast layer**: a brain's `desktopAppVersion`
+  (and the sync `appVersion`, `daex doctor`, and the "app behind" check of
+  `machine.updateAndRestart`) is the version the installed app runs, not
+  only the shell binary's version (`effectiveInstalledDesktopAppVersion` in
+  `nativeHelperPaths.ts`). For the updatable stable app on macOS and Windows,
+  it asks the desktop layer store with the shell's own `shell-compat.json`
+  and signing keys. It reports the active layer's version only when the boot
+  shim loads that layer. A quarantined, invalid or superseded layer, a newer
+  shell binary, or an Alpha or Beta app gives the shell binary's version.
+  The answer is cached against `layers/desktop/state.json`. Paths, rescue and
+  full shell updates still use the shell binary (`readInstalledDesktopApp`).
 
 **Installing on quit**: with automatic install on, quitting installs a
 downloaded update only when that stops nothing (`decideInstallOnQuit`,
