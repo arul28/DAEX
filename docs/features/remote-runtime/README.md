@@ -849,13 +849,16 @@ guests) update and restart a machine from anywhere. One run per process
   (`hostUpdateFacts.ts`) and sends it as `runtimeInfo.lastUpdateBlock`. While
   an accepted update lands, the asking desktop reads `runtime/info` every 4 s
   on the open link only (`watchHostUpdateBlock`), and the card ends the wait
-  with the reason (`machineUpdateStatus.ts`; the phone reads it on its next
-  hello, `MachineUpdateStore.swift`). A new request clears the file; the app
+  with the reason (`machineUpdateStatus.ts`). The web client and the phone
+  read the same fact from the sync `brain_status` push, which the brain sends
+  when the block changes (`webclient/sync/client.ts`,
+  `MachineConnection.swift`, `SyncService.swift`). A new request clears the file; the app
   clears a refusal for a version it now runs at launch (also after a fast
   layer).
 - **Stop waiting.** A row that waits on an update offers "Stop waiting"
   (Settings › General and Account rows; the Connections row menu, and the row
-  itself after 2 minutes). It forgets this computer's attempt, ends a
+  itself after 2 minutes; on the phone, Settings machine updates and the
+  update gate). It forgets this computer's attempt, ends a
   canary-first rollout that waits on that machine, and does not stop an
   install that already runs there.
 - **Where.** Settings › General update rows, **Update other machines** on the

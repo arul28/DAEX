@@ -251,11 +251,31 @@ struct HostUpdateFacts: Equatable {
         at: now.addingTimeInterval(-ageMs / 1000),
         targetVersion: nonEmptyTrimmed(raw["targetVersion"] as? String),
         holders: Array(holders.prefix(8)),
-        message: nonEmptyTrimmed(raw["message"] as? String).map { String($0.prefix(400)) }
+        message: hostUpdateRefusalMessage(raw["message"] as? String)
       )
     }
     return HostUpdateFacts(brainStartedAt: startedAt, block: block)
   }
+
+  /// `facts` with the update report from a `brain_status` push, or nil when
+  /// the report did not change. The rest of the hello's facts stay as read.
+  static func withBlock(fromBrainStatus brain: [String: Any], over facts: HostUpdateFacts?, now: Date) -> HostUpdateFacts? {
+    let block = fromHello(brain, now: now).block
+    if sameHostUpdateBlock(block, facts?.block) { return nil }
+    var next = facts ?? HostUpdateFacts()
+    next.block = block
+    return next
+  }
+}
+
+/// The same report, read twice: `at` is rebuilt from an age each read, so it
+/// moves a little. Desktop: `sameUpdateBlock` in `shared/updateBlock.ts`.
+func sameHostUpdateBlock(_ a: HostUpdateBlock?, _ b: HostUpdateBlock?) -> Bool {
+  guard let a, let b else { return a == nil && b == nil }
+  return a.targetVersion == b.targetVersion
+    && a.message == b.message
+    && a.holders.count == b.holders.count
+    && abs(a.at.timeIntervalSince(b.at)) < 2
 }
 
 /// How long a brain that restarted after the update was sent must stay up on
@@ -267,9 +287,21 @@ private let machineUpdateRecheck: TimeInterval = 15
 /// A block's `at` is rebuilt from an age, so it can land a little before the
 /// attempt it belongs to.
 private let machineUpdateBlockClockSlack: TimeInterval = 30
-/// A refusal is written after the machine answered; the slack covers the
-/// reply's trip only, so the refusal of an earlier try never ends this one.
-private let machineUpdateRefusalClockSlack: TimeInterval = 5
+/// A refusal is written after the machine answered, and its time is rebuilt
+/// from an age (which adds the reply's trip). The slack covers rounding only,
+/// so the refusal of an earlier try never ends this one. Same as
+/// `UPDATE_REFUSAL_CLOCK_SLACK_MS` in `shared/updateBlock.ts`.
+private let machineUpdateRefusalClockSlack: TimeInterval = 2
+
+/// A refusal's reason as one sentence, as `readUpdateBlockMessage` reads it on
+/// desktop; nil when absent or blank.
+func hostUpdateRefusalMessage(_ raw: String?) -> String? {
+  guard let raw else { return nil }
+  let collapsed = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  guard !collapsed.isEmpty else { return nil }
+  let cut = String(collapsed.prefix(399))
+  return cut.hasSuffix(".") || cut.hasSuffix("!") || cut.hasSuffix("?") ? cut : cut + "."
+}
 
 /// "node.exe (PID 7292) had ADE’s files open." Follows "didn’t install: ".
 /// The desktop says the same (`describeUpdateBlock` in
@@ -309,10 +341,9 @@ func describeMachineUpdateAttempt(
   if live, let refusal = facts?.block, let reason = refusal.message,
      refusal.at >= attempt.startedAt.addingTimeInterval(-machineUpdateRefusalClockSlack),
      refusal.targetVersion == nil || refusal.targetVersion == pending {
-    let sentence = reason.hasSuffix(".") || reason.hasSuffix("!") || reason.hasSuffix("?") ? reason : reason + "."
-    let lower = sentence.lowercased()
-    let retry = lower.contains("retry") || lower.contains("try again") ? "" : " Tap Update to try again."
-    return MachineUpdateStatus(ok: false, message: "The update to \(pending) stopped: \(sentence)\(retry)", inFlight: false)
+    let saysRetry = reason.range(of: "\\b(retry|try again)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    let retry = saysRetry ? "" : " Tap Update to try again."
+    return MachineUpdateStatus(ok: false, message: "The update to \(pending) stopped: \(reason)\(retry)", inFlight: false)
   }
   // Its brain restarted after the update was sent and has stayed up on the old
   // version: the install ran and failed. Say so now, not after the wait.
@@ -651,6 +682,24 @@ final class MachineUpdateStore: ObservableObject {
     attempts[machineKey] = nil
   }
 
+  /// "Stop waiting" on a machine whose update is still landing: this phone
+  /// forgets the wait, so Update works again at once. It does not stop an
+  /// install already running there. A canary-first rollout that waits on it
+  /// stops too. Desktop: `stopWaitingForMachineUpdate` in `machineUpdates.ts`.
+  /// Whether "Stop waiting" shows: the update is still landing, this phone is
+  /// not sending it, and no canary-first rollout holds the machine back.
+  /// Desktop: `canStopWaitingForMachineUpdate`.
+  func canStopWaiting(machineKey: String, status: MachineUpdateStatus?) -> Bool {
+    guard status?.inFlight == true, !updatingKeys.contains(machineKey) else { return false }
+    if case .waiting = canaryRoles[machineKey] { return false }
+    return true
+  }
+
+  func stopWaiting(machineKey: String) {
+    if case .canary = canaryRoles[machineKey] { cancelCanaryRollout(canaryId: machineKey) }
+    attempts[machineKey] = nil
+  }
+
   // MARK: Ask, then update
 
   /// "Update" on a row, or "Update all": asks each machine what an update
@@ -880,6 +929,9 @@ final class MachineUpdateStore: ObservableObject {
     updatingKeys.insert(target.id)
     attempts[target.id] = nil
     let attempt: MachineUpdateAttempt
+    // Before the send: a refusal the machine writes while its answer travels
+    // back must still belong to this attempt.
+    let sentAt = Date()
     do {
       let raw = try await send(
         machineUpdateAndRestartRemoteAction,
@@ -890,7 +942,7 @@ final class MachineUpdateStore: ObservableObject {
         machineKey: target.id,
         timeoutNanoseconds: Self.updateTimeoutNanoseconds
       )
-      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date())
+      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: sentAt)
     } catch let error where Self.lostAnswer(error) {
       // Sent, and the answer lost to the restart or the link: wait for the
       // machine to come back on the version it was sent.

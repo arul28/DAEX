@@ -204,7 +204,9 @@ struct MachineVersionBlockScreen: View {
     let key = block.machineKey
     let attempt = updates.attempts[key]
     let live = syncService.connectionState == .connected
-    let status = attempt.map { describeMachineUpdateAttempt($0, live: live, version: target.version, now: updates.clock) }
+    let status = attempt.map {
+      describeMachineUpdateAttempt($0, live: live, version: target.version, facts: syncService.hostUpdateFactsByMachineKey[key], now: updates.clock)
+    }
     let sending = updates.updatingKeys.contains(key) || updates.checkingKeys.contains(key)
     if sending || status?.inFlight == true {
       MachineUpdateProgress(
@@ -212,6 +214,12 @@ struct MachineVersionBlockScreen: View {
         targetVersion: attempt?.pendingVersion ?? target.targetVersion
       )
       .padding(.vertical, 4)
+      // Never held for the whole wait: forget it and Update again.
+      if updates.canStopWaiting(machineKey: key, status: status) {
+        Button("Stop waiting") { updates.stopWaiting(machineKey: key) }
+          .font(.system(size: 13, weight: .medium))
+          .accessibilityHint("Forgets this update on this phone so you can try again. An install already running on that machine goes on.")
+      }
     }
     if let status, !status.inFlight {
       ADESettingsNotice(

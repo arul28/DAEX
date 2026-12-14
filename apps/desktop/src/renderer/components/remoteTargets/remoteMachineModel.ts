@@ -975,7 +975,9 @@ export function isRemoteMachineDrifted(
   if (!isMachineVersionOutdated(machine.version, targetVersion)) return false;
   if (machine.automaticInstall !== true) return true;
   if (machine.updateInstallMode === "manual_download") return true;
-  if (machine.hostUpdateBlock != null) return true;
+  // An install that something on the machine blocked. A refusal (agents were
+  // working, a download failed) clears itself on the next try: not a nag.
+  if (machine.hostUpdateBlock != null && !machine.hostUpdateBlock.message) return true;
   if (machine.hasCompatibilityWarning === true) return true;
   return isMoreThanOneReleaseBehind(machine.version, targetVersion);
 }

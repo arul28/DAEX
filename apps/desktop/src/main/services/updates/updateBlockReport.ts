@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { readUpdateBlockMessage, UPDATE_BLOCK_REFUSED_KIND } from "../../../shared/updateBlock";
+import { writeFileAtomicAsync } from "../state/durableFile";
 
 /**
  * `<ADE home>/runtime/update-blocked.json`, written by this app when an update
@@ -57,15 +58,13 @@ export function createUpdateBlockReportWriter(args: {
         message: readUpdateBlockMessage(message) ?? "The update stopped.",
         holders: [],
       };
-      const tempPath = `${filePath}.${process.pid}.tmp`;
       return serial(async () => {
         try {
           await fs.promises.mkdir(args.runtimeDir, { recursive: true });
-          await fs.promises.writeFile(tempPath, JSON.stringify(report), "utf8");
-          await fs.promises.rename(tempPath, filePath);
+          // Retries a rename the brain's read holds up on Windows.
+          await writeFileAtomicAsync(filePath, JSON.stringify(report));
         } catch (error) {
           warn("write", error);
-          await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
         }
       });
     },
@@ -74,7 +73,10 @@ export function createUpdateBlockReportWriter(args: {
       let raw: unknown;
       try {
         raw = JSON.parse((await fs.promises.readFile(filePath, "utf8")).replace(/^\uFEFF/, ""));
-      } catch {
+      } catch (error) {
+        // No report is the usual case. A broken one is left to the installer
+        // and the brain, which both skip it.
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") warn("read", error);
         return;
       }
       if (!raw || typeof raw !== "object") return;

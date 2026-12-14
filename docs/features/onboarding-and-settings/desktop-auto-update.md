@@ -168,7 +168,11 @@ from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
   (`apps/ade-cli/src/serviceManager/installWindows.ts`) refuses to stop a brain
   whose recorded command differs from the one DAEX would launch.
   `checkWindowsServiceRemovable` runs it read-only, so `remoteUpdateInstall.ts`
-  answers `failed` with the reason instead of dying. Builds that cannot
+  answers `failed` with the reason instead of dying. The process read
+  (`readWindowsProcessFacts`, `serviceManager/common.ts`) gives PowerShell
+  30 s and tries once more after a timeout, so a slow, busy PC does not refuse
+  the update with "Could not verify the brain process". In the app it runs
+  async, so it does not block the main process. Builds that cannot
   self-install (`isWindowsSelfInstallBlocked`) are updated through a remote
   terminal ([Remote runtime](../remote-runtime/README.md#machineupdateandrestart)).
 - `ADE_WINDOWS_PUBLIC_RELEASE_ENABLED=1` gates publishing Windows release

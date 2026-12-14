@@ -96,6 +96,7 @@ import type {
   PersonalChatScopeContract,
   SyncBrainStatusPayload,
   SyncHostHealth,
+  SyncHostUpdateBlock,
   SyncApplicationCompressionCodec,
   SyncChangesetAckPayload,
   SyncChangesetBatchPayload,
@@ -426,7 +427,7 @@ import {
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import { readInstalledDesktopAppVersion } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
-import { hostUpdateFacts } from "../../lib/hostUpdateFacts";
+import { hostUpdateFacts, readMachineUpdateBlock } from "../../lib/hostUpdateFacts";
 import { PRODUCT_NAME_PATTERN } from "../../../../desktop/src/shared/brandNames";
 import { BOTS_EVENT_ENVELOPE, botChatPayload, isBotChatPayload } from "./botRemoteCommands";
 export { selectChangesetBatchChunk } from "./changesetPump";
@@ -6157,6 +6158,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
+   * The update report's part of a status fingerprint. The report's time is in
+   * it, so a second refusal with the same words still counts as news.
+   */
+  function brainStatusUpdateBlockKey(block: SyncHostUpdateBlock | null | undefined, nowMs: number): string {
+    if (!block) return "";
+    const reportedAtS = Math.round((nowMs - block.ageMs) / 1_000);
+    return `${block.targetVersion ?? ""}|${block.message ?? ""}|${block.holders.length}|${reportedAtS}`;
+  }
+
+  /**
    * `periodic` is the 5 s timer. It paces relay peers: a frame through the
    * relay is not free, and a change reaches them through the other callers.
    */
@@ -6168,12 +6179,20 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // that connects is sent a fresh status by its own handshake, so an idle
     // host should not pay for the build every five seconds.
     const sentAtMs = Date.now();
+    // A new update report (a stopped update) goes to every peer on this tick,
+    // relay peers too: the asker waits on it. The read is cached and reads no
+    // app version while there is no report.
+    const updateBlockKey = brainStatusUpdateBlockKey(
+      readMachineUpdateBlock(() => readInstalledDesktopAppVersion()),
+      sentAtMs,
+    );
     const recipients = [...peers].filter(
       (peer) => peer.authenticated
         && peer.ws.readyState === WebSocket.OPEN
         && !(
           options.periodic
           && peer.transportOrigin === "relay-bridge"
+          && peer.lastBrainStatusFingerprint?.startsWith(`${updateBlockKey}:`)
           && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
         ),
     );
@@ -6182,7 +6201,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // row write hit a disk I/O error) skips this status, never the process.
     try {
       const payload = buildBrainStatus();
-      const fingerprint = `${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
+      const fingerprint = `${brainStatusUpdateBlockKey(payload.brain.lastUpdateBlock, sentAtMs)}:${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
       for (const peer of recipients) {
         if (
           options.periodic

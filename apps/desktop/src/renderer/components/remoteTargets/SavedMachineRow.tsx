@@ -67,7 +67,7 @@ import {
 } from "./remoteTargetListStyles";
 import { adeCloudMachineLabel, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../shared/brand";
-import { cancelCanaryRollout, type MachineCanaryLine } from "./machineUpdates";
+import { cancelCanaryRollout, STOP_WAITING_FOR_UPDATE_TITLE, type MachineCanaryLine } from "./machineUpdates";
 
 const CONNECTING_STALE_MS = 20_000;
 
@@ -526,10 +526,10 @@ export function SavedMachineRow({
                 Cancel
               </button>
             ) : null}
-            {onStopWaitingForUpdate && updateWaitSlow && !canaryLine?.waitingFor ? (
+            {onStopWaitingForUpdate && updateWaitSlow ? (
               <button
                 type="button"
-                title="Forget this update on this computer so you can try again. An install already running on that machine goes on."
+                title={STOP_WAITING_FOR_UPDATE_TITLE}
                 onClick={onStopWaitingForUpdate}
                 style={{ ...outlineButton({ height: 28, padding: "0 11px", fontSize: 11.5 }), marginRight: 4 }}
               >

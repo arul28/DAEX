@@ -375,9 +375,12 @@ async function runMachineCall(
     attempts: otherAttempts,
   });
   let attempt: MachineUpdateAttempt;
+  // Before the send: a refusal the target writes while its answer travels
+  // back must still belong to this attempt.
+  const sentAtMs = Date.now();
   try {
     const result = await call();
-    attempt = machineUpdateAttemptFromResult(result, okMessage, Date.now());
+    attempt = machineUpdateAttemptFromResult(result, okMessage, sentAtMs);
   } catch (error) {
     attempt = {
       ok: false,
@@ -504,6 +507,25 @@ export function cancelCanaryRollout(canaryId: string): void {
   // The rows stop saying "Waiting for…" now, not when the canary is back.
   const waitingOn = Object.fromEntries(Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId !== canaryId));
   setState({ waitingOn });
+}
+
+/** The tooltip of "Stop waiting", on every surface. */
+export const STOP_WAITING_FOR_UPDATE_TITLE =
+  "Forget this update on this computer so you can try again. An install already running on that machine goes on.";
+
+/**
+ * Whether a row offers "Stop waiting": the machine answered and this computer
+ * still waits on it (`status.inFlight`), and no canary-first rollout holds the
+ * row with its own Cancel.
+ */
+export function canStopWaitingForMachineUpdate(
+  current: MachineUpdatesState,
+  machineId: string,
+  status: { inFlight: boolean } | null | undefined,
+): boolean {
+  return status?.inFlight === true
+    && !current.updatingIds.has(machineId)
+    && !current.waitingOn[machineId];
 }
 
 /**

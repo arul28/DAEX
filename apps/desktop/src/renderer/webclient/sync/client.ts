@@ -30,8 +30,9 @@ import type {
 } from "../../../shared/types/sync";
 import { hostStallFromHello, hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
+import { sameUpdateBlock, updateBlockFromWire } from "../../../shared/updateBlock";
 import { describeHostGoingAway, hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
-import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
+import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating, RemoteRuntimeUpdateBlock } from "../../../shared/types/remoteRuntime";
 import { announceHostStall, announceHostStorageWait } from "../../lib/hostStallToast";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { ChatLaunchEvent } from "../../../shared/types/chatLaunch";
@@ -360,6 +361,12 @@ export class AdeSyncClient {
    */
   private hostUpdating: RemoteRuntimeHostUpdating | null = null;
   /**
+   * What last kept an update on the machine from installing, or why its app
+   * stopped one this browser sent (`brain.lastUpdateBlock` in the hello and in
+   * every `brain_status`). Live only: cleared with the connection.
+   */
+  private hostUpdateBlock: RemoteRuntimeUpdateBlock | null = null;
+  /**
    * Notice that the host is deliberately going away (sleep, quit, drain, or
    * cloud rest), announced via `host_health.goingAway`. Cleared on hello /
    * disconnect / machine switch.
@@ -447,6 +454,7 @@ export class AdeSyncClient {
       this.hostIdentity = { deviceId: payload.brain?.deviceId, deviceName: payload.brain?.deviceName };
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
+      this.setHostUpdateBlock(updateBlockFromWire(payload.brain?.lastUpdateBlock, Date.now()));
       this.applyHostGoingAway(hostGoingAwayFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
       const hostIdentity = {
@@ -481,6 +489,9 @@ export class AdeSyncClient {
     });
     this.connection.on("brainStatus", (payload) => {
       this.hostIdentity = { deviceId: payload.brain?.deviceId, deviceName: payload.brain?.deviceName };
+      // Every few seconds: an update the machine stopped without a restart
+      // reaches this browser while the link stays up.
+      this.setHostUpdateBlock(updateBlockFromWire(payload.brain?.lastUpdateBlock, Date.now()));
       this.emit("brainStatus", payload);
     });
     // Live: a folder there stops answering while this browser stays connected.
@@ -603,6 +614,7 @@ export class AdeSyncClient {
       || (Boolean(expectedHostDeviceId) && this.hostIdentity?.deviceId === expectedHostDeviceId);
     if (!sameTarget) {
       this.setHostUpdating(null);
+      this.setHostUpdateBlock(null);
     }
     const dpopKeys = existing?.dpopKeys ?? await generateDpopKeyPair();
     const dpopPublicKeyX963 = existing?.dpopPublicKeyX963
@@ -847,6 +859,7 @@ export class AdeSyncClient {
     this.currentCatalog = null;
     if (previousEnvId !== envId) {
       this.setHostUpdating(null);
+      this.setHostUpdateBlock(null);
       this.setHostGoingAway(null);
     }
     this.invalidateGeneration(new AdeSyncError("Connection replaced.", "disconnected"), options);
@@ -865,6 +878,7 @@ export class AdeSyncClient {
     this.currentCatalog = null;
     this.latestHello = null;
     this.hostUpdating = null;
+    this.hostUpdateBlock = null;
     this.hostGoingAway = null;
     this.invalidateGeneration(new AdeSyncError(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
     this.emitStatus();
@@ -1306,6 +1320,17 @@ export class AdeSyncClient {
   private setHostUpdating(next: RemoteRuntimeHostUpdating | null): void {
     if (hostUpdatingChangeKey(next) === hostUpdatingChangeKey(this.hostUpdating)) return;
     this.hostUpdating = next;
+    this.emitStatus();
+  }
+
+  /** The machine's last update report, or null (see `hostUpdateBlock`). */
+  getHostUpdateBlock(): RemoteRuntimeUpdateBlock | null {
+    return this.hostUpdateBlock;
+  }
+
+  private setHostUpdateBlock(next: RemoteRuntimeUpdateBlock | null): void {
+    if (sameUpdateBlock(next, this.hostUpdateBlock)) return;
+    this.hostUpdateBlock = next;
     this.emitStatus();
   }
 

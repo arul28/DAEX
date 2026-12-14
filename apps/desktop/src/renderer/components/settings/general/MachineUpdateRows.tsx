@@ -14,7 +14,9 @@ import {
   isMachineUpdateBusy,
   machineCanaryLine,
   requestMachineUpdates,
+  canStopWaitingForMachineUpdate,
   stopWaitingForMachineUpdate,
+  STOP_WAITING_FOR_UPDATE_TITLE,
   useKnownAdeVersions,
   useMachineUpdates,
   machineUpdateIsManual,
@@ -202,7 +204,7 @@ function MachineUpdateRow({
       : null;
     status = described ? { ok: described.ok, message: described.message } : null;
     const updating = updates.updatingIds.has(machine.machineId) || described?.inFlight === true;
-    waitingOnUpdate = described?.inFlight === true && !updates.updatingIds.has(machine.machineId);
+    waitingOnUpdate = canStopWaitingForMachineUpdate(updates, machine.machineId, described);
     const checking = updates.checkingIds.has(machine.machineId);
     target = updating && attempt?.pendingVersion ? attempt.pendingVersion : machineUpdateTargetVersion(connected, known);
     if (target && machineUpdateIsManual(connected, attempt)) {
@@ -247,7 +249,7 @@ function MachineUpdateRow({
     );
   }
   // Never a row locked for the whole grace: forget the wait and Update again.
-  if (waitingOnUpdate && !canary?.waitingFor) {
+  if (waitingOnUpdate) {
     action = (
       <>
         {action}
@@ -255,7 +257,7 @@ function MachineUpdateRow({
           type="button"
           className="ade-modern-btn"
           data-size="sm"
-          title="Forget this update on this computer so you can try again. An install already running on that machine goes on."
+          title={STOP_WAITING_FOR_UPDATE_TITLE}
           onClick={() => stopWaitingForMachineUpdate(machine.machineId)}
         >
           Stop waiting
