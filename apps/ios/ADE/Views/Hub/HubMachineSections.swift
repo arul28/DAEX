@@ -173,19 +173,12 @@ func hubMergeFleetRosters(
       }
       // The chats no earlier roster listed; almost always all of them, and
       // then the slice's array is used as it is.
-      var chats = slice.chats
-      var dropped = false
-      var kept: [RemoteRosterChat] = []
-      for (index, chat) in slice.chats.enumerated() {
-        if seenChatIds.insert(chat.id).inserted {
-          merge.chatOwners[chat.id] = slice.chatOwners[index]
-          if dropped { kept.append(chat) }
-        } else if !dropped {
-          dropped = true
-          kept = Array(slice.chats[..<index])
-        }
+      let fresh = slice.chats.indices.filter { seenChatIds.insert(slice.chats[$0].id).inserted }
+      for index in fresh {
+        merge.chatOwners[slice.chats[index].id] = slice.chatOwners[index]
       }
-      if dropped { chats = kept }
+      let deduplicated = fresh.count != slice.chats.count
+      let chats = deduplicated ? fresh.map { slice.chats[$0] } : slice.chats
 
       // One card per project, not one per machine.
       let folder = slice.folder
@@ -224,7 +217,7 @@ func hubMergeFleetRosters(
         // Folded into the card after the loop (`hubFocusedMergedRoster`).
         if focusedContributions[focusedId] == nil { focusedOrder.append(focusedId) }
         focusedContributions[focusedId, default: []].append(
-          HubFocusedContribution(entry: sliceEntry, chats: chats, deduplicated: dropped)
+          HubFocusedContribution(entry: sliceEntry, chats: chats, deduplicated: deduplicated)
         )
         continue
       }
@@ -301,7 +294,8 @@ private struct HubMachineProjectSlice {
   let chatOwners: [HubRemoteOwner]
 }
 
-private final class HubMachineProjectSliceEntry: NSObject {
+/// A class so a focused card's merge can tell an unchanged slice by identity.
+private final class HubMachineProjectSliceEntry {
   let remote: RemoteRosterProject
   let slice: HubMachineProjectSlice
 
@@ -314,17 +308,17 @@ private final class HubMachineProjectSliceEntry: NSObject {
 /// Each Hub rebuild merges every machine's every project, and a roster delta
 /// changes one of them: the rest reuse their slice. Keyed by machine and
 /// project id, checked against the project itself.
-private let hubMachineProjectSlices: NSCache<NSString, HubMachineProjectSliceEntry> = {
-  let cache = NSCache<NSString, HubMachineProjectSliceEntry>()
-  cache.countLimit = 1_024
-  return cache
-}()
+private let hubMachineProjectSlices = WorkKeyedLastValueMemo<RemoteRosterProject, HubMachineProjectSliceEntry>(
+  capacity: 2_048
+)
 
 private func hubMachineProjectSlice(machineKey: String, remote: RemoteRosterProject) -> HubMachineProjectSliceEntry {
-  let cacheKey = "\(machineKey)\u{1F}\(remote.projectId)" as NSString
-  if let cached = hubMachineProjectSlices.object(forKey: cacheKey), cached.remote == remote {
-    return cached
+  hubMachineProjectSlices.value(id: "\(machineKey)\u{1F}\(remote.projectId)", key: remote) {
+    makeHubMachineProjectSlice(machineKey: machineKey, remote: remote)
   }
+}
+
+private func makeHubMachineProjectSlice(machineKey: String, remote: RemoteRosterProject) -> HubMachineProjectSliceEntry {
   let ownerProject = remote.asRemoteMachineProjectSummary
   var lanes: [RemoteRosterLane] = []
   var laneOwners: [(String, HubRemoteOwner)] = []
@@ -358,9 +352,7 @@ private func hubMachineProjectSlice(machineKey: String, remote: RemoteRosterProj
     chats: chats,
     chatOwners: chatOwners
   )
-  let entry = HubMachineProjectSliceEntry(remote: remote, slice: slice)
-  hubMachineProjectSlices.setObject(entry, forKey: cacheKey)
-  return entry
+  return HubMachineProjectSliceEntry(remote: remote, slice: slice)
 }
 
 /// One other machine's copy folded into a focused card, in merge order.
@@ -371,27 +363,25 @@ private struct HubFocusedContribution {
   let deduplicated: Bool
 }
 
-private final class HubFocusedMergeEntry: NSObject {
+/// What a focused card's merged roster is made from. Slices compare by
+/// identity; the key holds them, so an address cannot be reused meanwhile.
+private struct HubFocusedMergeKey: Equatable {
   let focused: RemoteRosterProject?
-  /// Held strongly, so identity cannot be reused by a new slice.
   let parts: [HubMachineProjectSliceEntry]
-  let roster: RemoteRosterProject
 
-  init(focused: RemoteRosterProject?, parts: [HubMachineProjectSliceEntry], roster: RemoteRosterProject) {
-    self.focused = focused
-    self.parts = parts
-    self.roster = roster
+  static func == (lhs: HubFocusedMergeKey, rhs: HubFocusedMergeKey) -> Bool {
+    lhs.focused == rhs.focused
+      && lhs.parts.count == rhs.parts.count
+      && zip(lhs.parts, rhs.parts).allSatisfy { $0 === $1 }
   }
 }
 
 /// The last merged roster per focused card. A delta changes one machine's one
 /// project; every other card's inputs are the same slices, and reusing its
 /// roster also keeps its arrays, so the card memo compares it at once.
-private let hubFocusedMerges: NSCache<NSString, HubFocusedMergeEntry> = {
-  let cache = NSCache<NSString, HubFocusedMergeEntry>()
-  cache.countLimit = 512
-  return cache
-}()
+private let hubFocusedMerges = WorkKeyedLastValueMemo<HubFocusedMergeKey, HubClockBoundValue<RemoteRosterProject>>(
+  capacity: 512
+)
 
 /// A focused card's roster with the other machines' copies added, recounted.
 private func hubFocusedMergedRoster(
@@ -399,16 +389,26 @@ private func hubFocusedMergedRoster(
   focused: RemoteRosterProject?,
   contributions: [HubFocusedContribution]
 ) -> RemoteRosterProject {
-  let parts = contributions.map(\.entry)
-  let memoizable = !contributions.contains(where: \.deduplicated)
-  let cacheKey = focusedId as NSString
-  if memoizable,
-     let cached = hubFocusedMerges.object(forKey: cacheKey),
-     cached.focused == focused,
-     cached.parts.count == parts.count,
-     zip(cached.parts, parts).allSatisfy({ $0 === $1 }) {
-    return cached.roster
+  func make() -> RemoteRosterProject {
+    makeHubFocusedMergedRoster(focusedId: focusedId, focused: focused, contributions: contributions)
   }
+  // A chat another roster already listed was dropped from a part: which ones
+  // depends on more than these parts, so that card is not memoized.
+  guard !contributions.contains(where: \.deduplicated) else { return make() }
+  let key = HubFocusedMergeKey(focused: focused, parts: contributions.map(\.entry))
+  // `runningCount` leaves out snoozed chats, so it also lapses with the clock.
+  let now = Date()
+  return hubFocusedMerges.value(id: focusedId, key: key, isFresh: { $0.isFresh(at: now) }) {
+    let roster = make()
+    return HubClockBoundValue(value: roster, chats: roster.chats, now: now)
+  }.value
+}
+
+private func makeHubFocusedMergedRoster(
+  focusedId: String,
+  focused: RemoteRosterProject?,
+  contributions: [HubFocusedContribution]
+) -> RemoteRosterProject {
   var target = focused ?? RemoteRosterProject(
     projectId: focusedId,
     rootPath: nil,
@@ -428,13 +428,7 @@ private func hubFocusedMergedRoster(
     target.chats.append(contentsOf: contribution.chats)
     target.chatTotal = unloaded > 0 ? target.chats.count + unloaded : nil
   }
-  let roster = hubRecountedRoster(target)
-  if memoizable {
-    hubFocusedMerges.setObject(HubFocusedMergeEntry(focused: focused, parts: parts, roster: roster), forKey: cacheKey)
-  } else {
-    hubFocusedMerges.removeObject(forKey: cacheKey)
-  }
-  return roster
+  return hubRecountedRoster(target)
 }
 
 private func hubRecountedRoster(_ roster: RemoteRosterProject) -> RemoteRosterProject {

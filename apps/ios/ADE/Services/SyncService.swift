@@ -31752,7 +31752,7 @@ extension SyncService {
   }
 
   func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
-    let nextProjects = sortRosterProjects(snapshot.projects.map { $0.excludingIdentityChats() })
+    let nextProjects = rosterHubOrdered(snapshot.projects.map { $0.excludingIdentityChats() })
     let changedProjectIds = rosterChangedProjectIds(previous: rosterProjects, next: nextProjects)
     rosterProjects = nextProjects
     rosterSeq = snapshot.seq
@@ -32018,10 +32018,6 @@ extension SyncService {
     )
   }
 
-  private func sortRosterProjects(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
-    rosterHubOrdered(projects)
-  }
-
   // MARK: Persistence (App Group UserDefaults — instant offline hub render)
 
   private func schedulePersistRoster() {
@@ -32055,7 +32051,7 @@ extension SyncService {
     guard let data = ADESharedContainer.defaults.data(forKey: rosterCacheKey),
           let projects = try? JSONDecoder().decode([RemoteRosterProject].self, from: data)
     else { return [] }
-    return sortRosterProjects(projects.map { $0.excludingIdentityChats() })
+    return rosterHubOrdered(projects.map { $0.excludingIdentityChats() })
   }
 
   private func reloadRosterForActiveHost() {
@@ -32212,7 +32208,7 @@ extension SyncService {
       next.append(local)
     }
 
-    rosterProjects = sortRosterProjects(next)
+    rosterProjects = rosterHubOrdered(next)
     rosterRevision &+= 1
     let mergedProjectId = existingIndex.map { next[$0].projectId } ?? local.projectId
     markRosterProjectsChanged([local.projectId, mergedProjectId])

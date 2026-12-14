@@ -160,12 +160,9 @@ func workRemoteMachineRepos(
       copyIds: copies.ids,
       mainCopy: copies.main
     )
-    if let cached = workRemoteRepoMemo.repo(for: memoKey) {
-      if let repo = cached { repos.append(repo) }
-      continue
+    let repo = workRemoteRepoMemo.value(id: machine.machineKey, key: memoKey) {
+      workRemoteMachineRepo(machine: machine, identity: identity, folderKey: folderKey, account: account, copies: copies)
     }
-    let repo = workRemoteMachineRepo(machine: machine, identity: identity, folderKey: folderKey, account: account, copies: copies)
-    workRemoteRepoMemo.store(repo, for: memoKey)
     if let repo { repos.append(repo) }
   }
   return repos
@@ -221,31 +218,9 @@ private struct WorkRemoteRepoMemoKey: Equatable {
   let mainCopy: String?
 }
 
-/// The last repo per machine. `WorkRootSyncInputs` asks on every SyncService
-/// publish; without it each publish re-parsed every project's origin and
-/// folder on every machine and re-filtered the matched project's chats.
-private final class WorkRemoteRepoMemo: @unchecked Sendable {
-  private let lock = NSLock()
-  private var entries: [String: (key: WorkRemoteRepoMemoKey, repo: WorkRemoteMachineRepo?)] = [:]
-  private static let limit = 16
-
-  /// `.some(nil)`: memoized as no checkout on that machine.
-  func repo(for key: WorkRemoteRepoMemoKey) -> WorkRemoteMachineRepo?? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = entries[key.machineKey], entry.key == key else { return nil }
-    return .some(entry.repo)
-  }
-
-  func store(_ repo: WorkRemoteMachineRepo?, for key: WorkRemoteRepoMemoKey) {
-    lock.lock()
-    defer { lock.unlock() }
-    if entries[key.machineKey] == nil, entries.count >= Self.limit { entries.removeAll() }
-    entries[key.machineKey] = (key, repo)
-  }
-}
-
-private let workRemoteRepoMemo = WorkRemoteRepoMemo()
+/// The last repo per machine: `WorkRootSyncInputs` asks on every SyncService
+/// publish.
+private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteMachineRepo?>(capacity: 16)
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {

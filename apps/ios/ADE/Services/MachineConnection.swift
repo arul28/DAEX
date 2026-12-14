@@ -3,6 +3,13 @@ import OSLog
 
 private let machineConnectionLog = Logger(subsystem: "com.ade.ios", category: "fleet")
 
+/// The `sentAt` of a heartbeat ping or pong, from one shared formatter.
+private nonisolated(unsafe) let syncHeartbeatFormatter = ISO8601DateFormatter()
+
+func syncHeartbeatSentAt() -> String {
+  syncHeartbeatFormatter.string(from: Date())
+}
+
 /// One light "roster" connection to a paired machine that is NOT the focused
 /// machine. It never replicates the project database and never switches the
 /// machine's project: it keeps the machine-wide roster live (every project's
@@ -18,15 +25,6 @@ private let machineConnectionLog = Logger(subsystem: "com.ade.ios", category: "f
 /// - The hello says `syncRole: "roster"`. A host that does not advertise the
 ///   `rosterPeer` feature would replicate its database to this socket, so the
 ///   connection closes at once and the machine shows "update ADE".
-
-/// The `sentAt` of a heartbeat ping or pong: one formatter shared by every
-/// machine's pings instead of a new `ISO8601DateFormatter` per ping.
-private nonisolated(unsafe) let syncHeartbeatFormatter = ISO8601DateFormatter()
-
-func syncHeartbeatSentAt() -> String {
-  syncHeartbeatFormatter.string(from: Date())
-}
-
 @MainActor
 final class MachineConnection {
   enum Phase: Equatable {

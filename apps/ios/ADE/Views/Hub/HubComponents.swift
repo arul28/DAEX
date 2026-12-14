@@ -880,27 +880,50 @@ func buildHubProjectPresentation(
     roster: roster,
     isActive: isActive,
     isSwitching: isSwitching,
-    minuteBucket: Int(Date().timeIntervalSince1970 / 60)
+    minuteBucket: hubMinuteBucket()
   )
-  let cacheKey = project.id as NSString
-  if let cached = hubProjectPresentationMemo.object(forKey: cacheKey), cached.key == key {
-    return cached.presentation
-  }
-  let presentation = makeHubProjectPresentation(project: project, roster: roster, isActive: isActive, isSwitching: isSwitching)
-  hubProjectPresentationMemo.setObject(
-    HubProjectPresentationMemoEntry(key: key, presentation: presentation),
-    forKey: cacheKey
-  )
-  return presentation
+  let now = Date()
+  return hubProjectPresentationMemo.value(id: project.id, key: key, isFresh: { $0.isFresh(at: now) }) {
+    HubClockBoundValue(
+      value: makeHubProjectPresentation(project: project, roster: roster, isActive: isActive, isSwitching: isSwitching),
+      chats: roster.chats,
+      now: now
+    )
+  }.value
 }
 
-/// Every Hub rebuild (each roster delta from any computer) rebuilt every
-/// card's rows; most cards' rosters did not change. Keyed by card id.
-private let hubProjectPresentationMemo: NSCache<NSString, HubProjectPresentationMemoEntry> = {
-  let cache = NSCache<NSString, HubProjectPresentationMemoEntry>()
-  cache.countLimit = 256
-  return cache
-}()
+/// The last card per project id: a Hub rebuild asks for every card, and a
+/// roster delta changes one.
+private let hubProjectPresentationMemo = WorkKeyedLastValueMemo<
+  HubProjectPresentationMemoKey,
+  HubClockBoundValue<HubProjectPresentation>
+>(capacity: 256)
+
+/// A value derived from chats whose board state also reads the clock: a
+/// snooze ends or a scheduled wake passes (`hubChatBoardState`). It is
+/// fresh until the earliest such moment still ahead when it was made.
+struct HubClockBoundValue<Value> {
+  let value: Value
+  let validUntil: Date?
+
+  init(value: Value, chats: [RemoteRosterChat], now: Date) {
+    self.value = value
+    var earliest: Date?
+    for chat in chats {
+      // Matching `isSessionSnoozed` and `workScheduledWakeIsPending`.
+      let snoozeEnds = chat.snoozedUntil.flatMap { workParsedDate($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      let wakeLapses = workParsedDate(chat.nextWakeAt)?.addingTimeInterval(120)
+      for edge in [snoozeEnds, wakeLapses].compactMap({ $0 }) where edge > now {
+        earliest = min(earliest ?? edge, edge)
+      }
+    }
+    validUntil = earliest
+  }
+
+  func isFresh(at now: Date) -> Bool {
+    validUntil.map { now < $0 } ?? true
+  }
+}
 
 private struct HubProjectPresentationMemoKey: Equatable {
   let project: MobileProjectSummary
@@ -910,14 +933,9 @@ private struct HubProjectPresentationMemoKey: Equatable {
   let minuteBucket: Int
 }
 
-private final class HubProjectPresentationMemoEntry: NSObject {
-  let key: HubProjectPresentationMemoKey
-  let presentation: HubProjectPresentation
-
-  init(key: HubProjectPresentationMemoKey, presentation: HubProjectPresentation) {
-    self.key = key
-    self.presentation = presentation
-  }
+/// The minute `hubRelativeTimestamp` labels are computed for.
+func hubMinuteBucket(_ now: Date = Date()) -> Int {
+  Int(now.timeIntervalSince1970 / 60)
 }
 
 private func makeHubProjectPresentation(
@@ -2126,8 +2144,7 @@ private let hubRelativeTimestampCache: NSCache<NSString, NSString> = {
 
 func hubRelativeTimestamp(_ value: String?) -> String? {
   guard let value, !value.isEmpty else { return nil }
-  let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
-  let cacheKey = "\(minuteBucket)|\(value)" as NSString
+  let cacheKey = "\(hubMinuteBucket())|\(value)" as NSString
   if let cached = hubRelativeTimestampCache.object(forKey: cacheKey) {
     return cached as String
   }

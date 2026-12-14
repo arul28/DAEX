@@ -2781,6 +2781,36 @@ final class WorkPureStringMemo<Value>: @unchecked Sendable {
   }
 }
 
+/// One remembered value per id, reused while the inputs it was made from
+/// (`Key`) are equal. For derivations a list asks again on every pass with
+/// mostly unchanged inputs (the Hub's cards, a machine's Work rows). A value
+/// that also depends on the clock says when it lapses through `isFresh`.
+/// Bounded by clearing, and lock-guarded like `WorkPureStringMemo`.
+final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var entries: [String: (key: Key, value: Value)] = [:]
+  private let capacity: Int
+
+  init(capacity: Int) {
+    self.capacity = capacity
+  }
+
+  func value(id: String, key: Key, isFresh: (Value) -> Bool = { _ in true }, make: () -> Value) -> Value {
+    lock.lock()
+    if let entry = entries[id], entry.key == key, isFresh(entry.value) {
+      lock.unlock()
+      return entry.value
+    }
+    lock.unlock()
+    let value = make()
+    lock.lock()
+    if entries[id] == nil, entries.count >= capacity { entries.removeAll(keepingCapacity: true) }
+    entries[id] = (key, value)
+    lock.unlock()
+    return value
+  }
+}
+
 private let normalizedWorkToolIdentityMemo = WorkPureStringMemo<String>(computeNormalizedWorkToolIdentity)
 
 private func normalizedWorkToolIdentity(_ tool: String) -> String {

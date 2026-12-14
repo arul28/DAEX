@@ -427,6 +427,7 @@
 		E2000000000000000000004E /* FilesSearchScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000004E /* FilesSearchScreen.swift */; };
 		E2000000000000000000004F /* RemoteRosterModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000004F /* RemoteRosterModels.swift */; };
 		E20000000000000000000050 /* HubScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000050 /* HubScreen.swift */; };
+		B5A200000000000000000004 /* HubRosterRebuildThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */; };
 		AC8100000000000000000001 /* ProjectHostRecoveryScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */; };
 		A1E700000000000000000004 /* UpdateGateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000003 /* UpdateGateViews.swift */; };
 		AC8100000000000000000002 /* ProjectHostRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */; };
@@ -1086,6 +1087,7 @@
 		D2000000000000000000004E /* FilesSearchScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FilesSearchScreen.swift; path = ADE/Views/Files/FilesSearchScreen.swift; sourceTree = "<group>"; };
 		D2000000000000000000004F /* RemoteRosterModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RemoteRosterModels.swift; path = ADE/Models/RemoteRosterModels.swift; sourceTree = "<group>"; };
 		D20000000000000000000050 /* HubScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubScreen.swift; path = ADE/Views/Hub/HubScreen.swift; sourceTree = "<group>"; };
+		B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubRosterRebuildThrottle.swift; path = ADE/Views/Hub/HubRosterRebuildThrottle.swift; sourceTree = "<group>"; };
 		AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProjectHostRecoveryScreen.swift; path = ADE/Views/Hub/ProjectHostRecoveryScreen.swift; sourceTree = "<group>"; };
 		A1E700000000000000000003 /* UpdateGateViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = UpdateGateViews.swift; path = ADE/Views/Hub/UpdateGateViews.swift; sourceTree = "<group>"; };
 		AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProjectHostRecoveryTests.swift; path = ADETests/ProjectHostRecoveryTests.swift; sourceTree = "<group>"; };
@@ -1621,6 +1623,7 @@
 			isa = PBXGroup;
 			children = (
 				D20000000000000000000050 /* HubScreen.swift */,
+				B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */,
 				D20000000000000000000F03 /* HubMachineSections.swift */,
 				D2000000000000000000DE09 /* HubAccountPreviews.swift */,
 				D2000000000000000000DE08 /* HubAccountProjects.swift */,
@@ -2837,6 +2840,7 @@
 				CA1A00000000000000000011 /* ChatLaunchModels.swift in Sources */,
 				CA1A0000000000000000B011 /* LaneBranchName.swift in Sources */,
 				E20000000000000000000050 /* HubScreen.swift in Sources */,
+				B5A200000000000000000004 /* HubRosterRebuildThrottle.swift in Sources */,
 				E20000000000000000000F03 /* HubMachineSections.swift in Sources */,
 				E2000000000000000000DE09 /* HubAccountPreviews.swift in Sources */,
 				E2000000000000000000DE08 /* HubAccountProjects.swift in Sources */,

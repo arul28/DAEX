@@ -500,6 +500,10 @@ struct HubScreen: View {
     }
     .task(id: hubPresentationKey) {
       guard hubPresentationKey != nil else { return }
+      rebuildHubProjectPresentations()
+    }
+    .task(id: hubRosterRevisionKey) {
+      guard hubRosterRevisionKey != nil else { return }
       requestRosterRebuild()
     }
     .task(id: rosterRequestKey) {
@@ -526,6 +530,7 @@ struct HubScreen: View {
     }
     .task(id: machineFleet.machines) { requestRosterRebuild() }
     .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
+    .onDisappear { rosterRebuildThrottle.cancel() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
     .task(id: accountRebuildKey) {
       guard accountRebuildKey != nil else { return }
@@ -1376,13 +1381,19 @@ struct HubScreen: View {
     }.joined(separator: "|")
     return [
       projectKey,
-      String(syncService.rosterRevision),
+      // A launch the person started shows its rail at once.
       String(syncService.chatLaunchRevision),
       syncService.activeProjectId ?? "",
       String(syncService.isProjectSwitching),
       // "Only on <computer>" shows only while that computer is reachable.
       String(describing: syncService.connectionState),
     ].joined(separator: "#")
+  }
+
+  /// Roster traffic: rebuilt through `requestRosterRebuild`, not at once.
+  private var hubRosterRevisionKey: Int? {
+    guard hubIsActive else { return nil }
+    return syncService.rosterRevision
   }
 
   private var rosterRequestKey: String? {
@@ -1516,10 +1527,8 @@ struct HubScreen: View {
   }
 
   /// A rebuild that roster traffic asked for: a delta from any computer, or
-  /// the fleet republishing its machines. Each one rebuilt the whole Hub on
-  /// the main actor; with several computers streaming that was many full
-  /// rebuilds a second. The first runs at once; the rest within
-  /// `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
+  /// the fleet republishing its machines. The first runs at once; the rest
+  /// within `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
   private func requestRosterRebuild() {
     rosterRebuildThrottle.request { rebuildHubProjectPresentations() }
   }
@@ -1789,71 +1798,5 @@ struct HubScreen: View {
   private func persistHubLayout() {
     guard let connectionKey = layoutConnectionKey else { return }
     HubLayoutStore.save(HubLayoutState(order: projectOrder), for: connectionKey)
-  }
-}
-
-/// At most one roster-driven Hub rebuild per `interval`: a request with none
-/// in the window runs at once, later ones coalesce into a single trailing
-/// rebuild at the window's end. A reference, so stamping it never re-renders
-/// the Hub.
-@MainActor
-final class HubRosterRebuildThrottle {
-  static let interval: TimeInterval = 0.25
-
-  private var window = HubRebuildWindow(interval: HubRosterRebuildThrottle.interval)
-  private var trailing: Task<Void, Never>?
-
-  func request(_ rebuild: @escaping @MainActor () -> Void) {
-    switch window.request(now: ProcessInfo.processInfo.systemUptime) {
-    case .runNow:
-      rebuild()
-    case .runAfter(let delay):
-      trailing = Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-        guard !Task.isCancelled, self?.trailing != nil else { return }
-        self?.trailing = nil
-        rebuild()
-      }
-    case .coalesced:
-      break
-    }
-  }
-
-  /// A rebuild ran (throttled or not): it starts the window and replaces any
-  /// trailing one.
-  func didRebuild() {
-    trailing?.cancel()
-    trailing = nil
-    window.ran(now: ProcessInfo.processInfo.systemUptime)
-  }
-}
-
-/// The decision half of `HubRosterRebuildThrottle`, on plain times.
-struct HubRebuildWindow {
-  enum Action: Equatable {
-    case runNow
-    case runAfter(TimeInterval)
-    /// A trailing rebuild is already due and covers this request.
-    case coalesced
-  }
-
-  let interval: TimeInterval
-  private(set) var lastRunAt: TimeInterval?
-  private(set) var trailingDue = false
-
-  init(interval: TimeInterval) {
-    self.interval = interval
-  }
-
-  mutating func request(now: TimeInterval) -> Action {
-    if trailingDue { return .coalesced }
-    guard let lastRunAt, now - lastRunAt < interval else { return .runNow }
-    trailingDue = true
-    return .runAfter(interval - (now - lastRunAt))
-  }
-
-  mutating func ran(now: TimeInterval) {
-    lastRunAt = now
-    trailingDue = false
   }
 }

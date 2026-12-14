@@ -844,28 +844,16 @@ struct WorkBackgroundCommandPresentation: Equatable {
 /// extraction from the same leading `cd <path> &&` prefix for the iOS detail.
 ///
 /// Memoized by command: the timeline fold and the row's body both ask again
-/// for the same command on every pass, and redaction alone runs about twenty
+/// for the same command on every pass, and redaction runs about twenty
 /// patterns over it.
 func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
-  let key = command as NSString
-  if let cached = workBackgroundCommandPresentations.object(forKey: key) {
-    return cached.value
-  }
-  let presentation = makeWorkBackgroundCommandPresentation(command)
-  workBackgroundCommandPresentations.setObject(WorkBackgroundCommandPresentationBox(presentation), forKey: key)
-  return presentation
+  workBackgroundCommandPresentationMemo(command)
 }
 
-private final class WorkBackgroundCommandPresentationBox: NSObject {
-  let value: WorkBackgroundCommandPresentation
-  init(_ value: WorkBackgroundCommandPresentation) { self.value = value }
-}
-
-private let workBackgroundCommandPresentations: NSCache<NSString, WorkBackgroundCommandPresentationBox> = {
-  let cache = NSCache<NSString, WorkBackgroundCommandPresentationBox>()
-  cache.countLimit = 512
-  return cache
-}()
+private let workBackgroundCommandPresentationMemo = WorkPureStringMemo(
+  capacity: 512,
+  makeWorkBackgroundCommandPresentation
+)
 
 private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
   let original = workRedactCommandLine(command)

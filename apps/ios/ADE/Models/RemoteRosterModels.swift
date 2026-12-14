@@ -736,19 +736,15 @@ func rosterChangedProjectIds(
 }
 
 /// The Hub's project order: attention first, then most-recently-active, then
-/// name — so the projects that need the user float to the top.
-///
-/// Each project's newest activity is read once, not on every comparison: the
-/// comparator used to scan both projects' chats, so a 50-project roster paid
-/// thousands of chat scans per roster delta on the main actor.
+/// name — so the projects that need the user float to the top. Each
+/// project's newest activity is read once, before sorting.
 func rosterHubOrdered(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
   let keyed = projects.map { project in
-    var newest: String?
-    for chat in project.chats {
-      guard let at = chat.lastActivityAt else { continue }
-      if newest.map({ at > $0 }) ?? true { newest = at }
-    }
-    return (project: project, attention: project.attentionCount > 0, activity: newest ?? project.lastOpenedAt ?? "")
+    (
+      project: project,
+      attention: project.attentionCount > 0,
+      activity: project.chats.lazy.compactMap(\.lastActivityAt).max() ?? project.lastOpenedAt ?? ""
+    )
   }
   return keyed.sorted { lhs, rhs in
     if lhs.attention != rhs.attention {
