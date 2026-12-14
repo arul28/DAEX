@@ -13,7 +13,9 @@ import {
   type BrainCleanIdleExitBlocker,
   type BrainCleanIdleExitFacts,
   brainOrderlyExitCode,
+  countOtherAccountMachines,
   decideBrainCleanIdleExit,
+  readBrainCleanIdleExitFacts,
   startBrainCleanIdleExitMonitor,
 } from "./brainCleanIdleExit";
 import {
@@ -51,6 +53,8 @@ const CLEAR: BrainCleanIdleExitFacts = {
   syncPeersConnected: false,
   pairedDevices: 0,
   accountSignedIn: false,
+  accountOtherMachines: 0,
+  laneShares: 0,
   automations: 0,
   linearIngress: false,
   scouts: 0,
@@ -60,6 +64,8 @@ const CLEAR: BrainCleanIdleExitFacts = {
 describe("brain clean idle exit", () => {
   it("exits only when every fact is clear, and holds on each one, including one it could not read", () => {
     expect(decideBrainCleanIdleExit(CLEAR)).toEqual({ exit: true });
+    // A signed-in account whose directory lists only this machine exits like a signed-out one.
+    expect(decideBrainCleanIdleExit({ ...CLEAR, accountSignedIn: true, accountOtherMachines: 0 })).toEqual({ exit: true });
     const holds: Array<[Partial<BrainCleanIdleExitFacts>, BrainCleanIdleExitBlocker]> = [
       [{ supervised: null }, "not_supervised"],
       [{ supervised: false }, "not_supervised"],
@@ -72,8 +78,11 @@ describe("brain clean idle exit", () => {
       [{ openConnections: true }, "client_connected"],
       [{ wakeHoldLeftMs: 1 }, "wake_hold"],
       [{ updateInFlight: true }, "update_in_flight"],
-      [{ accountSignedIn: true }, "account_signed_in"],
-      [{ accountSignedIn: null }, "account_signed_in"],
+      [{ accountSignedIn: null }, "account_unknown"],
+      [{ accountSignedIn: true, accountOtherMachines: null }, "account_unknown"],
+      [{ accountSignedIn: true, accountOtherMachines: 1 }, "account_other_devices"],
+      [{ laneShares: 1 }, "lane_shares"],
+      [{ laneShares: null }, "lane_shares"],
       [{ pairedDevices: 1 }, "paired_devices"],
       [{ pairedDevices: null }, "paired_devices"],
       [{ syncPeersConnected: true }, "sync_peer_connected"],
@@ -99,7 +108,8 @@ describe("brain clean idle exit", () => {
     }
     // A confirmed setting stops the polling; one that could not be read is looked at again.
     for (const [confirmed, unknown] of [
-      [{ accountSignedIn: true }, { accountSignedIn: null }],
+      [{ accountSignedIn: true, accountOtherMachines: 1 }, { accountSignedIn: true, accountOtherMachines: null }],
+      [{ laneShares: 1 }, { laneShares: null }],
       [{ pairedDevices: 1 }, { pairedDevices: null }],
       [{ automations: 1 }, { automations: null }],
       [{ linearIngress: true }, { linearIngress: null }],
@@ -108,6 +118,46 @@ describe("brain clean idle exit", () => {
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...confirmed }), JSON.stringify(confirmed)).toMatchObject({ retry: false });
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...unknown }), JSON.stringify(unknown)).toMatchObject({ retry: true });
     }
+  });
+
+  it("counts a signed-in machine as alone only from a good directory list naming nothing else, and asks only when it decides", async () => {
+    const row = (machineKey: string) => ({ machineKey }) as never;
+    expect(countOtherAccountMachines({ state: "ok", machines: [row(" MK_Local ")] }, "mk_local")).toBe(0);
+    expect(countOtherAccountMachines({ state: "ok", machines: [] }, "mk_local")).toBe(0);
+    expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local"), row("mk_cloud")] }, "mk_local")).toBe(1);
+    expect(countOtherAccountMachines({ state: "unavailable", machines: [] }, "mk_local")).toBeNull();
+    expect(countOtherAccountMachines({ state: "auth_expired", machines: [] }, "mk_local")).toBeNull();
+    expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local")] }, null)).toBeNull();
+
+    const accountOtherMachines = vi.fn(async (): Promise<number | null> => 0);
+    const sources = (patch: { pairedDevices?: number; machines?: () => Promise<number | null> }) => ({
+      supervised: () => true,
+      embedded: false,
+      cloudComputer: () => false,
+      presence: () => ({ desktopClients: 0, remoteClients: 0, desktopQuitNotedAtMs: -BRAIN_CLEAN_IDLE_EXIT_GRACE_MS * 2, wakeHoldLeftMs: 0 }),
+      openConnections: () => false,
+      bootedRuntimes: async () => [],
+      readActivity: async () => ({ idle: true, activeAgentCliSessions: 0, nextScheduledWakeAtMs: null }) as never,
+      activeRemoteRuns: () => 0,
+      commandIdle: () => true,
+      pairedDevices: () => patch.pairedDevices ?? 0,
+      accountSignedIn: () => true,
+      accountOtherMachines: patch.machines ?? accountOtherMachines,
+      scouts: () => 0,
+      updateInFlight: () => false,
+    });
+    // A paired phone holds it already: the account directory is never asked.
+    const held = await readBrainCleanIdleExitFacts(sources({ pairedDevices: 1 }));
+    expect(decideBrainCleanIdleExit(held)).toMatchObject({ exit: false, blocker: "paired_devices" });
+    expect(accountOtherMachines).not.toHaveBeenCalled();
+    // Everything else clear: asked once, and alone on the account it exits.
+    expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({})))).toEqual({ exit: true });
+    expect(accountOtherMachines).toHaveBeenCalledTimes(1);
+    // A second machine, or a directory that could not be asked, holds it.
+    expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({ machines: async () => 1 }))))
+      .toMatchObject({ exit: false, blocker: "account_other_devices", retry: false });
+    expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({ machines: async () => { throw new Error("offline"); } }))))
+      .toMatchObject({ exit: false, blocker: "account_unknown", retry: true });
   });
 
   it("exits 0 only from the clean idle exit; every other stop of a service brain asks for a restart", () => {

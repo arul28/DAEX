@@ -70,5 +70,8 @@ export function createBrainLogger(
       fileLogger.error(event, meta);
       mirror("error", event, meta);
     },
+    // A brain about to exit (the clean idle exit) writes its last lines now;
+    // without this the decision line was lost with the process.
+    flushSync: () => fileLogger.flushSync?.(),
   };
 }

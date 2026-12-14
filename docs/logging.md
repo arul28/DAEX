@@ -90,8 +90,11 @@ Rules:
 The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
 `brain.clean_idle_exit` to `brain.jsonl` and flushes before it exits 0, and
 `brain.clean_idle_exit_held` (`blocker`: a closed code such as `work_running`,
-`paired_devices` or `account_signed_in`) once per change while a condition
-holds it. The Windows supervisor log says `exited cleanly while idle`; the
+`paired_devices`, `account_other_devices` (the account has another machine),
+`account_unknown` (signed in, and the sign-in or the account's machine list
+could not be read) or `lane_shares`) once per change while a condition holds
+it. A turn the quit kept running gives back its provider process as soon as it
+ends (`brain.quit_turn_agents_released`), and the exit looks again then. The Windows supervisor log says `exited cleanly while idle`; the
 macOS watchdog reports `idle_exited`.
 
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
@@ -476,9 +479,13 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   or `failed`, one-hour dedupe.
 - `brain_idle_exit` (`mode: "automatic"`, `cli`): `completed` when the brain
   made its clean idle exit after the app quit, or the coarse reason it stayed
-  (`hold_account`, `hold_devices`, `hold_automations`, `hold_work`,
-  `hold_schedule`) from `brainCleanIdleExit.ts`. One per quit at most, four-hour
-  dedupe per outcome; never which device, automation or account.
+  (`hold_account_unknown`: signed in and the sign-in or the account's machine
+  list could not be read; `hold_other_devices`: the account has another
+  computer or DAEX Cloud computer, or this machine hosts a lane share;
+  `hold_devices`, `hold_automations`, `hold_work`, `hold_schedule`) from
+  `brainCleanIdleExit.ts`. A signed-in account with no other machine, no paired
+  device and no lane share exits like a signed-out one. One per quit at most,
+  four-hour dedupe per outcome; never which device, automation or account.
 - `automatic_whats_new` (`desktop`): `suppressed` (`mode: "automatic"`, full
   What's New overlay stayed quiet after an automatic install), `opened`
   (`mode: "manual"`, user clicked the quiet pill), or `dismissed`

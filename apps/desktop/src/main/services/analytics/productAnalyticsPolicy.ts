@@ -983,7 +983,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "renderer_only", "desktop_and_brain", "brain_only",
     // What kept the brain running after the app quit (`brain_idle_exit`,
     // feature "updates"). Coarse and closed: never which device or automation.
-    "hold_account", "hold_devices", "hold_automations", "hold_work", "hold_schedule",
+    "hold_account_unknown", "hold_other_devices", "hold_devices", "hold_automations", "hold_work", "hold_schedule",
     "gate_rejected", "download_failed", "verify_failed", "stage_failed", "apply_failed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.

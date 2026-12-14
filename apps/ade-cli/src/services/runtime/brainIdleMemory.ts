@@ -75,6 +75,14 @@ const MIN_IDLE_RELEASE_INTERVAL_MS = 10 * 60_000;
 const UNATTENDED_AGENT_IDLE_MS = 15_000;
 /** How often the unattended release looks again while a chat still runs. */
 const UNATTENDED_AGENT_RECHECK_MS = 10_000;
+/**
+ * After the desktop quit, a turn that was kept running gives back its
+ * provider process this soon after it ends (its done event committed, its
+ * chat back to idle), not after the unattended release's 15 s idle wait and
+ * 10 s recheck. Retried a few times, as a chat can read busy for a moment
+ * after its done event.
+ */
+const QUIT_TURN_SETTLED_RELEASE_MS = [1_500, 4_000, 10_000] as const;
 /** `ADE_BRAIN_IDLE_MEMORY_RELEASE=0` turns stage 2 off, for a comparison run. */
 const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
 
@@ -104,6 +112,7 @@ let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let agentTimer: ReturnType<typeof setTimeout> | null = null;
+let quitTurnTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopQuitReleasedAtMs = Number.NEGATIVE_INFINITY;
@@ -185,6 +194,8 @@ export function noteUserClientOpened(kind: UserClientKind): void {
   idleTimer = null;
   if (agentTimer) clearTimeout(agentTimer);
   agentTimer = null;
+  if (quitTurnTimer) clearTimeout(quitTurnTimer);
+  quitTurnTimer = null;
 }
 
 /**
@@ -294,6 +305,61 @@ export function noteDesktopQuitting(sources: IdleMemorySources | null): DesktopQ
     releasedMemory = true;
   }
   return { releasedAgents, keptAgents, releasedMemory };
+}
+
+/** Nobody can read a reply: the desktop quit and no client of any kind came back. */
+function desktopQuitUnattended(): boolean {
+  return desktopQuitNotedAtMs != null && desktopClients === 0 && remoteClients === 0 && latestSources != null;
+}
+
+/**
+ * A chat's turn reached a terminal state (completed, failed, interrupted).
+ * When it was a turn the desktop quit kept running and nobody came back, its
+ * provider process (and that process's own children, such as its MCP
+ * servers) goes now, by the same guarded release as the quit itself, and the
+ * clean idle exit looks again at once. A turn still running, a pending
+ * approval, background work and a provider-hosted schedule keep their
+ * process; a client that connects first cancels it.
+ */
+export function noteAgentTurnSettled(): void {
+  if (!desktopQuitUnattended() || quitTurnTimer) return;
+  scheduleQuitTurnRelease(0);
+}
+
+function scheduleQuitTurnRelease(attempt: number): void {
+  quitTurnTimer = setTimeout(() => {
+    quitTurnTimer = null;
+    if (!desktopQuitUnattended() || !latestSources) return;
+    if (wakeHoldLeftMs() > 0) return;
+    const runtimes = safeList(latestSources);
+    if (anySyncDeviceConnected(runtimes)) return;
+    let released = 0;
+    let kept = 0;
+    for (const runtime of runtimes) {
+      try {
+        const result = runtime.agentChatService?.releaseUnattendedRuntimes?.(0);
+        released += result?.released ?? 0;
+        kept += result?.kept ?? 0;
+      } catch {
+        kept += 1;
+      }
+    }
+    if (released > 0) {
+      machineLogger()?.info("brain.quit_turn_agents_released", { released, kept, attempt });
+      // The clean idle exit may follow within the second: keep this line.
+      machineLogger()?.flushSync?.();
+      if (process.env[IDLE_RELEASE_ENV]?.trim() !== "0") {
+        agentsReleasedSinceIdleRelease = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        scheduleIdleRelease(LOOP_PROBE_MS);
+      }
+    }
+    // The clean idle exit was held by the running turn (or stopped looking):
+    // it looks again now instead of at its next recheck.
+    notifyDesktopQuitListeners();
+    if (kept > 0 && attempt + 1 < QUIT_TURN_SETTLED_RELEASE_MS.length) scheduleQuitTurnRelease(attempt + 1);
+  }, QUIT_TURN_SETTLED_RELEASE_MS[attempt]);
+  quitTurnTimer.unref?.();
 }
 
 /**

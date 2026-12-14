@@ -41,8 +41,10 @@
    opacity, and loops again on the first input. One small looping pulse keeps
    the compositor drawing frames: a 16 px duty-cycled pulse cost about 1.3 %
    of a core in Chromium at rest, more than the rest of an idle window. Not
-   for signs of work that runs (spinners of a turn, a working row). */
-html.caret-resting .ade-rests-when-idle {
+   for signs of work that runs (spinners of a turn, a working row). A window
+   in the background rests them at once: nobody is looking at it. */
+html.caret-resting .ade-rests-when-idle,
+html[data-window-blurred] .ade-rests-when-idle {
   animation: none !important;
 }
 
