@@ -127,7 +127,7 @@ export class BotCallError extends Error {
   constructor(message: string, readonly code: string, readonly kind: "policy" | "role" | "params" | "route" = "route") {
     super(message);
     this.name = "BotCallError";
-    if (code === "no_session") {
+    if (code === "no_session" || code === "bot_deleted" || code === "bot_not_hosted_here") {
       markExpected(this, "user");
     }
   }
@@ -1141,7 +1141,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (deferred.read().length === 0) stopDeferredFastSync();
       return { cancelled: true, removed: removal.removed };
     }
-    const resolution = resolve(req.botId);
+    let resolution = resolve(req.botId);
+    // A move can reach the caller before its destination. Refresh once,
+    // then still enforce the hosted-here boundary on inbound calls.
+    if (resolution.kind !== "local" && resolution.kind !== "deleted") {
+      await registry.synced?.().catch(() => false);
+      resolution = resolve(req.botId);
+    }
     if (resolution.kind === "cloud" && req.method === "chat.startScout") {
       // A new DAEX Cloud scout has no computer to send to yet: this brain
       // queues the message (and starts the computer) on the person's behalf.
@@ -1220,9 +1226,23 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     return answer.result;
   };
 
-  const portCall = async (request: BotsCallRequest): Promise<unknown> => {
+  const portCall = async (request: BotsCallRequest, refreshed = false): Promise<unknown> => {
     const req = withOwnId(request);
     const resolution = resolve(req.botId);
+    const send = async (machineKey: string, wake: boolean) => {
+      try {
+        return await callOnMachine(machineKey, req, wake);
+      } catch (error) {
+        // Only a typed refusal before dispatch permits a retry. A transport
+        // failure may have happened after the remote operation completed.
+        if (refreshed || !isRecord(error) || error.code !== "bot_not_hosted_here") throw error;
+        await registry.synced().catch(() => false);
+        const next = resolve(req.botId);
+        if ((next.kind === "machine" || next.kind === "cloud")
+          && (await findAccountMachine(next.home))?.machineKey === machineKey) throw error;
+        return portCall(req, true);
+      }
+    };
     switch (resolution.kind) {
       case "local": {
         // The scout tools run at cto role in a chat: an agent, not the person.
@@ -1235,13 +1255,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         if (!machine || !machine.online) {
           throw new BotCallError(`${resolution.home.name} is offline, so ${resolution.bot.name} can't answer. Nothing was sent; try again when it is on.`, "home_offline");
         }
-        return await callOnMachine(machine.machineKey, req, false);
+        return await send(machine.machineKey, false);
       }
       case "cloud": {
         const machine = await findAccountMachine(resolution.home);
         if (!machine) throw new BotCallError(`${resolution.bot.name}'s ${BRAND.CLOUD_NAME} computer isn't ready yet. Ask it something to start it.`, "home_starting");
         // A read never starts a resting computer (its copy answers instead); work does.
-        return await callOnMachine(machine.machineKey, req, !isReadMethod(req.method));
+        return await send(machine.machineKey, !isReadMethod(req.method));
       }
       case "deleted":
         throw new BotCallError(`That ${BRAND.BOT_NOUN} was deleted.`, "bot_deleted");

@@ -228,6 +228,8 @@ export interface ShareProvider {
 
 /** Narrow encrypted vault storage adapter (wired to DAEX's `accountVaultStore`). */
 export type AppDropVaultStore = {
+  /** Only the signed-in account's AppDrop store exposes discovery. */
+  listKeys?(): string[];
   get(key: string): Promise<string | null> | string | null;
   set(key: string, value: string): Promise<unknown> | unknown;
 };
@@ -1880,15 +1882,28 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           throw new AppDropShareError(`Could not read saved AppDrop links (${read.detail}); nothing was revoked.`, "api_error");
         }
         const saved = read.found;
+        // Only an explicit id can reach another scope. Never enumerate device keys.
+        const parsed = input.linkOrId?.trim() ? parseAppDropLink(input.linkOrId) : null;
+        if (parsed && stores.vault?.listKeys) {
+          const localKeys = new Set(saved.filter((entry) => entry.store === stores.vault).map((entry) => entry.key));
+          for (const key of stores.vault.listKeys()) {
+            if (localKeys.has(key)) continue;
+            const other = await readEveryScoped({ vault: stores.vault, deviceVault: null }, [key]);
+            if (other.status === "ok") {
+              saved.push(...other.found.filter((entry) =>
+                Object.values(entry.envelope.records).some((record) => record.dropId === parsed.id)));
+            }
+          }
+        }
         const allRecords = saved.flatMap((entry) => Object.values(entry.envelope.records));
         const targets = new Map<string, { record: SavedAppDropVaultRecord | null; manageKey: string | null; shareUrl: string }>();
         if (typeof input.linkOrId === "string" && !input.linkOrId.trim()) {
           // A blank link is a mistake (an unset variable), never "the latest one".
           throw new AppDropShareError("The AppDrop link to revoke is empty; nothing was revoked.", "api_error");
         }
-        if (input.linkOrId?.trim()) {
-          const parsed = parseAppDropLink(input.linkOrId);
-          const match = allRecords.find((rec) => rec.dropId === parsed.id) ?? null;
+        if (parsed) {
+          const match = allRecords.filter((rec) => rec.dropId === parsed.id)
+            .reduce<SavedAppDropVaultRecord | undefined>((best, rec) => newerRecord(best, rec), undefined) ?? null;
           targets.set(parsed.id, { record: match, manageKey: parsed.key ?? match?.manageKey ?? null, shareUrl: match?.shareUrl ?? `${origin}/d/${parsed.id}` });
         } else {
           // The latest is the most recently shared app across every store and key.

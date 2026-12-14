@@ -2726,6 +2726,9 @@ export async function createAdeRuntime(args: {
         backgroundMaintenance: true,
         appDropVault: accountVaultStore
           ? {
+            listKeys: () => accountVaultStore.list(ACCOUNT_SCOPE_ALL)
+              .filter((row) => row.kind === devices.APPDROP_VAULT_KIND && !row.deleted && row.readable && !row.withheld)
+              .map((row) => row.key),
             get: (key) => accountVaultStore.get(ACCOUNT_SCOPE_ALL, devices.APPDROP_VAULT_KIND, key) ?? null,
             set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, devices.APPDROP_VAULT_KIND, key, value),
           }

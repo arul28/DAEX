@@ -691,6 +691,13 @@ export class RuntimeRpcClient {
         rpcError.data && typeof rpcError.data === "object" ? (rpcError.data as { frames?: unknown }).frames : null,
       );
       if (brainFrames.length) rebuilt.brainFrames = brainFrames;
+      const scoutCode = pending.method === "bots.call" && rpcError.data && typeof rpcError.data === "object"
+        ? (rpcError.data as { code?: unknown }).code : null;
+      if (scoutCode === "bot_not_hosted_here" || scoutCode === "bot_deleted" || scoutCode === "no_session") {
+        Object.assign(rebuilt, { code: scoutCode });
+        pending.reject(markExpectedFromWire(rebuilt, "user"));
+        return;
+      }
       pending.reject(markExpectedFromWire(rebuilt, rpcError.expected));
       return;
     }

@@ -1,7 +1,6 @@
 import path from "node:path";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { formatBytes } from "./commands/setupRender";
 
 type JsonObject = Record<string, unknown>;
 
@@ -281,27 +280,10 @@ export function formatAppleShareCrashesText(value: unknown): string {
 export function formatAppleShareDryRunText(value: unknown): string {
   const rec = asRecord(value);
   if (!rec) return String(value ?? "");
-  const lines: string[] = [rec.ready === false ? "Dry run: a real share would stop (nothing was built or uploaded)." : "Dry run: nothing was built or uploaded."];
-  const ipa = asRecord(rec.ipa);
-  if (ipa) {
-    lines.push(`  App:        ${String(ipa.appName ?? "App")} (${String(ipa.bundleId ?? "")}) ${ipa.shortVersion ? `v${String(ipa.shortVersion)} ` : ""}(${String(ipa.version ?? "")})`);
-    if (typeof ipa.sizeBytes === "number") lines.push(`  Size:       ${formatBytes(ipa.sizeBytes)} (AppDrop limit 500 MB)`);
-  }
-  const build = asRecord(rec.build);
-  if (build) {
-    lines.push(`  Project:    ${String(build.projectKind ?? "unknown")} in ${String(build.appDir ?? ".")}${build.containerPath ? ` (${String(build.containerPath)})` : ""}`);
-  }
-  const link = rec.linkAction === "update"
-    ? `update ${String(rec.existingShareUrl ?? "the saved link")}`
-    : rec.linkAction === "unknown"
-      ? `decided by the built app's bundle id (update ${String(rec.existingShareUrl ?? "the saved link")} if it matches, else a new public link)`
-      : "create a new public link";
-  lines.push(`  Link:       ${link}`);
-  const wouldDo = Array.isArray(rec.wouldDo) ? rec.wouldDo.filter((step): step is string => typeof step === "string") : [];
-  if (wouldDo.length) {
-    lines.push("", "A real share would:");
-    wouldDo.forEach((step, index) => lines.push(`  ${index + 1}. ${step}`));
-  }
+  const lines = ["Dry run · Nothing uploaded."];
+  if (Array.isArray(rec.wouldDo)) lines.push(...rec.wouldDo.filter((step): step is string => typeof step === "string"));
+  const appDir = asRecord(rec.build)?.appDir;
+  if (typeof appDir === "string" && appDir !== ".") lines.push(`App folder: ${appDir}`);
   const blockers = Array.isArray(rec.blockers) ? rec.blockers.filter((item): item is string => typeof item === "string") : [];
   if (blockers.length) {
     lines.push("", "Would stop on:");
@@ -313,12 +295,6 @@ export function formatAppleShareDryRunText(value: unknown): string {
   if (warnings.length) {
     lines.push("", "Free Apple ID capability warnings:");
     for (const w of warnings) lines.push(`  ! ${String(w.title ?? w.kind)}: ${String(w.detail ?? "")}`);
-  }
-  if (typeof rec.transparentNotice === "string" && rec.transparentNotice) lines.push("", rec.transparentNotice);
-  const steps = Array.isArray(rec.iphoneSetupSteps) ? rec.iphoneSetupSteps.filter((s): s is string => typeof s === "string") : [];
-  if (steps.length) {
-    lines.push("", "First-time iPhone install steps:");
-    steps.forEach((step, index) => lines.push(`  ${index + 1}. ${step}`));
   }
   return lines.join("\n");
 }

@@ -28957,6 +28957,11 @@ async function runAccountMachineConnect(
       });
     }
     paired = unwrapped;
+  } catch (error) {
+    if (!(error instanceof Error) || !/account\.pairMachine requires the cto role/i.test(error.message)) throw error;
+    throw new CliUsageError(
+      `Already paired? Use --machine ${quoteShellArg(plan.machine)}. For new pairing, run daex machines connect from your terminal.`,
+    );
   } finally {
     await connection.close();
   }
@@ -31490,6 +31495,15 @@ async function createConnection(
     null;
   const legacySocketPath = explicitEndpoint || layout.socketPath;
   const autoRegisterProject = args.autoRegisterProject ?? true;
+  // Refuse before opening either socket, including the legacy fallback.
+  if (socketPathOverride && autoRegisterProject && !options.headless) {
+    const conflict = inheritedProjectRootConflict(options);
+    if (conflict && fs.existsSync(conflict.inherited)) {
+      throw new CliUsageError(
+        `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
+      );
+    }
+  }
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
   /** The refusal for a live-only `feature` that reached no brain, with the reason when one is known. */
@@ -50507,7 +50521,7 @@ async function runCli(
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
-  const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
+  const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);

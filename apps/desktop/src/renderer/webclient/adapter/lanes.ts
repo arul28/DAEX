@@ -12,7 +12,7 @@ import {
 } from "../../../shared/types";
 import type { NewLaneDefaults } from "../../../shared/laneStart";
 import type { AdapterInfra, AdeNamespace } from "./types";
-import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
+import { assertWebRuntimePinRoutable, isWebRuntimePinUnroutableError, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 
 export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes"> {
@@ -66,9 +66,17 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
   };
 
   const lanes: Record<string, unknown> = {
-    list: async (args?: unknown, pin?: RuntimePinArg) => {
-      guardPin("list", pin);
-      return await commands.call("lanes.list", asRecord(args), {
+    list: (args?: unknown, pin?: RuntimePinArg) => {
+      try {
+        guardPin("list", pin);
+      } catch (error) {
+        // A machine switch may abandon this read. Observe only that rejection
+        // while preserving it for callers that still await the original promise.
+        const refused = Promise.reject(error);
+        if (isWebRuntimePinUnroutableError(error)) void refused.catch(() => {});
+        return refused;
+      }
+      return commands.call("lanes.list", asRecord(args), {
         fallback: lanesUnavailable,
         idempotent: true,
         cacheTtlMs: 3_000,
