@@ -279,17 +279,28 @@ export function createModelRouterService(args: {
   let lastSweepMs = 0;
   let warnedWrite = false;
 
+  let appendChain: Promise<void> = Promise.resolve();
+  let ensuredUsageDir = false;
+
   const append = (row: RouterShadowDecisionRow | RouterShadowOutcomeRow): void => {
-    try {
-      fs.mkdirSync(args.usageDir, { recursive: true });
-      const month = row.at.slice(0, 7);
-      fs.appendFileSync(path.join(args.usageDir, `${SHADOW_FILE_PREFIX}${month}.jsonl`), `${JSON.stringify(row)}\n`, "utf8");
-    } catch (error) {
-      if (!warnedWrite) {
-        warnedWrite = true;
-        args.logger?.warn("router.shadow_write_failed", { error: getErrorMessage(error) });
+    const month = row.at.slice(0, 7);
+    const targetPath = path.join(args.usageDir, `${SHADOW_FILE_PREFIX}${month}.jsonl`);
+    const line = `${JSON.stringify(row)}\n`;
+    appendChain = appendChain.catch(() => {}).then(async () => {
+      try {
+        if (!ensuredUsageDir) {
+          await fs.promises.mkdir(args.usageDir, { recursive: true });
+          ensuredUsageDir = true;
+        }
+        await fs.promises.appendFile(targetPath, line, "utf8");
+      } catch (error) {
+        ensuredUsageDir = false;
+        if (!warnedWrite) {
+          warnedWrite = true;
+          args.logger?.warn("router.shadow_write_failed", { error: getErrorMessage(error) });
+        }
       }
-    }
+    });
   };
 
   const loadCatalog = async (): Promise<ModelRoute[]> => {
@@ -562,6 +573,7 @@ export function createModelRouterService(args: {
   sweepTimer?.unref?.();
 
   const readShadowRows = async (sinceMs: number): Promise<Array<RouterShadowDecisionRow | RouterShadowOutcomeRow>> => {
+    await appendChain.catch(() => {});
     const rows: Array<RouterShadowDecisionRow | RouterShadowOutcomeRow> = [];
     let files: string[] = [];
     try {

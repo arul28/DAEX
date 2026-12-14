@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import { writeFileAtomic } from "../state/durableFile";
+import { writeFileAtomicAsync } from "../state/durableFile";
 import { isModelRegistrySnapshot, type ModelRegistrySnapshot } from "../../../shared/routerRegistry";
 import { BRAND } from "../../../shared/brand";
 
@@ -88,17 +88,24 @@ export function createModelRegistryStore(args: {
     return cache;
   };
 
-  const save = (next: CacheFile): void => {
+  let saveChain: Promise<void> = Promise.resolve();
+
+  const save = async (next: CacheFile): Promise<void> => {
     cache = next;
-    try {
-      fs.mkdirSync(args.dir, { recursive: true });
-      // The canonical atomic writer: it replaces the target through a rename
-      // (with the Windows EPERM/EACCES/EBUSY copy fallback) and names its temp
-      // file so a crashed write is swept by `cleanupAbandonedTempFiles`.
-      writeFileAtomic(cachePath, JSON.stringify(next));
-    } catch (error) {
-      args.logger?.warn("router.registry_cache_write_failed", { error: getErrorMessage(error) });
-    }
+    const payload = JSON.stringify(next);
+    const write = saveChain.catch(() => {}).then(async () => {
+      try {
+        await fs.promises.mkdir(args.dir, { recursive: true });
+        // The canonical atomic writer: it replaces the target through a rename
+        // (with the Windows EPERM/EACCES/EBUSY copy fallback) and names its temp
+        // file so a crashed write is swept by `cleanupAbandonedTempFiles`.
+        await writeFileAtomicAsync(cachePath, payload);
+      } catch (error) {
+        args.logger?.warn("router.registry_cache_write_failed", { error: getErrorMessage(error) });
+      }
+    });
+    saveChain = write;
+    await write;
   };
 
   const status = (): ModelRegistryStatus => {
@@ -124,13 +131,13 @@ export function createModelRegistryStore(args: {
     }
     if (result.status === "ok") {
       if (isModelRegistrySnapshot(result.snapshot)) {
-        save({ etag: result.etag, fetchedAt: new Date(now()).toISOString(), snapshot: result.snapshot });
+        await save({ etag: result.etag, fetchedAt: new Date(now()).toISOString(), snapshot: result.snapshot });
         lastError = null;
       } else {
         lastError = `the registry answer is not a snapshot this ${BRAND.NAME} version reads`;
       }
     } else if (result.status === "not_modified") {
-      if (current) save({ ...current, fetchedAt: new Date(now()).toISOString() });
+      if (current) await save({ ...current, fetchedAt: new Date(now()).toISOString() });
       lastError = null;
     } else {
       lastError = result.message;

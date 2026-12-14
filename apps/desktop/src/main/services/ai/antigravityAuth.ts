@@ -26,6 +26,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { execFileOffThread, offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import fs from "node:fs";
 // Default import (not named destructuring) so vi.spyOn(os, "homedir") intercepts reads.
 import os from "node:os";
@@ -380,20 +381,34 @@ export function antigravityKeyringItemExists(
   const probe = keyringPresenceProbe(platform, env);
   if (!probe) return Promise.resolve(false);
   const generation = keyringGeneration;
-  const asked = new Promise<boolean>((resolve) => {
-    execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024 }, (error, stdout) => {
-      const present = !error ? probe.present(String(stdout ?? ""))
-        : probe.notFoundExit !== undefined && error.code === probe.notFoundExit ? false
-          : null;
-      const ttlMs = error?.killed ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
-      const createdAtMs = present === true ? probe.createdAtMs?.(String(stdout ?? "")) ?? null : null;
-      if (generation === keyringGeneration) {
-        keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
-        keyringInFlight = null;
-      }
-      resolve(present === true);
-    });
-  });
+  const asked = offThreadSpawnEnabled()
+    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024 }).then((result) => {
+        const hasError = Boolean(result.error) || (result.exitCode !== null && result.exitCode !== 0);
+        const present = !hasError ? probe.present(result.stdout)
+          : probe.notFoundExit !== undefined && result.exitCode === probe.notFoundExit ? false
+            : null;
+        const ttlMs = result.timedOut ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
+        const createdAtMs = present === true ? probe.createdAtMs?.(result.stdout) ?? null : null;
+        if (generation === keyringGeneration) {
+          keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
+          keyringInFlight = null;
+        }
+        return present === true;
+      })
+    : new Promise<boolean>((resolve) => {
+        execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024 }, (error, stdout) => {
+          const present = !error ? probe.present(String(stdout ?? ""))
+            : probe.notFoundExit !== undefined && error.code === probe.notFoundExit ? false
+              : null;
+          const ttlMs = error?.killed ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
+          const createdAtMs = present === true ? probe.createdAtMs?.(String(stdout ?? "")) ?? null : null;
+          if (generation === keyringGeneration) {
+            keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
+            keyringInFlight = null;
+          }
+          resolve(present === true);
+        });
+      });
   keyringInFlight = asked;
   return asked;
 }
@@ -419,10 +434,33 @@ const WINDOWS_CRED_DELETE_SCRIPT = [
 function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platform): Promise<boolean> {
   const powershell = windowsPowerShellCommand(platform);
   const script = WINDOWS_CRED_DELETE_SCRIPT.replace("__TARGET__", () => target.replace(/'/g, "''"));
+  const psArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"];
+  if (offThreadSpawnEnabled()) {
+    return new Promise((resolve) => {
+      const child = spawnOffThread(powershell, psArgs);
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        child.killTree("SIGTERM");
+        finish(false);
+      }, 30_000);
+      timer.unref?.();
+      child.stdout.resume();
+      child.stderr.resume();
+      child.on("error", () => finish(false));
+      child.on("close", (code) => finish(code === 0));
+      child.stdin.end(script);
+    });
+  }
   return new Promise((resolve) => {
     const child = execFile(
       powershell,
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+      psArgs,
       { timeout: 30_000, windowsHide: true, maxBuffer: 64 * 1024 },
       (error) => resolve(!error),
     );
@@ -435,9 +473,18 @@ function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platfor
 export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<void> {
   const probe = keyringPresenceProbe(platform, env);
   if (!probe) return;
-  const run = (args: string[]) => new Promise<string>((resolve, reject) => {
-    execFile(probe.command, args, { timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? ""))));
-  });
+  const run = (args: string[]) => {
+    if (offThreadSpawnEnabled()) {
+      return execFileOffThread(probe.command, args, { timeoutMs: 10_000, maxBuffer: 64 * 1024 }).then((result) => {
+        if (result.error) throw result.error;
+        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `${probe.command} exited ${result.exitCode ?? "null"}`);
+        return result.stdout;
+      });
+    }
+    return new Promise<string>((resolve, reject) => {
+      execFile(probe.command, args, { timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? ""))));
+    });
+  };
   try {
     if (platform === "darwin") await run(["delete-generic-password", ...probe.args.slice(1)]);
     else if (platform === "win32") {

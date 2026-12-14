@@ -58,7 +58,7 @@ import { acpDialectFor } from "./acpDialects";
 import { ACP_EFFORT_LADDER } from "./acpDialects/shared";
 import { resolveAdeCacheFile } from "../../shared/adeCacheFile";
 import { runAfterLaunchQuiet } from "../../shared/launchQuiet";
-import { writeTextAtomic } from "../../shared/utils";
+import { writeFileAtomicAsync } from "../../state/durableFile";
 import { createFailureBackoff, type FailureBackoff } from "../../../../shared/failureBackoff";
 import {
   ACP_METHOD,
@@ -177,21 +177,19 @@ function isDescriptorFor(provider: AcpModelProviderGroup, value: unknown): value
     && Boolean(record.capabilities && typeof record.capabilities === "object");
 }
 
-function readFile(): PersistedFile {
-  if (fileMemo) return fileMemo;
+function parsePersistedFile(raw: string): PersistedFile {
   const empty: PersistedFile = { version: CACHE_FILE_VERSION, providers: {} };
   try {
-    const parsed = JSON.parse(fs.readFileSync(cacheFilePath(), "utf8")) as unknown;
+    const parsed = JSON.parse(raw) as unknown;
     const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
     if (!record || record.version !== CACHE_FILE_VERSION || !record.providers || typeof record.providers !== "object") {
-      fileMemo = empty;
       return empty;
     }
     const providers: PersistedFile["providers"] = {};
-    for (const [key, raw] of Object.entries(record.providers as Record<string, unknown>)) {
+    for (const [key, rawEntry] of Object.entries(record.providers as Record<string, unknown>)) {
       const provider = key as AcpModelProviderGroup;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-      const entry = raw as Record<string, unknown>;
+      if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+      const entry = rawEntry as Record<string, unknown>;
       if (typeof entry.savedAt !== "number" || !Number.isFinite(entry.savedAt)) continue;
       if (!Array.isArray(entry.models)) continue;
       const revision = typeof entry.revision === "number" ? entry.revision : 1;
@@ -199,11 +197,56 @@ function readFile(): PersistedFile {
       const models = entry.models.filter((model): model is ModelDescriptor => isDescriptorFor(provider, model));
       if (models.length) providers[provider] = { savedAt: entry.savedAt, models, ...(revision > 1 ? { revision } : {}) };
     }
-    fileMemo = { version: CACHE_FILE_VERSION, providers };
+    return { version: CACHE_FILE_VERSION, providers };
+  } catch {
+    return empty;
+  }
+}
+
+function readFile(): PersistedFile {
+  if (fileMemo) return fileMemo;
+  const empty: PersistedFile = { version: CACHE_FILE_VERSION, providers: {} };
+  try {
+    fileMemo = parsePersistedFile(fs.readFileSync(cacheFilePath(), "utf8"));
   } catch {
     fileMemo = empty;
   }
   return fileMemo;
+}
+
+async function readFileAsync(): Promise<PersistedFile> {
+  if (fileMemo) return fileMemo;
+  const empty: PersistedFile = { version: CACHE_FILE_VERSION, providers: {} };
+  try {
+    const parsed = parsePersistedFile(await fs.promises.readFile(cacheFilePath(), "utf8"));
+    fileMemo ??= parsed;
+  } catch {
+    fileMemo ??= empty;
+  }
+  return fileMemo;
+}
+
+let pendingPersist: { filePath: string; payload: string } | null = null;
+let persistLoop: Promise<void> | null = null;
+
+function drainPersistQueue(): Promise<void> {
+  if (persistLoop) return persistLoop;
+  persistLoop = (async () => {
+    while (pendingPersist) {
+      const next = pendingPersist;
+      pendingPersist = null;
+      try {
+        await fs.promises.mkdir(path.dirname(next.filePath), { recursive: true });
+        await writeFileAtomicAsync(next.filePath, next.payload);
+      } catch {
+        // The in-memory registry already has the list; only the restart copy is lost.
+      }
+    }
+  })().finally(() => {
+    persistLoop = null;
+    if (pendingPersist) void drainPersistQueue();
+  });
+  return persistLoop;
 }
 
 /**
@@ -219,11 +262,13 @@ function persist(provider: AcpModelProviderGroup, models: ModelDescriptor[], sav
     providers: { ...current.providers, [provider]: { savedAt, models, ...(revision ? { revision } : {}) } },
   };
   fileMemo = next;
-  try {
-    writeTextAtomic(cacheFilePath(), JSON.stringify(next));
-  } catch {
-    // The in-memory registry already has the list; only the restart copy is lost.
-  }
+  pendingPersist = { filePath: cacheFilePath(), payload: JSON.stringify(next) };
+  void drainPersistQueue();
+}
+
+/** Wait for any queued async disk persistence to finish (for tests). */
+export function flushPersistedAcpModelCatalogs(): Promise<void> {
+  return pendingPersist ? drainPersistQueue() : (persistLoop ?? Promise.resolve());
 }
 
 /**
@@ -234,6 +279,17 @@ export function applyPersistedAcpModelCatalogs(): void {
   if (appliedFromDisk) return;
   appliedFromDisk = true;
   for (const [provider, entry] of Object.entries(readFile().providers) as Array<[AcpModelProviderGroup, PersistedCatalog]>) {
+    if (!hasLiveAcpModelCatalog(provider)) replaceDynamicAcpModelDescriptors(provider, entry.models);
+  }
+}
+
+/** Non-blocking counterpart to {@link applyPersistedAcpModelCatalogs} for async catalog reads. */
+export async function applyPersistedAcpModelCatalogsAsync(): Promise<void> {
+  if (appliedFromDisk) return;
+  const loaded = await readFileAsync();
+  if (appliedFromDisk) return;
+  appliedFromDisk = true;
+  for (const [provider, entry] of Object.entries(loaded.providers) as Array<[AcpModelProviderGroup, PersistedCatalog]>) {
     if (!hasLiveAcpModelCatalog(provider)) replaceDynamicAcpModelDescriptors(provider, entry.models);
   }
 }
@@ -313,7 +369,7 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
   // A throwaway cwd: agents that keep a session record per cwd file the probe
   // away from every project.
   const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
-  fs.mkdirSync(cwd, { recursive: true });
+  await fs.promises.mkdir(cwd, { recursive: true });
   // Discovery runs ADE's pinned copy once it is on this machine; it never
   // starts that download (a model list read must not fetch hundreds of MB).
   const executable = resolveAcpExecutable(provider, { env });
@@ -491,12 +547,12 @@ export async function refreshAcpModelCatalog(
   provider: AcpModelProviderGroup,
   options?: DiscoveryOptions & { waitMs?: number; force?: boolean },
 ): Promise<void> {
-  applyPersistedAcpModelCatalogs();
+  await applyPersistedAcpModelCatalogsAsync();
   if (options?.force) {
     failureBackoff.delete(provider);
     lastEmptyAt.delete(provider);
   } else if (!hasCurrentRun(provider)) {
-    const saved = readFile().providers[provider];
+    const saved = (await readFileAsync()).providers[provider];
     if (saved && Date.now() - saved.savedAt < CATALOG_TTL_MS) return;
     if (!providerFailureBackoff(provider).canAttempt()) return;
     if (Date.now() - (lastEmptyAt.get(provider) ?? 0) < CATALOG_TTL_MS) return;
@@ -526,7 +582,12 @@ export function warmAcpModelCatalog(
   provider: AcpModelProviderGroup,
   options?: DiscoveryOptions,
 ): void {
-  applyPersistedAcpModelCatalogs();
+  if (!appliedFromDisk) {
+    void applyPersistedAcpModelCatalogsAsync().then(() => {
+      warmAcpModelCatalog(provider, options);
+    });
+    return;
+  }
   const saved = readFile().providers[provider];
   if (saved && Date.now() - saved.savedAt < CATALOG_TTL_MS) return;
   if (inFlight.has(provider) || hasCurrentRun(provider)) return;

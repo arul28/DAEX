@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import type { Logger } from "../logging/logger";
 import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import { parseProcessRows, terminateOrphanProcess, type ProcessRow } from "../shared/processOrphans";
@@ -91,6 +92,10 @@ export function selectOrphanedCursorSdkWorkers(
 }
 
 function execFileStdout(command: string, args: string[]): Promise<string> {
+  if (offThreadSpawnEnabled()) {
+    return execFileOffThread(command, args, { timeoutMs: 15_000, maxBuffer: 50 * 1024 * 1024 })
+      .then((result) => (result.error || result.exitCode !== 0 ? "" : result.stdout));
+  }
   return new Promise((resolve) => {
     execFile(
       command,

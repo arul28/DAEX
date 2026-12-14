@@ -20,6 +20,7 @@
  * change goes through MSP.
  */
 import { execFile } from "node:child_process";
+import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type {
   CapabilityName,
@@ -182,22 +183,40 @@ function str(value: unknown): string {
 }
 
 function runMuseJson(state: SettingsHost, args: string[]): Promise<Record<string, unknown>> {
+  const parseOutput = (errorMessage: string | null, stdout: string, stderr: string): Record<string, unknown> => {
+    const text = stdout.trim();
+    if (errorMessage && !text) {
+      const detail = stderr.trim().split(/\r?\n/).slice(-3).join(" ");
+      throw new Error(detail || errorMessage);
+    }
+    try {
+      return asRecord(JSON.parse(text));
+    } catch {
+      throw new Error(`muse ${args.slice(0, 3).join(" ")} did not answer with JSON.`);
+    }
+  };
+  if (offThreadSpawnEnabled()) {
+    return execFileOffThread(state.musePath, args, {
+      cwd: state.workspaceRoot,
+      env: state.env,
+      timeoutMs: CLI_TIMEOUT_MS,
+      maxBuffer: CLI_MAX_BUFFER,
+    }).then((result) => {
+      const errorMessage = result.error?.message
+        ?? (result.exitCode !== 0 ? `muse exited with code ${result.exitCode ?? "null"}` : null);
+      return parseOutput(errorMessage, result.stdout, result.stderr);
+    });
+  }
   return new Promise((resolve, reject) => {
     execFile(
       state.musePath,
       args,
       { cwd: state.workspaceRoot, env: state.env, timeout: CLI_TIMEOUT_MS, maxBuffer: CLI_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
-        const text = String(stdout ?? "").trim();
-        if (error && !text) {
-          const detail = String(stderr ?? "").trim().split(/\r?\n/).slice(-3).join(" ");
-          reject(new Error(detail || error.message));
-          return;
-        }
         try {
-          resolve(asRecord(JSON.parse(text)));
-        } catch {
-          reject(new Error(`muse ${args.slice(0, 3).join(" ")} did not answer with JSON.`));
+          resolve(parseOutput(error?.message ?? null, String(stdout ?? ""), String(stderr ?? "")));
+        } catch (err) {
+          reject(err);
         }
       },
     );

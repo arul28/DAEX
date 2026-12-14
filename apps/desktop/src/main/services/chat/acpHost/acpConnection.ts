@@ -32,6 +32,7 @@ import { withDaexEnvAliases } from "../../../../shared/envAliases";
 import { StringDecoder } from "node:string_decoder";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "../../logging/logger";
+import { offThreadSpawnEnabled, spawnOffThread } from "../../shared/offThreadSpawn";
 import { resolveCliSpawnInvocation } from "../../shared/processExecution";
 import { getErrorMessage, terminateChildProcessTree } from "../../shared/utils";
 import {
@@ -321,16 +322,23 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
   if (spawnPlan.scratchDir) prepareAcpScratchDir(spawnPlan.scratchDir);
   const child = args.spawnOverride
     ? args.spawnOverride(spawnPlan)
-    : (spawn(invocation.command, invocation.args, {
-        cwd: spawnPlan.cwd,
-        env: withDaexEnvAliases({ ...spawnPlan.env }),
-        stdio: ["pipe", "pipe", "pipe"],
-        // A process group on POSIX so the whole tree takes the signal. Windows
-        // uses `taskkill /T /F` inside terminateChildProcessTree instead.
-        detached: process.platform !== "win32",
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-      }) as ChildProcessWithoutNullStreams);
+    : offThreadSpawnEnabled()
+      ? (spawnOffThread(invocation.command, invocation.args, {
+          cwd: spawnPlan.cwd,
+          env: withDaexEnvAliases({ ...spawnPlan.env }),
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          keepStdinOpen: true,
+        }) as unknown as ChildProcessWithoutNullStreams)
+      : (spawn(invocation.command, invocation.args, {
+          cwd: spawnPlan.cwd,
+          env: withDaexEnvAliases({ ...spawnPlan.env }),
+          stdio: ["pipe", "pipe", "pipe"],
+          // A process group on POSIX so the whole tree takes the signal. Windows
+          // uses `taskkill /T /F` inside terminateChildProcessTree instead.
+          detached: process.platform !== "win32",
+          windowsHide: true,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+        }) as ChildProcessWithoutNullStreams);
   // An ACP agent can outlive any record of use: its copy stays while it runs.
   if (!args.spawnOverride) holdToolInstallsWhileRunning([spawnPlan.command, spawnPlan.args[0]], child);
 

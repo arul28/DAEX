@@ -41,6 +41,7 @@ import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { withImportedTurnBoundaries } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import {
   createCodexAppServerPool,
@@ -1987,7 +1988,7 @@ import { syncCloudLaneMirror } from "../lanes/cloudLaneMirror";
 import { devinCloudAcpSessionId, devinCloudBareSessionId } from "./acpHost/acpDialects/devinCloud";
 import { ANTIGRAVITY_GOAL_STOP_MESSAGE, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
 import {
-  applyPersistedAcpModelCatalogs,
+  applyPersistedAcpModelCatalogsAsync,
   buildLiveAcpModelDescriptors,
   recordAcpSessionModelCatalog,
   refreshAcpModelCatalog,
@@ -44443,13 +44444,19 @@ export function createAgentChatService(args: {
       argCount: cliArgs.length,
     });
     return await new Promise<ClaudeBackgroundCliResult>((resolve, reject) => {
-      const child = spawn(invocation.command, invocation.args, {
-        cwd: managed.laneWorktreePath,
-        env: withDaexEnvAliases({ ...env }),
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const child = offThreadSpawnEnabled()
+        ? (spawnOffThread(invocation.command, invocation.args, {
+            cwd: managed.laneWorktreePath,
+            env: withDaexEnvAliases({ ...env }),
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          }) as unknown as ChildProcessWithoutNullStreams)
+        : spawn(invocation.command, invocation.args, {
+            cwd: managed.laneWorktreePath,
+            env: withDaexEnvAliases({ ...env }),
+            windowsHide: true,
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
       holdToolInstallsWhileRunning([resolved.path], child);
       let stdout = "";
       let stderr = "";
@@ -57082,14 +57089,25 @@ export function createAgentChatService(args: {
       key: hostKey,
       spawn: () => {
         const invocation = resolveCliSpawnInvocation(codexExecutable, appServerArgs);
-        const child = spawn(invocation.command, invocation.args, {
-          cwd: processCwd,
-          env: withDaexEnvAliases({ ...processEnv }),
-          stdio: ["pipe", "pipe", "pipe"],
-          detached: process.platform !== "win32",
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          windowsHide: true,
-        });
+        // On Windows, `child_process.spawn` runs `CreateProcessW` on the Brain
+        // event loop (freezing 2s+ under Defender/AV during `getAvailableModels`
+        // / `probeCodexModels` and chat starts; Sentry ADE-BRAIN-9Q). Route
+        // through the off-thread spawner so `CreateProcessW` stays off-loop.
+        const child = offThreadSpawnEnabled()
+          ? (spawnOffThread(invocation.command, invocation.args, {
+              cwd: processCwd,
+              env: withDaexEnvAliases({ ...processEnv }),
+              windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+              keepStdinOpen: true,
+            }) as unknown as ChildProcessWithoutNullStreams)
+          : spawn(invocation.command, invocation.args, {
+              cwd: processCwd,
+              env: withDaexEnvAliases({ ...processEnv }),
+              stdio: ["pipe", "pipe", "pipe"],
+              detached: process.platform !== "win32",
+              windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+              windowsHide: true,
+            });
         // A shared app-server can outlive any record of use: its copy stays while it runs.
         holdToolInstallsWhileRunning([codexExecutable], child);
         return child;
@@ -95324,8 +95342,8 @@ export function createAgentChatService(args: {
             } else {
               // A login change or invalidation landed mid-flight: never install
               // the previous account's models or mark Copilot fresh.
-              const currentSaved = readCopilotModelCatalogCache();
-              descriptors = currentSaved && currentSaved.login === currentLogin
+              const currentSaved = await readCopilotModelCatalogCacheForLogin(baseEnv);
+              descriptors = currentSaved
                 ? currentSaved.descriptors
                 : copilotSdkModelDescriptors([]);
             }
@@ -95590,8 +95608,9 @@ export function createAgentChatService(args: {
           // a sign-out: the provider's last own list stays, so its models
           // stay pickable and a chat start reports the real failure. Only a
           // sign-in failure, or no list yet, empties the page.
-          applyPersistedAcpModelCatalogs();
-          if (health?.state !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
+          await applyPersistedAcpModelCatalogsAsync();
+          const currentHealth = getProviderRuntimeHealth(provider) ?? health;
+          if (currentHealth?.state !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
         } else if (args.activateRuntime) {
           // An active read waits for the provider's own list when it is
           // missing or old (a sign-in marks it old), so the answer carries
@@ -95608,13 +95627,17 @@ export function createAgentChatService(args: {
           // no rows, except the last list after a runtime failure.
           const stateAfterWait = getProviderRuntimeHealth(provider)?.state ?? null;
           if (stateAfterWait !== stateBeforeWait && stateAfterWait !== "ready") {
-            applyPersistedAcpModelCatalogs();
-            if (stateAfterWait !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
+            await applyPersistedAcpModelCatalogsAsync();
+            const currentState = getProviderRuntimeHealth(provider)?.state ?? stateAfterWait;
+            if (currentState !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
           }
         } else {
-          // The provider's live list is the picker once it exists; refresh it in
-          // the background when missing or old (never blocks this read, and
-          // only from a copy already here).
+          // Load any saved live list before reading the registry so the first
+          // cold passive read returns saved provider models instead of fallback
+          // rows, while any stale refresh still runs in the background.
+          await applyPersistedAcpModelCatalogsAsync();
+          const currentHealth = getProviderRuntimeHealth(provider);
+          if (currentHealth?.state === "auth-failed") return [];
           warmAcpModelCatalog(provider, { logger });
         }
         return await listAcpModelInfos(provider);

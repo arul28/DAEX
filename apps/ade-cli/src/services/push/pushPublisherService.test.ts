@@ -1004,7 +1004,7 @@ describe("createPushRegistrationStore", () => {
     })).toThrow("Cannot set and clear pushToStartToken together.");
   });
 
-  it("persists revision-fenced machine Attention acknowledgments across reloads", () => {
+  it("persists revision-fenced machine Attention acknowledgments across reloads", async () => {
     const store = createPushRegistrationStore({ filePath });
     store.getOrCreateIdentity();
     store.recordAttentionAcknowledgments({
@@ -1045,6 +1045,7 @@ describe("createPushRegistrationStore", () => {
       accountOwnerId: "owner-a",
       updatedAt: "2026-07-05T01:02:00.000Z",
     }]);
+    await reopened.flush();
     expect(createPushRegistrationStore({ filePath }).listPendingAttentionAcknowledgments())
       .toEqual([]);
   });
@@ -1079,7 +1080,7 @@ describe("createPushRegistrationStore", () => {
     expect(reopened.listPendingAttentionAcknowledgments()).toHaveLength(2);
   });
 
-  it("persists protocol, roster epochs, remote acknowledgments, and revision floors", () => {
+  it("persists protocol, roster epochs, remote acknowledgments, and revision floors", async () => {
     const store = createPushRegistrationStore({ filePath });
     store.getOrCreateIdentity();
     store.setActivityProtocol(2);
@@ -1099,6 +1100,7 @@ describe("createPushRegistrationStore", () => {
       accountOwnerId: "owner-a",
       revisions: { "agent:machine:session-1": 11 },
     });
+    await store.flush();
 
     const reopened = createPushRegistrationStore({ filePath });
     expect(reopened.getActivityProtocol()).toBe(2);
@@ -1115,6 +1117,33 @@ describe("createPushRegistrationStore", () => {
     expect(reopened.getLastPublishedActivityRevisions()).toEqual({
       accountOwnerId: "owner-a",
       revisions: { "agent:machine:session-1": 11 },
+    });
+  });
+
+  it("never lets an in-flight async recordPublishResult write overwrite a newer synchronous mutation", async () => {
+    const store = createPushRegistrationStore({ filePath });
+    store.getOrCreateIdentity();
+    store.recordPublishResult({ at: "2026-07-05T01:00:00.000Z" });
+    // Immediately perform a synchronous durable mutation while the async write
+    // from recordPublishResult is still queued/in-flight.
+    store.upsertDevice({
+      deviceId: "iphone-race-1",
+      deviceName: "iPhone",
+      apnsToken: "tok-race",
+      pushToStartToken: null,
+      bundleId: "com.daex.app",
+      apsEnvironment: "sandbox",
+      platform: "ios",
+    });
+    store.recordPublishResult({ at: "2026-07-05T01:01:00.000Z", error: null });
+    await store.flush();
+
+    const reopened = createPushRegistrationStore({ filePath });
+    expect(reopened.hasRegisteredDevices()).toBe(true);
+    expect(reopened.getStatusSnapshot()).toMatchObject({
+      registeredDeviceCount: 1,
+      lastPublishAt: "2026-07-05T01:01:00.000Z",
+      lastPublishError: null,
     });
   });
 

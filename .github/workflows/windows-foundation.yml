@@ -177,6 +177,7 @@ jobs:
           cd apps/desktop && npx vitest run
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts
+          src/main/services/shared/offThreadSpawn.test.ts
           src/main/services/shared/processExecution.test.ts
           src/main/services/ai/cliExecutableResolver.test.ts
           src/main/services/updates/autoUpdateService.test.ts
